@@ -1,0 +1,442 @@
+//! `SimKvStore`: a deterministic, fault-injectable in-memory [`KvStore`].
+//!
+//! * Full MVCC history: every key keeps its versions so `get`/`list_page` can read
+//!   at any revision `>=` the compaction floor.
+//! * Dense revisions starting at [`INITIAL_REVISION`]; each commit is `+1`.
+//! * Compaction floor: reads, list continuations and watches below it fail with
+//!   [`StoreError::Compacted`] (HTTP `410 Gone`).
+//! * Watches carry `prev` on `Modified`/`Deleted`; [`KvStore::watch_list`] implements
+//!   `sendInitialEvents=true` with the `initial-events-end` bookmark.
+//! * Every operation yields a seeded number of logical ticks before evaluating and
+//!   after committing, so concurrent actors interleave by seed.
+//! * [`FaultPlan`] hooks: `TransientRead`, `WriteNotCommitted`, `CommittedThenError`,
+//!   `CompactionJump`.
+//!
+//! TTLs are accepted and ignored (expiry is a leader-proposed delete in RustKube).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use rk_store_api::{
+    ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, MAX_REVISION, Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor,
+    WatchEvent, WriteOp,
+};
+
+use crate::faults::{Fault, FaultPlan, FaultPoint};
+use crate::rng::DstRng;
+use crate::scheduler::yield_ticks;
+use crate::trace::Trace;
+
+#[derive(Debug)]
+struct Inner {
+    rev: u64,
+    compacted: u64,
+    /// Per-key version chain `(rev, value-or-tombstone)`, ascending.
+    versions: BTreeMap<Bytes, Vec<(u64, Option<KvEntry>)>>,
+    /// Watch history (compactable), ascending by revision.
+    history: Vec<WatchEvent>,
+    /// Full never-compacted commit log for test oracles.
+    audit: Vec<WatchEvent>,
+    rng: DstRng,
+    faults: FaultPlan,
+    trace: Trace,
+    max_latency: u32,
+}
+
+fn show(key: &[u8]) -> String {
+    String::from_utf8_lossy(key).into_owned()
+}
+
+impl Inner {
+    fn live(&self, key: &[u8]) -> Option<&KvEntry> {
+        self.versions.get(key).and_then(|v| v.last()).and_then(|(_, e)| e.as_ref())
+    }
+
+    fn at(&self, key: &[u8], at: u64) -> Option<&KvEntry> {
+        let chain = self.versions.get(key)?;
+        let idx = chain.partition_point(|(r, _)| *r <= at);
+        if idx == 0 { None } else { chain[idx - 1].1.as_ref() }
+    }
+
+    fn check_read_rev(&self, at: Option<Revision>) -> Result<u64, StoreError> {
+        let at = at.map_or(self.rev, Revision::get);
+        if at < self.compacted {
+            return Err(StoreError::Compacted { requested: Revision(at), compacted: Revision(self.compacted) });
+        }
+        if at > self.rev {
+            return Err(StoreError::Transient("requested revision is in the future"));
+        }
+        Ok(at)
+    }
+
+    fn compact_to(&mut self, rev: u64) -> u64 {
+        let rev = rev.min(self.rev);
+        if rev <= self.compacted {
+            return self.compacted;
+        }
+        self.compacted = rev;
+        let cut = self.history.partition_point(|e| e.rev().get() <= rev);
+        self.history.drain(..cut);
+        self.versions.retain(|_, chain| {
+            // Keep the newest version <= floor (still visible at the floor) and all newer ones.
+            let idx = chain.partition_point(|(r, _)| *r <= rev);
+            if idx > 1 {
+                chain.drain(..idx - 1);
+            }
+            !(chain.len() == 1 && chain[0].1.is_none())
+        });
+        self.trace.push(format!("compact floor={rev}"));
+        rev
+    }
+
+    /// Consult the fault plan; applies `CompactionJump` inline and returns other faults.
+    fn fault(&mut self, point: FaultPoint, key: Option<&[u8]>) -> Option<Fault> {
+        let f = self.faults.take(point, key, &mut self.rng)?;
+        if f == Fault::CompactionJump {
+            let floor = self.rev;
+            self.compact_to(floor);
+            self.trace.count(f.name());
+            self.trace.push(format!("FAULT compaction_jump floor={floor}"));
+            return None;
+        }
+        Some(f)
+    }
+
+    fn latency(&mut self) -> u32 {
+        if self.max_latency == 0 { 0 } else { self.rng.gen_range(0..u64::from(self.max_latency) + 1) as u32 }
+    }
+}
+
+/// Deterministic simulated store. Clones share state.
+#[derive(Clone, Debug)]
+pub struct SimKvStore {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl SimKvStore {
+    /// New empty store at [`INITIAL_REVISION`].
+    pub fn new(rng: DstRng, trace: Trace, faults: FaultPlan) -> Self {
+        SimKvStore {
+            inner: Arc::new(Mutex::new(Inner {
+                rev: INITIAL_REVISION,
+                compacted: INITIAL_REVISION,
+                versions: BTreeMap::new(),
+                history: Vec::new(),
+                audit: Vec::new(),
+                rng,
+                faults,
+                trace,
+                max_latency: 3,
+            })),
+        }
+    }
+
+    /// Fault-free store with zero latency (unit tests, golden replays).
+    pub fn quiet() -> Self {
+        let s = Self::new(DstRng::new(0), Trace::new(), FaultPlan::none());
+        s.set_max_latency(0);
+        s
+    }
+
+    /// Maximum seeded latency (ticks) before/after each operation.
+    pub fn set_max_latency(&self, ticks: u32) {
+        self.lock().max_latency = ticks;
+    }
+
+    /// Replace the fault plan.
+    pub fn set_faults(&self, plan: FaultPlan) {
+        self.lock().faults = plan;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn pre_latency(&self) -> u32 {
+        self.lock().latency()
+    }
+
+    /// Live key/value snapshot (oracle helper; no latency, no faults).
+    pub fn snapshot_live(&self) -> BTreeMap<Bytes, KvEntry> {
+        let g = self.lock();
+        g.versions.iter().filter_map(|(k, chain)| chain.last().and_then(|(_, e)| e.clone()).map(|e| (k.clone(), e))).collect()
+    }
+
+    /// Every committed event ever, ignoring compaction (oracle helper).
+    pub fn audit_log(&self) -> Vec<WatchEvent> {
+        self.lock().audit.clone()
+    }
+
+    fn commit(g: &mut Inner, req: &TxnRequest) -> Result<TxnOutcome, StoreError> {
+        let prev = g.live(&req.key).cloned();
+        let ok = match req.expect {
+            ExpectRev::Any => true,
+            ExpectRev::Absent => prev.is_none(),
+            ExpectRev::Exact(r) => prev.as_ref().is_some_and(|p| p.mod_rev == r),
+        };
+        if !ok {
+            g.trace.push(format!("txn {} expect={:?} -> 409 (current={:?})", show(&req.key), req.expect, prev.as_ref().map(|p| p.mod_rev.0)));
+            return Ok(TxnOutcome::Conflict { rev: Revision(g.rev), current: prev });
+        }
+        if matches!(req.op, WriteOp::Delete) && prev.is_none() {
+            g.trace.push(format!("txn delete {} -> 404", show(&req.key)));
+            return Err(StoreError::NotFound);
+        }
+        if g.rev >= MAX_REVISION {
+            return Err(StoreError::Transient("revision space exhausted"));
+        }
+        g.rev += 1;
+        let rev = Revision(g.rev);
+        let (current, ev) = match &req.op {
+            WriteOp::Put { value, .. } => {
+                let entry = KvEntry {
+                    key: req.key.clone(),
+                    value: value.clone(),
+                    create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
+                    mod_rev: rev,
+                    version: prev.as_ref().map_or(1, |p| p.version + 1),
+                };
+                let ev = match &prev {
+                    Some(p) => WatchEvent::Modified { entry: entry.clone(), prev: p.clone() },
+                    None => WatchEvent::Added { entry: entry.clone() },
+                };
+                (Some(entry), ev)
+            }
+            WriteOp::Delete => (None, WatchEvent::Deleted { prev: prev.clone().expect("checked above"), rev }),
+        };
+        g.versions.entry(req.key.clone()).or_default().push((rev.get(), current.clone()));
+        g.history.push(ev.clone());
+        g.audit.push(ev);
+        g.trace.push(format!(
+            "txn {} {} expect={:?} -> commit rev={}",
+            if current.is_some() { "put" } else { "delete" },
+            show(&req.key),
+            req.expect,
+            rev
+        ));
+        Ok(TxnOutcome::Committed { rev, prev, current })
+    }
+}
+
+impl KvStore for SimKvStore {
+    type Watch = SimWatch;
+
+    fn current_revision(&self) -> Revision {
+        Revision(self.lock().rev)
+    }
+
+    fn compacted_revision(&self) -> Revision {
+        Revision(self.lock().compacted)
+    }
+
+    async fn read_index(&self) -> Result<Revision, StoreError> {
+        yield_ticks(self.pre_latency()).await;
+        let mut g = self.lock();
+        if let Some(f) = g.fault(FaultPoint::Read, None) {
+            g.trace.count(f.name());
+            g.trace.push("read_index -> FAULT transient_read");
+            return Err(StoreError::Transient("injected read failure"));
+        }
+        Ok(Revision(g.rev))
+    }
+
+    async fn get(&self, key: &[u8], at: Option<Revision>) -> Result<(Option<KvEntry>, Revision), StoreError> {
+        yield_ticks(self.pre_latency()).await;
+        let mut g = self.lock();
+        if let Some(f) = g.fault(FaultPoint::Read, Some(key)) {
+            g.trace.count(f.name());
+            g.trace.push(format!("get {} -> FAULT {}", show(key), f.name()));
+            return Err(StoreError::Transient("injected read failure"));
+        }
+        let at = match g.check_read_rev(at) {
+            Ok(a) => a,
+            Err(e) => {
+                g.trace.push(format!("get {} -> {e}", show(key)));
+                return Err(e);
+            }
+        };
+        let entry = g.at(key, at).cloned();
+        g.trace.push(format!("get {}@{at} -> {:?}", show(key), entry.as_ref().map(|e| e.mod_rev.0)));
+        Ok((entry, Revision(at)))
+    }
+
+    async fn list_page(&self, prefix: &[u8], start_after: Option<&[u8]>, limit: usize, at: Option<Revision>) -> Result<ListPage, StoreError> {
+        yield_ticks(self.pre_latency()).await;
+        let mut g = self.lock();
+        if let Some(f) = g.fault(FaultPoint::Read, Some(prefix)) {
+            g.trace.count(f.name());
+            g.trace.push(format!("list {} -> FAULT {}", show(prefix), f.name()));
+            return Err(StoreError::Transient("injected read failure"));
+        }
+        let at = g.check_read_rev(at)?;
+        let limit = if limit == 0 { usize::MAX } else { limit };
+        let mut entries = Vec::new();
+        let mut continue_after = None;
+        let start = Bytes::copy_from_slice(start_after.unwrap_or(prefix));
+        for (k, _) in g.versions.range(start..) {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            if start_after.is_some_and(|s| k.as_ref() <= s) {
+                continue;
+            }
+            if let Some(e) = g.at(k, at) {
+                if entries.len() == limit {
+                    continue_after = entries.last().map(|e: &KvEntry| e.key.clone());
+                    break;
+                }
+                entries.push(e.clone());
+            }
+        }
+        g.trace.push(format!("list {}@{at} -> {} entries more={}", show(prefix), entries.len(), continue_after.is_some()));
+        Ok(ListPage { entries, rev: Revision(at), continue_after })
+    }
+
+    async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
+        yield_ticks(self.pre_latency()).await;
+        let (result, post) = {
+            let mut g = self.lock();
+            let fault = g.fault(FaultPoint::Write, Some(&req.key));
+            if fault == Some(Fault::WriteNotCommitted) {
+                g.trace.count("write_not_committed");
+                g.trace.push(format!("txn {} -> FAULT write_not_committed", show(&req.key)));
+                return Err(StoreError::Transient("injected: write not committed"));
+            }
+            let mut result = Self::commit(&mut g, &req);
+            if fault == Some(Fault::CommittedThenError) {
+                if matches!(result, Ok(TxnOutcome::Committed { .. })) {
+                    // Count only when a commit really happened before the error.
+                    g.trace.count("committed_then_error");
+                    g.trace.push(format!("txn {} -> FAULT committed_then_error", show(&req.key)));
+                } else {
+                    g.trace.count("uncertain_not_committed");
+                }
+                result = Err(StoreError::UncertainWrite);
+            }
+            let post = g.latency();
+            (result, post)
+        };
+        yield_ticks(post).await;
+        result
+    }
+
+    async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {
+        yield_ticks(self.pre_latency()).await;
+        let mut g = self.lock();
+        let floor = g.compact_to(rev.get());
+        g.trace.count("compactions");
+        Ok(Revision(floor))
+    }
+
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<SimWatch, StoreError> {
+        let g = self.lock();
+        if from_rev.get() < g.compacted {
+            g.trace.push(format!("watch {} from={from_rev} -> 410", show(prefix)));
+            return Err(StoreError::Compacted { requested: from_rev, compacted: Revision(g.compacted) });
+        }
+        g.trace.push(format!("watch {} from={from_rev}", show(prefix)));
+        Ok(SimWatch { inner: self.inner.clone(), prefix: Bytes::copy_from_slice(prefix), after: from_rev.get(), pending: VecDeque::new() })
+    }
+
+    fn watch_list(&self, prefix: &[u8]) -> Result<SimWatch, StoreError> {
+        let g = self.lock();
+        let mut pending = VecDeque::new();
+        for (k, chain) in g.versions.range(Bytes::copy_from_slice(prefix)..) {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            if let Some((_, Some(e))) = chain.last() {
+                pending.push_back(WatchEvent::Added { entry: e.clone() });
+            }
+        }
+        pending.push_back(WatchEvent::Bookmark { rev: Revision(g.rev), initial_events_end: true });
+        g.trace.push(format!("watch_list {} -> {} initial events @ {}", show(prefix), pending.len() - 1, g.rev));
+        Ok(SimWatch { inner: self.inner.clone(), prefix: Bytes::copy_from_slice(prefix), after: g.rev, pending })
+    }
+}
+
+/// Watch cursor over the [`SimKvStore`] history.
+#[derive(Debug)]
+pub struct SimWatch {
+    inner: Arc<Mutex<Inner>>,
+    prefix: Bytes,
+    after: u64,
+    pending: VecDeque<WatchEvent>,
+}
+
+impl SimWatch {
+    /// Revision the cursor has delivered through.
+    pub fn position(&self) -> Revision {
+        Revision(self.after)
+    }
+}
+
+impl WatchCursor for SimWatch {
+    fn poll_event(&mut self, _cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
+        if let Some(ev) = self.pending.pop_front() {
+            return Poll::Ready(Ok(ev));
+        }
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if self.after < g.compacted {
+            return Poll::Ready(Err(StoreError::Compacted { requested: Revision(self.after), compacted: Revision(g.compacted) }));
+        }
+        let start = g.history.partition_point(|e| e.rev().get() <= self.after);
+        if let Some(ev) = g.history[start..].iter().find(|e| e.key().is_some_and(|k| k.starts_with(&self.prefix))) {
+            self.after = ev.rev().get();
+            return Poll::Ready(Ok(ev.clone()));
+        }
+        // Nothing for this prefix in (after, rev]: advance so compaction of
+        // unrelated revisions does not spuriously expire this watcher.
+        self.after = self.after.max(g.rev);
+        Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::block_on;
+
+    #[test]
+    fn mvcc_cas_watch_and_compaction() {
+        let s = SimKvStore::quiet();
+        let c = block_on(s.txn(TxnRequest::create("/r/a", "v1"))).unwrap();
+        let r1 = c.committed_rev().unwrap();
+        assert_eq!(r1, Revision(INITIAL_REVISION + 1));
+        assert!(matches!(block_on(s.txn(TxnRequest::create("/r/a", "dup"))).unwrap(), TxnOutcome::Conflict { .. }));
+        let r2 = block_on(s.txn(TxnRequest::update("/r/a", r1, "v2"))).unwrap().committed_rev().unwrap();
+        assert!(matches!(block_on(s.txn(TxnRequest::update("/r/a", r1, "v3"))).unwrap(), TxnOutcome::Conflict { .. }));
+        let (old, _) = block_on(s.get(b"/r/a", Some(r1))).unwrap();
+        assert_eq!(old.unwrap().value, Bytes::from_static(b"v1"));
+        let mut w = s.subscribe(b"/r/", Revision::INITIAL).unwrap();
+        assert!(matches!(w.try_next().unwrap(), Some(WatchEvent::Added { .. })));
+        match w.try_next().unwrap() {
+            Some(WatchEvent::Modified { entry, prev }) => assert_eq!((entry.mod_rev, prev.mod_rev), (r2, r1)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(w.try_next().unwrap(), None);
+        block_on(s.compact(r2)).unwrap();
+        assert!(matches!(s.subscribe(b"/r/", r1), Err(StoreError::Compacted { .. })));
+        assert!(matches!(block_on(s.get(b"/r/a", Some(r1))), Err(StoreError::Compacted { .. })));
+        assert_eq!(block_on(s.get(b"/r/a", Some(r2))).unwrap().0.unwrap().version, 2);
+        let mut wl = s.watch_list(b"/r/").unwrap();
+        assert!(matches!(wl.try_next().unwrap(), Some(WatchEvent::Added { .. })));
+        assert_eq!(wl.try_next().unwrap(), Some(WatchEvent::Bookmark { rev: r2, initial_events_end: true }));
+        assert_eq!(block_on(s.txn(TxnRequest::delete("/r/zz", None))), Err(StoreError::NotFound));
+    }
+
+    #[test]
+    fn list_pagination_is_snapshot_consistent() {
+        let s = SimKvStore::quiet();
+        for i in 0..5 {
+            block_on(s.txn(TxnRequest::create(format!("/p/{i}"), "x"))).unwrap();
+        }
+        let p1 = block_on(s.list_page(b"/p/", None, 2, None)).unwrap();
+        block_on(s.txn(TxnRequest::create("/p/9", "late"))).unwrap();
+        let p2 = block_on(s.list_page(b"/p/", p1.continue_after.as_deref(), 10, Some(p1.rev))).unwrap();
+        assert_eq!(p1.entries.len() + p2.entries.len(), 5, "pinned snapshot excludes the late write");
+        assert!(p2.continue_after.is_none());
+    }
+}

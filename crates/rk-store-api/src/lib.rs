@@ -1,0 +1,516 @@
+//! # `rk-store-api` — Tier 0 storage contract
+//!
+//! The zero-box, bytes-only storage contract shared by the RustKube store
+//! (`rk-wal` + `rk-mvcc` + `rk-raft-store`, ADR-001/ADR-013), the API server and the
+//! deterministic simulation harness (`rk-dst`).
+//!
+//! Design rules (Track 01 §2.3):
+//! * **No `#[async_trait]`, no `Box<dyn Future>`.** Async methods return
+//!   `impl Future + Send` (RPITIT); backends are selected by static enum dispatch.
+//! * **No async-runtime lock-in.** Nothing here depends on Tokio; watch cursors are
+//!   plain `poll_*` state machines.
+//! * **Bytes only.** Values are opaque canonical `k8s\0` Protobuf / JSON [`Bytes`]; the
+//!   store never parses objects. `resourceVersion` is stamped out-of-band from
+//!   [`KvEntry::mod_rev`].
+//! * **Fixed-width revisions (ADR-013).** Revisions start at [`INITIAL_REVISION`]
+//!   (`10^12`) so every `resourceVersion` is exactly 13 ASCII digits and can be
+//!   patched in place inside an encoded buffer without changing its length.
+
+#![warn(missing_docs)]
+
+use core::fmt;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+
+pub use bytes::Bytes;
+
+/// First revision of every RustKube store: `10^12` (13 ASCII digits, ADR-013).
+///
+/// An empty store reports `current_revision() == INITIAL_REVISION`; the first
+/// committed write gets `INITIAL_REVISION + 1`.
+pub const INITIAL_REVISION: u64 = 1_000_000_000_000;
+
+/// Largest revision that still fits in [`REVISION_DIGITS`] ASCII digits.
+pub const MAX_REVISION: u64 = 9_999_999_999_999;
+
+/// Fixed width of the decimal `resourceVersion` encoding.
+pub const REVISION_DIGITS: usize = 13;
+
+/// A cluster-wide, monotonically increasing MVCC revision (`resourceVersion`).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct Revision(pub u64);
+
+impl Revision {
+    /// The genesis revision of an empty store.
+    pub const INITIAL: Revision = Revision(INITIAL_REVISION);
+    /// The largest representable fixed-width revision.
+    pub const MAX: Revision = Revision(MAX_REVISION);
+
+    /// Raw value.
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The next revision, or `None` once the 13-digit space is exhausted.
+    #[inline]
+    pub const fn next(self) -> Option<Revision> {
+        if self.0 >= MAX_REVISION {
+            None
+        } else {
+            Some(Revision(self.0 + 1))
+        }
+    }
+
+    /// `true` when the revision renders as exactly [`REVISION_DIGITS`] digits.
+    #[inline]
+    pub const fn is_fixed_width(self) -> bool {
+        self.0 >= INITIAL_REVISION && self.0 <= MAX_REVISION
+    }
+
+    /// Encode as exactly 13 ASCII digits (the on-wire `resourceVersion`).
+    pub fn to_fixed_ascii(self) -> Result<[u8; REVISION_DIGITS], RevisionError> {
+        if !self.is_fixed_width() {
+            return Err(RevisionError::OutOfRange(self.0));
+        }
+        let mut out = [b'0'; REVISION_DIGITS];
+        let mut v = self.0;
+        for slot in out.iter_mut().rev() {
+            *slot = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        Ok(out)
+    }
+
+    /// Parse a 13-digit ASCII `resourceVersion`.
+    pub fn parse_fixed(raw: &[u8]) -> Result<Revision, RevisionError> {
+        if raw.len() != REVISION_DIGITS {
+            return Err(RevisionError::BadWidth(raw.len()));
+        }
+        let mut v: u64 = 0;
+        for &b in raw {
+            if !b.is_ascii_digit() {
+                return Err(RevisionError::NotDigit(b));
+            }
+            v = v * 10 + u64::from(b - b'0');
+        }
+        let rev = Revision(v);
+        if rev.is_fixed_width() {
+            Ok(rev)
+        } else {
+            Err(RevisionError::OutOfRange(v))
+        }
+    }
+}
+
+impl fmt::Display for Revision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Errors from fixed-width revision encoding / parsing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RevisionError {
+    /// Input was not exactly 13 bytes long.
+    BadWidth(usize),
+    /// Input contained a non-digit byte.
+    NotDigit(u8),
+    /// Value is outside `[10^12, 10^13)`.
+    OutOfRange(u64),
+}
+
+impl fmt::Display for RevisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RevisionError::BadWidth(n) => write!(f, "revision must be {REVISION_DIGITS} digits, got {n}"),
+            RevisionError::NotDigit(b) => write!(f, "revision contains non-digit byte 0x{b:02x}"),
+            RevisionError::OutOfRange(v) => write!(f, "revision {v} outside fixed-width range"),
+        }
+    }
+}
+
+impl std::error::Error for RevisionError {}
+
+/// Compare-and-swap precondition on a single key.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ExpectRev {
+    /// Unconditional.
+    Any,
+    /// Key must not exist (Kubernetes `create`).
+    Absent,
+    /// Key must exist with exactly this `mod_rev` (`metadata.resourceVersion` precondition).
+    Exact(Revision),
+}
+
+/// The mutation applied when the precondition holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WriteOp {
+    /// Store `value` (opaque canonical bytes).
+    Put {
+        /// Canonical encoded object.
+        value: Bytes,
+        /// Optional TTL (Events); expiry is leader-proposed, never local wall clock.
+        ttl_secs: Option<u32>,
+    },
+    /// Delete the key.
+    Delete,
+}
+
+/// A single-key conditional transaction (leader pre-evaluated, Track 01 §2.1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TxnRequest {
+    /// Storage key, e.g. `/registry/pods/default/web-0`.
+    pub key: Bytes,
+    /// Precondition.
+    pub expect: ExpectRev,
+    /// Mutation.
+    pub op: WriteOp,
+}
+
+impl TxnRequest {
+    /// Kubernetes `create`: put iff absent.
+    pub fn create(key: impl Into<Bytes>, value: impl Into<Bytes>) -> Self {
+        TxnRequest {
+            key: key.into(),
+            expect: ExpectRev::Absent,
+            op: WriteOp::Put { value: value.into(), ttl_secs: None },
+        }
+    }
+
+    /// Kubernetes `update` with a `resourceVersion` precondition.
+    pub fn update(key: impl Into<Bytes>, expect: Revision, value: impl Into<Bytes>) -> Self {
+        TxnRequest {
+            key: key.into(),
+            expect: ExpectRev::Exact(expect),
+            op: WriteOp::Put { value: value.into(), ttl_secs: None },
+        }
+    }
+
+    /// Unconditional put.
+    pub fn put(key: impl Into<Bytes>, value: impl Into<Bytes>) -> Self {
+        TxnRequest {
+            key: key.into(),
+            expect: ExpectRev::Any,
+            op: WriteOp::Put { value: value.into(), ttl_secs: None },
+        }
+    }
+
+    /// Delete, optionally with a `resourceVersion` precondition.
+    pub fn delete(key: impl Into<Bytes>, expect: Option<Revision>) -> Self {
+        TxnRequest {
+            key: key.into(),
+            expect: expect.map_or(ExpectRev::Any, ExpectRev::Exact),
+            op: WriteOp::Delete,
+        }
+    }
+}
+
+/// One stored key/value version.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KvEntry {
+    /// Storage key.
+    pub key: Bytes,
+    /// Opaque value bytes.
+    pub value: Bytes,
+    /// Revision at which this key was (last) created; immutable across updates.
+    pub create_rev: Revision,
+    /// Revision of the last modification (`metadata.resourceVersion`).
+    pub mod_rev: Revision,
+    /// Number of modifications since creation (1 on create).
+    pub version: u64,
+}
+
+/// Result of a [`TxnRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TxnOutcome {
+    /// Precondition held; mutation committed at `rev`.
+    Committed {
+        /// The commit revision.
+        rev: Revision,
+        /// Value before the write (`prev_kv`).
+        prev: Option<KvEntry>,
+        /// Value after the write (`None` for deletes).
+        current: Option<KvEntry>,
+    },
+    /// Precondition failed (HTTP `409`); the current value is returned so callers
+    /// avoid an extra read round-trip.
+    Conflict {
+        /// Store revision at evaluation time.
+        rev: Revision,
+        /// Current value of the key, if any.
+        current: Option<KvEntry>,
+    },
+}
+
+impl TxnOutcome {
+    /// Commit revision if committed.
+    pub fn committed_rev(&self) -> Option<Revision> {
+        match self {
+            TxnOutcome::Committed { rev, .. } => Some(*rev),
+            TxnOutcome::Conflict { .. } => None,
+        }
+    }
+}
+
+/// One page of an atomic, revision-pinned range read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListPage {
+    /// Entries in ascending key order.
+    pub entries: Vec<KvEntry>,
+    /// The snapshot revision the page was read at (the list `resourceVersion`).
+    pub rev: Revision,
+    /// `Some(last_key)` when more entries remain; pass back as `start_after`
+    /// together with `at = Some(rev)` to continue at the same snapshot.
+    pub continue_after: Option<Bytes>,
+}
+
+/// A change notification. `Modified`/`Deleted` always carry `prev` so the API layer
+/// can synthesize selector-transition `ADDED`/`DELETED` events (Track 01 §3.5).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WatchEvent {
+    /// Key created.
+    Added {
+        /// New value.
+        entry: KvEntry,
+    },
+    /// Key updated.
+    Modified {
+        /// New value.
+        entry: KvEntry,
+        /// Previous value.
+        prev: KvEntry,
+    },
+    /// Key deleted at `rev`.
+    Deleted {
+        /// Last value before deletion.
+        prev: KvEntry,
+        /// Deletion revision.
+        rev: Revision,
+    },
+    /// Progress notification: all events `<= rev` have been delivered.
+    Bookmark {
+        /// Revision the watcher is caught up to.
+        rev: Revision,
+        /// `true` for the `k8s.io/initial-events-end` bookmark terminating the
+        /// `sendInitialEvents=true` (WatchList) snapshot.
+        initial_events_end: bool,
+    },
+}
+
+impl WatchEvent {
+    /// Revision of the event.
+    pub fn rev(&self) -> Revision {
+        match self {
+            WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => entry.mod_rev,
+            WatchEvent::Deleted { rev, .. } | WatchEvent::Bookmark { rev, .. } => *rev,
+        }
+    }
+
+    /// Key of the event (`None` for bookmarks).
+    pub fn key(&self) -> Option<&Bytes> {
+        match self {
+            WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => Some(&entry.key),
+            WatchEvent::Deleted { prev, .. } => Some(&prev.key),
+            WatchEvent::Bookmark { .. } => None,
+        }
+    }
+
+    /// Kubernetes watch event type string.
+    pub fn type_str(&self) -> &'static str {
+        match self {
+            WatchEvent::Added { .. } => "ADDED",
+            WatchEvent::Modified { .. } => "MODIFIED",
+            WatchEvent::Deleted { .. } => "DELETED",
+            WatchEvent::Bookmark { .. } => "BOOKMARK",
+        }
+    }
+}
+
+/// Storage errors with their Kubernetes HTTP mapping.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StoreError {
+    /// Optimistic-concurrency failure surfaced as an error (`409 Conflict`).
+    Conflict {
+        /// Current `mod_rev` of the key, if it exists.
+        current: Option<Revision>,
+    },
+    /// Requested revision is below the compaction floor (`410 Gone`, reason `Expired`).
+    Compacted {
+        /// Revision the caller asked for.
+        requested: Revision,
+        /// Current compaction floor.
+        compacted: Revision,
+    },
+    /// Key does not exist (`404 NotFound`).
+    NotFound,
+    /// Retryable failure that definitely did **not** mutate state (`503`).
+    Transient(&'static str),
+    /// The write may or may not have committed (`504 Timeout`). Callers must
+    /// resolve the ambiguity by re-reading; it is never an acknowledgement.
+    UncertainWrite,
+}
+
+impl StoreError {
+    /// HTTP status code the API server returns for this error.
+    pub fn http_status(&self) -> u16 {
+        match self {
+            StoreError::Conflict { .. } => 409,
+            StoreError::Compacted { .. } => 410,
+            StoreError::NotFound => 404,
+            StoreError::Transient(_) => 503,
+            StoreError::UncertainWrite => 504,
+        }
+    }
+
+    /// `metav1.StatusReason` string.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            StoreError::Conflict { .. } => "Conflict",
+            StoreError::Compacted { .. } => "Expired",
+            StoreError::NotFound => "NotFound",
+            StoreError::Transient(_) => "ServiceUnavailable",
+            StoreError::UncertainWrite => "Timeout",
+        }
+    }
+
+    /// `true` when a retry is safe without re-reading.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, StoreError::Transient(_))
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Conflict { current } => write!(f, "conflict (current={current:?})"),
+            StoreError::Compacted { requested, compacted } => {
+                write!(f, "required revision {requested} has been compacted (floor {compacted})")
+            }
+            StoreError::NotFound => f.write_str("not found"),
+            StoreError::Transient(why) => write!(f, "transient: {why}"),
+            StoreError::UncertainWrite => f.write_str("write outcome uncertain"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// Time source. Monotonic time drives every safety decision (Lease validity, write
+/// gates, timeouts); wall time is for display (`renewTime`) and may jump (NTP).
+pub trait Clock: Send + Sync {
+    /// Nanoseconds on a monotonic clock that never goes backwards.
+    fn now_monotonic_ns(&self) -> u64;
+    /// Nanoseconds since the Unix epoch; may jump forwards or backwards.
+    fn now_wall_ns(&self) -> u64;
+}
+
+/// A pull-based watch stream. Implementations are runtime-agnostic state machines.
+pub trait WatchCursor: Send {
+    /// Poll for the next event. Returns `Ready(Err(Compacted))` once the cursor has
+    /// fallen behind the compaction floor (`410 Gone`); the watcher must relist.
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>>;
+
+    /// Non-blocking pull: `Ok(None)` when caught up.
+    fn try_next(&mut self) -> Result<Option<WatchEvent>, StoreError> {
+        let mut cx = Context::from_waker(Waker::noop());
+        match self.poll_event(&mut cx) {
+            Poll::Ready(r) => r.map(Some),
+            Poll::Pending => Ok(None),
+        }
+    }
+
+    /// Future resolving to the next event.
+    fn next_event(&mut self) -> NextEvent<'_, Self>
+    where
+        Self: Sized,
+    {
+        NextEvent { cursor: self }
+    }
+}
+
+/// Future returned by [`WatchCursor::next_event`].
+#[derive(Debug)]
+pub struct NextEvent<'a, W: ?Sized> {
+    cursor: &'a mut W,
+}
+
+impl<W: WatchCursor + ?Sized> Future for NextEvent<'_, W> {
+    type Output = Result<WatchEvent, StoreError>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().cursor.poll_event(cx)
+    }
+}
+
+/// The zero-box, bytes-only storage trait (Track 01 §2.3).
+pub trait KvStore: Send + Sync + 'static {
+    /// Watch cursor type (static dispatch).
+    type Watch: WatchCursor;
+
+    /// Latest committed revision.
+    fn current_revision(&self) -> Revision;
+
+    /// Compaction floor: reads/watches at revisions below this fail with `410`.
+    fn compacted_revision(&self) -> Revision;
+
+    /// Linearizable read barrier (Raft `ReadIndex`): returns a revision at least as
+    /// new as every write acknowledged before the call.
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send;
+
+    /// Point read at `at` (or latest). Returns the entry and the read revision.
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send;
+
+    /// Atomic, revision-pinned, paginated range read of `prefix`.
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send;
+
+    /// Single-key conditional transaction.
+    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send;
+
+    /// Advance the compaction floor to `rev` (a replicated entry in the real store).
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send;
+
+    /// Watch `prefix` for events with revision `> from_rev`.
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError>;
+
+    /// `sendInitialEvents=true` WatchList: synthetic `Added` for every live key at a
+    /// consistent snapshot, one `Bookmark { initial_events_end: true }`, then live events.
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_fixed_width_roundtrip() {
+        let r = Revision::INITIAL;
+        let ascii = r.to_fixed_ascii().unwrap();
+        assert_eq!(&ascii, b"1000000000000");
+        assert_eq!(Revision::parse_fixed(&ascii).unwrap(), r);
+        assert_eq!(Revision::MAX.next(), None);
+        assert_eq!(Revision(42).to_fixed_ascii(), Err(RevisionError::OutOfRange(42)));
+        assert_eq!(Revision::parse_fixed(b"123"), Err(RevisionError::BadWidth(3)));
+        assert_eq!(r.to_string().len(), REVISION_DIGITS);
+    }
+
+    #[test]
+    fn error_http_mapping() {
+        assert_eq!(StoreError::NotFound.http_status(), 404);
+        assert_eq!(StoreError::Conflict { current: None }.http_status(), 409);
+        let gone = StoreError::Compacted { requested: Revision(1), compacted: Revision(2) };
+        assert_eq!((gone.http_status(), gone.reason()), (410, "Expired"));
+        assert!(StoreError::Transient("x").is_retryable());
+        assert!(!StoreError::UncertainWrite.is_retryable());
+    }
+}

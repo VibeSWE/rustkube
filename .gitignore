@@ -1,0 +1,31 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Secrets, keys, certificates, and cluster configs
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.age
+id_rsa*
+id_ed25519*
+.kube/
+kubeconfig
+kubeconfig*
+*.kubeconfig
+admin.conf
+super-admin.conf
+secrets/
+
+# Local tooling / OS / editors
+.claude/settings.local.json
+.idea/
+.vscode/
+.DS_Store
+*.swp

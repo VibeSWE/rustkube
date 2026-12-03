@@ -1,0 +1,59 @@
+# RustKube workspace — strict 4-tier Cargo DAG (zero `common` crate, see Track 10 §2.1).
+#
+#   Tier 0 (pure data & contracts, zero async runtime / zero I/O):
+#     crates/rk-store-api   KvStore trait, Revision, TxnRequest, WatchEvent, StoreError, Clock
+#     crates/rk-meta-soa    SymId interner, 64-byte HotMetaRow SoA table, label Bloom + selectors
+#   Test tooling (dev-only, never linked into shipped binaries):
+#     crates/rk-dst         deterministic simulation + Kubernetes compatibility property harness
+[workspace]
+resolver = "3"
+members = [
+    "crates/rk-store-api",
+    "crates/rk-meta-soa",
+    "crates/rk-dst",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Internal crates.
+rk-store-api = { path = "crates/rk-store-api" }
+rk-meta-soa = { path = "crates/rk-meta-soa" }
+# External crates — keep this list short. Every addition needs a reason.
+bytes = "1.11"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+# Track 10: futures are polled inline on 2–4 Tokio workers with 512 KiB stacks.
+large_futures = "deny"
+dbg_macro = "deny"
+todo = "deny"
+await_holding_lock = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Test-only deps (proptest, serde_derive) compile once with light optimisation so
+# property suites run fast without slowing incremental builds of our own crates.
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+# ADR-016 `.text` RSS diet.
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

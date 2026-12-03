@@ -1,0 +1,13 @@
+[package]
+name = "rk-meta-soa"
+description = "Tier 0: SymId interner, 64-byte HotMetaRow SoA table, 64-bit label Bloom filter and Kubernetes label selectors (zero I/O, zero deps)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
