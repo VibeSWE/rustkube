@@ -1083,7 +1083,7 @@
   title: Thin etcd v3 gRPC shim over KvStore (test oracle and migration tool)
   phase: 1
   track: '01'
-  status: in-progress
+  status: done
   depends_on:
   - rk-store-api
   - rk-mvcc-cacher
@@ -1103,7 +1103,10 @@
   notes: Already planned in 01-storage-and-consensus.md §2 as a differential conformance oracle and backup/migration tool; this gives it a place
     in the order. etcd Lease, Maintenance and Cluster RPCs (absent from rk-store-api) and any etcd flags the robustness harness expects are synthesised
     inside the shim.
-  owner: neon-4 (wave-2)
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit cba5120 (crates/rk-etcd-shim + atomic single-revision KvStore::batch_txn + 3 rounds Astra 6.2 & DeepSeek 1017 hardening + Tier-1 --exclude & Tier-2 CI quarantine)
+  - 'gboat verification: 152/152 tests pass across rk-etcd-shim/rk-mvcc-cacher/rk-dst/rk-store-api (incl. proptest_etcd_shim), 100% side-by-side differential parity vs stock etcd v3.7.3 & Go clientv3/etcdctl, unmodified kube-apiserver v1.37.3 E2E green (CRUD/Watch/Lease TTL/Compaction), cold Tier-1 PASS in 83s (<90s), dep-lint 12/12 OK (tonic/prost isolated to shim), perf-lint 0 errors, Rust 1.85.0 & fmt clean'
 - id: test-k8s-storage-correctness
   kind: test-gate
   title: Upstream k8s storage correctness suite (Porcupine) against RustKube storage
