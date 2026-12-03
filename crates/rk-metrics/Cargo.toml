@@ -1,0 +1,13 @@
+[package]
+name = "rk-metrics"
+description = "Tier 0: zero-dependency packed atomic counters, sparse non-cumulative histograms, and zero-alloc Prometheus /metrics encoder emitting canonical Kubernetes metric names."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
