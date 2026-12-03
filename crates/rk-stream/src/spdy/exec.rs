@@ -1,13 +1,22 @@
 //! Remotecommand (exec/attach) over SPDY/3.1: one SPDY stream per channel, identified
 //! by the `streamtype` header, bridged to a protocol-neutral [`ChannelSet`].
+//!
+//! Only `v1`–`v4.channel.k8s.io` exist over SPDY ([`StreamProtocol::SPDY_PREFERENCE`]);
+//! `v5` is WebSocket-only. The server accepts exactly the streams the request's
+//! [`StreamOptions`] enable — an unrequested or duplicate `streamtype` is reset — and
+//! data flowing the wrong way (client → server on stdout/stderr/error, server → client
+//! on stdin/resize) is discarded, never surfaced or buffered.
+
+use std::future::poll_fn;
 
 use bytes::BytesMut;
 use tokio::sync::mpsc;
 
+use super::frame::rst;
 use super::headers::Headers;
 use super::session::{Session, SpdyStream};
 use crate::channel::{
-    Channel, ChannelMsg, ChannelSet, StreamOptions, StreamProtocol, TerminalSize,
+    Channel, ChannelMsg, ChannelSet, StreamOptions, StreamProtocol, TerminalSize, status,
 };
 use crate::error::{Error, Result};
 use crate::util::{join2, until_primary};
@@ -28,6 +37,8 @@ pub struct ExecStreams {
     pub error: Option<SpdyStream>,
     /// `streamType: resize` (v3+, TTY only)
     pub resize: Option<SpdyStream>,
+    /// Negotiated protocol (`None` when assembled by hand: error payloads pass verbatim).
+    protocol: Option<StreamProtocol>,
 }
 
 impl ExecStreams {
@@ -41,21 +52,37 @@ impl ExecStreams {
         }
     }
 
+    /// Whether `channel` is part of an exchange with `opts` under `protocol`.
+    fn wanted(channel: Channel, opts: StreamOptions, protocol: StreamProtocol) -> bool {
+        opts.expects(channel) && (channel != Channel::Resize || protocol.supports_resize())
+    }
+
     fn complete(&mut self, opts: StreamOptions, protocol: StreamProtocol) -> bool {
-        Channel::ALL.into_iter().all(|ch| {
-            let wanted = opts.expects(ch) && (ch != Channel::Resize || protocol.supports_resize());
-            !wanted || self.slot(ch).is_some()
-        })
+        Channel::ALL
+            .into_iter()
+            .all(|ch| !Self::wanted(ch, opts, protocol) || self.slot(ch).is_some())
+    }
+
+    /// Negotiated protocol, when known.
+    pub fn protocol(&self) -> Option<StreamProtocol> {
+        self.protocol
     }
 
     /// Client side: create streams in client-go order (error, stdin, stdout, stderr,
-    /// resize), each awaiting its `SYN_REPLY`.
+    /// resize), each awaiting its `SYN_REPLY`. Fails with
+    /// [`Error::UnsupportedProtocol`] for `v5` (WebSocket-only).
     pub async fn open(
         session: &Session,
         opts: StreamOptions,
         protocol: StreamProtocol,
     ) -> Result<Self> {
-        let mut streams = Self::default();
+        if !protocol.supports_spdy() {
+            return Err(Error::UnsupportedProtocol);
+        }
+        let mut streams = Self {
+            protocol: Some(protocol),
+            ..Self::default()
+        };
         for ch in [
             Channel::Error,
             Channel::Stdin,
@@ -63,7 +90,7 @@ impl ExecStreams {
             Channel::Stderr,
             Channel::Resize,
         ] {
-            if opts.expects(ch) && (ch != Channel::Resize || protocol.supports_resize()) {
+            if Self::wanted(ch, opts, protocol) {
                 let headers = Headers::new().with(STREAM_TYPE_HEADER, ch.stream_type());
                 *streams.slot(ch) = Some(session.open_stream(headers, false).await?);
             }
@@ -72,25 +99,34 @@ impl ExecStreams {
     }
 
     /// Server side: accept and reply to streams until every channel `opts` requires is
-    /// present. Streams with an unknown or duplicate `streamtype` are reset.
+    /// present. Streams with an unknown, unrequested (e.g. `stdin` when `opts.stdin` is
+    /// false, `resize` without a TTY or before v3) or duplicate `streamtype` are reset
+    /// with `PROTOCOL_ERROR`. Fails with [`Error::UnsupportedProtocol`] for `v5`.
     pub async fn accept(
         session: &Session,
         opts: StreamOptions,
         protocol: StreamProtocol,
     ) -> Result<Self> {
-        let mut streams = Self::default();
+        if !protocol.supports_spdy() {
+            return Err(Error::UnsupportedProtocol);
+        }
+        let mut streams = Self {
+            protocol: Some(protocol),
+            ..Self::default()
+        };
         while !streams.complete(opts, protocol) {
             let stream = session.accept().await.ok_or(Error::ConnectionClosed)?;
             let channel = stream
                 .headers()
                 .get(STREAM_TYPE_HEADER)
-                .and_then(Channel::from_stream_type);
+                .and_then(Channel::from_stream_type)
+                .filter(|&ch| Self::wanted(ch, opts, protocol));
             match channel {
                 Some(ch) if streams.slot(ch).is_none() => {
                     stream.reply(&Headers::new(), false)?;
                     *streams.slot(ch) = Some(stream);
                 }
-                _ => stream.reset(super::frame::rst::PROTOCOL_ERROR),
+                _ => stream.reset(rst::PROTOCOL_ERROR),
             }
         }
         Ok(streams)
@@ -98,7 +134,10 @@ impl ExecStreams {
 
     /// Server-side pump: client stdin/resize → `set.tx`; `set.rx` stdout/stderr/status →
     /// client. Returns when `set.rx` ends (the backend finished), after FIN-closing every
-    /// server→client stream. A `Status` message closes the error stream after writing.
+    /// server→client stream. A `Status` message closes the error stream after writing
+    /// (for v1–v3 it is rendered as upstream's plain-text message, see
+    /// [`status::encode_for`]). Anything the client writes on stdout/stderr/error is
+    /// discarded.
     pub async fn serve(self, set: ChannelSet) -> Result<()> {
         let Self {
             stdin,
@@ -106,45 +145,62 @@ impl ExecStreams {
             stderr,
             error,
             resize,
+            protocol,
         } = self;
         let ChannelSet { tx, mut rx } = set;
+        let (stdout, stderr, error) = (stdout.as_ref(), stderr.as_ref(), error.as_ref());
         let outbound = async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    ChannelMsg::Data(Channel::Stdout, data) => {
-                        send_opt(stdout.as_ref(), &data).await?
-                    }
-                    ChannelMsg::Data(Channel::Stderr, data) => {
-                        send_opt(stderr.as_ref(), &data).await?
-                    }
-                    ChannelMsg::Status(status) => {
-                        send_opt(error.as_ref(), &status).await?;
-                        close_opt(error.as_ref());
+                    ChannelMsg::Data(Channel::Stdout, data) => send_opt(stdout, &data).await?,
+                    ChannelMsg::Data(Channel::Stderr, data) => send_opt(stderr, &data).await?,
+                    ChannelMsg::Status(payload) => {
+                        let payload = match protocol {
+                            Some(protocol) => status::encode_for(protocol, &payload),
+                            None => Some(payload),
+                        };
+                        if let Some(payload) = payload {
+                            send_opt(error, &payload).await?;
+                        }
+                        close_opt(error);
                     }
                     ChannelMsg::Close(ch) => close_opt(match ch {
-                        Channel::Stdout => stdout.as_ref(),
-                        Channel::Stderr => stderr.as_ref(),
-                        Channel::Error => error.as_ref(),
+                        Channel::Stdout => stdout,
+                        Channel::Stderr => stderr,
+                        Channel::Error => error,
                         _ => None,
                     }),
                     ChannelMsg::Data(..) | ChannelMsg::Resize(_) => {}
                 }
             }
-            for stream in [&stdout, &stderr, &error] {
-                close_opt(stream.as_ref());
+            for stream in [stdout, stderr, error] {
+                close_opt(stream);
             }
             Ok(())
         };
         let inbound = join2(
-            Box::pin(pump_data_in(stdin, Channel::Stdin, tx.clone())),
-            Box::pin(pump_resize_in(resize, tx)),
+            Box::pin(join2(
+                Box::pin(pump_data_in(stdin, Channel::Stdin, tx.clone())),
+                Box::pin(pump_resize_in(resize, tx)),
+            )),
+            Box::pin(join2(
+                Box::pin(discard_in(stdout)),
+                Box::pin(join2(
+                    Box::pin(discard_in(stderr)),
+                    Box::pin(discard_in(error)),
+                )),
+            )),
         );
         until_primary(Box::pin(outbound), inbound).await
     }
 
-    /// Client-side pump: server stdout/stderr → `Data`, error stream (read to EOF) →
-    /// one `Status`; `set.rx` stdin/close/resize → server. Returns when stdout, stderr and
-    /// error have all ended.
+    /// Client-side pump: server stdout/stderr → `Data`, error stream (read to EOF, at
+    /// most [`status::MAX_STATUS_BYTES`]) → one `Status`; `set.rx` stdin/close/resize →
+    /// server. Returns when stdout, stderr and error have all ended. Anything the server
+    /// writes on stdin/resize is discarded.
+    ///
+    /// The `Status` payload is raw: JSON for v4, plain text for v1–v3 (decode it with
+    /// [`status::parse_for`]).
     pub async fn run_client(self, set: ChannelSet) -> Result<()> {
         let Self {
             stdin,
@@ -152,6 +208,7 @@ impl ExecStreams {
             stderr,
             mut error,
             resize,
+            ..
         } = self;
         let ChannelSet { tx, mut rx } = set;
         let status_tx = tx.clone();
@@ -161,6 +218,13 @@ impl ExecStreams {
             };
             let mut buf = BytesMut::new();
             while let Some(chunk) = stream.recv().await? {
+                if buf.len() + chunk.len() > status::MAX_STATUS_BYTES {
+                    stream.reset(rst::CANCEL);
+                    return Err(Error::FrameTooLarge {
+                        len: buf.len() + chunk.len(),
+                        max: status::MAX_STATUS_BYTES,
+                    });
+                }
                 buf.extend_from_slice(&chunk);
             }
             if !buf.is_empty() {
@@ -175,26 +239,32 @@ impl ExecStreams {
             )),
             Box::pin(status),
         );
+        let (stdin, resize) = (stdin.as_ref(), resize.as_ref());
         let outbound = async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    ChannelMsg::Data(Channel::Stdin, data) => {
-                        send_opt(stdin.as_ref(), &data).await?
-                    }
-                    ChannelMsg::Close(Channel::Stdin) => close_opt(stdin.as_ref()),
+                    ChannelMsg::Data(Channel::Stdin, data) => send_opt(stdin, &data).await?,
+                    ChannelMsg::Close(Channel::Stdin) => close_opt(stdin),
                     ChannelMsg::Resize(size) => {
                         // client-go writes with json.Encoder: object + '\n'.
                         let mut json = size.to_json().to_vec();
                         json.push(b'\n');
-                        send_opt(resize.as_ref(), &json).await?;
+                        send_opt(resize, &json).await?;
                     }
                     _ => {}
                 }
             }
-            close_opt(stdin.as_ref());
+            close_opt(stdin);
             Ok(())
         };
-        until_primary(primary, Box::pin(outbound)).await
+        let secondary = join2(
+            Box::pin(outbound),
+            Box::pin(join2(
+                Box::pin(discard_in(stdin)),
+                Box::pin(discard_in(resize)),
+            )),
+        );
+        until_primary(primary, secondary).await
     }
 }
 
@@ -209,6 +279,16 @@ fn close_opt(stream: Option<&SpdyStream>) {
     if let Some(stream) = stream {
         let _ = stream.close();
     }
+}
+
+/// Read and drop whatever the peer sends on a stream that only flows the other way, so
+/// it neither surfaces nor pins receive-window memory.
+async fn discard_in(stream: Option<&SpdyStream>) -> Result<()> {
+    let Some(stream) = stream else {
+        return Ok(());
+    };
+    while poll_fn(|cx| stream.poll_recv(cx)).await?.is_some() {}
+    Ok(())
 }
 
 /// Forward a stream's chunks as `Data(channel)` and its FIN as `Close(channel)`.

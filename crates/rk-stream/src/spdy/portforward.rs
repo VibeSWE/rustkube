@@ -40,12 +40,14 @@ impl StreamKind {
     }
 }
 
-/// Headers for one port-forward stream, as kubectl sends them.
-pub fn stream_headers(kind: StreamKind, port: u16, request_id: &str) -> Headers {
-    Headers::new()
+/// Headers for one port-forward stream, as kubectl sends them. Fails if `request_id`
+/// is not a valid header value (e.g. contains NUL).
+pub fn stream_headers(kind: StreamKind, port: u16, request_id: &str) -> Result<Headers> {
+    let mut headers = Headers::new()
         .with(STREAM_TYPE_HEADER, kind.as_str())
-        .with(PORT_HEADER, &port.to_string())
-        .with(REQUEST_ID_HEADER, request_id)
+        .with(PORT_HEADER, &port.to_string());
+    headers.insert(REQUEST_ID_HEADER, request_id)?;
+    Ok(headers)
 }
 
 /// A paired (data, error) stream set for one forwarded connection.
@@ -63,13 +65,11 @@ pub struct PortForwardStreams {
 
 /// Client side: open the error stream (and half-close it, like kubectl), then the data stream.
 pub async fn open(session: &Session, port: u16, request_id: &str) -> Result<PortForwardStreams> {
-    let error = session
-        .open_stream(stream_headers(StreamKind::Error, port, request_id), false)
-        .await?;
+    let error_headers = stream_headers(StreamKind::Error, port, request_id)?;
+    let data_headers = stream_headers(StreamKind::Data, port, request_id)?;
+    let error = session.open_stream(error_headers, false).await?;
     error.close()?;
-    let data = session
-        .open_stream(stream_headers(StreamKind::Data, port, request_id), false)
-        .await?;
+    let data = session.open_stream(data_headers, false).await?;
     Ok(PortForwardStreams {
         port,
         request_id: request_id.to_owned(),

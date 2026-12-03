@@ -408,7 +408,7 @@ async fn websocket_v5_exec_end_to_end() {
         let server = tokio::spawn(serve_exec(
             b,
             Role::Server,
-            ExecCodec::new(proto),
+            ExecCodec::new(proto, Role::Server),
             server_front,
             Some(opts),
             1 << 20,
@@ -416,7 +416,7 @@ async fn websocket_v5_exec_end_to_end() {
         let client = tokio::spawn(serve_exec(
             a,
             Role::Client,
-            ExecCodec::new(proto),
+            ExecCodec::new(proto, Role::Client),
             client_front,
             None,
             1 << 20,
@@ -478,10 +478,12 @@ async fn websocket_v5_exec_end_to_end() {
                 Bytes::from_static(b"out")
             ))
         );
-        assert_eq!(
-            timeout(T, user.rx.recv()).await.unwrap(),
-            Some(ChannelMsg::Status(rk_stream::channel::status::success()))
-        );
+        // v4+ carry the JSON `Status`; v1–v3 send nothing on success (plain-text error
+        // channel, as kubelet does).
+        let expected = proto
+            .json_status()
+            .then(|| ChannelMsg::Status(rk_stream::channel::status::success()));
+        assert_eq!(timeout(T, user.rx.recv()).await.unwrap(), expected);
         drop(user);
         timeout(T, server).await.unwrap().unwrap().unwrap();
         timeout(T, client).await.unwrap().unwrap().unwrap();
@@ -562,11 +564,16 @@ fn decoders_reject_garbage_without_panicking() {
             let mut buf = BytesMut::from(&bytes[..]);
             while let Ok(Some(_)) = ws.decode(&mut buf) {}
         }
-        for proto in StreamProtocol::PREFERENCE {
-            let _ = ExecCodec::new(proto).decode(Bytes::from(bytes.clone()));
+        for proto in StreamProtocol::WEBSOCKET_PREFERENCE {
+            for role in [Role::Client, Role::Server] {
+                let _ = ExecCodec::new(proto, role).decode(Bytes::from(bytes.clone()));
+            }
         }
-        let _ = rk_stream::ws::PortForwardCodec::new(Role::Client, vec![80, 443])
-            .decode(Bytes::from(bytes.clone()));
+        for role in [Role::Client, Role::Server] {
+            let _ = rk_stream::ws::PortForwardCodec::new(role, vec![80, 443])
+                .unwrap()
+                .decode(Bytes::from(bytes.clone()));
+        }
         let _ = TerminalSize::decode_stream(&bytes);
         let _ = rk_stream::channel::status::parse(&bytes);
     }

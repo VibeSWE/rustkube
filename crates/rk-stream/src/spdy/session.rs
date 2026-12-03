@@ -8,16 +8,36 @@
 //!
 //! * **Read side.** At most one frame (≤ [`SessionConfig::max_frame_size`]) is buffered
 //!   by the reader. Each stream buffers at most its receive window
-//!   ([`SessionConfig::initial_window_size`]). We grant window (`WINDOW_UPDATE`) only as the
+//!   ([`SessionConfig::initial_window_size`]), and all streams together at most
+//!   [`SessionConfig::max_recv_buffer`]. We grant window (`WINDOW_UPDATE`) only as the
 //!   application consumes, so a flow-control-respecting peer can never overrun the buffer.
 //!   A peer that ignores windows — Go `moby/spdystream`, i.e. every `kubectl`/kubelet,
 //!   implements no flow control — is throttled by *TCP backpressure*: the reader stops
 //!   reading the socket until the slow stream drains (or, with
 //!   [`SessionConfig::strict_recv_window`], the stream is reset with
-//!   `FLOW_CONTROL_ERROR`). Either way the heap never grows with a slow reader.
+//!   `FLOW_CONTROL_ERROR` and a session-window overrun ends the session with
+//!   `GOAWAY(PROTOCOL_ERROR)`). Either way the heap never grows with a slow reader:
+//!   without strict mode an *empty* stream may accept one frame larger than its window
+//!   (spdystream frames are not window-sized), but only while the connection-wide buffer
+//!   is empty too, so the total stays below `max_recv_buffer + max_frame_size`.
+//! * **Header blocks.** Decompressed blocks are capped ([`SessionConfig::max_header_block`]);
+//!   trailing `HEADERS` frames are capped per stream ([`MAX_TRAILING_HEADER_FRAMES`],
+//!   [`MAX_TRAILING_HEADER_BYTES`]) and the stream is reset with `FRAME_TOO_LARGE` beyond.
 //! * **Write side.** Senders encode straight into one shared output buffer; `DATA` writers
 //!   park once it holds [`SessionConfig::write_buffer`] bytes, and the reader parks before
 //!   generating control replies (PING echoes, `RST_STREAM`) past twice that.
+//!
+//! # Lifecycle
+//!
+//! [`Session::close`] (or dropping every handle) sends `GOAWAY`, flushes and half-closes
+//! the transport; from then on every write fails with [`Error::ConnectionClosed`] instead
+//! of being queued behind a writer that will never run again. Dropping the [`Connection`]
+//! — even one that was never polled — terminates the session and wakes every parked
+//! handle. A peer `GOAWAY` fails every local stream the peer did not process
+//! (`id > last_good_stream_id`) with [`Error::GoneAway`]; streams at or below it drain.
+//!
+//! Wakers are collected while the session mutex is held and only invoked after it is
+//! released, so a woken task never immediately contends on the lock it was woken from.
 //!
 //! # Send-side flow control and `spdystream`
 //!
@@ -25,10 +45,14 @@
 //! against it would stall after 64 KiB. [`SendFlowControl::Auto`] (the default) therefore
 //! enforces windows only once the peer has proven it implements flow control by sending a
 //! `SETTINGS` or `WINDOW_UPDATE` frame — which every `rk-stream` peer does on connect.
-//! Window accounting always runs, so a later switch to enforcement stays exact.
+//! Window accounting always runs, so a later switch to enforcement stays exact. A
+//! `WINDOW_UPDATE` that would push a window past 2³¹−1 (SPDY/3.1 §2.6.8) resets the
+//! stream with `FLOW_CONTROL_ERROR` (or, for the session window, ends the session with
+//! `GOAWAY(PROTOCOL_ERROR)`).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
+use std::ops::{Deref, DerefMut};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -41,6 +65,15 @@ use super::frame::{
 };
 use super::headers::{HeaderDecoder, HeaderEncoder, Headers};
 use crate::error::{Error, Result};
+
+/// Largest SPDY/3.1 flow-control window (2³¹ − 1).
+const MAX_WINDOW: i64 = 0x7FFF_FFFF;
+
+/// Trailing `HEADERS` frames accepted per stream; one more resets it (`FRAME_TOO_LARGE`).
+pub const MAX_TRAILING_HEADER_FRAMES: u8 = 4;
+
+/// Decoded bytes (names + values) accepted across a stream's trailing `HEADERS` frames.
+pub const MAX_TRAILING_HEADER_BYTES: usize = 8 * 1024;
 
 /// Which end of the connection this session is. Clients use odd stream and ping ids,
 /// servers even ones.
@@ -79,6 +112,10 @@ pub enum SendFlowControl {
 }
 
 /// Session tuning knobs. The defaults suit kubectl exec / port-forward traffic.
+///
+/// Out-of-range values are clamped by [`Session::new`]: windows to `1..=2³¹−1` (the
+/// session window to at least the SPDY/3.1 default of 64 KiB, which cannot be shrunk),
+/// and every size or capacity to at least 1.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     /// Receive window granted to every stream, and the per-stream buffer bound.
@@ -93,12 +130,16 @@ pub struct SessionConfig {
     pub max_header_block: usize,
     /// Live streams (both directions) before new peer streams are refused.
     pub max_concurrent_streams: usize,
+    /// Received-but-unread bytes buffered across *all* streams before the reader stops
+    /// reading the transport.
+    pub max_recv_buffer: usize,
     /// Output buffer high-water mark at which `DATA` writers park.
     pub write_buffer: usize,
     /// Send-side flow-control policy.
     pub send_flow_control: SendFlowControl,
-    /// Reset (`FLOW_CONTROL_ERROR`) streams whose peer overruns the receive window instead
-    /// of applying TCP backpressure. Leave off when talking to `spdystream`.
+    /// Enforce SPDY/3.1 receive windows exactly: a stream whose peer overruns its window
+    /// is reset (`FLOW_CONTROL_ERROR`) and a session-window overrun ends the session,
+    /// instead of applying TCP backpressure. Leave off when talking to `spdystream`.
     pub strict_recv_window: bool,
 }
 
@@ -111,10 +152,25 @@ impl Default for SessionConfig {
             max_frame_size: 1 << 20,
             max_header_block: 64 * 1024,
             max_concurrent_streams: 256,
+            max_recv_buffer: 2 << 20,
             write_buffer: 64 * 1024,
             send_flow_control: SendFlowControl::Auto,
             strict_recv_window: false,
         }
+    }
+}
+
+impl SessionConfig {
+    fn normalized(mut self) -> Self {
+        let max_window = MAX_WINDOW as u32;
+        self.initial_window_size = self.initial_window_size.clamp(1, max_window);
+        self.session_window_size = self.session_window_size.clamp(DEFAULT_WINDOW, max_window);
+        self.max_send_frame = self.max_send_frame.clamp(1, frame::MAX_FRAME_LEN);
+        self.max_frame_size = self.max_frame_size.clamp(1, frame::MAX_FRAME_LEN);
+        self.max_header_block = self.max_header_block.max(1);
+        self.max_recv_buffer = self.max_recv_buffer.max(1);
+        self.write_buffer = self.write_buffer.max(1);
+        self
     }
 }
 
@@ -135,6 +191,8 @@ struct Slot {
     syn_headers: Option<Headers>,
     reply: Reply,
     extra_headers: Headers,
+    extra_header_frames: u8,
+    extra_headers_bytes: usize,
     recv: VecDeque<Bytes>,
     recv_bytes: usize,
     recv_fin: bool,
@@ -144,6 +202,8 @@ struct Slot {
     local_fin: bool,
     send_waker: Option<Waker>,
     reset: Option<u32>,
+    /// Locally opened stream the peer's `GOAWAY` declared unprocessed.
+    refused_by_goaway: bool,
 }
 
 impl Slot {
@@ -152,6 +212,8 @@ impl Slot {
             syn_headers: None,
             reply,
             extra_headers: Headers::new(),
+            extra_header_frames: 0,
+            extra_headers_bytes: 0,
             recv: VecDeque::new(),
             recv_bytes: 0,
             recv_fin: false,
@@ -161,19 +223,21 @@ impl Slot {
             local_fin: false,
             send_waker: None,
             reset: None,
+            refused_by_goaway: false,
         }
     }
 
-    fn wake_all(&mut self) {
-        for waker in [self.recv_waker.take(), self.send_waker.take()]
-            .into_iter()
-            .flatten()
-        {
-            waker.wake();
+    /// Queue every task parked on this stream for waking (after the lock is released).
+    fn wake_all(&mut self, wakes: &mut Vec<Waker>) {
+        wakes.extend(self.recv_waker.take());
+        wakes.extend(self.send_waker.take());
+        if let Reply::Awaiting(waker) = &mut self.reply {
+            wakes.extend(waker.take());
         }
-        if let Reply::Awaiting(Some(waker)) = &mut self.reply {
-            waker.wake_by_ref();
-        }
+    }
+
+    fn wake_recv(&mut self, wakes: &mut Vec<Waker>) {
+        wakes.extend(self.recv_waker.take());
     }
 }
 
@@ -202,6 +266,10 @@ struct Inner {
     peer_initial_window: i64,
     session_send_window: i64,
     session_recv_unacked: u32,
+    /// Bytes received on the session minus bytes granted back via session `WINDOW_UPDATE`.
+    session_recv_outstanding: u64,
+    /// Received-but-unread bytes across all streams.
+    recv_buffered: usize,
     pings: HashMap<u32, Ping>,
     goaway_sent: bool,
     goaway_received: bool,
@@ -209,6 +277,8 @@ struct Inner {
     writer_done: bool,
     closed: Option<Error>,
     handles: usize,
+    /// Wakers to invoke once the lock is released (see `Guard`).
+    wakes: Vec<Waker>,
 }
 
 impl Inner {
@@ -220,19 +290,31 @@ impl Inner {
         }
     }
 
+    /// Whether anything appended to `out` can still reach the transport.
+    fn can_emit(&self) -> bool {
+        self.closed.is_none() && !self.writer_done
+    }
+
     fn wake_writer(&mut self) {
-        if let Some(waker) = self.writer_waker.take() {
-            waker.wake();
-        }
+        self.wakes.extend(self.writer_waker.take());
     }
 
     fn wake_reader(&mut self) {
-        if let Some(waker) = self.reader_waker.take() {
-            waker.wake();
+        self.wakes.extend(self.reader_waker.take());
+    }
+
+    /// Wake tasks parked on output-buffer space or send windows.
+    fn wake_senders(&mut self) {
+        self.wakes.append(&mut self.out_waiters);
+        for slot in self.streams.values_mut() {
+            self.wakes.extend(slot.send_waker.take());
         }
     }
 
     fn encode_headers_frame(&mut self, kind: u16, flags: u8, stream_id: u32, headers: &Headers) {
+        if !self.can_emit() {
+            return;
+        }
         let mut block = BytesMut::new();
         self.encoder.encode(headers, &mut block);
         if kind == frame::kind::SYN_STREAM {
@@ -244,23 +326,40 @@ impl Inner {
     }
 
     fn send_rst(&mut self, stream_id: u32, status: u32) {
-        frame::encode_rst_stream(&mut self.out, stream_id, status);
-        self.wake_writer();
+        if self.can_emit() {
+            frame::encode_rst_stream(&mut self.out, stream_id, status);
+            self.wake_writer();
+        }
+    }
+
+    /// Reset a stream locally and tell the peer.
+    fn reset_stream(&mut self, stream_id: u32, status: u32) {
+        let Some(slot) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if slot.reset.is_some() {
+            return;
+        }
+        slot.reset = Some(status);
+        slot.wake_all(&mut self.wakes);
+        self.send_rst(stream_id, status);
     }
 
     fn send_goaway(&mut self, status: u32) {
-        if !self.goaway_sent && self.closed.is_none() {
+        if !self.goaway_sent && self.can_emit() {
             self.goaway_sent = true;
             frame::encode_goaway(&mut self.out, self.last_peer_stream_id, status);
             self.wake_writer();
         }
     }
 
-    /// Graceful local shutdown: `GOAWAY`, flush, half-close the transport.
+    /// Graceful local shutdown: `GOAWAY`, flush, half-close the transport. Writes are
+    /// refused from here on.
     fn close(&mut self) {
         self.send_goaway(goaway::OK);
         self.shutdown = true;
         self.wake_writer();
+        self.wake_senders();
     }
 
     /// Terminal failure: every parked task observes `err`.
@@ -270,18 +369,14 @@ impl Inner {
         }
         self.wake_writer();
         self.wake_reader();
-        if let Some(waker) = self.accept_waker.take() {
-            waker.wake();
-        }
-        for waker in self.out_waiters.drain(..) {
-            waker.wake();
-        }
+        self.wakes.extend(self.accept_waker.take());
+        self.wakes.append(&mut self.out_waiters);
         for slot in self.streams.values_mut() {
-            slot.wake_all();
+            slot.wake_all(&mut self.wakes);
         }
         for ping in self.pings.values_mut() {
-            if let Ping::Waiting(Some(waker)) = ping {
-                waker.wake_by_ref();
+            if let Ping::Waiting(waker) = ping {
+                self.wakes.extend(waker.take());
             }
         }
     }
@@ -293,11 +388,24 @@ impl Inner {
         }
     }
 
-    /// Credit `len` consumed bytes to the session receive window.
+    /// Like [`Inner::check_open`], but also fails once the local side has shut down its
+    /// transport (or is about to): nothing written now could ever be sent.
+    fn check_writable(&self) -> Result<()> {
+        self.check_open()?;
+        if self.shutdown || self.writer_done {
+            return Err(Error::ConnectionClosed);
+        }
+        Ok(())
+    }
+
+    /// Credit `len` consumed (or discarded) bytes to the session receive window.
     fn credit_session(&mut self, len: usize) {
         self.session_recv_unacked = self.session_recv_unacked.saturating_add(len as u32);
-        if self.session_recv_unacked >= self.cfg.session_window_size / 2 && self.closed.is_none() {
+        if self.session_recv_unacked >= self.cfg.session_window_size / 2 && self.can_emit() {
             frame::encode_window_update(&mut self.out, 0, self.session_recv_unacked);
+            self.session_recv_outstanding = self
+                .session_recv_outstanding
+                .saturating_sub(u64::from(self.session_recv_unacked));
             self.session_recv_unacked = 0;
             self.wake_writer();
         }
@@ -321,12 +429,49 @@ struct Shared {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Guard<'_> {
+        Guard(Some(
+            self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+        ))
     }
 }
 
-/// Data that could not be buffered yet because the target stream is full.
+/// Lock guard that wakes the tasks queued in [`Inner::wakes`] *after* unlocking.
+struct Guard<'a>(Option<MutexGuard<'a, Inner>>);
+
+impl Deref for Guard<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        match &self.0 {
+            Some(guard) => guard,
+            None => unreachable!("guard is only emptied in Drop"),
+        }
+    }
+}
+
+impl DerefMut for Guard<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        match &mut self.0 {
+            Some(guard) => guard,
+            None => unreachable!("guard is only emptied in Drop"),
+        }
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut guard) = self.0.take() {
+            let wakes = core::mem::take(&mut guard.wakes);
+            drop(guard);
+            for waker in wakes {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// Data that could not be buffered yet because the target stream (or the connection's
+/// aggregate receive buffer) is full.
 struct PendingData {
     stream_id: u32,
     data: Bytes,
@@ -355,11 +500,14 @@ impl Drop for Session {
 }
 
 /// The future that drives a session's transport. It resolves when both directions of
-/// the transport are finished, or with the first fatal error. Dropping it aborts the
-/// session.
+/// the transport are finished, or with the first fatal error. Dropping it — polled or
+/// not — aborts the session and wakes every handle parked on it.
 #[must_use = "the connection future must be polled (e.g. spawned) for the session to make progress"]
 pub struct Connection {
+    // Field order matters: the transport (inside `fut`) is dropped before `guard` fails
+    // the session.
     fut: Pin<Box<dyn Future<Output = Result<()>> + Send>>,
+    guard: CloseGuard,
 }
 
 impl core::fmt::Debug for Connection {
@@ -371,7 +519,9 @@ impl core::fmt::Debug for Connection {
 impl Future for Connection {
     type Output = Result<()>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.fut.as_mut().poll(cx)
+        let res = std::task::ready!(self.fut.as_mut().poll(cx));
+        self.guard.close();
+        Poll::Ready(res)
     }
 }
 
@@ -381,6 +531,7 @@ impl Session {
     where
         T: AsyncRead + AsyncWrite + Send + 'static,
     {
+        let cfg = cfg.normalized();
         let mut out = BytesMut::with_capacity(4096);
         // Advertise our stream window (also signals that we implement flow control) and
         // raise the SPDY/3.1 session window from its fixed 64 KiB default.
@@ -413,6 +564,8 @@ impl Session {
             peer_initial_window: i64::from(DEFAULT_WINDOW),
             session_send_window: i64::from(DEFAULT_WINDOW),
             session_recv_unacked: 0,
+            session_recv_outstanding: 0,
+            recv_buffered: 0,
             pings: HashMap::new(),
             goaway_sent: false,
             goaway_received: false,
@@ -420,14 +573,18 @@ impl Session {
             writer_done: false,
             closed: None,
             handles: 1,
+            wakes: Vec::new(),
             cfg,
         };
         let shared = Arc::new(Shared {
             inner: Mutex::new(inner),
         });
         let (rd, wr) = tokio::io::split(io);
+        // The guard exists from the start, so dropping a never-polled `Connection` still
+        // closes the session.
+        let guard = CloseGuard(shared.clone());
         let fut = Box::pin(drive(shared.clone(), rd, wr));
-        (Self { shared }, Connection { fut })
+        (Self { shared }, Connection { fut, guard })
     }
 
     /// Which end this session is.
@@ -437,13 +594,16 @@ impl Session {
 
     /// Open a stream with `headers` and wait for the peer's `SYN_REPLY` (as client-go's
     /// `CreateStream` + `WaitTimeout` do). With `fin`, the local half is closed at once.
+    ///
+    /// Fails with [`Error::GoneAway`] if the peer sent (or sends while we wait) a
+    /// `GOAWAY` whose `last_good_stream_id` excludes this stream.
     pub async fn open_stream(&self, headers: Headers, fin: bool) -> Result<SpdyStream> {
         let stream_id = {
             let mut inner = self.shared.lock();
             if inner.goaway_received || inner.goaway_sent {
                 return Err(Error::GoneAway);
             }
-            inner.check_open()?;
+            inner.check_writable()?;
             let stream_id = inner.next_stream_id;
             if stream_id > frame::MAX_STREAM_ID {
                 return Err(Error::Protocol("stream ids exhausted"));
@@ -469,14 +629,17 @@ impl Session {
             let Some(slot) = inner.streams.get_mut(&stream_id) else {
                 return Poll::Ready(Err(Error::ConnectionClosed));
             };
-            if let Some(status) = slot.reset {
-                return Poll::Ready(Err(Error::StreamReset(status)));
+            if slot.refused_by_goaway {
+                return Poll::Ready(Err(Error::GoneAway));
             }
             match &mut slot.reply {
+                // Opened. A reset that raced in after the reply surfaces on first use,
+                // after any data the peer sent before it.
                 Reply::Received(headers) => Poll::Ready(Ok(headers.clone())),
-                Reply::Awaiting(waker) => match closed {
-                    Some(err) => Poll::Ready(Err(err)),
-                    None => {
+                Reply::Awaiting(waker) => match (slot.reset, closed) {
+                    (Some(status), _) => Poll::Ready(Err(Error::StreamReset(status))),
+                    (None, Some(err)) => Poll::Ready(Err(err)),
+                    (None, None) => {
                         *waker = Some(cx.waker().clone());
                         Poll::Pending
                     }
@@ -521,7 +684,7 @@ impl Session {
     pub async fn ping(&self) -> Result<()> {
         let id = {
             let mut inner = self.shared.lock();
-            inner.check_open()?;
+            inner.check_writable()?;
             let id = inner.next_ping_id;
             inner.next_ping_id = if id > 0x7FFF_FFFD {
                 inner.role.first_stream_id()
@@ -553,7 +716,8 @@ impl Session {
     }
 
     /// Gracefully close: send `GOAWAY`, flush, and half-close the transport. Streams
-    /// already open keep receiving until the peer closes.
+    /// already open keep receiving until the peer closes; further writes fail with
+    /// [`Error::ConnectionClosed`].
     pub fn close(&self) {
         self.shared.lock().close();
     }
@@ -566,6 +730,12 @@ impl Session {
     /// `true` once the connection has terminated.
     pub fn is_closed(&self) -> bool {
         self.shared.lock().closed.is_some()
+    }
+
+    /// Received-but-unread bytes buffered across all streams (bounded by
+    /// `max(max_recv_buffer, max_frame_size)`).
+    pub fn buffered_bytes(&self) -> usize {
+        self.shared.lock().recv_buffered
     }
 }
 
@@ -614,9 +784,10 @@ impl SpdyStream {
     }
 
     fn with_slot<R>(&self, f: impl FnOnce(&mut Inner, &mut Slot) -> Result<R>) -> Result<R> {
-        let mut inner = self.shared.lock();
+        let mut guard = self.shared.lock();
+        let inner = &mut *guard;
         let mut slot = inner.streams.remove(&self.id).ok_or(Error::StreamClosed)?;
-        let result = f(&mut inner, &mut slot);
+        let result = f(inner, &mut slot);
         inner.streams.insert(self.id, slot);
         result
     }
@@ -624,7 +795,7 @@ impl SpdyStream {
     /// Reply to an accepted stream (`SYN_REPLY`). With `fin`, the local half closes too.
     pub fn reply(&self, headers: &Headers, fin: bool) -> Result<()> {
         self.with_slot(|inner, slot| {
-            inner.check_open()?;
+            inner.check_writable()?;
             if let Some(status) = slot.reset {
                 return Err(Error::StreamReset(status));
             }
@@ -646,7 +817,10 @@ impl SpdyStream {
     /// Send a `HEADERS` frame.
     pub fn send_headers(&self, headers: &Headers, fin: bool) -> Result<()> {
         self.with_slot(|inner, slot| {
-            inner.check_open()?;
+            inner.check_writable()?;
+            if let Some(status) = slot.reset {
+                return Err(Error::StreamReset(status));
+            }
             if slot.local_fin {
                 return Err(Error::StreamClosed);
             }
@@ -672,9 +846,9 @@ impl SpdyStream {
 
     /// Poll form of [`SpdyStream::recv`] (ignores bytes buffered by `AsyncRead`).
     pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>>> {
-        let mut inner = self.shared.lock();
+        let mut guard = self.shared.lock();
+        let inner = &mut *guard;
         let window = inner.cfg.initial_window_size;
-        let closed = inner.closed.clone();
         let Some(slot) = inner.streams.get_mut(&self.id) else {
             return Poll::Ready(Err(Error::StreamClosed));
         };
@@ -688,9 +862,12 @@ impl SpdyStream {
                     update = Some(core::mem::take(&mut slot.recv_unacked));
                 }
             }
-            if let (Some(delta), None) = (update, &closed) {
-                frame::encode_window_update(&mut inner.out, self.id, delta);
-                inner.wake_writer();
+            inner.recv_buffered -= len;
+            if let Some(delta) = update {
+                if inner.can_emit() {
+                    frame::encode_window_update(&mut inner.out, self.id, delta);
+                    inner.wake_writer();
+                }
             }
             inner.credit_session(len);
             inner.wake_reader();
@@ -702,8 +879,8 @@ impl SpdyStream {
         if let Some(status) = slot.reset {
             return Poll::Ready(Err(Error::StreamReset(status)));
         }
-        if let Some(err) = closed {
-            return Poll::Ready(Err(err));
+        if let Some(err) = &inner.closed {
+            return Poll::Ready(Err(err.clone()));
         }
         slot.recv_waker = Some(cx.waker().clone());
         Poll::Pending
@@ -719,9 +896,13 @@ impl SpdyStream {
     }
 
     /// Encode a prefix of `data` as one `DATA` frame; returns how many bytes were taken.
+    ///
+    /// Fails with [`Error::ConnectionClosed`] once the session is closing or its writer
+    /// has shut the transport down: bytes are never queued where nothing will send them.
     pub fn poll_send(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<Result<usize>> {
-        let mut inner = self.shared.lock();
-        if let Err(err) = inner.check_open() {
+        let mut guard = self.shared.lock();
+        let inner = &mut *guard;
+        if let Err(err) = inner.check_writable() {
             return Poll::Ready(Err(err));
         }
         if inner.out.len() >= inner.cfg.write_buffer {
@@ -755,7 +936,7 @@ impl SpdyStream {
                 }
                 n = n.min(window as usize);
             }
-            ensure_replied(&mut inner, &mut slot, self.id);
+            ensure_replied(inner, &mut slot, self.id);
             frame::encode_data(&mut inner.out, self.id, 0, &data[..n]);
             slot.send_window -= n as i64;
             inner.session_send_window -= n as i64;
@@ -772,7 +953,7 @@ impl SpdyStream {
             if slot.local_fin || slot.reset.is_some() {
                 return Ok(());
             }
-            inner.check_open()?;
+            inner.check_writable()?;
             slot.local_fin = true;
             if matches!(slot.reply, Reply::Pending) {
                 slot.reply = Reply::Sent;
@@ -787,16 +968,7 @@ impl SpdyStream {
 
     /// Abort the stream with `RST_STREAM(status)` (see [`frame::rst`]).
     pub fn reset(&self, status: u32) {
-        let _ = self.with_slot(|inner, slot| {
-            if slot.reset.is_none() {
-                slot.reset = Some(status);
-                if inner.closed.is_none() {
-                    inner.send_rst(self.id, status);
-                }
-                slot.wake_all();
-            }
-            Ok(())
-        });
+        self.shared.lock().reset_stream(self.id, status);
     }
 
     /// Bytes received and buffered but not yet read by the application. Bounded by
@@ -825,10 +997,11 @@ impl Drop for SpdyStream {
         let mut inner = self.shared.lock();
         if let Some(slot) = inner.streams.remove(&self.id) {
             let done = (slot.local_fin && slot.recv_fin) || slot.reset.is_some();
-            if !done && inner.closed.is_none() {
+            if !done {
                 inner.send_rst(self.id, rst::CANCEL);
             }
             let buffered = slot.recv_bytes;
+            inner.recv_buffered -= buffered;
             inner.credit_session(buffered);
             inner.wake_reader();
         }
@@ -878,11 +1051,19 @@ impl AsyncWrite for SpdyStream {
 // Transport driver
 // ---------------------------------------------------------------------------------------
 
+/// Fails the session (waking every parked handle) when the [`Connection`] completes or
+/// is dropped, whether or not it was ever polled.
 struct CloseGuard(Arc<Shared>);
+
+impl CloseGuard {
+    fn close(&self) {
+        self.0.lock().fail(Error::ConnectionClosed);
+    }
+}
 
 impl Drop for CloseGuard {
     fn drop(&mut self) {
-        self.0.lock().fail(Error::ConnectionClosed);
+        self.close();
     }
 }
 
@@ -891,7 +1072,6 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let _guard = CloseGuard(shared.clone());
     let mut reader = pin!(read_loop(shared.clone(), rd));
     let mut writer = pin!(write_loop(shared.clone(), wr));
     let (mut reader_done, mut writer_done) = (false, false);
@@ -948,6 +1128,10 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut wr: W) -> Re
                 return Poll::Ready(Some(inner.out.split()));
             }
             if inner.shutdown || inner.closed.is_some() {
+                // From here on nothing drains `out`: refuse further writes and wake every
+                // parked writer so it observes the error instead of hanging.
+                inner.writer_done = true;
+                inner.wake_senders();
                 return Poll::Ready(None);
             }
             inner.writer_waker = Some(cx.waker().clone());
@@ -955,17 +1139,15 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut wr: W) -> Re
         })
         .await;
         let Some(chunk) = chunk else {
-            shared.lock().writer_done = true;
             let _ = wr.shutdown().await;
             return Ok(());
         };
         wr.write_all(&chunk).await?;
         wr.flush().await?;
         drop(chunk);
-        let mut inner = shared.lock();
-        for waker in inner.out_waiters.drain(..) {
-            waker.wake();
-        }
+        let mut guard = shared.lock();
+        let inner = &mut *guard;
+        inner.wakes.append(&mut inner.out_waiters);
         inner.wake_reader();
     }
 }
@@ -1015,28 +1197,46 @@ async fn read_loop<R: AsyncRead + Unpin>(shared: Arc<Shared>, mut rd: R) -> Resu
     }
 }
 
+/// Buffer `pending` on its stream if both the stream and the connection-wide receive
+/// buffer have room. Returns `false` (leaving `pending` intact) when the reader must wait.
+fn try_buffer(inner: &mut Inner, pending: &mut PendingData) -> bool {
+    let window = inner.cfg.initial_window_size as usize;
+    let strict = inner.cfg.strict_recv_window;
+    let cap = inner.cfg.max_recv_buffer;
+    let len = pending.data.len();
+    let conn_buffered = inner.recv_buffered;
+    let Some(slot) = inner.streams.get_mut(&pending.stream_id) else {
+        inner.credit_session(len);
+        return true;
+    };
+    if slot.reset.is_some() {
+        inner.credit_session(len);
+        return true;
+    }
+    if len > 0 {
+        // Without strict windows an *empty* stream may take one oversized frame (peers
+        // without flow control do not size frames to our window) — but only while the
+        // whole connection's buffer is empty as well, bounding the total.
+        let stream_fits = slot.recv_bytes + len <= window || (!strict && slot.recv_bytes == 0);
+        let conn_fits = conn_buffered + len <= cap || conn_buffered == 0;
+        if !(stream_fits && conn_fits) {
+            return false;
+        }
+        slot.recv_bytes += len;
+        slot.recv.push_back(core::mem::take(&mut pending.data));
+        inner.recv_buffered += len;
+    }
+    slot.recv_fin |= pending.fin;
+    slot.wake_recv(&mut inner.wakes);
+    true
+}
+
 fn poll_deliver(shared: &Shared, cx: &mut Context<'_>, pending: &mut PendingData) -> Poll<()> {
     let mut inner = shared.lock();
     if inner.closed.is_some() {
         return Poll::Ready(());
     }
-    let window = inner.cfg.initial_window_size as usize;
-    let len = pending.data.len();
-    let Some(slot) = inner.streams.get_mut(&pending.stream_id) else {
-        inner.credit_session(len);
-        return Poll::Ready(());
-    };
-    if slot.reset.is_some() {
-        inner.credit_session(len);
-        return Poll::Ready(());
-    }
-    if slot.recv_bytes == 0 || slot.recv_bytes + len <= window {
-        slot.recv_bytes += len;
-        slot.recv.push_back(core::mem::take(&mut pending.data));
-        slot.recv_fin |= pending.fin;
-        if let Some(waker) = slot.recv_waker.take() {
-            waker.wake();
-        }
+    if try_buffer(&mut inner, pending) {
         return Poll::Ready(());
     }
     inner.reader_waker = Some(cx.waker().clone());
@@ -1054,10 +1254,15 @@ fn handle_frame(
             stream_id,
             data,
         } => {
-            let mut inner = shared.lock();
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
             let len = data.len();
             let strict = inner.cfg.strict_recv_window;
             let window = inner.cfg.initial_window_size as usize;
+            inner.session_recv_outstanding += len as u64;
+            if strict && inner.session_recv_outstanding > u64::from(inner.cfg.session_window_size) {
+                return Err(Error::Protocol("peer overran the session receive window"));
+            }
             let Some(slot) = inner.streams.get_mut(&stream_id) else {
                 let never_opened = if inner.is_peer_id(stream_id) {
                     stream_id > inner.last_peer_stream_id
@@ -1074,30 +1279,24 @@ fn handle_frame(
                 inner.credit_session(len);
                 return Ok(None);
             }
-            let fin = flags & FLAG_FIN != 0;
-            if len == 0 || slot.recv_bytes == 0 || slot.recv_bytes + len <= window {
-                if len > 0 {
-                    slot.recv_bytes += len;
-                    slot.recv.push_back(data);
-                }
-                slot.recv_fin |= fin;
-                if let Some(waker) = slot.recv_waker.take() {
-                    waker.wake();
-                }
-                return Ok(None);
-            }
-            if strict {
-                slot.reset = Some(rst::FLOW_CONTROL_ERROR);
-                slot.wake_all();
-                inner.send_rst(stream_id, rst::FLOW_CONTROL_ERROR);
+            // SPDY/3.1 §2.6.8: what the peer may have in flight is our window minus the
+            // bytes it sent that we have not granted back yet — buffered *and* consumed
+            // but still unacknowledged. No exemption for an empty buffer.
+            if strict && slot.recv_bytes + slot.recv_unacked as usize + len > window {
+                inner.reset_stream(stream_id, rst::FLOW_CONTROL_ERROR);
                 inner.credit_session(len);
                 return Ok(None);
             }
-            Ok(Some(PendingData {
+            let mut pending = PendingData {
                 stream_id,
                 data,
-                fin,
-            }))
+                fin: flags & FLAG_FIN != 0,
+            };
+            if try_buffer(inner, &mut pending) {
+                Ok(None)
+            } else {
+                Ok(Some(pending))
+            }
         }
         Frame::SynStream {
             flags,
@@ -1107,7 +1306,8 @@ fn handle_frame(
         } => {
             // Always inflate: the zlib context spans every header block on the connection.
             let headers = decoder.decode(&header_block)?;
-            let mut inner = shared.lock();
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
             if !inner.is_peer_id(stream_id) || stream_id <= inner.last_peer_stream_id {
                 inner.send_rst(stream_id, rst::PROTOCOL_ERROR);
                 return Ok(None);
@@ -1123,9 +1323,7 @@ fn handle_frame(
             slot.local_fin = flags & FLAG_UNIDIRECTIONAL != 0;
             inner.streams.insert(stream_id, slot);
             inner.accept_queue.push_back(stream_id);
-            if let Some(waker) = inner.accept_waker.take() {
-                waker.wake();
-            }
+            inner.wakes.extend(inner.accept_waker.take());
             Ok(None)
         }
         Frame::SynReply {
@@ -1134,18 +1332,17 @@ fn handle_frame(
             header_block,
         } => {
             let headers = decoder.decode(&header_block)?;
-            let mut inner = shared.lock();
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
             let Some(slot) = inner.streams.get_mut(&stream_id) else {
                 return Ok(None);
             };
             if let Reply::Awaiting(waker) = &mut slot.reply {
-                if let Some(waker) = waker.take() {
-                    waker.wake();
-                }
+                inner.wakes.extend(waker.take());
                 slot.reply = Reply::Received(headers);
                 if flags & FLAG_FIN != 0 {
                     slot.recv_fin = true;
-                    slot.wake_all();
+                    slot.wake_all(&mut inner.wakes);
                 }
             }
             Ok(None)
@@ -1155,85 +1352,133 @@ fn handle_frame(
             stream_id,
             header_block,
         } => {
+            // Inflate before any cap check so the connection's zlib context stays in sync.
             let headers = decoder.decode(&header_block)?;
-            let mut inner = shared.lock();
-            if let Some(slot) = inner.streams.get_mut(&stream_id) {
-                for (name, value) in headers.iter() {
-                    slot.extra_headers.insert(name, value);
-                }
-                if flags & FLAG_FIN != 0 {
-                    slot.recv_fin = true;
-                    slot.wake_all();
-                }
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
+            let Some(slot) = inner.streams.get_mut(&stream_id) else {
+                return Ok(None);
+            };
+            if slot.reset.is_some() {
+                return Ok(None);
+            }
+            slot.extra_header_frames = slot.extra_header_frames.saturating_add(1);
+            slot.extra_headers_bytes = slot
+                .extra_headers_bytes
+                .saturating_add(headers.encoded_len());
+            let merged = slot.extra_header_frames <= MAX_TRAILING_HEADER_FRAMES
+                && slot.extra_headers_bytes <= MAX_TRAILING_HEADER_BYTES
+                && slot.extra_headers.merge(headers).is_ok();
+            if !merged {
+                inner.reset_stream(stream_id, rst::FRAME_TOO_LARGE);
+                return Ok(None);
+            }
+            if flags & FLAG_FIN != 0 {
+                slot.recv_fin = true;
+                slot.wake_all(&mut inner.wakes);
             }
             Ok(None)
         }
         Frame::RstStream { stream_id, status } => {
-            let mut inner = shared.lock();
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
             if let Some(slot) = inner.streams.get_mut(&stream_id) {
                 slot.reset.get_or_insert(status);
-                slot.wake_all();
+                slot.wake_all(&mut inner.wakes);
             }
             Ok(None)
         }
         Frame::Settings { entries, .. } => {
-            let mut inner = shared.lock();
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
             inner.peer_flow_control = true;
             for entry in entries {
-                if entry.id == frame::SETTINGS_INITIAL_WINDOW_SIZE {
-                    let value = i64::from(entry.value.min(0x7FFF_FFFF));
-                    let delta = value - inner.peer_initial_window;
-                    inner.peer_initial_window = value;
-                    for slot in inner.streams.values_mut() {
-                        slot.send_window += delta;
-                        if delta > 0 {
-                            if let Some(waker) = slot.send_waker.take() {
-                                waker.wake();
-                            }
-                        }
+                if entry.id != frame::SETTINGS_INITIAL_WINDOW_SIZE {
+                    continue;
+                }
+                let value = i64::from(entry.value).min(MAX_WINDOW);
+                let delta = value - inner.peer_initial_window;
+                inner.peer_initial_window = value;
+                let mut overflowed = Vec::new();
+                for (&id, slot) in inner.streams.iter_mut() {
+                    let next = slot.send_window + delta;
+                    if next > MAX_WINDOW {
+                        overflowed.push(id);
+                        continue;
                     }
+                    slot.send_window = next;
+                    if delta > 0 {
+                        inner.wakes.extend(slot.send_waker.take());
+                    }
+                }
+                for id in overflowed {
+                    inner.reset_stream(id, rst::FLOW_CONTROL_ERROR);
                 }
             }
             Ok(None)
         }
         Frame::WindowUpdate { stream_id, delta } => {
-            let mut inner = shared.lock();
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
             inner.peer_flow_control = true;
             let delta = i64::from(delta);
             if stream_id == 0 {
-                inner.session_send_window =
-                    (inner.session_send_window + delta).min(i64::from(i32::MAX));
+                let next = inner.session_send_window + delta;
+                if next > MAX_WINDOW {
+                    return Err(Error::Protocol("session send window overflow"));
+                }
+                inner.session_send_window = next;
                 for slot in inner.streams.values_mut() {
-                    if let Some(waker) = slot.send_waker.take() {
-                        waker.wake();
-                    }
+                    inner.wakes.extend(slot.send_waker.take());
                 }
             } else if let Some(slot) = inner.streams.get_mut(&stream_id) {
-                slot.send_window = (slot.send_window + delta).min(i64::from(i32::MAX));
-                if let Some(waker) = slot.send_waker.take() {
-                    waker.wake();
+                if slot.reset.is_some() {
+                    return Ok(None);
+                }
+                let next = slot.send_window + delta;
+                if next > MAX_WINDOW {
+                    inner.reset_stream(stream_id, rst::FLOW_CONTROL_ERROR);
+                } else {
+                    slot.send_window = next;
+                    inner.wakes.extend(slot.send_waker.take());
                 }
             }
             Ok(None)
         }
         Frame::Ping { id } => {
-            let mut inner = shared.lock();
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
             if id & 1 == inner.role.parity() {
                 if let Some(ping) = inner.pings.get_mut(&id) {
-                    if let Ping::Waiting(Some(waker)) = ping {
-                        waker.wake_by_ref();
+                    if let Ping::Waiting(waker) = ping {
+                        inner.wakes.extend(waker.take());
                     }
                     *ping = Ping::Answered;
                 }
-            } else {
+            } else if inner.can_emit() {
                 frame::encode_ping(&mut inner.out, id);
                 inner.wake_writer();
             }
             Ok(None)
         }
-        Frame::GoAway { .. } => {
-            let mut inner = shared.lock();
+        Frame::GoAway {
+            last_good_stream_id,
+            ..
+        } => {
+            let mut guard = shared.lock();
+            let inner = &mut *guard;
             inner.goaway_received = true;
+            // Streams we opened above `last_good_stream_id` were never processed by the
+            // peer and never will be: fail them now (pending `open_stream` calls resolve
+            // with `GoneAway`). Streams at or below it keep draining normally.
+            let parity = inner.role.parity();
+            for (&id, slot) in inner.streams.iter_mut() {
+                if id & 1 == parity && id > last_good_stream_id && slot.reset.is_none() {
+                    slot.refused_by_goaway = true;
+                    slot.reset = Some(rst::REFUSED_STREAM);
+                    slot.wake_all(&mut inner.wakes);
+                }
+            }
             Ok(None)
         }
         Frame::Unknown { .. } => Ok(None),

@@ -85,8 +85,21 @@ pub enum StreamProtocol {
 }
 
 impl StreamProtocol {
-    /// Upstream preference order (newest first).
-    pub const PREFERENCE: [Self; 5] = [Self::V5, Self::V4, Self::V3, Self::V2, Self::V1];
+    /// WebSocket (`Sec-WebSocket-Protocol`) preference order, newest first: `v5`–`v1`.
+    pub const WEBSOCKET_PREFERENCE: [Self; 5] = [Self::V5, Self::V4, Self::V3, Self::V2, Self::V1];
+
+    /// SPDY (`X-Stream-Protocol-Version`) preference order, newest first: `v4`–`v1`.
+    /// `v5.channel.k8s.io` exists only for WebSocket (its `[255, ch]` CLOSE signal has no
+    /// SPDY meaning — SPDY half-closes with `FLAG_FIN`), so SPDY never offers it.
+    pub const SPDY_PREFERENCE: [Self; 4] = [Self::V4, Self::V3, Self::V2, Self::V1];
+
+    /// Alias of [`StreamProtocol::WEBSOCKET_PREFERENCE`].
+    pub const PREFERENCE: [Self; 5] = Self::WEBSOCKET_PREFERENCE;
+
+    /// Whether this version may be negotiated over SPDY (`v1`–`v4`).
+    pub fn supports_spdy(self) -> bool {
+        self <= Self::V4
+    }
 
     /// Wire name.
     pub fn name(self) -> &'static str {
@@ -238,16 +251,22 @@ pub struct ChannelSet {
 
 impl ChannelSet {
     /// Create two connected sides, each direction bounded to `capacity` messages.
+    /// A `capacity` of 0 is treated as 1.
     pub fn pair(capacity: usize) -> (Self, Self) {
+        let capacity = capacity.max(1);
         let (a_tx, b_rx) = mpsc::channel(capacity);
         let (b_tx, a_rx) = mpsc::channel(capacity);
         (Self { tx: a_tx, rx: a_rx }, Self { tx: b_tx, rx: b_rx })
     }
 }
 
-/// `metav1.Status` helpers for the v4+ error channel.
+/// Error-channel helpers: a JSON `metav1.Status` for v4+, plain text for v1–v3.
 pub mod status {
     use super::*;
+
+    /// Largest error-channel payload a client accumulates before giving up; a status is
+    /// a few hundred bytes, so this only stops a hostile peer from exhausting memory.
+    pub const MAX_STATUS_BYTES: usize = 64 * 1024;
 
     /// `Status` reported when the command exits 0.
     pub fn success() -> Bytes {
@@ -297,6 +316,43 @@ pub mod status {
         ExitCode(i32),
         /// Any other failure, with its message.
         Failure(String),
+    }
+
+    /// Decode an error-channel payload received under `protocol`: JSON `Status` for
+    /// v4+, otherwise upstream's plain-text message (empty means success).
+    pub fn parse_for(protocol: StreamProtocol, payload: &[u8]) -> Result<Outcome> {
+        if protocol.json_status() {
+            return parse(payload);
+        }
+        if payload.is_empty() {
+            return Ok(Outcome::Success);
+        }
+        Ok(Outcome::Failure(
+            String::from_utf8_lossy(payload).into_owned(),
+        ))
+    }
+
+    /// The error-channel bytes to send for `status` (a JSON `Status`, as the backend
+    /// produces it) under `protocol`, or `None` when nothing is sent.
+    ///
+    /// v4+ carry the JSON verbatim. v1–v3 carry upstream kubelet's plain text: nothing on
+    /// success, the `Status` message otherwise. A payload that is not a JSON `Status` is
+    /// taken to be text already.
+    pub fn encode_for(protocol: StreamProtocol, status: &Bytes) -> Option<Bytes> {
+        if protocol.json_status() {
+            return Some(status.clone());
+        }
+        match serde_json::from_slice::<Wire>(status) {
+            Ok(wire) if wire.status.as_deref() == Some("Success") => None,
+            Ok(wire) => Some(Bytes::from(
+                wire.message
+                    .filter(|m| !m.is_empty())
+                    .or(wire.reason)
+                    .unwrap_or_else(|| String::from("command failed")),
+            )),
+            Err(_) if status.is_empty() => None,
+            Err(_) => Some(status.clone()),
+        }
     }
 
     /// Decode a v4+ error-channel payload.
@@ -395,6 +451,51 @@ mod tests {
             status::parse(&status::failure("boom \"x\"")).unwrap(),
             Outcome::Failure("boom \"x\"".into())
         );
+    }
+
+    #[test]
+    fn plain_text_status_for_v1_to_v3() {
+        use status::{Outcome, encode_for, parse_for};
+        for proto in [StreamProtocol::V1, StreamProtocol::V2, StreamProtocol::V3] {
+            assert_eq!(encode_for(proto, &status::success()), None);
+            let text = encode_for(proto, &status::exit_code(7)).unwrap();
+            assert_eq!(&text[..], b"command terminated with non-zero exit code: 7");
+            assert_eq!(
+                parse_for(proto, &text).unwrap(),
+                Outcome::Failure("command terminated with non-zero exit code: 7".into())
+            );
+            assert_eq!(
+                encode_for(proto, &Bytes::from_static(b"raw text")).unwrap(),
+                Bytes::from_static(b"raw text")
+            );
+            assert_eq!(parse_for(proto, b"").unwrap(), Outcome::Success);
+        }
+        for proto in [StreamProtocol::V4, StreamProtocol::V5] {
+            let json = status::exit_code(7);
+            assert_eq!(encode_for(proto, &json), Some(json.clone()));
+            assert_eq!(parse_for(proto, &json).unwrap(), Outcome::ExitCode(7));
+        }
+    }
+
+    #[test]
+    fn spdy_never_offers_v5() {
+        assert!(!StreamProtocol::SPDY_PREFERENCE.contains(&StreamProtocol::V5));
+        assert!(
+            StreamProtocol::SPDY_PREFERENCE
+                .iter()
+                .all(|p| p.supports_spdy())
+        );
+        assert!(!StreamProtocol::V5.supports_spdy());
+        assert_eq!(
+            negotiate(
+                ["v5.channel.k8s.io, v4.channel.k8s.io"],
+                &StreamProtocol::SPDY_PREFERENCE
+            ),
+            Some(StreamProtocol::V4)
+        );
+        assert_eq!(StreamProtocol::WEBSOCKET_PREFERENCE[0], StreamProtocol::V5);
+        // A zero-capacity pair does not panic.
+        let _ = ChannelSet::pair(0);
     }
 
     #[test]

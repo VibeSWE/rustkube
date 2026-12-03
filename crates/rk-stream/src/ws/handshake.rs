@@ -55,7 +55,9 @@ pub fn negotiate_port_forward<'a>(
         .find(|p| supported.contains(p))
 }
 
-/// Comma-separated `Sec-WebSocket-Protocol` offer for exec/attach clients.
+/// Comma-separated `Sec-WebSocket-Protocol` offer for exec/attach clients (typically
+/// [`StreamProtocol::WEBSOCKET_PREFERENCE`]; SPDY offers use
+/// [`StreamProtocol::SPDY_PREFERENCE`]).
 pub fn exec_offer(protocols: &[StreamProtocol]) -> String {
     protocols
         .iter()
@@ -74,11 +76,8 @@ pub fn accept_key(client_key: &str) -> String {
 
 /// A fresh random `Sec-WebSocket-Key` (16 random bytes, base64).
 pub fn generate_key() -> String {
-    let a = super::frame::random_seed().to_le_bytes();
-    let b = super::frame::random_seed().to_le_bytes();
     let mut nonce = [0u8; 16];
-    nonce[..8].copy_from_slice(&a);
-    nonce[8..].copy_from_slice(&b);
+    super::frame::fill_random(&mut nonce);
     base64(&nonce)
 }
 

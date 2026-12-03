@@ -31,6 +31,31 @@ pub const CLOSE_TOO_BIG: u16 = 1009;
 /// Largest control-frame payload (RFC 6455 §5.5).
 const MAX_CONTROL_PAYLOAD: usize = 125;
 
+/// Masking keys drawn per `/dev/urandom` read.
+const MASK_POOL: usize = 64;
+
+/// Whether `code` may appear in a Close frame on the wire (RFC 6455 §7.4): the defined
+/// 1000–1003 and 1007–1014 codes, plus the registered/private 3000–4999 range. 1004 is
+/// reserved, 1005/1006/1015 are local-only, and everything else is unassigned.
+pub fn is_valid_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+}
+
+/// Largest `i <= max` that does not split a UTF-8 sequence in `bytes` (like
+/// `str::floor_char_boundary`, which is unstable on Rust 1.85). Non-UTF-8 input is cut
+/// before any trailing continuation bytes as well.
+pub fn floor_char_boundary(bytes: &[u8], max: usize) -> usize {
+    if bytes.len() <= max {
+        return bytes.len();
+    }
+    let mut i = max;
+    // A continuation byte (0b10xx_xxxx) never starts a character.
+    while i > 0 && bytes[i] & 0xC0 == 0x80 {
+        i -= 1;
+    }
+    i
+}
+
 /// A complete (reassembled) WebSocket message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -52,7 +77,9 @@ pub struct WsCodec {
     role: Role,
     max_message: usize,
     fragment: Option<(u8, BytesMut)>,
-    rng: u64,
+    /// OS-random bytes for client masking keys (refilled lazily; servers never mask).
+    mask_pool: [u8; MASK_POOL],
+    mask_pos: usize,
 }
 
 impl WsCodec {
@@ -62,7 +89,8 @@ impl WsCodec {
             role,
             max_message,
             fragment: None,
-            rng: random_seed(),
+            mask_pool: [0; MASK_POOL],
+            mask_pos: MASK_POOL,
         }
     }
 
@@ -145,7 +173,9 @@ impl WsCodec {
             }
             Message::Close(None) => self.encode_frame(opcode::CLOSE, &[], dst),
             Message::Close(Some((code, reason))) => {
-                let reason = &reason[..reason.len().min(MAX_CONTROL_PAYLOAD - 2)];
+                // Truncate on a character boundary: a cut UTF-8 sequence would make the
+                // peer fail the connection (§5.5.1, §8.1).
+                let reason = &reason[..floor_char_boundary(reason, MAX_CONTROL_PAYLOAD - 2)];
                 self.encode_frame(opcode::CLOSE, &[&code.to_be_bytes(), reason], dst);
             }
         }
@@ -184,14 +214,21 @@ impl WsCodec {
         }
     }
 
+    /// Next masking key: fresh OS randomness (RFC 6455 §5.3 requires keys that are
+    /// unpredictable, "derived from a strong source of entropy"), read in batches.
     fn next_mask(&mut self) -> [u8; 4] {
-        // xorshift64*: masking keys only need to be unpredictable to page scripts and
-        // proxies, not cryptographically strong (RFC 6455 §10.3).
-        self.rng ^= self.rng >> 12;
-        self.rng ^= self.rng << 25;
-        self.rng ^= self.rng >> 27;
-        let v = self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        ((v >> 32) as u32).to_be_bytes()
+        if self.mask_pos + 4 > MASK_POOL {
+            fill_random(&mut self.mask_pool);
+            self.mask_pos = 0;
+        }
+        let key = [
+            self.mask_pool[self.mask_pos],
+            self.mask_pool[self.mask_pos + 1],
+            self.mask_pool[self.mask_pos + 2],
+            self.mask_pool[self.mask_pos + 3],
+        ];
+        self.mask_pos += 4;
+        key
     }
 }
 
@@ -212,13 +249,30 @@ fn parse_header(src: &[u8]) -> Result<Option<FrameHeader>> {
             "RSV bits set without a negotiated extension",
         ));
     }
+    // RFC 6455 §5.2: "the minimal number of bytes MUST be used to encode the length",
+    // and the most significant bit of a 64-bit length MUST be 0.
     let (len, ext) = match b1 & 0x7F {
         126 => match rest {
-            [a, b, ..] => (u64::from(u16::from_be_bytes([*a, *b])), 2),
+            [a, b, ..] => {
+                let len = u16::from_be_bytes([*a, *b]);
+                if len < 126 {
+                    return Err(Error::Protocol("non-minimal 16-bit payload length"));
+                }
+                (u64::from(len), 2)
+            }
             _ => return Ok(None),
         },
         127 => match rest.first_chunk::<8>() {
-            Some(bytes) => (u64::from_be_bytes(*bytes), 8),
+            Some(bytes) => {
+                let len = u64::from_be_bytes(*bytes);
+                if len >> 63 != 0 {
+                    return Err(Error::Protocol("64-bit payload length with MSB set"));
+                }
+                if len <= 0xFFFF {
+                    return Err(Error::Protocol("non-minimal 64-bit payload length"));
+                }
+                (len, 8)
+            }
             None => return Ok(None),
         },
         n => (u64::from(n), 0),
@@ -260,6 +314,9 @@ fn decode_close(mut payload: Bytes) -> Result<Message> {
         1 => Err(Error::Protocol("one-byte close payload")),
         _ => {
             let code = payload.get_u16();
+            if !is_valid_close_code(code) {
+                return Err(Error::Protocol("invalid close status code"));
+            }
             core::str::from_utf8(&payload)
                 .map_err(|_| Error::Protocol("invalid UTF-8 close reason"))?;
             Ok(Message::Close(Some((code, payload))))
@@ -283,13 +340,30 @@ pub(crate) fn apply_mask(buf: &mut [u8], key: [u8; 4], offset: usize) {
     }
 }
 
-/// A per-process random seed without an RNG dependency: `RandomState` keys are drawn from
-/// the OS on first use and perturbed per instance.
-pub(crate) fn random_seed() -> u64 {
+/// Fill `buf` from the OS CSPRNG (`/dev/urandom`, opened once per process) without an
+/// RNG dependency or `unsafe`.
+///
+/// Fallback when `/dev/urandom` is unavailable (non-Unix targets, locked-down sandboxes):
+/// SipHash-1-3 under a fresh, OS-seeded `RandomState` key per call over a counter — a
+/// keyed PRF whose output is unpredictable without the key.
+pub(crate) fn fill_random(buf: &mut [u8]) {
+    use std::io::Read;
+    use std::sync::OnceLock;
+    static URANDOM: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    let file = URANDOM.get_or_init(|| std::fs::File::open("/dev/urandom").ok());
+    if let Some(mut file) = file.as_ref() {
+        if file.read_exact(buf).is_ok() {
+            return;
+        }
+    }
     use std::hash::{BuildHasher, Hasher};
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u64(0x6b38_2d73_7472_6561);
-    hasher.finish() | 1
+    let state = std::collections::hash_map::RandomState::new();
+    for (i, chunk) in buf.chunks_mut(8).enumerate() {
+        let mut hasher = state.build_hasher();
+        hasher.write_usize(i);
+        let word = hasher.finish().to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +494,104 @@ mod tests {
         assert_eq!(
             client.decode(&mut buf).unwrap(),
             Some(Message::Binary(Bytes::from_static(b"ab")))
+        );
+    }
+
+    #[test]
+    fn non_minimal_and_oversized_lengths_are_rejected() {
+        let mut client = WsCodec::new(Role::Client, 1 << 20);
+        // 126-form carrying 5.
+        let mut buf = BytesMut::from(&[0x82, 126, 0x00, 0x05, 1, 2, 3, 4, 5][..]);
+        assert_eq!(
+            client.decode(&mut buf),
+            Err(Error::Protocol("non-minimal 16-bit payload length"))
+        );
+        // 127-form carrying 65535.
+        let mut buf = BytesMut::from(&[0x82, 127, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF][..]);
+        assert_eq!(
+            client.decode(&mut buf),
+            Err(Error::Protocol("non-minimal 64-bit payload length"))
+        );
+        // 64-bit length with the MSB set.
+        let mut buf = BytesMut::from(&[0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0][..]);
+        assert_eq!(
+            client.decode(&mut buf),
+            Err(Error::Protocol("64-bit payload length with MSB set"))
+        );
+        // Minimal encodings at the boundaries still decode (126 and 65536 bytes).
+        let mut server = WsCodec::new(Role::Server, 1 << 20);
+        for len in [126usize, 65_536] {
+            let mut wire = BytesMut::new();
+            server.encode(&Message::Binary(vec![7u8; len].into()), &mut wire);
+            assert!(
+                matches!(client.decode(&mut wire), Ok(Some(Message::Binary(b))) if b.len() == len)
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_close_codes_are_rejected() {
+        let mut client = WsCodec::new(Role::Client, 1024);
+        for code in [0u16, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65_535] {
+            let [hi, lo] = code.to_be_bytes();
+            let mut buf = BytesMut::from(&[0x88, 0x02, hi, lo][..]);
+            assert_eq!(
+                client.decode(&mut buf),
+                Err(Error::Protocol("invalid close status code")),
+                "code {code}"
+            );
+        }
+        for code in [1000u16, 1001, 1002, 1003, 1007, 1011, 1014, 3000, 4999] {
+            let [hi, lo] = code.to_be_bytes();
+            let mut buf = BytesMut::from(&[0x88, 0x02, hi, lo][..]);
+            assert_eq!(
+                client.decode(&mut buf).unwrap(),
+                Some(Message::Close(Some((code, Bytes::new())))),
+                "code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_reason_is_truncated_on_a_char_boundary() {
+        // 122 ASCII bytes + a 4-byte emoji: a byte cut at 123 would split the emoji.
+        let reason = format!("{}{}", "a".repeat(122), "\u{1F600}");
+        let mut server = WsCodec::new(Role::Server, 1024);
+        let mut client = WsCodec::new(Role::Client, 1024);
+        let mut wire = BytesMut::new();
+        server.encode(
+            &Message::Close(Some((CLOSE_NORMAL, Bytes::from(reason.clone())))),
+            &mut wire,
+        );
+        let Some(Message::Close(Some((code, got)))) = client.decode(&mut wire).unwrap() else {
+            panic!("expected a close frame");
+        };
+        assert_eq!(code, CLOSE_NORMAL);
+        assert_eq!(&got[..], "a".repeat(122).as_bytes(), "emoji dropped whole");
+        // Multi-byte characters straddling the limit.
+        let text = "é".repeat(100); // 200 bytes, 2 per char
+        let cut = floor_char_boundary(text.as_bytes(), 123);
+        assert_eq!(cut, 122);
+        assert!(text.is_char_boundary(cut));
+        assert_eq!(floor_char_boundary(b"short", 123), 5);
+    }
+
+    #[test]
+    fn masking_keys_come_from_os_randomness() {
+        let mut a = [0u8; 64];
+        let mut b = [0u8; 64];
+        fill_random(&mut a);
+        fill_random(&mut b);
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; 64]);
+        // Consecutive frames use different keys (no fixed or counter-like key).
+        let mut client = WsCodec::new(Role::Client, 1024);
+        let keys: Vec<[u8; 4]> = (0..64).map(|_| client.next_mask()).collect();
+        let distinct: std::collections::HashSet<_> = keys.iter().collect();
+        assert!(
+            distinct.len() > 60,
+            "{} distinct keys of 64",
+            distinct.len()
         );
     }
 

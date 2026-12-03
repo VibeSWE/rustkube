@@ -26,9 +26,13 @@ use crate::error::{Error, Result};
 /// NUL separates multiple values of one header name.
 pub const VALUE_SEPARATOR: char = '\0';
 
+/// Most distinct header names accepted in one header block or [`Headers`] set. Bounds
+/// both memory and the (linear) duplicate-name lookups.
+pub const MAX_HEADER_COUNT: usize = 256;
+
 /// An ordered SPDY header set. Names are stored lowercase and are unique; repeated
 /// values for one name are NUL-joined, which is what the wire format requires (Go's
-/// framer rejects duplicate names).
+/// framer rejects duplicate names). At most [`MAX_HEADER_COUNT`] names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Headers {
     entries: Vec<(String, String)>,
@@ -40,23 +44,69 @@ impl Headers {
         Self::default()
     }
 
-    /// Builder form of [`Headers::insert`].
+    /// Builder form of [`Headers::insert`] for literal / pre-validated input.
+    ///
+    /// # Panics
+    ///
+    /// If [`Headers::insert`] would reject the pair (empty name, embedded NUL, or more
+    /// than [`MAX_HEADER_COUNT`] names). Use [`Headers::insert`] for untrusted input.
     #[must_use]
+    #[track_caller]
     pub fn with(mut self, name: &str, value: &str) -> Self {
-        self.insert(name, value);
+        if let Err(err) = self.insert(name, value) {
+            panic!("invalid SPDY header {name:?}: {err}");
+        }
         self
     }
 
-    /// Add `value` under `name` (lowercased); appends with a NUL if `name` exists.
-    pub fn insert(&mut self, name: &str, value: &str) {
+    /// Add one `value` under `name` (lowercased); appends with a NUL if `name` exists.
+    ///
+    /// Rejects an empty name, a NUL inside the name or the value (a NUL would silently
+    /// split the value into several on the wire), and a new name beyond
+    /// [`MAX_HEADER_COUNT`].
+    pub fn insert(&mut self, name: &str, value: &str) -> Result<()> {
+        if name.is_empty() {
+            return Err(Error::HeaderBlock("empty header name"));
+        }
+        if name.contains(VALUE_SEPARATOR) || value.contains(VALUE_SEPARATOR) {
+            return Err(Error::HeaderBlock("NUL in header name or single value"));
+        }
         let name = name.to_ascii_lowercase();
+        self.push_joined(name, value)
+    }
+
+    /// Append an already NUL-joined, validated `value` list under lowercase `name`.
+    fn push_joined(&mut self, name: String, value: &str) -> Result<()> {
         match self.entries.iter_mut().find(|(n, _)| *n == name) {
             Some((_, existing)) => {
                 existing.push(VALUE_SEPARATOR);
                 existing.push_str(value);
             }
-            None => self.entries.push((name, value.to_owned())),
+            None => {
+                if self.entries.len() >= MAX_HEADER_COUNT {
+                    return Err(Error::HeaderBlock("too many header names"));
+                }
+                self.entries.push((name, value.to_owned()));
+            }
         }
+        Ok(())
+    }
+
+    /// Merge every pair of `other` into `self` (values of an existing name are appended).
+    /// Fails without a partial merge beyond [`MAX_HEADER_COUNT`] names.
+    pub fn merge(&mut self, other: Self) -> Result<()> {
+        let new_names = other
+            .entries
+            .iter()
+            .filter(|(n, _)| !self.entries.iter().any(|(m, _)| m == n))
+            .count();
+        if self.entries.len() + new_names > MAX_HEADER_COUNT {
+            return Err(Error::HeaderBlock("too many header names"));
+        }
+        for (name, value) in other.entries {
+            self.push_joined(name, &value)?;
+        }
+        Ok(())
     }
 
     /// First value of `name` (case-insensitive).
@@ -88,15 +138,14 @@ impl Headers {
         self.entries.is_empty()
     }
 
+    /// Total bytes of all names and (NUL-joined) values.
+    pub fn encoded_len(&self) -> usize {
+        self.entries.iter().map(|(n, v)| n.len() + v.len()).sum()
+    }
+
     /// Serialize the uncompressed name/value block.
     pub fn encode_block(&self, dst: &mut BytesMut) {
-        dst.reserve(
-            4 + self
-                .entries
-                .iter()
-                .map(|(n, v)| 8 + n.len() + v.len())
-                .sum::<usize>(),
-        );
+        dst.reserve(4 + 8 * self.entries.len() + self.encoded_len());
         dst.put_u32(self.entries.len() as u32);
         for (name, value) in &self.entries {
             dst.put_u32(name.len() as u32);
@@ -107,8 +156,15 @@ impl Headers {
     }
 
     /// Parse an uncompressed name/value block.
+    ///
+    /// Enforces SPDY/3 §2.6.10: at most [`MAX_HEADER_COUNT`] pairs, non-empty names
+    /// without NUL, no duplicate names, and values whose NUL-separated parts are all
+    /// non-empty (no leading, trailing or doubled NUL).
     pub fn decode_block(mut block: &[u8]) -> Result<Self> {
         let count = take_u32(&mut block)? as usize;
+        if count > MAX_HEADER_COUNT {
+            return Err(Error::HeaderBlock("too many header pairs"));
+        }
         // Each pair needs ≥ 8 bytes: never trust `count` for pre-allocation.
         if count > block.len() / 8 {
             return Err(Error::HeaderBlock("pair count exceeds block size"));
@@ -121,8 +177,18 @@ impl Headers {
             if name.is_empty() {
                 return Err(Error::HeaderBlock("empty header name"));
             }
+            if name.contains(VALUE_SEPARATOR) {
+                return Err(Error::HeaderBlock("NUL in header name"));
+            }
             let value = take_str(&mut block)?;
-            headers.insert(name, value);
+            if value.contains(VALUE_SEPARATOR) && value.split(VALUE_SEPARATOR).any(str::is_empty) {
+                return Err(Error::HeaderBlock("empty value segment around NUL"));
+            }
+            let name = name.to_ascii_lowercase();
+            if headers.entries.iter().any(|(n, _)| *n == name) {
+                return Err(Error::HeaderBlock("duplicate header name"));
+            }
+            headers.entries.push((name, value.to_owned()));
         }
         if !block.is_empty() {
             return Err(Error::HeaderBlock("trailing bytes after header pairs"));
@@ -346,6 +412,79 @@ mod tests {
         let mut raw = BytesMut::new();
         headers.encode_block(&mut raw);
         assert_eq!(Headers::decode_block(&raw).unwrap(), headers);
+    }
+
+    fn raw_block(pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(pairs.len() as u32).to_be_bytes());
+        for (n, v) in pairs {
+            raw.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            raw.extend_from_slice(n.as_bytes());
+            raw.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            raw.extend_from_slice(v.as_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn header_pair_count_is_capped() {
+        let names: Vec<String> = (0..=MAX_HEADER_COUNT).map(|i| format!("h{i}")).collect();
+        let pairs: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "v")).collect();
+        assert!(Headers::decode_block(&raw_block(&pairs[..MAX_HEADER_COUNT])).is_ok());
+        assert_eq!(
+            Headers::decode_block(&raw_block(&pairs)),
+            Err(Error::HeaderBlock("too many header pairs"))
+        );
+        // A huge announced count is rejected before any per-pair work.
+        let mut huge = 100_000u32.to_be_bytes().to_vec();
+        huge.resize(4 + 100_000 * 8, 0);
+        assert_eq!(
+            Headers::decode_block(&huge),
+            Err(Error::HeaderBlock("too many header pairs"))
+        );
+        // The in-memory set is capped too.
+        let mut headers = Headers::new();
+        for name in &names[..MAX_HEADER_COUNT] {
+            headers.insert(name, "v").unwrap();
+        }
+        assert!(headers.insert("one-more", "v").is_err());
+        assert!(
+            headers.insert("h0", "appended").is_ok(),
+            "existing names still append"
+        );
+        let mut other = Headers::new().with("brand-new", "x");
+        assert!(headers.merge(core::mem::take(&mut other)).is_err());
+    }
+
+    #[test]
+    fn nul_and_duplicate_names_are_rejected() {
+        let mut headers = Headers::new();
+        assert!(
+            headers.insert("x", "a\0b").is_err(),
+            "NUL in a single value"
+        );
+        assert!(headers.insert("x\0y", "a").is_err(), "NUL in a name");
+        assert!(headers.insert("", "a").is_err());
+        assert!(headers.is_empty());
+        // Wire values: NUL-joined lists are fine, empty segments are not.
+        assert_eq!(
+            Headers::decode_block(&raw_block(&[("x", "a\0b")]))
+                .unwrap()
+                .get_all("x")
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        for bad in ["\0a", "a\0", "a\0\0b", "\0"] {
+            assert!(
+                Headers::decode_block(&raw_block(&[("x", bad)])).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(Headers::decode_block(&raw_block(&[("x\0y", "a")])).is_err());
+        assert_eq!(
+            Headers::decode_block(&raw_block(&[("x", "a"), ("X", "b")])),
+            Err(Error::HeaderBlock("duplicate header name"))
+        );
     }
 
     #[test]
