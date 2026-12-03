@@ -44,7 +44,7 @@
   title: Re-runnable K3s/RustKube measurement harness
   phase: 0
   track: '10'
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after: []
   deliverable: One script set capturing PSS/RSS per process, per-pod shim RAM, API and etcd p50/p95, alloc churn, PLEG RPC rate and idle CPU into
@@ -59,6 +59,7 @@
   - fable
   - neon
   notes: Built once here so the Phase 3 comparison is apples-to-apples instead of re-deriving the overview.md numbers.
+  owner: neon-4 (wave-1)
 - id: k3s-baseline-captured
   kind: milestone
   title: K3s baseline captured and backup in place
@@ -127,7 +128,7 @@
   title: 4-tier workspace skeleton, dep-lint, CI tiers, empty ledger
   phase: 0
   track: '10'
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after: []
   deliverable: '`cargo xtask dep-lint`, Tier-1 PR gate wiring and an empty conformance/ledger.toml.'
@@ -141,12 +142,13 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-1)
 - id: tool-kubectl-skew-harness
   kind: tooling
   title: Pinned client-tool test harness (kubectl 1.36/1.37/1.38, helm, client libs)
   phase: 0
   track: test
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after:
   - ops-k3s-etcd-backup
@@ -163,6 +165,7 @@
   - astra
   notes: Writing the suites against K3s first proves the tests are valid before RustKube can run any of them, and makes each later gate a pure
     diff.
+  owner: opus-5.5 (wave-1)
 - id: spike-nvme-wal
   kind: spike
   title: NOCOW + O_DIRECT/O_DSYNC WAL latency on btrfs-on-LUKS NVMe
@@ -212,7 +215,7 @@
   title: Codegen and k8s protobuf wire spike
   phase: 0
   track: '03'
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after:
   - ops-k3s-corpus-and-census
@@ -229,6 +232,7 @@
   - neon
   - astra
   notes: On the critical path; start first.
+  owner: opus-5.5 (wave-1)
 - id: spike-runtime-3proc
   kind: spike
   title: anchor + rt + libcontainer crash-survival spike
@@ -383,7 +387,7 @@
   title: Re-runnable golden-transcript recorder against pinned kube-apiserver
   phase: 1
   track: test
-  status: todo
+  status: in-progress
   depends_on:
   - rk-dst
   soft_after:
@@ -402,12 +406,13 @@
   notes: 'Two fixtures were recorded by hand on 2026-12-03 (commit b4268f4) and caught a real quirk: a failed DELETE precondition returns the
     singular Kind in Status.details.kind. That recorder script was not saved, so this node rebuilds it; the recording setup is described in dst-and-property-testing.md
     §7.2.'
+  owner: neon-4 (wave-1)
 - id: rk-metrics
   kind: crate
   title: Zero-dep atomic counters and histograms
   phase: 1
   track: '10'
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after: []
   deliverable: Tier-0 metrics crate emitting upstream canonical metric names.
@@ -420,6 +425,7 @@
   proposed_by:
   - fable
   - neon
+  owner: neon-4 (wave-1)
 - id: xtask-apigen
   kind: tooling
   title: Offline API type and FieldDesc codegen
@@ -684,7 +690,7 @@
   title: fd-only mounts, subPath, and atomic projected volumes
   phase: 1
   track: 09
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after: []
   deliverable: rk-mount + rk-projected covering emptyDir, hostPath, ConfigMap, Secret, downwardAPI and bound SA token volumes with atomic `..data`
@@ -699,12 +705,13 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-1)
 - id: rk-cni
   kind: crate
   title: CNI 1.0/1.1 plugin runner with netns management and journal
   phase: 1
   track: 08
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after:
   - spike-tailscale-hybrid-proxy
@@ -719,6 +726,7 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-1)
 - id: rk-kubelet-core
   kind: crate
   title: Kubelet core (register, lease, pod workers, probes, status)
@@ -779,7 +787,7 @@
   title: SPDY/3.1 and WebSocket v5 channel streaming
   phase: 1
   track: '02'
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after: []
   deliverable: Client and server halves of SPDY/3.1 and v5.channel.k8s.io WebSocket multiplexing including resize, status and half-close.
@@ -793,6 +801,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-1)
 - id: rk-kubelet-streaming
   kind: crate
   title: Kubelet HTTPS API (logs, exec, attach, port-forward, stats)
@@ -956,7 +965,7 @@
   title: Unified MVCC store and watch cache (ADR-013)
   phase: 1
   track: '02'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-store-api
   - rk-meta-soa
@@ -975,6 +984,7 @@
   - neon
   - astra
   notes: rk-mvcc and rk-cacher merged per ADR-013. Needs no WAL to be useful, which is what takes durable storage off the first-pod path.
+  owner: opus-5.5 (wave-1)
 - id: rk-wal
   kind: crate
   title: Group-commit NOCOW WAL
