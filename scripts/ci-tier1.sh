@@ -4,9 +4,10 @@
 # Runs:
 #   1. 4-tier DAG & ADR-020 dependency guardrails (`cargo xtask dep-lint`)
 #   2. Conformance ratchet ledger check (`cargo xtask ledger-check`)
-#   3. Strict workspace clippy (`cargo clippy --workspace --all-targets -- -D warnings`)
-#   4. Workspace unit, property, and guardrail integration tests (`cargo test --workspace`)
-#   5. Optional rustfmt check (`CI_CHECK_FMT=1`) and binary size budget check
+#   3. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
+#   4. Strict workspace clippy (`cargo clippy --workspace --all-targets -- -D warnings`)
+#   5. Workspace unit, property, and guardrail integration tests (`cargo test --workspace`)
+#   6. Optional rustfmt check (`CI_CHECK_FMT=1`) and binary size budget check
 #      (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
 
@@ -44,6 +45,14 @@ if [[ -n "${CI_BASE_REF:-}" ]]; then
     ledger_args+=(--base-ref "$CI_BASE_REF")
 fi
 run_step "conformance ratchet ledger-check" cargo "${ledger_args[@]}"
+
+if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
+    ratchet_args=(xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
+    if [[ "${CI_CONFORMANCE_SCOPED:-0}" == "1" ]]; then
+        ratchet_args+=(--scoped)
+    fi
+    run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
+fi
 
 run_step "clippy (--all-targets -D warnings)" cargo clippy --workspace --all-targets -- -D warnings
 run_step "workspace tests" cargo test --workspace

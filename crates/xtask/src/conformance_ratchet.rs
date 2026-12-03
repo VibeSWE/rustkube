@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ use crate::ledger::{
     self, ConformanceLedger, EXPECTED_SCHEMA_VERSION, REQUIRED_WIRE_CONTENT_TYPE, TestEntry,
     TestStatus,
 };
+
+static DRY_RUN_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default pinned upstream Kubernetes version tracked in `conformance/ledger.toml`.
 pub const DEFAULT_KUBERNETES_VERSION: &str = "v1.37.3";
@@ -67,6 +70,8 @@ pub enum ObservedOutcome {
     Passed,
     /// Test failed, panicked, timed out, or errored.
     Failed,
+    /// Test was aborted or interrupted before completion.
+    Aborted,
     /// Test was skipped at runtime.
     Skipped,
     /// Test was marked pending (not executed).
@@ -79,8 +84,22 @@ impl ObservedOutcome {
         match self {
             Self::Passed => "passed",
             Self::Failed => "failed",
+            Self::Aborted => "aborted",
             Self::Skipped => "skipped",
             Self::Pending => "pending",
+        }
+    }
+
+    /// Returns the deterministic severity rank used to aggregate duplicate
+    /// outcomes independently of encounter order (`Failed` > `Aborted` >
+    /// `Skipped` > `Pending` > `Passed`).
+    pub fn severity(self) -> u8 {
+        match self {
+            Self::Passed => 0,
+            Self::Pending => 1,
+            Self::Skipped => 2,
+            Self::Aborted => 3,
+            Self::Failed => 4,
         }
     }
 }
@@ -106,6 +125,8 @@ pub struct ParsedReport {
     pub format: ReportFormat,
     /// Suite description/name reported by Ginkgo or JUnit.
     pub suite_name: String,
+    /// Whether the report was produced by a Ginkgo dry-run (accepted only by `sync`).
+    pub dry_run: bool,
     /// Observed test specs in encounter order.
     pub tests: Vec<ObservedTest>,
 }
@@ -201,6 +222,12 @@ pub struct RunSummary {
     pub ledger_pending_after: usize,
     /// Total test specs observed in the report.
     pub observed_total: usize,
+    /// Number of tracked ledger tests observed in the report.
+    #[serde(default)]
+    pub observed_ledger_total: usize,
+    /// Whether evaluation ran in explicit `--scoped` partial-focus mode.
+    #[serde(default)]
+    pub scoped: bool,
     /// Observed passed test count.
     pub observed_passed: usize,
     /// Observed failed test count.
@@ -319,6 +346,8 @@ pub struct RunConfig {
     pub since: Option<String>,
     /// Optional explicit run ID for the archive directory name.
     pub run_id: Option<String>,
+    /// Whether to evaluate in explicit `--scoped` partial-focus mode.
+    pub scoped: bool,
 }
 
 /// Validates that `content_type` strictly matches native Kubernetes Protobuf
@@ -333,48 +362,85 @@ pub fn validate_wire_content_type(content_type: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Audits user-supplied extra runner arguments to guarantee nothing overrides
-/// `--kube-api-content-type` away from `application/vnd.kubernetes.protobuf`.
-pub fn audit_extra_args(extra_args: &[String]) -> Result<(), String> {
-    let mut i = 0;
-    while i < extra_args.len() {
-        let arg = extra_args[i].as_str();
+/// Audits user-supplied extra runner arguments for the selected `runner` to
+/// block dry-run promotion, report-path hijacking, mode overrides, and wire
+/// content-type bypasses.
+pub fn audit_extra_args(runner: ConformanceRunner, extra_args: &[String]) -> Result<(), String> {
+    for arg in extra_args {
+        let arg_lower = arg.to_ascii_lowercase();
         let trimmed = arg.trim_start_matches('-');
+        let flag_name = trimmed.split_once('=').map_or(trimmed, |(k, _)| k);
+        let flag_lower = flag_name.to_ascii_lowercase();
 
-        if let Some(val) = trimmed.strip_prefix("kube-api-content-type=") {
-            validate_wire_content_type(val)?;
-            i += 1;
-            continue;
+        if arg_lower.contains("kube-api-content-type") {
+            return Err(format!(
+                "refusing extra runner argument `{arg}`: `--kube-api-content-type` is managed by \
+                 conformance-ratchet and cannot be overridden via `--extra-arg` (Track 10 §3 / ADR-012)"
+            ));
         }
 
-        if trimmed == "kube-api-content-type" {
-            let Some(next) = extra_args.get(i + 1) else {
-                return Err("`--kube-api-content-type` requires a value".to_owned());
-            };
-            validate_wire_content_type(next)?;
-            i += 2;
-            continue;
+        if arg_lower.contains("ginkgo.dry-run") || arg_lower.contains("ginkgo.dryrun") {
+            return Err(format!(
+                "refusing extra runner argument `{arg}`: `--ginkgo.dry-run` is prohibited in `run` \
+                 (dry-run output cannot satisfy or promote the conformance ratchet)"
+            ));
         }
 
-        // Also catch Sonobuoy `--plugin-env=e2e.E2E_EXTRA_ARGS=...` overrides.
-        if arg.contains("kube-api-content-type") {
-            let is_proto_only = arg
-                .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-                .filter(|tok| tok.contains("kube-api-content-type"))
-                .all(|tok| {
-                    tok.ends_with(&format!(
-                        "kube-api-content-type={REQUIRED_WIRE_CONTENT_TYPE}"
-                    ))
-                });
-            if !is_proto_only {
-                return Err(format!(
-                    "refusing extra runner argument `{arg}`: overriding kube-api-content-type away from \
-                     `{REQUIRED_WIRE_CONTENT_TYPE}` is prohibited by Track 10 §3 / ADR-012"
-                ));
+        match runner {
+            ConformanceRunner::E2e => {
+                if arg.starts_with('-') {
+                    match flag_lower.as_str() {
+                        "ginkgo.json-report" | "ginkgo.jsonreport" => {
+                            return Err(format!(
+                                "refusing extra runner argument `{arg}`: `--ginkgo.json-report` is \
+                                 reserved and managed by conformance-ratchet"
+                            ));
+                        }
+                        "ginkgo.junit-report" | "ginkgo.junitreport" => {
+                            return Err(format!(
+                                "refusing extra runner argument `{arg}`: `--ginkgo.junit-report` is \
+                                 reserved and managed by conformance-ratchet"
+                            ));
+                        }
+                        "ginkgo.nodes" => {
+                            return Err(format!(
+                                "refusing extra runner argument `{arg}`: direct `e2e.test` does not \
+                                 support `--ginkgo.nodes` (use `--runner sonobuoy --nodes <N>` instead)"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ConformanceRunner::Sonobuoy => {
+                if arg.starts_with('-') {
+                    match flag_lower.as_str() {
+                        "plugin-env" => {
+                            return Err(format!(
+                                "refusing extra runner argument `{arg}`: `--plugin-env` is reserved \
+                                 for sonobuoy conformance runs managed by conformance-ratchet"
+                            ));
+                        }
+                        "mode" => {
+                            return Err(format!(
+                                "refusing extra runner argument `{arg}`: `--mode` is reserved \
+                                 (`--mode=certified-conformance` is enforced by conformance-ratchet)"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if arg_lower.contains("e2e.e2e_extra_args")
+                    || arg_lower.contains("e2e_extra_args")
+                    || arg_lower.contains("e2e_dryrun")
+                {
+                    return Err(format!(
+                        "refusing extra runner argument `{arg}`: `e2e.E2E_EXTRA_ARGS` / `E2E_DRYRUN` \
+                         cannot be overridden via `--extra-arg`"
+                    ));
+                }
             }
         }
-
-        i += 1;
     }
     Ok(())
 }
@@ -387,7 +453,16 @@ pub fn build_e2e_args(
     junit_xml_path: &Path,
 ) -> Result<Vec<String>, String> {
     validate_wire_content_type(&config.wire_content_type)?;
-    audit_extra_args(&config.extra_args)?;
+    audit_extra_args(ConformanceRunner::E2e, &config.extra_args)?;
+
+    if config.nodes.is_some() {
+        return Err(
+            "direct `e2e.test` does not support `--nodes` (`--ginkgo.nodes` is a `ginkgo` CLI \
+             flag, not supported by the compiled `e2e.test` binary); omit `--nodes` or use \
+             `--runner sonobuoy`"
+                .to_owned(),
+        );
+    }
 
     let mut args = vec![
         format!("--kube-api-content-type={REQUIRED_WIRE_CONTENT_TYPE}"),
@@ -402,9 +477,6 @@ pub fn build_e2e_args(
             args.push(format!("--ginkgo.skip={skip}"));
         }
     }
-    if let Some(nodes) = config.nodes {
-        args.push(format!("--ginkgo.nodes={nodes}"));
-    }
     if let Some(ref kubeconfig) = config.kubeconfig {
         args.push(format!("--kubeconfig={}", kubeconfig.display()));
     }
@@ -413,25 +485,42 @@ pub fn build_e2e_args(
 }
 
 /// Builds the exact command-line arguments for invoking unmodified `sonobuoy run`,
-/// always enforcing `--kube-api-content-type=application/vnd.kubernetes.protobuf`
-/// via `e2e.E2E_EXTRA_ARGS`.
-pub fn build_sonobuoy_args(config: &RunConfig) -> Result<Vec<String>, String> {
+/// pinning `--kubernetes-version`, forwarding `--focus`/`--skip`/`--nodes` via
+/// `E2E_FOCUS`/`E2E_SKIP`/`E2E_PARALLEL`, and always emitting
+/// `--plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type=application/vnd.kubernetes.protobuf`
+/// last.
+pub fn build_sonobuoy_args(
+    config: &RunConfig,
+    kubernetes_version: &str,
+) -> Result<Vec<String>, String> {
     validate_wire_content_type(&config.wire_content_type)?;
-    audit_extra_args(&config.extra_args)?;
+    audit_extra_args(ConformanceRunner::Sonobuoy, &config.extra_args)?;
 
     let mut args = vec![
         "run".to_owned(),
         "--mode=certified-conformance".to_owned(),
         "--wait".to_owned(),
-        format!(
-            "--plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type={REQUIRED_WIRE_CONTENT_TYPE}"
-        ),
+        format!("--kubernetes-version={kubernetes_version}"),
     ];
 
+    if !config.focus.is_empty() {
+        args.push(format!("--plugin-env=e2e.E2E_FOCUS={}", config.focus));
+    }
+    if let Some(ref skip) = config.skip {
+        if !skip.is_empty() {
+            args.push(format!("--plugin-env=e2e.E2E_SKIP={skip}"));
+        }
+    }
+    if let Some(nodes) = config.nodes {
+        args.push(format!("--plugin-env=e2e.E2E_PARALLEL={nodes}"));
+    }
     if let Some(ref kubeconfig) = config.kubeconfig {
         args.push(format!("--kubeconfig={}", kubeconfig.display()));
     }
     args.extend(config.extra_args.iter().cloned());
+    args.push(format!(
+        "--plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type={REQUIRED_WIRE_CONTENT_TYPE}"
+    ));
     Ok(args)
 }
 
@@ -496,22 +585,36 @@ fn extract_sig_tag(test_id: &str) -> Option<String> {
 /// Auto-detects and parses a Ginkgo JSON, JUnit XML, or `e2e.test --ginkgo.dry-run`
 /// text report.
 pub fn parse_report_auto(raw: &str, hint_path: Option<&Path>) -> Result<ParsedReport, String> {
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+    let ext = hint_path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str());
+    let is_explicit_json = ext.is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let is_explicit_xml = ext.is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+
+    if is_explicit_json {
         return parse_ginkgo_json(raw);
+    }
+    if is_explicit_xml {
+        return parse_junit_xml(raw);
+    }
+
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        return parse_ginkgo_json(raw);
+    }
+    if trimmed.starts_with('[') {
+        return match parse_ginkgo_json(raw) {
+            Ok(report) => Ok(report),
+            Err(json_err) => parse_e2e_dry_run_text(raw).map_err(|text_err| {
+                format!(
+                    "input starting with `[` failed to parse as Ginkgo JSON ({json_err}) \
+                     and as dry-run text ({text_err})"
+                )
+            }),
+        };
     }
     if trimmed.starts_with('<') {
         return parse_junit_xml(raw);
-    }
-    if let Some(path) = hint_path {
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if ext.eq_ignore_ascii_case("json") {
-                return parse_ginkgo_json(raw);
-            }
-            if ext.eq_ignore_ascii_case("xml") {
-                return parse_junit_xml(raw);
-            }
-        }
     }
     parse_e2e_dry_run_text(raw)
 }
@@ -527,6 +630,12 @@ pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
         message: String,
     }
 
+    #[derive(Deserialize, Default)]
+    struct GinkgoSuiteConfig {
+        #[serde(rename = "DryRun", default)]
+        dry_run: bool,
+    }
+
     #[derive(Deserialize)]
     struct GinkgoSpecReport {
         #[serde(rename = "ContainerHierarchyTexts", default)]
@@ -538,7 +647,7 @@ pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
         #[serde(rename = "FullText", default)]
         full_text: String,
         #[serde(rename = "State", default)]
-        state: String,
+        state: Option<String>,
         #[serde(rename = "RunTime", default)]
         run_time_ns: u64,
         #[serde(rename = "Failure", default)]
@@ -548,7 +657,13 @@ pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
     #[derive(Deserialize)]
     struct GinkgoSuiteReport {
         #[serde(rename = "SuiteDescription", default)]
-        suite_description: String,
+        suite_description: Option<String>,
+        #[serde(rename = "SuiteSucceeded", default)]
+        suite_succeeded: Option<bool>,
+        #[serde(rename = "SuiteConfig", default)]
+        suite_config: Option<GinkgoSuiteConfig>,
+        #[serde(rename = "DryRun", default)]
+        dry_run: Option<bool>,
         #[serde(rename = "SpecReports", default)]
         spec_reports: Option<Vec<GinkgoSpecReport>>,
     }
@@ -565,12 +680,37 @@ pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
         return Err("input is not valid Ginkgo JSON (expected `[` or `{`)".to_owned());
     };
 
+    if suites.is_empty() {
+        return Err("Ginkgo JSON report contains no suite objects".to_owned());
+    }
+
     let mut suite_name = String::new();
+    let mut dry_run = false;
     let mut tests = Vec::new();
 
     for suite in suites {
-        if suite_name.is_empty() && !suite.suite_description.is_empty() {
-            suite_name = suite.suite_description;
+        let has_suite_shape = suite.spec_reports.is_some()
+            || (suite.suite_description.is_some()
+                && (suite.suite_succeeded.is_some() || suite.suite_config.is_some()));
+        if !has_suite_shape {
+            return Err(
+                "unrecognized JSON object: missing Ginkgo v2 suite fields (`SpecReports`, `SuiteDescription`, `SuiteSucceeded`, or `SuiteConfig`)"
+                    .to_owned(),
+            );
+        }
+
+        if suite.suite_config.as_ref().is_some_and(|cfg| cfg.dry_run)
+            || suite.dry_run.unwrap_or(false)
+        {
+            dry_run = true;
+        }
+
+        if suite_name.is_empty() {
+            if let Some(desc) = suite.suite_description {
+                if !desc.is_empty() {
+                    suite_name = desc;
+                }
+            }
         }
         let specs = suite.spec_reports.unwrap_or_default();
         for spec in specs {
@@ -582,14 +722,18 @@ pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
             if id.is_empty() || is_hook_name(&id) {
                 continue;
             }
-            let outcome = match spec.state.to_ascii_lowercase().as_str() {
+            let raw_state = spec.state.as_deref().map(str::trim).unwrap_or("");
+            if raw_state.is_empty() {
+                return Err(format!(
+                    "missing or empty Ginkgo spec `State` for test `{id}`"
+                ));
+            }
+            let outcome = match raw_state.to_ascii_lowercase().as_str() {
                 "passed" | "pass" => ObservedOutcome::Passed,
-                "failed" | "fail" | "panicked" | "timedout" | "aborted" | "interrupted" => {
-                    ObservedOutcome::Failed
-                }
+                "failed" | "fail" | "panicked" | "timedout" => ObservedOutcome::Failed,
+                "aborted" | "interrupted" => ObservedOutcome::Aborted,
                 "skipped" | "skip" => ObservedOutcome::Skipped,
                 "pending" => ObservedOutcome::Pending,
-                "" => ObservedOutcome::Passed,
                 other => {
                     return Err(format!(
                         "unsupported Ginkgo spec state `{other}` for test `{id}`"
@@ -617,6 +761,7 @@ pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
     Ok(ParsedReport {
         format: ReportFormat::GinkgoJson,
         suite_name,
+        dry_run,
         tests,
     })
 }
@@ -711,6 +856,7 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
     let len = bytes.len();
     let mut pos = 0usize;
     let mut suite_name = String::new();
+    let mut dry_run = false;
     let mut tests = Vec::new();
     let mut saw_junit_root = false;
 
@@ -729,7 +875,7 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
         let Some(lt_rel) = raw[pos..].find('<') else {
             if let Some(ref mut tc) = active_case {
                 if tc.in_failure_tag.is_some() {
-                    tc.failure_body.push_str(&raw[pos..]);
+                    tc.failure_body.push_str(&unescape_xml(&raw[pos..]));
                 }
             }
             break;
@@ -738,7 +884,7 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
         let text_chunk = &raw[pos..pos + lt_rel];
         if let Some(ref mut tc) = active_case {
             if tc.in_failure_tag.is_some() && !text_chunk.is_empty() {
-                tc.failure_body.push_str(text_chunk);
+                tc.failure_body.push_str(&unescape_xml(text_chunk));
             }
         }
         pos += lt_rel;
@@ -807,7 +953,7 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
                 }
             } else if let Some(ref mut tc) = active_case {
                 if tc.in_failure_tag.as_deref() == Some(closing_name) {
-                    let body = unescape_xml(tc.failure_body.trim());
+                    let body = tc.failure_body.trim().to_owned();
                     if tc.failure_message.is_none() && !body.is_empty() {
                         tc.failure_message = Some(body);
                     }
@@ -853,6 +999,7 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
                     Some("failed") | Some("error") | Some("panicked") | Some("timedout") => {
                         ObservedOutcome::Failed
                     }
+                    Some("aborted") | Some("interrupted") => ObservedOutcome::Aborted,
                     Some("skipped") => ObservedOutcome::Skipped,
                     Some("pending") => ObservedOutcome::Pending,
                     _ => ObservedOutcome::Passed,
@@ -894,10 +1041,21 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
             }
             "skipped" => {
                 if let Some(ref mut tc) = active_case {
-                    if tc.outcome != ObservedOutcome::Failed {
+                    if !matches!(
+                        tc.outcome,
+                        ObservedOutcome::Failed | ObservedOutcome::Aborted
+                    ) {
                         tc.outcome = ObservedOutcome::Skipped;
                     }
                 }
+            }
+            "property"
+                if attrs.get("name").map(String::as_str) == Some("DryRun")
+                    && attrs
+                        .get("value")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) =>
+            {
+                dry_run = true;
             }
             _ => {}
         }
@@ -917,6 +1075,7 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
     Ok(ParsedReport {
         format: ReportFormat::JunitXml,
         suite_name,
+        dry_run,
         tests,
     })
 }
@@ -1215,6 +1374,7 @@ pub fn parse_e2e_dry_run_text(raw: &str) -> Result<ParsedReport, String> {
     Ok(ParsedReport {
         format: ReportFormat::DryRunText,
         suite_name: "Kubernetes e2e dry-run".to_owned(),
+        dry_run: true,
         tests,
     })
 }
@@ -1249,6 +1409,17 @@ pub fn sync_ledger(
     kubernetes_version: &str,
     conformance_only: bool,
 ) -> Result<SyncResult, String> {
+    if let Some(base) = existing {
+        let base_violations = ledger::validate_ledger(base);
+        if !base_violations.is_empty() {
+            let msgs: Vec<String> = base_violations.into_iter().map(|v| v.message).collect();
+            return Err(format!(
+                "existing ledger failed validation before sync:\n  - {}",
+                msgs.join("\n  - ")
+            ));
+        }
+    }
+
     let mut discovered_ids = BTreeSet::new();
     for test in &report.tests {
         // In Ginkgo v2 `--ginkgo.dry-run --ginkgo.focus='\[Conformance\]'`,
@@ -1394,19 +1565,50 @@ pub struct EvaluationContext<'a> {
     pub runner_label: &'a str,
     /// Optional runner process exit code.
     pub runner_exit_code: Option<i32>,
+    /// Whether this evaluation is an explicit `--scoped` partial-focus run.
+    ///
+    /// When `false` (default full-suite run), any baseline `pass` test missing
+    /// from the report is recorded as a regression. When `true`, only observed
+    /// baseline `pass` tests can regress, while requiring at least one tracked
+    /// ledger test to be observed.
+    pub scoped: bool,
 }
 
 /// Evaluates an observed conformance report against `baseline`, enforcing the
 /// monotonic pass-only ratchet.
 ///
-/// Any `pass` entry in `baseline` that is observed as `Failed`, `Skipped`,
-/// `Pending`, or is **missing** from `report` is recorded as a regression and
-/// sets `summary.ratchet_ok = false`.
+/// Rejects dry-run reports (`report.dry_run == true` or
+/// [`ReportFormat::DryRunText`]) and empty reports (`report.tests.is_empty()`).
+/// Any `pass` entry in `baseline` that is observed as `Failed`, `Aborted`,
+/// `Skipped`, `Pending`, or (in full-suite mode) is **missing** from `report`
+/// is recorded as a regression and sets `summary.ratchet_ok = false`.
 pub fn evaluate_report(
     baseline: &ConformanceLedger,
     report: &ParsedReport,
     ctx: &EvaluationContext<'_>,
 ) -> Result<RatchetEvaluation, String> {
+    if report.format == ReportFormat::DryRunText {
+        return Err(
+            "refusing to evaluate dry-run plaintext report: `run` and `verify`/`apply-report` \
+             require a real Ginkgo JSON or JUnit XML execution report (only `sync` accepts dry-run text)"
+                .to_owned(),
+        );
+    }
+    if report.dry_run {
+        return Err(
+            "refusing to evaluate dry-run report (`DryRun=true`): dry-run output cannot satisfy \
+             the conformance ratchet or promote ledger entries (only `sync` accepts dry-run reports)"
+                .to_owned(),
+        );
+    }
+    if report.tests.is_empty() {
+        return Err(
+            "refusing to evaluate empty conformance report (0 observed tests): \
+             an empty report or zero-match focus cannot satisfy the conformance ratchet"
+                .to_owned(),
+        );
+    }
+
     let promote = ctx.promote;
     let since_stamp = ctx.since_stamp;
     let run_id = ctx.run_id;
@@ -1414,6 +1616,7 @@ pub fn evaluate_report(
     let git_sha = ctx.git_sha;
     let runner_label = ctx.runner_label;
     let runner_exit_code = ctx.runner_exit_code;
+    let scoped = ctx.scoped;
     let base_violations = ledger::validate_ledger(baseline);
     if !base_violations.is_empty() {
         let msgs: Vec<String> = base_violations.into_iter().map(|v| v.message).collect();
@@ -1423,8 +1626,9 @@ pub fn evaluate_report(
         ));
     }
 
-    // Aggregate observed outcomes by test ID. If a duplicate ID appears and
-    // any attempt failed, keep `Failed` sticky so regressions can never be hidden.
+    // Aggregate observed outcomes by test ID deterministically regardless of
+    // encounter order (`Failed` > `Aborted` > `Skipped` > `Pending` > `Passed`)
+    // so neither `(passed, skipped)` nor `(skipped, passed)` can hide a regression.
     let mut observed: BTreeMap<&str, &ObservedTest> = BTreeMap::new();
     for test in &report.tests {
         match observed.get(test.id.as_str()) {
@@ -1432,9 +1636,19 @@ pub fn evaluate_report(
                 observed.insert(test.id.as_str(), test);
             }
             Some(existing) => {
-                if existing.outcome != ObservedOutcome::Failed
-                    && test.outcome == ObservedOutcome::Failed
-                {
+                let replace = match test.outcome.severity().cmp(&existing.outcome.severity()) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => match (
+                        existing.failure_message.as_deref(),
+                        test.failure_message.as_deref(),
+                    ) {
+                        (None, Some(_)) => true,
+                        (Some(a), Some(b)) => b < a,
+                        _ => false,
+                    },
+                };
+                if replace {
                     observed.insert(test.id.as_str(), test);
                 }
             }
@@ -1447,6 +1661,7 @@ pub fn evaluate_report(
     let mut unchanged_pass = 0usize;
     let mut unchanged_pending = 0usize;
     let mut ledger_passed_before = 0usize;
+    let mut observed_ledger_total = 0usize;
     let mut tracked_ids = BTreeSet::new();
 
     let mut updated_entries = Vec::with_capacity(baseline.tests.len());
@@ -1454,6 +1669,9 @@ pub fn evaluate_report(
     for entry in &baseline.tests {
         tracked_ids.insert(entry.id.as_str());
         let obs = observed.get(entry.id.as_str()).copied();
+        if obs.is_some() {
+            observed_ledger_total += 1;
+        }
 
         match entry.status {
             TestStatus::Pass => {
@@ -1477,6 +1695,9 @@ pub fn evaluate_report(
                                 t.outcome.as_str()
                             ),
                         });
+                    }
+                    None if scoped => {
+                        unchanged_pass += 1;
                     }
                     None => {
                         regressions.push(RatchetRegression {
@@ -1528,6 +1749,14 @@ pub fn evaluate_report(
         }
     }
 
+    if !baseline.tests.is_empty() && observed_ledger_total == 0 {
+        return Err(
+            "conformance report matched 0 tests from ledger: refusing to accept a report \
+             with zero ledger coverage"
+                .to_owned(),
+        );
+    }
+
     let mut untracked_in_report = Vec::new();
     for id in observed.keys() {
         if !tracked_ids.contains(*id) {
@@ -1567,7 +1796,12 @@ pub fn evaluate_report(
         .count();
     let observed_failed = observed
         .values()
-        .filter(|t| t.outcome == ObservedOutcome::Failed)
+        .filter(|t| {
+            matches!(
+                t.outcome,
+                ObservedOutcome::Failed | ObservedOutcome::Aborted
+            )
+        })
         .count();
     let observed_skipped = observed
         .values()
@@ -1593,6 +1827,8 @@ pub fn evaluate_report(
         ledger_passed_after,
         ledger_pending_after,
         observed_total: observed.len(),
+        observed_ledger_total,
+        scoped,
         observed_passed,
         observed_failed,
         observed_skipped,
@@ -1619,6 +1855,57 @@ pub fn evaluate_report(
         summary,
         diff,
     })
+}
+
+/// Re-reads `ledger_path` immediately before writing, unions `promotions` with
+/// any intervening `pass` promotions already on disk (so concurrent runners can
+/// never revert a `pass` to `pending`), preserves the existing leading comment
+/// header block (defaulting to [`build_ledger_header`]), verifies the ratchet,
+/// and atomically replaces `ledger_path`.
+pub fn apply_promotions_to_ledger(
+    ledger_path: &Path,
+    promotions: &[LedgerPromotion],
+) -> Result<ConformanceLedger, String> {
+    let latest = ledger::load_ledger(ledger_path)?;
+    let latest_violations = ledger::validate_ledger(&latest);
+    if !latest_violations.is_empty() {
+        let msgs: Vec<String> = latest_violations.into_iter().map(|v| v.message).collect();
+        return Err(format!(
+            "ledger `{}` failed validation immediately before writing promotions:\n  - {}",
+            ledger_path.display(),
+            msgs.join("\n  - ")
+        ));
+    }
+
+    let promo_map: BTreeMap<&str, &str> = promotions
+        .iter()
+        .map(|p| (p.id.as_str(), p.since.as_str()))
+        .collect();
+
+    let mut merged = latest.clone();
+    for entry in &mut merged.tests {
+        if entry.status == TestStatus::Pending {
+            if let Some(since_stamp) = promo_map.get(entry.id.as_str()) {
+                entry.status = TestStatus::Pass;
+                if entry.since.is_empty() {
+                    entry.since = (*since_stamp).to_owned();
+                }
+            }
+        }
+    }
+
+    if let Err(violations) = ledger::check_ratchet(Some(&latest), &merged) {
+        let msgs: Vec<String> = violations.into_iter().map(|v| v.message).collect();
+        return Err(format!(
+            "promoted ledger failed ratchet self-check:\n  - {}",
+            msgs.join("\n  - ")
+        ));
+    }
+
+    let header = ledger::read_leading_comments(ledger_path)
+        .unwrap_or_else(|| build_ledger_header(&merged.kubernetes_version, None));
+    ledger::write_ledger(ledger_path, &merged, Some(&header))?;
+    Ok(merged)
 }
 
 /// Renders a canonical Ginkgo v2-compatible JSON report from a [`ParsedReport`].
@@ -1649,19 +1936,29 @@ pub fn render_canonical_ginkgo_json(report: &ParsedReport) -> Result<String, Str
     }
 
     #[derive(Serialize)]
+    struct SyntheticSuiteConfig {
+        #[serde(rename = "DryRun")]
+        dry_run: bool,
+    }
+
+    #[derive(Serialize)]
     struct SyntheticSuite<'a> {
         #[serde(rename = "SuiteDescription")]
         suite_description: &'a str,
         #[serde(rename = "SuiteSucceeded")]
         suite_succeeded: bool,
+        #[serde(rename = "SuiteConfig")]
+        suite_config: SyntheticSuiteConfig,
         #[serde(rename = "SpecReports")]
         spec_reports: Vec<SyntheticSpec<'a>>,
     }
 
-    let suite_succeeded = report
-        .tests
-        .iter()
-        .all(|t| t.outcome != ObservedOutcome::Failed);
+    let suite_succeeded = report.tests.iter().all(|t| {
+        !matches!(
+            t.outcome,
+            ObservedOutcome::Failed | ObservedOutcome::Aborted
+        )
+    });
     let specs: Vec<SyntheticSpec<'_>> = report
         .tests
         .iter()
@@ -1681,6 +1978,9 @@ pub fn render_canonical_ginkgo_json(report: &ParsedReport) -> Result<String, Str
     let suites = vec![SyntheticSuite {
         suite_description: &report.suite_name,
         suite_succeeded,
+        suite_config: SyntheticSuiteConfig {
+            dry_run: report.dry_run,
+        },
         spec_reports: specs,
     }];
 
@@ -1696,7 +1996,12 @@ pub fn render_canonical_junit_xml(report: &ParsedReport) -> String {
     let failures = report
         .tests
         .iter()
-        .filter(|t| t.outcome == ObservedOutcome::Failed)
+        .filter(|t| {
+            matches!(
+                t.outcome,
+                ObservedOutcome::Failed | ObservedOutcome::Aborted
+            )
+        })
         .count();
     let skipped = report
         .tests
@@ -1722,6 +2027,11 @@ pub fn render_canonical_junit_xml(report: &ParsedReport) -> String {
         escape_xml(&report.suite_name),
         report.tests.len()
     );
+    if report.dry_run {
+        out.push_str("    <properties>\n");
+        out.push_str("      <property name=\"DryRun\" value=\"true\" />\n");
+        out.push_str("    </properties>\n");
+    }
 
     for test in &report.tests {
         let secs = (test.duration_ms as f64) / 1000.0;
@@ -1733,7 +2043,7 @@ pub fn render_canonical_junit_xml(report: &ParsedReport) -> String {
                     "    <testcase name=\"{escaped_name}\" time=\"{secs:.3}\" />"
                 );
             }
-            ObservedOutcome::Failed => {
+            ObservedOutcome::Failed | ObservedOutcome::Aborted => {
                 let msg = test
                     .failure_message
                     .as_deref()
@@ -1858,6 +2168,7 @@ pub fn write_archived_run(
     write_immutable_file(&junit_xml_path, &junit_content)?;
     write_immutable_file(&summary_json_path, &summary_content)?;
     write_immutable_file(&ledger_diff_json_path, &diff_content)?;
+    lock_archive_dir(run_dir)?;
 
     Ok(ArchivedRun {
         run_dir: run_dir.to_path_buf(),
@@ -1871,29 +2182,120 @@ pub fn write_archived_run(
 fn write_immutable_file(path: &Path, contents: &str) -> Result<(), String> {
     fs::write(path, contents)
         .map_err(|err| format!("failed to write artifact `{}`: {err}", path.display()))?;
-    let mut perms = fs::metadata(path)
-        .map_err(|err| format!("failed to stat artifact `{}`: {err}", path.display()))?
-        .permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(path, perms).map_err(|err| {
-        format!(
-            "failed to mark artifact `{}` read-only: {err}",
-            path.display()
-        )
-    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).map_err(|err| {
+            format!(
+                "failed to set mode 0444 on artifact `{}`: {err}",
+                path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(path)
+            .map_err(|err| format!("failed to stat artifact `{}`: {err}", path.display()))?
+            .permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms).map_err(|err| {
+            format!(
+                "failed to mark artifact `{}` read-only: {err}",
+                path.display()
+            )
+        })?;
+    }
     Ok(())
+}
+
+fn lock_archive_dir(run_dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(run_dir, fs::Permissions::from_mode(0o555)).map_err(|err| {
+            format!(
+                "failed to set mode 0555 on archive directory `{}`: {err}",
+                run_dir.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(run_dir)
+            .map_err(|err| {
+                format!(
+                    "failed to stat archive directory `{}`: {err}",
+                    run_dir.display()
+                )
+            })?
+            .permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(run_dir, perms).map_err(|err| {
+            format!(
+                "failed to mark archive directory `{}` read-only: {err}",
+                run_dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn create_unique_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let ts = current_unix_secs();
+    for _ in 0..1000 {
+        let seq = DRY_RUN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{prefix}-{pid}-{ts}-{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(TempDirGuard::new(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temp dir `{}`: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "exhausted unique temp dir attempts under `{}`",
+        base.display()
+    ))
 }
 
 /// Runs unmodified upstream `e2e.test --ginkgo.dry-run` to capture a Ginkgo
 /// JSON report of all `[Conformance]` tests.
 pub fn run_e2e_dry_run(e2e_bin: &Path, focus: &str) -> Result<(ParsedReport, String), String> {
-    let pid = std::process::id();
-    let ts = current_unix_secs();
-    let tmp_dir = std::env::temp_dir().join(format!("rustkube-e2e-dryrun-{pid}-{ts}"));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|err| format!("failed to create temp dir `{}`: {err}", tmp_dir.display()))?;
-
-    let json_path = tmp_dir.join("dry-run.json");
+    let tmp_guard = create_unique_temp_dir("rustkube-e2e-dryrun")?;
+    let json_path = tmp_guard.path().join("dry-run.json");
     let output = Command::new(e2e_bin)
         .args([
             "--ginkgo.dry-run",
@@ -1903,7 +2305,6 @@ pub fn run_e2e_dry_run(e2e_bin: &Path, focus: &str) -> Result<(ParsedReport, Str
         ])
         .output()
         .map_err(|err| {
-            let _ = fs::remove_dir_all(&tmp_dir);
             format!(
                 "failed to invoke `{}` for dry-run: {err}",
                 e2e_bin.display()
@@ -1913,7 +2314,6 @@ pub fn run_e2e_dry_run(e2e_bin: &Path, focus: &str) -> Result<(ParsedReport, Str
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let _ = fs::remove_dir_all(&tmp_dir);
         return Err(format!(
             "`{}` --ginkgo.dry-run failed ({}):\nstdout: {}\nstderr: {}",
             e2e_bin.display(),
@@ -1923,7 +2323,7 @@ pub fn run_e2e_dry_run(e2e_bin: &Path, focus: &str) -> Result<(ParsedReport, Str
         ));
     }
 
-    let result = if json_path.exists() {
+    if json_path.exists() {
         let raw_json = fs::read_to_string(&json_path).map_err(|err| {
             format!(
                 "failed to read dry-run Ginkgo JSON `{}`: {err}",
@@ -1934,10 +2334,7 @@ pub fn run_e2e_dry_run(e2e_bin: &Path, focus: &str) -> Result<(ParsedReport, Str
     } else {
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         parse_e2e_dry_run_text(&stdout).map(|rep| (rep, stdout))
-    };
-
-    let _ = fs::remove_dir_all(&tmp_dir);
-    result
+    }
 }
 
 /// Executes an end-to-end conformance run using unmodified `e2e.test` or
@@ -1947,7 +2344,7 @@ pub fn execute_conformance_run(
     config: &RunConfig,
 ) -> Result<(RatchetEvaluation, ArchivedRun), String> {
     validate_wire_content_type(&config.wire_content_type)?;
-    audit_extra_args(&config.extra_args)?;
+    audit_extra_args(config.runner, &config.extra_args)?;
 
     let baseline = ledger::load_ledger(&config.ledger_path)?;
     let base_violations = ledger::validate_ledger(&baseline);
@@ -1960,6 +2357,22 @@ pub fn execute_conformance_run(
         ));
     }
 
+    // Validate all runner arguments BEFORE creating any archive directory so
+    // rejected invocations leave zero stray directories behind.
+    let validated_sonobuoy_args = match config.runner {
+        ConformanceRunner::E2e => {
+            let _ = build_e2e_args(
+                config,
+                Path::new(".runner-report.json"),
+                Path::new(".runner-junit.xml"),
+            )?;
+            None
+        }
+        ConformanceRunner::Sonobuoy => {
+            Some(build_sonobuoy_args(config, &baseline.kubernetes_version)?)
+        }
+    };
+
     let unix_secs = current_unix_secs();
     let compact_ts = format_utc_compact(unix_secs);
     let iso_ts = format_utc_iso(unix_secs);
@@ -1967,6 +2380,7 @@ pub fn execute_conformance_run(
     let default_run_id = format!("{compact_ts}-{git_sha}");
     let requested_run_id = config.run_id.as_deref().unwrap_or(&default_run_id);
     let (run_id, run_dir) = create_unique_run_dir(&config.archive_dir, requested_run_id)?;
+    let mut run_dir_guard = TempDirGuard::new(run_dir.clone());
 
     let raw_report_json_path = run_dir.join(".runner-report.json");
     let raw_junit_xml_path = run_dir.join(".runner-junit.xml");
@@ -1987,9 +2401,11 @@ pub fn execute_conformance_run(
             (status.code(), json_raw, junit_raw)
         }
         ConformanceRunner::Sonobuoy => {
-            let args = build_sonobuoy_args(config)?;
+            let args = validated_sonobuoy_args
+                .as_deref()
+                .expect("validated sonobuoy args");
             let status = Command::new(&config.sonobuoy_bin)
-                .args(&args)
+                .args(args)
                 .status()
                 .map_err(|err| {
                     format!(
@@ -1997,6 +2413,14 @@ pub fn execute_conformance_run(
                         config.sonobuoy_bin.display()
                     )
                 })?;
+
+            if !status.success() {
+                return Err(format!(
+                    "`{} run` exited with non-zero status {status}; refusing to invoke \
+                     `sonobuoy retrieve` to avoid ingesting stale artifacts from a prior run",
+                    config.sonobuoy_bin.display()
+                ));
+            }
 
             let tarball = run_dir.join("sonobuoy-results.tar.gz");
             let mut retrieve = Command::new(&config.sonobuoy_bin);
@@ -2048,7 +2472,7 @@ pub fn execute_conformance_run(
         }
     };
 
-    let parsed = if let Some(ref json) = raw_ginkgo_json {
+    let mut parsed = if let Some(ref json) = raw_ginkgo_json {
         parse_ginkgo_json(json)?
     } else if let Some(ref xml) = raw_junit_xml {
         parse_junit_xml(xml)?
@@ -2060,6 +2484,18 @@ pub fn execute_conformance_run(
         ));
     };
 
+    // Defense-in-depth: if both JSON and JUnit XML were emitted, reject if
+    // either signals `DryRun=true`.
+    if !parsed.dry_run {
+        if let Some(ref xml) = raw_junit_xml {
+            if let Ok(junit_rep) = parse_junit_xml(xml) {
+                if junit_rep.dry_run {
+                    parsed.dry_run = true;
+                }
+            }
+        }
+    }
+
     let since_default = if git_sha != "nogit" {
         git_sha.clone()
     } else {
@@ -2067,7 +2503,7 @@ pub fn execute_conformance_run(
     };
     let since_stamp = config.since.as_deref().unwrap_or(&since_default);
 
-    let evaluation = evaluate_report(
+    let mut evaluation = evaluate_report(
         &baseline,
         &parsed,
         &EvaluationContext {
@@ -2078,6 +2514,7 @@ pub fn execute_conformance_run(
             git_sha: &git_sha,
             runner_label: config.runner.as_str(),
             runner_exit_code,
+            scoped: config.scoped,
         },
     )?;
 
@@ -2088,17 +2525,11 @@ pub fn execute_conformance_run(
         raw_junit_xml.as_deref(),
         &evaluation,
     )?;
+    run_dir_guard.disarm();
 
     if evaluation.is_ok() && config.promote && evaluation.summary.promoted {
-        if let Err(violations) = ledger::check_ratchet(Some(&baseline), &evaluation.updated_ledger)
-        {
-            let msgs: Vec<String> = violations.into_iter().map(|v| v.message).collect();
-            return Err(format!(
-                "promoted ledger failed ratchet self-check:\n  - {}",
-                msgs.join("\n  - ")
-            ));
-        }
-        ledger::write_ledger(&config.ledger_path, &evaluation.updated_ledger, None)?;
+        let merged = apply_promotions_to_ledger(&config.ledger_path, &evaluation.diff.promotions)?;
+        evaluation.updated_ledger = merged;
     }
 
     Ok((evaluation, archived))
@@ -2147,16 +2578,25 @@ where
 }
 
 /// Builds the header comment block for a synced `conformance/ledger.toml`.
+///
+/// When `tarball_sha256` is `None` (or empty) and `kubernetes_version` matches
+/// [`DEFAULT_KUBERNETES_VERSION`], defaults to
+/// [`PINNED_KUBERNETES_TEST_TARBALL_SHA256`].
 pub fn build_ledger_header(kubernetes_version: &str, tarball_sha256: Option<&str>) -> String {
     let mut header = ledger::DEFAULT_LEDGER_HEADER.to_owned();
     let _ = write!(
         header,
         "\n#\n# Upstream test suite source:\n#   Kubernetes {kubernetes_version} kubernetes-test-linux-amd64.tar.gz"
     );
-    if let Some(sha) = tarball_sha256 {
-        if !sha.trim().is_empty() {
-            let _ = write!(header, "\n#   SHA256: {}", sha.trim());
-        }
+    let effective_sha = tarball_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (kubernetes_version == DEFAULT_KUBERNETES_VERSION)
+                .then_some(PINNED_KUBERNETES_TEST_TARBALL_SHA256)
+        });
+    if let Some(sha) = effective_sha {
+        let _ = write!(header, "\n#   SHA256: {sha}");
     }
     header
 }
@@ -2410,6 +2850,7 @@ S [0.000 seconds]\n\
         let report = ParsedReport {
             format: ReportFormat::GinkgoJson,
             suite_name: "test".to_owned(),
+            dry_run: false,
             tests: vec![
                 ObservedTest {
                     id: "[sig-apps] Deployment fails [Conformance]".to_owned(),
@@ -2443,6 +2884,7 @@ S [0.000 seconds]\n\
                 git_sha: "deadbeef",
                 runner_label: "verify",
                 runner_exit_code: None,
+                scoped: false,
             },
         )
         .expect("evaluate");
@@ -2478,32 +2920,57 @@ S [0.000 seconds]\n\
     }
 
     #[test]
-    fn enforces_native_protobuf_and_rejects_json_overrides() {
+    fn enforces_native_protobuf_and_rejects_reserved_extra_args() {
         assert!(validate_wire_content_type(REQUIRED_WIRE_CONTENT_TYPE).is_ok());
         assert!(validate_wire_content_type("application/json").is_err());
 
+        // Direct e2e.test rejects wire overrides, dry-run, report-path hijacks, and --ginkgo.nodes.
+        for bad in [
+            vec!["--kube-api-content-type=application/json"],
+            vec!["--kube-api-content-type", "application/json"],
+            vec!["--kube-api-content-type=application/vnd.kubernetes.protobuf"],
+            vec!["--ginkgo.dry-run"],
+            vec!["-ginkgo.dry-run"],
+            vec!["--ginkgo.dry-run=true"],
+            vec!["--ginkgo.json-report=/tmp/hijack.json"],
+            vec!["--ginkgo.junit-report=/tmp/hijack.xml"],
+            vec!["--ginkgo.nodes=4"],
+        ] {
+            let owned: Vec<String> = bad.into_iter().map(str::to_owned).collect();
+            assert!(
+                audit_extra_args(ConformanceRunner::E2e, &owned).is_err(),
+                "e2e must reject {owned:?}"
+            );
+        }
         assert!(
-            audit_extra_args(&["--kube-api-content-type=application/json".to_owned()]).is_err()
+            audit_extra_args(
+                ConformanceRunner::E2e,
+                &["--provider=skeleton".to_owned(), "--ginkgo.v".to_owned()]
+            )
+            .is_ok()
         );
+
+        // Sonobuoy rejects --plugin-env, e2e.E2E_EXTRA_ARGS, --mode, and wire overrides.
+        for bad in [
+            vec!["--plugin-env=e2e.E2E_EXTRA_ARGS="],
+            vec!["-plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type=application/json"],
+            vec!["--plugin-env", "e2e.E2E_FOCUS=foo"],
+            vec!["--mode=quick"],
+            vec!["-mode=quick"],
+            vec!["--mode", "quick"],
+            vec!["e2e.E2E_EXTRA_ARGS=--foo"],
+        ] {
+            let owned: Vec<String> = bad.into_iter().map(str::to_owned).collect();
+            assert!(
+                audit_extra_args(ConformanceRunner::Sonobuoy, &owned).is_err(),
+                "sonobuoy must reject {owned:?}"
+            );
+        }
         assert!(
-            audit_extra_args(&[
-                "--kube-api-content-type".to_owned(),
-                "application/json".to_owned()
-            ])
-            .is_err()
-        );
-        assert!(
-            audit_extra_args(&[
-                "--plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type=application/json"
-                    .to_owned()
-            ])
-            .is_err()
-        );
-        assert!(
-            audit_extra_args(&[
-                "--kube-api-content-type=application/vnd.kubernetes.protobuf".to_owned(),
-                "--provider=skeleton".to_owned()
-            ])
+            audit_extra_args(
+                ConformanceRunner::Sonobuoy,
+                &["--namespace=sonobuoy-test".to_owned()]
+            )
             .is_ok()
         );
     }

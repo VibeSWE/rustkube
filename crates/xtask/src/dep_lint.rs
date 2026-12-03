@@ -856,7 +856,9 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
                     violations.push(Violation {
                         rule: RuleId::Adr020BannedCrate,
                         crate_name: root_name.to_owned(),
-                        message: "ADR-020 bans `libnftnl` outside `rk-proxy-nft` (use direct netlink)".to_owned(),
+                        message:
+                            "ADR-020 bans `libnftnl` outside `rk-proxy-nft` (use direct netlink)"
+                                .to_owned(),
                         path: path.clone(),
                     });
                 }

@@ -5,6 +5,13 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      conformance_report:
+        description: "Optional Ginkgo JSON or JUnit XML conformance report path to verify against conformance/ledger.toml"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -39,6 +46,7 @@ jobs:
       - name: Run Tier-1 PR gate
         env:
           CI_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+          CI_CONFORMANCE_REPORT: ${{ inputs.conformance_report || vars.CI_CONFORMANCE_REPORT || '' }}
           CI_TIER1_MAX_SECS: "90"
           CI_ENFORCE_BUDGET: "1"
         run: ./scripts/ci-tier1.sh

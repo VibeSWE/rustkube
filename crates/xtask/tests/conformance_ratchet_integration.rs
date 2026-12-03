@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use xtask::conformance_ratchet::{LedgerDiff, RunSummary};
+use xtask::conformance_ratchet::{
+    self, ConformanceRunner, LedgerDiff, LedgerPromotion, ObservedOutcome, RunConfig, RunSummary,
+};
 use xtask::ledger::{self, REQUIRED_WIRE_CONTENT_TYPE, TestStatus};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -61,7 +63,25 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        make_tree_writable(&self.root);
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+fn make_tree_writable(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.is_dir() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    make_tree_writable(&entry.path());
+                }
+            }
+        } else {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+        }
     }
 }
 
@@ -100,6 +120,24 @@ fn assert_immutable_archive(run_dir: &Path) -> (RunSummary, LedgerDiff) {
             meta.permissions().readonly(),
             "archived artifact `{}` must be marked read-only for immutability",
             artifact.display()
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o444,
+            "archived artifact `{}` must have explicit mode 0444",
+            artifact.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let dir_meta = fs::metadata(run_dir).expect("stat archive run dir");
+        assert_eq!(
+            dir_meta.permissions().mode() & 0o777,
+            0o555,
+            "finalized archive run dir `{}` must have explicit mode 0555",
+            run_dir.display()
         );
     }
 
@@ -239,6 +277,11 @@ fn sync_from_dry_run_populates_ledger_preserves_pass_and_passes_ledger_check() {
     assert!(
         !reject.status.success(),
         "sync must refuse dropping a `pass` test"
+    );
+    let reject_stderr = String::from_utf8_lossy(&reject.stderr);
+    assert!(
+        reject_stderr.contains("passing test(s) missing from upstream dry-run"),
+        "expected shrunk `[sig-...]` text file to parse as dry-run text and fail specifically for missing pass test, got: {reject_stderr}"
     );
 }
 
@@ -684,4 +727,781 @@ fn checked_in_conformance_ledger_contains_real_v1_37_3_conformance_suite() {
         .expect("re-serialized checked-in ledger must parse");
     assert_eq!(reparsed, ledger);
     ledger::check_ratchet(None, &ledger).expect("checked-in ledger must pass check_ratchet");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_rejects_dry_run_reserved_flags_nodes_on_e2e_and_leaves_no_stray_archive_dirs() {
+    let tmp = TempDir::new("reject-flags");
+    let ledger_path = tmp.write_file(
+        "ledger.toml",
+        r#"schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-apps] Deployment scaling [Conformance]"
+status = "pending"
+track = "06-controllers"
+owner = "sig-apps"
+"#,
+    );
+
+    let marker = tmp.path("should-not-run.marker");
+    let mock_bin = tmp.write_executable(
+        "mock-runner",
+        &format!(
+            "#!/usr/bin/env bash\ntouch \"{}\"\nexit 0\n",
+            marker.display()
+        ),
+    );
+    let archive_root = tmp.path("archives");
+
+    let rejected_e2e_cases: &[&[&str]] = &[
+        &["--extra-arg=--ginkgo.dry-run", "--promote"],
+        &["--extra-arg=-ginkgo.dry-run", "--promote"],
+        &["--extra-arg=--ginkgo.json-report=/tmp/hijack.json"],
+        &["--extra-arg=--ginkgo.junit-report=/tmp/hijack.xml"],
+        &["--extra-arg=--kube-api-content-type=application/json"],
+        &["--nodes", "4"],
+    ];
+
+    for extra in rejected_e2e_cases {
+        let out = Command::new(xtask_bin())
+            .args(["conformance-ratchet", "run", "--e2e-bin"])
+            .arg(&mock_bin)
+            .arg("--ledger")
+            .arg(&ledger_path)
+            .arg("--archive-dir")
+            .arg(&archive_root)
+            .args(*extra)
+            .output()
+            .expect("invoke run with rejected e2e args");
+        assert!(!out.status.success(), "e2e run must reject {extra:?}");
+        assert!(
+            !marker.exists(),
+            "runner must not be invoked for rejected e2e args {extra:?}"
+        );
+        assert!(
+            !archive_root.exists(),
+            "rejected e2e args {extra:?} must not create stray archive directory"
+        );
+    }
+
+    // Check `--nodes` error message clearly explains direct e2e.test limitation.
+    let nodes_out = Command::new(xtask_bin())
+        .args(["conformance-ratchet", "run", "--e2e-bin"])
+        .arg(&mock_bin)
+        .arg("--ledger")
+        .arg(&ledger_path)
+        .arg("--archive-dir")
+        .arg(&archive_root)
+        .args(["--nodes", "4"])
+        .output()
+        .expect("run --nodes on e2e");
+    let nodes_stderr = String::from_utf8_lossy(&nodes_out.stderr);
+    assert!(
+        nodes_stderr.contains("--ginkgo.nodes"),
+        "expected clear --ginkgo.nodes error message, got: {nodes_stderr}"
+    );
+
+    // Sonobuoy rejects --plugin-env, e2e.E2E_EXTRA_ARGS, and --mode via --extra-arg.
+    let rejected_sonobuoy_cases: &[&[&str]] = &[
+        &["--extra-arg=--plugin-env=e2e.E2E_EXTRA_ARGS="],
+        &["--extra-arg=-plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type=application/json"],
+        &["--extra-arg=--plugin-env", "--extra-arg=e2e.E2E_FOCUS=foo"],
+        &["--extra-arg=--mode=quick"],
+        &["--extra-arg=-mode=quick"],
+    ];
+
+    for extra in rejected_sonobuoy_cases {
+        let out = Command::new(xtask_bin())
+            .args([
+                "conformance-ratchet",
+                "run",
+                "--runner",
+                "sonobuoy",
+                "--sonobuoy-bin",
+            ])
+            .arg(&mock_bin)
+            .arg("--ledger")
+            .arg(&ledger_path)
+            .arg("--archive-dir")
+            .arg(&archive_root)
+            .args(*extra)
+            .output()
+            .expect("invoke run with rejected sonobuoy args");
+        assert!(!out.status.success(), "sonobuoy run must reject {extra:?}");
+        assert!(
+            !marker.exists(),
+            "sonobuoy must not be invoked for rejected args {extra:?}"
+        );
+        assert!(
+            !archive_root.exists(),
+            "rejected sonobuoy args {extra:?} must not create stray archive directory"
+        );
+    }
+}
+
+#[test]
+fn verify_rejects_dry_run_json_junit_and_dry_run_text_without_promoting_or_archiving() {
+    let tmp = TempDir::new("reject-dry-run");
+    let ledger_path = tmp.write_file(
+        "ledger.toml",
+        r#"schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-apps] Deployment scaling [Conformance]"
+status = "pending"
+track = "06-controllers"
+owner = "sig-apps"
+"#,
+    );
+    let archive_root = tmp.path("archives");
+
+    // 1. Ginkgo JSON with SuiteConfig.DryRun = true.
+    let dry_json = tmp.write_file(
+        "dry-run.json",
+        r#"[
+  {
+    "SuiteDescription": "Kubernetes e2e suite",
+    "SuiteSucceeded": true,
+    "SuiteConfig": { "DryRun": true },
+    "SpecReports": [
+      {
+        "ContainerHierarchyTexts": ["[sig-apps]"],
+        "LeafNodeType": "It",
+        "LeafNodeText": "Deployment scaling [Conformance]",
+        "State": "passed",
+        "RunTime": 0
+      }
+    ]
+  }
+]"#,
+    );
+
+    // 2. JUnit XML with <property name="DryRun" value="true" />.
+    let dry_xml = tmp.write_file(
+        "dry-run.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="Kubernetes e2e suite" tests="1" failures="0">
+    <properties>
+      <property name="DryRun" value="true" />
+    </properties>
+    <testcase name="[It] [sig-apps] Deployment scaling [Conformance]" time="0.000" />
+  </testsuite>
+</testsuites>
+"#,
+    );
+
+    // 3. Dry-run plaintext file starting with `[sig-...`.
+    let dry_txt = tmp.write_file(
+        "dry-run.txt",
+        "[sig-apps] Deployment scaling [Conformance]\n",
+    );
+
+    for path in [&dry_json, &dry_xml, &dry_txt] {
+        let out = Command::new(xtask_bin())
+            .args(["conformance-ratchet", "verify", "--ledger"])
+            .arg(&ledger_path)
+            .arg("--report")
+            .arg(path)
+            .arg("--promote")
+            .arg("--archive-dir")
+            .arg(&archive_root)
+            .output()
+            .expect("run verify on dry-run input");
+        assert!(
+            !out.status.success(),
+            "verify must reject dry-run input `{}`",
+            path.display()
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("dry-run"),
+            "expected dry-run rejection message for `{}`, got: {stderr}",
+            path.display()
+        );
+    }
+
+    assert!(
+        !archive_root.exists(),
+        "rejected dry-run verify calls must not leave stray archive dirs"
+    );
+    let after = ledger::load_ledger(&ledger_path).expect("reload ledger");
+    assert_eq!(
+        after.tests[0].status,
+        TestStatus::Pending,
+        "dry-run report must never promote pending test to pass"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_sonobuoy_run_never_calls_retrieve_or_promotes() {
+    let tmp = TempDir::new("sonobuoy-launch-fail");
+    let ledger_path = tmp.write_file(
+        "ledger.toml",
+        r#"schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-apps] Deployment scaling [Conformance]"
+status = "pending"
+track = "06-controllers"
+owner = "sig-apps"
+"#,
+    );
+
+    let retrieve_marker = tmp.path("retrieve-called.marker");
+    let mock_sonobuoy = tmp.write_executable(
+        "mock-sonobuoy-fail",
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+sub="$1"
+shift
+if [[ "$sub" == "run" ]]; then
+  echo "simulated launch failure" >&2
+  exit 1
+elif [[ "$sub" == "retrieve" ]]; then
+  touch "{marker}"
+  exit 0
+fi
+exit 2
+"#,
+            marker = retrieve_marker.display()
+        ),
+    );
+
+    let archive_root = tmp.path("archives");
+    let out = Command::new(xtask_bin())
+        .args([
+            "conformance-ratchet",
+            "run",
+            "--runner",
+            "sonobuoy",
+            "--sonobuoy-bin",
+        ])
+        .arg(&mock_sonobuoy)
+        .arg("--ledger")
+        .arg(&ledger_path)
+        .arg("--archive-dir")
+        .arg(&archive_root)
+        .arg("--promote")
+        .output()
+        .expect("run failing sonobuoy");
+
+    assert!(
+        !out.status.success(),
+        "failed sonobuoy run must exit non-zero"
+    );
+    assert!(
+        !retrieve_marker.exists(),
+        "sonobuoy retrieve must NEVER be called when `sonobuoy run` fails"
+    );
+    let after = ledger::load_ledger(&ledger_path).expect("reload ledger");
+    assert_eq!(after.tests[0].status, TestStatus::Pending);
+}
+
+#[test]
+fn sonobuoy_args_pin_k8s_version_forward_focus_skip_nodes_and_emit_protobuf_last() {
+    let config = RunConfig {
+        runner: ConformanceRunner::Sonobuoy,
+        e2e_bin: PathBuf::from("e2e.test"),
+        sonobuoy_bin: PathBuf::from("sonobuoy"),
+        kubeconfig: Some(PathBuf::from("/tmp/kubeconfig")),
+        wire_content_type: REQUIRED_WIRE_CONTENT_TYPE.to_owned(),
+        focus: r"\[sig-node\].*\[Conformance\]".to_owned(),
+        skip: Some(r"\[Slow\]".to_owned()),
+        nodes: Some(4),
+        extra_args: vec!["--namespace=sonobuoy-ci".to_owned()],
+        ledger_path: PathBuf::from("conformance/ledger.toml"),
+        archive_dir: PathBuf::from("target/conformance-runs"),
+        promote: false,
+        since: None,
+        run_id: None,
+        scoped: true,
+    };
+
+    let args =
+        conformance_ratchet::build_sonobuoy_args(&config, "v1.37.3").expect("build sonobuoy args");
+    assert!(args.contains(&"--kubernetes-version=v1.37.3".to_owned()));
+    assert!(args.contains(&r"--plugin-env=e2e.E2E_FOCUS=\[sig-node\].*\[Conformance\]".to_owned()));
+    assert!(args.contains(&r"--plugin-env=e2e.E2E_SKIP=\[Slow\]".to_owned()));
+    assert!(args.contains(&"--plugin-env=e2e.E2E_PARALLEL=4".to_owned()));
+    assert!(args.contains(&"--namespace=sonobuoy-ci".to_owned()));
+    assert_eq!(
+        args.last().map(String::as_str),
+        Some(
+            "--plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type=application/vnd.kubernetes.protobuf"
+        ),
+        "protobuf E2E_EXTRA_ARGS must be emitted LAST in build_sonobuoy_args"
+    );
+}
+
+#[test]
+fn rejects_empty_unrecognized_json_and_missing_state() {
+    let tmp = TempDir::new("malformed-reports");
+    let ledger_path = tmp.write_file(
+        "ledger.toml",
+        r#"schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-apps] Deployment scaling [Conformance]"
+status = "pending"
+track = "06-controllers"
+owner = "sig-apps"
+"#,
+    );
+
+    // Direct parser checks for unrecognized objects and missing/empty State.
+    assert!(conformance_ratchet::parse_ginkgo_json("{}").is_err());
+    assert!(conformance_ratchet::parse_ginkgo_json("[]").is_err());
+    assert!(conformance_ratchet::parse_ginkgo_json("[{}]").is_err());
+    assert!(conformance_ratchet::parse_ginkgo_json(r#"{"foo":"bar"}"#).is_err());
+
+    let missing_state = r#"[{
+      "SuiteDescription": "Kubernetes e2e suite",
+      "SpecReports": [{
+        "ContainerHierarchyTexts": ["[sig-apps]"],
+        "LeafNodeType": "It",
+        "LeafNodeText": "Deployment scaling [Conformance]"
+      }]
+    }]"#;
+    assert!(
+        conformance_ratchet::parse_ginkgo_json(missing_state).is_err(),
+        "missing State must be rejected"
+    );
+
+    let empty_state = r#"[{
+      "SuiteDescription": "Kubernetes e2e suite",
+      "SpecReports": [{
+        "ContainerHierarchyTexts": ["[sig-apps]"],
+        "LeafNodeType": "It",
+        "LeafNodeText": "Deployment scaling [Conformance]",
+        "State": ""
+      }]
+    }]"#;
+    assert!(
+        conformance_ratchet::parse_ginkgo_json(empty_state).is_err(),
+        "empty State must be rejected"
+    );
+
+    // Empty SpecReports and `{}` must both exit non-zero in `verify`.
+    let empty_specs_file = tmp.write_file(
+        "empty-specs.json",
+        r#"[{"SuiteDescription":"Kubernetes e2e suite","SuiteSucceeded":true,"SpecReports":[]}]"#,
+    );
+    let empty_obj_file = tmp.write_file("empty-obj.json", "{}");
+    let missing_state_file = tmp.write_file("missing-state.json", missing_state);
+
+    for path in [&empty_specs_file, &empty_obj_file, &missing_state_file] {
+        let out = Command::new(xtask_bin())
+            .args(["conformance-ratchet", "verify", "--ledger"])
+            .arg(&ledger_path)
+            .arg("--report")
+            .arg(path)
+            .output()
+            .expect("run verify on malformed/empty report");
+        assert!(
+            !out.status.success(),
+            "verify must reject `{}`",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn duplicate_outcomes_aggregate_deterministically_regardless_of_order() {
+    let tmp = TempDir::new("dup-outcomes");
+    let ledger_path = tmp.write_file(
+        "ledger.toml",
+        r#"schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-node] Pods lifecycle [Conformance]"
+status = "pass"
+track = "07-kubelet-runtime"
+owner = "sig-node"
+since = "abc1234"
+"#,
+    );
+
+    let passed_then_skipped = tmp.write_file(
+        "passed-then-skipped.json",
+        r#"[{
+  "SuiteDescription": "Kubernetes e2e suite",
+  "SuiteSucceeded": true,
+  "SpecReports": [
+    {
+      "ContainerHierarchyTexts": ["[sig-node]"],
+      "LeafNodeType": "It",
+      "LeafNodeText": "Pods lifecycle [Conformance]",
+      "State": "passed",
+      "RunTime": 1000000
+    },
+    {
+      "ContainerHierarchyTexts": ["[sig-node]"],
+      "LeafNodeType": "It",
+      "LeafNodeText": "Pods lifecycle [Conformance]",
+      "State": "skipped",
+      "RunTime": 0
+    }
+  ]
+}]"#,
+    );
+
+    let skipped_then_passed = tmp.write_file(
+        "skipped-then-passed.json",
+        r#"[{
+  "SuiteDescription": "Kubernetes e2e suite",
+  "SuiteSucceeded": true,
+  "SpecReports": [
+    {
+      "ContainerHierarchyTexts": ["[sig-node]"],
+      "LeafNodeType": "It",
+      "LeafNodeText": "Pods lifecycle [Conformance]",
+      "State": "skipped",
+      "RunTime": 0
+    },
+    {
+      "ContainerHierarchyTexts": ["[sig-node]"],
+      "LeafNodeType": "It",
+      "LeafNodeText": "Pods lifecycle [Conformance]",
+      "State": "passed",
+      "RunTime": 1000000
+    }
+  ]
+}]"#,
+    );
+
+    for path in [&passed_then_skipped, &skipped_then_passed] {
+        let out = Command::new(xtask_bin())
+            .args(["conformance-ratchet", "verify", "--ledger"])
+            .arg(&ledger_path)
+            .arg("--report")
+            .arg(path)
+            .output()
+            .expect("verify duplicate outcome report");
+        assert!(
+            !out.status.success(),
+            "duplicate (passed, skipped) in either order must fail ratchet for `{}`",
+            path.display()
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("regressed from `pass` to `skipped`"),
+            "expected skipped regression for `{}`, got: {stderr}",
+            path.display()
+        );
+    }
+
+    // Verify full severity lattice: Failed > Aborted > Skipped > Pending > Passed.
+    assert!(ObservedOutcome::Failed.severity() > ObservedOutcome::Aborted.severity());
+    assert!(ObservedOutcome::Aborted.severity() > ObservedOutcome::Skipped.severity());
+    assert!(ObservedOutcome::Skipped.severity() > ObservedOutcome::Pending.severity());
+    assert!(ObservedOutcome::Pending.severity() > ObservedOutcome::Passed.severity());
+}
+
+#[test]
+fn sync_parses_sig_bracket_text_file_and_rejects_existing_fail_entries() {
+    let tmp = TempDir::new("sync-bracket-text");
+    let dry_txt = tmp.write_file(
+        "dry-run-list.txt",
+        "[sig-node] Pods should start cleanly [Conformance]\n\
+[sig-apps] Deployment should scale [Conformance]\n",
+    );
+    let ledger_path = tmp.path("ledger.toml");
+
+    let out = Command::new(xtask_bin())
+        .args(["conformance-ratchet", "sync", "--from-e2e-dry-run"])
+        .arg(&dry_txt)
+        .arg("--ledger")
+        .arg(&ledger_path)
+        .output()
+        .expect("sync from [sig-...] dry-run text");
+    assert!(
+        out.status.success(),
+        "`[sig-...]` dry-run text must parse cleanly in sync: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let loaded = ledger::load_ledger(&ledger_path).expect("load synced ledger");
+    assert_eq!(loaded.tests.len(), 2);
+
+    // Explicit `.json` extension must NOT fall back to DryRunText.
+    let fake_json = tmp.write_file(
+        "not-json.json",
+        "[sig-node] Pods should start cleanly [Conformance]\n",
+    );
+    assert!(
+        conformance_ratchet::parse_report_auto(
+            "[sig-node] Pods should start cleanly [Conformance]\n",
+            Some(&fake_json)
+        )
+        .is_err(),
+        "explicit .json extension must not fall back to DryRunText"
+    );
+
+    // Existing ledger containing a `fail` entry (even one absent from upstream dry-run)
+    // must be rejected by sync rather than silently dropped.
+    let bad_ledger_path = tmp.write_file(
+        "bad-ledger.toml",
+        r#"schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-storage] Disappeared failing test [Conformance]"
+status = "fail"
+track = "09-storage"
+owner = "sig-storage"
+"#,
+    );
+    let bad_sync = Command::new(xtask_bin())
+        .args(["conformance-ratchet", "sync", "--from-e2e-dry-run"])
+        .arg(&dry_txt)
+        .arg("--ledger")
+        .arg(&bad_ledger_path)
+        .output()
+        .expect("sync against ledger with fail entry");
+    assert!(
+        !bad_sync.status.success(),
+        "sync must reject existing ledger containing a `fail` entry"
+    );
+    let stderr = String::from_utf8_lossy(&bad_sync.stderr);
+    assert!(
+        stderr.contains("status `fail`"),
+        "expected validation error mentioning status `fail`, got: {stderr}"
+    );
+}
+
+#[test]
+fn junit_xml_preserves_cdata_entities_without_double_unescaping() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="Kubernetes e2e suite" tests="2" failures="2">
+    <testcase name="[It] [sig-node] CDATA test [Conformance]" time="0.100">
+      <failure><![CDATA[literal &lt;tag&gt; and &amp; entity]]></failure>
+    </testcase>
+    <testcase name="[It] [sig-node] Mixed text and CDATA [Conformance]" time="0.100">
+      <failure>escaped &lt;a&gt; + <![CDATA[raw &lt;b&gt;]]> + &amp;</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#;
+    let rep = conformance_ratchet::parse_junit_xml(xml).expect("parse junit xml");
+    assert_eq!(rep.tests.len(), 2);
+    assert_eq!(
+        rep.tests[0].failure_message.as_deref(),
+        Some("literal &lt;tag&gt; and &amp; entity"),
+        "CDATA content must not be double-unescaped"
+    );
+    assert_eq!(
+        rep.tests[1].failure_message.as_deref(),
+        Some("escaped <a> + raw &lt;b&gt; + &"),
+        "regular text chunks must unescape while CDATA stays raw"
+    );
+}
+
+#[test]
+fn promote_preserves_sha256_header_and_unions_concurrent_promotions() {
+    let tmp = TempDir::new("header-and-merge");
+    let custom_sha = "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33";
+    let ledger_path = tmp.write_file(
+        "ledger.toml",
+        &format!(
+            r#"# RustKube CNCF Conformance Ratchet Ledger (ADR-012 / Track 10 §3)
+#
+# Upstream test suite source:
+#   Kubernetes v1.37.3 kubernetes-test-linux-amd64.tar.gz
+#   SHA256: {custom_sha}
+
+schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-apps] Test A [Conformance]"
+status = "pending"
+track = "06-controllers"
+owner = "sig-apps"
+
+[[tests]]
+id = "[sig-node] Test B [Conformance]"
+status = "pending"
+track = "07-kubelet-runtime"
+owner = "sig-node"
+"#
+        ),
+    );
+
+    // Promote Test A via CLI `verify --promote` and verify SHA256 header stays intact.
+    let report_a = tmp.write_file(
+        "report-a.json",
+        r#"[{
+  "SuiteDescription": "Kubernetes e2e suite",
+  "SuiteSucceeded": true,
+  "SpecReports": [
+    {
+      "ContainerHierarchyTexts": ["[sig-apps]"],
+      "LeafNodeType": "It",
+      "LeafNodeText": "Test A [Conformance]",
+      "State": "passed",
+      "RunTime": 1000000
+    }
+  ]
+}]"#,
+    );
+
+    let out = Command::new(xtask_bin())
+        .args(["conformance-ratchet", "verify", "--ledger"])
+        .arg(&ledger_path)
+        .arg("--report")
+        .arg(&report_a)
+        .arg("--promote")
+        .arg("--since")
+        .arg("sha-run-a")
+        .output()
+        .expect("verify --promote Test A");
+    assert!(
+        out.status.success(),
+        "verify --promote failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let raw_after_a = fs::read_to_string(&ledger_path).expect("read promoted ledger");
+    assert!(
+        raw_after_a.contains(&format!("#   SHA256: {custom_sha}")),
+        "SHA256 provenance header must be preserved after --promote, got:\n{raw_after_a}"
+    );
+
+    // Now simulate a concurrent runner that only promoted Test B (while Test A was
+    // already promoted on disk): apply_promotions_to_ledger must union both passes
+    // without reverting Test A back to pending.
+    let merged = conformance_ratchet::apply_promotions_to_ledger(
+        &ledger_path,
+        &[LedgerPromotion {
+            id: "[sig-node] Test B [Conformance]".to_owned(),
+            track: "07-kubelet-runtime".to_owned(),
+            owner: "sig-node".to_owned(),
+            from_status: "pending".to_owned(),
+            to_status: "pass".to_owned(),
+            since: "sha-run-b".to_owned(),
+        }],
+    )
+    .expect("union concurrent promotion");
+
+    assert_eq!(merged.tests[0].status, TestStatus::Pass);
+    assert_eq!(merged.tests[0].since, "sha-run-a");
+    assert_eq!(merged.tests[1].status, TestStatus::Pass);
+    assert_eq!(merged.tests[1].since, "sha-run-b");
+
+    let raw_after_b = fs::read_to_string(&ledger_path).expect("read merged ledger");
+    assert!(raw_after_b.contains(&format!("#   SHA256: {custom_sha}")));
+}
+
+#[test]
+fn scoped_vs_full_runs_handle_unobserved_pass_tests_and_require_ledger_coverage() {
+    let tmp = TempDir::new("scoped-vs-full");
+    let ledger_path = tmp.write_file(
+        "ledger.toml",
+        r#"schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-apps] Test A [Conformance]"
+status = "pass"
+track = "06-controllers"
+owner = "sig-apps"
+since = "abc1234"
+
+[[tests]]
+id = "[sig-node] Test B [Conformance]"
+status = "pass"
+track = "07-kubelet-runtime"
+owner = "sig-node"
+since = "abc1234"
+"#,
+    );
+
+    let partial_report = tmp.write_file(
+        "partial.json",
+        r#"[{
+  "SuiteDescription": "Kubernetes e2e suite",
+  "SuiteSucceeded": true,
+  "SpecReports": [
+    {
+      "ContainerHierarchyTexts": ["[sig-apps]"],
+      "LeafNodeType": "It",
+      "LeafNodeText": "Test A [Conformance]",
+      "State": "passed",
+      "RunTime": 1000000
+    }
+  ]
+}]"#,
+    );
+
+    // Default full-suite run must FAIL because Test B (`pass`) is missing.
+    let full_out = Command::new(xtask_bin())
+        .args(["conformance-ratchet", "verify", "--ledger"])
+        .arg(&ledger_path)
+        .arg("--report")
+        .arg(&partial_report)
+        .output()
+        .expect("full verify on partial report");
+    assert!(!full_out.status.success());
+
+    // Explicit `--scoped` run succeeds because all observed tests passed and >= 1 ledger test ran.
+    let scoped_out = Command::new(xtask_bin())
+        .args(["conformance-ratchet", "verify", "--scoped", "--ledger"])
+        .arg(&ledger_path)
+        .arg("--report")
+        .arg(&partial_report)
+        .output()
+        .expect("scoped verify on partial report");
+    assert!(
+        scoped_out.status.success(),
+        "scoped verify should pass when observed pass tests pass: {}",
+        String::from_utf8_lossy(&scoped_out.stderr)
+    );
+
+    // Even with `--scoped`, a report matching 0 tracked ledger tests must be rejected.
+    let unrelated_report = tmp.write_file(
+        "unrelated.json",
+        r#"[{
+  "SuiteDescription": "Kubernetes e2e suite",
+  "SuiteSucceeded": true,
+  "SpecReports": [
+    {
+      "ContainerHierarchyTexts": ["[sig-storage]"],
+      "LeafNodeType": "It",
+      "LeafNodeText": "Untracked test [Slow]",
+      "State": "passed",
+      "RunTime": 1000000
+    }
+  ]
+}]"#,
+    );
+    let zero_cov_out = Command::new(xtask_bin())
+        .args(["conformance-ratchet", "verify", "--scoped", "--ledger"])
+        .arg(&ledger_path)
+        .arg("--report")
+        .arg(&unrelated_report)
+        .output()
+        .expect("scoped verify on unrelated report");
+    assert!(
+        !zero_cov_out.status.success(),
+        "scoped verify must reject report with 0 tracked ledger tests"
+    );
 }

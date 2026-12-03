@@ -66,24 +66,26 @@ Subcommands:
         --kube-api-content-type <ct>  Must be application/vnd.kubernetes.protobuf
         --focus <regex>               Ginkgo focus regex (default: \\[Conformance\\])
         --skip <regex>                Optional Ginkgo skip regex
-        --nodes <N>                   Optional Ginkgo parallel node count
-        --extra-arg <arg>             Extra runner arg (audited against JSON override)
+        --nodes <N>                   Optional parallel node count (sonobuoy only via E2E_PARALLEL)
+        --extra-arg <arg>             Extra runner arg (audited against reserved/wire overrides)
         --ledger <path>               Ledger path (default: conformance/ledger.toml)
         --archive-dir <dir>           Archive root (default: target/conformance-runs)
         --run-id <id>                 Optional archive run directory name
+        --scoped                      Explicit partial-focus run (do not fail on unobserved pass tests)
         --promote                     Promote newly passing tests on clean run
         --since <stamp>               Optional `since` value for promoted entries
 
   verify | apply-report [options]
       Ingest a Ginkgo JSON or JUnit XML report against conformance/ledger.toml,
-      reject any pass -> fail/pending/skipped/missing regression with exit 1,
-      optionally promote newly passing tests (--promote), and optionally archive
-      immutable run artifacts (--archive-dir).
+      reject dry-run/empty reports and any pass -> fail/pending/skipped/missing
+      regression with exit 1, optionally promote newly passing tests (--promote),
+      and optionally archive immutable run artifacts (--archive-dir).
       Options:
         --ledger <path>               Ledger path (default: conformance/ledger.toml)
         --report <path>               Report path (auto-detects Ginkgo JSON / JUnit XML)
         --ginkgo-json <path>          Explicit Ginkgo v2 JSON report path
         --junit-xml <path>            Explicit JUnit XML report path
+        --scoped                      Explicit partial-focus run (do not fail on unobserved pass tests)
         --promote                     Promote newly passing tests in ledger
         --since <stamp>               Optional `since` value for promoted entries
         --archive-dir <dir>           Archive immutable artifacts into <dir>/<run-id>/
@@ -456,8 +458,17 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let header =
-        conformance_ratchet::build_ledger_header(&target_k8s_version, tarball_sha256.as_deref());
+    let header = if tarball_sha256.is_some() {
+        conformance_ratchet::build_ledger_header(&target_k8s_version, tarball_sha256.as_deref())
+    } else if existing
+        .as_ref()
+        .is_some_and(|e| e.kubernetes_version == target_k8s_version)
+    {
+        ledger::read_leading_comments(&ledger_path)
+            .unwrap_or_else(|| conformance_ratchet::build_ledger_header(&target_k8s_version, None))
+    } else {
+        conformance_ratchet::build_ledger_header(&target_k8s_version, None)
+    };
     ledger::write_ledger(&ledger_path, &sync.ledger, Some(&header))?;
 
     println!(
@@ -489,6 +500,7 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
     let mut promote = false;
     let mut since: Option<String> = None;
     let mut run_id: Option<String> = None;
+    let mut scoped = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -550,6 +562,10 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
                 promote = true;
                 i += 1;
             }
+            "--scoped" => {
+                scoped = true;
+                i += 1;
+            }
             "--since" => {
                 since = Some(take_opt_val(args, &mut i, inline_val, "--since")?.to_owned());
             }
@@ -580,6 +596,7 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
         promote,
         since,
         run_id,
+        scoped,
     };
 
     let (eval, archived) = conformance_ratchet::execute_conformance_run(&config)?;
@@ -588,6 +605,13 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
         eval.summary.run_id,
         archived.run_dir.display()
     );
+
+    if !eval.summary.scoped && eval.summary.observed_ledger_total < eval.summary.ledger_total {
+        eprintln!(
+            "conformance-ratchet warning: full-suite run observed {}/{} tracked ledger tests (pass `--scoped` for intentional partial focus runs)",
+            eval.summary.observed_ledger_total, eval.summary.ledger_total
+        );
+    }
 
     if !eval.is_ok() {
         eprintln!(
@@ -623,6 +647,7 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
     let mut ginkgo_json_path: Option<PathBuf> = None;
     let mut junit_xml_path: Option<PathBuf> = None;
     let mut promote = false;
+    let mut scoped = false;
     let mut since: Option<String> = None;
     let mut archive_dir: Option<PathBuf> = None;
     let mut run_id_override: Option<String> = None;
@@ -657,6 +682,10 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
             }
             "--promote" => {
                 promote = true;
+                i += 1;
+            }
+            "--scoped" => {
+                scoped = true;
                 i += 1;
             }
             "--since" => {
@@ -709,7 +738,7 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let parsed = if let Some(ref json) = raw_ginkgo_json {
+    let mut parsed = if let Some(ref json) = raw_ginkgo_json {
         conformance_ratchet::parse_ginkgo_json(json)?
     } else if let Some(ref xml) = raw_junit_xml {
         conformance_ratchet::parse_junit_xml(xml)?
@@ -727,6 +756,16 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         unreachable!("checked non-empty input above")
     };
 
+    if !parsed.dry_run {
+        if let Some(ref xml) = raw_junit_xml {
+            if let Ok(junit_rep) = conformance_ratchet::parse_junit_xml(xml) {
+                if junit_rep.dry_run {
+                    parsed.dry_run = true;
+                }
+            }
+        }
+    }
+
     let baseline = ledger::load_ledger(&ledger_path)?;
     let unix_secs = conformance_ratchet::current_unix_secs();
     let compact_ts = conformance_ratchet::format_utc_compact(unix_secs);
@@ -735,13 +774,6 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
     let default_run_id = format!("{compact_ts}-{git_sha}");
     let requested_run_id = run_id_override.as_deref().unwrap_or(&default_run_id);
 
-    let (run_id, allocated_dir) = if let Some(ref dir) = archive_dir {
-        let (id, path) = conformance_ratchet::create_unique_run_dir(dir, requested_run_id)?;
-        (id, Some(path))
-    } else {
-        (requested_run_id.to_owned(), None)
-    };
-
     let since_default = if git_sha != "nogit" {
         git_sha.clone()
     } else {
@@ -749,23 +781,38 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
     };
     let since_stamp = since.as_deref().unwrap_or(&since_default);
 
-    let eval = conformance_ratchet::evaluate_report(
+    // Evaluate BEFORE creating any archive directory so rejected inputs
+    // (dry-run reports, empty reports, invalid ledger, zero ledger coverage)
+    // leave zero stray archive directories.
+    let mut eval = conformance_ratchet::evaluate_report(
         &baseline,
         &parsed,
         &EvaluationContext {
             promote,
             since_stamp,
-            run_id: &run_id,
+            run_id: requested_run_id,
             timestamp_utc: &iso_ts,
             git_sha: &git_sha,
             runner_label: "verify",
             runner_exit_code: None,
+            scoped,
         },
     )?;
 
-    if let Some(ref run_dir) = allocated_dir {
+    if !eval.summary.scoped && eval.summary.observed_ledger_total < eval.summary.ledger_total {
+        eprintln!(
+            "conformance-ratchet warning: full-suite verify observed {}/{} tracked ledger tests (pass `--scoped` for intentional partial focus runs)",
+            eval.summary.observed_ledger_total, eval.summary.ledger_total
+        );
+    }
+
+    if let Some(ref dir) = archive_dir {
+        let (final_run_id, run_dir) =
+            conformance_ratchet::create_unique_run_dir(dir, requested_run_id)?;
+        eval.summary.run_id = final_run_id.clone();
+        eval.diff.run_id = final_run_id;
         let archived = conformance_ratchet::write_archived_run(
-            run_dir,
+            &run_dir,
             &parsed,
             raw_ginkgo_json.as_deref(),
             raw_junit_xml.as_deref(),
@@ -793,14 +840,7 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
     }
 
     if promote && eval.summary.promoted {
-        if let Err(violations) = ledger::check_ratchet(Some(&baseline), &eval.updated_ledger) {
-            let msgs: Vec<String> = violations.into_iter().map(|v| v.message).collect();
-            return Err(format!(
-                "promoted ledger failed ratchet self-check:\n  - {}",
-                msgs.join("\n  - ")
-            ));
-        }
-        ledger::write_ledger(&ledger_path, &eval.updated_ledger, None)?;
+        conformance_ratchet::apply_promotions_to_ledger(&ledger_path, &eval.diff.promotions)?;
     }
 
     println!(

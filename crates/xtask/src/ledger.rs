@@ -9,9 +9,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Supported `schema_version` of `conformance/ledger.toml`.
 pub const EXPECTED_SCHEMA_VERSION: u32 = 1;
@@ -221,13 +225,68 @@ pub fn format_ledger(ledger: &ConformanceLedger, header_comments: Option<&str>) 
     out
 }
 
-/// Formats, round-trip verifies, and writes a [`ConformanceLedger`] to `path`.
+/// Extracts the leading comment header block (lines preceding the first
+/// non-blank, non-comment TOML statement) from a raw ledger file.
+///
+/// Returns `None` if the ledger has no leading `#` comment lines.
+pub fn extract_leading_comments(raw: &str) -> Option<String> {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut saw_comment = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if saw_comment {
+                lines.push("");
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            saw_comment = true;
+            lines.push(line.trim_end());
+        } else {
+            break;
+        }
+    }
+
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+
+    if saw_comment {
+        Some(lines.join("\n"))
+    } else {
+        None
+    }
+}
+
+/// Reads the leading comment header block from an existing ledger file on disk.
+///
+/// Returns `None` if the file does not exist, cannot be read, or has no leading
+/// `#` comment header.
+pub fn read_leading_comments(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    extract_leading_comments(&raw)
+}
+
+/// Formats, round-trip verifies, and atomically writes a [`ConformanceLedger`]
+/// to `path` (unique sibling temp file + `sync_all` + `rename`).
+///
+/// When `header_comments` is `None` and `path` already exists with a leading
+/// comment header block (such as an upstream tarball SHA-256 provenance block),
+/// that existing header is preserved verbatim.
 pub fn write_ledger(
     path: &Path,
     ledger: &ConformanceLedger,
     header_comments: Option<&str>,
 ) -> Result<(), String> {
-    let rendered = format_ledger(ledger, header_comments);
+    let preserved_header = if header_comments.is_none() {
+        read_leading_comments(path)
+    } else {
+        None
+    };
+    let effective_header = header_comments.or(preserved_header.as_deref());
+    let rendered = format_ledger(ledger, effective_header);
     let reparsed = parse_ledger(&rendered).map_err(|err| {
         format!("internal error: serialized ledger failed round-trip parse: {err}")
     })?;
@@ -235,19 +294,91 @@ pub fn write_ledger(
         return Err("internal error: serialized ledger did not round-trip identically".to_owned());
     }
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create parent directory `{}`: {err}",
-                    parent.display()
-                )
-            })?;
-        }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| {
+        format!(
+            "failed to create parent directory `{}`: {err}",
+            parent.display()
+        )
+    })?;
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ledger.toml");
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = create_unique_sibling_file(parent, base_name, pid)?;
+
+    let write_res = (|| -> Result<(), String> {
+        tmp_file.write_all(rendered.as_bytes()).map_err(|err| {
+            format!(
+                "failed to write temporary ledger `{}`: {err}",
+                tmp_path.display()
+            )
+        })?;
+        tmp_file.sync_all().map_err(|err| {
+            format!(
+                "failed to fsync temporary ledger `{}`: {err}",
+                tmp_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    fs::write(path, rendered)
-        .map_err(|err| format!("failed to write ledger `{}`: {err}", path.display()))
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically replace ledger `{}`: {err}",
+            path.display()
+        ));
+    }
+
+    // Best-effort parent directory fsync for crash durability on Unix.
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+
+    Ok(())
+}
+
+fn create_unique_sibling_file(
+    parent: &Path,
+    base_name: &str,
+    pid: u32,
+) -> Result<(PathBuf, fs::File), String> {
+    for _ in 0..1000 {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temporary ledger file `{}`: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "exhausted unique temporary ledger filenames in `{}`",
+        parent.display()
+    ))
 }
 
 /// Loads a baseline ledger from a git ref (`git show <git_ref>:<rel_path>`).
