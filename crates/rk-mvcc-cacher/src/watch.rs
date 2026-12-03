@@ -1,0 +1,393 @@
+//! Scoped watch hub with bounded per-watcher queues (Track 02 §2.3, ADR-021).
+//!
+//! * **Scoped buckets.** Watchers are bucketed by their exact key prefix. A commit
+//!   probes only the distinct prefix *lengths* currently registered (typically 1–3
+//!   lookups), so a write to `/registry/pods/a/x` never touches — or wakes — a
+//!   watcher on `/registry/configmaps/`.
+//! * **Bounded queues, never stalled writers.** The writer pushes one 8-byte
+//!   `Arc<Delta>` per matching watcher. When a queue is full the watcher is marked
+//!   overflowed, its queue is freed and it is deregistered; its next poll returns a
+//!   deterministic `410 Gone` ([`StoreError::Compacted`]) naming the first revision it
+//!   could not receive. Events are never silently dropped and the writer never
+//!   waits on a slow consumer.
+//! * **Catch-up from history.** `subscribe(from_rev)` registers for live events
+//!   `> head` atomically with commits, and replays `(from_rev, head]` by pulling
+//!   directly from the shared [`crate::DeltaRing`] (not counted against the queue).
+//! * **WatchList.** `watch_list` pins the current snapshot and streams it lazily in
+//!   key order as `ADDED`, then the `initial-events-end` bookmark, then live events.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll, Waker};
+
+use bytes::Bytes;
+use rk_store_api::{KvEntry, Revision, StoreError, WatchCursor, WatchEvent};
+
+use crate::ring::Delta;
+use crate::{Core, Snapshot, lock, read};
+
+/// Items moved from shared state into the cursor per lock acquisition.
+const BATCH: usize = 64;
+/// Ring deltas scanned per catch-up step (bounds read-lock hold time).
+const SCAN_BUDGET: usize = 1024;
+
+/// Per-watcher options.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WatchOptions {
+    /// Maximum undelivered live events before the watcher overflows with `410 Gone`.
+    pub queue_capacity: usize,
+    /// Receive progress bookmarks from [`crate::MvccCacher::broadcast_bookmark`]
+    /// (`allowWatchBookmarks=true`).
+    pub bookmarks: bool,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        WatchOptions { queue_capacity: 1024, bookmarks: false }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Item {
+    Delta(Arc<Delta>),
+    Initial(Arc<KvEntry>),
+    Bookmark { rev: u64, end: bool },
+}
+
+impl Item {
+    fn into_event(self) -> (WatchEvent, Option<u64>) {
+        match self {
+            Item::Delta(d) => (d.to_event(), Some(d.rev)),
+            Item::Initial(e) => (WatchEvent::Added { entry: KvEntry::clone(&e) }, None),
+            Item::Bookmark { rev, end } => (WatchEvent::Bookmark { rev: Revision(rev), initial_events_end: end }, Some(rev)),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SlotState {
+    queue: VecDeque<Item>,
+    cap: usize,
+    /// Live events with `rev <= skip_through` are not queued (covered by catch-up /
+    /// the WatchList snapshot, or before a future `from_rev`).
+    skip_through: u64,
+    /// Revision of the first event that did not fit (`410 Gone`).
+    overflow: Option<u64>,
+    waker: Option<Waker>,
+    bookmarks: bool,
+    last_bookmark: u64,
+}
+
+/// Shared per-watcher state (queue + waker), touched by the writer and the cursor.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    state: Mutex<SlotState>,
+}
+
+impl Slot {
+    fn new(opts: WatchOptions, skip_through: u64) -> Arc<Self> {
+        Arc::new(Slot {
+            state: Mutex::new(SlotState {
+                queue: VecDeque::new(),
+                cap: opts.queue_capacity.max(1),
+                skip_through,
+                overflow: None,
+                waker: None,
+                bookmarks: opts.bookmarks,
+                last_bookmark: skip_through,
+            }),
+        })
+    }
+}
+
+/// Watcher registry bucketed by exact prefix.
+#[derive(Debug, Default)]
+pub(crate) struct Registry {
+    buckets: BTreeMap<Bytes, Vec<(u64, Arc<Slot>)>>,
+    /// Distinct registered prefix lengths -> number of buckets with that length.
+    lens: BTreeMap<usize, usize>,
+    next_id: u64,
+    watchers: usize,
+    /// Reusable scratch for overflowed watchers found during fan-out.
+    evict: Vec<(Bytes, u64)>,
+}
+
+impl Registry {
+    pub(crate) fn watchers(&self) -> usize {
+        self.watchers
+    }
+
+    fn register(&mut self, prefix: Bytes, slot: Arc<Slot>) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        let len = prefix.len();
+        let bucket = self.buckets.entry(prefix).or_default();
+        if bucket.is_empty() {
+            *self.lens.entry(len).or_default() += 1;
+        }
+        bucket.push((id, slot));
+        self.watchers += 1;
+        id
+    }
+
+    fn deregister(&mut self, prefix: &[u8], id: u64) {
+        let Some(bucket) = self.buckets.get_mut(prefix) else { return };
+        let Some(pos) = bucket.iter().position(|(i, _)| *i == id) else { return };
+        bucket.swap_remove(pos);
+        self.watchers -= 1;
+        if bucket.is_empty() {
+            self.buckets.remove(prefix);
+            if let Some(n) = self.lens.get_mut(&prefix.len()) {
+                *n -= 1;
+                if *n == 0 {
+                    self.lens.remove(&prefix.len());
+                }
+            }
+        }
+    }
+
+    /// Push `delta` to every watcher whose prefix matches its key. Returns the number
+    /// of watchers that overflowed.
+    pub(crate) fn fanout(&mut self, delta: &Arc<Delta>, wakers: &mut Vec<Waker>) -> u64 {
+        let key = delta.key.as_ref();
+        let mut overflowed = 0;
+        for &len in self.lens.keys() {
+            if len > key.len() {
+                break;
+            }
+            let Some(bucket) = self.buckets.get(&key[..len]) else { continue };
+            for (id, slot) in bucket {
+                let mut st = lock(&slot.state);
+                if st.overflow.is_some() || delta.rev <= st.skip_through {
+                    continue;
+                }
+                if st.queue.len() >= st.cap {
+                    // Deterministic 410: free the queue now, report on next poll.
+                    st.overflow = Some(delta.rev);
+                    st.queue = VecDeque::new();
+                    overflowed += 1;
+                    self.evict.push((Bytes::copy_from_slice(&key[..len]), *id));
+                } else {
+                    st.queue.push_back(Item::Delta(delta.clone()));
+                }
+                if let Some(w) = st.waker.take() {
+                    wakers.push(w);
+                }
+            }
+        }
+        let evict = std::mem::take(&mut self.evict);
+        for (prefix, id) in &evict {
+            self.deregister(prefix, *id);
+        }
+        self.evict = evict;
+        self.evict.clear();
+        overflowed
+    }
+
+    /// Queue a progress bookmark at `rev` for every bookmark-enabled watcher with
+    /// spare capacity (bookmarks are advisory and never cause an overflow).
+    pub(crate) fn bookmark(&mut self, rev: u64, wakers: &mut Vec<Waker>) -> usize {
+        let mut sent = 0;
+        for bucket in self.buckets.values() {
+            for (_, slot) in bucket {
+                let mut st = lock(&slot.state);
+                if !st.bookmarks || st.overflow.is_some() || rev <= st.last_bookmark || st.queue.len() >= st.cap {
+                    continue;
+                }
+                st.last_bookmark = rev;
+                st.queue.push_back(Item::Bookmark { rev, end: false });
+                sent += 1;
+                if let Some(w) = st.waker.take() {
+                    wakers.push(w);
+                }
+            }
+        }
+        sent
+    }
+}
+
+#[derive(Debug)]
+enum Phase {
+    /// WatchList: stream the pinned snapshot in key order.
+    Initial { snap: Arc<Snapshot>, after: Option<Bytes> },
+    /// Replaying `(scanned, until]` from the delta ring.
+    CatchUp { scanned: u64, until: u64 },
+    /// Draining the bounded live queue.
+    Live,
+    /// Terminal error (sticky).
+    Failed(StoreError),
+}
+
+/// Runtime-agnostic watch cursor over an [`crate::MvccCacher`].
+///
+/// Wakes the task registered in [`WatchCursor::poll_event`] only when an event for
+/// its prefix (or a bookmark) is queued. Dropping the cursor deregisters it.
+#[derive(Debug)]
+pub struct MvccWatch {
+    core: Arc<Core>,
+    slot: Arc<Slot>,
+    id: u64,
+    prefix: Bytes,
+    pos: u64,
+    phase: Phase,
+    buf: VecDeque<Item>,
+    registered: bool,
+}
+
+impl MvccWatch {
+    /// Register a cursor for events `> from` (with catch-up from history). Must be
+    /// called with the writer lock held so registration is atomic with commits.
+    pub(crate) fn subscribe_locked(core: &Arc<Core>, head: u64, prefix: &[u8], from: u64, opts: WatchOptions) -> Result<Self, StoreError> {
+        {
+            let ring = read(&core.ring);
+            ring.check(from)?;
+        }
+        let prefix = Bytes::copy_from_slice(prefix);
+        let slot = Slot::new(opts, from.max(head));
+        let id = lock(&core.hub).register(prefix.clone(), slot.clone());
+        let phase = if from < head { Phase::CatchUp { scanned: from, until: head } } else { Phase::Live };
+        Ok(MvccWatch { core: core.clone(), slot, id, prefix, pos: from, phase, buf: VecDeque::new(), registered: true })
+    }
+
+    /// Register a WatchList cursor over `snap`. Writer lock must be held.
+    pub(crate) fn watch_list_locked(core: &Arc<Core>, snap: Arc<Snapshot>, prefix: &[u8], opts: WatchOptions) -> Self {
+        let prefix = Bytes::copy_from_slice(prefix);
+        let rev = snap.rev;
+        let slot = Slot::new(opts, rev);
+        let id = lock(&core.hub).register(prefix.clone(), slot.clone());
+        MvccWatch { core: core.clone(), slot, id, prefix, pos: rev, phase: Phase::Initial { snap, after: None }, buf: VecDeque::new(), registered: true }
+    }
+
+    /// Revision this cursor has delivered (or is known caught up) through.
+    pub fn position(&self) -> Revision {
+        Revision(self.pos)
+    }
+
+    /// Watched key prefix.
+    pub fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
+
+    /// `true` once the cursor has failed (e.g. `410 Gone`); it must be re-created.
+    pub fn is_failed(&self) -> bool {
+        matches!(self.phase, Phase::Failed(_))
+    }
+
+    /// Number of live events queued for this cursor but not yet pulled.
+    pub fn queued(&self) -> usize {
+        lock(&self.slot.state).queue.len() + self.buf.len()
+    }
+
+    fn deregister(&mut self) {
+        if self.registered {
+            self.registered = false;
+            lock(&self.core.hub).deregister(&self.prefix, self.id);
+        }
+    }
+
+    fn fail(&mut self, err: StoreError) {
+        self.deregister();
+        self.buf.clear();
+        self.phase = Phase::Failed(err);
+    }
+
+    fn fill_initial(&mut self) {
+        let Phase::Initial { snap, after } = &mut self.phase else { return };
+        let lo = match after.as_deref() {
+            Some(k) => Bound::Excluded(k),
+            None => Bound::Included(self.prefix.as_ref()),
+        };
+        let mut last = None;
+        for e in snap.tree.range_from(lo).take_while(|e| e.key.starts_with(&self.prefix)).take(BATCH) {
+            last = Some(e.key.clone());
+            self.buf.push_back(Item::Initial(e.clone()));
+        }
+        if self.buf.len() < BATCH {
+            let rev = snap.rev;
+            self.buf.push_back(Item::Bookmark { rev, end: true });
+            self.phase = Phase::Live;
+        } else {
+            *after = last;
+        }
+    }
+
+    fn fill_catch_up(&mut self, scanned: u64, until: u64) {
+        let ring = read(&self.core.ring);
+        if scanned < ring.floor() {
+            let err = StoreError::Compacted { requested: Revision(scanned), compacted: Revision(ring.floor()) };
+            drop(ring);
+            self.fail(err);
+            return;
+        }
+        let mut pos = scanned;
+        for d in ring.range(scanned, until).take(SCAN_BUDGET) {
+            pos = d.rev;
+            if d.key.starts_with(&self.prefix) {
+                self.buf.push_back(Item::Delta(d.clone()));
+                if self.buf.len() >= BATCH {
+                    break;
+                }
+            }
+        }
+        drop(ring);
+        self.phase = if pos >= until { Phase::Live } else { Phase::CatchUp { scanned: pos, until } };
+    }
+
+    /// Returns `true` when progress was made (items buffered or phase changed).
+    fn fill_live(&mut self, cx: &mut Context<'_>) -> bool {
+        // Load the fanned-out head *before* inspecting the queue: if the queue is
+        // empty afterwards, every event `<= head` for this prefix was delivered.
+        let head = self.core.rev.load(Ordering::Acquire);
+        let mut st = lock(&self.slot.state);
+        if !st.queue.is_empty() {
+            let n = st.queue.len().min(BATCH);
+            self.buf.extend(st.queue.drain(..n));
+            return true;
+        }
+        if let Some(first_lost) = st.overflow {
+            drop(st);
+            let err = StoreError::Compacted { requested: Revision(self.pos), compacted: Revision(first_lost) };
+            self.fail(err);
+            return true;
+        }
+        match &st.waker {
+            Some(w) if w.will_wake(cx.waker()) => {}
+            _ => st.waker = Some(cx.waker().clone()),
+        }
+        drop(st);
+        self.pos = self.pos.max(head);
+        false
+    }
+}
+
+impl WatchCursor for MvccWatch {
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
+        loop {
+            if let Some(item) = self.buf.pop_front() {
+                let (ev, rev) = item.into_event();
+                if let Some(rev) = rev {
+                    self.pos = self.pos.max(rev);
+                }
+                return Poll::Ready(Ok(ev));
+            }
+            match &self.phase {
+                Phase::Failed(e) => return Poll::Ready(Err(e.clone())),
+                Phase::Initial { .. } => self.fill_initial(),
+                &Phase::CatchUp { scanned, until } => self.fill_catch_up(scanned, until),
+                Phase::Live => {
+                    if !self.fill_live(cx) {
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MvccWatch {
+    fn drop(&mut self) {
+        self.deregister();
+    }
+}

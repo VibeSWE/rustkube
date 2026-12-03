@@ -1,0 +1,469 @@
+//! Persistent copy-on-write B+tree keyed by storage key (ADR-001 / ADR-013).
+//!
+//! * Every node is an immutable `Arc<Node>`; a write path-copies `O(log_B N)` nodes
+//!   via [`Arc::make_mut`] and shares every untouched subtree with older snapshots,
+//!   so publishing a snapshot is one `Arc` clone and readers never block writers.
+//! * Leaves hold `Arc<KvEntry>`: the canonical value buffer is shared between the
+//!   live tree, the [`crate::DeltaRing`] and every watcher queue (single buffer).
+//! * Internal nodes carry per-child subtree item counts (augmented B-tree) so
+//!   `remaining_item_count` for chunked `LIST` is `O(log N)` via [`Tree::rank`].
+//! * Underfull nodes are merged with a neighbour when they drop below `MAX / 4`
+//!   entries and the merged node fits, keeping depth logarithmic under churn.
+
+use std::ops::Bound;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use rk_store_api::KvEntry;
+
+/// Maximum entries per leaf / children per internal node.
+pub(crate) const MAX: usize = 32;
+/// Nodes smaller than this try to merge with a neighbour.
+const MIN: usize = MAX / 4;
+
+#[derive(Clone, Debug)]
+struct Child {
+    /// Smallest key in the subtree.
+    min: Bytes,
+    /// Number of entries in the subtree.
+    count: usize,
+    node: Arc<Node>,
+}
+
+#[derive(Clone, Debug)]
+enum Node {
+    Leaf(Vec<Arc<KvEntry>>),
+    Internal(Vec<Child>),
+}
+
+impl Node {
+    fn min_key(&self) -> Bytes {
+        match self {
+            Node::Leaf(v) => v.first().map(|e| e.key.clone()).unwrap_or_default(),
+            Node::Internal(c) => c.first().map(|c| c.min.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn width(&self) -> usize {
+        match self {
+            Node::Leaf(v) => v.len(),
+            Node::Internal(c) => c.len(),
+        }
+    }
+}
+
+/// Index of the child whose key range contains `key` (last child with `min <= key`).
+#[inline]
+fn child_index(children: &[Child], key: &[u8]) -> usize {
+    children.partition_point(|c| c.min.as_ref() <= key).saturating_sub(1)
+}
+
+#[inline]
+fn leaf_search(v: &[Arc<KvEntry>], key: &[u8]) -> Result<usize, usize> {
+    v.binary_search_by(|e| e.key.as_ref().cmp(key))
+}
+
+/// An immutable, cheaply clonable ordered map `key -> Arc<KvEntry>`.
+#[derive(Clone, Debug)]
+pub(crate) struct Tree {
+    root: Arc<Node>,
+    len: usize,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Tree { root: Arc::new(Node::Leaf(Vec::new())), len: 0 }
+    }
+}
+
+impl Tree {
+    /// Number of live keys.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Point lookup.
+    pub(crate) fn get(&self, key: &[u8]) -> Option<&Arc<KvEntry>> {
+        let mut node = &*self.root;
+        loop {
+            match node {
+                Node::Leaf(v) => return leaf_search(v, key).ok().map(|i| &v[i]),
+                Node::Internal(c) => {
+                    if c.is_empty() {
+                        return None;
+                    }
+                    node = &c[child_index(c, key)].node;
+                }
+            }
+        }
+    }
+
+    /// Insert or replace; returns the replaced entry.
+    pub(crate) fn upsert(&mut self, entry: Arc<KvEntry>) -> Option<Arc<KvEntry>> {
+        let (replaced, split) = upsert(&mut self.root, entry);
+        if let Some(right) = split {
+            let left = self.root.clone();
+            let left_count = self.len + usize::from(replaced.is_none()) - right.count;
+            self.root =
+                Arc::new(Node::Internal(vec![Child { min: left.min_key(), count: left_count, node: left }, right]));
+        }
+        if replaced.is_none() {
+            self.len += 1;
+        }
+        replaced
+    }
+
+    /// Remove `key`; returns the removed entry. Absent keys never copy any node.
+    pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Arc<KvEntry>> {
+        self.get(key)?;
+        let removed = remove(&mut self.root, key);
+        if removed.is_some() {
+            self.len -= 1;
+        }
+        // Collapse single-child / empty roots.
+        loop {
+            let collapse = match &*self.root {
+                Node::Internal(c) if c.len() == 1 => Some(c[0].node.clone()),
+                Node::Internal(c) if c.is_empty() => Some(Arc::new(Node::Leaf(Vec::new()))),
+                _ => None,
+            };
+            match collapse {
+                Some(n) => self.root = n,
+                None => break,
+            }
+        }
+        removed
+    }
+
+    /// Number of keys `< key` (or `<= key` when `inclusive`).
+    pub(crate) fn rank(&self, key: &[u8], inclusive: bool) -> usize {
+        let mut node = &*self.root;
+        let mut acc = 0;
+        loop {
+            match node {
+                Node::Leaf(v) => {
+                    return acc + v.partition_point(|e| if inclusive { e.key.as_ref() <= key } else { e.key.as_ref() < key });
+                }
+                Node::Internal(c) => {
+                    if c.is_empty() {
+                        return acc;
+                    }
+                    let i = child_index(c, key);
+                    acc += c[..i].iter().map(|c| c.count).sum::<usize>();
+                    node = &c[i].node;
+                }
+            }
+        }
+    }
+
+    /// In-order iterator starting at `lo`.
+    pub(crate) fn range_from(&self, lo: Bound<&[u8]>) -> Iter<'_> {
+        let mut stack = Vec::with_capacity(4);
+        let mut node = &*self.root;
+        loop {
+            match node {
+                Node::Leaf(v) => {
+                    let pos = match lo {
+                        Bound::Unbounded => 0,
+                        Bound::Included(k) => v.partition_point(|e| e.key.as_ref() < k),
+                        Bound::Excluded(k) => v.partition_point(|e| e.key.as_ref() <= k),
+                    };
+                    stack.push((node, pos));
+                    break;
+                }
+                Node::Internal(c) => {
+                    if c.is_empty() {
+                        break;
+                    }
+                    let i = match lo {
+                        Bound::Unbounded => 0,
+                        Bound::Included(k) | Bound::Excluded(k) => child_index(c, k),
+                    };
+                    stack.push((node, i + 1));
+                    node = &c[i].node;
+                }
+            }
+        }
+        Iter { stack }
+    }
+
+    /// Structural invariant check (tests): sorted keys, exact counts, uniform depth.
+    #[cfg(test)]
+    pub(crate) fn check(&self) {
+        fn walk(n: &Node, lo: Option<&Bytes>, depth: usize, leaf_depth: &mut Option<usize>) -> (usize, Option<Bytes>) {
+            match n {
+                Node::Leaf(v) => {
+                    assert!(v.len() <= MAX);
+                    for w in v.windows(2) {
+                        assert!(w[0].key < w[1].key, "leaf keys sorted");
+                    }
+                    if let (Some(lo), Some(f)) = (lo, v.first()) {
+                        assert!(f.key >= *lo);
+                    }
+                    match leaf_depth {
+                        Some(d) => assert_eq!(*d, depth, "uniform depth"),
+                        None => *leaf_depth = Some(depth),
+                    }
+                    (v.len(), v.last().map(|e| e.key.clone()))
+                }
+                Node::Internal(c) => {
+                    assert!(c.len() <= MAX);
+                    let mut total = 0;
+                    let mut last: Option<Bytes> = None;
+                    for ch in c {
+                        assert!(ch.count > 0, "no empty children");
+                        assert_eq!(ch.min, ch.node.min_key(), "min key cached");
+                        if let Some(l) = &last {
+                            assert!(ch.min > *l, "children ordered");
+                        }
+                        let (cnt, lst) = walk(&ch.node, Some(&ch.min), depth + 1, leaf_depth);
+                        assert_eq!(cnt, ch.count, "augmented count");
+                        total += cnt;
+                        last = lst;
+                    }
+                    (total, last)
+                }
+            }
+        }
+        let mut d = None;
+        let (n, _) = walk(&self.root, None, 0, &mut d);
+        assert_eq!(n, self.len);
+    }
+}
+
+fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, Option<Child>) {
+    match Arc::make_mut(node) {
+        Node::Leaf(v) => match leaf_search(v, &entry.key) {
+            Ok(i) => (Some(std::mem::replace(&mut v[i], entry)), None),
+            Err(i) => {
+                v.insert(i, entry);
+                if v.len() > MAX {
+                    let right = v.split_off(v.len() / 2);
+                    let min = right[0].key.clone();
+                    let count = right.len();
+                    (None, Some(Child { min, count, node: Arc::new(Node::Leaf(right)) }))
+                } else {
+                    (None, None)
+                }
+            }
+        },
+        Node::Internal(c) => {
+            let i = child_index(c, &entry.key);
+            let (replaced, split) = upsert(&mut c[i].node, entry);
+            if replaced.is_none() {
+                c[i].count += 1;
+            }
+            c[i].min = c[i].node.min_key();
+            if let Some(right) = split {
+                c[i].count -= right.count;
+                c.insert(i + 1, right);
+            }
+            if c.len() > MAX {
+                let right = c.split_off(c.len() / 2);
+                let min = right[0].min.clone();
+                let count = right.iter().map(|c| c.count).sum();
+                (replaced, Some(Child { min, count, node: Arc::new(Node::Internal(right)) }))
+            } else {
+                (replaced, None)
+            }
+        }
+    }
+}
+
+fn remove(node: &mut Arc<Node>, key: &[u8]) -> Option<Arc<KvEntry>> {
+    match Arc::make_mut(node) {
+        Node::Leaf(v) => leaf_search(v, key).ok().map(|i| v.remove(i)),
+        Node::Internal(c) => {
+            if c.is_empty() {
+                return None;
+            }
+            let i = child_index(c, key);
+            let removed = remove(&mut c[i].node, key)?;
+            c[i].count -= 1;
+            if c[i].count == 0 {
+                c.remove(i);
+            } else {
+                c[i].min = c[i].node.min_key();
+                maybe_merge(c, i);
+            }
+            Some(removed)
+        }
+    }
+}
+
+/// Merge child `i` with a neighbour when it is underfull and the result fits.
+fn maybe_merge(c: &mut Vec<Child>, i: usize) {
+    if c[i].node.width() >= MIN {
+        return;
+    }
+    let (l, r) = if i + 1 < c.len() && c[i].node.width() + c[i + 1].node.width() <= MAX {
+        (i, i + 1)
+    } else if i > 0 && c[i - 1].node.width() + c[i].node.width() <= MAX {
+        (i - 1, i)
+    } else {
+        return;
+    };
+    let right = c.remove(r);
+    let left = &mut c[l];
+    left.count += right.count;
+    match (Arc::make_mut(&mut left.node), &*right.node) {
+        (Node::Leaf(a), Node::Leaf(b)) => a.extend(b.iter().cloned()),
+        (Node::Internal(a), Node::Internal(b)) => a.extend(b.iter().cloned()),
+        _ => unreachable!("B+tree leaves are at uniform depth"),
+    }
+}
+
+/// In-order iterator over a [`Tree`].
+#[derive(Debug)]
+pub(crate) struct Iter<'a> {
+    stack: Vec<(&'a Node, usize)>,
+}
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = &'a Arc<KvEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (node, pos) = self.stack.last_mut()?;
+            match node {
+                Node::Leaf(v) => {
+                    if let Some(e) = v.get(*pos) {
+                        *pos += 1;
+                        return Some(e);
+                    }
+                    self.stack.pop();
+                }
+                Node::Internal(c) => {
+                    if let Some(child) = c.get(*pos) {
+                        *pos += 1;
+                        // Descend to the leftmost leaf of `child`.
+                        let mut n = &*child.node;
+                        loop {
+                            match n {
+                                Node::Leaf(_) => {
+                                    self.stack.push((n, 0));
+                                    break;
+                                }
+                                Node::Internal(cc) => {
+                                    self.stack.push((n, 1));
+                                    match cc.first() {
+                                        Some(f) => n = &f.node,
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.stack.pop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exclusive upper bound of all keys starting with `prefix` (`None` = unbounded).
+pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_store_api::Revision;
+    use std::collections::BTreeMap;
+
+    fn e(k: &str, v: u64) -> Arc<KvEntry> {
+        Arc::new(KvEntry {
+            key: Bytes::copy_from_slice(k.as_bytes()),
+            value: Bytes::from(v.to_string()),
+            create_rev: Revision(v),
+            mod_rev: Revision(v),
+            version: 1,
+        })
+    }
+
+    /// Tiny deterministic PRNG (SplitMix64) so the crate needs no rand dependency.
+    fn mix(s: &mut u64) -> u64 {
+        *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn randomized_against_btreemap_with_snapshots() {
+        for seed in 0..8u64 {
+            let mut s = seed;
+            let mut t = Tree::default();
+            let mut model: BTreeMap<String, u64> = BTreeMap::new();
+            let mut snaps: Vec<(Tree, BTreeMap<String, u64>)> = Vec::new();
+            for step in 0..4000u64 {
+                let k = format!("/k/{:05}", mix(&mut s) % 1500);
+                if mix(&mut s) % 3 == 0 {
+                    assert_eq!(t.remove(k.as_bytes()).map(|e| e.mod_rev.0), model.remove(&k));
+                } else {
+                    assert_eq!(t.upsert(e(&k, step)).map(|e| e.mod_rev.0), model.insert(k, step));
+                }
+                if step % 500 == 0 {
+                    snaps.push((t.clone(), model.clone()));
+                }
+            }
+            t.check();
+            // Older snapshots are untouched by later writes (CoW).
+            for (snap, m) in &snaps {
+                snap.check();
+                let got: Vec<(String, u64)> = snap
+                    .range_from(Bound::Unbounded)
+                    .map(|e| (String::from_utf8(e.key.to_vec()).unwrap(), e.mod_rev.0))
+                    .collect();
+                let want: Vec<(String, u64)> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                assert_eq!(got, want);
+            }
+            // rank / range_from agree with the model.
+            for probe in ["/k/", "/k/00000", "/k/00750", "/k/00750x", "/k/01499", "/l"] {
+                let p = probe.as_bytes();
+                assert_eq!(t.rank(p, false), model.range::<str, _>((Bound::Unbounded, Bound::Excluded(probe))).count());
+                assert_eq!(t.rank(p, true), model.range::<str, _>((Bound::Unbounded, Bound::Included(probe))).count());
+                let first = t.range_from(Bound::Excluded(p)).next().map(|e| e.key.clone());
+                let want = model.range::<str, _>((Bound::Excluded(probe), Bound::Unbounded)).next().map(|(k, _)| k.clone());
+                assert_eq!(first.map(|b| String::from_utf8(b.to_vec()).unwrap()), want);
+            }
+            // Drain completely: tree collapses back to an empty leaf.
+            let keys: Vec<String> = model.keys().cloned().collect();
+            for k in keys {
+                assert!(t.remove(k.as_bytes()).is_some());
+            }
+            assert_eq!(t.len(), 0);
+            t.check();
+            assert!(t.range_from(Bound::Unbounded).next().is_none());
+        }
+    }
+
+    #[test]
+    fn prefix_end_cases() {
+        assert_eq!(prefix_end(b"/a/"), Some(b"/a0".to_vec()));
+        assert_eq!(prefix_end(b"a\xff"), Some(b"b".to_vec()));
+        assert_eq!(prefix_end(b"\xff\xff"), None);
+        assert_eq!(prefix_end(b""), None);
+    }
+
+    #[test]
+    fn absent_remove_does_not_copy() {
+        let mut t = Tree::default();
+        for i in 0..100 {
+            t.upsert(e(&format!("k{i:03}"), i));
+        }
+        let before = t.clone();
+        assert!(t.remove(b"nope").is_none());
+        assert!(Arc::ptr_eq(&before.root, &t.root));
+    }
+}

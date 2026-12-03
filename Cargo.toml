@@ -4,6 +4,8 @@
 #     crates/rk-metrics     packed 8B atomic counters, sparse non-cumulative histograms, /metrics encoder
 #     crates/rk-store-api   KvStore trait, Revision, TxnRequest, WatchEvent, StoreError, Clock
 #     crates/rk-meta-soa    SymId interner, 64-byte HotMetaRow SoA table, label Bloom + selectors
+#   Tier 1 (in-memory state, no I/O):
+#     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
@@ -19,6 +21,7 @@ members = [
     "crates/rk-metrics",
     "crates/rk-store-api",
     "crates/rk-meta-soa",
+    "crates/rk-mvcc-cacher",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -39,6 +42,8 @@ publish = false
 rk-metrics = { path = "crates/rk-metrics" }
 rk-store-api = { path = "crates/rk-store-api" }
 rk-meta-soa = { path = "crates/rk-meta-soa" }
+rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
+rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
 rk-projected = { path = "crates/rk-projected" }
@@ -97,6 +102,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-store-api]
+opt-level = 3
+
+[profile.release.package.rk-mvcc-cacher]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).

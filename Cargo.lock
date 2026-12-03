@@ -242,6 +242,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-mvcc-cacher"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "rk-dst",
+ "rk-meta-soa",
+ "rk-store-api",
+ "serde_json",
+]
+
+[[package]]
 name = "rk-projected"
 version = "0.0.1"
 dependencies = [
