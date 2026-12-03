@@ -1,0 +1,14 @@
+[package]
+name = "rk-mount"
+description = "Track 09: fd-only Linux mount boundary (openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, fsGroup walker)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

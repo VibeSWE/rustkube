@@ -1,0 +1,500 @@
+//! Exit criterion 2: token / payload rotation updates atomically via
+//! `..YYYY_MM_DD_HH_MM_SS.<rand>` + `renameat("..data_tmp", "..data")`,
+//! orphaned generations are swept, and existing `subPath`-pinned fds /
+//! inodes stay intact.
+
+#[path = "../../rk-mount/tests/common/mod.rs"]
+mod common;
+
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use common::{TempDir, ino, privileged};
+use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
+use rk_mount::{MountAttrs, clone_tree, resolve_subpath_beneath};
+use rk_projected::{
+    AtomicWriter, DATA_DIR_NAME, Error, FileProjection, NEW_DATA_DIR_NAME, Payload,
+    ServiceAccountTokenProjection, TokenLifetime, TokenRotator, is_generation_name, token_payload,
+    utc_timestamp,
+};
+
+fn at(secs: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+fn payload(items: &[(&str, &str, u32)]) -> Payload {
+    items
+        .iter()
+        .map(|(p, d, m)| ((*p).to_owned(), FileProjection::new(d.as_bytes(), *m)))
+        .collect()
+}
+
+fn read(p: &std::path::Path) -> String {
+    std::fs::read_to_string(p).unwrap()
+}
+
+fn generations(t: &TempDir) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(t.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| is_generation_name(n))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn timestamp_and_generation_name_format() {
+    assert_eq!(utc_timestamp(at(1_796_293_230)), "2026_12_03_10_20_30");
+    assert_eq!(utc_timestamp(at(951_868_799)), "2000_02_29_23_59_59");
+    assert_eq!(utc_timestamp(UNIX_EPOCH), "1970_01_01_00_00_00");
+    assert!(is_generation_name("..2026_12_03_10_20_30.1"));
+    assert!(is_generation_name("..2026_12_03_10_20_30.4294967295"));
+    for bad in [
+        "..data",
+        "..data_tmp",
+        "..2026_12_03_10_20_30.",
+        "..2026_12_03_10_20_30.x",
+        "2026_12_03_10_20_30.1",
+        "..2026-12-03_10_20_30.1",
+    ] {
+        assert!(!is_generation_name(bad), "{bad}");
+    }
+}
+
+#[test]
+fn initial_write_produces_upstream_layout() {
+    let t = TempDir::new("aw-layout");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let p = payload(&[
+        ("token", "tok-v1", 0o600),
+        ("dir/sub/ca.crt", "ca", 0o644),
+        ("namespace", "default", 0o644),
+    ]);
+    let out = w.write_at(&p, at(1_796_293_230)).unwrap();
+    assert!(out.written && out.previous.is_none());
+    assert!(
+        out.generation.starts_with("..2026_12_03_10_20_30."),
+        "{}",
+        out.generation
+    );
+    assert!(is_generation_name(&out.generation));
+    assert_eq!(
+        std::fs::read_link(t.join(DATA_DIR_NAME))
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        out.generation
+    );
+    for top in ["token", "dir", "namespace"] {
+        assert_eq!(
+            std::fs::read_link(t.join(top)).unwrap().to_str().unwrap(),
+            format!("..data/{top}")
+        );
+    }
+    assert_eq!(read(&t.join("token")), "tok-v1");
+    assert_eq!(read(&t.join("dir/sub/ca.crt")), "ca");
+    let gen_dir = t.join(&out.generation);
+    assert_eq!(
+        std::fs::metadata(&gen_dir).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(
+        std::fs::metadata(gen_dir.join("token"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(gen_dir.join("namespace"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    assert!(!t.join(NEW_DATA_DIR_NAME).exists());
+    assert_eq!(generations(&t), vec![out.generation]);
+}
+
+/// The core exit-criterion test: rotation swaps `..data` atomically, sweeps
+/// the previous generation, and fds / bind mounts pinned into the previous
+/// generation (what `subPath` mounts hold) keep the old inode and content.
+#[test]
+fn token_rotation_swaps_atomically_sweeps_and_keeps_pinned_inodes() {
+    let t = TempDir::new("aw-rotate");
+    let vol = t.open("");
+    let mut w = AtomicWriter::new(&vol).unwrap();
+    let v1 = w
+        .write_at(&payload(&[("token", "tok-v1", 0o600)]), at(1_000))
+        .unwrap();
+    let gen1 = v1.generation.clone();
+
+    // A subPath-style pin: kernel-resolved through `token -> ..data/token -> gen1/token`.
+    let pinned = resolve_subpath_beneath(&vol, "token").unwrap();
+    let pinned_ino = (pinned.stat().st_ino, ino(&t.join(&gen1).join("token")).1);
+    assert_eq!(pinned_ino.0, pinned_ino.1);
+    // An ordinary open fd (an app holding the old token open).
+    let mut held = std::fs::File::open(t.join("token")).unwrap();
+    // A real subPath bind mount of the old file (root only).
+    let bind = if privileged("token_rotation (bind-mounted subPath pin)") {
+        let outside = TempDir::new("aw-rotate-target");
+        std::fs::write(outside.join("token"), b"").unwrap();
+        let target = common::open_path(&outside.join("token"));
+        let m = clone_tree(pinned.fd(), false)
+            .unwrap()
+            .attach(&target, &MountAttrs::hardened().read_only(true))
+            .unwrap();
+        Some((m, outside))
+    } else {
+        None
+    };
+
+    let v2 = w
+        .write_at(&payload(&[("token", "tok-v2", 0o600)]), at(2_000))
+        .unwrap();
+    assert!(v2.written);
+    assert_eq!(v2.previous.as_deref(), Some(gen1.as_str()));
+    assert_ne!(v2.generation, gen1);
+    assert!(
+        v2.generation.starts_with("..1970_01_01_00_33_20."),
+        "{}",
+        v2.generation
+    );
+    // ..data swapped, visible path follows it.
+    assert_eq!(
+        std::fs::read_link(t.join(DATA_DIR_NAME))
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        v2.generation
+    );
+    assert_eq!(read(&t.join("token")), "tok-v2");
+    // Previous generation swept.
+    assert_eq!(v2.sweep.removed, vec![gen1.clone()], "{:?}", v2.sweep);
+    assert!(v2.sweep.failed.is_empty(), "{:?}", v2.sweep);
+    assert!(!t.join(&gen1).exists());
+    assert_eq!(generations(&t), vec![v2.generation.clone()]);
+    assert!(!t.join(NEW_DATA_DIR_NAME).exists());
+    // Pinned inodes intact.
+    let st = rfs::fstat(pinned.fd()).unwrap();
+    assert_eq!(st.st_ino, pinned_ino.0);
+    assert_eq!(
+        st.st_nlink, 0,
+        "old token unlinked from the swept generation but still pinned"
+    );
+    let mut s = String::new();
+    held.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "tok-v1", "open fd must keep reading the old generation");
+    if let Some((m, outside)) = bind {
+        assert_eq!(
+            read(&outside.join("token")),
+            "tok-v1",
+            "subPath bind mount must keep the old inode"
+        );
+        assert_eq!(
+            std::fs::metadata(outside.join("token")).unwrap().ino(),
+            pinned_ino.0
+        );
+        m.unmount().unwrap();
+    }
+}
+
+#[test]
+fn unchanged_payload_is_a_noop() {
+    let t = TempDir::new("aw-noop");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let p = payload(&[("a", "1", 0o644), ("d/b", "2", 0o600)]);
+    let first = w.write_at(&p, at(10)).unwrap();
+    let second = w.write_at(&p, at(20)).unwrap();
+    assert!(!second.written);
+    assert_eq!(second.generation, first.generation);
+    assert_eq!(generations(&t), vec![first.generation.clone()]);
+    // Mode change alone is a change.
+    let third = w
+        .write_at(&payload(&[("a", "1", 0o600), ("d/b", "2", 0o600)]), at(30))
+        .unwrap();
+    assert!(third.written);
+    assert_ne!(third.generation, first.generation);
+}
+
+#[test]
+fn removed_keys_drop_user_visible_links() {
+    let t = TempDir::new("aw-remove");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    w.write_at(
+        &payload(&[
+            ("keep", "k", 0o644),
+            ("gone", "g", 0o644),
+            ("sub/x", "x", 0o644),
+        ]),
+        at(10),
+    )
+    .unwrap();
+    assert!(t.join("gone").exists());
+    let out = w
+        .write_at(&payload(&[("keep", "k", 0o644)]), at(20))
+        .unwrap();
+    assert!(
+        out.written,
+        "removal-only update must write a new generation"
+    );
+    let mut removed = out.removed_visible.clone();
+    removed.sort();
+    assert_eq!(removed, vec!["gone".to_owned(), "sub".to_owned()]);
+    assert!(std::fs::symlink_metadata(t.join("gone")).is_err());
+    assert!(std::fs::symlink_metadata(t.join("sub")).is_err());
+    assert_eq!(read(&t.join("keep")), "k");
+}
+
+#[test]
+fn crash_orphans_are_swept_on_next_write_and_on_demand() {
+    let t = TempDir::new("aw-orphans");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let live = w
+        .write_at(&payload(&[("token", "v1", 0o600)]), at(10))
+        .unwrap()
+        .generation;
+    // Simulated crashes: a fully written but never swapped generation, a
+    // half-written one with nested dirs, and a dangling ..data_tmp.
+    for (name, nested) in [
+        ("..2020_01_01_00_00_00.123", false),
+        ("..2021_06_30_12_00_00.98765", true),
+    ] {
+        std::fs::create_dir(t.join(name)).unwrap();
+        std::fs::write(t.join(name).join("token"), "stale").unwrap();
+        if nested {
+            std::fs::create_dir_all(t.join(name).join("a/b/c")).unwrap();
+            symlink("/etc/passwd", t.join(name).join("a/b/c/evil")).unwrap();
+        }
+    }
+    symlink("..2021_06_30_12_00_00.98765", t.join(NEW_DATA_DIR_NAME)).unwrap();
+    // Not ours: must be left alone.
+    std::fs::create_dir(t.join("..keepme")).unwrap();
+
+    let report = w.sweep_orphans().unwrap();
+    let mut removed = report.removed.clone();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec![
+            "..2020_01_01_00_00_00.123".to_owned(),
+            "..2021_06_30_12_00_00.98765".to_owned(),
+            NEW_DATA_DIR_NAME.to_owned()
+        ]
+    );
+    assert!(report.failed.is_empty());
+    assert_eq!(generations(&t), vec![live.clone()]);
+    assert!(t.join("..keepme").exists());
+    assert!(
+        std::path::Path::new("/etc/passwd").exists(),
+        "sweeper must never follow symlinks"
+    );
+    assert_eq!(read(&t.join("token")), "v1");
+
+    // Orphans created again are swept by the next write too.
+    std::fs::create_dir(t.join("..2020_01_01_00_00_00.5")).unwrap();
+    let out = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(20))
+        .unwrap();
+    let mut removed = out.sweep.removed.clone();
+    removed.sort();
+    let mut want = vec!["..2020_01_01_00_00_00.5".to_owned(), live];
+    want.sort();
+    assert_eq!(removed, want);
+    assert_eq!(generations(&t), vec![out.generation]);
+}
+
+#[test]
+fn corrupt_data_link_fails_closed() {
+    let t = TempDir::new("aw-corrupt");
+    symlink("/etc", t.join(DATA_DIR_NAME)).unwrap();
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let err = w
+        .write_at(&payload(&[("x", "1", 0o644)]), at(1))
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidState(_)), "{err}");
+    assert!(
+        generations(&t).is_empty(),
+        "nothing may be written on a corrupt layout"
+    );
+}
+
+#[test]
+fn invalid_item_paths_and_modes_rejected() {
+    let t = TempDir::new("aw-invalid");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    for bad in [
+        "",
+        "..data",
+        "..data_tmp",
+        "..foo",
+        "../x",
+        "a/../b",
+        "/abs",
+        "a\0b",
+    ] {
+        let err = w
+            .write_at(&payload(&[(bad, "x", 0o644)]), at(1))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidItemPath { .. }),
+            "{bad:?}: {err}"
+        );
+    }
+    let long = "x".repeat(256);
+    assert!(matches!(
+        w.write_at(&payload(&[(&long, "x", 0o644)]), at(1)),
+        Err(Error::InvalidItemPath { .. })
+    ));
+    assert!(matches!(
+        w.write_at(&payload(&[("ok", "x", 0o1777)]), at(1)),
+        Err(Error::InvalidMode { .. })
+    ));
+    assert!(matches!(
+        w.write_at(&payload(&[("a", "x", 0o644), ("a/b", "y", 0o644)]), at(1)),
+        Err(Error::InvalidItemPath { .. })
+    ));
+    assert!(generations(&t).is_empty());
+    // `./a//b` is cleaned to `a/b`.
+    w.write_at(&payload(&[("./a//b", "ok", 0o644)]), at(1))
+        .unwrap();
+    assert_eq!(read(&t.join("a/b")), "ok");
+}
+
+#[test]
+fn fs_user_owns_token_files() {
+    if !privileged("fs_user_owns_token_files") {
+        return;
+    }
+    let t = TempDir::new("aw-fsuser");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let proj = ServiceAccountTokenProjection {
+        path: "token".into(),
+        audience: None,
+        expiration_seconds: 3600,
+    };
+    let p = token_payload(&proj, b"jwt", 0o600, Some(1234)).unwrap();
+    w.write_at(&p, at(1)).unwrap();
+    let meta = std::fs::metadata(t.join("token")).unwrap();
+    assert_eq!(meta.uid(), 1234);
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+}
+
+/// Readers racing 300 rotations never observe a mixed generation (files read
+/// through one `..data` dirfd always agree) nor a partial file.
+#[test]
+fn concurrent_readers_never_see_mixed_or_partial_payloads() {
+    let t = TempDir::new("aw-race");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let make = |n: u64| {
+        let body = format!("v{n:06}-").repeat(512);
+        payload(&[
+            ("token", &body, 0o600),
+            ("meta/version", &format!("v{n:06}"), 0o644),
+        ])
+    };
+    w.write_at(&make(0), at(0)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let consistent = Arc::new(AtomicU64::new(0));
+    let reader = {
+        let (stop, consistent) = (Arc::clone(&stop), Arc::clone(&consistent));
+        let root = t.path().to_owned();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                // Full-file reads through the user-visible symlink: never partial.
+                if let Ok(tok) = std::fs::read_to_string(root.join("token")) {
+                    assert_eq!(tok.len(), 8 * 512, "partial token read");
+                    let v = &tok[..7];
+                    assert!(
+                        tok.split('-').filter(|s| !s.is_empty()).all(|s| s == v),
+                        "mixed token content"
+                    );
+                }
+                // Consistency across files via one pinned ..data dirfd.
+                let Ok(data) = std::fs::File::open(root.join(DATA_DIR_NAME)) else {
+                    continue;
+                };
+                let read_at = |rel: &str| -> Option<String> {
+                    let fd =
+                        rfs::openat(&data, rel, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                            .ok()?;
+                    let mut s = String::new();
+                    std::fs::File::from(fd).read_to_string(&mut s).ok()?;
+                    Some(s)
+                };
+                if let (Some(tok), Some(ver)) = (read_at("token"), read_at("meta/version")) {
+                    assert_eq!(&tok[..7], ver, "mixed generations observed");
+                    consistent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+    };
+    for n in 1..=300 {
+        let out = w.write_at(&make(n), at(n)).unwrap();
+        assert!(out.written);
+        assert!(out.sweep.failed.is_empty(), "{:?}", out.sweep);
+    }
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+    assert!(consistent.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        generations(&t).len(),
+        1,
+        "every superseded generation swept"
+    );
+    assert_eq!(read(&t.join("meta/version")), "v000300");
+}
+
+#[test]
+fn token_rotator_rotates_at_eighty_percent_ttl() {
+    let t = TempDir::new("aw-rotator");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let proj = ServiceAccountTokenProjection {
+        path: "token".into(),
+        audience: Some("api".into()),
+        expiration_seconds: 3600,
+    };
+    let mut rot = TokenRotator::new();
+    let issue = |iat: u64, n: u32| -> rk_projected::Result<(Payload, TokenLifetime)> {
+        let p = token_payload(&proj, format!("jwt-{n}").as_bytes(), 0o600, None)?;
+        Ok((p, TokenLifetime::new(iat, 3600)))
+    };
+    let first = rot
+        .rotate_if_due(&mut w, at(1_000), || issue(1_000, 1))
+        .unwrap()
+        .expect("initial fetch");
+    assert_eq!(read(&t.join("token")), "jwt-1");
+    // 80% of 3600s = 2880s after issue.
+    assert!(
+        rot.rotate_if_due(&mut w, at(1_000 + 2_879), || panic!("not due yet"))
+            .unwrap()
+            .is_none()
+    );
+    let pinned = resolve_subpath_beneath(t.open(""), "token").unwrap();
+    let second = rot
+        .rotate_if_due(&mut w, at(1_000 + 2_880), || issue(3_880, 2))
+        .unwrap()
+        .expect("due at 80%");
+    assert_eq!(second.previous.as_deref(), Some(first.generation.as_str()));
+    assert_eq!(second.sweep.removed, vec![first.generation.clone()]);
+    assert_eq!(read(&t.join("token")), "jwt-2");
+    assert_eq!(rot.lifetime(), Some(TokenLifetime::new(3_880, 3600)));
+    // The pinned (subPath) inode is the old token and still alive.
+    assert_eq!(
+        rfs::fstat(pinned.fd()).unwrap().st_nlink,
+        0,
+        "old token unlinked but pinned"
+    );
+    // A failing fetch keeps the old token live.
+    let err = rot.rotate_if_due(&mut w, at(3_880 + 2_880), || {
+        Err(Error::InvalidState("TokenRequest failed".into()))
+    });
+    assert!(err.is_err());
+    assert_eq!(read(&t.join("token")), "jwt-2");
+}

@@ -1,0 +1,56 @@
+//! # `rk-projected` — atomic `..data` volumes, `emptyDir` and `hostPath`
+//! (Track 09 §2.4)
+//!
+//! * [`AtomicWriter`]: one unified, fd-only writer for `Secret`,
+//!   `ConfigMap`, `downwardAPI`, bound `serviceAccountToken` and `projected`
+//!   volumes using Kubernetes' exact `..YYYY_MM_DD_HH_MM_SS.<rand>` generation
+//!   directory + atomic `renameat("..data_tmp", "..data")` symlink swap, with
+//!   orphan-generation sweeping for crash recovery. `subPath` mounts into an
+//!   old generation keep their pinned inode.
+//! * Payload builders ([`configmap_payload`], [`secret_payload`],
+//!   [`downward_api_payload`], [`token_payload`], [`projected_payload`]) with
+//!   upstream per-item `path` / `mode` validation.
+//! * [`TokenRotator`]: proactive bound-token rotation at
+//!   `min(80% TTL, 24h)`.
+//! * [`setup_empty_dir`] / [`setup_memory_backed_dir`]: disk or size-capped
+//!   `noswap` `tmpfs` (zero plaintext Secret/token bytes on NVMe).
+//! * [`prepare_host_path`]: `hostPath` type checks returning a pinned fd.
+//!
+//! All filesystem mutation goes through `rk-mount`'s fd-only primitives;
+//! this crate is `#![forbid(unsafe_code)]`.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod emptydir;
+mod error;
+mod hostpath;
+mod payload;
+mod sources;
+mod token;
+mod writer;
+
+pub use emptydir::{
+    EMPTY_DIR_MODE, EmptyDirMedium, EmptyDirVolume, setup_empty_dir, setup_memory_backed_dir,
+    setup_volume_dir, validate_volume_name,
+};
+pub use error::{Error, Result};
+pub use hostpath::{
+    HOST_PATH_DIR_MODE, HOST_PATH_FILE_MODE, HostPathType, prepare_host_path, validate_host_path,
+};
+pub use payload::{
+    FileProjection, MAX_FILE_NAME_LENGTH, MAX_MODE, MAX_PATH_LENGTH, Payload, clean_item_path,
+    top_level, validate_item_path, validate_mode, validate_payload,
+};
+pub use sources::{
+    ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DEFAULT_TOKEN_EXPIRATION_SECONDS,
+    DownwardApiField, DownwardApiItem, KeyToPath, MAX_TOKEN_EXPIRATION_SECONDS,
+    MIN_TOKEN_EXPIRATION_SECONDS, PodMetadata, ProjectedPayload, ProjectionSource, SecretData,
+    SecretProjection, ServiceAccountTokenProjection, configmap_payload, downward_api_payload,
+    format_map, go_quote, projected_payload, secret_payload, token_payload,
+};
+pub use token::{MAX_REFRESH_INTERVAL_SECONDS, TokenLifetime, TokenRotator, unix_seconds};
+pub use writer::{
+    AtomicWriter, DATA_DIR_NAME, NEW_DATA_DIR_NAME, SweepReport, WriteOutcome, is_generation_name,
+    utc_timestamp,
+};

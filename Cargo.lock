@@ -203,6 +203,21 @@ name = "rk-metrics"
 version = "0.0.1"
 
 [[package]]
+name = "rk-mount"
+version = "0.0.1"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
+name = "rk-projected"
+version = "0.0.1"
+dependencies = [
+ "rk-mount",
+ "rustix",
+]
+
+[[package]]
 name = "rk-store-api"
 version = "0.0.1"
 dependencies = [

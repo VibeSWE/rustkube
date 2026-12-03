@@ -1,0 +1,333 @@
+//! Payload builders: ConfigMap / Secret / downwardAPI / token / projected,
+//! plus token rotation thresholds.
+
+use std::collections::BTreeMap;
+
+use rk_projected::{
+    ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DownwardApiField, DownwardApiItem, Error,
+    KeyToPath, MAX_REFRESH_INTERVAL_SECONDS, PodMetadata, ProjectionSource, SecretData,
+    SecretProjection, ServiceAccountTokenProjection, TokenLifetime, configmap_payload,
+    downward_api_payload, format_map, go_quote, projected_payload, secret_payload, token_payload,
+};
+
+fn cm() -> ConfigMapData {
+    ConfigMapData {
+        data: BTreeMap::from([
+            ("app.conf".into(), "port=80".into()),
+            ("log".into(), "debug".into()),
+        ]),
+        binary_data: BTreeMap::from([("blob".into(), vec![0, 1, 2])]),
+    }
+}
+
+fn ktp(key: &str, path: &str, mode: Option<u32>) -> KeyToPath {
+    KeyToPath {
+        key: key.into(),
+        path: path.into(),
+        mode,
+    }
+}
+
+#[test]
+fn configmap_all_keys_and_items() {
+    let data = cm();
+    let all = configmap_payload(
+        &ConfigMapProjection {
+            name: "cfg",
+            object: Some(&data),
+            items: &[],
+            optional: false,
+        },
+        DEFAULT_MODE,
+        None,
+    )
+    .unwrap();
+    assert_eq!(all.keys().collect::<Vec<_>>(), ["app.conf", "blob", "log"]);
+    assert_eq!(all["blob"].data, vec![0, 1, 2]);
+    assert!(all.values().all(|f| f.mode == 0o644));
+
+    let items = [
+        ktp("app.conf", "etc/app.conf", Some(0o400)),
+        ktp("blob", "bin/blob", None),
+    ];
+    let some = configmap_payload(
+        &ConfigMapProjection {
+            name: "cfg",
+            object: Some(&data),
+            items: &items,
+            optional: false,
+        },
+        0o640,
+        None,
+    )
+    .unwrap();
+    assert_eq!(some.len(), 2);
+    assert_eq!(some["etc/app.conf"].mode, 0o400);
+    assert_eq!(some["bin/blob"].mode, 0o640);
+}
+
+#[test]
+fn configmap_missing_object_and_keys() {
+    let data = cm();
+    let missing = ConfigMapProjection {
+        name: "nope",
+        object: None,
+        items: &[],
+        optional: false,
+    };
+    assert!(matches!(
+        configmap_payload(&missing, DEFAULT_MODE, None),
+        Err(Error::MissingObject { .. })
+    ));
+    let optional = ConfigMapProjection {
+        optional: true,
+        ..missing
+    };
+    assert!(
+        configmap_payload(&optional, DEFAULT_MODE, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let items = [ktp("absent", "x", None), ktp("log", "log", None)];
+    let strict = ConfigMapProjection {
+        name: "cfg",
+        object: Some(&data),
+        items: &items,
+        optional: false,
+    };
+    assert!(matches!(
+        configmap_payload(&strict, DEFAULT_MODE, None),
+        Err(Error::MissingKey { .. })
+    ));
+    let lax = ConfigMapProjection {
+        optional: true,
+        ..strict
+    };
+    assert_eq!(
+        configmap_payload(&lax, DEFAULT_MODE, None).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn item_path_and_mode_validation() {
+    let data = cm();
+    for bad in ["../escape", "/abs", "..data", "a/../../b", ""] {
+        let items = [ktp("log", bad, None)];
+        let p = ConfigMapProjection {
+            name: "cfg",
+            object: Some(&data),
+            items: &items,
+            optional: false,
+        };
+        assert!(
+            matches!(
+                configmap_payload(&p, DEFAULT_MODE, None),
+                Err(Error::InvalidItemPath { .. })
+            ),
+            "{bad:?}"
+        );
+    }
+    let items = [ktp("log", "log", Some(0o4755))];
+    let p = ConfigMapProjection {
+        name: "cfg",
+        object: Some(&data),
+        items: &items,
+        optional: false,
+    };
+    assert!(matches!(
+        configmap_payload(&p, DEFAULT_MODE, None),
+        Err(Error::InvalidMode { .. })
+    ));
+}
+
+#[test]
+fn secret_payload_bytes() {
+    let s = SecretData {
+        data: BTreeMap::from([("tls.key".into(), b"KEY".to_vec())]),
+    };
+    let p = secret_payload(
+        &SecretProjection {
+            name: "tls",
+            object: Some(&s),
+            items: &[],
+            optional: false,
+        },
+        0o600,
+        Some(7),
+    )
+    .unwrap();
+    assert_eq!(p["tls.key"].data, b"KEY");
+    assert_eq!((p["tls.key"].mode, p["tls.key"].fs_user), (0o600, Some(7)));
+}
+
+#[test]
+fn downward_api_formats_like_upstream() {
+    let pod = PodMetadata {
+        name: "web-0".into(),
+        namespace: "prod".into(),
+        uid: "1234-abcd".into(),
+        labels: BTreeMap::from([
+            ("app".into(), "web".into()),
+            ("tier".into(), "front \"end\"\n".into()),
+        ]),
+        annotations: BTreeMap::from([("note".into(), "tab\there\\".into())]),
+    };
+    let items = [
+        DownwardApiItem {
+            path: "name".into(),
+            field: DownwardApiField::Name,
+            mode: None,
+        },
+        DownwardApiItem {
+            path: "ns".into(),
+            field: DownwardApiField::Namespace,
+            mode: Some(0o400),
+        },
+        DownwardApiItem {
+            path: "uid".into(),
+            field: DownwardApiField::Uid,
+            mode: None,
+        },
+        DownwardApiItem {
+            path: "labels".into(),
+            field: DownwardApiField::Labels,
+            mode: None,
+        },
+        DownwardApiItem {
+            path: "annotations".into(),
+            field: DownwardApiField::Annotations,
+            mode: None,
+        },
+        DownwardApiItem {
+            path: "cpu_limit".into(),
+            field: DownwardApiField::Resolved(b"2".to_vec()),
+            mode: None,
+        },
+    ];
+    let p = downward_api_payload(&items, &pod, DEFAULT_MODE, None).unwrap();
+    assert_eq!(p["name"].data, b"web-0");
+    assert_eq!(p["ns"].mode, 0o400);
+    assert_eq!(
+        String::from_utf8(p["labels"].data.clone()).unwrap(),
+        "app=\"web\"\ntier=\"front \\\"end\\\"\\n\""
+    );
+    assert_eq!(
+        String::from_utf8(p["annotations"].data.clone()).unwrap(),
+        "note=\"tab\\there\\\\\""
+    );
+    assert_eq!(p["cpu_limit"].data, b"2");
+    assert_eq!(go_quote("é\u{1}\u{7f}"), "\"é\\x01\\x7f\"");
+    assert_eq!(format_map(&BTreeMap::new()), "");
+}
+
+#[test]
+fn token_expiration_validation() {
+    for bad in [0, 599, (1_i64 << 32) + 1, -1] {
+        let p = ServiceAccountTokenProjection {
+            path: "token".into(),
+            audience: None,
+            expiration_seconds: bad,
+        };
+        assert!(
+            matches!(
+                token_payload(&p, b"t", 0o600, None),
+                Err(Error::InvalidTokenExpiration(_))
+            ),
+            "{bad}"
+        );
+    }
+    let p = ServiceAccountTokenProjection {
+        path: "token".into(),
+        audience: None,
+        expiration_seconds: 600,
+    };
+    assert_eq!(
+        token_payload(&p, b"t", 0o600, None).unwrap()["token"].data,
+        b"t"
+    );
+}
+
+#[test]
+fn projected_merges_in_order_later_wins() {
+    let data = cm();
+    let secret = SecretData {
+        data: BTreeMap::from([("log".into(), b"from-secret".to_vec())]),
+    };
+    let pod = PodMetadata {
+        namespace: "prod".into(),
+        ..PodMetadata::default()
+    };
+    let dapi = [DownwardApiItem {
+        path: "namespace".into(),
+        field: DownwardApiField::Namespace,
+        mode: None,
+    }];
+    let tok = ServiceAccountTokenProjection {
+        path: "token".into(),
+        audience: None,
+        expiration_seconds: 3600,
+    };
+    let sources = [
+        ProjectionSource::ConfigMap(ConfigMapProjection {
+            name: "cfg",
+            object: Some(&data),
+            items: &[],
+            optional: false,
+        }),
+        ProjectionSource::Secret(SecretProjection {
+            name: "s",
+            object: Some(&secret),
+            items: &[],
+            optional: false,
+        }),
+        ProjectionSource::DownwardApi {
+            items: &dapi,
+            pod: &pod,
+        },
+        ProjectionSource::ServiceAccountToken {
+            projection: &tok,
+            token: b"jwt",
+            fs_user: Some(1000),
+        },
+    ];
+    let merged = projected_payload(&sources, 0o640, None).unwrap();
+    assert_eq!(
+        merged.payload["log"].data, b"from-secret",
+        "later source wins"
+    );
+    assert_eq!(merged.overridden, vec!["log".to_owned()]);
+    assert_eq!(merged.payload["namespace"].data, b"prod");
+    assert_eq!(merged.payload["token"].data, b"jwt");
+    assert_eq!(
+        (
+            merged.payload["token"].mode,
+            merged.payload["token"].fs_user
+        ),
+        (0o640, Some(1000))
+    );
+    assert_eq!(merged.payload["app.conf"].mode, 0o640);
+    assert_eq!(merged.payload.len(), 5);
+}
+
+#[test]
+fn rotation_threshold_is_min_80pct_ttl_24h() {
+    let one_hour = TokenLifetime::new(1_000, 3600);
+    assert_eq!(one_hour.ttl(), 3600);
+    assert_eq!(one_hour.refresh_at(), 1_000 + 2880);
+    assert!(!one_hour.needs_refresh(1_000 + 2879));
+    assert!(one_hour.needs_refresh(1_000 + 2880));
+    assert_eq!(one_hour.refresh_at_with_jitter(10), 1_000 + 2870);
+    assert_eq!(one_hour.refresh_at_with_jitter(1_000_000), 1_000);
+    // 10 minute minimum.
+    assert_eq!(TokenLifetime::new(0, 600).refresh_at(), 480);
+    // 7-day tokens still rotate daily.
+    let week = TokenLifetime::new(5, 7 * 86_400);
+    assert_eq!(week.refresh_at(), 5 + MAX_REFRESH_INTERVAL_SECONDS);
+    // Exactly 30h: 80% = 24h -> equal to the cap.
+    assert_eq!(TokenLifetime::new(0, 30 * 3600).refresh_at(), 24 * 3600);
+    // Non-multiple of 5 rounds down without overflow.
+    assert_eq!(TokenLifetime::new(0, 7).refresh_at(), 5);
+    assert_eq!(TokenLifetime::new(u64::MAX - 1, 3600).expires_at, u64::MAX);
+}
