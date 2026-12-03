@@ -418,13 +418,16 @@ fn parse_int_or_percent(val: &Value, total: usize, round_up: bool) -> Option<usi
 }
 
 /// Evaluate all `PodDisruptionBudget`s in the pod's namespace against an eviction request.
-/// Returns `Some(429 TooManyRequests)` if any matching PDB forbids disruption.
-fn check_pdb_eviction(pod: &Value, pdbs: &[Value], pods_in_ns: &[Value]) -> Option<ApiResponse> {
+/// Returns `Err(429 TooManyRequests)` if any matching PDB forbids disruption; otherwise returns
+/// `(pdb_name, updated_pdb)` pairs for matching PDBs whose `status.disruptionsAllowed > 0`
+/// must be decremented when the eviction succeeds.
+fn check_pdb_eviction(pod: &Value, pdbs: &[(String, Value)], pods_in_ns: &[Value]) -> Result<Vec<(String, Value)>, ApiResponse> {
     if is_terminal_pod(pod) {
-        return None;
+        return Ok(Vec::new());
     }
     let pod_labels = labels_of(pod);
-    for pdb in pdbs {
+    let mut decrements = Vec::new();
+    for (pdb_name, pdb) in pdbs {
         let Some(sel) = pdb_selector(pdb) else {
             continue;
         };
@@ -433,27 +436,32 @@ fn check_pdb_eviction(pod: &Value, pdbs: &[Value], pods_in_ns: &[Value]) -> Opti
         }
         if let Some(allowed) = pdb.pointer("/status/disruptionsAllowed").and_then(Value::as_i64) {
             if allowed <= 0 {
-                return Some(eviction_too_many_requests(pdb));
+                return Err(eviction_too_many_requests(pdb));
             }
+            let mut updated = pdb.clone();
+            if let Some(st) = updated.get_mut("status").and_then(Value::as_object_mut) {
+                st.insert("disruptionsAllowed".into(), json!(allowed - 1));
+            }
+            decrements.push((pdb_name.clone(), updated));
             continue;
         }
         let matching_active = pods_in_ns.iter().filter(|p| !is_terminal_pod(p) && sel.matches_pairs(&labels_of(p))).count();
         if let Some(max_unavail) = pdb.pointer("/spec/maxUnavailable") {
             if let Some(limit) = parse_int_or_percent(max_unavail, matching_active, false) {
                 if limit == 0 {
-                    return Some(eviction_too_many_requests(pdb));
+                    return Err(eviction_too_many_requests(pdb));
                 }
             }
         }
         if let Some(min_avail) = pdb.pointer("/spec/minAvailable") {
             if let Some(required) = parse_int_or_percent(min_avail, matching_active, true) {
                 if matching_active.saturating_sub(1) < required {
-                    return Some(eviction_too_many_requests(pdb));
+                    return Err(eviction_too_many_requests(pdb));
                 }
             }
         }
     }
-    None
+    Ok(decrements)
 }
 
 fn expired_event(requested: u64, floor: u64) -> WatchRecord {
@@ -606,9 +614,24 @@ fn prepare_status_update(body: &Value, current: &Value) -> Value {
     obj
 }
 
-/// Validate a `v1/Binding` request payload: `target.kind` must be `"Node"` if present,
-/// and `target.name` must be a non-empty string.
+/// Validate a `v1/Binding` request payload: `metadata.name` (when present and non-empty)
+/// must match the URL pod name, `target.kind` must be `"Node"` if present, and
+/// `target.name` must be a non-empty string.
 fn validate_binding_body<'a>(target_name: &str, body: &'a Value) -> Result<&'a str, ApiResponse> {
+    if let Some(meta_name) = body.pointer("/metadata/name").filter(|v| !v.is_null()) {
+        let Some(name_str) = meta_name.as_str() else {
+            return Err(bad_request(
+                "pods/binding",
+                format!("the name of the object ({meta_name}) does not match the name on the URL ({target_name})"),
+            ));
+        };
+        if !name_str.is_empty() && name_str != target_name {
+            return Err(bad_request(
+                "pods/binding",
+                format!("the name of the object ({name_str}) does not match the name on the URL ({target_name})"),
+            ));
+        }
+    }
     if let Some(kind_val) = body.pointer("/target/kind").filter(|v| !v.is_null()) {
         if kind_val.as_str() != Some("Node") {
             return Err(unprocessable(
@@ -760,11 +783,11 @@ impl ApiHandler for K8sModelOracle {
                             let Some(cur) = self.objects.get(&Self::key(resource, namespace, target_name)).cloned() else {
                                 return not_found(resource, target_name);
                             };
-                            let pdbs: Vec<Value> = self
+                            let pdbs: Vec<(String, Value)> = self
                                 .objects
                                 .iter()
                                 .filter(|((r, n, _), _)| r == "poddisruptionbudgets" && n == namespace)
-                                .map(|(_, o)| o.obj.clone())
+                                .map(|((_, _, pdb_name), o)| (pdb_name.clone(), o.obj.clone()))
                                 .collect();
                             let pods_in_ns: Vec<Value> = self
                                 .objects
@@ -772,8 +795,12 @@ impl ApiHandler for K8sModelOracle {
                                 .filter(|((r, n, _), _)| r == "pods" && n == namespace)
                                 .map(|(_, o)| o.obj.clone())
                                 .collect();
-                            if let Some(blocked) = check_pdb_eviction(&cur.obj, &pdbs, &pods_in_ns) {
-                                return blocked;
+                            let decrements = match check_pdb_eviction(&cur.obj, &pdbs, &pods_in_ns) {
+                                Ok(d) => d,
+                                Err(blocked) => return blocked,
+                            };
+                            for (pdb_name, updated_pdb) in decrements {
+                                self.commit("poddisruptionbudgets", namespace, &pdb_name, Some(updated_pdb));
                             }
                             self.commit(resource, namespace, target_name, None);
                             created_status()
@@ -1070,32 +1097,59 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
                             conflict(resource, target_name)
                         }
                         "eviction" => {
-                            for _ in 0..16 {
+                            'evict: for _ in 0..16 {
                                 let cur = match block_on(self.store.get(&key, None)) {
                                     Ok((Some(c), _)) => c,
                                     Ok((None, _)) => return not_found(resource, target_name),
                                     Err(e) => return store_error(resource, target_name, &e),
                                 };
                                 let pod = Self::decode(&cur);
-                                let pdbs = match block_on(self.store.list_page(&Self::prefix("poddisruptionbudgets", namespace), None, 0, None)) {
-                                    Ok(page) => page.entries.iter().map(Self::decode).collect::<Vec<_>>(),
+                                let pdb_entries = match block_on(self.store.list_page(&Self::prefix("poddisruptionbudgets", namespace), None, 0, None)) {
+                                    Ok(page) => page.entries,
                                     Err(e) => return store_error("poddisruptionbudgets", "", &e),
                                 };
-                                if !pdbs.is_empty() {
+                                let mut decrements = Vec::new();
+                                if !pdb_entries.is_empty() {
+                                    let pdbs: Vec<(String, Value)> = pdb_entries
+                                        .iter()
+                                        .map(|e| {
+                                            let val = Self::decode(e);
+                                            let name = val.pointer("/metadata/name").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                            (name, val)
+                                        })
+                                        .collect();
                                     let pods_in_ns = match block_on(self.store.list_page(&Self::prefix("pods", namespace), None, 0, None)) {
                                         Ok(page) => page.entries.iter().map(Self::decode).collect::<Vec<_>>(),
                                         Err(e) => return store_error("pods", "", &e),
                                     };
-                                    if let Some(blocked) = check_pdb_eviction(&pod, &pdbs, &pods_in_ns) {
-                                        return blocked;
+                                    decrements = match check_pdb_eviction(&pod, &pdbs, &pods_in_ns) {
+                                        Ok(d) => d,
+                                        Err(blocked) => return blocked,
+                                    };
+                                }
+                                for (pdb_name, updated_pdb) in decrements {
+                                    let pdb_key = Self::key("poddisruptionbudgets", namespace, &pdb_name);
+                                    let Some(entry) = pdb_entries.iter().find(|e| e.key == pdb_key) else {
+                                        continue 'evict;
+                                    };
+                                    match block_on(self.store.txn(TxnRequest::update(pdb_key, entry.mod_rev, Self::encode(&updated_pdb)))) {
+                                        Ok(TxnOutcome::Committed { .. }) => {}
+                                        Ok(TxnOutcome::Conflict { .. }) => continue 'evict,
+                                        Err(e) => return store_error("poddisruptionbudgets", &pdb_name, &e),
                                     }
                                 }
-                                match block_on(self.store.txn(TxnRequest::delete(key.clone(), Some(cur.mod_rev)))) {
-                                    Ok(TxnOutcome::Committed { .. }) => return created_status(),
-                                    Ok(TxnOutcome::Conflict { current: None, .. }) | Err(StoreError::NotFound) => return not_found(resource, target_name),
-                                    Ok(TxnOutcome::Conflict { .. }) => continue,
-                                    Err(e) => return store_error(resource, target_name, &e),
+                                let mut del_rev = cur.mod_rev;
+                                for _ in 0..16 {
+                                    match block_on(self.store.txn(TxnRequest::delete(key.clone(), Some(del_rev)))) {
+                                        Ok(TxnOutcome::Committed { .. }) => return created_status(),
+                                        Ok(TxnOutcome::Conflict { current: None, .. }) | Err(StoreError::NotFound) => return not_found(resource, target_name),
+                                        Ok(TxnOutcome::Conflict { current: Some(latest), .. }) => {
+                                            del_rev = latest.mod_rev;
+                                        }
+                                        Err(e) => return store_error(resource, target_name, &e),
+                                    }
                                 }
+                                return conflict(resource, target_name);
                             }
                             conflict(resource, target_name)
                         }
@@ -1335,10 +1389,19 @@ fn visit(resp: &mut ApiResponse, f: &mut impl FnMut(Role, &mut Value)) {
     }
 }
 
-/// Normalise a run of responses: object RVs → `RV#<rank>` (rank among all object RVs
-/// in the run), list/bookmark RVs → `RV:list` / `RV:bookmark`, volatile metadata and
-/// Status messages dropped.
-pub fn normalize_run(responses: &[ApiResponse]) -> Vec<ApiResponse> {
+fn request_resource_and_namespace(req: &ApiRequest) -> Option<(&str, &str)> {
+    match req {
+        ApiRequest::Create { resource, namespace, .. }
+        | ApiRequest::Get { resource, namespace, .. }
+        | ApiRequest::Update { resource, namespace, .. }
+        | ApiRequest::Delete { resource, namespace, .. }
+        | ApiRequest::List { resource, namespace, .. }
+        | ApiRequest::Watch { resource, namespace, .. } => Some((resource.as_str(), namespace.as_str())),
+        ApiRequest::Compact => None,
+    }
+}
+
+fn normalize_run_inner(requests: Option<&[ApiRequest]>, responses: &[ApiResponse]) -> Vec<ApiResponse> {
     let mut out = responses.to_vec();
     let mut rvs = BTreeSet::new();
     for r in &mut out {
@@ -1351,7 +1414,32 @@ pub fn normalize_run(responses: &[ApiResponse]) -> Vec<ApiResponse> {
         });
     }
     let rank: BTreeMap<u64, usize> = rvs.into_iter().enumerate().map(|(i, rv)| (rv, i + 1)).collect();
-    for r in &mut out {
+    // Track pods whose current `PodScheduled` condition was server-synthesised by
+    // `POST pods/<name>/binding` so caller-supplied `PodScheduled.lastTransitionTime`
+    // written via `PUT pods/<name>/status` is never stripped.
+    let mut server_bound_pods: BTreeSet<(String, String)> = BTreeSet::new();
+    for (idx, r) in out.iter_mut().enumerate() {
+        let req = requests.and_then(|rs| rs.get(idx));
+        if let Some(req) = req {
+            if r.code < 300 {
+                match req {
+                    ApiRequest::Create { resource, namespace, name: Some(pod_name), subresource: Some(sub), .. } if resource == "pods" && sub == "binding" => {
+                        server_bound_pods.insert((namespace.clone(), pod_name.clone()));
+                    }
+                    ApiRequest::Update { resource, namespace, name, subresource: Some(sub), .. } if resource == "pods" && sub == "status" => {
+                        server_bound_pods.remove(&(namespace.clone(), name.clone()));
+                    }
+                    ApiRequest::Delete { resource, namespace, name, .. } if resource == "pods" => {
+                        server_bound_pods.remove(&(namespace.clone(), name.clone()));
+                    }
+                    ApiRequest::Create { resource, namespace, name: Some(pod_name), subresource: Some(sub), .. } if resource == "pods" && sub == "eviction" => {
+                        server_bound_pods.remove(&(namespace.clone(), pod_name.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let req_ctx = req.and_then(request_resource_and_namespace);
         visit(r, &mut |role, v| {
             match role {
                 Role::Status => {
@@ -1365,6 +1453,18 @@ pub fn normalize_run(responses: &[ApiResponse]) -> Vec<ApiResponse> {
                 }
                 Role::Object | Role::ListMeta | Role::Bookmark => {}
             }
+            let is_pod = v.get("kind").and_then(Value::as_str) == Some("Pod") || req_ctx.is_some_and(|(res, _)| res == "pods");
+            let pod_key = if role == Role::Object && is_pod {
+                let ns = v
+                    .pointer("/metadata/namespace")
+                    .and_then(Value::as_str)
+                    .or_else(|| req_ctx.map(|(_, ns)| ns))
+                    .unwrap_or_default()
+                    .to_owned();
+                v.pointer("/metadata/name").and_then(Value::as_str).map(|name| (ns, name.to_owned()))
+            } else {
+                None
+            };
             let Some(m) = v.get_mut("metadata").and_then(Value::as_object_mut) else { return };
             for k in VOLATILE_METADATA {
                 m.remove(*k);
@@ -1376,15 +1476,17 @@ pub fn normalize_run(responses: &[ApiResponse]) -> Vec<ApiResponse> {
                     _ => "RV:bookmark".into(),
                 };
             }
-            if role == Role::Object {
-                if let Some(conds) = v.pointer_mut("/status/conditions").and_then(Value::as_array_mut) {
-                    for c in conds {
-                        if let Some(obj) = c.as_object_mut() {
-                            // Only strip server-generated transition timestamps (e.g. PodScheduled
-                            // synthesised by POST pods/binding); caller-supplied timestamps remain
-                            // verbatim so regressions in /status persistence are caught.
-                            if obj.get("type").and_then(Value::as_str) == Some("PodScheduled") {
-                                obj.remove("lastTransitionTime");
+            if let Some(key) = pod_key {
+                if server_bound_pods.contains(&key) {
+                    if let Some(conds) = v.pointer_mut("/status/conditions").and_then(Value::as_array_mut) {
+                        for c in conds {
+                            if let Some(obj) = c.as_object_mut() {
+                                // Only strip server-generated transition timestamps synthesised by
+                                // POST pods/<name>/binding; caller-supplied timestamps written via
+                                // /status (even on PodScheduled) remain verbatim.
+                                if obj.get("type").and_then(Value::as_str) == Some("PodScheduled") {
+                                    obj.remove("lastTransitionTime");
+                                }
                             }
                         }
                     }
@@ -1393,6 +1495,25 @@ pub fn normalize_run(responses: &[ApiResponse]) -> Vec<ApiResponse> {
         });
     }
     out
+}
+
+/// Normalise a run of responses: object RVs → `RV#<rank>` (rank among all object RVs
+/// in the run), list/bookmark RVs → `RV:list` / `RV:bookmark`, volatile metadata and
+/// Status messages dropped. Caller-supplied condition timestamps (including
+/// `PodScheduled` written via `/status`) are preserved verbatim; use
+/// [`normalize_run_with_requests`] when normalising transcripts that include
+/// server-synthesised `POST pods/<name>/binding` steps.
+pub fn normalize_run(responses: &[ApiResponse]) -> Vec<ApiResponse> {
+    normalize_run_inner(None, responses)
+}
+
+/// Normalise a run of responses using the paired request stream so that
+/// server-synthesised `PodScheduled.lastTransitionTime` values created by
+/// `POST pods/<name>/binding` are stripped while caller-supplied
+/// `lastTransitionTime` values (including on `PodScheduled` via `/status`)
+/// remain verbatim.
+pub fn normalize_run_with_requests(requests: &[ApiRequest], responses: &[ApiResponse]) -> Vec<ApiResponse> {
+    normalize_run_inner(Some(requests), responses)
 }
 
 /// One field-level difference.
@@ -1575,8 +1696,9 @@ pub fn replay<H: ApiHandler>(t: &GoldenTranscript, handler: &mut H, opts: Replay
         actual.push(handler.handle(&req));
         resolved.push(req);
     }
+    let reqs: Vec<ApiRequest> = t.steps.iter().map(|s| s.request.clone()).collect();
     let expected: Vec<ApiResponse> = t.steps.iter().map(|s| s.response.clone()).collect();
-    let diffs = diff_runs(&normalize_run(&expected), &normalize_run(&actual));
+    let diffs = diff_runs(&normalize_run_with_requests(&reqs, &expected), &normalize_run_with_requests(&resolved, &actual));
     let invariant_violations = check_invariants(&resolved, &actual, opts.fixed_width_rv);
     ReplayReport { transcript: t.name.clone(), steps: t.steps.len(), diffs, invariant_violations, actual }
 }

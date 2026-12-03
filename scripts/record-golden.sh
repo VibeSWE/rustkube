@@ -93,7 +93,12 @@ fi
 
 SANDBOX_ID=""
 OWNED_SANDBOX=0
+SLEEP_PID=""
 cleanup() {
+    if [[ -n "$SLEEP_PID" ]]; then
+        kill "$SLEEP_PID" >/dev/null 2>&1 || true
+        SLEEP_PID=""
+    fi
     if [[ "$OWNED_SANDBOX" -eq 1 && -n "$SANDBOX_ID" ]]; then
         local id="$SANDBOX_ID"
         OWNED_SANDBOX=0
@@ -101,7 +106,9 @@ cleanup() {
         gboat rm "$id" >/dev/null 2>&1 || echo "[record-golden.sh] Warning: failed to remove $id" >&2
     fi
 }
-trap cleanup EXIT INT TERM
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap cleanup EXIT
 
 parse_sandbox_state() {
     if command -v jq >/dev/null 2>&1; then
@@ -136,7 +143,10 @@ wait_for_sandbox_ready() {
             echo "Error: timed out after ${timeout_s}s waiting for sandbox $id (last state: ${st:-unknown})" >&2
             return 1
         fi
-        sleep 3
+        sleep 3 &
+        SLEEP_PID=$!
+        wait "$SLEEP_PID"
+        SLEEP_PID=""
     done
 }
 

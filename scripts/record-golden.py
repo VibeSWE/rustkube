@@ -1013,7 +1013,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume after a: only b is delivered",
-                    "expect_events": 1,
+                    "expect_events": [("ADDED", "b")],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1040,7 +1040,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "tier=fe watcher sees a selector-exit DELETED carrying the OLD object at the NEW RV",
-                    "expect_events": 1,
+                    "expect_events": [("DELETED", "a")],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1051,7 +1051,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "tier=be watcher sees a selector-enter ADDED",
-                    "expect_events": 1,
+                    "expect_events": [("ADDED", "a")],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1062,7 +1062,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "WatchList: sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true",
-                    "expect_events": 3,
+                    "expect_events": [("ADDED", "a"), ("ADDED", "b"), ("BOOKMARK", None)],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1077,7 +1077,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume from a compacted RV -> ERROR event with 410 Expired",
-                    "expect_events": 1,
+                    "expect_events": [("ERROR", None)],
                     "expect_error_code": 410,
                     "request": {
                         "verb": "watch",
@@ -1095,13 +1095,13 @@ def build_scenarios() -> dict[str, Scenario]:
                     },
                 },
                 {
-                    "note": "resume after the update: DELETED b carries the last object at the deletion RV",
-                    "expect_events": 1,
+                    "note": "resume from WatchList bookmark RV / compaction floor ($rv:6:event:2): DELETED b carries the last object at the deletion RV",
+                    "expect_events": [("DELETED", "b")],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
                         "namespace": "team-a",
-                        "resource_version": "$rv:3",
+                        "resource_version": "$rv:6:event:2",
                     },
                 },
             ],
@@ -1123,7 +1123,7 @@ def build_scenarios() -> dict[str, Scenario]:
             steps=[
                 {
                     "note": "WatchList on empty namespace still emits initial-events-end BOOKMARK",
-                    "expect_events": 1,
+                    "expect_events": [("BOOKMARK", None)],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1175,7 +1175,12 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "unfiltered WatchList streams all 3 objects + initial-events-end BOOKMARK",
-                    "expect_events": 4,
+                    "expect_events": [
+                        ("ADDED", "cm-1"),
+                        ("ADDED", "cm-2"),
+                        ("ADDED", "cm-3"),
+                        ("BOOKMARK", None),
+                    ],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1185,7 +1190,11 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "selector-filtered WatchList streams matching objects (cm-1, cm-3) + BOOKMARK",
-                    "expect_events": 3,
+                    "expect_events": [
+                        ("ADDED", "cm-1"),
+                        ("ADDED", "cm-3"),
+                        ("BOOKMARK", None),
+                    ],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1224,7 +1233,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume watch from WatchList bookmark RV ($rv:5:event:2) delivers MODIFIED cm-1 and DELETED cm-3",
-                    "expect_events": 2,
+                    "expect_events": [("MODIFIED", "cm-1"), ("DELETED", "cm-3")],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1328,7 +1337,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "watch from compacted RV ($rv:0) -> ERROR 410 Expired",
-                    "expect_events": 1,
+                    "expect_events": [("ERROR", None)],
                     "expect_error_code": 410,
                     "request": {
                         "verb": "watch",
@@ -1339,7 +1348,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "watch from compacted RV ($rv:1) -> ERROR 410 Expired",
-                    "expect_events": 1,
+                    "expect_events": [("ERROR", None)],
                     "expect_error_code": 410,
                     "request": {
                         "verb": "watch",
@@ -1350,7 +1359,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "watch at exact compaction floor ($rv:3) succeeds with no events",
-                    "expect_events": 0,
+                    "expect_events": [],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1382,7 +1391,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume watch from post-compaction list RV ($rv:8) delivers ADDED item-2",
-                    "expect_events": 1,
+                    "expect_events": [("ADDED", "item-2")],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1392,7 +1401,11 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "WatchList recovery after compaction streams live objects + BOOKMARK",
-                    "expect_events": 3,
+                    "expect_events": [
+                        ("ADDED", "item-1"),
+                        ("ADDED", "item-2"),
+                        ("BOOKMARK", None),
+                    ],
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1870,11 +1883,40 @@ def verify_watch_drain(
                 f"Scenario {scenario_key!r} step {step_idx}: WatchList did not end with "
                 f"initial-events-end BOOKMARK (last event: {last!r})"
             )
-    expected_count = step_def.get("expect_events")
-    if expected_count is not None and len(events) != expected_count:
+    expected = step_def.get("expect_events")
+    if isinstance(expected, list):
+        actual_summary = [
+            (
+                ev.get("type"),
+                ((ev.get("object") or {}).get("metadata") or {}).get("name"),
+            )
+            for ev in events
+        ]
+        if len(events) != len(expected):
+            raise RuntimeError(
+                f"Scenario {scenario_key!r} step {step_idx}: watch drained {len(events)} event(s) "
+                f"{actual_summary!r}, expected {len(expected)} {expected!r} "
+                f"(note={step_def.get('note')!r})"
+            )
+        for ev_idx, (ev, (exp_type, exp_name)) in enumerate(zip(events, expected)):
+            actual_type = ev.get("type")
+            actual_name = ((ev.get("object") or {}).get("metadata") or {}).get("name")
+            if actual_type != exp_type:
+                raise RuntimeError(
+                    f"Scenario {scenario_key!r} step {step_idx} event {ev_idx}: expected type "
+                    f"{exp_type!r}, got {actual_type!r} (object={ev.get('object')!r}, "
+                    f"note={step_def.get('note')!r})"
+                )
+            if exp_name is not None and actual_name != exp_name:
+                raise RuntimeError(
+                    f"Scenario {scenario_key!r} step {step_idx} event {ev_idx}: expected object "
+                    f"name {exp_name!r} for {exp_type!r}, got {actual_name!r} "
+                    f"(note={step_def.get('note')!r})"
+                )
+    elif expected is not None and len(events) != expected:
         raise RuntimeError(
             f"Scenario {scenario_key!r} step {step_idx}: watch drained {len(events)} event(s), "
-            f"expected {expected_count} (note={step_def.get('note')!r})"
+            f"expected {expected} (note={step_def.get('note')!r})"
         )
     expected_err = step_def.get("expect_error_code")
     if expected_err is not None:
@@ -1889,6 +1931,13 @@ def verify_watch_drain(
                 f"Scenario {scenario_key!r} step {step_idx}: expected ERROR code {expected_err}, "
                 f"got {actual_err!r}"
             )
+    else:
+        for ev_idx, ev in enumerate(events):
+            if ev.get("type") == "ERROR":
+                raise RuntimeError(
+                    f"Scenario {scenario_key!r} step {step_idx} event {ev_idx}: unexpected ERROR "
+                    f"watch event: {ev!r} (note={step_def.get('note')!r})"
+                )
 
 
 def record_scenario(

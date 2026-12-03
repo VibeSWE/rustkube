@@ -524,12 +524,12 @@
       }
     },
     {
-      "note": "resume after the update: DELETED b carries the last object at the deletion RV",
+      "note": "resume from WatchList bookmark RV / compaction floor ($rv:6:event:2): DELETED b carries the last object at the deletion RV",
       "request": {
         "verb": "watch",
         "resource": "configmaps",
         "namespace": "team-a",
-        "resource_version": "$rv:3"
+        "resource_version": "$rv:6:event:2"
       },
       "response": {
         "code": 200,
