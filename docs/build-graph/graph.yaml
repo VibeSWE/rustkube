@@ -128,7 +128,7 @@
   title: 4-tier workspace skeleton, dep-lint, CI tiers, empty ledger
   phase: 0
   track: '10'
-  status: in-progress
+  status: done
   depends_on: []
   soft_after: []
   deliverable: '`cargo xtask dep-lint`, Tier-1 PR gate wiring and an empty conformance/ledger.toml.'
@@ -142,7 +142,11 @@
   - fable
   - neon
   - astra
-  owner: neon-4 (wave-1)
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit c1b32ff (merged 13e03e2 + review hardening)
+  - 'gboat rustkube-dev-v2: CI_ENFORCE_BUDGET=1 ./scripts/ci-tier1.sh PASS (<90s budget, clippy -D warnings clean, all 69 workspace tests pass)'
+  - Verified by Astra 6.2 review + 2x DeepSeek 1017 bug/compat audits
 - id: tool-kubectl-skew-harness
   kind: tooling
   title: Pinned client-tool test harness (kubectl 1.36/1.37/1.38, helm, client libs)
