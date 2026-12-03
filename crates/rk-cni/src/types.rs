@@ -1,0 +1,747 @@
+//! CNI 1.0.0 / 1.1.0 protocol types, capability-driven `runtimeConfig`, `CNI_ARGS`,
+//! dual-stack `podIPs` extraction, and deterministic 64-hex `CNI_CONTAINERID` derivation.
+
+use core::fmt;
+use core::str::FromStr;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::CniError;
+use crate::sha256;
+
+/// Parsed semantic version for CNI specification negotiation (`major.minor.patch`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CniVersion {
+    /// Major version component.
+    pub major: u32,
+    /// Minor version component.
+    pub minor: u32,
+    /// Patch version component.
+    pub patch: u32,
+}
+
+impl CniVersion {
+    /// CNI specification v1.0.0.
+    pub const V1_0_0: Self = Self { major: 1, minor: 0, patch: 0 };
+    /// CNI specification v1.1.0 (adds `STATUS` and `GC`).
+    pub const V1_1_0: Self = Self { major: 1, minor: 1, patch: 0 };
+
+    /// Returns `true` if this version supports `CHECK` (>= 0.4.0).
+    #[inline]
+    pub const fn supports_check(self) -> bool {
+        self.major > 0 || self.minor >= 4
+    }
+
+    /// Returns `true` if this version supports CNI 1.1.0 `STATUS` (>= 1.1.0).
+    #[inline]
+    pub const fn supports_status(self) -> bool {
+        self.major > 1 || (self.major == 1 && self.minor >= 1)
+    }
+
+    /// Returns `true` if this version supports CNI 1.1.0 `GC` (>= 1.1.0).
+    #[inline]
+    pub const fn supports_gc(self) -> bool {
+        self.major > 1 || (self.major == 1 && self.minor >= 1)
+    }
+
+    /// Returns `true` if this version belongs to the CNI 1.0 / 1.1 specification line.
+    #[inline]
+    pub const fn is_cni_1x(self) -> bool {
+        self.major == 1 && (self.minor == 0 || self.minor == 1)
+    }
+}
+
+impl fmt::Display for CniVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+impl FromStr for CniVersion {
+    type Err = CniError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut parts = s.trim().split('.');
+        let major = parts
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .ok_or_else(|| CniError::invalid_config(format!("invalid CNI version '{s}'")))?;
+        let minor = parts
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .ok_or_else(|| CniError::invalid_config(format!("invalid CNI version '{s}'")))?;
+        let patch = parts
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .ok_or_else(|| CniError::invalid_config(format!("invalid CNI version '{s}'")))?;
+        if parts.next().is_some() {
+            return Err(CniError::invalid_config(format!("invalid CNI version '{s}'")));
+        }
+        Ok(Self { major, minor, patch })
+    }
+}
+
+/// CNI 1.0 / 1.1 command verb passed in `CNI_COMMAND`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum CniCommand {
+    /// Add container to network.
+    Add,
+    /// Remove container from network (strict reverse chain order).
+    Del,
+    /// Verify container networking is as expected.
+    Check,
+    /// Report supported CNI specification versions.
+    Version,
+    /// Report plugin readiness / health (CNI 1.1.0).
+    Status,
+    /// Garbage-collect stale resources not present in `cni.dev/valid-attachments` (CNI 1.1.0).
+    Gc,
+}
+
+impl CniCommand {
+    /// Canonical `CNI_COMMAND` environment variable value.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "ADD",
+            Self::Del => "DEL",
+            Self::Check => "CHECK",
+            Self::Version => "VERSION",
+            Self::Status => "STATUS",
+            Self::Gc => "GC",
+        }
+    }
+}
+
+impl fmt::Display for CniCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Output of a CNI `VERSION` query.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VersionInfo {
+    /// CNI version of the `VERSION` response object itself.
+    #[serde(rename = "cniVersion")]
+    pub cni_version: String,
+    /// All CNI specification versions supported by the plugin binary.
+    #[serde(rename = "supportedVersions", default)]
+    pub supported_versions: Vec<String>,
+}
+
+impl VersionInfo {
+    /// Returns `true` if `version` appears in [`Self::supported_versions`].
+    pub fn supports(&self, version: &str) -> bool {
+        self.supported_versions.iter().any(|v| v == version)
+    }
+}
+
+/// CNI 1.0.0 / 1.1.0 `ADD` result payload (also passed back as `prevResult`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CniResult {
+    /// CNI specification version of this result (`"1.0.0"` or `"1.1.0"`).
+    #[serde(rename = "cniVersion")]
+    pub cni_version: String,
+    /// Network interfaces created or configured by the plugin chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<Interface>,
+    /// IP addresses assigned by IPAM plugins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<IpConfig>,
+    /// Routes installed by the plugin chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+    /// DNS configuration returned by the plugin chain.
+    #[serde(default, skip_serializing_if = "DnsConfig::is_empty")]
+    pub dns: DnsConfig,
+    /// Unknown/plugin-specific top-level fields preserved verbatim across chaining.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl CniResult {
+    /// Extract all IP addresses assigned to sandbox interfaces matching `ifname`.
+    ///
+    /// If an [`IpConfig`] has `interface: Some(idx)`, it is included when the
+    /// referenced interface lives in a sandbox (`!sandbox.is_empty()`) and
+    /// either `ifname` is empty or `iface.name == ifname`. If `interface` is
+    /// `None`, the IP is included as a fallback (e.g. direct IPAM responses).
+    pub fn sandbox_ips(&self, ifname: &str) -> Vec<IpAddr> {
+        let mut out = Vec::new();
+        for ip in &self.ips {
+            let matches_sandbox = match ip.interface {
+                Some(idx) => self.interfaces.get(idx).is_some_and(|iface| {
+                    !iface.sandbox.is_empty() && (ifname.is_empty() || iface.name == ifname)
+                }),
+                None => true,
+            };
+            if matches_sandbox
+                && let Some(addr) = ip.ip_addr()
+                && !out.contains(&addr)
+            {
+                out.push(addr);
+            }
+        }
+        out
+    }
+
+    /// Extract dual-stack Kubernetes `status.podIPs` for `ifname`: at most one
+    /// IPv4 address and one IPv6 address, ordered with the cluster's primary
+    /// family first (`prefer_ipv6 = false` => IPv4 first; `true` => IPv6 first).
+    pub fn pod_ips(&self, ifname: &str, prefer_ipv6: bool) -> Vec<IpAddr> {
+        let all = self.sandbox_ips(ifname);
+        let first_v4 = all.iter().copied().find(IpAddr::is_ipv4);
+        let first_v6 = all.iter().copied().find(IpAddr::is_ipv6);
+        let mut ordered = Vec::with_capacity(2);
+        if prefer_ipv6 {
+            if let Some(v6) = first_v6 {
+                ordered.push(v6);
+            }
+            if let Some(v4) = first_v4 {
+                ordered.push(v4);
+            }
+        } else {
+            if let Some(v4) = first_v4 {
+                ordered.push(v4);
+            }
+            if let Some(v6) = first_v6 {
+                ordered.push(v6);
+            }
+        }
+        ordered
+    }
+}
+
+/// Network interface entry inside [`CniResult::interfaces`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Interface {
+    /// Interface name (e.g., `eth0`, `cni0`, `vethXXXX`).
+    pub name: String,
+    /// Hardware MAC address, if applicable.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mac: String,
+    /// Interface MTU, if reported by the plugin (CNI 1.1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    /// Sandbox path (e.g., `/run/netns/<id>`) for container-side interfaces; empty for host-side.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox: String,
+    /// PCI device ID, if SR-IOV/VF.
+    #[serde(rename = "pciID", default, skip_serializing_if = "String::is_empty")]
+    pub pci_id: String,
+    /// Unix socket path, if vhost-user/memif.
+    #[serde(rename = "socketPath", default, skip_serializing_if = "String::is_empty")]
+    pub socket_path: String,
+    /// Additional unknown fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// IP address assignment entry inside [`CniResult::ips`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IpConfig {
+    /// IP address in CIDR notation (e.g., `"10.88.0.2/24"` or `"fd00::2/64"`).
+    pub address: String,
+    /// Default gateway for this subnet, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    /// Index into [`CniResult::interfaces`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<usize>,
+    /// Additional unknown fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl IpConfig {
+    /// Parse the host [`IpAddr`] portion of [`Self::address`], stripping any `/prefix`.
+    pub fn ip_addr(&self) -> Option<IpAddr> {
+        let raw = self.address.split('/').next()?;
+        raw.parse::<IpAddr>().ok()
+    }
+}
+
+/// Route entry inside [`CniResult::routes`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Route {
+    /// Destination prefix in CIDR notation (e.g., `"0.0.0.0/0"`).
+    pub dst: String,
+    /// Next-hop gateway IP, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gw: Option<String>,
+    /// Route MTU (`RTAX_MTU`), if specified (CNI 1.1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    /// Advertised MSS (`RTAX_ADVMSS`), if specified (CNI 1.1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advmss: Option<u32>,
+    /// Route metric / priority, if specified (CNI 1.1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u32>,
+    /// Routing table ID, if specified (CNI 1.1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<u32>,
+    /// Route scope, if specified (CNI 1.1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<u32>,
+    /// Additional unknown fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// DNS configuration inside [`CniResult::dns`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DnsConfig {
+    /// Nameserver IP addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nameservers: Vec<String>,
+    /// Local search domain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub domain: String,
+    /// Priority-ordered search domains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search: Vec<String>,
+    /// Resolver options (e.g., `"ndots:5"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+impl DnsConfig {
+    /// Returns `true` when all DNS fields are empty.
+    pub fn is_empty(&self) -> bool {
+        self.nameservers.is_empty()
+            && self.domain.is_empty()
+            && self.search.is_empty()
+            && self.options.is_empty()
+    }
+}
+
+/// Host-to-container port mapping passed via `runtimeConfig.portMappings`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PortMapping {
+    /// Host port to bind.
+    #[serde(rename = "hostPort")]
+    pub host_port: u16,
+    /// Container port to forward to.
+    #[serde(rename = "containerPort")]
+    pub container_port: u16,
+    /// Transport protocol (`"tcp"`, `"udp"`, or `"sctp"`).
+    pub protocol: String,
+    /// Optional host IP to bind.
+    #[serde(rename = "hostIP", default, skip_serializing_if = "String::is_empty")]
+    pub host_ip: String,
+}
+
+/// Traffic-shaping limits passed via `runtimeConfig.bandwidth`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BandwidthConfig {
+    /// Ingress rate limit in bits per second.
+    #[serde(rename = "ingressRate", default)]
+    pub ingress_rate: u64,
+    /// Ingress burst size in bits.
+    #[serde(rename = "ingressBurst", default)]
+    pub ingress_burst: u64,
+    /// Egress rate limit in bits per second.
+    #[serde(rename = "egressRate", default)]
+    pub egress_rate: u64,
+    /// Egress burst size in bits.
+    #[serde(rename = "egressBurst", default)]
+    pub egress_burst: u64,
+}
+
+/// DNS runtime capability payload passed via `runtimeConfig.dns` (CNI conventions).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeDnsConfig {
+    /// DNS server IPs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<String>,
+    /// DNS search domains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searches: Vec<String>,
+    /// DNS resolver options.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+/// IPAM range entry passed via `runtimeConfig.ipRanges`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IpRange {
+    /// Subnet in CIDR notation.
+    pub subnet: String,
+    /// Optional first IP in range.
+    #[serde(rename = "rangeStart", default, skip_serializing_if = "Option::is_none")]
+    pub range_start: Option<String>,
+    /// Optional last IP in range.
+    #[serde(rename = "rangeEnd", default, skip_serializing_if = "Option::is_none")]
+    pub range_end: Option<String>,
+    /// Optional gateway IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+}
+
+/// Caller-supplied runtime parameters mapped into each plugin's `runtimeConfig`
+/// strictly according to the plugin's declared `capabilities`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeConfigInput {
+    /// Port mappings (`capabilities.portMappings: true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_mappings: Vec<PortMapping>,
+    /// Bandwidth shaping (`capabilities.bandwidth: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<BandwidthConfig>,
+    /// DNS runtime config (`capabilities.dns: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<RuntimeDnsConfig>,
+    /// Static IP requests (`capabilities.ips: true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<String>,
+    /// Dynamic IPAM ranges (`capabilities.ipRanges: true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_ranges: Vec<Vec<IpRange>>,
+    /// Requested MAC address (`capabilities.mac: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    /// Custom capability entries keyed by capability name.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
+}
+
+impl RuntimeConfigInput {
+    /// Filter runtime configuration values to include **only** keys for which
+    /// `capabilities` declares `true` (CNI Conventions §RuntimeConfig).
+    pub fn filter_for_capabilities(
+        &self,
+        capabilities: &BTreeMap<String, bool>,
+    ) -> Result<Map<String, Value>, CniError> {
+        let mut out = Map::new();
+
+        if capabilities.get("portMappings").copied().unwrap_or(false)
+            && !self.port_mappings.is_empty()
+        {
+            out.insert(
+                "portMappings".to_string(),
+                serde_json::to_value(&self.port_mappings)
+                    .map_err(|e| CniError::json("serialize runtimeConfig.portMappings", e))?,
+            );
+        }
+
+        if capabilities.get("bandwidth").copied().unwrap_or(false)
+            && let Some(bw) = &self.bandwidth
+        {
+            out.insert(
+                "bandwidth".to_string(),
+                serde_json::to_value(bw)
+                    .map_err(|e| CniError::json("serialize runtimeConfig.bandwidth", e))?,
+            );
+        }
+
+        if capabilities.get("dns").copied().unwrap_or(false)
+            && let Some(dns) = &self.dns
+        {
+            out.insert(
+                "dns".to_string(),
+                serde_json::to_value(dns)
+                    .map_err(|e| CniError::json("serialize runtimeConfig.dns", e))?,
+            );
+        }
+
+        if capabilities.get("ips").copied().unwrap_or(false) && !self.ips.is_empty() {
+            out.insert(
+                "ips".to_string(),
+                serde_json::to_value(&self.ips)
+                    .map_err(|e| CniError::json("serialize runtimeConfig.ips", e))?,
+            );
+        }
+
+        if capabilities.get("ipRanges").copied().unwrap_or(false) && !self.ip_ranges.is_empty() {
+            out.insert(
+                "ipRanges".to_string(),
+                serde_json::to_value(&self.ip_ranges)
+                    .map_err(|e| CniError::json("serialize runtimeConfig.ipRanges", e))?,
+            );
+        }
+
+        if capabilities.get("mac").copied().unwrap_or(false)
+            && let Some(mac) = &self.mac
+            && !mac.is_empty()
+        {
+            out.insert("mac".to_string(), Value::String(mac.clone()));
+        }
+
+        for (cap, val) in &self.extra {
+            if capabilities.get(cap).copied().unwrap_or(false) && !out.contains_key(cap) {
+                out.insert(cap.clone(), val.clone());
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+/// Kubernetes pod metadata encoded into `CNI_ARGS`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PodArgs {
+    /// `K8S_POD_NAMESPACE`
+    #[serde(default)]
+    pub pod_namespace: String,
+    /// `K8S_POD_NAME`
+    #[serde(default)]
+    pub pod_name: String,
+    /// `K8S_POD_INFRA_CONTAINER_ID`
+    #[serde(default)]
+    pub pod_infra_container_id: String,
+    /// `K8S_POD_UID`
+    #[serde(default)]
+    pub pod_uid: String,
+    /// Additional arbitrary `key=value` entries appended to `CNI_ARGS`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+}
+
+impl PodArgs {
+    /// Format `CNI_ARGS` (`IgnoreUnknown=1;K8S_POD_NAMESPACE=...;...`).
+    pub fn to_cni_args(&self) -> Result<String, CniError> {
+        let mut parts = Vec::with_capacity(5 + self.extra.len());
+        parts.push("IgnoreUnknown=1".to_string());
+
+        let known = [
+            ("K8S_POD_NAMESPACE", self.pod_namespace.as_str()),
+            ("K8S_POD_NAME", self.pod_name.as_str()),
+            ("K8S_POD_INFRA_CONTAINER_ID", self.pod_infra_container_id.as_str()),
+            ("K8S_POD_UID", self.pod_uid.as_str()),
+        ];
+
+        for (k, v) in known {
+            if !v.is_empty() {
+                validate_cni_arg_token(k, v)?;
+                parts.push(format!("{k}={v}"));
+            }
+        }
+
+        for (k, v) in &self.extra {
+            validate_cni_arg_token(k, v)?;
+            parts.push(format!("{k}={v}"));
+        }
+
+        Ok(parts.join(";"))
+    }
+}
+
+fn validate_cni_arg_token(key: &str, value: &str) -> Result<(), CniError> {
+    if key.is_empty() || key.contains(';') || key.contains('=') {
+        return Err(CniError::invalid_config(format!("invalid CNI_ARGS key '{key}'")));
+    }
+    if value.contains(';') || value.contains('=') {
+        return Err(CniError::invalid_config(format!(
+            "invalid CNI_ARGS value for '{key}': contains ';' or '='"
+        )));
+    }
+    Ok(())
+}
+
+/// One live attachment reported to plugins during CNI 1.1.0 `GC` via
+/// `"cni.dev/valid-attachments"`.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ValidAttachment {
+    /// `CNI_CONTAINERID` passed to `ADD`.
+    #[serde(rename = "containerID")]
+    pub container_id: String,
+    /// `CNI_IFNAME` passed to `ADD`.
+    pub ifname: String,
+}
+
+/// Parameters identifying a sandbox network attachment for `ADD`, `DEL`, and `CHECK`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Deterministic 64-hex `CNI_CONTAINERID` (see [`derive_container_id`]).
+    pub container_id: String,
+    /// Path to the pinned `nsfs` network namespace (may be empty on `DEL`).
+    pub netns: PathBuf,
+    /// Interface name inside the sandbox (typically `"eth0"`).
+    pub ifname: String,
+    /// Kubernetes pod arguments encoded into `CNI_ARGS`.
+    #[serde(default)]
+    pub pod_args: PodArgs,
+    /// Capability-driven `runtimeConfig` inputs.
+    #[serde(default)]
+    pub runtime_config: RuntimeConfigInput,
+}
+
+impl Attachment {
+    /// Create a new attachment with default interface name `"eth0"`.
+    pub fn new(container_id: impl Into<String>, netns: impl Into<PathBuf>) -> Self {
+        Self {
+            container_id: container_id.into(),
+            netns: netns.into(),
+            ifname: "eth0".to_string(),
+            pod_args: PodArgs::default(),
+            runtime_config: RuntimeConfigInput::default(),
+        }
+    }
+
+    /// Override the interface name inside the sandbox.
+    pub fn with_ifname(mut self, ifname: impl Into<String>) -> Self {
+        self.ifname = ifname.into();
+        self
+    }
+
+    /// Set Kubernetes `CNI_ARGS` pod metadata.
+    pub fn with_pod_args(mut self, pod_args: PodArgs) -> Self {
+        self.pod_args = pod_args;
+        self
+    }
+
+    /// Set capability-driven `runtimeConfig` inputs.
+    pub fn with_runtime_config(mut self, runtime_config: RuntimeConfigInput) -> Self {
+        self.runtime_config = runtime_config;
+        self
+    }
+
+    /// Convert into a CNI 1.1.0 [`ValidAttachment`] descriptor.
+    pub fn to_valid_attachment(&self) -> ValidAttachment {
+        ValidAttachment { container_id: self.container_id.clone(), ifname: self.ifname.clone() }
+    }
+}
+
+/// Derive a deterministic 64-character lowercase hexadecimal `CNI_CONTAINERID`
+/// via SHA-256 of `seed`.
+///
+/// Plugins such as Cilium, Calico, and `portmap` derive host veth names and
+/// chain prefixes from `CNI_CONTAINERID`, expecting a stable hex string.
+pub fn derive_container_id(seed: &str) -> String {
+    let hash = sha256::digest(seed.as_bytes());
+    sha256::hex_lower(&hash)
+}
+
+/// Derive a deterministic 64-hex `CNI_CONTAINERID` for a pod sandbox incarnation.
+pub fn derive_sandbox_container_id(pod_uid: &str, attempt: u32) -> String {
+    derive_container_id(&format!("rustkube:sandbox:{pod_uid}:{attempt}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_id_is_deterministic_64_hex() {
+        let a = derive_sandbox_container_id("11111111-2222-3333-4444-555555555555", 0);
+        let b = derive_sandbox_container_id("11111111-2222-3333-4444-555555555555", 0);
+        let c = derive_sandbox_container_id("11111111-2222-3333-4444-555555555555", 1);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f')));
+    }
+
+    #[test]
+    fn dual_stack_pod_ips_respect_primary_family() {
+        let res = CniResult {
+            cni_version: "1.0.0".to_string(),
+            interfaces: vec![
+                Interface { name: "cni0".to_string(), ..Default::default() },
+                Interface {
+                    name: "veth1234".to_string(),
+                    ..Default::default()
+                },
+                Interface {
+                    name: "eth0".to_string(),
+                    sandbox: "/run/netns/sb1".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ips: vec![
+                IpConfig {
+                    address: "10.88.0.5/24".to_string(),
+                    gateway: Some("10.88.0.1".to_string()),
+                    interface: Some(2),
+                    ..Default::default()
+                },
+                IpConfig {
+                    address: "fd00:10:88::5/64".to_string(),
+                    gateway: Some("fd00:10:88::1".to_string()),
+                    interface: Some(2),
+                    ..Default::default()
+                },
+                // Host-side IP must be ignored.
+                IpConfig {
+                    address: "10.88.0.1/24".to_string(),
+                    gateway: None,
+                    interface: Some(0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let v4_first = res.pod_ips("eth0", false);
+        assert_eq!(
+            v4_first,
+            vec!["10.88.0.5".parse::<IpAddr>().unwrap(), "fd00:10:88::5".parse::<IpAddr>().unwrap()]
+        );
+
+        let v6_first = res.pod_ips("eth0", true);
+        assert_eq!(
+            v6_first,
+            vec!["fd00:10:88::5".parse::<IpAddr>().unwrap(), "10.88.0.5".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn runtime_config_filters_by_capabilities() {
+        let rc = RuntimeConfigInput {
+            port_mappings: vec![PortMapping {
+                host_port: 8080,
+                container_port: 80,
+                protocol: "tcp".to_string(),
+                host_ip: String::new(),
+            }],
+            bandwidth: Some(BandwidthConfig {
+                ingress_rate: 1_000_000,
+                ingress_burst: 65_536,
+                egress_rate: 2_000_000,
+                egress_burst: 65_536,
+            }),
+            dns: Some(RuntimeDnsConfig {
+                servers: vec!["10.96.0.10".to_string()],
+                searches: vec!["default.svc.cluster.local".to_string()],
+                options: vec!["ndots:5".to_string()],
+            }),
+            ips: vec!["10.88.0.99".to_string()],
+            ..Default::default()
+        };
+
+        let mut caps = BTreeMap::new();
+        caps.insert("portMappings".to_string(), true);
+        caps.insert("bandwidth".to_string(), false);
+        caps.insert("ips".to_string(), true);
+
+        let filtered = rc.filter_for_capabilities(&caps).unwrap();
+        assert!(filtered.contains_key("portMappings"));
+        assert!(filtered.contains_key("ips"));
+        assert!(!filtered.contains_key("bandwidth"));
+        assert!(!filtered.contains_key("dns"));
+    }
+
+    #[test]
+    fn pod_args_formatting_and_validation() {
+        let args = PodArgs {
+            pod_namespace: "default".to_string(),
+            pod_name: "web-0".to_string(),
+            pod_infra_container_id: "abcdef".to_string(),
+            pod_uid: "uid-1".to_string(),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            args.to_cni_args().unwrap(),
+            "IgnoreUnknown=1;K8S_POD_NAMESPACE=default;K8S_POD_NAME=web-0;K8S_POD_INFRA_CONTAINER_ID=abcdef;K8S_POD_UID=uid-1"
+        );
+
+        let bad = PodArgs { pod_name: "bad;inject=1".to_string(), ..Default::default() };
+        assert!(bad.to_cni_args().is_err());
+    }
+}

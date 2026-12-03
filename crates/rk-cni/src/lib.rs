@@ -1,0 +1,67 @@
+//! # `rk-cni` — Spec-Strict CNI 1.0/1.1 Runner, `nsfs` NetNS Manager & Tailscale MTU Clamping
+//!
+//! `rk-cni` is RustKube's `#![forbid(unsafe_code)]`, zero-async-runtime `libcni`
+//! equivalent for Track 08 (§2.3) and ADR-023:
+//!
+//! * **CNI 1.0.0 / 1.1.0 conformant** (`ADD` forward chain, `DEL` strict reverse
+//!   chain, `CHECK`, `VERSION`, and CNI 1.1.0 `STATUS` / `GC`).
+//! * **Lexicographical config discovery** from `/etc/cni/net.d/*.{conflist,conf,json}`
+//!   (ignoring hidden files and non-JSON files).
+//! * **Write-ahead intent journal** (`pending` -> `committed` atomic rename +
+//!   `fsync` at `/var/lib/cni/results/`) so crashes between `ADD` and journal
+//!   commit never leak `host-local` IPAM allocations.
+//! * **Per-sandbox concurrency locking** with an exclusive `GC` barrier (no global
+//!   mutex serializing unrelated pods).
+//! * **Pure-syscall `nsfs` netns management** (`unshare(CLONE_NEWNET)` +
+//!   `mount_bind` + `NETLINK_ROUTE` `lo` bring-up via `rustix`, zero `unsafe`,
+//!   zero `iproute2` subprocesses).
+//! * **Automatic Tailscale `tailscale0` MTU clamping** (ADR-023 per-route
+//!   `RTAX_MTU=1280` keeping pod `veth` at 1500+GSO/GRO, plus optional
+//!   plugin-config clamping and explicit rejection of `flannel host-gw` over
+//!   L3 TUN interfaces).
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod config;
+pub mod error;
+pub mod journal;
+pub mod mtu;
+pub mod netns;
+pub mod runtime;
+pub mod types;
+
+mod exec;
+mod lock;
+mod netlink;
+mod sha256;
+
+pub use config::{
+    NetworkConfigList, PluginConfig, discover_default_network, discover_network_configs,
+};
+pub use error::{
+    CniError, CniErrorKind, CniPluginError, ERR_FAILED_DECODE, ERR_INCOMPATIBLE_VERSION,
+    ERR_INVALID_ENV_VARS, ERR_INVALID_NETWORK_CONFIG, ERR_IO_FAILURE,
+    ERR_PLUGIN_LIMITED_AVAILABILITY, ERR_PLUGIN_NOT_AVAILABLE, ERR_TRY_AGAIN_LATER,
+    ERR_UNKNOWN_CONTAINER, ERR_UNSUPPORTED_FIELD,
+};
+pub use journal::{DEFAULT_STATE_DIR, JournalEntry, JournalState, ResultJournal};
+pub use mtu::{
+    ARPHRD_NONE, ARPHRD_TUNNEL, ARPHRD_TUNNEL6, DEFAULT_SYSFS_NET_DIR, EncapOverhead,
+    MtuClampMode, MtuPolicy, ResolvedMtuPlan, TAILSCALE_IFACE, TAILSCALE_MTU, UnderlayInfo,
+    apply_plugin_config_mtu, apply_pod_route_mtu_clamp, probe_interface, resolve_mtu_plan,
+    validate_network_for_underlay,
+};
+pub use netlink::{KernelLinkInfo, KernelRoute};
+pub use netns::{
+    DEFAULT_NETNS_DIR, NetnsHandle, NetnsManager, clamp_routes_mtu_in_netns, delete_netns_path,
+    get_link_info_in_netns, list_routes_in_netns, run_in_netns,
+};
+pub use runtime::{
+    CniRuntime, CniRuntimeConfig, DEFAULT_CONF_DIR, FailPoint, RecoveryReport,
+};
+pub use types::{
+    Attachment, BandwidthConfig, CniCommand, CniResult, CniVersion, DnsConfig, Interface,
+    IpConfig, IpRange, PodArgs, PortMapping, Route, RuntimeConfigInput, RuntimeDnsConfig,
+    ValidAttachment, VersionInfo, derive_container_id, derive_sandbox_container_id,
+};

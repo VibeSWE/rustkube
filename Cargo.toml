@@ -16,6 +16,7 @@ members = [
     "crates/rk-meta-soa",
     "crates/rk-dst",
     "crates/xtask",
+    "crates/rk-cni",
 ]
 
 [workspace.package]
@@ -30,8 +31,10 @@ publish = false
 rk-metrics = { path = "crates/rk-metrics" }
 rk-store-api = { path = "crates/rk-store-api" }
 rk-meta-soa = { path = "crates/rk-meta-soa" }
+rk-cni = { path = "crates/rk-cni" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
+rustix = { version = "1.0", default-features = false, features = ["std", "fs", "mount", "net", "thread"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 proptest = { version = "1.11", default-features = false, features = ["std"] }
