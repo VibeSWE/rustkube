@@ -722,6 +722,14 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         );
     }
 
+    if report_path.is_some() && (ginkgo_json_path.is_some() || junit_xml_path.is_some()) {
+        return Err(
+            "`--report` cannot be combined with `--ginkgo-json` or `--junit-xml` \
+             (pass either `--report <path>` alone, or `--ginkgo-json` and/or `--junit-xml`)"
+                .to_owned(),
+        );
+    }
+
     let mut raw_ginkgo_json: Option<String> = None;
     let mut raw_junit_xml: Option<String> = None;
 
@@ -738,33 +746,27 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let mut parsed = if let Some(ref json) = raw_ginkgo_json {
-        conformance_ratchet::parse_ginkgo_json(json)?
-    } else if let Some(ref xml) = raw_junit_xml {
-        conformance_ratchet::parse_junit_xml(xml)?
-    } else if let Some(ref p) = report_path {
-        let raw = fs::read_to_string(p)
-            .map_err(|err| format!("failed to read `{}`: {err}", p.display()))?;
-        let rep = conformance_ratchet::parse_report_auto(&raw, Some(p))?;
-        match rep.format {
-            ReportFormat::GinkgoJson => raw_ginkgo_json = Some(raw),
-            ReportFormat::JunitXml => raw_junit_xml = Some(raw),
-            ReportFormat::DryRunText => {}
+    let parsed = match (raw_ginkgo_json.as_deref(), raw_junit_xml.as_deref()) {
+        (Some(json), Some(xml)) => {
+            let json_rep = conformance_ratchet::parse_ginkgo_json(json)?;
+            let junit_rep = conformance_ratchet::parse_junit_xml(xml)?;
+            conformance_ratchet::merge_parsed_reports(json_rep, junit_rep)
         }
-        rep
-    } else {
-        unreachable!("checked non-empty input above")
-    };
-
-    if !parsed.dry_run {
-        if let Some(ref xml) = raw_junit_xml {
-            if let Ok(junit_rep) = conformance_ratchet::parse_junit_xml(xml) {
-                if junit_rep.dry_run {
-                    parsed.dry_run = true;
-                }
+        (Some(json), None) => conformance_ratchet::parse_ginkgo_json(json)?,
+        (None, Some(xml)) => conformance_ratchet::parse_junit_xml(xml)?,
+        (None, None) => {
+            let p = report_path.as_ref().expect("checked non-empty input above");
+            let raw = fs::read_to_string(p)
+                .map_err(|err| format!("failed to read `{}`: {err}", p.display()))?;
+            let rep = conformance_ratchet::parse_report_auto(&raw, Some(p))?;
+            match rep.format {
+                ReportFormat::GinkgoJson => raw_ginkgo_json = Some(raw),
+                ReportFormat::JunitXml => raw_junit_xml = Some(raw),
+                ReportFormat::DryRunText => {}
             }
+            rep
         }
-    }
+    };
 
     let baseline = ledger::load_ledger(&ledger_path)?;
     let unix_secs = conformance_ratchet::current_unix_secs();
@@ -809,6 +811,7 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
     if let Some(ref dir) = archive_dir {
         let (final_run_id, run_dir) =
             conformance_ratchet::create_unique_run_dir(dir, requested_run_id)?;
+        let mut run_dir_guard = conformance_ratchet::ArchiveDirGuard::new(run_dir.clone());
         eval.summary.run_id = final_run_id.clone();
         eval.diff.run_id = final_run_id;
         let archived = conformance_ratchet::write_archived_run(
@@ -818,6 +821,7 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
             raw_junit_xml.as_deref(),
             &eval,
         )?;
+        run_dir_guard.disarm();
         println!(
             "conformance-ratchet archived run `{}` -> {}",
             eval.summary.run_id,

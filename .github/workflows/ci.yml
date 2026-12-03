@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: ""
+      conformance_scoped:
+        description: "Set to true to pass --scoped when verifying a partial-focus conformance report"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -47,6 +52,7 @@ jobs:
         env:
           CI_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
           CI_CONFORMANCE_REPORT: ${{ inputs.conformance_report || vars.CI_CONFORMANCE_REPORT || '' }}
+          CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_TIER1_MAX_SECS: "90"
           CI_ENFORCE_BUDGET: "1"
         run: ./scripts/ci-tier1.sh

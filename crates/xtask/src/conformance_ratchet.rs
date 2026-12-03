@@ -18,11 +18,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -362,15 +363,29 @@ pub fn validate_wire_content_type(content_type: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Default maximum duration to wait when acquiring an exclusive sibling
+/// `<ledger>.lock` lockfile during concurrent ledger promotions.
+const DEFAULT_LEDGER_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Audits user-supplied extra runner arguments for the selected `runner` to
-/// block dry-run promotion, report-path hijacking, mode overrides, and wire
-/// content-type bypasses.
+/// block help invocations, dry-run promotion, report-path hijacking, mode /
+/// image / version / focus / namespace overrides, and wire content-type
+/// bypasses.
 pub fn audit_extra_args(runner: ConformanceRunner, extra_args: &[String]) -> Result<(), String> {
     for arg in extra_args {
         let arg_lower = arg.to_ascii_lowercase();
         let trimmed = arg.trim_start_matches('-');
         let flag_name = trimmed.split_once('=').map_or(trimmed, |(k, _)| k);
         let flag_lower = flag_name.to_ascii_lowercase();
+
+        if arg_lower == "help"
+            || (arg.starts_with('-') && matches!(flag_lower.as_str(), "h" | "help"))
+        {
+            return Err(format!(
+                "refusing extra runner argument `{arg}`: help flags/subcommands are prohibited \
+                 in `run` (a help invocation exits 0 without running conformance tests)"
+            ));
+        }
 
         if arg_lower.contains("kube-api-content-type") {
             return Err(format!(
@@ -414,29 +429,50 @@ pub fn audit_extra_args(runner: ConformanceRunner, extra_args: &[String]) -> Res
             }
             ConformanceRunner::Sonobuoy => {
                 if arg.starts_with('-') {
-                    match flag_lower.as_str() {
-                        "plugin-env" => {
-                            return Err(format!(
-                                "refusing extra runner argument `{arg}`: `--plugin-env` is reserved \
-                                 for sonobuoy conformance runs managed by conformance-ratchet"
-                            ));
-                        }
-                        "mode" => {
-                            return Err(format!(
-                                "refusing extra runner argument `{arg}`: `--mode` is reserved \
-                                 (`--mode=certified-conformance` is enforced by conformance-ratchet)"
-                            ));
-                        }
-                        _ => {}
+                    let is_single_dash_short = arg.starts_with('-') && !arg.starts_with("--");
+                    let single_dash_forbidden_short = is_single_dash_short
+                        && matches!(flag_lower.chars().next(), Some('h' | 'm' | 'n' | 'p'));
+                    if single_dash_forbidden_short
+                        || matches!(
+                            flag_lower.as_str(),
+                            "mode"
+                                | "m"
+                                | "namespace"
+                                | "n"
+                                | "kubernetes-version"
+                                | "kube-conformance-image"
+                                | "kube-conformance-image-version"
+                                | "e2e-focus"
+                                | "e2e-skip"
+                                | "e2e-parallel"
+                                | "plugin"
+                                | "p"
+                                | "plugin-env"
+                                | "config"
+                                | "dry-run"
+                                | "dryrun"
+                                | "wait"
+                                | "kubeconfig"
+                                | "context"
+                                | "dns-namespace"
+                                | "dns-pod-labels"
+                        )
+                    {
+                        return Err(format!(
+                            "refusing extra runner argument `{arg}`: flag is reserved or would \
+                             override sonobuoy conformance run settings managed by conformance-ratchet"
+                        ));
                     }
                 }
-                if arg_lower.contains("e2e.e2e_extra_args")
-                    || arg_lower.contains("e2e_extra_args")
+                if arg_lower.contains("e2e_extra_args")
                     || arg_lower.contains("e2e_dryrun")
+                    || arg_lower.contains("e2e_focus")
+                    || arg_lower.contains("e2e_skip")
+                    || arg_lower.contains("e2e_parallel")
                 {
                     return Err(format!(
-                        "refusing extra runner argument `{arg}`: `e2e.E2E_EXTRA_ARGS` / `E2E_DRYRUN` \
-                         cannot be overridden via `--extra-arg`"
+                        "refusing extra runner argument `{arg}`: `E2E_EXTRA_ARGS` / `E2E_DRYRUN` / \
+                         `E2E_FOCUS` / `E2E_SKIP` / `E2E_PARALLEL` cannot be overridden via `--extra-arg`"
                     ));
                 }
             }
@@ -486,7 +522,9 @@ pub fn build_e2e_args(
 
 /// Builds the exact command-line arguments for invoking unmodified `sonobuoy run`,
 /// pinning `--kubernetes-version`, forwarding `--focus`/`--skip`/`--nodes` via
-/// `E2E_FOCUS`/`E2E_SKIP`/`E2E_PARALLEL`, and always emitting
+/// `E2E_FOCUS`/`E2E_SKIP`/`E2E_PARALLEL` (`y` for `--nodes > 1`, `false` for
+/// `--nodes == 1`, matching K8s v1.37.3 `go-runner` boolean semantics), and
+/// always emitting
 /// `--plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type=application/vnd.kubernetes.protobuf`
 /// last.
 pub fn build_sonobuoy_args(
@@ -512,7 +550,17 @@ pub fn build_sonobuoy_args(
         }
     }
     if let Some(nodes) = config.nodes {
-        args.push(format!("--plugin-env=e2e.E2E_PARALLEL={nodes}"));
+        match nodes {
+            0 => {
+                return Err("`--nodes` must be >= 1 for sonobuoy runs (got `0`)".to_owned());
+            }
+            1 => {
+                args.push("--plugin-env=e2e.E2E_PARALLEL=false".to_owned());
+            }
+            _ => {
+                args.push("--plugin-env=e2e.E2E_PARALLEL=y".to_owned());
+            }
+        }
     }
     if let Some(ref kubeconfig) = config.kubeconfig {
         args.push(format!("--kubeconfig={}", kubeconfig.display()));
@@ -582,8 +630,25 @@ fn extract_sig_tag(test_id: &str) -> Option<String> {
     None
 }
 
+fn looks_like_json_payload(trimmed: &str) -> bool {
+    if trimmed.starts_with('{') {
+        return true;
+    }
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        let next = after_bracket.trim_start();
+        return next.starts_with('{')
+            || next.starts_with(']')
+            || next.starts_with('"')
+            || next.starts_with('[');
+    }
+    false
+}
+
 /// Auto-detects and parses a Ginkgo JSON, JUnit XML, or `e2e.test --ginkgo.dry-run`
 /// text report.
+///
+/// Inputs beginning with JSON object/array syntax (`{`, `[{`, `[]`, `["`, `[[`)
+/// are parsed strictly as Ginkgo JSON and never fall back to `DryRunText`.
 pub fn parse_report_auto(raw: &str, hint_path: Option<&Path>) -> Result<ParsedReport, String> {
     let ext = hint_path
         .and_then(|p| p.extension())
@@ -599,19 +664,8 @@ pub fn parse_report_auto(raw: &str, hint_path: Option<&Path>) -> Result<ParsedRe
     }
 
     let trimmed = raw.trim_start();
-    if trimmed.starts_with('{') {
+    if looks_like_json_payload(trimmed) {
         return parse_ginkgo_json(raw);
-    }
-    if trimmed.starts_with('[') {
-        return match parse_ginkgo_json(raw) {
-            Ok(report) => Ok(report),
-            Err(json_err) => parse_e2e_dry_run_text(raw).map_err(|text_err| {
-                format!(
-                    "input starting with `[` failed to parse as Ginkgo JSON ({json_err}) \
-                     and as dry-run text ({text_err})"
-                )
-            }),
-        };
     }
     if trimmed.starts_with('<') {
         return parse_junit_xml(raw);
@@ -870,6 +924,7 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
     }
 
     let mut active_case: Option<ActiveCase> = None;
+    let mut open_tags: Vec<String> = Vec::new();
 
     while pos < len {
         let Some(lt_rel) = raw[pos..].find('<') else {
@@ -935,11 +990,27 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
         pos = tag_end + 1;
 
         if tag_inner.is_empty() {
-            continue;
+            return Err("empty XML tag `<>` in JUnit report".to_owned());
         }
 
         if let Some(closing_raw) = tag_inner.strip_prefix('/') {
             let closing_name = closing_raw.trim();
+            if closing_name.is_empty() {
+                return Err("empty XML closing tag `</>` in JUnit report".to_owned());
+            }
+            match open_tags.pop() {
+                Some(expected) if expected == closing_name => {}
+                Some(expected) => {
+                    return Err(format!(
+                        "mismatched closing tag `</{closing_name}>` in JUnit XML (expected `</{expected}>`)"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "unexpected closing tag `</{closing_name}>` with no matching opening tag in JUnit XML"
+                    ));
+                }
+            }
             if closing_name == "testcase" {
                 if let Some(tc) = active_case.take() {
                     if !tc.id.is_empty() && !is_hook_name(&tc.id) {
@@ -970,7 +1041,20 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
         };
 
         let (tag_name, attr_str) = split_xml_tag_name(body);
+        if tag_name.is_empty() {
+            return Err("missing XML element name in JUnit report".to_owned());
+        }
         let attrs = parse_xml_attributes(attr_str)?;
+
+        if !self_closing {
+            if tag_name == "testcase" && active_case.is_some() {
+                return Err(
+                    "nested `<testcase>` element inside unclosed `<testcase>` in JUnit XML"
+                        .to_owned(),
+                );
+            }
+            open_tags.push(tag_name.to_owned());
+        }
 
         match tag_name {
             "testsuites" => {
@@ -1059,6 +1143,12 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
             }
             _ => {}
         }
+    }
+
+    if let Some(unclosed) = open_tags.last() {
+        return Err(format!(
+            "truncated JUnit XML report: unclosed `<{unclosed}>` element at end of file"
+        ));
     }
 
     if !saw_junit_root {
@@ -1333,13 +1423,16 @@ pub fn parse_e2e_dry_run_text(raw: &str) -> Result<ParsedReport, String> {
     }
 
     // Strategy 2: Fallback to single-line dry-run output where each test line
-    // starts with `[sig-` or `[k8s.io]` or contains `[Conformance]`.
+    // is an actual Ginkgo test name (e.g. `[sig-...]` / `[k8s.io]`), never JSON syntax.
     if !found_separator_blocks {
         for line in lines {
             let trimmed = line.trim();
             if trimmed.is_empty()
                 || trimmed.starts_with('#')
                 || trimmed.starts_with("----")
+                || trimmed.starts_with('}')
+                || trimmed.starts_with('"')
+                || looks_like_json_payload(trimmed)
                 || is_ginkgo_source_location(trimmed)
             {
                 continue;
@@ -1349,14 +1442,17 @@ pub fn parse_e2e_dry_run_text(raw: &str) -> Result<ParsedReport, String> {
                 .or_else(|| trimmed.strip_prefix("- "))
                 .unwrap_or(trimmed)
                 .trim();
+            if stripped.starts_with('"') || looks_like_json_payload(stripped) {
+                continue;
+            }
             let cleaned = stripped.replace(" [It] ", " ");
             let id = normalize_test_id(&cleaned);
-            if (id.contains("[Conformance]")
-                || id.starts_with("[sig-")
-                || id.starts_with("[k8s.io]"))
-                && !is_hook_name(&id)
-                && seen.insert(id.clone())
-            {
+            let looks_like_test_name = id.starts_with("[sig-")
+                || id.starts_with("[k8s.io]")
+                || (id.starts_with('[')
+                    && !looks_like_json_payload(&id)
+                    && id.contains("[Conformance]"));
+            if looks_like_test_name && !is_hook_name(&id) && seen.insert(id.clone()) {
                 tests.push(ObservedTest {
                     id,
                     outcome: ObservedOutcome::Passed,
@@ -1574,11 +1670,71 @@ pub struct EvaluationContext<'a> {
     pub scoped: bool,
 }
 
+fn should_replace_outcome(existing: &ObservedTest, candidate: &ObservedTest) -> bool {
+    match candidate
+        .outcome
+        .severity()
+        .cmp(&existing.outcome.severity())
+    {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (
+            existing.failure_message.as_deref(),
+            candidate.failure_message.as_deref(),
+        ) {
+            (None, Some(_)) => true,
+            (Some(a), Some(b)) => b < a,
+            _ => false,
+        },
+    }
+}
+
+/// Merges two parsed conformance reports (for example a Ginkgo JSON report and
+/// a companion JUnit XML report) into a single [`ParsedReport`].
+///
+/// * Sets `dry_run = primary.dry_run || secondary.dry_run` so dry-run in either
+///   report is preserved and rejected by [`evaluate_report`].
+/// * Aggregates overlapping test IDs deterministically using worst-severity
+///   ordering (`Failed > Aborted > Skipped > Pending > Passed`), so a passing
+///   entry in one report paired with a failing/skipped entry in the other
+///   always surfaces the worst outcome.
+pub fn merge_parsed_reports(primary: ParsedReport, secondary: ParsedReport) -> ParsedReport {
+    let format = primary.format;
+    let suite_name = if !primary.suite_name.is_empty() {
+        primary.suite_name
+    } else {
+        secondary.suite_name
+    };
+    let dry_run = primary.dry_run || secondary.dry_run;
+
+    let mut aggregated: BTreeMap<String, ObservedTest> = BTreeMap::new();
+    for test in primary.tests.into_iter().chain(secondary.tests) {
+        match aggregated.get_mut(&test.id) {
+            None => {
+                aggregated.insert(test.id.clone(), test);
+            }
+            Some(existing) => {
+                if should_replace_outcome(existing, &test) {
+                    *existing = test;
+                }
+            }
+        }
+    }
+
+    ParsedReport {
+        format,
+        suite_name,
+        dry_run,
+        tests: aggregated.into_values().collect(),
+    }
+}
+
 /// Evaluates an observed conformance report against `baseline`, enforcing the
 /// monotonic pass-only ratchet.
 ///
 /// Rejects dry-run reports (`report.dry_run == true` or
-/// [`ReportFormat::DryRunText`]) and empty reports (`report.tests.is_empty()`).
+/// [`ReportFormat::DryRunText`]), empty reports (`report.tests.is_empty()`),
+/// and empty baseline ledgers (`baseline.tests.is_empty()`).
 /// Any `pass` entry in `baseline` that is observed as `Failed`, `Aborted`,
 /// `Skipped`, `Pending`, or (in full-suite mode) is **missing** from `report`
 /// is recorded as a regression and sets `summary.ratchet_ok = false`.
@@ -1625,6 +1781,13 @@ pub fn evaluate_report(
             msgs.join("\n  - ")
         ));
     }
+    if baseline.tests.is_empty() {
+        return Err(
+            "baseline ledger has 0 conformance tests: refusing to evaluate against an empty \
+             ledger (run `cargo xtask conformance-ratchet sync` first)"
+                .to_owned(),
+        );
+    }
 
     // Aggregate observed outcomes by test ID deterministically regardless of
     // encounter order (`Failed` > `Aborted` > `Skipped` > `Pending` > `Passed`)
@@ -1636,19 +1799,7 @@ pub fn evaluate_report(
                 observed.insert(test.id.as_str(), test);
             }
             Some(existing) => {
-                let replace = match test.outcome.severity().cmp(&existing.outcome.severity()) {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Less => false,
-                    std::cmp::Ordering::Equal => match (
-                        existing.failure_message.as_deref(),
-                        test.failure_message.as_deref(),
-                    ) {
-                        (None, Some(_)) => true,
-                        (Some(a), Some(b)) => b < a,
-                        _ => false,
-                    },
-                };
-                if replace {
+                if should_replace_outcome(existing, test) {
                     observed.insert(test.id.as_str(), test);
                 }
             }
@@ -1749,7 +1900,7 @@ pub fn evaluate_report(
         }
     }
 
-    if !baseline.tests.is_empty() && observed_ledger_total == 0 {
+    if observed_ledger_total == 0 {
         return Err(
             "conformance report matched 0 tests from ledger: refusing to accept a report \
              with zero ledger coverage"
@@ -1857,15 +2008,93 @@ pub fn evaluate_report(
     })
 }
 
-/// Re-reads `ledger_path` immediately before writing, unions `promotions` with
+/// Computes the sibling lockfile path `<ledger_path>.lock` used to serialize
+/// concurrent cross-process promotions.
+pub fn ledger_lock_path(ledger_path: &Path) -> PathBuf {
+    let mut os = ledger_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Exclusive cross-process lockfile guard backed by an atomic sibling
+/// `<ledger>.lock` file (`O_CREAT | O_EXCL` via `OpenOptions::create_new`).
+struct LedgerLockGuard {
+    path: PathBuf,
+}
+
+impl LedgerLockGuard {
+    fn acquire(ledger_path: &Path, timeout: Duration) -> Result<Self, String> {
+        let lock_path = ledger_lock_path(ledger_path);
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "failed to ensure parent directory `{}` for ledger lock: {err}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+
+        let start = Instant::now();
+        let pid = std::process::id();
+        let mut backoff_ms: u64 = 2;
+        let mut attempt: u64 = 0;
+
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "pid={pid}");
+                    return Ok(Self { path: lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if start.elapsed() >= timeout {
+                        return Err(format!(
+                            "timed out after {}ms waiting for exclusive ledger lock `{}` \
+                             (if no other conformance-ratchet process is running, remove the stale lockfile)",
+                            timeout.as_millis(),
+                            lock_path.display()
+                        ));
+                    }
+                    let jitter_ms = (u64::from(pid).wrapping_add(attempt)) % 5;
+                    std::thread::sleep(Duration::from_millis(backoff_ms + jitter_ms));
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(25);
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed to acquire exclusive ledger lock `{}`: {err}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for LedgerLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Acquires an exclusive cross-process sibling lockfile (`<ledger>.lock`),
+/// re-reads `ledger_path` immediately before writing, unions `promotions` with
 /// any intervening `pass` promotions already on disk (so concurrent runners can
-/// never revert a `pass` to `pending`), preserves the existing leading comment
-/// header block (defaulting to [`build_ledger_header`]), verifies the ratchet,
-/// and atomically replaces `ledger_path`.
+/// never revert a `pass` to `pending` or drop each other's updates), preserves
+/// the existing leading comment header block (defaulting to
+/// [`build_ledger_header`]), verifies the ratchet, and atomically replaces
+/// `ledger_path`.
 pub fn apply_promotions_to_ledger(
     ledger_path: &Path,
     promotions: &[LedgerPromotion],
 ) -> Result<ConformanceLedger, String> {
+    let _lock = LedgerLockGuard::acquire(ledger_path, DEFAULT_LEDGER_LOCK_TIMEOUT)?;
+
     let latest = ledger::load_ledger(ledger_path)?;
     let latest_violations = ledger::validate_ledger(&latest);
     if !latest_violations.is_empty() {
@@ -2240,34 +2469,77 @@ fn lock_archive_dir(run_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct TempDirGuard {
+/// RAII guard that removes a newly created temporary or archive directory (and
+/// any partially written read-only files inside it) unless explicitly disarmed
+/// via [`ArchiveDirGuard::disarm`].
+pub struct ArchiveDirGuard {
     path: PathBuf,
     armed: bool,
 }
 
-impl TempDirGuard {
-    fn new(path: PathBuf) -> Self {
+impl ArchiveDirGuard {
+    /// Creates an armed cleanup guard for `path`.
+    pub fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn disarm(&mut self) {
+    /// Disarms the guard so `path` is preserved on drop.
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 
-    fn path(&self) -> &Path {
+    /// Returns the guarded directory path.
+    pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
-impl Drop for TempDirGuard {
+impl Drop for ArchiveDirGuard {
     fn drop(&mut self) {
         if self.armed {
+            make_tree_writable_best_effort(&self.path);
             let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
 
-fn create_unique_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
+fn make_tree_writable_best_effort(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_tree_writable_best_effort(&entry.path());
+            }
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn create_unique_temp_dir(prefix: &str) -> Result<ArchiveDirGuard, String> {
     let base = std::env::temp_dir();
     let pid = std::process::id();
     let ts = current_unix_secs();
@@ -2275,7 +2547,7 @@ fn create_unique_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
         let seq = DRY_RUN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = base.join(format!("{prefix}-{pid}-{ts}-{seq}"));
         match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(TempDirGuard::new(candidate)),
+            Ok(()) => return Ok(ArchiveDirGuard::new(candidate)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(format!(
@@ -2356,6 +2628,13 @@ pub fn execute_conformance_run(
             msgs.join("\n  - ")
         ));
     }
+    if baseline.tests.is_empty() {
+        return Err(
+            "baseline ledger has 0 conformance tests: refusing to run against an empty ledger \
+             (run `cargo xtask conformance-ratchet sync` first)"
+                .to_owned(),
+        );
+    }
 
     // Validate all runner arguments BEFORE creating any archive directory so
     // rejected invocations leave zero stray directories behind.
@@ -2380,7 +2659,7 @@ pub fn execute_conformance_run(
     let default_run_id = format!("{compact_ts}-{git_sha}");
     let requested_run_id = config.run_id.as_deref().unwrap_or(&default_run_id);
     let (run_id, run_dir) = create_unique_run_dir(&config.archive_dir, requested_run_id)?;
-    let mut run_dir_guard = TempDirGuard::new(run_dir.clone());
+    let mut run_dir_guard = ArchiveDirGuard::new(run_dir.clone());
 
     let raw_report_json_path = run_dir.join(".runner-report.json");
     let raw_junit_xml_path = run_dir.join(".runner-junit.xml");
@@ -2472,29 +2751,22 @@ pub fn execute_conformance_run(
         }
     };
 
-    let mut parsed = if let Some(ref json) = raw_ginkgo_json {
-        parse_ginkgo_json(json)?
-    } else if let Some(ref xml) = raw_junit_xml {
-        parse_junit_xml(xml)?
-    } else {
-        return Err(format!(
-            "conformance runner `{}` produced neither Ginkgo JSON nor JUnit XML (exit code {:?})",
-            config.runner.as_str(),
-            runner_exit_code
-        ));
-    };
-
-    // Defense-in-depth: if both JSON and JUnit XML were emitted, reject if
-    // either signals `DryRun=true`.
-    if !parsed.dry_run {
-        if let Some(ref xml) = raw_junit_xml {
-            if let Ok(junit_rep) = parse_junit_xml(xml) {
-                if junit_rep.dry_run {
-                    parsed.dry_run = true;
-                }
-            }
+    let parsed = match (raw_ginkgo_json.as_deref(), raw_junit_xml.as_deref()) {
+        (Some(json), Some(xml)) => {
+            let json_rep = parse_ginkgo_json(json)?;
+            let junit_rep = parse_junit_xml(xml)?;
+            merge_parsed_reports(json_rep, junit_rep)
         }
-    }
+        (Some(json), None) => parse_ginkgo_json(json)?,
+        (None, Some(xml)) => parse_junit_xml(xml)?,
+        (None, None) => {
+            return Err(format!(
+                "conformance runner `{}` produced neither Ginkgo JSON nor JUnit XML (exit code {:?})",
+                config.runner.as_str(),
+                runner_exit_code
+            ));
+        }
+    };
 
     let since_default = if git_sha != "nogit" {
         git_sha.clone()
@@ -2924,8 +3196,12 @@ S [0.000 seconds]\n\
         assert!(validate_wire_content_type(REQUIRED_WIRE_CONTENT_TYPE).is_ok());
         assert!(validate_wire_content_type("application/json").is_err());
 
-        // Direct e2e.test rejects wire overrides, dry-run, report-path hijacks, and --ginkgo.nodes.
+        // Direct e2e.test rejects help, wire overrides, dry-run, report-path hijacks, and --ginkgo.nodes.
         for bad in [
+            vec!["-h"],
+            vec!["--help"],
+            vec!["-help"],
+            vec!["help"],
             vec!["--kube-api-content-type=application/json"],
             vec!["--kube-api-content-type", "application/json"],
             vec!["--kube-api-content-type=application/vnd.kubernetes.protobuf"],
@@ -2950,15 +3226,46 @@ S [0.000 seconds]\n\
             .is_ok()
         );
 
-        // Sonobuoy rejects --plugin-env, e2e.E2E_EXTRA_ARGS, --mode, and wire overrides.
+        // Sonobuoy rejects help, all overriding flags & short aliases, and E2E_* / wire tokens.
         for bad in [
+            vec!["-h"],
+            vec!["--help"],
+            vec!["-help"],
+            vec!["help"],
             vec!["--plugin-env=e2e.E2E_EXTRA_ARGS="],
             vec!["-plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type=application/json"],
             vec!["--plugin-env", "e2e.E2E_FOCUS=foo"],
             vec!["--mode=quick"],
             vec!["-mode=quick"],
             vec!["--mode", "quick"],
+            vec!["-m", "quick"],
+            vec!["-m=quick"],
+            vec!["-mquick"],
+            vec!["--namespace=sonobuoy-test"],
+            vec!["-namespace=sonobuoy-test"],
+            vec!["-n", "sonobuoy-test"],
+            vec!["-nsonobuoy-test"],
+            vec!["--kubernetes-version=v1.36.0"],
+            vec!["--kube-conformance-image=example.com/fake:latest"],
+            vec!["--kube-conformance-image-version=v1.36.0"],
+            vec!["--e2e-focus=foo"],
+            vec!["--e2e-skip=bar"],
+            vec!["--e2e-parallel=y"],
+            vec!["--plugin=e2e"],
+            vec!["-p=e2e"],
+            vec!["--config=/tmp/evil.json"],
+            vec!["--dry-run"],
+            vec!["--wait=0"],
+            vec!["--kubeconfig=/tmp/other"],
+            vec!["--context=evil"],
+            vec!["--dns-namespace=other"],
+            vec!["--dns-pod-labels=app=evil"],
             vec!["e2e.E2E_EXTRA_ARGS=--foo"],
+            vec!["E2E_DRYRUN=true"],
+            vec!["E2E_FOCUS=foo"],
+            vec!["E2E_SKIP=bar"],
+            vec!["E2E_PARALLEL=false"],
+            vec!["--kube-api-content-type=application/json"],
         ] {
             let owned: Vec<String> = bad.into_iter().map(str::to_owned).collect();
             assert!(
@@ -2967,11 +3274,7 @@ S [0.000 seconds]\n\
             );
         }
         assert!(
-            audit_extra_args(
-                ConformanceRunner::Sonobuoy,
-                &["--namespace=sonobuoy-test".to_owned()]
-            )
-            .is_ok()
+            audit_extra_args(ConformanceRunner::Sonobuoy, &["--timeout=7200".to_owned()]).is_ok()
         );
     }
 
