@@ -312,7 +312,23 @@ fn ledger_check_passes_on_checked_in_ledger_and_rejects_regressions() {
     assert_eq!(loaded.schema_version, 1);
     assert_eq!(loaded.kubernetes_version, "v1.37.3");
     let summary = ledger::check_ratchet(None, &loaded).expect("checked-in ledger must validate");
-    assert_eq!(summary.total, 0);
+    assert_eq!(summary.total, summary.passed + summary.pending);
+
+    // Verify empty-ledger fixture parses cleanly without tying live ledger to 0 entries.
+    let empty_fixture = ledger::parse_ledger(
+        r#"schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+tests = []
+"#,
+    )
+    .expect("empty fixture must parse");
+    assert_eq!(
+        ledger::check_ratchet(None, &empty_fixture)
+            .expect("empty fixture must validate")
+            .total,
+        0
+    );
 
     // Verify CLI works for both `ledger-check` and `conformance-check` alias.
     for subcmd in ["ledger-check", "conformance-check"] {

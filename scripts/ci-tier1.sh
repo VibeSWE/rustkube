@@ -10,10 +10,15 @@
 #      (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
 
-repo_root=$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))
+script_dir=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(git -C "$script_dir/.." rev-parse --show-toplevel 2>/dev/null || (cd "$script_dir/.." && pwd))
 cd "$repo_root"
 
 max_secs=${CI_TIER1_MAX_SECS:-90}
+if ! [[ "$max_secs" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: CI_TIER1_MAX_SECS must be a non-negative integer (got '$max_secs')" >&2
+    exit 1
+fi
 gate_start=$(date +%s)
 
 run_step() {
@@ -46,9 +51,11 @@ run_step "workspace tests" cargo test --workspace
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
 # binaries are built or CI_CHECK_BINARY_SIZE=1 is passed.
 if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube ]]; then
+    checked_any=0
     full_bin="${RUSTKUBE_FULL_BIN:-target/release/rustkube}"
     full_limit=$((16 * 1024 * 1024))
     if [[ -f "$full_bin" ]]; then
+        checked_any=1
         actual_size=$(wc -c < "$full_bin")
         echo "==> [tier1] binary size budget: $full_bin = ${actual_size} bytes (limit ${full_limit})"
         if (( actual_size > full_limit )); then
@@ -60,12 +67,18 @@ if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube ]]; then
     agent_bin="${RUSTKUBE_AGENT_BIN:-target/release/rustkube-agent}"
     agent_limit=$((8 * 1024 * 1024))
     if [[ -f "$agent_bin" ]]; then
+        checked_any=1
         actual_size=$(wc -c < "$agent_bin")
         echo "==> [tier1] binary size budget: $agent_bin = ${actual_size} bytes (limit ${agent_limit})"
         if (( actual_size > agent_limit )); then
             echo "ERROR: $agent_bin exceeds 8 MiB Tier-1 agent size budget (${actual_size} > ${agent_limit})" >&2
             exit 1
         fi
+    fi
+
+    if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" && "$checked_any" == "0" ]]; then
+        echo "ERROR: CI_CHECK_BINARY_SIZE=1 was requested, but neither $full_bin nor $agent_bin exists" >&2
+        exit 1
     fi
 fi
 

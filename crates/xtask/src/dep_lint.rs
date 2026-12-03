@@ -152,9 +152,29 @@ pub struct Package {
     pub id: String,
     /// Crate name.
     pub name: String,
+    /// Declared manifest dependencies (including optional and kind metadata).
+    #[serde(default)]
+    pub dependencies: Vec<ManifestDep>,
     /// Declared features on this package.
     #[serde(default)]
     pub features: BTreeMap<String, Vec<String>>,
+}
+
+/// Declared dependency entry inside [`Package::dependencies`].
+#[derive(Clone, Debug, Deserialize)]
+pub struct ManifestDep {
+    /// Target crate name.
+    pub name: String,
+    /// Dependency kind (`None` for normal, `Some("dev")`, `Some("build")`).
+    pub kind: Option<String>,
+    /// Whether the dependency is declared `optional = true`.
+    #[serde(default)]
+    pub optional: bool,
+    /// Explicit features enabled on the target crate by this dependency edge.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Optional Cargo package rename (`package = ...` / alias).
+    pub rename: Option<String>,
 }
 
 /// Resolved graph section of `cargo metadata`.
@@ -254,6 +274,7 @@ const TIER0_BANNED_ASYNC_RUNTIMES: &[&str] = &[
     "tokio",
     "tokio-util",
     "async-std",
+    "async-executor",
     "smol",
     "futures-executor",
     "monoio",
@@ -265,11 +286,7 @@ const TIER0_BANNED_ASYNC_RUNTIMES: &[&str] = &[
 /// explicit tier table plus prefix conventions so newly added Phase 1–3 crates
 /// are automatically checked without brittle false positives.
 pub fn classify_tier(name: &str) -> CrateTier {
-    if name == "rk-dst"
-        || name.starts_with("rk-dst-")
-        || name.starts_with("rk-test-")
-        || name.ends_with("-harness")
-    {
+    if name == "rk-dst" || name.starts_with("rk-dst-") {
         return CrateTier::TestTooling;
     }
 
@@ -326,9 +343,16 @@ pub fn is_banned_god_crate(name: &str) -> bool {
         || name == "rustkube-shared"
 }
 
-/// Returns `true` if `name` is an `rk-store-*` storage contract/backend crate.
+/// Returns `true` if `name` is a RustKube storage contract or storage engine crate
+/// (`rk-store-*`, `rk-wal`, `rk-mvcc*`, `rk-cacher`, `rk-raft-store*`).
 pub fn is_store_crate(name: &str) -> bool {
     name.starts_with("rk-store-")
+        || name == "rk-wal"
+        || name == "rk-mvcc"
+        || name == "rk-mvcc-cacher"
+        || name == "rk-cacher"
+        || name == "rk-raft-store"
+        || name.starts_with("rk-raft-store-")
 }
 
 /// Returns `true` if `name` is an `rk-apiserver` family crate.
@@ -336,23 +360,17 @@ pub fn is_apiserver_crate(name: &str) -> bool {
     name == "rk-apiserver" || name.starts_with("rk-apiserver-")
 }
 
-/// Returns `true` if workspace crate `name` is permitted to depend on `rk-store-*`.
+/// Returns `true` if workspace crate `name` is permitted to depend on storage crates.
 ///
-/// Per Track 10 §2.1, only `rk-apiserver*`, storage engine crates
+/// Per Track 10 §2.1 & ADR-013, only `rk-apiserver*`, storage engine crates
 /// (`rk-wal`, `rk-mvcc*`, `rk-cacher`, `rk-raft-store*`, `rk-etcd-shim`),
 /// server binaries (`rustkube`, `rustkube-server*`), and `rk-dst*` test tooling
-/// may depend on `rk-store-*`.
+/// may depend on storage crates.
 pub fn is_allowed_store_dependent(name: &str) -> bool {
     is_store_crate(name)
         || is_apiserver_crate(name)
         || name == "rk-dst"
         || name.starts_with("rk-dst-")
-        || name == "rk-wal"
-        || name == "rk-mvcc"
-        || name == "rk-mvcc-cacher"
-        || name == "rk-cacher"
-        || name == "rk-raft-store"
-        || name.starts_with("rk-raft-store-")
         || name == "rk-etcd-shim"
         || name == "rustkube"
         || name == "rustkube-server"
@@ -360,12 +378,13 @@ pub fn is_allowed_store_dependent(name: &str) -> bool {
 }
 
 /// Returns `true` if `name` is a shipped/core crate subject to ADR-020
-/// dependency hygiene (excludes `xtask*` build tooling and dev-only test harnesses).
+/// dependency hygiene (excludes `xtask*` build tooling, `rk-dst*` test tooling,
+/// and Phase-0 measurement/spike crates ending in `-spike`).
 pub fn is_shipped_crate(name: &str, tier: CrateTier) -> bool {
     if tier == CrateTier::TestTooling {
         return false;
     }
-    if name == "xtask" || name.starts_with("xtask-") {
+    if name == "xtask" || name.starts_with("xtask-") || name.ends_with("-spike") {
         return false;
     }
     true
@@ -382,6 +401,22 @@ fn is_tonic_shim_crate(name: &str) -> bool {
 /// (never linked into the core `rustkube` daemon per ADR-020 / ADR-023).
 fn is_hickory_opt_in_crate(name: &str) -> bool {
     name == "rk-dns"
+}
+
+/// Returns `true` if `name` is permitted to use `prost` (standalone interop shims).
+fn is_prost_shim_crate(name: &str) -> bool {
+    name == "rk-etcd-shim" || name == "rustkube-cri-client" || name == "rk-csi-node"
+}
+
+/// Returns `true` if `name` is an isolated kernel-helper / eBPF loader crate
+/// permitted to link `aya` (ADR-020).
+fn is_aya_loader_crate(name: &str) -> bool {
+    name == "rk-proxy-ebpf" || name == "rustkube-helper" || name.starts_with("rustkube-helper-")
+}
+
+/// Returns `true` if `name` is permitted to link `libnftnl` (isolated nft crate).
+fn is_libnftnl_crate(name: &str) -> bool {
+    name == "rk-proxy-nft"
 }
 
 /// Runs `cargo metadata --format-version 1` and parses the JSON output.
@@ -415,13 +450,17 @@ pub fn parse_metadata_json(json: &str) -> Result<CargoMetadata, String> {
     serde_json::from_str(json).map_err(|err| format!("failed to parse metadata JSON: {err}"))
 }
 
-/// Extracts normal (non-dev, non-build) resolved dependency package IDs for a node.
-fn normal_dep_ids(node: &ResolveNode) -> Vec<&str> {
+/// Extracts normal (and optionally build) resolved dependency package IDs for a node.
+fn non_dev_dep_ids(node: &ResolveNode, include_build: bool) -> Vec<&str> {
     if !node.deps.is_empty() {
         node.deps
             .iter()
             .filter(|dep| {
-                dep.dep_kinds.is_empty() || dep.dep_kinds.iter().any(|kind| kind.kind.is_none())
+                dep.dep_kinds.is_empty()
+                    || dep.dep_kinds.iter().any(|kind| {
+                        kind.kind.is_none()
+                            || (include_build && kind.kind.as_deref() == Some("build"))
+                    })
             })
             .map(|dep| dep.pkg.as_str())
             .collect()
@@ -431,12 +470,13 @@ fn normal_dep_ids(node: &ResolveNode) -> Vec<&str> {
 }
 
 /// Computes all transitively reachable packages from `root_id` via normal
-/// dependencies, returning a map from reachable `PackageId` to shortest path
-/// of crate names `[root_name, ..., target_name]`.
-fn reachable_normal_deps<'a>(
+/// (and optionally build) dependencies, returning a map from reachable
+/// `PackageId` to shortest path of crate names `[root_name, ..., target_name]`.
+fn reachable_deps<'a>(
     root_id: &'a str,
     packages: &'a BTreeMap<&'a str, &'a Package>,
     nodes: &'a BTreeMap<&'a str, &'a ResolveNode>,
+    include_build: bool,
 ) -> BTreeMap<&'a str, Vec<String>> {
     let mut visited: BTreeMap<&'a str, Vec<String>> = BTreeMap::new();
     let Some(root_pkg) = packages.get(root_id) else {
@@ -452,7 +492,7 @@ fn reachable_normal_deps<'a>(
         let Some(node) = nodes.get(curr_id) else {
             continue;
         };
-        for next_id in normal_dep_ids(node) {
+        for next_id in non_dev_dep_ids(node, include_build) {
             if visited.contains_key(next_id) {
                 continue;
             }
@@ -469,6 +509,99 @@ fn reachable_normal_deps<'a>(
     // Remove the root itself so callers inspect strictly dependencies.
     visited.remove(root_id);
     visited
+}
+
+/// Returns `true` if `pkg`'s own manifest enables `serde_json`'s `preserve_order`
+/// feature via a non-dev dependency or feature table entry.
+fn manifest_enables_serde_json_preserve_order(pkg: &Package) -> bool {
+    let mut serde_json_aliases: BTreeSet<&str> = BTreeSet::new();
+    for dep in &pkg.dependencies {
+        if dep.kind.as_deref() == Some("dev") {
+            continue;
+        }
+        if dep.name == "serde_json" {
+            if dep.features.iter().any(|f| f == "preserve_order") {
+                return true;
+            }
+            serde_json_aliases.insert(dep.rename.as_deref().unwrap_or("serde_json"));
+        }
+    }
+    for targets in pkg.features.values() {
+        for target in targets {
+            let trimmed = target.strip_prefix("dep:").unwrap_or(target);
+            if let Some((dep_key, feat)) = trimmed.split_once('/') {
+                let dep_key = dep_key.trim_end_matches('?');
+                if feat == "preserve_order" && serde_json_aliases.contains(dep_key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `pkg` properly gates every `aws-lc-rs`/`aws-lc-sys` dependency
+/// as `optional = true` and only reachable through a non-default `fips` feature.
+fn aws_lc_properly_fips_gated(pkg: &Package) -> bool {
+    let mut aws_aliases: BTreeSet<&str> = BTreeSet::new();
+    for dep in &pkg.dependencies {
+        if dep.kind.as_deref() == Some("dev") {
+            continue;
+        }
+        if dep.name == "aws-lc-rs" || dep.name == "aws-lc-sys" {
+            if !dep.optional {
+                return false;
+            }
+            aws_aliases.insert(dep.rename.as_deref().unwrap_or(dep.name.as_str()));
+        }
+    }
+    if aws_aliases.is_empty() {
+        // Not directly declared here — must be explicitly gated via `fips` feature
+        // without enabling `fips` in `default`.
+        let default_enables_fips = pkg
+            .features
+            .get("default")
+            .is_some_and(|v| v.iter().any(|item| item == "fips"));
+        return pkg.features.contains_key("fips") && !default_enables_fips;
+    }
+
+    // Ensure `default` never reaches `fips` or any aws-lc dep.
+    if let Some(default_items) = pkg.features.get("default") {
+        for item in default_items {
+            let key = item
+                .strip_prefix("dep:")
+                .unwrap_or(item)
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('?');
+            if key == "fips" || aws_aliases.contains(key) {
+                return false;
+            }
+        }
+    }
+
+    // Ensure only the `fips` feature references aws-lc aliases.
+    let mut fips_mentions_aws = false;
+    for (feat_name, items) in &pkg.features {
+        for item in items {
+            let key = item
+                .strip_prefix("dep:")
+                .unwrap_or(item)
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('?');
+            if aws_aliases.contains(key) {
+                if feat_name == "fips" {
+                    fips_mentions_aws = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    fips_mentions_aws
 }
 
 /// Validates a parsed [`CargoMetadata`] graph against all RustKube 4-tier DAG
@@ -517,13 +650,70 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
             });
         }
 
-        let root_features: BTreeSet<&str> = nodes
-            .get(member_id)
-            .map(|n| n.features.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-
-        let reachable = reachable_normal_deps(member_id, &packages, &nodes);
+        // Check Tier-0 build dependencies too so Tier 0 cannot import upward
+        // workspace crates via `[build-dependencies]`.
+        let include_build = root_tier == CrateTier::Tier0;
+        let reachable = reachable_deps(member_id, &packages, &nodes, include_build);
         let shipped = is_shipped_crate(root_name, root_tier);
+
+        // Also inspect declared manifest normal dependencies (including `optional = true`)
+        // so optional feature-gated edges cannot bypass DAG/storage isolation.
+        let mut declared_checked: BTreeSet<&str> = BTreeSet::new();
+        for mdep in &root_pkg.dependencies {
+            if mdep.kind.as_deref() == Some("dev") {
+                continue;
+            }
+            if mdep.kind.as_deref() == Some("build") && !include_build {
+                continue;
+            }
+            if !declared_checked.insert(mdep.name.as_str()) {
+                continue;
+            }
+            if is_store_crate(&mdep.name) && !is_allowed_store_dependent(root_name) {
+                let already_reported = reachable
+                    .keys()
+                    .any(|id| packages.get(id).is_some_and(|p| p.name == mdep.name));
+                if !already_reported {
+                    let rule = if root_tier == CrateTier::Tier2 {
+                        RuleId::Tier2StoreIsolation
+                    } else {
+                        RuleId::StoreIsolation
+                    };
+                    violations.push(Violation {
+                        rule,
+                        crate_name: root_name.to_owned(),
+                        message: format!(
+                            "{root_tier} crate `{root_name}` declares forbidden storage dependency `{}` (even if optional)",
+                            mdep.name
+                        ),
+                        path: vec![root_name.to_owned(), mdep.name.clone()],
+                    });
+                }
+            }
+        }
+
+        // Compute whether ANY package in this shipped crate's normal closure
+        // declares `serde_json` with `preserve_order` (immune to dev-dep feature unification).
+        let has_manifest_deps = !root_pkg.dependencies.is_empty()
+            || reachable
+                .keys()
+                .any(|id| packages.get(id).is_some_and(|p| !p.dependencies.is_empty()));
+        let closure_enables_preserve_order = if has_manifest_deps {
+            manifest_enables_serde_json_preserve_order(root_pkg)
+                || reachable.keys().any(|id| {
+                    packages
+                        .get(id)
+                        .is_some_and(|p| manifest_enables_serde_json_preserve_order(p))
+                })
+        } else {
+            // Fallback for minimal synthetic unit-test graphs without manifest dep metadata.
+            reachable.keys().any(|id| {
+                packages.get(id).is_some_and(|p| p.name == "serde_json")
+                    && nodes
+                        .get(id)
+                        .is_some_and(|n| n.features.iter().any(|f| f == "preserve_order"))
+            })
+        };
 
         for (dep_id, path) in &reachable {
             let Some(dep_pkg) = packages.get(dep_id) else {
@@ -585,7 +775,7 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
                 });
             }
 
-            // Rule 4: Storage isolation (`rk-store-*`).
+            // Rule 4: Storage isolation (`rk-store-*`, `rk-wal`, `rk-mvcc*`, `rk-cacher`, `rk-raft-store*`).
             if is_store_crate(dep_name) && !is_allowed_store_dependent(root_name) {
                 let rule = if root_tier == CrateTier::Tier2 {
                     RuleId::Tier2StoreIsolation
@@ -596,7 +786,7 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
                     rule,
                     crate_name: root_name.to_owned(),
                     message: format!(
-                        "{root_tier} crate `{root_name}` must not transitively import `{dep_name}` (only `rk-apiserver*`, storage crates, server binaries, and `rk-dst` may depend on `rk-store-*`)"
+                        "{root_tier} crate `{root_name}` must not transitively import `{dep_name}` (only `rk-apiserver*`, storage crates, server binaries, and `rk-dst` may depend on storage crates)"
                     ),
                     path: path.clone(),
                 });
@@ -626,7 +816,8 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
 
                 if (dep_name == "hickory-proto"
                     || dep_name == "hickory-server"
-                    || dep_name == "hickory-resolver")
+                    || dep_name == "hickory-resolver"
+                    || dep_name == "hickory-client")
                     && !is_hickory_opt_in_crate(root_name)
                 {
                     violations.push(Violation {
@@ -639,11 +830,47 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
                     });
                 }
 
-                if dep_name == "serde_json"
-                    && nodes
-                        .get(dep_id)
-                        .is_some_and(|n| n.features.iter().any(|f| f == "preserve_order"))
+                if (dep_name == "prost" || dep_name == "prost-types")
+                    && !is_prost_shim_crate(root_name)
                 {
+                    violations.push(Violation {
+                        rule: RuleId::Adr020BannedCrate,
+                        crate_name: root_name.to_owned(),
+                        message: format!(
+                            "ADR-016/ADR-020 bans `{dep_name}` in core crates (use `FieldDesc` streaming codec)"
+                        ),
+                        path: path.clone(),
+                    });
+                }
+
+                if dep_name == "aya" && !is_aya_loader_crate(root_name) {
+                    violations.push(Violation {
+                        rule: RuleId::Adr020BannedCrate,
+                        crate_name: root_name.to_owned(),
+                        message: "ADR-020 bans `aya` in the core daemon (isolate eBPF loader in `rk-proxy-ebpf`/`rustkube-helper`)".to_owned(),
+                        path: path.clone(),
+                    });
+                }
+
+                if dep_name == "libnftnl" && !is_libnftnl_crate(root_name) {
+                    violations.push(Violation {
+                        rule: RuleId::Adr020BannedCrate,
+                        crate_name: root_name.to_owned(),
+                        message: "ADR-020 bans `libnftnl` outside `rk-proxy-nft` (use direct netlink)".to_owned(),
+                        path: path.clone(),
+                    });
+                }
+
+                if dep_name == "rtnetlink" {
+                    violations.push(Violation {
+                        rule: RuleId::Adr020BannedCrate,
+                        crate_name: root_name.to_owned(),
+                        message: "ADR-020 bans `rtnetlink` in shipped crates (use lightweight direct netlink)".to_owned(),
+                        path: path.clone(),
+                    });
+                }
+
+                if dep_name == "serde_json" && closure_enables_preserve_order {
                     violations.push(Violation {
                         rule: RuleId::Adr020SerdeJsonPreserveOrder,
                         crate_name: root_name.to_owned(),
@@ -652,17 +879,26 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
                     });
                 }
 
-                if (dep_name == "aws-lc-rs" || dep_name == "aws-lc-sys")
-                    && !root_features.contains("fips")
-                {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020AwsLcWithoutFips,
-                        crate_name: root_name.to_owned(),
-                        message: format!(
-                            "ADR-020 bans `{dep_name}` unless explicitly gated behind the `fips` feature (use single `ring` crypto by default)"
-                        ),
-                        path: path.clone(),
-                    });
+                if dep_name == "aws-lc-rs" || dep_name == "aws-lc-sys" {
+                    let allowed = if has_manifest_deps {
+                        aws_lc_properly_fips_gated(root_pkg)
+                    } else {
+                        let root_features: BTreeSet<&str> = nodes
+                            .get(member_id)
+                            .map(|n| n.features.iter().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        root_features.contains("fips") && !root_features.contains("default")
+                    };
+                    if !allowed {
+                        violations.push(Violation {
+                            rule: RuleId::Adr020AwsLcWithoutFips,
+                            crate_name: root_name.to_owned(),
+                            message: format!(
+                                "ADR-020 bans `{dep_name}` unless declared `optional = true` and gated exclusively behind a non-default `fips` feature (use single `ring` crypto by default)"
+                            ),
+                            path: path.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -706,6 +942,7 @@ mod tests {
             self.packages.push(Package {
                 id: id.clone(),
                 name: name.to_owned(),
+                dependencies: Vec::new(),
                 features: BTreeMap::new(),
             });
             if workspace {

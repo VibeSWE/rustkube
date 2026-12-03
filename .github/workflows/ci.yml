@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -37,4 +40,5 @@ jobs:
         env:
           CI_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
           CI_TIER1_MAX_SECS: "90"
+          CI_ENFORCE_BUDGET: "1"
         run: ./scripts/ci-tier1.sh

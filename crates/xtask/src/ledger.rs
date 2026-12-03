@@ -61,6 +61,10 @@ pub struct TestEntry {
     pub id: String,
     /// Current conformance status.
     pub status: TestStatus,
+    /// Optional owning architecture track or crate name.
+    pub track: String,
+    /// Optional owner for triage.
+    pub owner: String,
     /// Optional commit SHA or ISO date when the test first passed.
     pub since: String,
     /// Optional short human note.
@@ -115,15 +119,62 @@ pub fn load_ledger(path: &Path) -> Result<ConformanceLedger, String> {
 
 /// Loads a baseline ledger from a git ref (`git show <git_ref>:<rel_path>`).
 ///
-/// Returns `Ok(None)` if the file did not exist at `<git_ref>` yet (for example
-/// on the PR that first introduces `conformance/ledger.toml`).
+/// Normalizes absolute `rel_path` values against the enclosing repository root
+/// so `--base-ref` cannot silently become a no-op. Returns `Ok(None)` only if
+/// the file genuinely did not exist at `<git_ref>` yet.
 pub fn load_ledger_from_git_ref(
     git_ref: &str,
     rel_path: &Path,
 ) -> Result<Option<ConformanceLedger>, String> {
-    let spec = format!("{git_ref}:{}", rel_path.display());
+    if git_ref.trim().is_empty() {
+        return Err("`--base-ref` must not be empty".to_owned());
+    }
+
+    let probe_dir = rel_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.exists());
+    let mut top_cmd = Command::new("git");
+    if let Some(dir) = probe_dir {
+        top_cmd.arg("-C").arg(dir);
+    }
+    let top_out = top_cmd
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|err| format!("failed to invoke `git rev-parse --show-toplevel`: {err}"))?;
+    if !top_out.status.success() {
+        let stderr = String::from_utf8_lossy(&top_out.stderr);
+        return Err(format!(
+            "`git rev-parse --show-toplevel` failed ({}): {}",
+            top_out.status,
+            stderr.trim()
+        ));
+    }
+    let repo_root_str = String::from_utf8(top_out.stdout)
+        .map_err(|err| format!("git toplevel is not valid UTF-8: {err}"))?;
+    let repo_root = Path::new(repo_root_str.trim());
+
+    let normalized_rel = if rel_path.is_absolute() {
+        let canon_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canon_file = fs::canonicalize(rel_path).unwrap_or_else(|_| rel_path.to_path_buf());
+        canon_file
+            .strip_prefix(&canon_root)
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                format!(
+                    "ledger path `{}` is outside git repository `{}`",
+                    rel_path.display(),
+                    canon_root.display()
+                )
+            })?
+    } else {
+        rel_path.to_path_buf()
+    };
+
+    let spec = format!("{git_ref}:{}", normalized_rel.display());
     let output = Command::new("git")
-        .args(["show", &spec])
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show", "--end-of-options", &spec])
         .output()
         .map_err(|err| format!("failed to invoke `git show {spec}`: {err}"))?;
 
@@ -158,6 +209,8 @@ pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
     struct RawTest {
         id: Option<String>,
         status: Option<String>,
+        track: Option<String>,
+        owner: Option<String>,
         since: Option<String>,
         notes: Option<String>,
         line: usize,
@@ -213,6 +266,11 @@ pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
                     if schema_version.is_some() {
                         return Err(format!("line {line_no}: duplicate key `schema_version`"));
                     }
+                    if val.len() > 1 && val.starts_with('0') {
+                        return Err(format!(
+                            "line {line_no}: TOML integers must not have leading zeros (`{val}`)"
+                        ));
+                    }
                     let parsed = val.parse::<u32>().map_err(|_| {
                         format!("line {line_no}: `schema_version` must be a positive integer")
                     })?;
@@ -267,6 +325,18 @@ pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
                     }
                     current.status = Some(parse_toml_string(val, line_no)?);
                 }
+                "track" => {
+                    if current.track.is_some() {
+                        return Err(format!("line {line_no}: duplicate `track` in `[[tests]]`"));
+                    }
+                    current.track = Some(parse_toml_string(val, line_no)?);
+                }
+                "owner" => {
+                    if current.owner.is_some() {
+                        return Err(format!("line {line_no}: duplicate `owner` in `[[tests]]`"));
+                    }
+                    current.owner = Some(parse_toml_string(val, line_no)?);
+                }
                 "since" => {
                     if current.since.is_some() {
                         return Err(format!("line {line_no}: duplicate `since` in `[[tests]]`"));
@@ -308,6 +378,8 @@ pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
         tests.push(TestEntry {
             id,
             status,
+            track: entry.track.unwrap_or_default(),
+            owner: entry.owner.unwrap_or_default(),
             since: entry.since.unwrap_or_default(),
             notes: entry.notes.unwrap_or_default(),
         });
@@ -389,6 +461,27 @@ fn parse_toml_string(val: &str, line_no: usize) -> Result<String, String> {
             'n' => out.push('\n'),
             'r' => out.push('\r'),
             't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000C}'),
+            'u' | 'U' => {
+                let digits = if esc == 'u' { 4 } else { 8 };
+                let mut hex = String::with_capacity(digits);
+                for _ in 0..digits {
+                    let Some(h) = chars.next() else {
+                        return Err(format!(
+                            "line {line_no}: truncated `\\{esc}` unicode escape"
+                        ));
+                    };
+                    hex.push(h);
+                }
+                let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                    format!("line {line_no}: invalid hex in `\\{esc}{hex}` escape")
+                })?;
+                let ch = char::from_u32(code).ok_or_else(|| {
+                    format!("line {line_no}: invalid unicode scalar `\\{esc}{hex}`")
+                })?;
+                out.push(ch);
+            }
             other => {
                 return Err(format!(
                     "line {line_no}: unsupported escape sequence `\\{other}`"
@@ -467,15 +560,22 @@ pub fn check_ratchet(
 ) -> Result<RatchetSummary, Vec<LedgerViolation>> {
     let mut violations = validate_ledger(candidate);
 
-    let candidate_map: BTreeMap<&str, TestStatus> = candidate
-        .tests
-        .iter()
-        .map(|t| (t.id.as_str(), t.status))
-        .collect();
+    let mut candidate_map: BTreeMap<&str, TestStatus> = BTreeMap::new();
+    for t in &candidate.tests {
+        candidate_map.entry(t.id.as_str()).or_insert(t.status);
+    }
 
     let mut newly_passed = 0usize;
 
     if let Some(base) = baseline {
+        let mut base_seen = BTreeMap::new();
+        for t in &base.tests {
+            if base_seen.insert(t.id.as_str(), t.status).is_some() {
+                violations.push(LedgerViolation {
+                    message: format!("baseline ledger has duplicate conformance test id `{}`", t.id),
+                });
+            }
+        }
         if candidate.schema_version < base.schema_version {
             violations.push(LedgerViolation {
                 message: format!(
@@ -485,11 +585,7 @@ pub fn check_ratchet(
             });
         }
 
-        let base_map: BTreeMap<&str, TestStatus> = base
-            .tests
-            .iter()
-            .map(|t| (t.id.as_str(), t.status))
-            .collect();
+        let base_map = base_seen;
 
         for (id, base_status) in &base_map {
             if *base_status == TestStatus::Pass {

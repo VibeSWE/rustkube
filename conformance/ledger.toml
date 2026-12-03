@@ -13,7 +13,9 @@
 # `tests = []` is replaced by `[[tests]]` entries):
 #   [[tests]]
 #   id = "[sig-api-machinery] ..."
-#   status = "pending"   # "pass" | "pending" | "fail"
+#   status = "pending"   # "pass" | "pending" (never "fail"; failing tests stay "pending" until fixed)
+#   track = ""           # optional owning track/crate (e.g. "02", "rk-apiserver-core")
+#   owner = ""           # optional owner
 #   since = ""           # optional commit SHA or ISO date when first passing
 #   notes = ""           # optional context
 
