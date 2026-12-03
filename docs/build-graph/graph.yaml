@@ -698,7 +698,7 @@
   title: fd-only mounts, subPath, and atomic projected volumes
   phase: 1
   track: 09
-  status: in-progress
+  status: done
   depends_on: []
   soft_after: []
   deliverable: rk-mount + rk-projected covering emptyDir, hostPath, ConfigMap, Secret, downwardAPI and bound SA token volumes with atomic `..data`
@@ -713,7 +713,10 @@
   - fable
   - neon
   - astra
-  owner: opus-5.5 (wave-1)
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 0455cab (rk-mount + rk-projected + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat privileged unshare: RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private cargo test --locked --workspace 100% green across all 8 crates (70+ mount/projected tests incl. RESOLVE_BENEATH & ELOOP procfs magic-link fail-closed, MS_NOSYMFOLLOW/ro/noexec inheritance, atomic ..data token rotation, fsGroup & 0o600 SA token mode), clippy -D warnings clean, dep-lint 8/8 crates OK'
 - id: rk-cni
   kind: crate
   title: CNI 1.0/1.1 plugin runner with netns management and journal
