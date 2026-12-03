@@ -24,6 +24,8 @@
 //! deterministic (fixed seed unless `PROPTEST_RNG_SEED` is set, no regression files);
 //! `PROPTEST_CASES` scales every suite.
 
+#![allow(clippy::unwrap_used)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -894,8 +896,7 @@ fn plugin_ok(obj: &Map<String, Value>) -> bool {
     let ty = obj
         .get("type")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     let ty_ok = !ty.is_empty() && ty != "." && ty != ".." && !ty.contains(['/', '\\', '\0']);
     let caps_ok = match obj.get("capabilities") {
         None => true,

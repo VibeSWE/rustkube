@@ -17,6 +17,7 @@
 //!   patched in place inside an encoded buffer without changing its length.
 
 #![warn(missing_docs)]
+#![deny(clippy::indexing_slicing)]
 
 use core::fmt;
 use core::future::Future;
@@ -85,15 +86,15 @@ impl Revision {
         }
         let mut out = [b'0'; REVISION_DIGITS];
         let mut v = self.0;
-        let mut pos = REVISION_DIGITS;
-        while pos >= 2 {
+        let [first, tail @ ..] = &mut out;
+        for dst in tail.chunks_exact_mut(2).rev() {
             let rem = (v % 100) as usize * 2;
             v /= 100;
-            pos -= 2;
-            out[pos] = TWO_DIGITS[rem];
-            out[pos + 1] = TWO_DIGITS[rem + 1];
+            if let Some(pair) = TWO_DIGITS.get(rem..rem + 2) {
+                dst.copy_from_slice(pair);
+            }
         }
-        out[0] = b'0' + v as u8;
+        *first = b'0' + v as u8;
         Ok(out)
     }
 
@@ -103,11 +104,11 @@ impl Revision {
         let end = offset
             .checked_add(REVISION_DIGITS)
             .ok_or(RevisionError::BadWidth(0))?;
-        if end > buf.len() {
+        let Some(dst) = buf.get_mut(offset..end) else {
             return Err(RevisionError::BadWidth(buf.len().saturating_sub(offset)));
-        }
+        };
         let digits = self.to_fixed_ascii()?;
-        buf[offset..end].copy_from_slice(&digits);
+        dst.copy_from_slice(&digits);
         Ok(())
     }
 

@@ -1,6 +1,13 @@
 //! Binary-size probe, FieldDesc engine: decode a Pod/PodList from JSON (fieldValidation=Warn)
 //! or `k8s\0` protobuf, then write it back as JSON and as protobuf. Exercises every codec path.
 
+#![allow(
+    unreachable_pub,
+    clippy::print_stderr,
+    clippy::exit,
+    clippy::map_unwrap_or
+)]
+
 use std::io::Write as _;
 
 #[path = "common/kind.rs"]

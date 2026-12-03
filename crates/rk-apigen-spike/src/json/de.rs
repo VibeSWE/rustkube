@@ -231,6 +231,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Decodes one value into `f` (Go `encoding/json` semantics per kind).
+    #[allow(clippy::too_many_lines)]
     fn value(&mut self, f: FieldMut<'_>) -> Result<(), JsonError> {
         if self.at_null() {
             self.pos += 4;
@@ -279,7 +280,7 @@ impl<'a> Decoder<'a> {
             FieldMut::OptQty(x) => *x = Some(self.quantity()?),
             FieldMut::IntStr(v) => self.int_or_string(v)?,
             FieldMut::OptIntStr(x) => {
-                self.int_or_string(x.get_or_insert_with(IntOrString::default))?
+                self.int_or_string(x.get_or_insert_with(IntOrString::default))?;
             }
             FieldMut::OptFields(x) => {
                 let start = self.pos;

@@ -374,6 +374,8 @@ impl LabelEnum for RequestScope {
 /// Compile-time lookup table of exact 3-digit HTTP status strings `"100"`..`"999"`
 /// (2.7 KiB in `.rodata`) so every 3-digit HTTP status code resolves to a `&'static str`
 /// in O(1) with zero heap allocation and is never collapsed to `"other"`.
+// BCE: compile-time table init (`n < 900`, so `n * 3 + 2 < 2700 == buf.len()`).
+#[allow(clippy::indexing_slicing)]
 const HTTP_CODE_3DIGIT_BYTES: [u8; 900 * 3] = {
     let mut buf = [0u8; 900 * 3];
     let mut n = 0usize;
@@ -527,12 +529,16 @@ impl HttpCode {
         }
         let mut n = self.as_u16();
         let mut pos = buf.len();
-        while n > 0 {
+        for slot in buf.iter_mut().rev() {
+            if n == 0 {
+                break;
+            }
             pos -= 1;
-            buf[pos] = b'0' + (n % 10) as u8;
+            *slot = b'0' + (n % 10) as u8;
             n /= 10;
         }
-        core::str::from_utf8(&buf[pos..]).expect("ASCII digits are valid UTF-8")
+        let slice = buf.get(pos..).unwrap_or(&[]);
+        core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8")
     }
 }
 

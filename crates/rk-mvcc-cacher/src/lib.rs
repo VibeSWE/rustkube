@@ -22,6 +22,7 @@
 //! [`core::task::Waker`] only for events on its own prefix.
 
 #![warn(missing_docs)]
+#![deny(clippy::indexing_slicing)]
 
 mod btree;
 mod index;
@@ -1019,11 +1020,11 @@ pub fn encode_continue(rev: Revision, last_key: &[u8]) -> Result<Bytes, Revision
 /// Decode a token produced by [`encode_continue`] into `(rev, start_after)`.
 /// An empty `start_after` (the empty storage key) round-trips.
 pub fn decode_continue(token: &[u8]) -> Result<(Revision, Bytes), RevisionError> {
-    if token.len() < REVISION_DIGITS {
+    let Some((head, tail)) = token.split_at_checked(REVISION_DIGITS) else {
         return Err(RevisionError::BadWidth(token.len()));
-    }
-    let rev = Revision::parse_fixed(&token[..REVISION_DIGITS])?;
-    Ok((rev, Bytes::copy_from_slice(&token[REVISION_DIGITS..])))
+    };
+    let rev = Revision::parse_fixed(head)?;
+    Ok((rev, Bytes::copy_from_slice(tail)))
 }
 
 impl KvStore for MvccCacher {

@@ -28,6 +28,15 @@
 //! Deterministic (fixed seed unless `PROPTEST_RNG_SEED` is set, no regression files);
 //! `PROPTEST_CASES` scales the suite.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::needless_pass_by_value
+)]
+
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -792,7 +801,7 @@ impl Run {
             Expect::Any => ExpectRev::Any,
             Expect::Absent => ExpectRev::Absent,
             Expect::Current => ExpectRev::Exact(cur.unwrap_or(Revision(self.m.head))),
-            Expect::Stale => ExpectRev::Exact(Revision(cur.map_or(R0, |r| r.get()) + 1_000)),
+            Expect::Stale => ExpectRev::Exact(Revision(cur.map_or(R0, Revision::get) + 1_000)),
         }
     }
 

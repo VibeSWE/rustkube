@@ -207,6 +207,7 @@ pub(crate) fn canonical_value(
     canonicalize(b, i, &mut Rope::default(), out, outer_depth, track)
 }
 
+#[allow(clippy::too_many_lines)]
 fn canonicalize(
     b: &[u8],
     i: usize,

@@ -61,6 +61,8 @@ impl<L: LabelEnum, const N: usize> EnumCounterTable<L, N> {
     /// Returns the counter for `label` via a single array index.
     #[inline]
     #[must_use]
+    // BCE: `LabelEnum::index()` is bounded by `L::COUNT == N` (asserted in `const new()`).
+    #[allow(clippy::indexing_slicing)]
     pub fn get(&self, label: L) -> &Counter {
         &self.counters[label.index()]
     }
@@ -68,13 +70,13 @@ impl<L: LabelEnum, const N: usize> EnumCounterTable<L, N> {
     /// Increments the counter for `label` by 1.
     #[inline]
     pub fn inc(&self, label: L) {
-        self.counters[label.index()].inc();
+        self.get(label).inc();
     }
 
     /// Increments the counter for `label` by `delta`.
     #[inline]
     pub fn inc_by(&self, label: L, delta: u64) {
-        self.counters[label.index()].inc_by(delta);
+        self.get(label).inc_by(delta);
     }
 
     /// Iterates over `(variant, &Counter)` pairs in canonical enum order.
@@ -113,6 +115,8 @@ impl<L: LabelEnum, const N: usize> EnumGaugeTable<L, N> {
     /// Returns the gauge for `label`.
     #[inline]
     #[must_use]
+    // BCE: `LabelEnum::index()` is bounded by `L::COUNT == N` (asserted in `const new()`).
+    #[allow(clippy::indexing_slicing)]
     pub fn get(&self, label: L) -> &Gauge {
         &self.gauges[label.index()]
     }
@@ -120,7 +124,7 @@ impl<L: LabelEnum, const N: usize> EnumGaugeTable<L, N> {
     /// Sets the gauge for `label` to `value`.
     #[inline]
     pub fn set(&self, label: L, value: i64) {
-        self.gauges[label.index()].set(value);
+        self.get(label).set(value);
     }
 
     /// Iterates over `(variant, &Gauge)` pairs in canonical enum order.
@@ -162,6 +166,8 @@ impl<L: LabelEnum, const N: usize, const B: usize> EnumHistogramTable<L, N, B> {
     /// Returns the sparse histogram slot for `label`.
     #[inline]
     #[must_use]
+    // BCE: `LabelEnum::index()` is bounded by `L::COUNT == N` (asserted in `const new()`).
+    #[allow(clippy::indexing_slicing)]
     pub fn get(&self, label: L) -> &SparseHistogram<B> {
         &self.histograms[label.index()]
     }
@@ -169,19 +175,19 @@ impl<L: LabelEnum, const N: usize, const B: usize> EnumHistogramTable<L, N, B> {
     /// Observes a [`Duration`] for `label`.
     #[inline]
     pub fn observe_duration(&self, label: L, spec: &BucketSpec<B>, duration: Duration) {
-        self.histograms[label.index()].observe_duration(spec, duration);
+        self.get(label).observe_duration(spec, duration);
     }
 
     /// Observes a floating-point duration in seconds for `label`.
     #[inline]
     pub fn observe_secs(&self, label: L, spec: &BucketSpec<B>, secs: f64) {
-        self.histograms[label.index()].observe_secs(spec, secs);
+        self.get(label).observe_secs(spec, secs);
     }
 
     /// Observes a raw fixed-point value for `label`.
     #[inline]
     pub fn observe_raw(&self, label: L, spec: &BucketSpec<B>, value: u64) {
-        self.histograms[label.index()].observe_raw(spec, value);
+        self.get(label).observe_raw(spec, value);
     }
 
     /// Iterates over `(variant, &SparseHistogram)` pairs in canonical enum order.
@@ -301,7 +307,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return None;
         }
         let slots = self.slots.get()?;
-        for slot in &slots[..n] {
+        for slot in slots.iter().take(n) {
             if let Some(entry) = slot.get() {
                 if labels_eq(&entry.values, &values) {
                     return Some(&entry.metric);
@@ -323,7 +329,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return None;
         }
         self.register_slow(scanned, &values, || {
-            let owned_values = core::array::from_fn(|i| Cow::Owned(values[i].to_owned()));
+            let owned_values = values.map(|s| Cow::Owned(s.to_owned()));
             Box::new(LabeledEntry {
                 values: owned_values,
                 metric: init(),
@@ -346,7 +352,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return None;
         }
         self.register_slow(scanned, &values, || {
-            let borrowed_values = core::array::from_fn(|i| Cow::Borrowed(values[i]));
+            let borrowed_values = values.map(Cow::Borrowed);
             Box::new(LabeledEntry {
                 values: borrowed_values,
                 metric: init(),
@@ -364,7 +370,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
         let n = self.len.load(Ordering::Acquire);
         if n > 0 {
             if let Some(slots) = self.slots.get() {
-                for slot in &slots[..n] {
+                for slot in slots.iter().take(n) {
                     if let Some(entry) = slot.get() {
                         if labels_eq(&entry.values, &values) {
                             return Some(&entry.metric);
@@ -378,7 +384,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return None;
         }
         let id = self.register_slow(n, &values, || {
-            let owned_values = core::array::from_fn(|i| Cow::Owned(values[i].to_owned()));
+            let owned_values = values.map(|s| Cow::Owned(s.to_owned()));
             Box::new(LabeledEntry {
                 values: owned_values,
                 metric: init(),
@@ -394,10 +400,10 @@ impl<T, const K: usize> LabeledTable<T, K> {
         let slice: &[OnceLock<Box<LabeledEntry<T, K>>>] = if n == 0 {
             &[]
         } else {
-            match self.slots.get() {
-                Some(slots) => &slots[..n],
-                None => &[],
-            }
+            self.slots
+                .get()
+                .and_then(|slots| slots.get(..n))
+                .unwrap_or(&[])
         };
         slice
             .iter()
@@ -412,7 +418,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return (None, 0);
         }
         if let Some(slots) = self.slots.get() {
-            for (idx, slot) in slots[..n].iter().enumerate() {
+            for (idx, slot) in slots.iter().take(n).enumerate() {
                 if let Some(entry) = slot.get() {
                     if labels_eq(&entry.values, values) {
                         return (Some(SeriesId(idx)), n);
@@ -436,8 +442,8 @@ impl<T, const K: usize> LabeledTable<T, K> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cur_n = self.len.load(Ordering::Acquire);
         if cur_n > scanned {
-            if let Some(slots) = self.slots.get() {
-                for (offset, slot) in slots[scanned..cur_n].iter().enumerate() {
+            if let Some(tail) = self.slots.get().and_then(|s| s.get(scanned..cur_n)) {
+                for (offset, slot) in tail.iter().enumerate() {
                     if let Some(entry) = slot.get() {
                         if labels_eq(&entry.values, values) {
                             return Some(SeriesId(scanned + offset));
@@ -455,7 +461,9 @@ impl<T, const K: usize> LabeledTable<T, K> {
             v.resize_with(self.capacity, OnceLock::new);
             v.into_boxed_slice()
         });
-        let _ = slots[cur_n].set(make_entry());
+        if let Some(slot) = slots.get(cur_n) {
+            let _ = slot.set(make_entry());
+        }
         self.len.store(cur_n + 1, Ordering::Release);
         Some(SeriesId(cur_n))
     }
@@ -463,12 +471,5 @@ impl<T, const K: usize> LabeledTable<T, K> {
 
 #[inline]
 fn labels_eq<const K: usize>(a: &[Cow<'static, str>; K], b: &[&str; K]) -> bool {
-    let mut i = 0usize;
-    while i < K {
-        if a[i].as_ref() != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    a.iter().zip(b).all(|(x, y)| x.as_ref() == *y)
 }

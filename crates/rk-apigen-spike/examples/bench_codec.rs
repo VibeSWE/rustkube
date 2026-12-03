@@ -13,6 +13,15 @@
 //! `RK_SHOW_DIFFS=1` prints failing case names with the first differing bytes. Never set it
 //! for live captures: only aggregate numbers are printed by default.
 
+#![allow(
+    unreachable_pub,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::too_many_lines,
+    clippy::map_unwrap_or,
+    clippy::trivially_copy_pass_by_ref
+)]
+
 mod common;
 
 use std::alloc::System;

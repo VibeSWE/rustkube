@@ -1,6 +1,13 @@
 //! Binary-size probe, prost + serde engine: same work as `size_fielddesc` (no unknown-field
 //! warnings: serde-derive cannot collect them).
 
+#![allow(
+    unreachable_pub,
+    clippy::print_stderr,
+    clippy::exit,
+    clippy::trivially_copy_pass_by_ref
+)]
+
 use std::io::Write as _;
 
 #[path = "common/kind.rs"]

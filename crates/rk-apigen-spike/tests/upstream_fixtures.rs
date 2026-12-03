@@ -13,6 +13,8 @@
 //! `RK_LIVE_DIR=<dir>` additionally runs the same checks over live kube-apiserver captures
 //! (`live_captures`, never committed: they contain real cluster data).
 
+#![allow(clippy::unwrap_used, clippy::print_stdout, clippy::too_many_lines)]
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 

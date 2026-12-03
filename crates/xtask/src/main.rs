@@ -15,6 +15,7 @@ use xtask::conformance_ratchet::{
 };
 use xtask::dep_lint;
 use xtask::ledger::{self, REQUIRED_WIRE_CONTENT_TYPE};
+use xtask::perf_lint::{self, PerfLintOptions};
 
 const USAGE: &str = "\
 Usage: cargo xtask <command> [options]
@@ -22,6 +23,11 @@ Usage: cargo xtask <command> [options]
 Commands:
   dep-lint [--metadata-json <path>] [--manifest-path <path>]
       Enforce the strict 4-tier Cargo workspace DAG and ADR-020 dependency hygiene.
+
+  perf-lint [--strict] [--asm] [--build] [--llvm-lines] [--type-sizes] [--root <path>]
+      Scan workspace crates for hot-path bounds-check, allocation, SipHash,
+      layout, monomorphization, and lock-hygiene hazards (ERRORs block CI;
+      WARNs are advisory unless `--strict` is passed).
 
   ledger-check [--ledger <path>] [--baseline <path>] [--base-ref <git-ref>]
   conformance-check [--ledger <path>] [--baseline <path>] [--base-ref <git-ref>]
@@ -103,6 +109,7 @@ fn main() -> ExitCode {
     let rest: Vec<String> = args.collect();
     let result = match cmd.as_str() {
         "dep-lint" => run_dep_lint(&rest),
+        "perf-lint" => run_perf_lint_cmd(&rest),
         "ledger-check" | "conformance-check" => run_ledger_check(&rest),
         "conformance-ratchet" => run_conformance_ratchet(&rest),
         "-h" | "--help" | "help" => {
@@ -178,6 +185,66 @@ fn run_dep_lint(args: &[String]) -> Result<(), String> {
         println!("  - {name}: {tier}");
     }
     Ok(())
+}
+
+fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
+    let mut opts = PerfLintOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            "--strict" => {
+                opts.strict = true;
+                i += 1;
+            }
+            "--asm" => {
+                opts.asm = true;
+                i += 1;
+            }
+            "--build" => {
+                opts.build_for_asm = true;
+                i += 1;
+            }
+            "--llvm-lines" => {
+                opts.llvm_lines = true;
+                i += 1;
+            }
+            "--type-sizes" => {
+                opts.type_sizes = true;
+                i += 1;
+            }
+            "--root" => {
+                opts.root = PathBuf::from(take_opt_val(args, &mut i, inline_val, "--root")?);
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            other => return Err(format!("unknown option `{other}` for `perf-lint`")),
+        }
+    }
+
+    let report = perf_lint::run_perf_lint(&opts)?;
+    let summary = report.format_summary();
+    if report.is_ok(opts.strict) {
+        print!("{summary}");
+        Ok(())
+    } else {
+        eprint!("{summary}");
+        if report.error_count() > 0 {
+            Err(format!(
+                "{} perf-lint error(s) ({} warning(s))",
+                report.error_count(),
+                report.warn_count()
+            ))
+        } else {
+            Err(format!(
+                "{} perf-lint warning(s) failed under `--strict`",
+                report.warn_count()
+            ))
+        }
+    }
 }
 
 fn run_ledger_check(args: &[String]) -> Result<(), String> {

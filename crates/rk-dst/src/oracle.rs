@@ -227,7 +227,12 @@ pub fn type_meta(resource: &str) -> (String, String) {
             let mut c = singular.chars();
             let kind = c
                 .next()
-                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .map(|f| {
+                    let mut s = String::with_capacity(singular.len());
+                    s.push(f.to_ascii_uppercase());
+                    s.push_str(c.as_str());
+                    s
+                })
                 .unwrap_or_default();
             ("v1".into(), kind)
         }

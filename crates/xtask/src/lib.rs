@@ -5,6 +5,9 @@
 //! * [`dep_lint`]: enforces the strict 4-tier Cargo workspace DAG (zero `common`
 //!   god-crate, Tier-2 storage isolation, Tier-0 zero-async-runtime purity, and
 //!   ADR-020 dependency hygiene).
+//! * [`perf_lint`]: pure-Rust static performance guardrail scanner enforcing
+//!   bounds-check elimination, hot-loop allocation/SipHash bans, and advisory
+//!   cold-path, monomorphization, layout, and lock hygiene warnings.
 //! * [`ledger`]: parses and validates `conformance/ledger.toml` and enforces the
 //!   monotonic pass-only CNCF conformance ratchet.
 //! * [`conformance_ratchet`]: populates `conformance/ledger.toml` from upstream
@@ -18,3 +21,4 @@
 pub mod conformance_ratchet;
 pub mod dep_lint;
 pub mod ledger;
+pub mod perf_lint;

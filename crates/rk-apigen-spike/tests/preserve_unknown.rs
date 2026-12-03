@@ -138,7 +138,7 @@ fn preserved_unknown_fields_match_upstream_unstructured() {
             with_findings += 1;
             match json::decode(&input, &mut PreserveDoc::default(), FieldValidation::Strict) {
                 Err(DecodeError::Strict(issues)) => {
-                    assert_eq!(issues.len(), want_findings.lines().count(), "{name}")
+                    assert_eq!(issues.len(), want_findings.lines().count(), "{name}");
                 }
                 r => panic!("{name}: Strict must reject, got {r:?}"),
             }

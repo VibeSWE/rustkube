@@ -26,6 +26,8 @@
 //! Runs are deterministic (fixed RNG seed unless `PROPTEST_RNG_SEED` is set, no
 //! regression files); `PROPTEST_CASES` scales every suite.
 
+#![allow(clippy::unwrap_used, clippy::panic, clippy::unreachable)]
+
 use bytes::{BufMut, Bytes, BytesMut};
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -161,7 +163,7 @@ fn encode_frame(f: &Frame, dst: &mut BytesMut) {
             header_block,
         } => frame::encode_reply_or_headers(dst, kind::HEADERS, *flags, *stream_id, header_block),
         Frame::RstStream { stream_id, status } => {
-            frame::encode_rst_stream(dst, *stream_id, *status)
+            frame::encode_rst_stream(dst, *stream_id, *status);
         }
         Frame::Settings { flags, entries } => frame::encode_settings(dst, *flags, entries),
         Frame::Ping { id } => frame::encode_ping(dst, *id),
@@ -170,7 +172,7 @@ fn encode_frame(f: &Frame, dst: &mut BytesMut) {
             status,
         } => frame::encode_goaway(dst, *last_good_stream_id, *status),
         Frame::WindowUpdate { stream_id, delta } => {
-            frame::encode_window_update(dst, *stream_id, *delta)
+            frame::encode_window_update(dst, *stream_id, *delta);
         }
         Frame::Data {
             flags,

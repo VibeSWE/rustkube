@@ -253,24 +253,8 @@ impl<'a> Iterator for NlMessages<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let rest = self.buf.get(self.offset..)?;
-        let &[
-            l0,
-            l1,
-            l2,
-            l3,
-            t0,
-            t1,
-            f0,
-            f1,
-            s0,
-            s1,
-            s2,
-            s3,
-            _,
-            _,
-            _,
-            _,
-        ] = rest.first_chunk::<NLMSG_HDRLEN>()?;
+        let &[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _] =
+            rest.first_chunk::<NLMSG_HDRLEN>()?;
         let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
         if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
             self.offset = self.buf.len();
@@ -340,24 +324,7 @@ pub enum LinkLookup {
 /// Decode a `struct ifinfomsg` + `IFLA_*` attributes body (`RTM_NEWLINK`).
 /// `None` when the body is truncated or reports a non-positive `ifi_index`.
 pub fn parse_ifinfomsg(body: &[u8]) -> Option<KernelLinkInfo> {
-    let &[
-        _,
-        _,
-        _,
-        _,
-        i0,
-        i1,
-        i2,
-        i3,
-        f0,
-        f1,
-        f2,
-        f3,
-        _,
-        _,
-        _,
-        _,
-    ] = body.first_chunk::<16>()?;
+    let &[_, _, _, _, i0, i1, i2, i3, f0, f1, f2, f3, _, _, _, _] = body.first_chunk::<16>()?;
     let ifi_index = i32::from_ne_bytes([i0, i1, i2, i3]);
     let ifi_flags = u32::from_ne_bytes([f0, f1, f2, f3]);
     let mut mtu = None;

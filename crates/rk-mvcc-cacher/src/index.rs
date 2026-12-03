@@ -138,7 +138,7 @@ impl SecondaryIndex {
             .enumerate()
             .filter(|(_, s)| key.starts_with(&s.prefix))
             .max_by_key(|(_, s)| s.prefix.len())?;
-        let rest = std::str::from_utf8(&key[spec.prefix.len()..]).ok()?;
+        let rest = std::str::from_utf8(key.strip_prefix(spec.prefix.as_ref())?).ok()?;
         let (ns, name) = if spec.namespaced {
             rest.split_once('/')?
         } else {
@@ -229,18 +229,21 @@ impl SecondaryIndex {
         namespace: Option<&str>,
         sel: &LabelSelector,
     ) -> Option<Vec<KvEntry>> {
-        let gvk = self
+        let (gvk, spec) = self
             .specs
             .iter()
-            .position(|s| s.prefix.as_ref() == resource_prefix)?;
-        let spec = &self.specs[gvk];
+            .enumerate()
+            .find(|(_, s)| s.prefix.as_ref() == resource_prefix)?;
         let mut rows = Vec::new();
         self.table
             .select_into(&self.syms, Some(gvk as u16), namespace, sel, &mut rows);
         let mut out = Vec::with_capacity(rows.len());
         let mut key = Vec::new();
+        let all_rows = self.table.rows();
         for i in rows {
-            let row = &self.table.rows()[i];
+            let Some(row) = all_rows.get(i) else {
+                continue;
+            };
             let (Some(ns), Some(name)) = (self.syms.resolve(row.ns), self.syms.resolve(row.name))
             else {
                 continue;

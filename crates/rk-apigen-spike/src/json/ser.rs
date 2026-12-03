@@ -55,7 +55,7 @@ fn members(
             }
             continue;
         }
-        if omit(fd, &v) {
+        if omit(*fd, &v) {
             continue;
         }
         if !*first {
@@ -113,7 +113,7 @@ fn collect_known(
             }
             continue;
         }
-        if omit(fd, &v) {
+        if omit(*fd, &v) {
             continue;
         }
         let mut buf = Vec::new();
@@ -123,7 +123,7 @@ fn collect_known(
     Ok(())
 }
 
-fn omit(fd: &FieldDesc, v: &FieldRef<'_>) -> bool {
+fn omit(fd: FieldDesc, v: &FieldRef<'_>) -> bool {
     if fd.has(OMIT_ZERO) {
         let zero = match v {
             FieldRef::Time(t) => t.is_zero(),
@@ -153,10 +153,10 @@ fn omit(fd: &FieldDesc, v: &FieldRef<'_>) -> bool {
         FieldRef::OptIntStr(x) => x.is_none(),
         FieldRef::OptFields(x) => x.is_none(),
         FieldRef::OptMsg(x) => x.is_none(),
-        FieldRef::StrList(x) => x.is_none_or(|v| v.is_empty()),
-        FieldRef::I32List(x) => x.is_none_or(|v| v.is_empty()),
-        FieldRef::I64List(x) => x.is_none_or(|v| v.is_empty()),
-        FieldRef::MsgList(x) => x.is_none_or(|v| v.is_empty()),
+        FieldRef::StrList(x) => x.is_none_or(<[String]>::is_empty),
+        FieldRef::I32List(x) => x.is_none_or(<[i32]>::is_empty),
+        FieldRef::I64List(x) => x.is_none_or(<[i64]>::is_empty),
+        FieldRef::MsgList(x) => x.is_none_or(super::super::model::MessageSeq::is_empty),
         FieldRef::StrMap(x) => x.is_none_or(BTreeMap::is_empty),
         FieldRef::QtyMap(x) => x.is_none_or(BTreeMap::is_empty),
         // Go never treats a struct as empty for `omitempty`.
@@ -169,7 +169,7 @@ fn value(v: FieldRef<'_>, out: &mut Vec<u8>, stack: &mut Vec<u8>) -> Result<(), 
     match v {
         FieldRef::Str(s) | FieldRef::OptStr(Some(s)) => write_str(s, out),
         FieldRef::Bool(b) | FieldRef::OptBool(Some(b)) => {
-            out.extend_from_slice(if b { b"true" } else { b"false" })
+            out.extend_from_slice(if b { b"true" } else { b"false" });
         }
         FieldRef::I32(x) | FieldRef::OptI32(Some(x)) => int(x as i64, out),
         FieldRef::I64(x) | FieldRef::OptI64(Some(x)) => int(x, out),

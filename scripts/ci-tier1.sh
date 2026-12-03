@@ -4,12 +4,13 @@
 # Runs:
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
 #   2. 4-tier DAG & ADR-020 dependency guardrails (`cargo --locked xtask dep-lint`)
-#   3. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
-#   4. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   5. Strict workspace clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`)
-#   6. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace`)
-#   7. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
-#   8. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+#   3. Hot-path performance guardrails (`cargo --locked xtask perf-lint`)
+#   4. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
+#   5. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
+#   6. Strict workspace clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`)
+#   7. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace`)
+#   8. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
+#   9. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -40,6 +41,7 @@ if [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
 fi
 
 run_step "dep-lint (4-tier DAG + ADR-020)" cargo --locked xtask dep-lint
+run_step "perf-lint (hot-path performance guardrails)" cargo --locked xtask perf-lint
 
 ledger_args=(--locked xtask ledger-check --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then

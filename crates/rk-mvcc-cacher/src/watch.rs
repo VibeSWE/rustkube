@@ -188,10 +188,10 @@ impl Registry {
         let key = delta.key.as_ref();
         let mut overflowed = 0;
         for &len in self.lens.keys() {
-            if len > key.len() {
+            let Some(prefix) = key.get(..len) else {
                 break;
-            }
-            let Some(bucket) = self.buckets.get(&key[..len]) else {
+            };
+            let Some(bucket) = self.buckets.get(prefix) else {
                 continue;
             };
             for (id, slot) in bucket {
@@ -205,7 +205,7 @@ impl Registry {
                     st.queue = VecDeque::new();
                     slot.overflowed.store(true, Ordering::Release);
                     overflowed += 1;
-                    self.evict.push((Bytes::copy_from_slice(&key[..len]), *id));
+                    self.evict.push((Bytes::copy_from_slice(prefix), *id));
                 } else {
                     st.queue.push_back(Item::Delta(delta.clone()));
                 }

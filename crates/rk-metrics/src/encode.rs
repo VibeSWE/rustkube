@@ -92,16 +92,13 @@ impl std::error::Error for BufferTooSmall {}
 /// Validates a Prometheus metric name against `[a-zA-Z_:][a-zA-Z0-9_:]*`.
 #[must_use]
 pub fn is_valid_metric_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() {
+    let Some((&first, rest)) = name.as_bytes().split_first() else {
         return false;
-    }
-    let first = bytes[0];
+    };
     if !(first.is_ascii_alphabetic() || first == b'_' || first == b':') {
         return false;
     }
-    bytes[1..]
-        .iter()
+    rest.iter()
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
 }
 
@@ -109,17 +106,16 @@ pub fn is_valid_metric_name(name: &str) -> bool {
 /// reserved `__` prefix).
 #[must_use]
 pub fn is_valid_label_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || name.starts_with("__") {
+    let Some((&first, rest)) = name.as_bytes().split_first() else {
+        return false;
+    };
+    if name.starts_with("__") {
         return false;
     }
-    let first = bytes[0];
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Internal byte sink trait enabling a single zero-alloc buffered writer implementation
@@ -168,10 +164,10 @@ impl FlushSink for SliceSink<'_> {
     fn flush_utf8(&mut self, chunk: &str) -> Result<(), Self::Error> {
         let bytes = chunk.as_bytes();
         let end = self.pos.checked_add(bytes.len()).ok_or(BufferTooSmall)?;
-        if end > self.out.len() {
+        let Some(dst) = self.out.get_mut(self.pos..end) else {
             return Err(BufferTooSmall);
-        }
-        self.out[self.pos..end].copy_from_slice(bytes);
+        };
+        dst.copy_from_slice(bytes);
         self.pos = end;
         Ok(())
     }
@@ -200,7 +196,7 @@ impl StackFmt {
 
     #[inline]
     fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        core::str::from_utf8(self.buf.get(..self.len).unwrap_or(&[])).unwrap_or("")
     }
 }
 
@@ -208,11 +204,14 @@ impl fmt::Write for StackFmt {
     #[inline]
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let bytes = s.as_bytes();
-        if self.len + bytes.len() > self.buf.len() {
+        let Some(end) = self.len.checked_add(bytes.len()) else {
             return Err(fmt::Error);
-        }
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
+        };
+        let Some(dst) = self.buf.get_mut(self.len..end) else {
+            return Err(fmt::Error);
+        };
+        dst.copy_from_slice(bytes);
+        self.len = end;
         Ok(())
     }
 }
@@ -403,12 +402,12 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         spec: &BucketSpec<N>,
         snap: &HistogramSnapshot<N>,
     ) -> Result<(), S::Error> {
-        for i in 0..N {
+        for (&le_label, &cum_bucket) in spec.le_labels.iter().zip(&snap.cumulative_buckets) {
             self.push_str(name)?;
             self.push_str("_bucket")?;
-            self.write_labels(labels, Some(("le", spec.le_labels[i])))?;
+            self.write_labels(labels, Some(("le", le_label)))?;
             self.push_ascii(b' ')?;
-            self.write_u64(snap.cumulative_buckets[i])?;
+            self.write_u64(cum_bucket)?;
             self.push_ascii(b'\n')?;
         }
         self.push_str(name)?;
@@ -520,12 +519,16 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         }
         let mut digits = [0u8; 20];
         let mut pos = digits.len();
-        while v > 0 {
+        for slot in digits.iter_mut().rev() {
+            if v == 0 {
+                break;
+            }
             pos -= 1;
-            digits[pos] = b'0' + (v % 10) as u8;
+            *slot = b'0' + (v % 10) as u8;
             v /= 10;
         }
-        let s = core::str::from_utf8(&digits[pos..]).expect("ASCII digits are valid UTF-8");
+        let slice = digits.get(pos..).unwrap_or(&[]);
+        let s = core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8");
         self.push_str(s)
     }
 
@@ -548,17 +551,15 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         }
         self.push_ascii(b'.')?;
         let mut digits = [b'0'; 9];
-        let mut pos = 9usize;
-        while pos > 0 {
-            pos -= 1;
-            digits[pos] = b'0' + (frac % 10) as u8;
+        for slot in digits.iter_mut().rev() {
+            *slot = b'0' + (frac % 10) as u8;
             frac /= 10;
         }
-        let mut end = 9usize;
-        while end > 0 && digits[end - 1] == b'0' {
-            end -= 1;
+        let mut slice = digits.as_slice();
+        while let Some((&b'0', rest)) = slice.split_last() {
+            slice = rest;
         }
-        let s = core::str::from_utf8(&digits[..end]).expect("ASCII digits are valid UTF-8");
+        let s = core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8");
         self.push_str(s)
     }
 

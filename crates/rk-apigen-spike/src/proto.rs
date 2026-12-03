@@ -289,7 +289,7 @@ pub(crate) fn skip_field(b: &[u8], i: &mut usize, wt: u32, depth: usize) -> Resu
             *i = i
                 .checked_add(8)
                 .filter(|&e| e <= b.len())
-                .ok_or(ProtoError::Truncated)?
+                .ok_or(ProtoError::Truncated)?;
         }
         WT_LEN => {
             read_len(b, i)?;
@@ -298,7 +298,7 @@ pub(crate) fn skip_field(b: &[u8], i: &mut usize, wt: u32, depth: usize) -> Resu
             *i = i
                 .checked_add(4)
                 .filter(|&e| e <= b.len())
-                .ok_or(ProtoError::Truncated)?
+                .ok_or(ProtoError::Truncated)?;
         }
         WT_SGROUP => loop {
             if depth > MAX_DEPTH {

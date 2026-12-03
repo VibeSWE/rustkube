@@ -10,6 +10,7 @@
 //! Zero I/O, zero dependencies, zero `unsafe`.
 
 #![warn(missing_docs)]
+#![deny(clippy::indexing_slicing)]
 
 pub mod selector;
 pub mod symbol;

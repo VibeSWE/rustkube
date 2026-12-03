@@ -1,6 +1,8 @@
 //! Binary-size probe, baseline: the same std I/O as the codec probes with no codec at all.
 //! Subtract its size from `size_fielddesc` / `size_prost` to get the codec's own footprint.
 
+#![allow(clippy::print_stderr, clippy::exit)]
+
 use std::io::Write as _;
 
 fn main() {

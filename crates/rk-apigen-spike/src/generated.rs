@@ -7917,6 +7917,7 @@ impl Message for ShardInfo {
 
 /// Test-only factory: a default instance of generated message `id`.
 #[cfg(test)]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn new_message(id: u16) -> Box<dyn Message> {
     match id {
         0 => Box::<Pod>::default(),

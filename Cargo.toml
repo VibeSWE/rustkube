@@ -94,6 +94,12 @@ redundant_allocation = "deny"
 zero_sized_map_values = "deny"
 format_push_string = "deny"
 format_collect = "deny"
+needless_range_loop = "deny"
+manual_memcpy = "deny"
+manual_slice_fill = "deny"
+implicit_clone = "deny"
+string_add = "deny"
+vec_init_then_push = "deny"
 
 # Correctness, concurrency & panic-safety (`panic = "abort"`).
 unwrap_used = "deny"

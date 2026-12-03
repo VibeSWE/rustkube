@@ -3,6 +3,9 @@
 //! an oracle fixture under `testdata/` (named in the test doc), so the expectations are
 //! upstream's, not ours.
 
+#![allow(clippy::panic)]
+
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use rk_apigen_spike::json::{self, DecodeError, FieldValidation, MAX_STRICT_ISSUES};
@@ -225,7 +228,7 @@ fn large_maps_decode_in_linear_time() {
         if i > 0 {
             input.push(',');
         }
-        input.push_str(&format!("\"k{i}\":\"v\""));
+        let _ = write!(input, "\"k{i}\":\"v\"");
     }
     input.push_str(r#","k0":"w"}}}"#);
     let start = Instant::now();

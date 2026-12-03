@@ -162,8 +162,7 @@ fn split(s: &[u8]) -> Result<Parts<'_>, QuantityError> {
 fn go_parse_i64(s: &[u8]) -> Option<i64> {
     let (neg, digits) = match s {
         [b'-', d @ ..] => (true, d),
-        [b'+', d @ ..] => (false, d),
-        d => (false, d),
+        [b'+', d @ ..] | d => (false, d),
     };
     if digits.is_empty() {
         return None;
