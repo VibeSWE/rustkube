@@ -162,14 +162,19 @@ fn gen_request(rng: &mut DstRng, responses: &[ApiResponse]) -> ApiRequest {
     };
     match rng.gen_index(12) {
         0 | 1 => ApiRequest::Create {
+            api_group: None,
             resource: res,
             namespace: ns,
+            name: None,
+            subresource: None,
             body: json!({"metadata": {"name": name, "labels": {"tier": tier}}, "data": {"n": rng.gen_range(0..100)}}),
         },
         2 => ApiRequest::Get {
+            api_group: None,
             resource: res,
             namespace: ns,
             name,
+            subresource: None,
         },
         3 | 4 => {
             let mut meta = json!({"name": name, "labels": {"tier": tier}});
@@ -177,25 +182,31 @@ fn gen_request(rng: &mut DstRng, responses: &[ApiResponse]) -> ApiRequest {
                 meta["resourceVersion"] = json!(rv);
             }
             ApiRequest::Update {
+                api_group: None,
                 resource: res,
                 namespace: ns,
                 name,
+                subresource: None,
                 body: json!({"metadata": meta, "data": {"n": rng.gen_range(0..100)}}),
             }
         }
         5 | 6 => ApiRequest::Delete {
+            api_group: None,
             resource: res,
             namespace: ns,
             name,
+            subresource: None,
             resource_version: pick_rv(rng).filter(|_| rng.gen_bool()),
         },
         7 => ApiRequest::List {
+            api_group: None,
             resource: res,
             namespace: ns,
             label_selector: selector(rng),
         },
         8..=10 => match pick_rv(rng) {
             Some(rv) if rng.chance(4, 5) => ApiRequest::Watch {
+                api_group: None,
                 resource: res,
                 namespace: ns,
                 resource_version: Some(rv),
@@ -203,6 +214,7 @@ fn gen_request(rng: &mut DstRng, responses: &[ApiResponse]) -> ApiRequest {
                 send_initial_events: false,
             },
             _ => ApiRequest::Watch {
+                api_group: None,
                 resource: res,
                 namespace: ns,
                 resource_version: None,
