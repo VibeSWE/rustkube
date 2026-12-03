@@ -3,14 +3,15 @@
 #
 # Runs:
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
-#   2. 4-tier DAG & ADR-020 dependency guardrails (`cargo --locked xtask dep-lint`)
-#   3. Hot-path performance guardrails (`cargo --locked xtask perf-lint`)
-#   4. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
-#   5. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   6. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --all-targets -- -D warnings`)
-#   7. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace --exclude rk-etcd-shim`)
-#   8. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
-#   9. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+#   2. Strict no-markdown guardrail (`cargo --locked xtask doc-lint`)
+#   3. 4-tier DAG, hot-vs-cold bounds & ADR-020 dependency guardrails (`cargo --locked xtask dep-lint`)
+#   4. Hot-path performance guardrails (`cargo --locked xtask perf-lint`)
+#   5. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
+#   6. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
+#   7. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --all-targets -- -D warnings`)
+#   8. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace --exclude rk-etcd-shim`)
+#   9. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
+#  10. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -40,7 +41,12 @@ if [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
     run_step "rustfmt check" cargo fmt --all -- --check
 fi
 
-run_step "dep-lint (4-tier DAG + ADR-020)" cargo --locked xtask dep-lint
+doc_lint_args=(--locked xtask doc-lint)
+if [[ -n "${CI_BASE_REF:-}" ]]; then
+    doc_lint_args+=(--base-ref "$CI_BASE_REF")
+fi
+run_step "doc-lint (strict no-markdown guardrail)" cargo "${doc_lint_args[@]}"
+run_step "dep-lint (4-tier DAG + hot-cold bounds + ADR-020)" cargo --locked xtask dep-lint
 run_step "perf-lint (hot-path performance guardrails)" cargo --locked xtask perf-lint
 
 ledger_args=(--locked xtask ledger-check --ledger conformance/ledger.toml)

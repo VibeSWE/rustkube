@@ -25,12 +25,18 @@
 //!   * `arc-clone-in-loop`
 //!   * `alloc-under-lock`
 //!   * `inline-misuse`
+//!   * `hot-crate-missing-alloc-test`
+//!   * `hot-crate-missing-size-guard`
+//!   * `agents-md-line-budget`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Maximum permitted line count for root `AGENTS.md` before `agents-md-line-budget` warns.
+pub const AGENTS_MD_MAX_LINES: usize = 80;
 
 /// Diagnostic severity level.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -87,6 +93,12 @@ pub enum PerfRuleId {
     AllocUnderLock,
     /// `#[inline(always)]` or `#[inline]` on a function `> 30` lines.
     InlineMisuse,
+    /// Hot crate lacking a zero-alloc / allocation-budget test (`GlobalAlloc` / `CountingAlloc` / `alloc_count`).
+    HotCrateMissingAllocTest,
+    /// Hot crate lacking any compile-time `size_of` assertion across its `src/` files.
+    HotCrateMissingSizeGuard,
+    /// Root `AGENTS.md` missing or exceeding the 80-line budget.
+    AgentsMdLineBudget,
     /// Optional `--asm` check finding bounds-check panic calls inside hot release kernels.
     AsmBoundsCheck,
     /// Optional `--llvm-lines` check finding bloated generic families.
@@ -117,6 +129,9 @@ impl PerfRuleId {
             Self::ArcCloneInLoop => "arc-clone-in-loop",
             Self::AllocUnderLock => "alloc-under-lock",
             Self::InlineMisuse => "inline-misuse",
+            Self::HotCrateMissingAllocTest => "hot-crate-missing-alloc-test",
+            Self::HotCrateMissingSizeGuard => "hot-crate-missing-size-guard",
+            Self::AgentsMdLineBudget => "agents-md-line-budget",
             Self::AsmBoundsCheck => "asm-bounds-check",
             Self::LlvmLinesBloat => "llvm-lines-bloat",
             Self::TypeSizeAudit => "type-size-audit",
@@ -144,6 +159,9 @@ impl PerfRuleId {
             | Self::ArcCloneInLoop
             | Self::AllocUnderLock
             | Self::InlineMisuse
+            | Self::HotCrateMissingAllocTest
+            | Self::HotCrateMissingSizeGuard
+            | Self::AgentsMdLineBudget
             | Self::AsmBoundsCheck
             | Self::LlvmLinesBloat
             | Self::TypeSizeAudit => Severity::Warn,
@@ -1326,6 +1344,7 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             lexed_map.insert(path.clone(), lexed);
         }
 
+        let mut crate_has_size_guard = false;
         for (path, lexed) in &lexed_map {
             if skipped_test_files.contains(path) {
                 continue;
@@ -1336,9 +1355,23 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             }
             let rel = path.strip_prefix(&opts.root).unwrap_or(path).to_path_buf();
             report.files_scanned += 1;
+            if krate.is_hot && !crate_has_size_guard && file_has_compile_time_size_guard(lexed) {
+                crate_has_size_guard = true;
+            }
             analyze_lexed_file(lexed, krate, &rel, &mut report.findings);
         }
+
+        if krate.is_hot {
+            check_hot_crate_contracts(
+                &opts.root,
+                krate,
+                crate_has_size_guard,
+                &mut report.findings,
+            )?;
+        }
     }
+
+    check_agents_md_line_budget(&opts.root, &mut report.findings)?;
 
     let hot_crates_snapshot = report.hot_crates.clone();
     if opts.asm {
@@ -1375,6 +1408,14 @@ pub fn lint_source_snippet(source: &str, crate_meta: &CrateMeta, rel_path: &Path
 }
 
 fn collect_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    collect_rs_files_inner(dir, true)
+}
+
+fn collect_all_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    collect_rs_files_inner(dir, false)
+}
+
+fn collect_rs_files_inner(dir: &Path, skip_aux_dirs: bool) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -1389,7 +1430,12 @@ fn collect_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
                 .map_err(|e| format!("file_type error for `{}`: {e}", path.display()))?;
             if ft.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if matches!(name, "tests" | "examples" | "benches" | "target") {
+                    let skip = if skip_aux_dirs {
+                        matches!(name, "tests" | "examples" | "benches" | "target")
+                    } else {
+                        name == "target"
+                    };
+                    if skip {
                         continue;
                     }
                 }
@@ -1401,6 +1447,205 @@ fn collect_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
     out.sort();
     Ok(out)
+}
+
+// ============================================================================
+// Advisory Contract Checks: Hot Crate Alloc Test, Hot Crate Size Guard, AGENTS.md
+// ============================================================================
+
+fn check_hot_crate_contracts(
+    root: &Path,
+    krate: &CrateMeta,
+    has_size_guard: bool,
+    findings: &mut Vec<Finding>,
+) -> Result<(), String> {
+    let manifest_abs = krate.dir.join("Cargo.toml");
+    let manifest_rel = manifest_abs
+        .strip_prefix(root)
+        .unwrap_or(&manifest_abs)
+        .to_path_buf();
+
+    if !has_size_guard {
+        findings.push(Finding {
+            rule: PerfRuleId::HotCrateMissingSizeGuard,
+            severity: PerfRuleId::HotCrateMissingSizeGuard.severity(),
+            crate_name: krate.name.clone(),
+            file: manifest_rel.clone(),
+            line: 0,
+            message: format!(
+                "hot crate `{}` has zero compile-time `const _: () = assert!(...size_of::<T>()...)` guards across `src/` (see AGENTS.md template 3)",
+                krate.name
+            ),
+        });
+    }
+
+    if !crate_has_alloc_test(krate)? {
+        findings.push(Finding {
+            rule: PerfRuleId::HotCrateMissingAllocTest,
+            severity: PerfRuleId::HotCrateMissingAllocTest.severity(),
+            crate_name: krate.name.clone(),
+            file: manifest_rel,
+            line: 0,
+            message: format!(
+                "hot crate `{}` lacks a zero-alloc / allocation-budget test in `tests/` or `src/` (add a `CountingAlloc` / `GlobalAlloc` gate; see AGENTS.md template 5)",
+                krate.name
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+fn crate_has_alloc_test(krate: &CrateMeta) -> Result<bool, String> {
+    for sub in ["tests", "src"] {
+        let dir = krate.dir.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        for path in collect_all_rs_files(&dir)? {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+            let lexed = lex_rust(&raw);
+            if lexed_file_has_alloc_marker(&lexed) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn lexed_file_has_alloc_marker(lexed: &LexedFile) -> bool {
+    for tok in &lexed.tokens {
+        if tok.kind != TokKind::Ident {
+            continue;
+        }
+        let text = tok.text.as_str();
+        if matches!(text, "GlobalAlloc" | "CountingAlloc" | "global_allocator") {
+            return true;
+        }
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("alloc_count")
+            || lower.contains("alloc_budget")
+            || lower.contains("zero_alloc")
+            || lower.contains("alloc_calls")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_has_compile_time_size_guard(lexed: &LexedFile) -> bool {
+    let tokens = &lexed.tokens;
+    let matching = &lexed.matching;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident {
+            let text = tokens[i].text.as_str();
+            let valid_item_start = i == 0
+                || matches!(
+                    tokens[i - 1].text.as_str(),
+                    ";" | "}" | "{" | "]" | "pub" | ")"
+                );
+            if text == "const" && valid_item_start {
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == TokKind::OpenBrace)
+                {
+                    if let Some(close) = matching[i + 1] {
+                        if slice_has_size_of_assert(&tokens[i..=close]) {
+                            return true;
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                } else if tokens.get(i + 1).is_some_and(|t| {
+                    t.kind == TokKind::Ident
+                        && !matches!(t.text.as_str(), "fn" | "unsafe" | "extern")
+                }) && tokens.get(i + 2).is_some_and(|t| t.text == ":")
+                {
+                    let end = find_item_or_stmt_end(tokens, matching, i + 1);
+                    let last = end.min(tokens.len().saturating_sub(1));
+                    if slice_has_size_of_assert(&tokens[i..=last]) {
+                        return true;
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            if matches!(
+                text,
+                "const_assert" | "const_assert_eq" | "const_assert_ne" | "assert_eq_size"
+            ) && tokens.get(i + 1).is_some_and(|t| t.text == "!")
+            {
+                let end = find_item_or_stmt_end(tokens, matching, i + 2);
+                let last = end.min(tokens.len().saturating_sub(1));
+                if text == "assert_eq_size"
+                    || tokens[i..=last]
+                        .iter()
+                        .any(|t| t.kind == TokKind::Ident && t.text == "size_of")
+                {
+                    return true;
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn slice_has_size_of_assert(slice: &[Token]) -> bool {
+    let has_size_of = slice
+        .iter()
+        .any(|t| t.kind == TokKind::Ident && t.text == "size_of");
+    let has_assert = slice.iter().any(|t| {
+        t.kind == TokKind::Ident
+            && matches!(
+                t.text.as_str(),
+                "assert" | "assert_eq" | "assert_ne" | "panic"
+            )
+    });
+    has_size_of && has_assert
+}
+
+fn check_agents_md_line_budget(root: &Path, findings: &mut Vec<Finding>) -> Result<(), String> {
+    let agents_path = root.join("AGENTS.md");
+    if !agents_path.is_file() {
+        findings.push(Finding {
+            rule: PerfRuleId::AgentsMdLineBudget,
+            severity: PerfRuleId::AgentsMdLineBudget.severity(),
+            crate_name: "workspace".to_owned(),
+            file: PathBuf::from("AGENTS.md"),
+            line: 0,
+            message: format!(
+                "root `AGENTS.md` is missing (create a concise root `AGENTS.md` within <= {AGENTS_MD_MAX_LINES} lines)"
+            ),
+        });
+        return Ok(());
+    }
+
+    let raw = fs::read_to_string(&agents_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", agents_path.display()))?;
+    let line_count = raw.lines().count();
+    if line_count > AGENTS_MD_MAX_LINES {
+        findings.push(Finding {
+            rule: PerfRuleId::AgentsMdLineBudget,
+            severity: PerfRuleId::AgentsMdLineBudget.severity(),
+            crate_name: "workspace".to_owned(),
+            file: PathBuf::from("AGENTS.md"),
+            line: line_count,
+            message: format!(
+                "root `AGENTS.md` has {line_count} lines (budget: <= {AGENTS_MD_MAX_LINES} lines); tighten prose and keep templates compact"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn is_skipped_path(path: &Path) -> bool {

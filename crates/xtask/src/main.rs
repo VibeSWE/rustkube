@@ -14,6 +14,7 @@ use xtask::conformance_ratchet::{
     DEFAULT_KUBERNETES_VERSION, EvaluationContext, ReportFormat, RunConfig,
 };
 use xtask::dep_lint;
+use xtask::doc_lint::{self, DocLintOptions};
 use xtask::ledger::{self, REQUIRED_WIRE_CONTENT_TYPE};
 use xtask::perf_lint::{self, PerfLintOptions};
 
@@ -21,8 +22,13 @@ const USAGE: &str = "\
 Usage: cargo xtask <command> [options]
 
 Commands:
+  doc-lint [--base-ref <git-ref>] [--root <path>]
+      Enforce the strict no-markdown guardrail (only root AGENTS.md and
+      README.md may be created or modified; historical docs/**/*.md are frozen).
+
   dep-lint [--metadata-json <path>] [--manifest-path <path>]
-      Enforce the strict 4-tier Cargo workspace DAG and ADR-020 dependency hygiene.
+      Enforce the strict 4-tier Cargo workspace DAG, hot-vs-cold crate
+      boundaries, and ADR-020 dependency hygiene.
 
   perf-lint [--strict] [--asm] [--build] [--llvm-lines] [--type-sizes] [--root <path>]
       Scan workspace crates for hot-path bounds-check, allocation, SipHash,
@@ -108,6 +114,7 @@ fn main() -> ExitCode {
 
     let rest: Vec<String> = args.collect();
     let result = match cmd.as_str() {
+        "doc-lint" => run_doc_lint_cmd(&rest),
         "dep-lint" => run_dep_lint(&rest),
         "perf-lint" => run_perf_lint_cmd(&rest),
         "ledger-check" | "conformance-check" => run_ledger_check(&rest),
@@ -125,6 +132,50 @@ fn main() -> ExitCode {
             eprintln!("xtask error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run_doc_lint_cmd(args: &[String]) -> Result<(), String> {
+    let mut opts = DocLintOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            "--base-ref" => {
+                let val = take_opt_val(args, &mut i, inline_val, "--base-ref")?;
+                if !val.trim().is_empty() {
+                    opts.base_ref = Some(val.to_owned());
+                }
+            }
+            "--root" => {
+                opts.root = PathBuf::from(take_opt_val(args, &mut i, inline_val, "--root")?);
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            other => return Err(format!("unknown option `{other}` for `doc-lint`")),
+        }
+    }
+
+    if opts.base_ref.is_none() {
+        if let Ok(env_base) = env::var("CI_BASE_REF") {
+            let trimmed = env_base.trim();
+            if !trimmed.is_empty() {
+                opts.base_ref = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    let report = doc_lint::run_doc_lint(&opts)?;
+    let summary = report.format_summary();
+    if report.is_ok() {
+        print!("{summary}");
+        Ok(())
+    } else {
+        eprint!("{summary}");
+        Err(format!("{} doc-lint violation(s)", report.violations.len()))
     }
 }
 

@@ -50,7 +50,7 @@ jobs:
 
       - name: Run Tier-1 PR gate
         env:
-          CI_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+          CI_BASE_REF: ${{ github.event.pull_request.base.sha || '' }}
           CI_CONFORMANCE_REPORT: ${{ inputs.conformance_report || vars.CI_CONFORMANCE_REPORT || '' }}
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"

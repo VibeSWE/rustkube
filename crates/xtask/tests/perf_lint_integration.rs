@@ -1214,6 +1214,38 @@ fn live_workspace_passes_perf_lint_with_zero_errors() {
     );
     assert!(report.is_ok(false));
 
+    // Root AGENTS.md must exist, stay <= 80 lines, and produce 0 agents-md-line-budget warnings.
+    let agents_md = fs::read_to_string(root.join("AGENTS.md")).expect("read root AGENTS.md");
+    let agents_lines = agents_md.lines().count();
+    assert!(
+        agents_lines <= perf_lint::AGENTS_MD_MAX_LINES,
+        "root AGENTS.md has {agents_lines} lines (must be <= {})",
+        perf_lint::AGENTS_MD_MAX_LINES
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule == PerfRuleId::AgentsMdLineBudget),
+        "live workspace AGENTS.md should have 0 agents-md-line-budget warnings"
+    );
+    // rk-metrics has both CountingAlloc tests and const size_of guards.
+    assert!(
+        !report.findings.iter().any(|f| f.crate_name == "rk-metrics"
+            && matches!(
+                f.rule,
+                PerfRuleId::HotCrateMissingAllocTest | PerfRuleId::HotCrateMissingSizeGuard
+            )),
+        "rk-metrics should satisfy both hot-crate alloc-test and size-guard contract checks"
+    );
+    // rk-meta-soa has const size_of::<HotMetaRow>() == 64 in src/table.rs.
+    assert!(
+        !report.findings.iter().any(
+            |f| f.crate_name == "rk-meta-soa" && f.rule == PerfRuleId::HotCrateMissingSizeGuard
+        ),
+        "rk-meta-soa should satisfy hot-crate-missing-size-guard"
+    );
+
     // Also verify CLI exits 0 on live workspace
     let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["perf-lint", "--root"])
@@ -1344,4 +1376,139 @@ pub fn slow(xs: &[&str]) {
     );
     let stderr = String::from_utf8_lossy(&err_out.stderr);
     assert!(stderr.contains("hot-loop-alloc"));
+}
+
+// ============================================================================
+// Advisory Contract Checks: hot-crate-missing-alloc-test,
+//   hot-crate-missing-size-guard, agents-md-line-budget (WARN)
+// ============================================================================
+
+#[test]
+fn advisory_contract_checks_alloc_test_size_guard_and_agents_md_budget() {
+    assert_eq!(
+        PerfRuleId::HotCrateMissingAllocTest.severity(),
+        Severity::Warn
+    );
+    assert_eq!(
+        PerfRuleId::HotCrateMissingSizeGuard.severity(),
+        Severity::Warn
+    );
+    assert_eq!(PerfRuleId::AgentsMdLineBudget.severity(), Severity::Warn);
+
+    // 1. Negative workspace: hot crate missing both alloc test and const size_of guard
+    //    (runtime size_of call does NOT count as a compile-time assert), cold crate
+    //    exempt from both, and missing root AGENTS.md.
+    let ws_missing = TempWorkspace::new("contract-missing");
+    ws_missing.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/rk-hot-bare", "crates/rk-cold-bare"]
+
+[profile.release.package.rk-hot-bare]
+opt-level = 3
+"#,
+    );
+    ws_missing.write(
+        "crates/rk-hot-bare/Cargo.toml",
+        "[package]\nname = \"rk-hot-bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    ws_missing.write(
+        "crates/rk-hot-bare/src/lib.rs",
+        "pub fn runtime_bytes() -> usize { core::mem::size_of::<u64>() }\n",
+    );
+    ws_missing.write(
+        "crates/rk-cold-bare/Cargo.toml",
+        "[package]\nname = \"rk-cold-bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    ws_missing.write("crates/rk-cold-bare/src/lib.rs", "pub fn cold() {}\n");
+
+    let rep_missing = perf_lint::run_perf_lint(&PerfLintOptions {
+        root: ws_missing.root.clone(),
+        ..Default::default()
+    })
+    .expect("run perf-lint missing contracts");
+    assert_eq!(rep_missing.error_count(), 0);
+    assert!(rep_missing.is_ok(false));
+    assert!(!rep_missing.is_ok(true));
+    assert!(rep_missing.findings.iter().any(|f| {
+        f.crate_name == "rk-hot-bare" && f.rule == PerfRuleId::HotCrateMissingAllocTest
+    }));
+    assert!(rep_missing.findings.iter().any(|f| {
+        f.crate_name == "rk-hot-bare" && f.rule == PerfRuleId::HotCrateMissingSizeGuard
+    }));
+    assert!(
+        !rep_missing
+            .findings
+            .iter()
+            .any(|f| f.crate_name == "rk-cold-bare"),
+        "cold crate must not trigger hot-crate contract warnings"
+    );
+    assert!(
+        rep_missing
+            .findings
+            .iter()
+            .any(|f| f.rule == PerfRuleId::AgentsMdLineBudget)
+    );
+
+    // 2. Oversized AGENTS.md (81 lines) still warns.
+    let over_budget = "line\n".repeat(81);
+    ws_missing.write("AGENTS.md", &over_budget);
+    let rep_over = perf_lint::run_perf_lint(&PerfLintOptions {
+        root: ws_missing.root.clone(),
+        ..Default::default()
+    })
+    .expect("run perf-lint oversized AGENTS.md");
+    assert!(
+        rep_over
+            .findings
+            .iter()
+            .any(|f| { f.rule == PerfRuleId::AgentsMdLineBudget && f.line == 81 })
+    );
+
+    // 3. Positive workspace: hot crate WITH const size_of guard + CountingAlloc test,
+    //    and root AGENTS.md at exactly 80 lines -> zero contract warnings!
+    let ws_ok = TempWorkspace::new("contract-ok");
+    ws_ok.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/rk-hot-good"]
+
+[profile.release.package.rk-hot-good]
+opt-level = 3
+"#,
+    );
+    ws_ok.write(
+        "crates/rk-hot-good/Cargo.toml",
+        "[package]\nname = \"rk-hot-good\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    ws_ok.write(
+        "crates/rk-hot-good/src/lib.rs",
+        r#"
+pub struct HotRow {
+    pub id: u64,
+}
+const _: () = assert!(core::mem::size_of::<HotRow>() == 8);
+"#,
+    );
+    ws_ok.write(
+        "crates/rk-hot-good/tests/alloc.rs",
+        r#"
+use std::alloc::GlobalAlloc;
+struct CountingAlloc;
+"#,
+    );
+    let exact_80 = "line\n".repeat(80);
+    ws_ok.write("AGENTS.md", &exact_80);
+
+    let rep_ok = perf_lint::run_perf_lint(&PerfLintOptions {
+        root: ws_ok.root.clone(),
+        ..Default::default()
+    })
+    .expect("run perf-lint satisfied contracts");
+    assert!(
+        rep_ok.findings.is_empty(),
+        "expected 0 findings on compliant hot crate + 80-line AGENTS.md, got: {:?}",
+        rep_ok.findings
+    );
+    assert!(rep_ok.is_ok(true));
 }
