@@ -155,7 +155,7 @@
   title: Pinned client-tool test harness (kubectl 1.36/1.37/1.38, helm, client libs)
   phase: 0
   track: test
-  status: in-progress
+  status: done
   depends_on: []
   soft_after:
   - ops-k3s-etcd-backup
@@ -172,7 +172,10 @@
   - astra
   notes: Writing the suites against K3s first proves the tests are valid before RustKube can run any of them, and makes each later gate a pure
     diff.
-  owner: opus-5.5 (wave-1)
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 18c537f (tools/kubectl-skew-harness: 13 capability groups, 76 normalized goldens across upstream v1.37.3 & K3s v1.37.3+k3s1 + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: 145/145 unit tests pass (4 consecutive runs), 2 consecutive upstream control-plane runs diff 0/38 vs goldens and 0/38 vs each other, K3s full-cluster 38/38 diff 0, K3s-vs-upstream 38/38 identical, 0 credential/JWT/cursor leaks across all 76 goldens'
 - id: spike-nvme-wal
   kind: spike
   title: NOCOW + O_DIRECT/O_DSYNC WAL latency on btrfs-on-LUKS NVMe

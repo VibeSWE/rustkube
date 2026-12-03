@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kubectl skew harness entry point. See README.md."""
+"""kubectl skew harness entry point (`run.py --help` for commands and exit codes)."""
 import sys
 from pathlib import Path
 
