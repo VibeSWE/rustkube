@@ -54,6 +54,15 @@ pub enum Error {
         /// The expected file type.
         expected: &'static str,
     },
+    /// An operation failed *and* undoing its partial effect (e.g. detaching
+    /// a just-attached mount) failed too. Both errors are kept; the caller
+    /// must treat the target as possibly still mounted.
+    RollbackFailed {
+        /// The original failure.
+        cause: Box<Error>,
+        /// The failure of the rollback step.
+        rollback: Box<Error>,
+    },
 }
 
 impl Error {
@@ -69,6 +78,7 @@ impl Error {
         match self {
             Self::Escape { .. } => Some(Errno::XDEV),
             Self::Sys { errno, .. } | Self::Unsupported { errno, .. } => Some(*errno),
+            Self::RollbackFailed { cause, .. } => cause.errno(),
             Self::InvalidPath { .. } | Self::TooDeep { .. } | Self::WrongType { .. } => None,
         }
     }
@@ -91,8 +101,18 @@ impl fmt::Display for Error {
             Self::Unsupported { what, errno } => write!(f, "unsupported: {what} ({errno})"),
             Self::TooDeep { limit } => write!(f, "directory tree deeper than {limit} levels"),
             Self::WrongType { path, expected } => write!(f, "{path:?} is not a {expected}"),
+            Self::RollbackFailed { cause, rollback } => {
+                write!(f, "{cause}; rollback also failed: {rollback}")
+            }
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::RollbackFailed { cause, .. } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}

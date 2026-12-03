@@ -16,9 +16,9 @@ use common::{TempDir, ino, privileged};
 use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
 use rk_mount::{MountAttrs, clone_tree, resolve_subpath_beneath};
 use rk_projected::{
-    AtomicWriter, DATA_DIR_NAME, Error, FileProjection, NEW_DATA_DIR_NAME, Payload,
-    ServiceAccountTokenProjection, TokenLifetime, TokenRotator, is_generation_name, token_payload,
-    utc_timestamp,
+    AtomicWriter, DATA_DIR_NAME, DEFAULT_MODE, Error, FileProjection, NEW_DATA_DIR_NAME, Payload,
+    ProjectionSource, ServiceAccountTokenProjection, TokenLifetime, TokenRotator,
+    is_generation_name, projected_payload, token_payload, utc_timestamp,
 };
 
 fn at(secs: u64) -> SystemTime {
@@ -497,4 +497,259 @@ fn token_rotator_rotates_at_eighty_percent_ttl() {
     });
     assert!(err.is_err());
     assert_eq!(read(&t.join("token")), "jwt-2");
+}
+
+/// P0: `./..data` cleans to the reserved `..data` and must be rejected
+/// before anything is written; the live `..data` is never clobbered.
+#[test]
+fn dot_slash_reserved_names_are_rejected_and_never_clobber_data() {
+    let t = TempDir::new("aw-dotslash");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let live = w
+        .write_at(&payload(&[("token", "v1", 0o600)]), at(1))
+        .unwrap()
+        .generation;
+    for bad in [
+        "./..data",
+        "./..data_tmp",
+        ".//..data",
+        "./..2026_12_03_10_20_30.1",
+        "././..data/x",
+    ] {
+        let err = w
+            .write_at(&payload(&[(bad, "evil", 0o644)]), at(2))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidItemPath { .. }),
+            "{bad:?}: {err}"
+        );
+    }
+    assert_eq!(
+        w.current_generation().unwrap().as_deref(),
+        Some(live.as_str())
+    );
+    assert_eq!(generations(&t), vec![live]);
+    assert!(!t.join(NEW_DATA_DIR_NAME).exists());
+    assert_eq!(read(&t.join("token")), "v1");
+}
+
+/// HIGH: non-UTF-8 dirents inside the live generation must not break the
+/// "already current?" check (no lossy name, no spurious `ENOENT`).
+#[test]
+fn non_utf8_dirent_in_generation_does_not_break_write() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = TempDir::new("aw-nonutf8");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let p = payload(&[("token", "v1", 0o600)]);
+    let first = w.write_at(&p, at(1)).unwrap();
+    let odd = std::ffi::OsStr::from_bytes(b"bad\xff\xfename");
+    std::fs::write(t.join(&first.generation).join(odd), b"x").unwrap();
+    let out = w
+        .write_at(&p, at(2))
+        .expect("non-UTF-8 dirent must not fail");
+    assert!(
+        out.written,
+        "foreign file means the generation is not current"
+    );
+    assert_eq!(generations(&t), vec![out.generation.clone()]);
+    assert_eq!(read(&t.join("token")), "v1");
+    // Now current again: a no-op.
+    assert!(!w.write_at(&p, at(3)).unwrap().written);
+}
+
+fn mount_capped_tmpfs(t: &TempDir, bytes: u64) -> rk_mount::TmpfsMount {
+    std::fs::create_dir(t.join("vol")).unwrap();
+    rk_mount::mount_tmpfs(
+        t.open("vol"),
+        &rk_mount::TmpfsOptions {
+            size_bytes: Some(bytes),
+            noswap: rk_mount::NoSwap::Disabled,
+            ..rk_mount::TmpfsOptions::default()
+        },
+    )
+    .expect("tmpfs")
+}
+
+fn gens_in(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| is_generation_name(n))
+        .collect();
+    v.sort();
+    v
+}
+
+/// HIGH: an oversized write that hits `ENOSPC` on a size-capped tmpfs
+/// removes its partial generation immediately, so a smaller retry fits.
+#[test]
+fn failed_oversized_write_is_cleaned_up_and_smaller_retry_succeeds() {
+    if !privileged("failed_oversized_write_is_cleaned_up_and_smaller_retry_succeeds") {
+        return;
+    }
+    let t = TempDir::new("aw-enospc");
+    let m = mount_capped_tmpfs(&t, 256 << 10);
+    let vol = t.join("vol");
+    let mut w = AtomicWriter::new(t.open("vol")).unwrap();
+    let v1 = w
+        .write_at(&payload(&[("token", "small-v1", 0o600)]), at(1))
+        .unwrap()
+        .generation;
+    let huge = "x".repeat(300 << 10);
+    let err = w
+        .write_at(&payload(&[("token", &huge, 0o600)]), at(2))
+        .unwrap_err();
+    assert_eq!(err.errno(), Some(rk_mount::Errno::NOSPC), "{err}");
+    assert_eq!(gens_in(&vol), vec![v1.clone()], "partial generation leaked");
+    assert!(!vol.join(NEW_DATA_DIR_NAME).exists());
+    assert_eq!(
+        read(&vol.join("token")),
+        "small-v1",
+        "old payload stays live"
+    );
+    let vfs = rfs::statvfs(&vol).unwrap();
+    assert!(vfs.f_bfree * vfs.f_frsize > 200 << 10, "quota not released");
+    // A smaller rotation now fits.
+    let mid = "y".repeat(150 << 10);
+    let out = w
+        .write_at(&payload(&[("token", &mid, 0o600)]), at(3))
+        .expect("smaller retry");
+    assert!(out.written);
+    assert_eq!(read(&vol.join("token")), mid);
+    assert_eq!(gens_in(&vol), vec![out.generation]);
+    drop(w);
+    m.mount.unmount().unwrap();
+}
+
+/// HIGH: crash-leftover generations are swept *before* the next one is
+/// allocated, so they cannot hold the tmpfs quota hostage.
+#[test]
+fn crash_leftover_is_swept_before_allocating_next_generation() {
+    if !privileged("crash_leftover_is_swept_before_allocating_next_generation") {
+        return;
+    }
+    let t = TempDir::new("aw-presweep");
+    let m = mount_capped_tmpfs(&t, 256 << 10);
+    let vol = t.join("vol");
+    let mut w = AtomicWriter::new(t.open("vol")).unwrap();
+    w.write_at(&payload(&[("token", "v1", 0o600)]), at(1))
+        .unwrap();
+    // Simulated crash mid-write of a big generation (never swapped in).
+    let orphan = "..2020_01_01_00_00_00.42";
+    std::fs::create_dir(vol.join(orphan)).unwrap();
+    std::fs::write(vol.join(orphan).join("token"), vec![b'z'; 180 << 10]).unwrap();
+    let next = "n".repeat(120 << 10);
+    let out = w
+        .write_at(&payload(&[("token", &next, 0o600)]), at(2))
+        .expect("orphan must be swept before allocation");
+    assert!(
+        out.sweep.removed.contains(&orphan.to_owned()),
+        "{:?}",
+        out.sweep
+    );
+    assert_eq!(read(&vol.join("token")), next);
+    assert_eq!(gens_in(&vol), vec![out.generation]);
+    drop(w);
+    m.mount.unmount().unwrap();
+}
+
+/// HIGH: SA token written `0600` when `fsGroup` is set, and `fsGroup`
+/// ownership/permissions are applied to every rotated generation *before*
+/// `..data` is swapped to it.
+#[test]
+fn sa_token_0600_and_fs_group_applied_before_swap_on_rotation() {
+    if !privileged("sa_token_0600_and_fs_group_applied_before_swap_on_rotation") {
+        return;
+    }
+    const GID: u32 = 4343;
+    let t = TempDir::new("aw-fsgroup");
+    let proj = ServiceAccountTokenProjection {
+        path: "token".into(),
+        audience: None,
+        expiration_seconds: 3600,
+    };
+    let build = |jwt: &str| -> rk_projected::Result<Payload> {
+        let srcs = [ProjectionSource::ServiceAccountToken {
+            projection: &proj,
+            token: jwt.as_bytes(),
+            fs_user: None,
+            fs_group: Some(GID),
+        }];
+        Ok(projected_payload(&srcs, DEFAULT_MODE, None)?.payload)
+    };
+    assert_eq!(build("x").unwrap()["token"].mode, 0o600);
+    let fs_group = rk_mount::FsGroupOptions {
+        read_only: true,
+        ..rk_mount::FsGroupOptions::new(GID)
+    };
+    let mut w = AtomicWriter::new(t.open(""))
+        .unwrap()
+        .with_fs_group(fs_group);
+    let mut rot = TokenRotator::new();
+    let data_link = t.join(DATA_DIR_NAME);
+    let mut seen: Vec<(Option<std::path::PathBuf>, u32, u32, u32)> = Vec::new();
+    let mut hook = |gen_fd: rk_mount::rustix::fd::BorrowedFd<'_>| -> rk_projected::Result<()> {
+        let st = rfs::statat(gen_fd, "token", rfs::AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let dir = rfs::fstat(gen_fd).unwrap();
+        seen.push((
+            std::fs::read_link(&data_link).ok(),
+            st.st_gid,
+            st.st_mode & 0o7777,
+            dir.st_gid,
+        ));
+        Ok(())
+    };
+    let first = rot
+        .rotate_if_due_with(
+            &mut w,
+            at(1_000),
+            || Ok((build("jwt-1")?, TokenLifetime::new(1_000, 3600))),
+            &mut hook,
+        )
+        .unwrap()
+        .unwrap();
+    let second = rot
+        .rotate_if_due_with(
+            &mut w,
+            at(1_000 + 2_880),
+            || Ok((build("jwt-2")?, TokenLifetime::new(3_880, 3600))),
+            &mut hook,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen.len(), 2);
+    // At hook time (pre-swap) ownership was already final and `..data` still
+    // pointed at the previous generation.
+    assert_eq!(seen[0], (None, GID, 0o640, GID));
+    assert_eq!(
+        seen[1],
+        (
+            Some(std::path::PathBuf::from(&first.generation)),
+            GID,
+            0o640,
+            GID
+        )
+    );
+    let meta = std::fs::metadata(t.join("token")).unwrap();
+    assert_eq!(
+        (meta.gid(), meta.permissions().mode() & 0o7777),
+        (GID, 0o640)
+    );
+    let gen_meta = std::fs::metadata(t.join(&second.generation)).unwrap();
+    assert_eq!(gen_meta.gid(), GID);
+    assert_eq!(gen_meta.permissions().mode() & 0o2000, 0o2000);
+    assert_eq!(read(&t.join("token")), "jwt-2");
+    // fsGroup-adjusted modes still count as "current": no spurious rewrite.
+    assert!(
+        !w.write_at(&build("jwt-2").unwrap(), at(4_000))
+            .unwrap()
+            .written
+    );
+    // A failing hook aborts the swap and leaves no staged generation.
+    let err = w.write_at_with(&build("jwt-3").unwrap(), at(4_001), |_| {
+        Err(Error::InvalidState("hook refused".into()))
+    });
+    assert!(err.is_err());
+    assert_eq!(read(&t.join("token")), "jwt-2");
+    assert_eq!(generations(&t), vec![second.generation]);
 }

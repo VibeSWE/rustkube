@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use rk_projected::{
     ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DownwardApiField, DownwardApiItem, Error,
     KeyToPath, MAX_REFRESH_INTERVAL_SECONDS, PodMetadata, ProjectionSource, SecretData,
-    SecretProjection, ServiceAccountTokenProjection, TokenLifetime, configmap_payload,
-    downward_api_payload, format_map, go_quote, projected_payload, secret_payload, token_payload,
+    SecretProjection, ServiceAccountTokenProjection, TOKEN_OWNER_MODE, TokenLifetime,
+    configmap_payload, downward_api_payload, format_map, go_quote, projected_payload,
+    secret_payload, token_file_mode, token_payload, validate_item_path,
 };
 
 fn cm() -> ConfigMapData {
@@ -290,6 +291,7 @@ fn projected_merges_in_order_later_wins() {
             projection: &tok,
             token: b"jwt",
             fs_user: Some(1000),
+            fs_group: None,
         },
     ];
     let merged = projected_payload(&sources, 0o640, None).unwrap();
@@ -305,7 +307,8 @@ fn projected_merges_in_order_later_wins() {
             merged.payload["token"].mode,
             merged.payload["token"].fs_user
         ),
-        (0o640, Some(1000))
+        (0o600, Some(1000)),
+        "fsUser set: token is 0600 like upstream projected.go"
     );
     assert_eq!(merged.payload["app.conf"].mode, 0o640);
     assert_eq!(merged.payload.len(), 5);
@@ -330,4 +333,59 @@ fn rotation_threshold_is_min_80pct_ttl_24h() {
     // Non-multiple of 5 rounds down without overflow.
     assert_eq!(TokenLifetime::new(0, 7).refresh_at(), 5);
     assert_eq!(TokenLifetime::new(u64::MAX - 1, 3600).expires_at, u64::MAX);
+}
+
+/// HIGH: upstream `projected.go` writes the bound token `0600` whenever
+/// `fsUser` or `fsGroup` is set (group bits then come from `fsGroup`), and
+/// `defaultMode` otherwise.
+#[test]
+fn sa_token_mode_is_0600_with_fs_user_or_fs_group() {
+    assert_eq!(token_file_mode(0o644, None, None), 0o644);
+    assert_eq!(token_file_mode(0o644, Some(1000), None), TOKEN_OWNER_MODE);
+    assert_eq!(token_file_mode(0o644, None, Some(2000)), 0o600);
+    assert_eq!(token_file_mode(0o640, Some(1), Some(2)), 0o600);
+    let tok = ServiceAccountTokenProjection {
+        path: "token".into(),
+        audience: None,
+        expiration_seconds: 3600,
+    };
+    let src = |fs_user, fs_group| {
+        [ProjectionSource::ServiceAccountToken {
+            projection: &tok,
+            token: b"jwt",
+            fs_user,
+            fs_group,
+        }]
+    };
+    let mode = |fs_user, fs_group| {
+        projected_payload(&src(fs_user, fs_group), DEFAULT_MODE, None)
+            .unwrap()
+            .payload["token"]
+            .mode
+    };
+    assert_eq!(mode(None, None), 0o644);
+    assert_eq!(mode(None, Some(2000)), 0o600);
+    assert_eq!(mode(Some(1000), None), 0o600);
+}
+
+/// P0: `./..data` (and friends) clean to a writer-reserved name and must be
+/// rejected *after* normalization.
+#[test]
+fn dot_slash_reserved_prefix_is_rejected_after_cleaning() {
+    for bad in [
+        "./..data",
+        "./..data_tmp",
+        ".//..data",
+        "././..data/x",
+        "./..2026_12_03_10_20_30.1",
+        "./..anything",
+    ] {
+        assert!(
+            matches!(validate_item_path(bad), Err(Error::InvalidItemPath { .. })),
+            "{bad:?} must be rejected"
+        );
+    }
+    for ok in ["a/..data", "./a/..b", "x..data", "./.data"] {
+        assert!(validate_item_path(ok).is_ok(), "{ok:?}");
+    }
 }

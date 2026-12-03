@@ -36,7 +36,8 @@ pub use emptydir::{
 };
 pub use error::{Error, Result};
 pub use hostpath::{
-    HOST_PATH_DIR_MODE, HOST_PATH_FILE_MODE, HostPathType, prepare_host_path, validate_host_path,
+    HOST_PATH_DIR_MODE, HOST_PATH_FILE_MODE, HostPathType, host_path_mount_attrs,
+    prepare_host_path, validate_host_path,
 };
 pub use payload::{
     FileProjection, MAX_FILE_NAME_LENGTH, MAX_MODE, MAX_PATH_LENGTH, Payload, clean_item_path,
@@ -46,8 +47,9 @@ pub use sources::{
     ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DEFAULT_TOKEN_EXPIRATION_SECONDS,
     DownwardApiField, DownwardApiItem, KeyToPath, MAX_TOKEN_EXPIRATION_SECONDS,
     MIN_TOKEN_EXPIRATION_SECONDS, PodMetadata, ProjectedPayload, ProjectionSource, SecretData,
-    SecretProjection, ServiceAccountTokenProjection, configmap_payload, downward_api_payload,
-    format_map, go_quote, projected_payload, secret_payload, token_payload,
+    SecretProjection, ServiceAccountTokenProjection, TOKEN_OWNER_MODE, configmap_payload,
+    downward_api_payload, format_map, go_quote, projected_payload, secret_payload, token_file_mode,
+    token_payload,
 };
 pub use token::{MAX_REFRESH_INTERVAL_SECONDS, TokenLifetime, TokenRotator, unix_seconds};
 pub use writer::{

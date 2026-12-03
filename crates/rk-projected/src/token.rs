@@ -3,6 +3,8 @@
 
 use std::time::SystemTime;
 
+use rk_mount::rustix::fd::BorrowedFd;
+
 use crate::error::Result;
 use crate::payload::Payload;
 use crate::writer::{AtomicWriter, WriteOutcome};
@@ -116,6 +118,23 @@ impl TokenRotator {
         now: SystemTime,
         fetch: impl FnOnce() -> Result<(Payload, TokenLifetime)>,
     ) -> Result<Option<WriteOutcome>> {
+        self.rotate_if_due_with(writer, now, fetch, |_| Ok(()))
+    }
+
+    /// [`TokenRotator::rotate_if_due`] with a pre-swap hook run on each newly
+    /// staged generation before `..data` is swapped (see
+    /// [`AtomicWriter::write_at_with`]). `fsGroup` configured on the writer
+    /// ([`AtomicWriter::with_fs_group`]) is applied before the hook.
+    ///
+    /// # Errors
+    /// As [`TokenRotator::rotate_if_due`], plus any error from `on_staged`.
+    pub fn rotate_if_due_with(
+        &mut self,
+        writer: &mut AtomicWriter,
+        now: SystemTime,
+        fetch: impl FnOnce() -> Result<(Payload, TokenLifetime)>,
+        on_staged: impl FnMut(BorrowedFd<'_>) -> Result<()>,
+    ) -> Result<Option<WriteOutcome>> {
         if self
             .lifetime
             .is_some_and(|l| !l.needs_refresh(unix_seconds(now)))
@@ -123,7 +142,7 @@ impl TokenRotator {
             return Ok(None);
         }
         let (payload, lifetime) = fetch()?;
-        let outcome = writer.write_at(&payload, now)?;
+        let outcome = writer.write_at_with(&payload, now, on_staged)?;
         self.lifetime = Some(lifetime);
         Ok(Some(outcome))
     }

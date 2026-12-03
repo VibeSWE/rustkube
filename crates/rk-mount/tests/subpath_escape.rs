@@ -1,6 +1,6 @@
 //! Exit criterion 1: `RESOLVE_BENEATH` `subPath` escapes fail closed with
-//! `EXDEV` — absolute symlinks, `..` traversal, chained symlinks, magic links
-//! and TOCTOU rename races.
+//! `EXDEV` — absolute symlinks, `..` traversal, chained symlinks and TOCTOU
+//! rename races — and real procfs magic links fail closed (`ELOOP`).
 
 mod common;
 
@@ -87,11 +87,82 @@ fn chained_symlink_escape_fails_closed_but_inside_chain_resolves() {
     assert_eq!(fd_ino(&ok.into_fd()), ino(&t.join("vol/data/inside")));
 }
 
+/// `vol/magic -> /proc/self/root` is an *absolute* symlink: it is refused
+/// with `EXDEV` before the magic link is ever reached.
 #[test]
-fn magic_link_escape_fails_closed() {
+fn absolute_symlink_to_magic_link_fails_closed() {
     let t = fixture();
     let vol = t.open("vol");
     assert_escape(resolve_subpath_beneath(&vol, "magic"), "magic");
+    assert_escape(resolve_subpath_beneath(&vol, "magic/etc"), "magic/etc");
+}
+
+fn assert_magic_refused(result: rk_mount::Result<rk_mount::Resolved>, what: &str) {
+    match result {
+        Err(e) => assert!(
+            matches!(e.errno(), Some(Errno::LOOP | Errno::XDEV)),
+            "{what}: expected ELOOP/EXDEV, got {e}"
+        ),
+        Ok(r) => panic!("{what}: magic link resolved to {:?}", r.stat()),
+    }
+}
+
+/// A *real* procfs magic link (`/proc/<pid>/root`, `/proc/<pid>/cwd`,
+/// `/proc/<pid>/fd/N`) reached by a walk that stays beneath the root must
+/// fail closed (`RESOLVE_NO_MAGICLINKS` -> `ELOOP`).
+#[test]
+fn real_procfs_magic_link_fails_closed() {
+    let t = fixture();
+    let vol = t.open("vol");
+    let proc_root = common::open_path(std::path::Path::new("/proc"));
+    let raw = std::os::fd::AsRawFd::as_raw_fd(&vol);
+    let pid = std::process::id();
+    for link in [
+        "self/root".to_owned(),
+        "self/cwd".to_owned(),
+        "thread-self/root".to_owned(),
+        format!("self/fd/{raw}"),
+        format!("{pid}/root/etc"),
+        format!("self/fd/{raw}/data/inside"),
+    ] {
+        assert_magic_refused(resolve_subpath_beneath(&proc_root, &link), &link);
+        assert_magic_refused(resolve_internal_in_root(&proc_root, &link), &link);
+        match open_beneath(&proc_root, &link, OFlags::PATH) {
+            Err(e) => assert!(
+                matches!(e.errno(), Some(Errno::LOOP | Errno::XDEV)),
+                "{link}: {e}"
+            ),
+            Ok(_) => panic!("{link}: kernel followed a magic link"),
+        }
+    }
+    // Sanity: the same walk to a regular procfs file works, so the refusal
+    // above is the magic link, not the root.
+    assert!(resolve_subpath_beneath(&proc_root, "self/status").is_ok());
+}
+
+/// A procfs instance mounted *inside* the volume: the in-volume path to its
+/// magic links still fails closed.
+#[test]
+fn procfs_mounted_inside_volume_magic_link_fails_closed() {
+    if !common::privileged("procfs_mounted_inside_volume_magic_link_fails_closed") {
+        return;
+    }
+    let t = fixture();
+    std::fs::create_dir(t.join("vol/proc")).unwrap();
+    let m = rk_mount::clone_tree(common::open_path(std::path::Path::new("/proc")), false)
+        .unwrap()
+        .attach(t.open("vol/proc"), &rk_mount::MountAttrs::hardened())
+        .unwrap();
+    let vol = t.open("vol");
+    for link in [
+        "proc/self/root",
+        "proc/self/cwd",
+        "proc/self/root/etc/passwd",
+    ] {
+        assert_magic_refused(resolve_subpath_beneath(&vol, link), link);
+    }
+    assert!(resolve_subpath_beneath(&vol, "proc/self/status").is_ok());
+    m.unmount().unwrap();
 }
 
 #[test]
@@ -186,6 +257,35 @@ fn ensure_dir_beneath_creates_and_refuses_escapes() {
         ensure_dir_beneath(&vol, "data/inside/x", Mode::from_raw_mode(0o750)),
         Err(Error::WrongType { .. })
     ));
+}
+
+/// `ensure_dir_beneath` `fchmod`s every directory it creates, so the
+/// process umask cannot strip bits (setgid survives too, which `mkdir`
+/// never applies from `mode`).
+#[test]
+fn ensure_dir_beneath_is_umask_proof() {
+    let t = fixture();
+    let vol = t.open("vol");
+    let want = 0o2777;
+    ensure_dir_beneath(&vol, "u/v/w", Mode::from_raw_mode(want)).unwrap();
+    for p in ["vol/u", "vol/u/v", "vol/u/v/w"] {
+        let m = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(t.join(p)).unwrap().permissions(),
+        ) & 0o7777;
+        assert_eq!(m, want, "{p}: {m:o}");
+    }
+    // Pre-existing directories are not re-moded.
+    std::fs::create_dir(t.join("vol/pre")).unwrap();
+    std::fs::set_permissions(
+        t.join("vol/pre"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    ensure_dir_beneath(&vol, "pre/new", Mode::from_raw_mode(0o755)).unwrap();
+    let m = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(t.join("vol/pre")).unwrap().permissions(),
+    ) & 0o7777;
+    assert_eq!(m, 0o700);
 }
 
 #[test]

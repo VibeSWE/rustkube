@@ -9,8 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use common::{TempDir, privileged};
 use rk_mount::rustix::fs as rfs;
 use rk_projected::{
-    AtomicWriter, EmptyDirMedium, Error, FileProjection, HostPathType, Payload, prepare_host_path,
-    setup_empty_dir, setup_memory_backed_dir,
+    AtomicWriter, EmptyDirMedium, Error, FileProjection, HostPathType, Payload,
+    host_path_mount_attrs, prepare_host_path, setup_empty_dir, setup_memory_backed_dir,
 };
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
@@ -162,4 +162,165 @@ fn host_path_types() {
     );
     assert_eq!(HostPathType::parse(""), Some(HostPathType::Unset));
     assert_eq!(HostPathType::parse("Bogus"), None);
+}
+
+/// Number of `/proc/self/mountinfo` entries whose mount point is `path`.
+fn mount_count(path: &std::path::Path) -> usize {
+    let want = path.to_str().unwrap();
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .filter(|l| l.split(' ').nth(4) == Some(want))
+        .count()
+}
+
+/// HIGH: repeated memory-backed setup (pod sync retry, kubelet restart)
+/// reuses the live tmpfs: data survives and no second tmpfs is stacked.
+#[test]
+fn repeated_memory_empty_dir_setup_keeps_data_and_single_mount() {
+    if !privileged("repeated_memory_empty_dir_setup_keeps_data_and_single_mount") {
+        return;
+    }
+    let t = TempDir::new("ed-mem-again");
+    let medium = EmptyDirMedium::Memory {
+        size_limit_bytes: Some(2 << 20),
+    };
+    let v = setup_empty_dir(t.open(""), "scratch", medium).unwrap();
+    std::fs::write(t.join("scratch/marker"), b"keep me").unwrap();
+    assert_eq!(mount_count(&t.join("scratch")), 1);
+    for _ in 0..3 {
+        let again = setup_empty_dir(t.open(""), "scratch", medium).unwrap();
+        assert!(again.is_memory_backed());
+        assert_eq!(fs_type_fd(again.dir()), TMPFS_MAGIC);
+        assert_eq!(
+            std::fs::read(t.join("scratch/marker")).unwrap(),
+            b"keep me",
+            "re-setup hid the live data"
+        );
+        assert_eq!(mount_count(&t.join("scratch")), 1, "tmpfs stacked");
+        drop(again);
+    }
+    // Same for Secret/token volumes (noswap required).
+    let s1 = setup_memory_backed_dir(t.open(""), "tok", Some(1 << 20)).unwrap();
+    std::fs::write(t.join("tok/marker"), b"tok").unwrap();
+    let s2 = setup_memory_backed_dir(t.open(""), "tok", Some(1 << 20)).unwrap();
+    assert!(s2.noswap());
+    assert_eq!(std::fs::read(t.join("tok/marker")).unwrap(), b"tok");
+    assert_eq!(mount_count(&t.join("tok")), 1);
+    drop(s1);
+    s2.teardown(t.open(""), "tok").unwrap();
+    v.teardown(t.open(""), "scratch").unwrap();
+    assert!(!t.join("scratch").exists() && !t.join("tok").exists());
+    assert_eq!(mount_count(&t.join("scratch")), 0);
+}
+
+/// A non-tmpfs mount already sitting on a memory-medium volume dir fails
+/// closed instead of being covered.
+#[test]
+fn memory_setup_over_foreign_mount_fails_closed() {
+    if !privileged("memory_setup_over_foreign_mount_fails_closed") {
+        return;
+    }
+    let t = TempDir::new("ed-foreign");
+    std::fs::create_dir_all(t.join("src")).unwrap();
+    std::fs::create_dir(t.join("scratch")).unwrap();
+    let m = rk_mount::clone_tree(t.open("src"), false)
+        .unwrap()
+        .attach(t.open("scratch"), &rk_mount::MountAttrs::hardened())
+        .unwrap();
+    let before = mount_count(&t.join("scratch"));
+    let medium = EmptyDirMedium::Memory {
+        size_limit_bytes: None,
+    };
+    let src_is_tmpfs = fs_type(&t.join("src")) == TMPFS_MAGIC;
+    let res = setup_empty_dir(t.open(""), "scratch", medium);
+    if src_is_tmpfs {
+        // TMPDIR itself on tmpfs: the bind is a tmpfs root and is adopted.
+        assert!(res.is_ok());
+    } else {
+        assert!(matches!(res, Err(Error::Mount(_))), "{res:?}");
+    }
+    assert_eq!(mount_count(&t.join("scratch")), before, "nothing stacked");
+    drop(res);
+    m.unmount().unwrap();
+}
+
+/// `sizeLimit: 0` means "unset" (kernel default cap), never tmpfs
+/// `size=0`, which would be *unlimited*.
+#[test]
+fn memory_size_limit_zero_is_treated_as_unset() {
+    if !privileged("memory_size_limit_zero_is_treated_as_unset") {
+        return;
+    }
+    let t = TempDir::new("ed-zero");
+    let v = setup_empty_dir(
+        t.open(""),
+        "z",
+        EmptyDirMedium::Memory {
+            size_limit_bytes: Some(0),
+        },
+    )
+    .unwrap();
+    let vfs = rfs::statvfs(t.join("z")).unwrap();
+    assert!(
+        vfs.f_blocks > 0,
+        "size=0 was passed: tmpfs is unlimited (f_blocks=0)"
+    );
+    let line = common::mountinfo_line(&t.join("z")).unwrap();
+    assert!(!line.contains("size=0"), "{line}");
+    v.teardown(t.open(""), "z").unwrap();
+}
+
+/// Secret/token tmpfs must be `noswap` (NoSwap::Required).
+#[test]
+fn secret_dir_is_noswap() {
+    if !privileged("secret_dir_is_noswap") {
+        return;
+    }
+    let t = TempDir::new("secret-noswap");
+    let v = setup_memory_backed_dir(t.open(""), "s", None).expect("kernel >= 6.4 noswap");
+    assert!(v.noswap());
+    let line = common::mountinfo_line(&t.join("s")).unwrap();
+    assert!(line.contains("noswap"), "{line}");
+    v.teardown(t.open(""), "s").unwrap();
+}
+
+/// `hostPath` `CharDevice` binds never get `nodev` added (the device must
+/// stay usable); regular hostPath binds stay hardened.
+#[test]
+fn host_path_char_device_bind_is_not_nodev() {
+    if !privileged("host_path_char_device_bind_is_not_nodev") {
+        return;
+    }
+    let t = TempDir::new("hp-dev");
+    std::fs::write(t.join("target"), b"").unwrap();
+    std::fs::write(t.join("plain"), b"p").unwrap();
+    let dev = prepare_host_path("/dev/null", HostPathType::CharDevice).unwrap();
+    let attrs = host_path_mount_attrs(&dev, rk_mount::MountAttrs::hardened());
+    assert!(!attrs.nodev && attrs.nosuid);
+    let plain = prepare_host_path(t.join("plain").to_str().unwrap(), HostPathType::File).unwrap();
+    assert!(host_path_mount_attrs(&plain, rk_mount::MountAttrs::hardened()).nodev);
+
+    let src_nodev = rfs::statvfs("/dev/null")
+        .unwrap()
+        .f_flag
+        .contains(rfs::StatVfsMountFlags::NODEV);
+    let m = rk_mount::clone_tree(dev.fd(), false)
+        .unwrap()
+        .attach(t.open("target"), &attrs)
+        .unwrap();
+    let flags = rfs::statvfs(t.join("target")).unwrap().f_flag;
+    assert_eq!(
+        flags.contains(rfs::StatVfsMountFlags::NODEV),
+        src_nodev,
+        "nodev must be neither added nor removed: {flags:?}"
+    );
+    if !src_nodev {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(t.join("target"))
+            .expect("device usable through the bind");
+        std::io::Write::write_all(&mut f, b"to /dev/null").unwrap();
+    }
+    m.unmount().unwrap();
 }

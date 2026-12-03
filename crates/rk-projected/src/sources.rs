@@ -17,6 +17,24 @@ pub const MIN_TOKEN_EXPIRATION_SECONDS: i64 = 600;
 pub const MAX_TOKEN_EXPIRATION_SECONDS: i64 = 1 << 32;
 /// Default `expirationSeconds` for a bound token (1 hour).
 pub const DEFAULT_TOKEN_EXPIRATION_SECONDS: i64 = 3600;
+/// Bound-token file mode when `fsUser` or `fsGroup` is set (upstream
+/// `projected.go`): owner-only, the group bits come from `fsGroup`.
+pub const TOKEN_OWNER_MODE: u32 = 0o600;
+
+/// Upstream projected-volume token mode: [`TOKEN_OWNER_MODE`] (`0600`) when
+/// either `fsUser` or `fsGroup` is set, otherwise `default_mode`.
+#[must_use]
+pub const fn token_file_mode(
+    default_mode: u32,
+    fs_user: Option<u32>,
+    fs_group: Option<u32>,
+) -> u32 {
+    if fs_user.is_some() || fs_group.is_some() {
+        TOKEN_OWNER_MODE
+    } else {
+        default_mode
+    }
+}
 
 /// `items[]` entry: project `key` to `path` with an optional `mode`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,6 +406,11 @@ pub enum ProjectionSource<'a> {
         token: &'a [u8],
         /// Owner for the token file (uniform `runAsUser` across containers).
         fs_user: Option<u32>,
+        /// The pod's `fsGroup`. With `fs_user` or `fs_group` set the token
+        /// file mode is `0600` ([`token_file_mode`]); the group permissions
+        /// are then added by [`crate::AtomicWriter::with_fs_group`] on each
+        /// staged generation before it goes live.
+        fs_group: Option<u32>,
     },
 }
 
@@ -404,7 +427,8 @@ pub struct ProjectedPayload {
 /// Merges `sources` in declaration order (later sources overwrite earlier
 /// ones on path collision, exactly like the kubelet's projected
 /// `collectData`). `default_mode` applies to items without a `mode` and to
-/// tokens.
+/// tokens, except that a token with `fsUser`/`fsGroup` gets `0600`
+/// ([`token_file_mode`], upstream `projected.go`).
 ///
 /// # Errors
 /// Any per-source error.
@@ -425,7 +449,13 @@ pub fn projected_payload(
                 projection,
                 token,
                 fs_user,
-            } => token_payload(projection, token, default_mode, *fs_user)?,
+                fs_group,
+            } => token_payload(
+                projection,
+                token,
+                token_file_mode(default_mode, *fs_user, *fs_group),
+                *fs_user,
+            )?,
         };
         for (path, file) in part {
             if merged.payload.insert(path.clone(), file).is_some() {

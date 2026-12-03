@@ -232,3 +232,149 @@ fn remove_tree_never_follows_symlinks() {
     remove_tree_at(&parent, "vol").unwrap();
     assert!(remove_tree_at(&parent, "outside/dir").is_err());
 }
+
+/// HIGH: the root is changed only after every descendant succeeded, so a
+/// depth-limited (or interrupted) walk leaves the root mismatching and an
+/// `OnRootMismatch` retry walks again instead of skipping.
+#[test]
+fn on_root_mismatch_retry_after_depth_failure_still_fixes_leaf() {
+    if !privileged("on_root_mismatch_retry_after_depth_failure_still_fixes_leaf") {
+        return;
+    }
+    let t = TempDir::new("fsgroup-retry");
+    std::fs::create_dir_all(t.join("vol/1/2/3/4/5")).unwrap();
+    std::fs::write(t.join("vol/1/2/3/4/5/leaf"), b"x").unwrap();
+    let opts = FsGroupOptions {
+        max_depth: 3,
+        ..FsGroupOptions::new(GID).with_policy(FsGroupChangePolicy::OnRootMismatch)
+    };
+    assert!(matches!(
+        apply_fs_group(t.open("vol"), &opts),
+        Err(Error::TooDeep { limit: 3 })
+    ));
+    assert_eq!(
+        lmeta(&t.join("vol")).gid(),
+        0,
+        "root must not be marked done after a failed walk"
+    );
+    assert_eq!(mode(&t.join("vol")) & 0o2000, 0, "no setgid on failed root");
+    assert_eq!(lmeta(&t.join("vol/1/2/3/4/5/leaf")).gid(), 0);
+    // Retry (same policy, sane depth): must not skip.
+    let retry = apply_fs_group(
+        t.open("vol"),
+        &FsGroupOptions::new(GID).with_policy(FsGroupChangePolicy::OnRootMismatch),
+    )
+    .unwrap();
+    assert!(!retry.skipped, "{retry:?}");
+    assert_eq!(lmeta(&t.join("vol/1/2/3/4/5/leaf")).gid(), GID);
+    assert_eq!(lmeta(&t.join("vol")).gid(), GID);
+    assert_eq!(mode(&t.join("vol")) & 0o2000, 0o2000);
+}
+
+/// The kernel clears `S_ISUID`/`S_ISGID` on a group change; the walker must
+/// re-stat and never restore them with its `chmod`.
+#[test]
+fn chown_never_restores_kernel_cleared_setid_bits() {
+    if !privileged("chown_never_restores_kernel_cleared_setid_bits") {
+        return;
+    }
+    let t = TempDir::new("fsgroup-setid");
+    std::fs::create_dir(t.join("vol")).unwrap();
+    std::fs::write(t.join("vol/suid"), b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(t.join("vol/suid"), std::fs::Permissions::from_mode(0o6755)).unwrap();
+    assert_eq!(mode(&t.join("vol/suid")), 0o6755);
+    apply_fs_group(t.open("vol"), &FsGroupOptions::new(GID)).unwrap();
+    let m = mode(&t.join("vol/suid"));
+    assert_eq!(lmeta(&t.join("vol/suid")).gid(), GID);
+    assert_eq!(m & 0o6000, 0, "set-ID bits restored by chmod: {m:o}");
+    assert_eq!(m, 0o775, "{m:o}");
+}
+
+/// HIGH: a nested mount (same-filesystem bind mount *and* a foreign tmpfs)
+/// inside the volume is never chowned/chmodded or descended into.
+#[test]
+fn nested_mounts_are_never_modified_by_the_walker() {
+    if !privileged("nested_mounts_are_never_modified_by_the_walker") {
+        return;
+    }
+    let t = fixture();
+    std::fs::create_dir(t.join("vol/bindmnt")).unwrap();
+    std::fs::create_dir(t.join("vol/tmpmnt")).unwrap();
+    let bind = rk_mount::clone_tree(t.open("outside/dir"), false)
+        .unwrap()
+        .attach(t.open("vol/bindmnt"), &rk_mount::MountAttrs::hardened())
+        .unwrap();
+    let tmp = rk_mount::mount_tmpfs(
+        t.open("vol/tmpmnt"),
+        &rk_mount::TmpfsOptions {
+            size_bytes: Some(64 << 10),
+            mode: 0o700,
+            noswap: rk_mount::NoSwap::Disabled,
+            ..rk_mount::TmpfsOptions::default()
+        },
+    )
+    .unwrap();
+    std::fs::write(t.join("vol/tmpmnt/f"), b"x").unwrap();
+    std::fs::set_permissions(
+        t.join("vol/tmpmnt/f"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(t.join("vol/bindmnt/deep").exists());
+
+    let report = apply_fs_group(t.open("vol"), &FsGroupOptions::new(GID)).unwrap();
+    assert_eq!(report.skipped_mounts, 2, "{report:?}");
+    assert_outside_untouched(&t);
+    assert_eq!(lmeta(&t.join("vol/tmpmnt/f")).gid(), 0);
+    assert_eq!(mode(&t.join("vol/tmpmnt/f")), 0o600);
+    assert_eq!(mode(&t.join("vol/tmpmnt")), 0o700);
+    assert_eq!(lmeta(&t.join("vol/sub/deeper/c")).gid(), GID);
+
+    // Teardown must refuse to descend into the nested mounts too.
+    let err = remove_tree_at(t.open(""), "vol").unwrap_err();
+    assert_eq!(err.errno(), Some(rk_mount::Errno::BUSY), "{err}");
+    assert!(t.join("outside/dir/deep").exists(), "bind source emptied");
+    assert!(t.join("vol/tmpmnt/f").exists(), "nested tmpfs emptied");
+    bind.unmount().unwrap();
+    tmp.mount.unmount().unwrap();
+    remove_tree_at(t.open(""), "vol").unwrap();
+    assert!(!t.join("vol").exists());
+    assert!(t.join("outside/dir/deep").exists());
+}
+
+/// HIGH: `remove_tree_at` never empties a same-filesystem bind mount nested
+/// in the tree (st_dev alone cannot see it; `RESOLVE_NO_XDEV` does).
+#[test]
+fn remove_tree_never_empties_nested_bind_mount() {
+    if !privileged("remove_tree_never_empties_nested_bind_mount") {
+        return;
+    }
+    let t = TempDir::new("rmtree-bind");
+    std::fs::create_dir_all(t.join("precious/sub")).unwrap();
+    std::fs::write(t.join("precious/sub/data"), b"keep").unwrap();
+    std::fs::create_dir_all(t.join("vol/a/mnt")).unwrap();
+    std::fs::write(t.join("vol/a/file"), b"x").unwrap();
+    let m = rk_mount::clone_tree(t.open("precious"), false)
+        .unwrap()
+        .attach(t.open("vol/a/mnt"), &rk_mount::MountAttrs::hardened())
+        .unwrap();
+    assert_eq!(
+        common::ino(&t.join("vol/a/mnt")),
+        common::ino(&t.join("precious"))
+    );
+    let err = remove_tree_at(t.open(""), "vol").unwrap_err();
+    assert_eq!(err.errno(), Some(rk_mount::Errno::BUSY), "{err}");
+    assert_eq!(std::fs::read(t.join("precious/sub/data")).unwrap(), b"keep");
+    assert_eq!(
+        std::fs::read(t.join("vol/a/mnt/sub/data")).unwrap(),
+        b"keep"
+    );
+    // A volume root that is itself a mountpoint is refused as well.
+    let err = remove_tree_at(t.open("vol/a"), "mnt").unwrap_err();
+    assert_eq!(err.errno(), Some(rk_mount::Errno::BUSY), "{err}");
+    assert!(t.join("precious/sub/data").exists());
+    m.unmount().unwrap();
+    remove_tree_at(t.open(""), "vol").unwrap();
+    assert!(!t.join("vol").exists());
+    assert_eq!(std::fs::read(t.join("precious/sub/data")).unwrap(), b"keep");
+}

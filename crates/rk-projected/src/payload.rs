@@ -43,6 +43,11 @@ pub type Payload = BTreeMap<String, FileProjection>;
 /// component and **not starting with `..`** (which reserves `..data`,
 /// `..data_tmp` and `..<timestamp>` for the writer).
 ///
+/// The reserved-prefix check runs on the *cleaned* path
+/// ([`clean_item_path`]), so `./..data`, `.//..data_tmp` or
+/// `./..2026_12_03_10_00_00.1` cannot slip a writer-reserved name into the
+/// volume root.
+///
 /// # Errors
 /// [`Error::InvalidItemPath`].
 pub fn validate_item_path(path: &str) -> Result<()> {
@@ -62,9 +67,6 @@ pub fn validate_item_path(path: &str) -> Result<()> {
     if path.contains('\0') {
         return Err(invalid("contains a NUL byte"));
     }
-    if path.starts_with("..") {
-        return Err(invalid("must not start with '..'"));
-    }
     for component in path.split('/') {
         if component == ".." {
             return Err(invalid("must not contain '..'"));
@@ -72,6 +74,10 @@ pub fn validate_item_path(path: &str) -> Result<()> {
         if component.len() > MAX_FILE_NAME_LENGTH {
             return Err(invalid("path component longer than 255 bytes"));
         }
+    }
+    let cleaned = clean_item_path(path);
+    if cleaned.starts_with("..") || top_level(&cleaned).starts_with("..") {
+        return Err(invalid("must not start with '..'"));
     }
     Ok(())
 }

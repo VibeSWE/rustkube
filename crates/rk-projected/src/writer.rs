@@ -13,6 +13,19 @@
 //! mix. Old and crash-orphaned generations are then swept fd-only. A
 //! `subPath` bind mount (or any open fd) into an old generation keeps its
 //! pinned inode: sweeping only unlinks names.
+//!
+//! Failure handling and quota:
+//! * Orphaned generations (crash leftovers, failed writes) are swept
+//!   **before** a new generation is allocated, so a leftover from an
+//!   oversized write can never exhaust a size-capped tmpfs and block the
+//!   next (smaller) rotation.
+//! * If staging a generation fails (e.g. `ENOSPC`), the partial generation
+//!   is removed immediately and `..data` keeps pointing at the previous one.
+//!
+//! Ownership: an optional `fsGroup` ([`AtomicWriter::with_fs_group`]) and an
+//! optional caller hook ([`AtomicWriter::write_at_with`]) run on the fully
+//! staged generation **before** the `..data` swap, so readers never observe
+//! a generation without its final ownership and permissions.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -21,7 +34,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rk_mount::rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rk_mount::rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Uid};
 use rk_mount::rustix::rand::{GetRandomFlags, getrandom};
-use rk_mount::{Errno, open_beneath, remove_tree_at};
+use rk_mount::{
+    Errno, FsGroupChangePolicy, FsGroupOptions, apply_fs_group, open_beneath, remove_tree_at,
+};
 
 use crate::error::{Error, Result};
 use crate::payload::{FileProjection, Payload, top_level, validate_payload};
@@ -65,6 +80,13 @@ pub struct WriteOutcome {
 #[derive(Debug)]
 pub struct AtomicWriter {
     dir: OwnedFd,
+    fs_group: Option<FsGroupOptions>,
+}
+
+/// `fsGroup` permission bits added to regular files (upstream
+/// `SetVolumeOwnership` `rwMask` / `roMask`).
+const fn fs_group_file_mask(opts: &FsGroupOptions) -> u32 {
+    if opts.read_only { 0o440 } else { 0o660 }
 }
 
 /// `true` for names of the exact form `..YYYY_MM_DD_HH_MM_SS.<digits>`.
@@ -123,7 +145,10 @@ fn random_suffix() -> Result<u32> {
     Ok(u32::from_le_bytes(buf))
 }
 
-fn open_dir_nofollow(parent: BorrowedFd<'_>, name: &str) -> core::result::Result<OwnedFd, Errno> {
+fn open_dir_nofollow<P: rk_mount::rustix::path::Arg>(
+    parent: BorrowedFd<'_>,
+    name: P,
+) -> core::result::Result<OwnedFd, Errno> {
     fs::openat(
         parent,
         name,
@@ -133,33 +158,33 @@ fn open_dir_nofollow(parent: BorrowedFd<'_>, name: &str) -> core::result::Result
 }
 
 /// Lists regular files (and any non-directory entry) beneath `dir`,
-/// fd-only, never following symlinks.
-fn list_files(dir: OwnedFd) -> Result<Vec<String>> {
+/// fd-only, never following symlinks. Names are raw bytes: a non-UTF-8
+/// dirent is listed (and so never matches a payload key) instead of being
+/// lossily rewritten into a different, non-existent name.
+fn list_files(dir: OwnedFd) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
-    let mut stack: Vec<(Dir, String)> = vec![(
-        Dir::new(dir).map_err(Error::sys("fdopendir"))?,
-        String::new(),
-    )];
+    let mut stack: Vec<(Dir, Vec<u8>)> =
+        vec![(Dir::new(dir).map_err(Error::sys("fdopendir"))?, Vec::new())];
     while let Some((d, prefix)) = stack.last_mut() {
         let Some(entry) = d.read() else {
             stack.pop();
             continue;
         };
         let entry = entry.map_err(Error::sys("getdents64"))?;
-        let name = String::from_utf8_lossy(entry.file_name().to_bytes()).into_owned();
-        if name == "." || name == ".." {
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
             continue;
         }
-        let rel = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
+        let mut rel = prefix.clone();
+        if !rel.is_empty() {
+            rel.push(b'/');
+        }
+        rel.extend_from_slice(name.to_bytes());
         let parent = d.fd().map_err(Error::sys("dirfd"))?;
-        let st = fs::statat(parent, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(Error::sys("fstatat"))?;
+        let st =
+            fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(Error::sys("fstatat"))?;
         if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-            let sub = open_dir_nofollow(parent, &name).map_err(Error::sys("openat(dir)"))?;
+            let sub = open_dir_nofollow(parent, name).map_err(Error::sys("openat(dir)"))?;
             if stack.len() >= rk_mount::DEFAULT_MAX_DEPTH {
                 return Err(rk_mount::Error::TooDeep {
                     limit: rk_mount::DEFAULT_MAX_DEPTH,
@@ -187,7 +212,31 @@ impl AtomicWriter {
             Mode::empty(),
         )
         .map_err(Error::sys("openat(volume dir)"))?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            fs_group: None,
+        })
+    }
+
+    /// Applies `fsGroup` ownership/permissions (via [`rk_mount::apply_fs_group`],
+    /// policy forced to `Always`) to every newly staged generation **before**
+    /// it is swapped in. Projected volumes are read-only, so callers normally
+    /// pass `read_only: true` (upstream `roMask`, `0440`).
+    #[must_use]
+    pub fn with_fs_group(mut self, opts: FsGroupOptions) -> Self {
+        self.set_fs_group(Some(opts));
+        self
+    }
+
+    /// Sets or clears the `fsGroup` applied to new generations.
+    pub fn set_fs_group(&mut self, opts: Option<FsGroupOptions>) {
+        self.fs_group = opts.map(|o| o.with_policy(FsGroupChangePolicy::Always));
+    }
+
+    /// The configured `fsGroup`, if any.
+    #[must_use]
+    pub fn fs_group(&self) -> Option<&FsGroupOptions> {
+        self.fs_group.as_ref()
     }
 
     /// The volume directory fd.
@@ -232,6 +281,25 @@ impl AtomicWriter {
     /// # Errors
     /// As [`AtomicWriter::write`].
     pub fn write_at(&mut self, payload: &Payload, now: SystemTime) -> Result<WriteOutcome> {
+        self.write_at_with(payload, now, |_| Ok(()))
+    }
+
+    /// [`AtomicWriter::write_at`] with a pre-swap hook: `on_staged` is called
+    /// with an `O_DIRECTORY` fd on the fully written (and, if configured,
+    /// `fsGroup`-adjusted) new generation, **before** `..data` is swapped to
+    /// it. An error from the hook aborts the write: the staged generation is
+    /// removed and the previous payload stays live. The hook is not called
+    /// when the payload is already current, so it must not change file modes
+    /// (use [`AtomicWriter::with_fs_group`] for group permissions).
+    ///
+    /// # Errors
+    /// As [`AtomicWriter::write`], plus any error from `on_staged`.
+    pub fn write_at_with(
+        &mut self,
+        payload: &Payload,
+        now: SystemTime,
+        mut on_staged: impl FnMut(BorrowedFd<'_>) -> Result<()>,
+    ) -> Result<WriteOutcome> {
         let payload = validate_payload(payload)?;
         let previous = self.current_generation()?;
         let old_files = match &previous {
@@ -247,14 +315,16 @@ impl AtomicWriter {
             _ => true,
         };
 
+        let mut sweep = SweepReport::default();
         let generation = if should_write {
+            // Reclaim crash leftovers / failed generations *before* allocating
+            // a new one, so they cannot hold tmpfs quota hostage.
+            sweep = self.sweep_except(previous.as_deref())?;
             let gen_name = self.create_generation(now)?;
-            let gen_fd = open_dir_nofollow(self.dir.as_fd(), &gen_name)
-                .map_err(Error::sys("openat(generation)"))?;
-            for (path, file) in &payload {
-                write_file(gen_fd.as_fd(), path, file)?;
+            if let Err(e) = self.stage_and_swap(&gen_name, &payload, &mut on_staged) {
+                self.discard_generation(&gen_name);
+                return Err(e);
             }
-            self.swap_data_link(&gen_name)?;
             gen_name
         } else {
             previous.clone().unwrap_or_default()
@@ -266,14 +336,22 @@ impl AtomicWriter {
         }
         let mut removed_visible = Vec::new();
         if let Some(files) = &old_files {
-            let old_tops: BTreeSet<&str> = files.iter().map(|p| top_level(p)).collect();
+            // Only UTF-8 names can be user-visible links this writer created.
+            let old_tops: BTreeSet<&str> = files
+                .iter()
+                .filter_map(|p| core::str::from_utf8(p).ok())
+                .map(top_level)
+                .collect();
             for top in old_tops.difference(&new_tops) {
                 if self.remove_visible_link(top)? {
                     removed_visible.push((*top).to_owned());
                 }
             }
         }
-        let sweep = self.sweep_except(Some(&generation))?;
+        let post = self.sweep_except(Some(&generation))?;
+        sweep.removed.extend(post.removed);
+        // Earlier failures were retried by the post-swap sweep.
+        sweep.failed = post.failed;
         Ok(WriteOutcome {
             written: should_write,
             generation,
@@ -323,13 +401,57 @@ impl AtomicWriter {
         Ok(report)
     }
 
+    /// Writes every payload file into the fresh generation `gen_name`,
+    /// applies `fsGroup` and the caller hook, then swaps `..data`.
+    fn stage_and_swap(
+        &self,
+        gen_name: &str,
+        payload: &Payload,
+        on_staged: &mut impl FnMut(BorrowedFd<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let gen_fd = open_dir_nofollow(self.dir.as_fd(), gen_name)
+            .map_err(Error::sys("openat(generation)"))?;
+        for (path, file) in payload {
+            write_file(gen_fd.as_fd(), path, file)?;
+        }
+        if let Some(opts) = &self.fs_group {
+            apply_fs_group(&gen_fd, opts)?;
+        }
+        on_staged(gen_fd.as_fd())?;
+        self.swap_data_link(gen_name)
+    }
+
+    /// Best-effort removal of a generation that never became live (and of a
+    /// `..data_tmp` that may point at it). Anything left behind is reclaimed
+    /// by the pre-allocation sweep of the next write.
+    fn discard_generation(&self, gen_name: &str) {
+        if fs::readlinkat(&self.dir, NEW_DATA_DIR_NAME, Vec::new())
+            .is_ok_and(|t| t.as_bytes() == gen_name.as_bytes())
+        {
+            let _unlinked = fs::unlinkat(&self.dir, NEW_DATA_DIR_NAME, AtFlags::empty());
+        }
+        let _removed = remove_tree_at(&self.dir, gen_name);
+    }
+
+    /// The on-disk mode a payload file must have (payload mode plus the
+    /// `fsGroup` mask, if configured).
+    fn expected_mode(&self, mode: u32) -> u32 {
+        self.fs_group
+            .as_ref()
+            .map_or(mode, |g| mode | fs_group_file_mask(g))
+    }
+
     fn generation_matches(
         &self,
         gen_name: &str,
-        files: &[String],
+        files: &[Vec<u8>],
         payload: &Payload,
     ) -> Result<bool> {
-        if files.len() != payload.len() || !files.iter().all(|f| payload.contains_key(f)) {
+        if files.len() != payload.len()
+            || !files
+                .iter()
+                .all(|f| core::str::from_utf8(f).is_ok_and(|f| payload.contains_key(f)))
+        {
             return Ok(false);
         }
         let gen_fd = open_dir_nofollow(self.dir.as_fd(), gen_name)
@@ -341,8 +463,9 @@ impl AtomicWriter {
             };
             let st = fs::fstat(&fd).map_err(Error::sys("fstat"))?;
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
-                || st.st_mode & 0o7777 != want.mode
+                || st.st_mode & 0o7777 != self.expected_mode(want.mode)
                 || want.fs_user.is_some_and(|uid| st.st_uid != uid)
+                || self.fs_group.is_some_and(|g| st.st_gid != g.gid)
             {
                 return Ok(false);
             }

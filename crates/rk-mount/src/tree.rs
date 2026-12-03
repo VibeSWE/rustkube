@@ -1,8 +1,9 @@
-//! fd-only recursive removal that never follows symlinks (used for orphan
-//! `..data` generation sweeping and volume teardown).
+//! fd-only recursive removal that never follows symlinks and never crosses
+//! a mount boundary (used for orphan `..data` generation sweeping and volume
+//! teardown).
 
 use rustix::fd::{AsFd, BorrowedFd};
-use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
+use rustix::fs::{self, AtFlags, Dir, Mode, OFlags, ResolveFlags};
 
 use crate::error::{Errno, Error, Result};
 use crate::fsgroup::DEFAULT_MAX_DEPTH;
@@ -11,14 +12,50 @@ use crate::fsgroup::DEFAULT_MAX_DEPTH;
 /// directory is being emptied.
 const MAX_RESCANS: u32 = 8;
 
-fn open_dir_nofollow(parent: BorrowedFd<'_>, name: &[u8]) -> core::result::Result<Dir, Errno> {
-    let fd = fs::openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+/// Opens directory `name` beneath `parent` for removal:
+/// `openat2(O_DIRECTORY | O_NOFOLLOW, RESOLVE_BENEATH | RESOLVE_NO_XDEV |
+/// RESOLVE_NO_SYMLINKS)`. A mountpoint (any filesystem, including a
+/// same-filesystem bind mount) fails with `EXDEV`, a symlink with `ELOOP`.
+/// The opened fd must also share `dev` (defence in depth).
+fn open_dir_nofollow(
+    parent: BorrowedFd<'_>,
+    name: &[u8],
+    dev: Option<u64>,
+) -> core::result::Result<Dir, Errno> {
+    let mut attempts = 0_u32;
+    let fd = loop {
+        match fs::openat2(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Err(Errno::AGAIN) if attempts < 64 => attempts += 1,
+            other => break other?,
+        }
+    };
+    if let Some(dev) = dev {
+        #[allow(clippy::useless_conversion)]
+        let have = u64::from(fs::fstat(&fd)?.st_dev);
+        if have != dev {
+            return Err(Errno::XDEV);
+        }
+    }
     Dir::new(fd)
+}
+
+fn mount_boundary(errno: Errno) -> Error {
+    match errno {
+        Errno::XDEV => Error::Sys {
+            op: "remove_tree_at: refusing to cross a mount boundary",
+            errno: Errno::BUSY,
+        },
+        errno => Error::Sys {
+            op: "openat2(O_DIRECTORY|O_NOFOLLOW, RESOLVE_NO_XDEV)",
+            errno,
+        },
+    }
 }
 
 /// Removes `name` (relative to `parent`) and, if it is a directory,
@@ -26,9 +63,15 @@ fn open_dir_nofollow(parent: BorrowedFd<'_>, name: &[u8]) -> core::result::Resul
 /// directory is opened with `O_NOFOLLOW` relative to its pinned parent fd.
 /// A missing `name` is success.
 ///
+/// **Mount boundary:** `name` and every directory beneath it are opened with
+/// `RESOLVE_NO_XDEV` and must share `name`'s `st_dev`. Teardown therefore
+/// never descends into (and never empties) a nested mountpoint — another
+/// filesystem or a same-filesystem bind mount; it fails with `EBUSY`
+/// instead, leaving the mounted contents intact.
+///
 /// # Errors
 /// [`Error::InvalidPath`] if `name` is not a single component,
-/// [`Error::TooDeep`], or [`Error::Sys`] (e.g. `EBUSY` for a mount point).
+/// [`Error::TooDeep`], or [`Error::Sys`] (`EBUSY` for a mount point).
 pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(Error::InvalidPath {
@@ -47,20 +90,21 @@ pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
             });
         }
     }
-    let root = match open_dir_nofollow(parent, name.as_bytes()) {
+    let root = match open_dir_nofollow(parent, name.as_bytes(), None) {
         Ok(dir) => dir,
         Err(Errno::NOENT) => return Ok(()),
         // Swapped for a symlink/file after unlinkat said "directory": retry as a file.
         Err(Errno::LOOP | Errno::NOTDIR) => {
             return fs::unlinkat(parent, name, AtFlags::empty()).map_err(Error::sys("unlinkat"));
         }
-        Err(errno) => {
-            return Err(Error::Sys {
-                op: "openat(O_DIRECTORY|O_NOFOLLOW)",
-                errno,
-            });
-        }
+        Err(errno) => return Err(mount_boundary(errno)),
     };
+    #[allow(clippy::useless_conversion)]
+    let dev = u64::from(
+        fs::fstat(root.fd().map_err(Error::sys("dirfd"))?)
+            .map_err(Error::sys("fstat"))?
+            .st_dev,
+    );
     // Each frame: (open directory, its name in the parent frame, rescans).
     let mut stack: Vec<(Dir, Vec<u8>, u32)> = vec![(root, name.as_bytes().to_vec(), 0)];
     while let Some((dir, _, _)) = stack.last_mut() {
@@ -76,7 +120,7 @@ pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
                 match fs::unlinkat(dir_fd, child.as_slice(), AtFlags::empty()) {
                     Ok(()) | Err(Errno::NOENT) => {}
                     Err(Errno::ISDIR | Errno::PERM) => {
-                        let sub = match open_dir_nofollow(dir_fd, &child) {
+                        let sub = match open_dir_nofollow(dir_fd, &child, Some(dev)) {
                             Ok(sub) => sub,
                             Err(Errno::NOENT) => continue,
                             Err(Errno::LOOP | Errno::NOTDIR) => {
@@ -84,12 +128,7 @@ pub fn remove_tree_at(parent: impl AsFd, name: &str) -> Result<()> {
                                     .map_err(Error::sys("unlinkat"))?;
                                 continue;
                             }
-                            Err(errno) => {
-                                return Err(Error::Sys {
-                                    op: "openat(O_DIRECTORY|O_NOFOLLOW)",
-                                    errno,
-                                });
-                            }
+                            Err(errno) => return Err(mount_boundary(errno)),
                         };
                         if stack.len() >= DEFAULT_MAX_DEPTH {
                             return Err(Error::TooDeep {

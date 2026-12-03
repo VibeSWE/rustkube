@@ -4,7 +4,7 @@
 
 use rk_mount::rustix::fd::OwnedFd;
 use rk_mount::rustix::fs::{self, CWD, FileType, Mode, OFlags, ResolveFlags};
-use rk_mount::{Errno, Resolved};
+use rk_mount::{Errno, MountAttrs, Resolved};
 
 use crate::error::{Error, Result};
 
@@ -175,4 +175,22 @@ pub fn prepare_host_path(path: &str, ty: HostPathType) -> Result<Resolved> {
         }
     }
     Ok(resolved)
+}
+
+/// Per-mount attributes for publishing a validated `hostPath`: `base` with
+/// `nodev` cleared when the pinned inode is a character or block device
+/// (`CharDevice` / `BlockDevice`, or an untyped path that resolved to a
+/// device) — a `nodev` bind of a device node would make it unusable. Flags
+/// already set on the source mount are still preserved by
+/// [`rk_mount::DetachedTree::attach`].
+#[must_use]
+pub fn host_path_mount_attrs(resolved: &Resolved, base: MountAttrs) -> MountAttrs {
+    let mut attrs = base;
+    if matches!(
+        resolved.file_type(),
+        FileType::CharacterDevice | FileType::BlockDevice
+    ) {
+        attrs.nodev = false;
+    }
+    attrs
 }

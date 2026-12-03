@@ -20,7 +20,8 @@ pub enum EmptyDirMedium {
     /// kubelet passes `sizeLimit`, or the pod's memory limit / node
     /// allocatable when unset).
     Memory {
-        /// `size=` cap in bytes.
+        /// `size=` cap in bytes. `None` and `Some(0)` both mean "unset"
+        /// (kernel default), never a zero-byte tmpfs.
         size_limit_bytes: Option<u64>,
     },
 }
@@ -98,13 +99,28 @@ fn open_dir(parent: BorrowedFd<'_>, name: &str) -> Result<OwnedFd> {
 /// size-capped, `noswap`-when-supported tmpfs on it via `fsmount` +
 /// `move_mount`.
 ///
+/// Idempotent: if `parent/name` is already an active tmpfs mountpoint (pod
+/// sync retry, kubelet restart), that mount is adopted and its contents are
+/// kept — a second tmpfs is never stacked over live volume data.
+///
 /// # Errors
-/// [`Error::InvalidVolumeName`] or [`Error::Mount`].
+/// [`Error::InvalidVolumeName`] or [`Error::Mount`] (including when
+/// `parent/name` is a mountpoint of a non-tmpfs filesystem).
 pub fn setup_volume_dir(
     parent: impl AsFd,
     name: &str,
     medium: EmptyDirMedium,
     mode: u32,
+) -> Result<EmptyDirVolume> {
+    setup_volume_dir_with(parent, name, medium, mode, NoSwap::IfSupported)
+}
+
+fn setup_volume_dir_with(
+    parent: impl AsFd,
+    name: &str,
+    medium: EmptyDirMedium,
+    mode: u32,
+    noswap: NoSwap,
 ) -> Result<EmptyDirVolume> {
     validate_volume_name(name)?;
     let parent = parent.as_fd();
@@ -113,14 +129,29 @@ pub fn setup_volume_dir(
         Err(errno) => return Err(Error::sys("mkdirat(volume dir)")(errno)),
     }
     let dir = open_dir(parent, name)?;
-    fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
     let EmptyDirMedium::Memory { size_limit_bytes } = medium else {
+        fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
         return Ok(EmptyDirVolume { dir, mount: None });
     };
+    // Already set up (retry / restart): reuse, never stack a second tmpfs.
+    if let Some(existing) = TmpfsMount::adopt(parent, &dir)? {
+        if noswap == NoSwap::Required && !existing.noswap {
+            return Err(rk_mount::Error::Unsupported {
+                what: "existing tmpfs volume is not mounted noswap",
+                errno: Errno::OPNOTSUPP,
+            }
+            .into());
+        }
+        return Ok(EmptyDirVolume {
+            dir,
+            mount: Some(existing),
+        });
+    }
+    fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
     let opts = TmpfsOptions {
-        size_bytes: size_limit_bytes,
+        size_bytes: size_limit_bytes.filter(|&n| n > 0),
         mode,
-        noswap: NoSwap::IfSupported,
+        noswap,
         attrs: MountAttrs::hardened(),
         ..TmpfsOptions::default()
     };
@@ -155,17 +186,24 @@ pub fn setup_empty_dir(
 /// Sets up the memory-backed directory for a Secret / bound-token /
 /// projected volume (`tmpfs`, `0755`), ready for [`crate::AtomicWriter`].
 ///
+/// `noswap` is **required** ([`NoSwap::Required`]): Secret and token bytes
+/// must never reach swap, so this fails closed on kernels without tmpfs
+/// `noswap` (Linux < 6.4) instead of silently mounting a swappable tmpfs.
+/// Idempotent like [`setup_volume_dir`].
+///
 /// # Errors
-/// As [`setup_volume_dir`].
+/// As [`setup_volume_dir`]; [`Error::Mount`] (`Unsupported`) when `noswap`
+/// cannot be guaranteed.
 pub fn setup_memory_backed_dir(
     parent: impl AsFd,
     name: &str,
     size_limit_bytes: Option<u64>,
 ) -> Result<EmptyDirVolume> {
-    setup_volume_dir(
+    setup_volume_dir_with(
         parent,
         name,
         EmptyDirMedium::Memory { size_limit_bytes },
         0o755,
+        NoSwap::Required,
     )
 }

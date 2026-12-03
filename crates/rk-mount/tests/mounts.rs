@@ -281,3 +281,99 @@ fn tmpfs_read_only_via_fsmount_attrs() {
     assert_eq!(err.raw_os_error(), Some(Errno::ROFS.raw_os_error()));
     m.mount.unmount().unwrap();
 }
+
+/// P0: `MS_REMOUNT | MS_BIND` replaces the per-mount flag set. Binding a
+/// read-only, `noexec` source with plain `hardened()` must still be
+/// read-only and `noexec` (inherited flags are OR-ed, never cleared).
+#[test]
+fn bind_of_ro_noexec_source_preserves_inherited_flags() {
+    if !privileged("bind_of_ro_noexec_source_preserves_inherited_flags") {
+        return;
+    }
+    let t = vol_fixture("bind-inherit");
+    std::fs::create_dir(t.join("target2")).unwrap();
+    // Source: a read-only, noexec bind of vol/data.
+    let src_attrs = MountAttrs {
+        noexec: true,
+        ..MountAttrs::hardened().read_only(true)
+    };
+    let src = bind_subpath(t.open("vol"), "data", t.open("target"), &src_attrs).unwrap();
+    let src_flags = fs::statvfs(t.join("target")).unwrap().f_flag;
+    assert!(src_flags.contains(StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOEXEC));
+    let flags = rk_mount::inherited_mount_flags(src.root()).unwrap();
+    assert!(flags.contains(
+        rk_mount::rustix::mount::MountFlags::RDONLY | rk_mount::rustix::mount::MountFlags::NOEXEC
+    ));
+
+    // Re-publish the read-only source with the *weaker* default attributes.
+    let weak = MountAttrs::hardened();
+    assert!(!weak.read_only && !weak.noexec);
+    let m = bind_subpath(src.root(), "", t.open("target2"), &weak).expect("bind");
+    let vfs = fs::statvfs(t.join("target2")).unwrap();
+    for flag in [
+        StatVfsMountFlags::RDONLY,
+        StatVfsMountFlags::NOEXEC,
+        StatVfsMountFlags::NOSUID,
+        StatVfsMountFlags::NODEV,
+    ] {
+        assert!(
+            vfs.f_flag.contains(flag),
+            "inherited {flag:?} was cleared: {:?}",
+            vfs.f_flag
+        );
+    }
+    let err = std::fs::write(t.join("target2/new"), b"x").unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc_erofs()), "{err}");
+    let line = mountinfo_line(&t.join("target2")).unwrap();
+    assert!(line.contains(" ro,") && line.contains("noexec"), "{line}");
+    // Re-applying weaker attrs to the live mount cannot loosen it either.
+    m.remount_bind(&weak).unwrap();
+    let vfs = fs::statvfs(t.join("target2")).unwrap();
+    assert!(
+        vfs.f_flag
+            .contains(StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOEXEC)
+    );
+    m.unmount().unwrap();
+    src.unmount().unwrap();
+}
+
+/// The atime policy of the source survives the bind remount.
+#[test]
+fn bind_preserves_source_atime_policy() {
+    if !privileged("bind_preserves_source_atime_policy") {
+        return;
+    }
+    let t = vol_fixture("bind-atime");
+    let opts = TmpfsOptions {
+        size_bytes: Some(64 << 10),
+        noswap: NoSwap::Disabled,
+        ..TmpfsOptions::default()
+    };
+    let src = mount_tmpfs(t.open("target"), &opts).unwrap();
+    // Make the source noatime, then bind it with default attrs.
+    rk_mount::rustix::mount::mount_remount(
+        t.join("target"),
+        rk_mount::rustix::mount::MountFlags::BIND
+            | rk_mount::rustix::mount::MountFlags::NOATIME
+            | rk_mount::rustix::mount::MountFlags::NOSUID
+            | rk_mount::rustix::mount::MountFlags::NODEV,
+        "",
+    )
+    .unwrap();
+    std::fs::create_dir(t.join("target2")).unwrap();
+    let m = bind_subpath(
+        src.mount.root(),
+        "",
+        t.open("target2"),
+        &MountAttrs::hardened(),
+    )
+    .unwrap();
+    let vfs = fs::statvfs(t.join("target2")).unwrap();
+    assert!(
+        vfs.f_flag.contains(StatVfsMountFlags::NOATIME),
+        "{:?}",
+        vfs.f_flag
+    );
+    m.unmount().unwrap();
+    src.mount.unmount().unwrap();
+}

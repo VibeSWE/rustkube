@@ -13,11 +13,23 @@
 //! `ug+rw` (`ug+r` if read-only) on files, plus `setgid` and `ug+x` on
 //! directories; symlinks get `lchown` only. `fsGroupChangePolicy:
 //! OnRootMismatch` skips the walk when the root already matches.
+//!
+//! Crash/retry safety and boundaries:
+//! * The volume **root is changed last**, only after every descendant
+//!   succeeded. An interrupted, failed or depth-limited walk therefore leaves
+//!   the root mismatching, so an `OnRootMismatch` retry walks again instead
+//!   of skipping a half-done tree.
+//! * After a `fchownat` the inode is re-`fstat`ed before its mode is
+//!   computed: the kernel clears `S_ISUID`/`S_ISGID` on a group change and
+//!   the walker must never put them back.
+//! * Children are pinned with `openat2(RESOLVE_BENEATH | RESOLVE_NO_XDEV)`
+//!   and must share the root's `st_dev`: a nested mount (another filesystem
+//!   *or* a same-filesystem bind mount) is never chowned or descended into.
 
 use std::os::fd::AsRawFd;
 
-use rustix::fd::{AsFd, BorrowedFd};
-use rustix::fs::{self, AtFlags, Dir, FileType, Gid, Mode, OFlags, Stat};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::fs::{self, AtFlags, Dir, FileType, Gid, Mode, OFlags, ResolveFlags, Stat};
 
 use crate::error::{Errno, Error, Result};
 
@@ -85,6 +97,8 @@ pub struct FsGroupReport {
     pub chowned: u64,
     /// Inodes whose mode was changed.
     pub chmodded: u64,
+    /// Nested mountpoints left untouched (not chowned, not descended).
+    pub skipped_mounts: u64,
 }
 
 fn is_dir(stat: &Stat) -> bool {
@@ -143,13 +157,15 @@ pub fn apply_fs_group(root: impl AsFd, opts: &FsGroupOptions) -> Result<FsGroupR
         return Ok(report);
     }
     let gid = Gid::from_raw(opts.gid);
-    change_pinned(
-        root_dir.as_fd(),
-        &root_stat,
-        gid,
-        opts.read_only,
-        &mut report,
-    )?;
+    // Kept open so the root can be changed *after* the walk.
+    let root_pin = fs::openat(
+        &root_dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(Error::sys("openat(volume root)"))?;
+    let root_dev = root_stat.st_dev;
 
     let mut stack: Vec<Dir> = vec![Dir::new(root_dir).map_err(Error::sys("fdopendir"))?];
     while let Some(top) = stack.last_mut() {
@@ -165,23 +181,27 @@ pub fn apply_fs_group(root: impl AsFd, opts: &FsGroupOptions) -> Result<FsGroupR
             continue;
         }
         let parent = top.fd().map_err(Error::sys("dirfd"))?;
-        let pinned = match fs::openat(
-            parent,
-            name,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
+        let pinned = match pin_child(parent, name) {
             Ok(fd) => fd,
             // Removed concurrently: nothing to change.
             Err(Errno::NOENT) => continue,
+            // A nested mountpoint: outside this volume's boundary.
+            Err(Errno::XDEV) => {
+                report.skipped_mounts += 1;
+                continue;
+            }
             Err(errno) => {
                 return Err(Error::Sys {
-                    op: "openat(O_PATH|O_NOFOLLOW)",
+                    op: "openat2(O_PATH|O_NOFOLLOW, RESOLVE_NO_XDEV)",
                     errno,
                 });
             }
         };
         let stat = fs::fstat(&pinned).map_err(Error::sys("fstat"))?;
+        if stat.st_dev != root_dev {
+            report.skipped_mounts += 1;
+            continue;
+        }
         if is_dir(&stat) {
             // Re-open the *pinned* inode for reading; "." cannot be swapped.
             let dir_fd = fs::openat(
@@ -202,7 +222,36 @@ pub fn apply_fs_group(root: impl AsFd, opts: &FsGroupOptions) -> Result<FsGroupR
             change_pinned(pinned.as_fd(), &stat, gid, opts.read_only, &mut report)?;
         }
     }
+    // Every descendant succeeded: only now mark the root as done.
+    change_pinned(
+        root_pin.as_fd(),
+        &root_stat,
+        gid,
+        opts.read_only,
+        &mut report,
+    )?;
     Ok(report)
+}
+
+/// Pins one directory entry without following a trailing symlink and
+/// without crossing onto another mount (`EXDEV`).
+fn pin_child(
+    parent: BorrowedFd<'_>,
+    name: &core::ffi::CStr,
+) -> core::result::Result<OwnedFd, Errno> {
+    let mut attempts = 0_u32;
+    loop {
+        match fs::openat2(
+            parent,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            Err(Errno::AGAIN) if attempts < 64 => attempts += 1,
+            other => return other,
+        }
+    }
 }
 
 /// Changes group and mode of one pinned inode. `fd` is either an `O_PATH |
@@ -216,6 +265,8 @@ fn change_pinned(
     report: &mut FsGroupReport,
 ) -> Result<()> {
     report.visited += 1;
+    let refreshed;
+    let mut stat = stat;
     if stat.st_gid != gid.as_raw() {
         fs::chownat(
             fd,
@@ -226,6 +277,9 @@ fn change_pinned(
         )
         .map_err(Error::sys("fchownat(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW)"))?;
         report.chowned += 1;
+        // The kernel may have cleared S_ISUID/S_ISGID: never restore them.
+        refreshed = fs::fstat(fd).map_err(Error::sys("fstat"))?;
+        stat = &refreshed;
     }
     let file_type = FileType::from_raw_mode(stat.st_mode);
     if file_type == FileType::Symlink {

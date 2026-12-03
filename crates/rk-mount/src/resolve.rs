@@ -225,6 +225,10 @@ pub fn resolve_internal_in_root(root: impl AsFd, rel: &str) -> Result<Resolved> 
 /// `O_NOFOLLOW | RESOLVE_NO_SYMLINKS`, so a racing symlink swap can never
 /// redirect creation outside the root. Returns the pinned final directory.
 ///
+/// Every directory *created* here is `fchmod`ed to exactly `mode` (including
+/// `setgid`/sticky bits) so the kubelet's umask never strips permission
+/// bits; pre-existing directories are left untouched.
+///
 /// # Errors
 /// As [`resolve_subpath_beneath`]; [`Error::WrongType`] if an existing
 /// component is not a directory.
@@ -249,23 +253,41 @@ pub fn ensure_dir_beneath(root: impl AsFd, rel: &str, mode: Mode) -> Result<Reso
                 errno: Errno::NOENT,
                 ..
             }) => {
-                match fs::mkdirat(&current, component, mode) {
-                    Ok(()) | Err(Errno::EXIST) => {}
+                let created = match fs::mkdirat(&current, component, mode) {
+                    Ok(()) => true,
+                    Err(Errno::EXIST) => false,
                     Err(errno) => {
                         return Err(Error::Sys {
                             op: "mkdirat",
                             errno,
                         });
                     }
+                };
+                let resolve =
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+                if created {
+                    // `fchmod` needs a real (non-`O_PATH`) fd on the new inode.
+                    let rd = openat2_retry(
+                        current.as_fd(),
+                        component,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                        resolve,
+                    )
+                    .map_err(map_resolve_err(rel, "openat2(created dir)"))?;
+                    fs::fchmod(&rd, mode).map_err(Error::sys("fchmod(created dir)"))?;
+                    fs::openat(&rd, ".", dir_flags | OFlags::CLOEXEC, Mode::empty())
+                        .map_err(Error::sys("openat(created dir)"))?
+                } else {
+                    openat2_retry(
+                        current.as_fd(),
+                        component,
+                        dir_flags | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                        resolve,
+                    )
+                    .map_err(map_resolve_err(rel, "openat2(created dir)"))?
                 }
-                openat2_retry(
-                    current.as_fd(),
-                    component,
-                    dir_flags | OFlags::NOFOLLOW,
-                    Mode::empty(),
-                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-                )
-                .map_err(map_resolve_err(rel, "openat2(created dir)"))?
             }
             Err(Error::Sys {
                 errno: Errno::NOTDIR,
