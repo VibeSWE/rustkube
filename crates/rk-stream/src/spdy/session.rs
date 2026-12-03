@@ -1,0 +1,1241 @@
+//! SPDY/3.1 session: stream multiplexing, the stream state machine and flow control.
+//!
+//! [`Session::new`] splits any `AsyncRead + AsyncWrite` transport into a cloneable
+//! [`Session`] handle (open / accept / ping / close) and a [`Connection`] future that the
+//! caller drives (typically `tokio::spawn`). The crate never spawns tasks itself.
+//!
+//! # Memory bounds
+//!
+//! * **Read side.** At most one frame (≤ [`SessionConfig::max_frame_size`]) is buffered
+//!   by the reader. Each stream buffers at most its receive window
+//!   ([`SessionConfig::initial_window_size`]). We grant window (`WINDOW_UPDATE`) only as the
+//!   application consumes, so a flow-control-respecting peer can never overrun the buffer.
+//!   A peer that ignores windows — Go `moby/spdystream`, i.e. every `kubectl`/kubelet,
+//!   implements no flow control — is throttled by *TCP backpressure*: the reader stops
+//!   reading the socket until the slow stream drains (or, with
+//!   [`SessionConfig::strict_recv_window`], the stream is reset with
+//!   `FLOW_CONTROL_ERROR`). Either way the heap never grows with a slow reader.
+//! * **Write side.** Senders encode straight into one shared output buffer; `DATA` writers
+//!   park once it holds [`SessionConfig::write_buffer`] bytes, and the reader parks before
+//!   generating control replies (PING echoes, `RST_STREAM`) past twice that.
+//!
+//! # Send-side flow control and `spdystream`
+//!
+//! Go `spdystream` never sends `WINDOW_UPDATE`; a sender that honoured SPDY/3.1 windows
+//! against it would stall after 64 KiB. [`SendFlowControl::Auto`] (the default) therefore
+//! enforces windows only once the peer has proven it implements flow control by sending a
+//! `SETTINGS` or `WINDOW_UPDATE` frame — which every `rk-stream` peer does on connect.
+//! Window accounting always runs, so a later switch to enforcement stays exact.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use super::frame::{
+    self, DEFAULT_WINDOW, FLAG_FIN, FLAG_UNIDIRECTIONAL, Frame, Setting, goaway, kind, rst,
+};
+use super::headers::{HeaderDecoder, HeaderEncoder, Headers};
+use crate::error::{Error, Result};
+
+/// Which end of the connection this session is. Clients use odd stream and ping ids,
+/// servers even ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Initiated the transport (e.g. `kubectl`, the apiserver dialing a kubelet).
+    Client,
+    /// Accepted the transport.
+    Server,
+}
+
+impl Role {
+    fn first_stream_id(self) -> u32 {
+        match self {
+            Self::Client => 1,
+            Self::Server => 2,
+        }
+    }
+
+    /// Parity (`id & 1`) of ids this role allocates.
+    fn parity(self) -> u32 {
+        self.first_stream_id() & 1
+    }
+}
+
+/// Send-side flow-control policy (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SendFlowControl {
+    /// Enforce once the peer has sent `SETTINGS` or `WINDOW_UPDATE`.
+    #[default]
+    Auto,
+    /// Always enforce SPDY/3.1 stream and session windows.
+    Enforce,
+    /// Never block on peer windows (TCP backpressure only).
+    Ignore,
+}
+
+/// Session tuning knobs. The defaults suit kubectl exec / port-forward traffic.
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// Receive window granted to every stream, and the per-stream buffer bound.
+    pub initial_window_size: u32,
+    /// SPDY/3.1 session-level receive window advertised to the peer.
+    pub session_window_size: u32,
+    /// Largest `DATA` payload this side emits.
+    pub max_send_frame: usize,
+    /// Largest frame payload accepted from the peer (any frame type).
+    pub max_frame_size: usize,
+    /// Largest decompressed header block accepted.
+    pub max_header_block: usize,
+    /// Live streams (both directions) before new peer streams are refused.
+    pub max_concurrent_streams: usize,
+    /// Output buffer high-water mark at which `DATA` writers park.
+    pub write_buffer: usize,
+    /// Send-side flow-control policy.
+    pub send_flow_control: SendFlowControl,
+    /// Reset (`FLOW_CONTROL_ERROR`) streams whose peer overruns the receive window instead
+    /// of applying TCP backpressure. Leave off when talking to `spdystream`.
+    pub strict_recv_window: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            initial_window_size: DEFAULT_WINDOW,
+            session_window_size: 1 << 20,
+            max_send_frame: 32 * 1024,
+            max_frame_size: 1 << 20,
+            max_header_block: 64 * 1024,
+            max_concurrent_streams: 256,
+            write_buffer: 64 * 1024,
+            send_flow_control: SendFlowControl::Auto,
+            strict_recv_window: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Reply {
+    /// Locally opened; waiting for the peer's `SYN_REPLY`.
+    Awaiting(Option<Waker>),
+    /// Locally opened; `SYN_REPLY` received.
+    Received(Headers),
+    /// Peer opened; we have not replied yet.
+    Pending,
+    /// Peer opened; we replied.
+    Sent,
+}
+
+#[derive(Debug)]
+struct Slot {
+    syn_headers: Option<Headers>,
+    reply: Reply,
+    extra_headers: Headers,
+    recv: VecDeque<Bytes>,
+    recv_bytes: usize,
+    recv_fin: bool,
+    recv_unacked: u32,
+    recv_waker: Option<Waker>,
+    send_window: i64,
+    local_fin: bool,
+    send_waker: Option<Waker>,
+    reset: Option<u32>,
+}
+
+impl Slot {
+    fn new(reply: Reply, send_window: i64) -> Self {
+        Self {
+            syn_headers: None,
+            reply,
+            extra_headers: Headers::new(),
+            recv: VecDeque::new(),
+            recv_bytes: 0,
+            recv_fin: false,
+            recv_unacked: 0,
+            recv_waker: None,
+            send_window,
+            local_fin: false,
+            send_waker: None,
+            reset: None,
+        }
+    }
+
+    fn wake_all(&mut self) {
+        for waker in [self.recv_waker.take(), self.send_waker.take()]
+            .into_iter()
+            .flatten()
+        {
+            waker.wake();
+        }
+        if let Reply::Awaiting(Some(waker)) = &mut self.reply {
+            waker.wake_by_ref();
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Ping {
+    Waiting(Option<Waker>),
+    Answered,
+}
+
+#[derive(Debug)]
+struct Inner {
+    role: Role,
+    cfg: SessionConfig,
+    next_stream_id: u32,
+    last_peer_stream_id: u32,
+    next_ping_id: u32,
+    streams: HashMap<u32, Slot>,
+    accept_queue: VecDeque<u32>,
+    accept_waker: Option<Waker>,
+    out: BytesMut,
+    encoder: HeaderEncoder,
+    writer_waker: Option<Waker>,
+    out_waiters: Vec<Waker>,
+    reader_waker: Option<Waker>,
+    peer_flow_control: bool,
+    peer_initial_window: i64,
+    session_send_window: i64,
+    session_recv_unacked: u32,
+    pings: HashMap<u32, Ping>,
+    goaway_sent: bool,
+    goaway_received: bool,
+    shutdown: bool,
+    writer_done: bool,
+    closed: Option<Error>,
+    handles: usize,
+}
+
+impl Inner {
+    fn enforce_send_window(&self) -> bool {
+        match self.cfg.send_flow_control {
+            SendFlowControl::Auto => self.peer_flow_control,
+            SendFlowControl::Enforce => true,
+            SendFlowControl::Ignore => false,
+        }
+    }
+
+    fn wake_writer(&mut self) {
+        if let Some(waker) = self.writer_waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn wake_reader(&mut self) {
+        if let Some(waker) = self.reader_waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn encode_headers_frame(&mut self, kind: u16, flags: u8, stream_id: u32, headers: &Headers) {
+        let mut block = BytesMut::new();
+        self.encoder.encode(headers, &mut block);
+        if kind == frame::kind::SYN_STREAM {
+            frame::encode_syn_stream(&mut self.out, flags, stream_id, 0, &block);
+        } else {
+            frame::encode_reply_or_headers(&mut self.out, kind, flags, stream_id, &block);
+        }
+        self.wake_writer();
+    }
+
+    fn send_rst(&mut self, stream_id: u32, status: u32) {
+        frame::encode_rst_stream(&mut self.out, stream_id, status);
+        self.wake_writer();
+    }
+
+    fn send_goaway(&mut self, status: u32) {
+        if !self.goaway_sent && self.closed.is_none() {
+            self.goaway_sent = true;
+            frame::encode_goaway(&mut self.out, self.last_peer_stream_id, status);
+            self.wake_writer();
+        }
+    }
+
+    /// Graceful local shutdown: `GOAWAY`, flush, half-close the transport.
+    fn close(&mut self) {
+        self.send_goaway(goaway::OK);
+        self.shutdown = true;
+        self.wake_writer();
+    }
+
+    /// Terminal failure: every parked task observes `err`.
+    fn fail(&mut self, err: Error) {
+        if self.closed.is_none() {
+            self.closed = Some(err);
+        }
+        self.wake_writer();
+        self.wake_reader();
+        if let Some(waker) = self.accept_waker.take() {
+            waker.wake();
+        }
+        for waker in self.out_waiters.drain(..) {
+            waker.wake();
+        }
+        for slot in self.streams.values_mut() {
+            slot.wake_all();
+        }
+        for ping in self.pings.values_mut() {
+            if let Ping::Waiting(Some(waker)) = ping {
+                waker.wake_by_ref();
+            }
+        }
+    }
+
+    fn check_open(&self) -> Result<()> {
+        match &self.closed {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Credit `len` consumed bytes to the session receive window.
+    fn credit_session(&mut self, len: usize) {
+        self.session_recv_unacked = self.session_recv_unacked.saturating_add(len as u32);
+        if self.session_recv_unacked >= self.cfg.session_window_size / 2 && self.closed.is_none() {
+            frame::encode_window_update(&mut self.out, 0, self.session_recv_unacked);
+            self.session_recv_unacked = 0;
+            self.wake_writer();
+        }
+    }
+
+    fn is_peer_id(&self, stream_id: u32) -> bool {
+        stream_id & 1 != self.role.parity()
+    }
+
+    fn release_handle(&mut self) {
+        self.handles -= 1;
+        if self.handles == 0 {
+            self.close();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Shared {
+    inner: Mutex<Inner>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Data that could not be buffered yet because the target stream is full.
+struct PendingData {
+    stream_id: u32,
+    data: Bytes,
+    fin: bool,
+}
+
+/// Cloneable handle to a SPDY/3.1 session.
+#[derive(Debug)]
+pub struct Session {
+    shared: Arc<Shared>,
+}
+
+impl Clone for Session {
+    fn clone(&self) -> Self {
+        self.shared.lock().handles += 1;
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shared.lock().release_handle();
+    }
+}
+
+/// The future that drives a session's transport. It resolves when both directions of
+/// the transport are finished, or with the first fatal error. Dropping it aborts the
+/// session.
+#[must_use = "the connection future must be polled (e.g. spawned) for the session to make progress"]
+pub struct Connection {
+    fut: Pin<Box<dyn Future<Output = Result<()>> + Send>>,
+}
+
+impl core::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Connection")
+    }
+}
+
+impl Future for Connection {
+    type Output = Result<()>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.fut.as_mut().poll(cx)
+    }
+}
+
+impl Session {
+    /// Start a session over `io`. The returned [`Connection`] must be polled.
+    pub fn new<T>(io: T, role: Role, cfg: SessionConfig) -> (Self, Connection)
+    where
+        T: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let mut out = BytesMut::with_capacity(4096);
+        // Advertise our stream window (also signals that we implement flow control) and
+        // raise the SPDY/3.1 session window from its fixed 64 KiB default.
+        frame::encode_settings(
+            &mut out,
+            0,
+            &[Setting {
+                flags: 0,
+                id: frame::SETTINGS_INITIAL_WINDOW_SIZE,
+                value: cfg.initial_window_size,
+            }],
+        );
+        if cfg.session_window_size > DEFAULT_WINDOW {
+            frame::encode_window_update(&mut out, 0, cfg.session_window_size - DEFAULT_WINDOW);
+        }
+        let inner = Inner {
+            role,
+            next_stream_id: role.first_stream_id(),
+            last_peer_stream_id: 0,
+            next_ping_id: role.first_stream_id(),
+            streams: HashMap::new(),
+            accept_queue: VecDeque::new(),
+            accept_waker: None,
+            out,
+            encoder: HeaderEncoder::default(),
+            writer_waker: None,
+            out_waiters: Vec::new(),
+            reader_waker: None,
+            peer_flow_control: false,
+            peer_initial_window: i64::from(DEFAULT_WINDOW),
+            session_send_window: i64::from(DEFAULT_WINDOW),
+            session_recv_unacked: 0,
+            pings: HashMap::new(),
+            goaway_sent: false,
+            goaway_received: false,
+            shutdown: false,
+            writer_done: false,
+            closed: None,
+            handles: 1,
+            cfg,
+        };
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(inner),
+        });
+        let (rd, wr) = tokio::io::split(io);
+        let fut = Box::pin(drive(shared.clone(), rd, wr));
+        (Self { shared }, Connection { fut })
+    }
+
+    /// Which end this session is.
+    pub fn role(&self) -> Role {
+        self.shared.lock().role
+    }
+
+    /// Open a stream with `headers` and wait for the peer's `SYN_REPLY` (as client-go's
+    /// `CreateStream` + `WaitTimeout` do). With `fin`, the local half is closed at once.
+    pub async fn open_stream(&self, headers: Headers, fin: bool) -> Result<SpdyStream> {
+        let stream_id = {
+            let mut inner = self.shared.lock();
+            if inner.goaway_received || inner.goaway_sent {
+                return Err(Error::GoneAway);
+            }
+            inner.check_open()?;
+            let stream_id = inner.next_stream_id;
+            if stream_id > frame::MAX_STREAM_ID {
+                return Err(Error::Protocol("stream ids exhausted"));
+            }
+            inner.next_stream_id += 2;
+            let mut slot = Slot::new(Reply::Awaiting(None), inner.peer_initial_window);
+            slot.local_fin = fin;
+            inner.streams.insert(stream_id, slot);
+            inner.handles += 1;
+            inner.encode_headers_frame(
+                kind::SYN_STREAM,
+                if fin { FLAG_FIN } else { 0 },
+                stream_id,
+                &headers,
+            );
+            stream_id
+        };
+        // Construct the handle first: if this future is dropped, `Drop` cancels the stream.
+        let mut stream = SpdyStream::new(self.shared.clone(), stream_id, headers);
+        let reply = poll_fn(|cx| {
+            let mut inner = self.shared.lock();
+            let closed = inner.closed.clone();
+            let Some(slot) = inner.streams.get_mut(&stream_id) else {
+                return Poll::Ready(Err(Error::ConnectionClosed));
+            };
+            if let Some(status) = slot.reset {
+                return Poll::Ready(Err(Error::StreamReset(status)));
+            }
+            match &mut slot.reply {
+                Reply::Received(headers) => Poll::Ready(Ok(headers.clone())),
+                Reply::Awaiting(waker) => match closed {
+                    Some(err) => Poll::Ready(Err(err)),
+                    None => {
+                        *waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                },
+                Reply::Pending | Reply::Sent => {
+                    Poll::Ready(Err(Error::Protocol("reply state on local stream")))
+                }
+            }
+        })
+        .await?;
+        stream.reply_headers = Some(reply);
+        Ok(stream)
+    }
+
+    /// Next peer-initiated stream, or `None` once the connection is closed.
+    pub async fn accept(&self) -> Option<SpdyStream> {
+        poll_fn(|cx| {
+            let mut inner = self.shared.lock();
+            while let Some(stream_id) = inner.accept_queue.pop_front() {
+                let Some(slot) = inner.streams.get_mut(&stream_id) else {
+                    continue;
+                };
+                let headers = slot.syn_headers.take().unwrap_or_default();
+                inner.handles += 1;
+                drop(inner);
+                return Poll::Ready(Some(SpdyStream::new(
+                    self.shared.clone(),
+                    stream_id,
+                    headers,
+                )));
+            }
+            if inner.closed.is_some() {
+                return Poll::Ready(None);
+            }
+            inner.accept_waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Send a `PING` and wait for its echo.
+    pub async fn ping(&self) -> Result<()> {
+        let id = {
+            let mut inner = self.shared.lock();
+            inner.check_open()?;
+            let id = inner.next_ping_id;
+            inner.next_ping_id = if id > 0x7FFF_FFFD {
+                inner.role.first_stream_id()
+            } else {
+                id + 2
+            };
+            inner.pings.insert(id, Ping::Waiting(None));
+            frame::encode_ping(&mut inner.out, id);
+            inner.wake_writer();
+            id
+        };
+        let result = poll_fn(|cx| {
+            let mut inner = self.shared.lock();
+            let closed = inner.closed.clone();
+            match inner.pings.get_mut(&id) {
+                Some(Ping::Answered) | None => Poll::Ready(Ok(())),
+                Some(Ping::Waiting(waker)) => match closed {
+                    Some(err) => Poll::Ready(Err(err)),
+                    None => {
+                        *waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                },
+            }
+        })
+        .await;
+        self.shared.lock().pings.remove(&id);
+        result
+    }
+
+    /// Gracefully close: send `GOAWAY`, flush, and half-close the transport. Streams
+    /// already open keep receiving until the peer closes.
+    pub fn close(&self) {
+        self.shared.lock().close();
+    }
+
+    /// `true` once the peer sent `GOAWAY`.
+    pub fn is_gone_away(&self) -> bool {
+        self.shared.lock().goaway_received
+    }
+
+    /// `true` once the connection has terminated.
+    pub fn is_closed(&self) -> bool {
+        self.shared.lock().closed.is_some()
+    }
+}
+
+/// One SPDY stream. Implements [`AsyncRead`] / [`AsyncWrite`]; `poll_shutdown` sends
+/// `FLAG_FIN`. Dropping a stream that is not closed in both directions resets it with
+/// `CANCEL`.
+#[derive(Debug)]
+pub struct SpdyStream {
+    shared: Arc<Shared>,
+    id: u32,
+    headers: Headers,
+    reply_headers: Option<Headers>,
+    unread: Bytes,
+}
+
+impl SpdyStream {
+    fn new(shared: Arc<Shared>, id: u32, headers: Headers) -> Self {
+        Self {
+            shared,
+            id,
+            headers,
+            reply_headers: None,
+            unread: Bytes::new(),
+        }
+    }
+
+    /// Stream id.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// `SYN_STREAM` headers (sent for local streams, received for accepted ones).
+    pub fn headers(&self) -> &Headers {
+        &self.headers
+    }
+
+    /// `SYN_REPLY` headers of a locally opened stream.
+    pub fn reply_headers(&self) -> Option<&Headers> {
+        self.reply_headers.as_ref()
+    }
+
+    /// Headers received in `HEADERS` frames so far.
+    pub fn trailing_headers(&self) -> Headers {
+        self.with_slot(|_, slot| Ok(slot.extra_headers.clone()))
+            .unwrap_or_default()
+    }
+
+    fn with_slot<R>(&self, f: impl FnOnce(&mut Inner, &mut Slot) -> Result<R>) -> Result<R> {
+        let mut inner = self.shared.lock();
+        let mut slot = inner.streams.remove(&self.id).ok_or(Error::StreamClosed)?;
+        let result = f(&mut inner, &mut slot);
+        inner.streams.insert(self.id, slot);
+        result
+    }
+
+    /// Reply to an accepted stream (`SYN_REPLY`). With `fin`, the local half closes too.
+    pub fn reply(&self, headers: &Headers, fin: bool) -> Result<()> {
+        self.with_slot(|inner, slot| {
+            inner.check_open()?;
+            if let Some(status) = slot.reset {
+                return Err(Error::StreamReset(status));
+            }
+            if !matches!(slot.reply, Reply::Pending) {
+                return Err(Error::Protocol("stream already replied or locally opened"));
+            }
+            slot.reply = Reply::Sent;
+            slot.local_fin |= fin;
+            inner.encode_headers_frame(
+                kind::SYN_REPLY,
+                if fin { FLAG_FIN } else { 0 },
+                self.id,
+                headers,
+            );
+            Ok(())
+        })
+    }
+
+    /// Send a `HEADERS` frame.
+    pub fn send_headers(&self, headers: &Headers, fin: bool) -> Result<()> {
+        self.with_slot(|inner, slot| {
+            inner.check_open()?;
+            if slot.local_fin {
+                return Err(Error::StreamClosed);
+            }
+            ensure_replied(inner, slot, self.id);
+            slot.local_fin |= fin;
+            inner.encode_headers_frame(
+                kind::HEADERS,
+                if fin { FLAG_FIN } else { 0 },
+                self.id,
+                headers,
+            );
+            Ok(())
+        })
+    }
+
+    /// Receive the next chunk; `Ok(None)` after the peer's `FLAG_FIN`.
+    pub async fn recv(&mut self) -> Result<Option<Bytes>> {
+        if !self.unread.is_empty() {
+            return Ok(Some(core::mem::take(&mut self.unread)));
+        }
+        poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    /// Poll form of [`SpdyStream::recv`] (ignores bytes buffered by `AsyncRead`).
+    pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>>> {
+        let mut inner = self.shared.lock();
+        let window = inner.cfg.initial_window_size;
+        let closed = inner.closed.clone();
+        let Some(slot) = inner.streams.get_mut(&self.id) else {
+            return Poll::Ready(Err(Error::StreamClosed));
+        };
+        if let Some(chunk) = slot.recv.pop_front() {
+            let len = chunk.len();
+            slot.recv_bytes -= len;
+            let mut update = None;
+            if !slot.recv_fin && slot.reset.is_none() {
+                slot.recv_unacked += len as u32;
+                if slot.recv_unacked >= window / 2 {
+                    update = Some(core::mem::take(&mut slot.recv_unacked));
+                }
+            }
+            if let (Some(delta), None) = (update, &closed) {
+                frame::encode_window_update(&mut inner.out, self.id, delta);
+                inner.wake_writer();
+            }
+            inner.credit_session(len);
+            inner.wake_reader();
+            return Poll::Ready(Ok(Some(chunk)));
+        }
+        if slot.recv_fin {
+            return Poll::Ready(Ok(None));
+        }
+        if let Some(status) = slot.reset {
+            return Poll::Ready(Err(Error::StreamReset(status)));
+        }
+        if let Some(err) = closed {
+            return Poll::Ready(Err(err));
+        }
+        slot.recv_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    /// Send all of `data`, honouring flow control and output-buffer backpressure.
+    pub async fn send(&self, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            let n = poll_fn(|cx| self.poll_send(cx, data)).await?;
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    /// Encode a prefix of `data` as one `DATA` frame; returns how many bytes were taken.
+    pub fn poll_send(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<Result<usize>> {
+        let mut inner = self.shared.lock();
+        if let Err(err) = inner.check_open() {
+            return Poll::Ready(Err(err));
+        }
+        if inner.out.len() >= inner.cfg.write_buffer {
+            if !inner.out_waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                inner.out_waiters.push(cx.waker().clone());
+            }
+            return Poll::Pending;
+        }
+        let enforce = inner.enforce_send_window();
+        let session_window = inner.session_send_window;
+        let max_frame = inner.cfg.max_send_frame;
+        let Some(mut slot) = inner.streams.remove(&self.id) else {
+            return Poll::Ready(Err(Error::StreamClosed));
+        };
+        let result = (|| {
+            if let Some(status) = slot.reset {
+                return Poll::Ready(Err(Error::StreamReset(status)));
+            }
+            if slot.local_fin {
+                return Poll::Ready(Err(Error::StreamClosed));
+            }
+            if data.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let mut n = data.len().min(max_frame);
+            if enforce {
+                let window = slot.send_window.min(session_window);
+                if window <= 0 {
+                    slot.send_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                n = n.min(window as usize);
+            }
+            ensure_replied(&mut inner, &mut slot, self.id);
+            frame::encode_data(&mut inner.out, self.id, 0, &data[..n]);
+            slot.send_window -= n as i64;
+            inner.session_send_window -= n as i64;
+            inner.wake_writer();
+            Poll::Ready(Ok(n))
+        })();
+        inner.streams.insert(self.id, slot);
+        result
+    }
+
+    /// Half-close the local side (`FLAG_FIN`). Idempotent.
+    pub fn close(&self) -> Result<()> {
+        self.with_slot(|inner, slot| {
+            if slot.local_fin || slot.reset.is_some() {
+                return Ok(());
+            }
+            inner.check_open()?;
+            slot.local_fin = true;
+            if matches!(slot.reply, Reply::Pending) {
+                slot.reply = Reply::Sent;
+                inner.encode_headers_frame(kind::SYN_REPLY, FLAG_FIN, self.id, &Headers::new());
+            } else {
+                frame::encode_data(&mut inner.out, self.id, FLAG_FIN, &[]);
+                inner.wake_writer();
+            }
+            Ok(())
+        })
+    }
+
+    /// Abort the stream with `RST_STREAM(status)` (see [`frame::rst`]).
+    pub fn reset(&self, status: u32) {
+        let _ = self.with_slot(|inner, slot| {
+            if slot.reset.is_none() {
+                slot.reset = Some(status);
+                if inner.closed.is_none() {
+                    inner.send_rst(self.id, status);
+                }
+                slot.wake_all();
+            }
+            Ok(())
+        });
+    }
+
+    /// Bytes received and buffered but not yet read by the application. Bounded by
+    /// `max(initial_window_size, one inbound frame)` whatever the peer does.
+    pub fn buffered_bytes(&self) -> usize {
+        self.with_slot(|_, slot| Ok(slot.recv_bytes)).unwrap_or(0)
+    }
+
+    /// `true` once the peer half-closed (all data may not have been read yet).
+    pub fn is_remote_closed(&self) -> bool {
+        self.with_slot(|_, slot| Ok(slot.recv_fin)).unwrap_or(true)
+    }
+}
+
+/// Accepted streams must carry a `SYN_REPLY` before any data (`spdystream` drops data on
+/// unreplied streams), so the first write auto-replies with empty headers.
+fn ensure_replied(inner: &mut Inner, slot: &mut Slot, stream_id: u32) {
+    if matches!(slot.reply, Reply::Pending) {
+        slot.reply = Reply::Sent;
+        inner.encode_headers_frame(kind::SYN_REPLY, 0, stream_id, &Headers::new());
+    }
+}
+
+impl Drop for SpdyStream {
+    fn drop(&mut self) {
+        let mut inner = self.shared.lock();
+        if let Some(slot) = inner.streams.remove(&self.id) {
+            let done = (slot.local_fin && slot.recv_fin) || slot.reset.is_some();
+            if !done && inner.closed.is_none() {
+                inner.send_rst(self.id, rst::CANCEL);
+            }
+            let buffered = slot.recv_bytes;
+            inner.credit_session(buffered);
+            inner.wake_reader();
+        }
+        inner.release_handle();
+    }
+}
+
+impl AsyncRead for SpdyStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.unread.is_empty() {
+            match self.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(Some(chunk))) => self.unread = chunk,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
+            }
+        }
+        let n = self.unread.len().min(buf.remaining());
+        buf.put_slice(&self.unread.split_to(n));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for SpdyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.poll_send(cx, buf).map_err(Into::into)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(self.close().map_err(Into::into))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Transport driver
+// ---------------------------------------------------------------------------------------
+
+struct CloseGuard(Arc<Shared>);
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        self.0.lock().fail(Error::ConnectionClosed);
+    }
+}
+
+async fn drive<R, W>(shared: Arc<Shared>, rd: R, wr: W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let _guard = CloseGuard(shared.clone());
+    let mut reader = pin!(read_loop(shared.clone(), rd));
+    let mut writer = pin!(write_loop(shared.clone(), wr));
+    let (mut reader_done, mut writer_done) = (false, false);
+    let mut reader_err = None;
+    poll_fn(|cx| {
+        let reader_poll = if reader_done {
+            Poll::Pending
+        } else {
+            reader.as_mut().poll(cx)
+        };
+        if let Poll::Ready(res) = reader_poll {
+            reader_done = true;
+            let mut inner = shared.lock();
+            match res {
+                Ok(()) => inner.fail(Error::ConnectionClosed),
+                Err(err) => {
+                    if matches!(
+                        err,
+                        Error::Protocol(_) | Error::FrameTooLarge { .. } | Error::HeaderBlock(_)
+                    ) {
+                        inner.send_goaway(goaway::PROTOCOL_ERROR);
+                    }
+                    inner.fail(err.clone());
+                    reader_err = Some(err);
+                }
+            }
+        }
+        let writer_poll = if writer_done {
+            Poll::Pending
+        } else {
+            writer.as_mut().poll(cx)
+        };
+        if let Poll::Ready(res) = writer_poll {
+            writer_done = true;
+            if let Err(err) = res {
+                shared.lock().fail(err.clone());
+                return Poll::Ready(Err(err));
+            }
+        }
+        if reader_done && writer_done {
+            Poll::Ready(reader_err.take().map_or(Ok(()), Err))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn write_loop<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut wr: W) -> Result<()> {
+    loop {
+        let chunk = poll_fn(|cx| {
+            let mut inner = shared.lock();
+            if !inner.out.is_empty() {
+                return Poll::Ready(Some(inner.out.split()));
+            }
+            if inner.shutdown || inner.closed.is_some() {
+                return Poll::Ready(None);
+            }
+            inner.writer_waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await;
+        let Some(chunk) = chunk else {
+            shared.lock().writer_done = true;
+            let _ = wr.shutdown().await;
+            return Ok(());
+        };
+        wr.write_all(&chunk).await?;
+        wr.flush().await?;
+        drop(chunk);
+        let mut inner = shared.lock();
+        for waker in inner.out_waiters.drain(..) {
+            waker.wake();
+        }
+        inner.wake_reader();
+    }
+}
+
+async fn read_loop<R: AsyncRead + Unpin>(shared: Arc<Shared>, mut rd: R) -> Result<()> {
+    let (max_frame, max_header_block) = {
+        let inner = shared.lock();
+        (inner.cfg.max_frame_size, inner.cfg.max_header_block)
+    };
+    let mut buf = BytesMut::with_capacity(16 * 1024);
+    let mut decoder = HeaderDecoder::new(max_header_block);
+    loop {
+        // Never generate control replies faster than the peer drains them.
+        poll_fn(|cx| {
+            let mut inner = shared.lock();
+            if inner.writer_done {
+                // Nobody drains `out` any more: drop replies instead of accumulating them.
+                inner.out.clear();
+            }
+            if inner.closed.is_some() || inner.out.len() <= 2 * inner.cfg.write_buffer {
+                Poll::Ready(())
+            } else {
+                inner.reader_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await;
+        match frame::decode(&mut buf, max_frame)? {
+            Some(frame) => {
+                if let Some(mut pending) = handle_frame(&shared, frame, &mut decoder)? {
+                    poll_fn(|cx| poll_deliver(&shared, cx, &mut pending)).await;
+                }
+            }
+            None => {
+                if buf.capacity() - buf.len() < 4096 {
+                    buf.reserve(16 * 1024);
+                }
+                if rd.read_buf(&mut buf).await? == 0 {
+                    return if buf.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(Error::Protocol("EOF inside a frame"))
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn poll_deliver(shared: &Shared, cx: &mut Context<'_>, pending: &mut PendingData) -> Poll<()> {
+    let mut inner = shared.lock();
+    if inner.closed.is_some() {
+        return Poll::Ready(());
+    }
+    let window = inner.cfg.initial_window_size as usize;
+    let len = pending.data.len();
+    let Some(slot) = inner.streams.get_mut(&pending.stream_id) else {
+        inner.credit_session(len);
+        return Poll::Ready(());
+    };
+    if slot.reset.is_some() {
+        inner.credit_session(len);
+        return Poll::Ready(());
+    }
+    if slot.recv_bytes == 0 || slot.recv_bytes + len <= window {
+        slot.recv_bytes += len;
+        slot.recv.push_back(core::mem::take(&mut pending.data));
+        slot.recv_fin |= pending.fin;
+        if let Some(waker) = slot.recv_waker.take() {
+            waker.wake();
+        }
+        return Poll::Ready(());
+    }
+    inner.reader_waker = Some(cx.waker().clone());
+    Poll::Pending
+}
+
+fn handle_frame(
+    shared: &Shared,
+    frame: Frame,
+    decoder: &mut HeaderDecoder,
+) -> Result<Option<PendingData>> {
+    match frame {
+        Frame::Data {
+            flags,
+            stream_id,
+            data,
+        } => {
+            let mut inner = shared.lock();
+            let len = data.len();
+            let strict = inner.cfg.strict_recv_window;
+            let window = inner.cfg.initial_window_size as usize;
+            let Some(slot) = inner.streams.get_mut(&stream_id) else {
+                let never_opened = if inner.is_peer_id(stream_id) {
+                    stream_id > inner.last_peer_stream_id
+                } else {
+                    stream_id >= inner.next_stream_id
+                };
+                if never_opened {
+                    inner.send_rst(stream_id, rst::INVALID_STREAM);
+                }
+                inner.credit_session(len);
+                return Ok(None);
+            };
+            if slot.reset.is_some() || slot.recv_fin {
+                inner.credit_session(len);
+                return Ok(None);
+            }
+            let fin = flags & FLAG_FIN != 0;
+            if len == 0 || slot.recv_bytes == 0 || slot.recv_bytes + len <= window {
+                if len > 0 {
+                    slot.recv_bytes += len;
+                    slot.recv.push_back(data);
+                }
+                slot.recv_fin |= fin;
+                if let Some(waker) = slot.recv_waker.take() {
+                    waker.wake();
+                }
+                return Ok(None);
+            }
+            if strict {
+                slot.reset = Some(rst::FLOW_CONTROL_ERROR);
+                slot.wake_all();
+                inner.send_rst(stream_id, rst::FLOW_CONTROL_ERROR);
+                inner.credit_session(len);
+                return Ok(None);
+            }
+            Ok(Some(PendingData {
+                stream_id,
+                data,
+                fin,
+            }))
+        }
+        Frame::SynStream {
+            flags,
+            stream_id,
+            header_block,
+            ..
+        } => {
+            // Always inflate: the zlib context spans every header block on the connection.
+            let headers = decoder.decode(&header_block)?;
+            let mut inner = shared.lock();
+            if !inner.is_peer_id(stream_id) || stream_id <= inner.last_peer_stream_id {
+                inner.send_rst(stream_id, rst::PROTOCOL_ERROR);
+                return Ok(None);
+            }
+            inner.last_peer_stream_id = stream_id;
+            if inner.goaway_sent || inner.streams.len() >= inner.cfg.max_concurrent_streams {
+                inner.send_rst(stream_id, rst::REFUSED_STREAM);
+                return Ok(None);
+            }
+            let mut slot = Slot::new(Reply::Pending, inner.peer_initial_window);
+            slot.syn_headers = Some(headers);
+            slot.recv_fin = flags & FLAG_FIN != 0;
+            slot.local_fin = flags & FLAG_UNIDIRECTIONAL != 0;
+            inner.streams.insert(stream_id, slot);
+            inner.accept_queue.push_back(stream_id);
+            if let Some(waker) = inner.accept_waker.take() {
+                waker.wake();
+            }
+            Ok(None)
+        }
+        Frame::SynReply {
+            flags,
+            stream_id,
+            header_block,
+        } => {
+            let headers = decoder.decode(&header_block)?;
+            let mut inner = shared.lock();
+            let Some(slot) = inner.streams.get_mut(&stream_id) else {
+                return Ok(None);
+            };
+            if let Reply::Awaiting(waker) = &mut slot.reply {
+                if let Some(waker) = waker.take() {
+                    waker.wake();
+                }
+                slot.reply = Reply::Received(headers);
+                if flags & FLAG_FIN != 0 {
+                    slot.recv_fin = true;
+                    slot.wake_all();
+                }
+            }
+            Ok(None)
+        }
+        Frame::Headers {
+            flags,
+            stream_id,
+            header_block,
+        } => {
+            let headers = decoder.decode(&header_block)?;
+            let mut inner = shared.lock();
+            if let Some(slot) = inner.streams.get_mut(&stream_id) {
+                for (name, value) in headers.iter() {
+                    slot.extra_headers.insert(name, value);
+                }
+                if flags & FLAG_FIN != 0 {
+                    slot.recv_fin = true;
+                    slot.wake_all();
+                }
+            }
+            Ok(None)
+        }
+        Frame::RstStream { stream_id, status } => {
+            let mut inner = shared.lock();
+            if let Some(slot) = inner.streams.get_mut(&stream_id) {
+                slot.reset.get_or_insert(status);
+                slot.wake_all();
+            }
+            Ok(None)
+        }
+        Frame::Settings { entries, .. } => {
+            let mut inner = shared.lock();
+            inner.peer_flow_control = true;
+            for entry in entries {
+                if entry.id == frame::SETTINGS_INITIAL_WINDOW_SIZE {
+                    let value = i64::from(entry.value.min(0x7FFF_FFFF));
+                    let delta = value - inner.peer_initial_window;
+                    inner.peer_initial_window = value;
+                    for slot in inner.streams.values_mut() {
+                        slot.send_window += delta;
+                        if delta > 0 {
+                            if let Some(waker) = slot.send_waker.take() {
+                                waker.wake();
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Frame::WindowUpdate { stream_id, delta } => {
+            let mut inner = shared.lock();
+            inner.peer_flow_control = true;
+            let delta = i64::from(delta);
+            if stream_id == 0 {
+                inner.session_send_window =
+                    (inner.session_send_window + delta).min(i64::from(i32::MAX));
+                for slot in inner.streams.values_mut() {
+                    if let Some(waker) = slot.send_waker.take() {
+                        waker.wake();
+                    }
+                }
+            } else if let Some(slot) = inner.streams.get_mut(&stream_id) {
+                slot.send_window = (slot.send_window + delta).min(i64::from(i32::MAX));
+                if let Some(waker) = slot.send_waker.take() {
+                    waker.wake();
+                }
+            }
+            Ok(None)
+        }
+        Frame::Ping { id } => {
+            let mut inner = shared.lock();
+            if id & 1 == inner.role.parity() {
+                if let Some(ping) = inner.pings.get_mut(&id) {
+                    if let Ping::Waiting(Some(waker)) = ping {
+                        waker.wake_by_ref();
+                    }
+                    *ping = Ping::Answered;
+                }
+            } else {
+                frame::encode_ping(&mut inner.out, id);
+                inner.wake_writer();
+            }
+            Ok(None)
+        }
+        Frame::GoAway { .. } => {
+            let mut inner = shared.lock();
+            inner.goaway_received = true;
+            Ok(None)
+        }
+        Frame::Unknown { .. } => Ok(None),
+    }
+}

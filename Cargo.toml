@@ -7,6 +7,8 @@
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
+#   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
+#     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
 #   Tier 3 (binaries & tooling):
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #   Test tooling (dev-only, never linked into shipped binaries):
@@ -20,6 +22,7 @@ members = [
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
+    "crates/rk-stream",
     "crates/xtask",
     "crates/rk-cni",
 ]
@@ -39,6 +42,7 @@ rk-meta-soa = { path = "crates/rk-meta-soa" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
 rk-projected = { path = "crates/rk-projected" }
+rk-stream = { path = "crates/rk-stream" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)
@@ -46,6 +50,11 @@ bytes = "1.11"
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process", "rand", "thread"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+# rk-stream: pure-Rust raw inflate for SPDY preset-dictionary header blocks
+# (outbound header blocks are stored-block zlib, so no deflate state at all).
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# Library code only needs I/O traits + bounded channels; runtimes are chosen by binaries.
+tokio = { version = "1.48", default-features = false }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]

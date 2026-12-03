@@ -1,0 +1,433 @@
+//! SPDY/3 name/value header blocks and their zlib contexts.
+//!
+//! **Uncompressed layout (§2.6.10):** `u32 count`, then per pair `u32 name_len, name,
+//! u32 value_len, value`, all big-endian; names are lowercase and multiple values of
+//! one name are joined with NUL.
+//!
+//! **Compression.** One zlib stream per direction per connection, primed with
+//! [`ZLIB_DICTIONARY`] and `Z_SYNC_FLUSH`ed after every header block.
+//!
+//! * *Outbound* ([`HeaderEncoder`]) emits **stored (uncompressed) deflate blocks** — legal
+//!   zlib that every inflater (Go `compress/zlib`, Chromium, `spdystream`) accepts — so a
+//!   session carries *zero* deflate state (ADR-021: ~300 KiB → 0 per session). Header
+//!   blocks are a few hundred bytes per stream; compressing them buys nothing here.
+//! * *Inbound* ([`HeaderDecoder`]) is a real inflater: a pure-Rust `miniz_oxide` raw
+//!   inflate core over a 32 KiB wrapping window that is pre-seeded with the dictionary,
+//!   which is exactly what zlib's `inflateSetDictionary` does. Decompressed output per
+//!   block is capped, so a zlib bomb cannot balloon memory.
+
+use bytes::{BufMut, BytesMut};
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+
+use super::dictionary::{ZLIB_DICTIONARY, ZLIB_DICTIONARY_ID};
+use crate::error::{Error, Result};
+
+/// NUL separates multiple values of one header name.
+pub const VALUE_SEPARATOR: char = '\0';
+
+/// An ordered SPDY header set. Names are stored lowercase and are unique; repeated
+/// values for one name are NUL-joined, which is what the wire format requires (Go's
+/// framer rejects duplicate names).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Headers {
+    entries: Vec<(String, String)>,
+}
+
+impl Headers {
+    /// Empty header set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builder form of [`Headers::insert`].
+    #[must_use]
+    pub fn with(mut self, name: &str, value: &str) -> Self {
+        self.insert(name, value);
+        self
+    }
+
+    /// Add `value` under `name` (lowercased); appends with a NUL if `name` exists.
+    pub fn insert(&mut self, name: &str, value: &str) {
+        let name = name.to_ascii_lowercase();
+        match self.entries.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, existing)) => {
+                existing.push(VALUE_SEPARATOR);
+                existing.push_str(value);
+            }
+            None => self.entries.push((name, value.to_owned())),
+        }
+    }
+
+    /// First value of `name` (case-insensitive).
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.get_all(name).next()
+    }
+
+    /// All values of `name` (case-insensitive).
+    pub fn get_all<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> + 'a {
+        self.entries
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .into_iter()
+            .flat_map(|(_, v)| v.split(VALUE_SEPARATOR))
+    }
+
+    /// `(name, NUL-joined value)` pairs in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+
+    /// Number of distinct names.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// `true` when there are no headers.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Serialize the uncompressed name/value block.
+    pub fn encode_block(&self, dst: &mut BytesMut) {
+        dst.reserve(
+            4 + self
+                .entries
+                .iter()
+                .map(|(n, v)| 8 + n.len() + v.len())
+                .sum::<usize>(),
+        );
+        dst.put_u32(self.entries.len() as u32);
+        for (name, value) in &self.entries {
+            dst.put_u32(name.len() as u32);
+            dst.put_slice(name.as_bytes());
+            dst.put_u32(value.len() as u32);
+            dst.put_slice(value.as_bytes());
+        }
+    }
+
+    /// Parse an uncompressed name/value block.
+    pub fn decode_block(mut block: &[u8]) -> Result<Self> {
+        let count = take_u32(&mut block)? as usize;
+        // Each pair needs ≥ 8 bytes: never trust `count` for pre-allocation.
+        if count > block.len() / 8 {
+            return Err(Error::HeaderBlock("pair count exceeds block size"));
+        }
+        let mut headers = Self {
+            entries: Vec::with_capacity(count),
+        };
+        for _ in 0..count {
+            let name = take_str(&mut block)?;
+            if name.is_empty() {
+                return Err(Error::HeaderBlock("empty header name"));
+            }
+            let value = take_str(&mut block)?;
+            headers.insert(name, value);
+        }
+        if !block.is_empty() {
+            return Err(Error::HeaderBlock("trailing bytes after header pairs"));
+        }
+        Ok(headers)
+    }
+}
+
+fn take_u32(buf: &mut &[u8]) -> Result<u32> {
+    let Some((head, rest)) = buf.split_first_chunk::<4>() else {
+        return Err(Error::HeaderBlock("truncated length"));
+    };
+    *buf = rest;
+    Ok(u32::from_be_bytes(*head))
+}
+
+fn take_str<'a>(buf: &mut &'a [u8]) -> Result<&'a str> {
+    let len = take_u32(buf)? as usize;
+    if len > buf.len() {
+        return Err(Error::HeaderBlock("truncated string"));
+    }
+    let (s, rest) = buf.split_at(len);
+    *buf = rest;
+    core::str::from_utf8(s).map_err(|_| Error::HeaderBlock("non-UTF-8 header"))
+}
+
+/// zlib `CMF` byte: deflate, 32 KiB window.
+const ZLIB_CMF: u8 = 0x78;
+/// zlib `FLG` byte: `FLEVEL=3`, `FDICT=1`, `FCHECK` so that `(CMF<<8 | FLG) % 31 == 0`.
+const ZLIB_FLG_DICT: u8 = 0xF9;
+/// Longest stored-block payload.
+const STORED_MAX: usize = 0xFFFF;
+/// The `Z_SYNC_FLUSH` marker: an empty, non-final stored block.
+const SYNC_FLUSH: [u8; 5] = [0x00, 0x00, 0x00, 0xFF, 0xFF];
+
+/// Outbound header-block compressor: stored deflate blocks + sync flush, zero state.
+#[derive(Debug, Default)]
+pub struct HeaderEncoder {
+    started: bool,
+}
+
+impl HeaderEncoder {
+    /// Append the compressed form of `headers` to `dst`.
+    pub fn encode(&mut self, headers: &Headers, dst: &mut BytesMut) {
+        let mut raw = BytesMut::new();
+        headers.encode_block(&mut raw);
+        self.compress(&raw, dst);
+    }
+
+    /// Append `raw` (an uncompressed header block) to `dst` as part of this connection's
+    /// zlib stream.
+    pub fn compress(&mut self, raw: &[u8], dst: &mut BytesMut) {
+        let blocks = raw.len().div_ceil(STORED_MAX);
+        dst.reserve(6 + raw.len() + 5 * blocks + SYNC_FLUSH.len());
+        if !self.started {
+            self.started = true;
+            dst.put_u8(ZLIB_CMF);
+            dst.put_u8(ZLIB_FLG_DICT);
+            dst.put_u32(ZLIB_DICTIONARY_ID);
+        }
+        for chunk in raw.chunks(STORED_MAX) {
+            let len = chunk.len() as u16;
+            // BFINAL=0, BTYPE=00 (stored); the block header is byte-aligned here because
+            // every previous block also ended on a byte boundary.
+            dst.put_u8(0x00);
+            dst.put_u16_le(len);
+            dst.put_u16_le(!len);
+            dst.put_slice(chunk);
+        }
+        // The sync-flush marker is required, not cosmetic: Go's inflater only surfaces a
+        // stored block's bytes once the *next* block header is seen.
+        dst.put_slice(&SYNC_FLUSH);
+    }
+}
+
+const WINDOW: usize = miniz_oxide::inflate::core::TINFL_LZ_DICT_SIZE;
+const WINDOW_MASK: usize = WINDOW - 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZlibHeader {
+    /// Collecting the 2- or 6-byte zlib header.
+    Pending { buf: [u8; 6], len: usize },
+    /// Header verified; raw deflate follows.
+    Done,
+}
+
+/// Inbound header-block decompressor (one per connection).
+pub struct HeaderDecoder {
+    state: Box<DecompressorOxide>,
+    window: Box<[u8]>,
+    pos: usize,
+    header: ZlibHeader,
+    finished: bool,
+    max_block: usize,
+}
+
+impl core::fmt::Debug for HeaderDecoder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeaderDecoder")
+            .field("pos", &self.pos)
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeaderDecoder {
+    /// New decoder; any single decompressed header block above `max_block` bytes is an error.
+    pub fn new(max_block: usize) -> Self {
+        Self {
+            state: Box::default(),
+            window: vec![0u8; WINDOW].into_boxed_slice(),
+            pos: 0,
+            header: ZlibHeader::Pending {
+                buf: [0; 6],
+                len: 0,
+            },
+            finished: false,
+            max_block,
+        }
+    }
+
+    /// Decompress and parse one compressed header block.
+    pub fn decode(&mut self, compressed: &[u8]) -> Result<Headers> {
+        let mut raw = Vec::new();
+        self.decompress(compressed, &mut raw)?;
+        Headers::decode_block(&raw)
+    }
+
+    /// Decompress one frame's worth of compressed bytes into `out`.
+    pub fn decompress(&mut self, mut input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        input = self.consume_zlib_header(input)?;
+        if self.finished && !input.is_empty() {
+            return Err(Error::HeaderBlock("data after end of zlib stream"));
+        }
+        while !input.is_empty() {
+            let (status, used, written) = decompress(
+                &mut self.state,
+                input,
+                &mut self.window,
+                self.pos,
+                inflate_flags::TINFL_FLAG_HAS_MORE_INPUT,
+            );
+            input = &input[used..];
+            if out.len() + written > self.max_block {
+                return Err(Error::HeaderBlock("decompressed header block too large"));
+            }
+            out.extend_from_slice(&self.window[self.pos..self.pos + written]);
+            self.pos = (self.pos + written) & WINDOW_MASK;
+            match status {
+                TINFLStatus::NeedsMoreInput | TINFLStatus::HasMoreOutput => {}
+                TINFLStatus::Done => {
+                    self.finished = true;
+                    break;
+                }
+                _ => return Err(Error::HeaderBlock("corrupt deflate stream")),
+            }
+            if used == 0 && written == 0 {
+                return Err(Error::HeaderBlock("inflate made no progress"));
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_zlib_header<'a>(&mut self, mut input: &'a [u8]) -> Result<&'a [u8]> {
+        while let ZlibHeader::Pending { mut buf, mut len } = self.header {
+            let Some((&byte, rest)) = input.split_first() else {
+                return Ok(input);
+            };
+            input = rest;
+            buf[len] = byte;
+            len += 1;
+            if len < 2 {
+                self.header = ZlibHeader::Pending { buf, len };
+                continue;
+            }
+            let (cmf, flg) = (buf[0], buf[1]);
+            if cmf & 0x0F != 8 || cmf >> 4 > 7 || (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 {
+                return Err(Error::HeaderBlock("bad zlib header"));
+            }
+            let has_dict = flg & 0x20 != 0;
+            let total = if has_dict { 6 } else { 2 };
+            if len < total {
+                self.header = ZlibHeader::Pending { buf, len };
+                continue;
+            }
+            if has_dict {
+                if u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]) != ZLIB_DICTIONARY_ID {
+                    return Err(Error::HeaderBlock("unknown zlib preset dictionary"));
+                }
+                // inflateSetDictionary: seed the history window with the dictionary.
+                self.window[..ZLIB_DICTIONARY.len()].copy_from_slice(ZLIB_DICTIONARY);
+                self.pos = ZLIB_DICTIONARY.len();
+            }
+            self.header = ZlibHeader::Done;
+        }
+        Ok(input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miniz_oxide::deflate::core::{
+        CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
+    };
+
+    fn sample() -> Headers {
+        Headers::new()
+            .with("streamType", "stdout")
+            .with("port", "8080")
+            .with("requestid", "0")
+            .with("x-multi", "a")
+            .with("X-Multi", "b")
+    }
+
+    #[test]
+    fn block_round_trip_and_multi_values() {
+        let headers = sample();
+        assert_eq!(headers.get("STREAMTYPE"), Some("stdout"));
+        assert_eq!(headers.get_all("x-multi").collect::<Vec<_>>(), ["a", "b"]);
+        let mut raw = BytesMut::new();
+        headers.encode_block(&mut raw);
+        assert_eq!(Headers::decode_block(&raw).unwrap(), headers);
+    }
+
+    #[test]
+    fn hostile_blocks_are_rejected() {
+        assert!(Headers::decode_block(&[0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+        assert!(Headers::decode_block(&[0, 0, 0, 1, 0, 0, 0, 9, b'a']).is_err());
+        assert!(Headers::decode_block(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn stored_encoder_round_trips_through_decoder_across_blocks() {
+        let mut enc = HeaderEncoder::default();
+        let mut dec = HeaderDecoder::new(1 << 20);
+        let big = Headers::new().with("big", &"v".repeat(70_000));
+        for headers in [sample(), Headers::new(), big, sample()] {
+            let mut wire = BytesMut::new();
+            enc.encode(&headers, &mut wire);
+            assert_eq!(dec.decode(&wire).unwrap(), headers);
+        }
+    }
+
+    /// A real deflater (Z_SYNC_FLUSH per block, preset dictionary emulated by priming the
+    /// LZ window — what Go's `zlib.NewWriterLevelDict` produces) must decode correctly,
+    /// including back-references into the dictionary.
+    #[test]
+    fn decodes_real_deflate_with_dictionary_back_references() {
+        let mut comp = CompressorOxide::new(create_comp_flags_from_zip_params(9, -15, 0));
+        // Prime the compressor history with the dictionary, then discard its output.
+        let mut sink = vec![0u8; 8192];
+        let (st, _, _) = compress(&mut comp, ZLIB_DICTIONARY, &mut sink, TDEFLFlush::Sync);
+        assert_eq!(st, TDEFLStatus::Okay);
+        let mut dec = HeaderDecoder::new(1 << 16);
+        // Pretend the primed output never happened: a fresh decoder seeded by FDICT sees
+        // only the post-dictionary blocks.
+        let mut first = true;
+        for headers in [
+            sample(),
+            Headers::new().with("content-type", "text/plain"),
+            sample(),
+        ] {
+            let mut raw = BytesMut::new();
+            headers.encode_block(&mut raw);
+            let mut out = vec![0u8; 8192];
+            let (st, used, n) = compress(&mut comp, &raw, &mut out, TDEFLFlush::Sync);
+            assert_eq!((st, used), (TDEFLStatus::Okay, raw.len()));
+            let mut wire = Vec::new();
+            if first {
+                wire.extend_from_slice(&[ZLIB_CMF, ZLIB_FLG_DICT]);
+                wire.extend_from_slice(&ZLIB_DICTIONARY_ID.to_be_bytes());
+                first = false;
+            }
+            wire.extend_from_slice(&out[..n]);
+            assert_eq!(dec.decode(&wire).unwrap(), headers);
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_wrong_dictionary_and_bombs() {
+        let mut dec = HeaderDecoder::new(1024);
+        assert!(dec.decode(&[ZLIB_CMF, ZLIB_FLG_DICT, 0, 0, 0, 1]).is_err());
+
+        let mut enc = HeaderEncoder::default();
+        let mut wire = BytesMut::new();
+        enc.encode(&Headers::new().with("a", &"x".repeat(4096)), &mut wire);
+        let mut dec = HeaderDecoder::new(1024);
+        assert_eq!(
+            dec.decode(&wire),
+            Err(Error::HeaderBlock("decompressed header block too large"))
+        );
+    }
+
+    #[test]
+    fn zlib_header_constants_are_valid() {
+        assert_eq!(
+            (u16::from(ZLIB_CMF) << 8 | u16::from(ZLIB_FLG_DICT)) % 31,
+            0
+        );
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in ZLIB_DICTIONARY.iter() {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        assert_eq!((b << 16) | a, ZLIB_DICTIONARY_ID);
+    }
+}
