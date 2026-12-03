@@ -1,27 +1,34 @@
-//! Upstream Kubernetes canonical Prometheus metric families and lazy subsystem registry.
+//! Upstream Kubernetes v1.37 canonical Prometheus metric families and lazy subsystem
+//! registry.
 //!
-//! All metric names, types, and label keys follow upstream Kubernetes conventions so
-//! existing kube-prometheus dashboards, alerts, and OpenTelemetry collectors work
-//! unmodified (Track 10 §2.3).
+//! All metric names, types, label keys, and histogram bucket ladders follow upstream
+//! Kubernetes conventions so existing kube-prometheus dashboards, alerts, and
+//! OpenTelemetry collectors work unmodified (Track 10 §2.3).
 //!
 //! Each subsystem inside [`MetricsRegistry`] is lazily initialized behind a [`OnceLock`]
-//! (ADR-017): an agent-only node or standby follower allocates **0 bytes** for control-plane
-//! subsystems it never touches and emits **0 lines** for them at `/metrics`.
+//! (ADR-017), and every [`LabeledTable`] initializes its slot array lazily on first
+//! registration: an agent-only node or standby follower allocates **0 bytes** for
+//! control-plane subsystems it never touches and emits **0 lines** for them at `/metrics`.
+//! All built-in histograms use 64-bit [`Histogram64`] buckets so high-rate control-plane
+//! series never roll over after `2^32` observations.
 
+use core::cmp::Ordering as CmpOrdering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::encode::{FlushSink, MetricType, MetricWriter};
-use crate::labels::{
-    EnumCounterTable, EnumGaugeTable, EnumHistogramTable, LabelEnum, LabeledTable, SeriesId,
-};
-use crate::primitives::{BucketSpec, Counter, Gauge, Histogram, InflightGuard};
+use crate::labels::{EnumCounterTable, EnumGaugeTable, LabelEnum, LabeledTable, SeriesId};
+use crate::primitives::{BucketSpec, Counter, Gauge, Histogram64, InflightGuard};
 
-/// Canonical Prometheus metric name constants matching upstream Kubernetes.
+/// Canonical Prometheus metric name constants matching upstream Kubernetes v1.37.
 pub mod names {
-    /// API server request counter (`verb`, `resource`, `scope`, `code`).
+    /// API server request counter (`verb`, `dry_run`, `group`, `version`, `resource`,
+    /// `subresource`, `scope`, `component`, `code`).
     pub const APISERVER_REQUEST_TOTAL: &str = "apiserver_request_total";
-    /// API server request latency histogram in seconds (`verb`, `resource`, `scope`).
+    /// API server request latency histogram in seconds (`verb`, `dry_run`, `group`,
+    /// `version`, `resource`, `subresource`, `scope`, `component`).
     pub const APISERVER_REQUEST_DURATION_SECONDS: &str = "apiserver_request_duration_seconds";
     /// API server currently in-flight requests gauge (`request_kind`).
     pub const APISERVER_CURRENT_INFLIGHT_REQUESTS: &str = "apiserver_current_inflight_requests";
@@ -33,17 +40,19 @@ pub mod names {
     pub const APISERVER_FLOWCONTROL_REJECTED_REQUESTS_TOTAL: &str =
         "apiserver_flowcontrol_rejected_requests_total";
 
-    /// Storage / MVCC / Raft request latency histogram in seconds (`operation`).
+    /// Storage / MVCC / Raft request latency histogram in seconds
+    /// (`operation`, `group`, `resource`).
     pub const ETCD_REQUEST_DURATION_SECONDS: &str = "etcd_request_duration_seconds";
     /// Stored object counts per resource gauge (`resource`).
-    pub const ETCD_OBJECT_COUNTS: &str = "etcd_object_counts";
+    pub const APISERVER_STORAGE_OBJECTS: &str = "apiserver_storage_objects";
     /// Total WAL + checkpoint storage footprint in bytes gauge.
-    pub const ETCD_DB_TOTAL_SIZE_IN_BYTES: &str = "etcd_db_total_size_in_bytes";
+    pub const APISERVER_STORAGE_DB_TOTAL_SIZE_IN_BYTES: &str =
+        "apiserver_storage_db_total_size_in_bytes";
 
-    /// Scheduler attempt duration histogram in seconds (`result`).
+    /// Scheduler attempt duration histogram in seconds (`result`, `profile`).
     pub const SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS: &str =
         "scheduler_scheduling_attempt_duration_seconds";
-    /// Scheduler attempt counter (`result`).
+    /// Scheduler attempt counter (`result`, `profile`).
     pub const SCHEDULER_SCHEDULE_ATTEMPTS_TOTAL: &str = "scheduler_schedule_attempts_total";
     /// Pending pods per scheduler queue gauge (`queue`).
     pub const SCHEDULER_PENDING_PODS: &str = "scheduler_pending_pods";
@@ -87,66 +96,62 @@ pub mod names {
         "rustkube_metrics_cardinality_dropped_total";
 }
 
+/// Default Kubernetes scheduler profile name (`profile="default-scheduler"`).
+pub const DEFAULT_SCHEDULER_PROFILE: &str = "default-scheduler";
+
+/// Default Kubernetes API server component name (`component="apiserver"`).
+pub const DEFAULT_APISERVER_COMPONENT: &str = "apiserver";
+
 const US: u64 = 1_000;
 const MS: u64 = 1_000_000;
 const SEC: u64 = 1_000_000_000;
 
-/// Canonical 15-bucket API server latency spec covering all Kubernetes API SLO thresholds
-/// (5 ms to 60 s; 72-byte [`Histogram<15>`]).
-pub const APISERVER_DURATION_BUCKETS: BucketSpec<15> = BucketSpec::new_nanos(
+/// Upstream Kubernetes 23-bucket API server request latency ladder (5 ms to 60 s).
+///
+/// Matches `staging/src/k8s.io/apiserver/pkg/endpoints/metrics/metrics.go`.
+pub const APISERVER_DURATION_BUCKETS: BucketSpec<23> = BucketSpec::new_nanos(
     [
         5 * MS,
-        10 * MS,
         25 * MS,
         50 * MS,
         100 * MS,
-        250 * MS,
-        500 * MS,
+        200 * MS,
+        400 * MS,
+        600 * MS,
+        800 * MS,
         SEC,
+        1_250 * MS,
+        1_500 * MS,
         2 * SEC,
+        3 * SEC,
+        4 * SEC,
         5 * SEC,
+        6 * SEC,
+        8 * SEC,
         10 * SEC,
         15 * SEC,
+        20 * SEC,
         30 * SEC,
         45 * SEC,
         60 * SEC,
     ],
     [
-        "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2", "5", "10", "15", "30",
-        "45", "60",
+        "0.005", "0.025", "0.05", "0.1", "0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "2", "3",
+        "4", "5", "6", "8", "10", "15", "20", "30", "45", "60",
     ],
 );
 
-/// Canonical 15-bucket storage / etcd latency spec (0.5 ms to 16 s; 72-byte [`Histogram<15>`]).
-pub const ETCD_DURATION_BUCKETS: BucketSpec<15> = BucketSpec::new_nanos(
-    [
-        500 * US,
-        MS,
-        2 * MS,
-        5 * MS,
-        10 * MS,
-        25 * MS,
-        50 * MS,
-        100 * MS,
-        250 * MS,
-        500 * MS,
-        SEC,
-        2 * SEC,
-        4 * SEC,
-        8 * SEC,
-        16 * SEC,
-    ],
-    [
-        "0.0005", "0.001", "0.002", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1",
-        "2", "4", "8", "16",
-    ],
-);
+/// Upstream Kubernetes 23-bucket etcd / storage request latency ladder (5 ms to 60 s).
+///
+/// Matches `staging/src/k8s.io/apiserver/pkg/storage/etcd3/metrics/metrics.go`.
+pub const ETCD_DURATION_BUCKETS: BucketSpec<23> = APISERVER_DURATION_BUCKETS;
 
-/// Canonical 15-bucket scheduler attempt latency spec (0.5 ms to 8.192 s exponential;
-/// 72-byte [`Histogram<15>`]).
+/// Upstream Kubernetes `ExponentialBuckets(0.001, 2, 15)` latency ladder (1 ms to 16.384 s).
+///
+/// Used by `scheduler_scheduling_attempt_duration_seconds` and
+/// `kubeproxy_sync_proxy_rules_duration_seconds`.
 pub const SCHEDULER_DURATION_BUCKETS: BucketSpec<15> = BucketSpec::new_nanos(
     [
-        500 * US,
         MS,
         2 * MS,
         4 * MS,
@@ -161,18 +166,17 @@ pub const SCHEDULER_DURATION_BUCKETS: BucketSpec<15> = BucketSpec::new_nanos(
         2_048 * MS,
         4_096 * MS,
         8_192 * MS,
+        16_384 * MS,
     ],
     [
-        "0.0005", "0.001", "0.002", "0.004", "0.008", "0.016", "0.032", "0.064", "0.128", "0.256",
-        "0.512", "1.024", "2.048", "4.096", "8.192",
+        "0.001", "0.002", "0.004", "0.008", "0.016", "0.032", "0.064", "0.128", "0.256", "0.512",
+        "1.024", "2.048", "4.096", "8.192", "16.384",
     ],
 );
 
-/// Canonical 15-bucket kubelet / proxy latency spec (1 ms to 60 s; 72-byte [`Histogram<15>`]).
-pub const KUBELET_DURATION_BUCKETS: BucketSpec<15> = BucketSpec::new_nanos(
+/// Upstream Prometheus `DefBuckets` (11 buckets: 5 ms to 10 s).
+pub const PROMETHEUS_DEF_BUCKETS: BucketSpec<11> = BucketSpec::new_nanos(
     [
-        MS,
-        2 * MS,
         5 * MS,
         10 * MS,
         25 * MS,
@@ -184,17 +188,57 @@ pub const KUBELET_DURATION_BUCKETS: BucketSpec<15> = BucketSpec::new_nanos(
         2_500 * MS,
         5 * SEC,
         10 * SEC,
-        30 * SEC,
-        60 * SEC,
     ],
     [
-        "0.001", "0.002", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5",
-        "10", "30", "60",
+        "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
     ],
 );
 
-/// Canonical 15-bucket controller workqueue duration spec (0.1 ms to 300 s;
-/// 72-byte [`Histogram<15>`]).
+/// Upstream `kubelet_pleg_relist_duration_seconds` bucket ladder (`DefBuckets`, 0.005..10 s).
+pub const KUBELET_PLEG_RELIST_BUCKETS: BucketSpec<11> = PROMETHEUS_DEF_BUCKETS;
+
+/// Upstream Kubernetes `podStartupDurationBuckets` ladder (25 buckets: 0.5 s to 3600 s).
+///
+/// Matches `pkg/kubelet/metrics/metrics.go`.
+pub const KUBELET_POD_START_BUCKETS: BucketSpec<25> = BucketSpec::new_nanos(
+    [
+        500 * MS,
+        SEC,
+        2 * SEC,
+        3 * SEC,
+        4 * SEC,
+        5 * SEC,
+        6 * SEC,
+        8 * SEC,
+        10 * SEC,
+        20 * SEC,
+        30 * SEC,
+        45 * SEC,
+        60 * SEC,
+        120 * SEC,
+        180 * SEC,
+        240 * SEC,
+        300 * SEC,
+        360 * SEC,
+        480 * SEC,
+        600 * SEC,
+        900 * SEC,
+        1_200 * SEC,
+        1_800 * SEC,
+        2_700 * SEC,
+        3_600 * SEC,
+    ],
+    [
+        "0.5", "1", "2", "3", "4", "5", "6", "8", "10", "20", "30", "45", "60", "120", "180",
+        "240", "300", "360", "480", "600", "900", "1200", "1800", "2700", "3600",
+    ],
+);
+
+/// Upstream `kubeproxy_sync_proxy_rules_duration_seconds` ladder
+/// (`ExponentialBuckets(0.001, 2, 15)`: 0.001..16.384 s).
+pub const PROXY_DURATION_BUCKETS: BucketSpec<15> = SCHEDULER_DURATION_BUCKETS;
+
+/// Canonical 15-bucket controller workqueue duration spec (0.1 ms to 300 s).
 pub const WORKQUEUE_DURATION_BUCKETS: BucketSpec<15> = BucketSpec::new_nanos(
     [
         100 * US,
@@ -233,7 +277,7 @@ pub enum ApiVerb {
     Create = 3,
     /// Full replacement (HTTP PUT).
     Update = 4,
-    /// Partial mutation (HTTP PATCH / SSA / SMP).
+    /// Partial mutation (HTTP PATCH / SMP / JSON Patch).
     Patch = 5,
     /// Single-object deletion (HTTP DELETE).
     Delete = 6,
@@ -243,10 +287,12 @@ pub enum ApiVerb {
     Proxy = 8,
     /// Upgrade/connect subresource (exec/attach/portforward).
     Connect = 9,
+    /// Server-Side Apply (`PATCH` with `application/apply-patch+yaml`).
+    Apply = 10,
 }
 
 impl LabelEnum for ApiVerb {
-    const COUNT: usize = 10;
+    const COUNT: usize = 11;
     const ALL: &'static [Self] = &[
         Self::Get,
         Self::List,
@@ -258,6 +304,7 @@ impl LabelEnum for ApiVerb {
         Self::DeleteCollection,
         Self::Proxy,
         Self::Connect,
+        Self::Apply,
     ];
 
     #[inline]
@@ -273,6 +320,7 @@ impl LabelEnum for ApiVerb {
             Self::DeleteCollection => "DELETECOLLECTION",
             Self::Proxy => "PROXY",
             Self::Connect => "CONNECT",
+            Self::Apply => "APPLY",
         }
     }
 
@@ -321,116 +369,297 @@ impl LabelEnum for RequestScope {
     }
 }
 
-/// Canonical HTTP status codes tracked by `apiserver_request_total{code=...}`.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-#[repr(u8)]
+/// Compile-time lookup table of exact 3-digit HTTP status strings `"100"`..`"999"`
+/// (2.7 KiB in `.rodata`) so every 3-digit HTTP status code resolves to a `&'static str`
+/// in O(1) with zero heap allocation and is never collapsed to `"other"`.
+const HTTP_CODE_3DIGIT_BYTES: [u8; 900 * 3] = {
+    let mut buf = [0u8; 900 * 3];
+    let mut n = 0usize;
+    while n < 900 {
+        let code = 100 + n;
+        buf[n * 3] = b'0' + (code / 100) as u8;
+        buf[n * 3 + 1] = b'0' + ((code / 10) % 10) as u8;
+        buf[n * 3 + 2] = b'0' + (code % 10) as u8;
+        n += 1;
+    }
+    buf
+};
+
+const HTTP_CODE_3DIGIT_STR: &str = match core::str::from_utf8(&HTTP_CODE_3DIGIT_BYTES) {
+    Ok(s) => s,
+    Err(_) => panic!("ASCII HTTP code table is always valid UTF-8"),
+};
+
+/// HTTP status code tracked by `apiserver_request_total{code=...}`.
+///
+/// Unlike closed status enums that collapse uncommon codes to `"other"`, every status
+/// code (including `"202"`, `"405"`, `"502"`, `"507"`, `"418"`, etc.) is preserved and
+/// emitted as its exact numeric string to match upstream Kubernetes `apiserver_request_total`.
+#[derive(Copy, Clone, Debug)]
 pub enum HttpCode {
     /// HTTP 200 OK.
-    Ok = 0,
+    Ok,
     /// HTTP 201 Created.
-    Created = 1,
+    Created,
+    /// HTTP 202 Accepted.
+    Accepted,
     /// HTTP 204 No Content.
-    NoContent = 2,
+    NoContent,
     /// HTTP 304 Not Modified.
-    NotModified = 3,
+    NotModified,
     /// HTTP 400 Bad Request.
-    BadRequest = 4,
+    BadRequest,
     /// HTTP 401 Unauthorized.
-    Unauthorized = 5,
+    Unauthorized,
     /// HTTP 403 Forbidden.
-    Forbidden = 6,
+    Forbidden,
     /// HTTP 404 Not Found.
-    NotFound = 7,
+    NotFound,
+    /// HTTP 405 Method Not Allowed.
+    MethodNotAllowed,
     /// HTTP 409 Conflict.
-    Conflict = 8,
+    Conflict,
     /// HTTP 410 Gone (expired resourceVersion).
-    Gone = 9,
+    Gone,
     /// HTTP 422 Unprocessable Entity.
-    UnprocessableEntity = 10,
+    UnprocessableEntity,
     /// HTTP 429 Too Many Requests.
-    TooManyRequests = 11,
+    TooManyRequests,
     /// HTTP 500 Internal Server Error.
-    InternalError = 12,
+    InternalError,
+    /// HTTP 502 Bad Gateway.
+    BadGateway,
     /// HTTP 503 Service Unavailable.
-    ServiceUnavailable = 13,
+    ServiceUnavailable,
     /// HTTP 504 Gateway Timeout.
-    GatewayTimeout = 14,
-    /// Any other HTTP status code.
-    Other = 15,
+    GatewayTimeout,
+    /// HTTP 507 Insufficient Storage.
+    InsufficientStorage,
+    /// Any other numeric HTTP status code, preserved verbatim (never collapsed to `"other"`).
+    Code(u16),
 }
 
 impl HttpCode {
-    /// Maps a numeric HTTP status code to its bounded [`HttpCode`] variant.
+    /// Constructs an [`HttpCode`] from any numeric HTTP status code without losing
+    /// its exact numeric value.
     #[inline]
     #[must_use]
     pub const fn from_u16(code: u16) -> Self {
         match code {
             200 => Self::Ok,
             201 => Self::Created,
+            202 => Self::Accepted,
             204 => Self::NoContent,
             304 => Self::NotModified,
             400 => Self::BadRequest,
             401 => Self::Unauthorized,
             403 => Self::Forbidden,
             404 => Self::NotFound,
+            405 => Self::MethodNotAllowed,
             409 => Self::Conflict,
             410 => Self::Gone,
             422 => Self::UnprocessableEntity,
             429 => Self::TooManyRequests,
             500 => Self::InternalError,
+            502 => Self::BadGateway,
             503 => Self::ServiceUnavailable,
             504 => Self::GatewayTimeout,
-            _ => Self::Other,
+            507 => Self::InsufficientStorage,
+            other => Self::Code(other),
         }
+    }
+
+    /// Returns the exact numeric HTTP status code.
+    #[inline]
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        match self {
+            Self::Ok => 200,
+            Self::Created => 201,
+            Self::Accepted => 202,
+            Self::NoContent => 204,
+            Self::NotModified => 304,
+            Self::BadRequest => 400,
+            Self::Unauthorized => 401,
+            Self::Forbidden => 403,
+            Self::NotFound => 404,
+            Self::MethodNotAllowed => 405,
+            Self::Conflict => 409,
+            Self::Gone => 410,
+            Self::UnprocessableEntity => 422,
+            Self::TooManyRequests => 429,
+            Self::InternalError => 500,
+            Self::BadGateway => 502,
+            Self::ServiceUnavailable => 503,
+            Self::GatewayTimeout => 504,
+            Self::InsufficientStorage => 507,
+            Self::Code(code) => code,
+        }
+    }
+
+    /// Returns a `&'static str` for `"0"` and every 3-digit HTTP status code `100..=999`
+    /// in O(1) with zero allocations.
+    #[inline]
+    #[must_use]
+    pub fn as_static_str(self) -> Option<&'static str> {
+        let code = self.as_u16();
+        if code == 0 {
+            return Some("0");
+        }
+        if (100..=999).contains(&code) {
+            let offset = usize::from(code - 100) * 3;
+            return Some(&HTTP_CODE_3DIGIT_STR[offset..offset + 3]);
+        }
+        None
+    }
+
+    /// Formats the exact numeric HTTP status code into `buf` with zero heap allocations.
+    ///
+    /// For all standard 3-digit codes `100..=999` (e.g. `"200"`, `"202"`, `"405"`,
+    /// `"502"`, `"507"`) and `"0"`, returns a static slice without writing to `buf`.
+    #[inline]
+    #[must_use]
+    pub fn format_into(self, buf: &mut [u8; 5]) -> &str {
+        if let Some(s) = self.as_static_str() {
+            return s;
+        }
+        let mut n = self.as_u16();
+        let mut pos = buf.len();
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        core::str::from_utf8(&buf[pos..]).expect("ASCII digits are valid UTF-8")
     }
 }
 
-impl LabelEnum for HttpCode {
-    const COUNT: usize = 16;
-    const ALL: &'static [Self] = &[
-        Self::Ok,
-        Self::Created,
-        Self::NoContent,
-        Self::NotModified,
-        Self::BadRequest,
-        Self::Unauthorized,
-        Self::Forbidden,
-        Self::NotFound,
-        Self::Conflict,
-        Self::Gone,
-        Self::UnprocessableEntity,
-        Self::TooManyRequests,
-        Self::InternalError,
-        Self::ServiceUnavailable,
-        Self::GatewayTimeout,
-        Self::Other,
-    ];
-
+impl From<u16> for HttpCode {
     #[inline]
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "200",
-            Self::Created => "201",
-            Self::NoContent => "204",
-            Self::NotModified => "304",
-            Self::BadRequest => "400",
-            Self::Unauthorized => "401",
-            Self::Forbidden => "403",
-            Self::NotFound => "404",
-            Self::Conflict => "409",
-            Self::Gone => "410",
-            Self::UnprocessableEntity => "422",
-            Self::TooManyRequests => "429",
-            Self::InternalError => "500",
-            Self::ServiceUnavailable => "503",
-            Self::GatewayTimeout => "504",
-            Self::Other => "other",
+    fn from(code: u16) -> Self {
+        Self::from_u16(code)
+    }
+}
+
+impl PartialEq for HttpCode {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_u16() == other.as_u16()
+    }
+}
+
+impl Eq for HttpCode {}
+
+impl PartialOrd for HttpCode {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HttpCode {
+    #[inline]
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.as_u16().cmp(&other.as_u16())
+    }
+}
+
+impl Hash for HttpCode {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_u16().hash(state);
+    }
+}
+
+impl fmt::Display for HttpCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = [0u8; 5];
+        f.write_str(self.format_into(&mut buf))
+    }
+}
+
+/// Full upstream Kubernetes label tuple for `apiserver_request_duration_seconds`
+/// (and `apiserver_request_total` together with `code`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct ApiRequestLabels<'a> {
+    /// Kubernetes API verb (`GET`, `LIST`, `WATCH`, `POST`, `PUT`, `PATCH`, `APPLY`, ...).
+    pub verb: ApiVerb,
+    /// Dry-run query parameter (`""` or `"All"`).
+    pub dry_run: &'a str,
+    /// API group (`""` for core `v1`, `"apps"`, `"batch"`, etc.).
+    pub group: &'a str,
+    /// API version (`"v1"`, `"v1beta1"`, etc.).
+    pub version: &'a str,
+    /// Plural resource name (`"pods"`, `"deployments"`, etc.).
+    pub resource: &'a str,
+    /// Subresource name (`""`, `"status"`, `"scale"`, `"exec"`, etc.).
+    pub subresource: &'a str,
+    /// Request scope (`"resource"`, `"namespace"`, `"cluster"`, `"subresource"`).
+    pub scope: RequestScope,
+    /// Serving component (`"apiserver"`, `"aggregator"`, `"apiextensions"`, etc.).
+    pub component: &'a str,
+}
+
+impl<'a> ApiRequestLabels<'a> {
+    /// Constructs canonical API request labels with `dry_run = ""`, `subresource = ""`,
+    /// and `component = "apiserver"`.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        verb: ApiVerb,
+        group: &'a str,
+        version: &'a str,
+        resource: &'a str,
+        scope: RequestScope,
+    ) -> Self {
+        Self {
+            verb,
+            dry_run: "",
+            group,
+            version,
+            resource,
+            subresource: "",
+            scope,
+            component: DEFAULT_APISERVER_COMPONENT,
         }
     }
 
+    /// Sets the `dry_run` label (e.g., `"All"`).
     #[inline]
-    fn index(self) -> usize {
-        self as usize
+    #[must_use]
+    pub const fn with_dry_run(mut self, dry_run: &'a str) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    /// Sets the `subresource` label (e.g., `"status"`, `"scale"`).
+    #[inline]
+    #[must_use]
+    pub const fn with_subresource(mut self, subresource: &'a str) -> Self {
+        self.subresource = subresource;
+        self
+    }
+
+    /// Sets the `component` label (e.g., `"apiserver"`, `"aggregator"`).
+    #[inline]
+    #[must_use]
+    pub const fn with_component(mut self, component: &'a str) -> Self {
+        self.component = component;
+        self
+    }
+
+    #[inline]
+    fn duration_values(self) -> [&'a str; 8] {
+        [
+            self.verb.as_str(),
+            self.dry_run,
+            self.group,
+            self.version,
+            self.resource,
+            self.subresource,
+            self.scope.as_str(),
+            self.component,
+        ]
     }
 }
 
@@ -438,7 +667,7 @@ impl LabelEnum for HttpCode {
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 #[repr(u8)]
 pub enum RequestKind {
-    /// Mutating requests (POST, PUT, PATCH, DELETE).
+    /// Mutating requests (POST, PUT, PATCH, APPLY, DELETE).
     Mutating = 0,
     /// Read-only requests (GET, LIST).
     ReadOnly = 1,
@@ -719,6 +948,8 @@ impl LabelEnum for Subsystem {
 /// Default maximum distinct label series for bounded open-domain tables.
 const DEFAULT_APISERVER_REQUEST_SERIES: usize = 512;
 const DEFAULT_APISERVER_DURATION_SERIES: usize = 256;
+const DEFAULT_ETCD_DURATION_SERIES: usize = 256;
+const DEFAULT_SCHEDULER_SERIES: usize = 64;
 const DEFAULT_RESOURCE_SERIES: usize = 128;
 const DEFAULT_WORKQUEUE_SERIES: usize = 64;
 const DEFAULT_RUNTIME_OP_SERIES: usize = 32;
@@ -726,10 +957,10 @@ const DEFAULT_RUNTIME_OP_SERIES: usize = 32;
 /// Canonical API server Prometheus metrics (`apiserver_*`).
 #[derive(Debug)]
 pub struct ApiserverMetrics {
-    /// `apiserver_request_total{verb,resource,scope,code}`.
-    pub request_total: LabeledTable<Counter, 4>,
-    /// `apiserver_request_duration_seconds{verb,resource,scope}`.
-    pub request_duration_seconds: LabeledTable<Histogram<15>, 3>,
+    /// `apiserver_request_total{verb,dry_run,group,version,resource,subresource,scope,component,code}`.
+    pub request_total: LabeledTable<Counter, 9>,
+    /// `apiserver_request_duration_seconds{verb,dry_run,group,version,resource,subresource,scope,component}`.
+    pub request_duration_seconds: LabeledTable<Histogram64<23>, 8>,
     /// `apiserver_current_inflight_requests{request_kind}`.
     pub inflight_requests: EnumGaugeTable<RequestKind, 2>,
     /// `apiserver_watch_events_total{resource}`.
@@ -747,16 +978,35 @@ impl Default for ApiserverMetrics {
 }
 
 impl ApiserverMetrics {
-    /// Creates a new bounded API server metrics group.
+    /// Creates a new bounded API server metrics group (allocates 0 heap bytes upfront).
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             request_total: LabeledTable::new(
-                ["verb", "resource", "scope", "code"],
+                [
+                    "verb",
+                    "dry_run",
+                    "group",
+                    "version",
+                    "resource",
+                    "subresource",
+                    "scope",
+                    "component",
+                    "code",
+                ],
                 DEFAULT_APISERVER_REQUEST_SERIES,
             ),
             request_duration_seconds: LabeledTable::new(
-                ["verb", "resource", "scope"],
+                [
+                    "verb",
+                    "dry_run",
+                    "group",
+                    "version",
+                    "resource",
+                    "subresource",
+                    "scope",
+                    "component",
+                ],
                 DEFAULT_APISERVER_DURATION_SERIES,
             ),
             inflight_requests: EnumGaugeTable::new(),
@@ -770,27 +1020,32 @@ impl ApiserverMetrics {
     #[must_use]
     pub fn register_request_counter(
         &self,
-        verb: ApiVerb,
-        resource: &str,
-        scope: RequestScope,
+        labels: ApiRequestLabels<'_>,
         code: HttpCode,
     ) -> Option<SeriesId> {
+        let mut code_buf = [0u8; 5];
+        let code_str = code.format_into(&mut code_buf);
         self.request_total.register(
-            [verb.as_str(), resource, scope.as_str(), code.as_str()],
+            [
+                labels.verb.as_str(),
+                labels.dry_run,
+                labels.group,
+                labels.version,
+                labels.resource,
+                labels.subresource,
+                labels.scope.as_str(),
+                labels.component,
+                code_str,
+            ],
             Counter::new,
         )
     }
 
     /// Pre-registers a request duration histogram series and returns its O(1) [`SeriesId`].
     #[must_use]
-    pub fn register_request_duration(
-        &self,
-        verb: ApiVerb,
-        resource: &str,
-        scope: RequestScope,
-    ) -> Option<SeriesId> {
+    pub fn register_request_duration(&self, labels: ApiRequestLabels<'_>) -> Option<SeriesId> {
         self.request_duration_seconds
-            .register([verb.as_str(), resource, scope.as_str()], Histogram::new)
+            .register(labels.duration_values(), Histogram64::new)
     }
 
     /// Increments a pre-registered request counter by [`SeriesId`] (O(1), zero-alloc).
@@ -814,23 +1069,28 @@ impl ApiserverMetrics {
     /// After the first observation of a label tuple, subsequent calls execute lock-free
     /// with 0 heap allocations.
     #[inline]
-    pub fn record_request(
-        &self,
-        verb: ApiVerb,
-        resource: &str,
-        scope: RequestScope,
-        code: HttpCode,
-        duration: Duration,
-    ) {
+    pub fn record_request(&self, labels: ApiRequestLabels<'_>, code: HttpCode, duration: Duration) {
+        let mut code_buf = [0u8; 5];
+        let code_str = code.format_into(&mut code_buf);
         if let Some(c) = self.request_total.get_or_register(
-            [verb.as_str(), resource, scope.as_str(), code.as_str()],
+            [
+                labels.verb.as_str(),
+                labels.dry_run,
+                labels.group,
+                labels.version,
+                labels.resource,
+                labels.subresource,
+                labels.scope.as_str(),
+                labels.component,
+                code_str,
+            ],
             Counter::new,
         ) {
             c.inc();
         }
         if let Some(h) = self
             .request_duration_seconds
-            .get_or_register([verb.as_str(), resource, scope.as_str()], Histogram::new)
+            .get_or_register(labels.duration_values(), Histogram64::new)
         {
             h.observe_duration(&APISERVER_DURATION_BUCKETS, duration);
         }
@@ -878,7 +1138,7 @@ impl ApiserverMetrics {
         if !self.request_total.is_empty() {
             w.write_header(
                 names::APISERVER_REQUEST_TOTAL,
-                "Counter of apiserver requests broken out for each verb, resource, scope, and HTTP response code.",
+                "Counter of apiserver requests broken out for each verb, dry run value, group, version, resource, subresource, scope, component, and HTTP response code.",
                 MetricType::Counter,
             )?;
             let ln = self.request_total.label_names();
@@ -888,31 +1148,49 @@ impl ApiserverMetrics {
                     (ln[1], vals[1].as_ref()),
                     (ln[2], vals[2].as_ref()),
                     (ln[3], vals[3].as_ref()),
+                    (ln[4], vals[4].as_ref()),
+                    (ln[5], vals[5].as_ref()),
+                    (ln[6], vals[6].as_ref()),
+                    (ln[7], vals[7].as_ref()),
+                    (ln[8], vals[8].as_ref()),
                 ];
                 w.write_counter_sample(names::APISERVER_REQUEST_TOTAL, &labels, counter.get())?;
             }
         }
 
         if !self.request_duration_seconds.is_empty() {
-            w.write_header(
-                names::APISERVER_REQUEST_DURATION_SECONDS,
-                "Response latency distribution in seconds for each verb, resource, and scope.",
-                MetricType::Histogram,
-            )?;
-            let ln = self.request_duration_seconds.label_names();
-            for (vals, hist) in self.request_duration_seconds.iter() {
-                let snap = hist.snapshot();
-                let labels = [
-                    (ln[0], vals[0].as_ref()),
-                    (ln[1], vals[1].as_ref()),
-                    (ln[2], vals[2].as_ref()),
-                ];
-                w.write_histogram_sample(
+            let any_non_empty = self
+                .request_duration_seconds
+                .iter()
+                .any(|(_, h)| !h.is_empty());
+            if any_non_empty {
+                w.write_header(
                     names::APISERVER_REQUEST_DURATION_SECONDS,
-                    &labels,
-                    &APISERVER_DURATION_BUCKETS,
-                    &snap,
+                    "Response latency distribution in seconds for each verb, dry run value, group, version, resource, subresource, scope, and component.",
+                    MetricType::Histogram,
                 )?;
+                let ln = self.request_duration_seconds.label_names();
+                for (vals, hist) in self.request_duration_seconds.iter() {
+                    if !hist.is_empty() {
+                        let snap = hist.snapshot();
+                        let labels = [
+                            (ln[0], vals[0].as_ref()),
+                            (ln[1], vals[1].as_ref()),
+                            (ln[2], vals[2].as_ref()),
+                            (ln[3], vals[3].as_ref()),
+                            (ln[4], vals[4].as_ref()),
+                            (ln[5], vals[5].as_ref()),
+                            (ln[6], vals[6].as_ref()),
+                            (ln[7], vals[7].as_ref()),
+                        ];
+                        w.write_histogram_sample(
+                            names::APISERVER_REQUEST_DURATION_SECONDS,
+                            &labels,
+                            &APISERVER_DURATION_BUCKETS,
+                            &snap,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -985,14 +1263,15 @@ impl ApiserverMetrics {
     }
 }
 
-/// Canonical storage / MVCC / Raft Prometheus metrics (`etcd_*`).
+/// Canonical storage / MVCC / Raft Prometheus metrics (`etcd_request_duration_seconds`,
+/// `apiserver_storage_objects`, `apiserver_storage_db_total_size_in_bytes`).
 #[derive(Debug)]
 pub struct EtcdMetrics {
-    /// `etcd_request_duration_seconds{operation}`.
-    pub request_duration_seconds: EnumHistogramTable<EtcdOp, 8, 15>,
-    /// `etcd_object_counts{resource}`.
+    /// `etcd_request_duration_seconds{operation,group,resource}`.
+    pub request_duration_seconds: LabeledTable<Histogram64<23>, 3>,
+    /// `apiserver_storage_objects{resource}`.
     pub object_counts: LabeledTable<Gauge, 1>,
-    /// `etcd_db_total_size_in_bytes`.
+    /// `apiserver_storage_db_total_size_in_bytes`.
     pub db_total_size_in_bytes: Gauge,
 }
 
@@ -1003,30 +1282,58 @@ impl Default for EtcdMetrics {
 }
 
 impl EtcdMetrics {
-    /// Creates a new storage metrics group.
+    /// Creates a new storage metrics group (allocates 0 heap bytes upfront).
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            request_duration_seconds: EnumHistogramTable::new(),
+            request_duration_seconds: LabeledTable::new(
+                ["operation", "group", "resource"],
+                DEFAULT_ETCD_DURATION_SERIES,
+            ),
             object_counts: LabeledTable::new(["resource"], DEFAULT_RESOURCE_SERIES),
             db_total_size_in_bytes: Gauge::new(),
         }
     }
 
-    /// Observes a storage operation latency into `etcd_request_duration_seconds{operation=...}`.
-    #[inline]
-    pub fn observe_request(&self, op: EtcdOp, duration: Duration) {
+    /// Pre-registers a storage latency series and returns its O(1) [`SeriesId`].
+    #[must_use]
+    pub fn register_request_duration(
+        &self,
+        op: EtcdOp,
+        group: &str,
+        resource: &str,
+    ) -> Option<SeriesId> {
         self.request_duration_seconds
-            .observe_duration(op, &ETCD_DURATION_BUCKETS, duration);
+            .register([op.as_str(), group, resource], Histogram64::new)
     }
 
-    /// Updates `etcd_db_total_size_in_bytes`.
+    /// Observes a storage operation latency by [`SeriesId`] (O(1), zero-alloc).
+    #[inline]
+    pub fn observe_request_by_id(&self, id: SeriesId, duration: Duration) {
+        if let Some(h) = self.request_duration_seconds.get_by_id(id) {
+            h.observe_duration(&ETCD_DURATION_BUCKETS, duration);
+        }
+    }
+
+    /// Observes a storage operation latency into
+    /// `etcd_request_duration_seconds{operation,group,resource}`.
+    #[inline]
+    pub fn observe_request(&self, op: EtcdOp, group: &str, resource: &str, duration: Duration) {
+        if let Some(h) = self
+            .request_duration_seconds
+            .get_or_register([op.as_str(), group, resource], Histogram64::new)
+        {
+            h.observe_duration(&ETCD_DURATION_BUCKETS, duration);
+        }
+    }
+
+    /// Updates `apiserver_storage_db_total_size_in_bytes`.
     #[inline]
     pub fn set_db_size_bytes(&self, bytes: i64) {
         self.db_total_size_in_bytes.set(bytes);
     }
 
-    /// Updates `etcd_object_counts{resource=...}`.
+    /// Updates `apiserver_storage_objects{resource=...}`.
     #[inline]
     pub fn set_object_count(&self, resource: &str, count: i64) {
         if let Some(g) = self.object_counts.get_or_register([resource], Gauge::new) {
@@ -1035,41 +1342,50 @@ impl EtcdMetrics {
     }
 
     fn dropped_count(&self) -> u64 {
-        self.object_counts.dropped_count()
+        self.request_duration_seconds.dropped_count() + self.object_counts.dropped_count()
     }
 
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
-        let any_hist = self
-            .request_duration_seconds
-            .iter()
-            .any(|(_, h)| h.is_observed());
-        if any_hist {
-            w.write_header(
-                names::ETCD_REQUEST_DURATION_SECONDS,
-                "Etcd request latency in seconds for each operation.",
-                MetricType::Histogram,
-            )?;
-            for (op, hist) in self.request_duration_seconds.iter() {
-                if let Some(snap) = hist.snapshot() {
-                    w.write_histogram_sample(
-                        names::ETCD_REQUEST_DURATION_SECONDS,
-                        &[("operation", op.as_str())],
-                        &ETCD_DURATION_BUCKETS,
-                        &snap,
-                    )?;
+        if !self.request_duration_seconds.is_empty() {
+            let any_non_empty = self
+                .request_duration_seconds
+                .iter()
+                .any(|(_, h)| !h.is_empty());
+            if any_non_empty {
+                w.write_header(
+                    names::ETCD_REQUEST_DURATION_SECONDS,
+                    "Etcd request latency in seconds for each operation and object type.",
+                    MetricType::Histogram,
+                )?;
+                let ln = self.request_duration_seconds.label_names();
+                for (vals, hist) in self.request_duration_seconds.iter() {
+                    if !hist.is_empty() {
+                        let snap = hist.snapshot();
+                        let labels = [
+                            (ln[0], vals[0].as_ref()),
+                            (ln[1], vals[1].as_ref()),
+                            (ln[2], vals[2].as_ref()),
+                        ];
+                        w.write_histogram_sample(
+                            names::ETCD_REQUEST_DURATION_SECONDS,
+                            &labels,
+                            &ETCD_DURATION_BUCKETS,
+                            &snap,
+                        )?;
+                    }
                 }
             }
         }
 
         if !self.object_counts.is_empty() {
             w.write_header(
-                names::ETCD_OBJECT_COUNTS,
+                names::APISERVER_STORAGE_OBJECTS,
                 "Number of stored objects at the time of last check split by resource.",
                 MetricType::Gauge,
             )?;
             for (vals, gauge) in self.object_counts.iter() {
                 w.write_gauge_sample(
-                    names::ETCD_OBJECT_COUNTS,
+                    names::APISERVER_STORAGE_OBJECTS,
                     &[("resource", vals[0].as_ref())],
                     gauge.get(),
                 )?;
@@ -1077,12 +1393,12 @@ impl EtcdMetrics {
         }
 
         w.write_header(
-            names::ETCD_DB_TOTAL_SIZE_IN_BYTES,
+            names::APISERVER_STORAGE_DB_TOTAL_SIZE_IN_BYTES,
             "Total size of the underlying storage database in bytes.",
             MetricType::Gauge,
         )?;
         w.write_gauge_sample(
-            names::ETCD_DB_TOTAL_SIZE_IN_BYTES,
+            names::APISERVER_STORAGE_DB_TOTAL_SIZE_IN_BYTES,
             &[],
             self.db_total_size_in_bytes.get(),
         )
@@ -1092,10 +1408,10 @@ impl EtcdMetrics {
 /// Canonical scheduler Prometheus metrics (`scheduler_*`).
 #[derive(Debug)]
 pub struct SchedulerMetrics {
-    /// `scheduler_scheduling_attempt_duration_seconds{result}`.
-    pub scheduling_attempt_duration_seconds: EnumHistogramTable<ScheduleResult, 3, 15>,
-    /// `scheduler_schedule_attempts_total{result}`.
-    pub schedule_attempts_total: EnumCounterTable<ScheduleResult, 3>,
+    /// `scheduler_scheduling_attempt_duration_seconds{result,profile}`.
+    pub scheduling_attempt_duration_seconds: LabeledTable<Histogram64<15>, 2>,
+    /// `scheduler_schedule_attempts_total{result,profile}`.
+    pub schedule_attempts_total: LabeledTable<Counter, 2>,
     /// `scheduler_pending_pods{queue}`.
     pub pending_pods: EnumGaugeTable<PendingQueue, 4>,
 }
@@ -1107,25 +1423,76 @@ impl Default for SchedulerMetrics {
 }
 
 impl SchedulerMetrics {
-    /// Creates a new scheduler metrics group.
+    /// Creates a new scheduler metrics group (allocates 0 heap bytes upfront).
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            scheduling_attempt_duration_seconds: EnumHistogramTable::new(),
-            schedule_attempts_total: EnumCounterTable::new(),
+            scheduling_attempt_duration_seconds: LabeledTable::new(
+                ["result", "profile"],
+                DEFAULT_SCHEDULER_SERIES,
+            ),
+            schedule_attempts_total: LabeledTable::new(
+                ["result", "profile"],
+                DEFAULT_SCHEDULER_SERIES,
+            ),
             pending_pods: EnumGaugeTable::new(),
         }
     }
 
-    /// Records a scheduling attempt outcome and duration.
+    /// Pre-registers a scheduling attempt counter series and returns its O(1) [`SeriesId`].
+    #[must_use]
+    pub fn register_attempt_counter(
+        &self,
+        result: ScheduleResult,
+        profile: &str,
+    ) -> Option<SeriesId> {
+        self.schedule_attempts_total
+            .register([result.as_str(), profile], Counter::new)
+    }
+
+    /// Pre-registers a scheduling attempt duration series and returns its O(1) [`SeriesId`].
+    #[must_use]
+    pub fn register_attempt_duration(
+        &self,
+        result: ScheduleResult,
+        profile: &str,
+    ) -> Option<SeriesId> {
+        self.scheduling_attempt_duration_seconds
+            .register([result.as_str(), profile], Histogram64::new)
+    }
+
+    /// Increments a pre-registered scheduling attempt counter by [`SeriesId`] (O(1), zero-alloc).
     #[inline]
-    pub fn observe_attempt(&self, result: ScheduleResult, duration: Duration) {
-        self.schedule_attempts_total.inc(result);
-        self.scheduling_attempt_duration_seconds.observe_duration(
-            result,
-            &SCHEDULER_DURATION_BUCKETS,
-            duration,
-        );
+    pub fn inc_attempt_by_id(&self, id: SeriesId) {
+        if let Some(c) = self.schedule_attempts_total.get_by_id(id) {
+            c.inc();
+        }
+    }
+
+    /// Observes a pre-registered scheduling attempt duration by [`SeriesId`] (O(1), zero-alloc).
+    #[inline]
+    pub fn observe_attempt_duration_by_id(&self, id: SeriesId, duration: Duration) {
+        if let Some(h) = self.scheduling_attempt_duration_seconds.get_by_id(id) {
+            h.observe_duration(&SCHEDULER_DURATION_BUCKETS, duration);
+        }
+    }
+
+    /// Records a scheduling attempt outcome and duration for `profile` (e.g.,
+    /// [`DEFAULT_SCHEDULER_PROFILE`]).
+    #[inline]
+    pub fn observe_attempt(&self, result: ScheduleResult, profile: &str, duration: Duration) {
+        if let Some(c) = self
+            .schedule_attempts_total
+            .get_or_register([result.as_str(), profile], Counter::new)
+        {
+            c.inc();
+        }
+        if let Some(h) = self
+            .scheduling_attempt_duration_seconds
+            .get_or_register([result.as_str(), profile], Histogram64::new)
+        {
+            h.observe_duration(&SCHEDULER_DURATION_BUCKETS, duration);
+        }
     }
 
     /// Returns the pending pods gauge for `queue`.
@@ -1135,48 +1502,53 @@ impl SchedulerMetrics {
         self.pending_pods.get(queue)
     }
 
+    fn dropped_count(&self) -> u64 {
+        self.scheduling_attempt_duration_seconds.dropped_count()
+            + self.schedule_attempts_total.dropped_count()
+    }
+
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
-        let any_hist = self
-            .scheduling_attempt_duration_seconds
-            .iter()
-            .any(|(_, h)| h.is_observed());
-        if any_hist {
-            w.write_header(
-                names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
-                "Scheduling attempt latency in seconds (scheduling algorithm + binding).",
-                MetricType::Histogram,
-            )?;
-            for (result, hist) in self.scheduling_attempt_duration_seconds.iter() {
-                if let Some(snap) = hist.snapshot() {
-                    w.write_histogram_sample(
-                        names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
-                        &[("result", result.as_str())],
-                        &SCHEDULER_DURATION_BUCKETS,
-                        &snap,
-                    )?;
+        if !self.scheduling_attempt_duration_seconds.is_empty() {
+            let any_non_empty = self
+                .scheduling_attempt_duration_seconds
+                .iter()
+                .any(|(_, h)| !h.is_empty());
+            if any_non_empty {
+                w.write_header(
+                    names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
+                    "Scheduling attempt latency in seconds (scheduling algorithm + binding).",
+                    MetricType::Histogram,
+                )?;
+                let ln = self.scheduling_attempt_duration_seconds.label_names();
+                for (vals, hist) in self.scheduling_attempt_duration_seconds.iter() {
+                    if !hist.is_empty() {
+                        let snap = hist.snapshot();
+                        let labels = [(ln[0], vals[0].as_ref()), (ln[1], vals[1].as_ref())];
+                        w.write_histogram_sample(
+                            names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
+                            &labels,
+                            &SCHEDULER_DURATION_BUCKETS,
+                            &snap,
+                        )?;
+                    }
                 }
             }
         }
 
-        let any_attempts = self
-            .schedule_attempts_total
-            .iter()
-            .any(|(_, c)| c.get() > 0);
-        if any_attempts {
+        if !self.schedule_attempts_total.is_empty() {
             w.write_header(
                 names::SCHEDULER_SCHEDULE_ATTEMPTS_TOTAL,
-                "Number of attempts to schedule pods, by the result.",
+                "Number of attempts to schedule pods, by the result and profile.",
                 MetricType::Counter,
             )?;
-            for (result, counter) in self.schedule_attempts_total.iter() {
-                let v = counter.get();
-                if v > 0 {
-                    w.write_counter_sample(
-                        names::SCHEDULER_SCHEDULE_ATTEMPTS_TOTAL,
-                        &[("result", result.as_str())],
-                        v,
-                    )?;
-                }
+            let ln = self.schedule_attempts_total.label_names();
+            for (vals, counter) in self.schedule_attempts_total.iter() {
+                let labels = [(ln[0], vals[0].as_ref()), (ln[1], vals[1].as_ref())];
+                w.write_counter_sample(
+                    names::SCHEDULER_SCHEDULE_ATTEMPTS_TOTAL,
+                    &labels,
+                    counter.get(),
+                )?;
             }
         }
 
@@ -1222,9 +1594,9 @@ pub struct WorkqueueMetrics {
     /// `workqueue_retries_total{name}`.
     pub retries_total: LabeledTable<Counter, 1>,
     /// `workqueue_queue_duration_seconds{name}`.
-    pub queue_duration_seconds: LabeledTable<Histogram<15>, 1>,
+    pub queue_duration_seconds: LabeledTable<Histogram64<15>, 1>,
     /// `workqueue_work_duration_seconds{name}`.
-    pub work_duration_seconds: LabeledTable<Histogram<15>, 1>,
+    pub work_duration_seconds: LabeledTable<Histogram64<15>, 1>,
 }
 
 impl Default for WorkqueueMetrics {
@@ -1234,9 +1606,9 @@ impl Default for WorkqueueMetrics {
 }
 
 impl WorkqueueMetrics {
-    /// Creates a new bounded workqueue metrics group.
+    /// Creates a new bounded workqueue metrics group (allocates 0 heap bytes upfront).
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             depth: LabeledTable::new(["name"], DEFAULT_WORKQUEUE_SERIES),
             adds_total: LabeledTable::new(["name"], DEFAULT_WORKQUEUE_SERIES),
@@ -1254,10 +1626,10 @@ impl WorkqueueMetrics {
         let retries = self.retries_total.register([name], Counter::new)?;
         let queue_duration = self
             .queue_duration_seconds
-            .register([name], Histogram::new)?;
+            .register([name], Histogram64::new)?;
         let work_duration = self
             .work_duration_seconds
-            .register([name], Histogram::new)?;
+            .register([name], Histogram64::new)?;
         Some(WorkqueueHandle {
             depth,
             adds,
@@ -1413,14 +1785,14 @@ impl WorkqueueMetrics {
 /// Canonical kubelet Prometheus metrics (`kubelet_*`).
 #[derive(Debug)]
 pub struct KubeletMetrics {
-    /// `kubelet_pleg_relist_duration_seconds` (inline 72-byte histogram).
-    pub pleg_relist_duration_seconds: Histogram<15>,
+    /// `kubelet_pleg_relist_duration_seconds` (inline 64-bit histogram, `DefBuckets`).
+    pub pleg_relist_duration_seconds: Histogram64<11>,
     /// `kubelet_running_pods`.
     pub running_pods: Gauge,
     /// `kubelet_running_containers{container_state}`.
     pub running_containers: EnumGaugeTable<ContainerState, 4>,
-    /// `kubelet_pod_start_duration_seconds` (inline 72-byte histogram).
-    pub pod_start_duration_seconds: Histogram<15>,
+    /// `kubelet_pod_start_duration_seconds` (inline 64-bit histogram, `0.5..3600`).
+    pub pod_start_duration_seconds: Histogram64<25>,
     /// `kubelet_runtime_operations_total{operation_type}`.
     pub runtime_operations_total: LabeledTable<Counter, 1>,
     /// `kubelet_runtime_operations_errors_total{operation_type}`.
@@ -1434,14 +1806,14 @@ impl Default for KubeletMetrics {
 }
 
 impl KubeletMetrics {
-    /// Creates a new kubelet metrics group.
+    /// Creates a new kubelet metrics group (allocates 0 heap bytes upfront).
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            pleg_relist_duration_seconds: Histogram::new(),
+            pleg_relist_duration_seconds: Histogram64::new(),
             running_pods: Gauge::new(),
             running_containers: EnumGaugeTable::new(),
-            pod_start_duration_seconds: Histogram::new(),
+            pod_start_duration_seconds: Histogram64::new(),
             runtime_operations_total: LabeledTable::new(
                 ["operation_type"],
                 DEFAULT_RUNTIME_OP_SERIES,
@@ -1453,18 +1825,18 @@ impl KubeletMetrics {
         }
     }
 
-    /// Observes a PLEG relist duration (inline histogram, 0 allocations even on 1st call).
+    /// Observes a PLEG relist duration (inline `Histogram64`, 0 allocations even on 1st call).
     #[inline]
     pub fn observe_pleg_relist(&self, duration: Duration) {
         self.pleg_relist_duration_seconds
-            .observe_duration(&KUBELET_DURATION_BUCKETS, duration);
+            .observe_duration(&KUBELET_PLEG_RELIST_BUCKETS, duration);
     }
 
-    /// Observes a pod startup duration (inline histogram, 0 allocations even on 1st call).
+    /// Observes a pod startup duration (inline `Histogram64`, 0 allocations even on 1st call).
     #[inline]
     pub fn observe_pod_start(&self, duration: Duration) {
         self.pod_start_duration_seconds
-            .observe_duration(&KUBELET_DURATION_BUCKETS, duration);
+            .observe_duration(&KUBELET_POD_START_BUCKETS, duration);
     }
 
     /// Increments `kubelet_runtime_operations_total{operation_type=...}`.
@@ -1505,7 +1877,7 @@ impl KubeletMetrics {
             w.write_histogram_sample(
                 names::KUBELET_PLEG_RELIST_DURATION_SECONDS,
                 &[],
-                &KUBELET_DURATION_BUCKETS,
+                &KUBELET_PLEG_RELIST_BUCKETS,
                 &snap,
             )?;
         }
@@ -1540,7 +1912,7 @@ impl KubeletMetrics {
             w.write_histogram_sample(
                 names::KUBELET_POD_START_DURATION_SECONDS,
                 &[],
-                &KUBELET_DURATION_BUCKETS,
+                &KUBELET_POD_START_BUCKETS,
                 &snap,
             )?;
         }
@@ -1582,10 +1954,10 @@ impl KubeletMetrics {
 /// Canonical service proxy Prometheus metrics (`kubeproxy_*`).
 #[derive(Debug)]
 pub struct ProxyMetrics {
-    /// `kubeproxy_sync_proxy_rules_duration_seconds`.
-    pub sync_proxy_rules_duration_seconds: Histogram<15>,
-    /// `kubeproxy_network_programming_duration_seconds`.
-    pub network_programming_duration_seconds: Histogram<15>,
+    /// `kubeproxy_sync_proxy_rules_duration_seconds` (`0.001..16.384`).
+    pub sync_proxy_rules_duration_seconds: Histogram64<15>,
+    /// `kubeproxy_network_programming_duration_seconds` (`0.001..16.384`).
+    pub network_programming_duration_seconds: Histogram64<15>,
 }
 
 impl Default for ProxyMetrics {
@@ -1599,8 +1971,8 @@ impl ProxyMetrics {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            sync_proxy_rules_duration_seconds: Histogram::new(),
-            network_programming_duration_seconds: Histogram::new(),
+            sync_proxy_rules_duration_seconds: Histogram64::new(),
+            network_programming_duration_seconds: Histogram64::new(),
         }
     }
 
@@ -1608,14 +1980,14 @@ impl ProxyMetrics {
     #[inline]
     pub fn observe_sync_rules(&self, duration: Duration) {
         self.sync_proxy_rules_duration_seconds
-            .observe_duration(&KUBELET_DURATION_BUCKETS, duration);
+            .observe_duration(&PROXY_DURATION_BUCKETS, duration);
     }
 
     /// Observes end-to-end network programming duration.
     #[inline]
     pub fn observe_network_programming(&self, duration: Duration) {
         self.network_programming_duration_seconds
-            .observe_duration(&KUBELET_DURATION_BUCKETS, duration);
+            .observe_duration(&PROXY_DURATION_BUCKETS, duration);
     }
 
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
@@ -1629,7 +2001,7 @@ impl ProxyMetrics {
             w.write_histogram_sample(
                 names::KUBEPROXY_SYNC_PROXY_RULES_DURATION_SECONDS,
                 &[],
-                &KUBELET_DURATION_BUCKETS,
+                &PROXY_DURATION_BUCKETS,
                 &snap,
             )?;
         }
@@ -1643,7 +2015,7 @@ impl ProxyMetrics {
             w.write_histogram_sample(
                 names::KUBEPROXY_NETWORK_PROGRAMMING_DURATION_SECONDS,
                 &[],
-                &KUBELET_DURATION_BUCKETS,
+                &PROXY_DURATION_BUCKETS,
                 &snap,
             )?;
         }
@@ -1805,6 +2177,9 @@ impl MetricsRegistry {
         if let Some(e) = self.etcd.get() {
             total += e.dropped_count();
         }
+        if let Some(s) = self.scheduler.get() {
+            total += s.dropped_count();
+        }
         if let Some(w) = self.workqueue.get() {
             total += w.dropped_count();
         }
@@ -1851,5 +2226,72 @@ impl MetricsRegistry {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_spec_matches_f64<const N: usize>(spec: &BucketSpec<N>) {
+        for i in 0..N {
+            let parsed: f64 = spec.le_labels[i]
+                .parse()
+                .expect("le label must parse as f64");
+            let expected_ns = (parsed * 1_000_000_000.0).round() as u64;
+            assert_eq!(
+                spec.bounds[i], expected_ns,
+                "bucket[{i}] label {} != bound {} ns",
+                spec.le_labels[i], spec.bounds[i]
+            );
+            if i > 0 {
+                assert!(spec.bounds[i] > spec.bounds[i - 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn all_canonical_bucket_specs_match_le_labels_and_lengths() {
+        assert_eq!(APISERVER_DURATION_BUCKETS.bounds.len(), 23);
+        assert_eq!(ETCD_DURATION_BUCKETS.bounds.len(), 23);
+        assert_eq!(SCHEDULER_DURATION_BUCKETS.bounds.len(), 15);
+        assert_eq!(PROMETHEUS_DEF_BUCKETS.bounds.len(), 11);
+        assert_eq!(KUBELET_PLEG_RELIST_BUCKETS.bounds.len(), 11);
+        assert_eq!(KUBELET_POD_START_BUCKETS.bounds.len(), 25);
+        assert_eq!(PROXY_DURATION_BUCKETS.bounds.len(), 15);
+        assert_eq!(WORKQUEUE_DURATION_BUCKETS.bounds.len(), 15);
+
+        assert_spec_matches_f64(&APISERVER_DURATION_BUCKETS);
+        assert_spec_matches_f64(&ETCD_DURATION_BUCKETS);
+        assert_spec_matches_f64(&SCHEDULER_DURATION_BUCKETS);
+        assert_spec_matches_f64(&PROMETHEUS_DEF_BUCKETS);
+        assert_spec_matches_f64(&KUBELET_PLEG_RELIST_BUCKETS);
+        assert_spec_matches_f64(&KUBELET_POD_START_BUCKETS);
+        assert_spec_matches_f64(&PROXY_DURATION_BUCKETS);
+        assert_spec_matches_f64(&WORKQUEUE_DURATION_BUCKETS);
+    }
+
+    #[test]
+    fn http_code_never_collapses_unknown_codes_to_other() {
+        let mut buf = [0u8; 5];
+        for (raw, expected) in [
+            (0u16, "0"),
+            (200, "200"),
+            (202, "202"),
+            (301, "301"),
+            (405, "405"),
+            (418, "418"),
+            (502, "502"),
+            (507, "507"),
+            (599, "599"),
+        ] {
+            let code = HttpCode::from_u16(raw);
+            assert_eq!(code.as_u16(), raw);
+            assert_eq!(code.format_into(&mut buf), expected);
+            assert_eq!(code.to_string(), expected);
+            assert_ne!(code.format_into(&mut buf), "other");
+        }
+        assert_eq!(HttpCode::Ok, HttpCode::Code(200));
+        assert_eq!(ApiVerb::Apply.as_str(), "APPLY");
     }
 }

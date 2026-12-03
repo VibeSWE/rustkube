@@ -1,0 +1,339 @@
+//! Checked-in `#[global_allocator]` (`CountingAlloc`) gate proving **0 heap allocations**
+//! across:
+//! 1. Constructing empty subsystems and [`LabeledTable`]s (sparse on-first-access allocation).
+//! 2. Hot-path primitive and pre-registered Kubernetes counter/histogram observations.
+//! 3. Full Prometheus 0.0.4 and OpenMetrics 1.0.0 `/metrics` scrapes across slice, `io::Write`,
+//!    and `fmt::Write` sinks.
+//! 4. Extreme `f64` formatting (`1e100`, `1e-100`, `f64::MAX`, `f64::MIN_POSITIVE`, `-0.0`,
+//!    `NaN`, `+Inf`, `-Inf`).
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::hint::black_box;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use rk_metrics::{
+    APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, ApiserverMetrics, Counter,
+    DEFAULT_SCHEDULER_PROFILE, EtcdMetrics, EtcdOp, FastHistogram, FloatGauge, Format, Gauge,
+    Histogram, Histogram64, HttpCode, KubeletMetrics, LabeledTable, MetricType, MetricsEncoder,
+    MetricsRegistry, ProxyMetrics, RequestKind, RequestScope, ScheduleResult, SchedulerMetrics,
+    ShardedCounter, SparseHistogram, Subsystem, WorkqueueMetrics,
+};
+
+struct CountingAlloc;
+
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let calls_before = ALLOC_CALLS.load(Ordering::SeqCst);
+    let bytes_before = ALLOC_BYTES.load(Ordering::SeqCst);
+    let result = f();
+    let calls_after = ALLOC_CALLS.load(Ordering::SeqCst);
+    let bytes_after = ALLOC_BYTES.load(Ordering::SeqCst);
+    (
+        result,
+        calls_after.saturating_sub(calls_before),
+        bytes_after.saturating_sub(bytes_before),
+    )
+}
+
+fn assert_zero_allocs<R>(phase: &str, f: impl FnOnce() -> R) -> R {
+    let (res, calls, bytes) = measure_allocs(f);
+    assert_eq!(
+        calls, 0,
+        "expected 0 heap allocations during `{phase}`, observed {calls} call(s) / {bytes} byte(s)"
+    );
+    assert_eq!(
+        bytes, 0,
+        "expected 0 allocated bytes during `{phase}`, observed {bytes} byte(s)"
+    );
+    res
+}
+
+/// Single test entrypoint so libtest never runs sibling tests concurrently on other
+/// threads while global allocation deltas are being measured.
+#[test]
+fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
+    // 0. Sanity-check that CountingAlloc genuinely counts heap allocations.
+    let (_boxed, sanity_calls, sanity_bytes) = measure_allocs(|| black_box(Box::new([42u8; 64])));
+    assert!(sanity_calls >= 1 && sanity_bytes >= 64);
+
+    // 1. Sparse construction: empty subsystems and LabeledTable allocate 0 heap bytes upfront.
+    assert_zero_allocs("empty subsystem and LabeledTable construction", || {
+        let a = ApiserverMetrics::new();
+        let e = EtcdMetrics::new();
+        let s = SchedulerMetrics::new();
+        let w = WorkqueueMetrics::new();
+        let k = KubeletMetrics::new();
+        let p = ProxyMetrics::new();
+        let t: LabeledTable<Histogram64<23>, 8> =
+            LabeledTable::new(["a", "b", "c", "d", "e", "f", "g", "h"], 256);
+        black_box((a, e, s, w, k, p, t));
+    });
+
+    // 2. Registering 1 apiserver duration series must stay tiny (slot pointers + 1 boxed entry,
+    //    nowhere near 256 inline 23-bucket histograms > 50 KiB).
+    let sparse_api = ApiserverMetrics::new();
+    let (first_id, _first_calls, first_bytes) = measure_allocs(|| {
+        sparse_api
+            .register_request_duration(ApiRequestLabels::new(
+                ApiVerb::Get,
+                "",
+                "v1",
+                "pods",
+                RequestScope::Resource,
+            ))
+            .expect("first series")
+    });
+    assert!(
+        first_bytes < 16 * 1024,
+        "sparse first registration allocated too much memory upfront: {first_bytes} bytes"
+    );
+    assert_zero_allocs("observing pre-registered sparse histogram", || {
+        sparse_api.observe_request_duration_by_id(first_id, Duration::from_millis(4));
+    });
+
+    // 3. Prepare populated registry, pre-registered handles, and reusable scrape buffers.
+    let reg = MetricsRegistry::new();
+    let pod_get = ApiRequestLabels::new(ApiVerb::Get, "", "v1", "pods", RequestScope::Resource);
+    let deploy_apply = ApiRequestLabels::new(
+        ApiVerb::Apply,
+        "apps",
+        "v1",
+        "deployments",
+        RequestScope::Resource,
+    )
+    .with_dry_run("All");
+
+    let req_id = reg
+        .apiserver()
+        .register_request_counter(pod_get, HttpCode::Ok)
+        .expect("req_id");
+    let dur_id = reg
+        .apiserver()
+        .register_request_duration(pod_get)
+        .expect("dur_id");
+    reg.apiserver().record_request(
+        deploy_apply,
+        HttpCode::from_u16(202),
+        Duration::from_millis(8),
+    );
+    reg.apiserver().inc_watch_event("pods");
+    let _ = reg
+        .apiserver()
+        .registered_watchers
+        .get_or_register(["pods"], Gauge::new);
+
+    let etcd_id = reg
+        .etcd()
+        .register_request_duration(EtcdOp::Txn, "", "pods")
+        .expect("etcd_id");
+    reg.etcd().set_object_count("pods", 42);
+    reg.etcd().set_db_size_bytes(8 * 1024 * 1024);
+
+    let sched_cnt_id = reg
+        .scheduler()
+        .register_attempt_counter(ScheduleResult::Scheduled, DEFAULT_SCHEDULER_PROFILE)
+        .expect("sched_cnt_id");
+    let sched_dur_id = reg
+        .scheduler()
+        .register_attempt_duration(ScheduleResult::Scheduled, DEFAULT_SCHEDULER_PROFILE)
+        .expect("sched_dur_id");
+
+    let wq = reg
+        .workqueue()
+        .register_queue("deployment")
+        .expect("wq handle");
+    reg.kubelet().observe_pleg_relist(Duration::from_millis(2));
+    reg.kubelet().observe_pod_start(Duration::from_secs(2));
+    reg.kubelet().inc_runtime_operation("run_pod_sandbox");
+    reg.proxy().observe_sync_rules(Duration::from_millis(3));
+    reg.rustkube()
+        .set_memory_bytes(Subsystem::Apiserver, 10 * 1024 * 1024);
+
+    // Standalone primitives (warm up SparseHistogram once before the zero-alloc gate).
+    let counter = Counter::new();
+    let sharded = ShardedCounter::<4>::new();
+    let gauge = Gauge::new();
+    let float_gauge = FloatGauge::new();
+    let hist32 = Histogram::<23>::new();
+    let hist64 = Histogram64::<23>::new();
+    let fast_hist = FastHistogram::<23>::new();
+    let sparse_hist = SparseHistogram::<23>::new();
+    sparse_hist.observe_duration(&APISERVER_DURATION_BUCKETS, Duration::from_millis(1));
+
+    // Full small table to prove dropped observations on a full table allocate 0 bytes.
+    let full_table: LabeledTable<Counter, 1> = LabeledTable::new(["k"], 2);
+    let _ = full_table.register_static(["a"], Counter::new);
+    let _ = full_table.register_static(["b"], Counter::new);
+
+    // 4. Hot-path primitive & pre-registered K8s observations: strictly 0 heap allocations.
+    assert_zero_allocs("hot-path counter and histogram observations", || {
+        for i in 1..=1_000u64 {
+            let d = Duration::from_micros(i * 15);
+            counter.inc();
+            counter.inc_by(2);
+            sharded.inc(i as usize);
+            gauge.set(i as i64);
+            {
+                let _g = gauge.track_inflight();
+            }
+            float_gauge.set(i as f64 * 0.25);
+            hist32.observe_duration(&APISERVER_DURATION_BUCKETS, d);
+            hist32.observe_secs(&APISERVER_DURATION_BUCKETS, 0.029);
+            hist64.observe_duration(&APISERVER_DURATION_BUCKETS, d);
+            hist64.observe_secs(&APISERVER_DURATION_BUCKETS, 1e15);
+            fast_hist.observe_duration(&APISERVER_DURATION_BUCKETS, d);
+            sparse_hist.observe_duration(&APISERVER_DURATION_BUCKETS, d);
+
+            reg.apiserver().inc_request_by_id(req_id);
+            reg.apiserver().observe_request_duration_by_id(dur_id, d);
+            reg.apiserver()
+                .record_request(deploy_apply, HttpCode::from_u16(202), d);
+            let _ig = reg.apiserver().track_inflight(RequestKind::ReadOnly);
+
+            reg.etcd().observe_request_by_id(etcd_id, d);
+            reg.etcd().observe_request(EtcdOp::Txn, "", "pods", d);
+            reg.etcd().set_object_count("pods", 42);
+            reg.etcd().set_db_size_bytes(8 * 1024 * 1024);
+
+            reg.scheduler().inc_attempt_by_id(sched_cnt_id);
+            reg.scheduler()
+                .observe_attempt_duration_by_id(sched_dur_id, d);
+            reg.scheduler().observe_attempt(
+                ScheduleResult::Scheduled,
+                DEFAULT_SCHEDULER_PROFILE,
+                d,
+            );
+
+            reg.workqueue().set_depth(wq, 5);
+            reg.workqueue().inc_adds(wq);
+            reg.workqueue().inc_retries(wq);
+            reg.workqueue().observe_queue_duration(wq, d);
+            reg.workqueue().observe_work_duration(wq, d);
+
+            reg.kubelet().observe_pleg_relist(d);
+            reg.kubelet().observe_pod_start(d);
+            reg.proxy().observe_sync_rules(d);
+            reg.proxy().observe_network_programming(d);
+
+            // Full-table drop must also perform 0 allocations.
+            assert!(
+                full_table
+                    .get_or_register(["overflow"], Counter::new)
+                    .is_none()
+            );
+        }
+    });
+
+    // 5. Prometheus 0.0.4 AND OpenMetrics 1.0.0 `/metrics` scrapes: strictly 0 heap allocations.
+    let mut prom_enc = MetricsEncoder::new().with_format(Format::PrometheusText004);
+    let mut om_enc = MetricsEncoder::new().with_format(Format::OpenMetrics100);
+    let mut slice_buf = vec![0u8; 64 * 1024];
+    let mut io_buf = Vec::with_capacity(64 * 1024);
+    let mut fmt_buf = String::with_capacity(64 * 1024);
+
+    assert_zero_allocs("Prometheus 0.0.4 scrapes (slice, io, fmt, string)", || {
+        for _ in 0..20 {
+            let n_slice = prom_enc
+                .encode_to_slice(&reg, &mut slice_buf)
+                .expect("prom slice");
+            assert!(n_slice > 0);
+
+            io_buf.clear();
+            let n_io = prom_enc.encode_to_io(&reg, &mut io_buf).expect("prom io");
+            assert_eq!(n_io, n_slice);
+
+            fmt_buf.clear();
+            let n_fmt = prom_enc
+                .encode_to_fmt(&reg, &mut fmt_buf)
+                .expect("prom fmt");
+            assert_eq!(n_fmt, n_slice);
+
+            let s = prom_enc.encode_to_string(&reg, &mut fmt_buf);
+            assert_eq!(s.len(), n_slice);
+        }
+    });
+
+    assert_zero_allocs("OpenMetrics 1.0.0 scrapes (slice, io, fmt, string)", || {
+        for _ in 0..20 {
+            let n_slice = om_enc
+                .encode_to_slice(&reg, &mut slice_buf)
+                .expect("om slice");
+            assert!(n_slice > 0);
+
+            io_buf.clear();
+            let n_io = om_enc.encode_to_io(&reg, &mut io_buf).expect("om io");
+            assert_eq!(n_io, n_slice);
+
+            fmt_buf.clear();
+            let n_fmt = om_enc.encode_to_fmt(&reg, &mut fmt_buf).expect("om fmt");
+            assert_eq!(n_fmt, n_slice);
+
+            let s = om_enc.encode_to_string(&reg, &mut fmt_buf);
+            assert_eq!(s.len(), n_slice);
+            assert!(s.ends_with("# EOF\n"));
+        }
+    });
+
+    // 6. Extreme float encoding (scientific-notation fallback) must also allocate 0 bytes.
+    assert_zero_allocs("extreme float formatting", || {
+        fmt_buf.clear();
+        let n = om_enc
+            .encode_custom_to_fmt(&mut fmt_buf, |w| {
+                w.write_header(
+                    "extreme_f64",
+                    "Extreme \"quoted\" floats",
+                    MetricType::Gauge,
+                )?;
+                for (k, v) in [
+                    ("e100", 1e100),
+                    ("e_neg100", 1e-100),
+                    ("max", f64::MAX),
+                    ("min_pos", f64::MIN_POSITIVE),
+                    ("neg_zero", -0.0),
+                    ("nan", f64::NAN),
+                    ("pos_inf", f64::INFINITY),
+                    ("neg_inf", f64::NEG_INFINITY),
+                ] {
+                    w.write_float_gauge_sample("extreme_f64", &[("k", k)], v)?;
+                }
+                Ok(())
+            })
+            .expect("extreme float encode");
+        assert!(n > 0);
+    });
+}

@@ -3,9 +3,10 @@
 //! * **Fixed-domain enum tables** ([`EnumCounterTable`], [`EnumGaugeTable`],
 //!   [`EnumHistogramTable`]): zero locks, zero hashing, zero heap allocations, immune
 //!   to cardinality bombs.
-//! * **Bounded open-domain tables** ([`LabeledTable`]): lock-free read/scrape and
-//!   O(1) [`SeriesId`]-indexed hot paths with a hard series cap so arbitrary resource
-//!   or queue names can never OOM the control plane.
+//! * **Bounded open-domain tables** ([`LabeledTable`]): lazy slot table + boxed entries
+//!   so unused tables allocate 0 heap bytes upfront, lock-free O(1) [`SeriesId`]-indexed
+//!   hot paths, single-pass lock-free full-table drop without triple scanning, and a hard
+//!   series cap so arbitrary resource or queue names can never OOM the control plane.
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -15,8 +16,8 @@ use std::time::Duration;
 
 use crate::primitives::{BucketSpec, Counter, Gauge, SparseHistogram};
 
-/// A finite, compile-time-bounded Prometheus label domain (e.g., HTTP verb, status code,
-/// scheduling result).
+/// A finite, compile-time-bounded Prometheus label domain (e.g., HTTP verb, scheduling
+/// result, container state).
 pub trait LabelEnum: Copy + Eq + 'static {
     /// Total number of variants in this label domain.
     const COUNT: usize;
@@ -203,23 +204,31 @@ struct LabeledEntry<T, const K: usize> {
     metric: T,
 }
 
+type SlotSlice<T, const K: usize> = Box<[OnceLock<Box<LabeledEntry<T, K>>>]>;
+
 /// Fixed-capacity, append-only open-domain labeled metric table.
 ///
+/// * **Zero upfront heap allocation**: [`Self::new`] is `const fn` and allocates 0 heap
+///   bytes until the first series is registered. Each slot holds only an
+///   `OnceLock<Box<LabeledEntry<T, K>>>` (16 bytes on 64-bit targets), so large metric
+///   values such as `Histogram64<23>` are only allocated when a series is actually
+///   registered.
 /// * **Registration** (cold path: first observation of a new label tuple, CRD install,
 ///   or workqueue creation) takes a short internal `Mutex` to deduplicate labels and
-///   assign the next slot in `0..capacity`.
+///   assign the next slot in `0..capacity`, scanning only newly added tail slots.
 /// * **Hot-path lookup by [`SeriesId`]** (`get_by_id`) is a direct bounds-checked load
 ///   from an immutable slice — **0 locks, 0 hashing, 0 heap allocations**.
 /// * **Hot-path lookup by label values** (`get_by_labels`) scans `0..len` lock-free
 ///   with **0 locks and 0 heap allocations**.
+/// * **Single-pass full-table drop**: once `len == capacity`, unknown label tuples return
+///   `None` and increment [`Self::dropped_count`] immediately after the single lock-free
+///   scan (0 locks, 0 redundant scans).
 /// * **Scrape** (`iter`) scans `0..len` lock-free with **0 locks and 0 heap allocations**.
-/// * **Cardinality protection**: once `capacity` series are registered, further unknown
-///   label sets return `None` and increment [`Self::dropped_count`] instead of growing
-///   memory unboundedly.
 #[derive(Debug)]
 pub struct LabeledTable<T, const K: usize> {
     label_names: [&'static str; K],
-    slots: Box<[OnceLock<LabeledEntry<T, K>>]>,
+    capacity: usize,
+    slots: OnceLock<SlotSlice<T, K>>,
     len: AtomicUsize,
     reg_lock: Mutex<()>,
     dropped: Counter,
@@ -227,14 +236,13 @@ pub struct LabeledTable<T, const K: usize> {
 
 impl<T, const K: usize> LabeledTable<T, K> {
     /// Creates a new bounded labeled table with the given `label_names` and maximum
-    /// `capacity` distinct series.
+    /// `capacity` distinct series. Allocates 0 heap bytes until first registration.
     #[must_use]
-    pub fn new(label_names: [&'static str; K], capacity: usize) -> Self {
-        let mut slots = Vec::with_capacity(capacity);
-        slots.resize_with(capacity, OnceLock::new);
+    pub const fn new(label_names: [&'static str; K], capacity: usize) -> Self {
         Self {
             label_names,
-            slots: slots.into_boxed_slice(),
+            capacity,
+            slots: OnceLock::new(),
             len: AtomicUsize::new(0),
             reg_lock: Mutex::new(()),
             dropped: Counter::new(),
@@ -265,8 +273,8 @@ impl<T, const K: usize> LabeledTable<T, K> {
     /// Returns the maximum series capacity of this table.
     #[inline]
     #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.slots.len()
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Returns the number of registration attempts dropped because the table was full.
@@ -280,10 +288,8 @@ impl<T, const K: usize> LabeledTable<T, K> {
     #[inline]
     #[must_use]
     pub fn get_by_id(&self, id: SeriesId) -> Option<&T> {
-        self.slots
-            .get(id.0)
-            .and_then(OnceLock::get)
-            .map(|e| &e.metric)
+        let slots = self.slots.get()?;
+        slots.get(id.0).and_then(OnceLock::get).map(|e| &e.metric)
     }
 
     /// Lock-free, zero-allocation metric lookup by label values.
@@ -291,11 +297,15 @@ impl<T, const K: usize> LabeledTable<T, K> {
     #[must_use]
     pub fn get_by_labels(&self, values: [&str; K]) -> Option<&T> {
         let n = self.len.load(Ordering::Acquire);
-        for slot in &self.slots[..n] {
-            if let Some(entry) = slot.get()
-                && labels_eq(&entry.values, &values)
-            {
-                return Some(&entry.metric);
+        if n == 0 {
+            return None;
+        }
+        let slots = self.slots.get()?;
+        for slot in &slots[..n] {
+            if let Some(entry) = slot.get() {
+                if labels_eq(&entry.values, &values) {
+                    return Some(&entry.metric);
+                }
             }
         }
         None
@@ -304,30 +314,21 @@ impl<T, const K: usize> LabeledTable<T, K> {
     /// Registers a label tuple with owned/borrowed strings, deduplicating against
     /// existing entries. Returns `None` if capacity is exhausted.
     pub fn register(&self, values: [&str; K], init: impl FnOnce() -> T) -> Option<SeriesId> {
-        if let Some(id) = self.find_id_lock_free(&values) {
+        let (found, scanned) = self.scan_lock_free(&values);
+        if let Some(id) = found {
             return Some(id);
         }
-        let _guard = self.reg_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let n = self.len.load(Ordering::Acquire);
-        for (idx, slot) in self.slots[..n].iter().enumerate() {
-            if let Some(entry) = slot.get()
-                && labels_eq(&entry.values, &values)
-            {
-                return Some(SeriesId(idx));
-            }
-        }
-        if n >= self.slots.len() {
+        if scanned >= self.capacity {
             self.dropped.inc();
             return None;
         }
-        let owned_values = core::array::from_fn(|i| Cow::Owned(values[i].to_owned()));
-        let entry = LabeledEntry {
-            values: owned_values,
-            metric: init(),
-        };
-        let _ = self.slots[n].set(entry);
-        self.len.store(n + 1, Ordering::Release);
-        Some(SeriesId(n))
+        self.register_slow(scanned, &values, || {
+            let owned_values = core::array::from_fn(|i| Cow::Owned(values[i].to_owned()));
+            Box::new(LabeledEntry {
+                values: owned_values,
+                metric: init(),
+            })
+        })
     }
 
     /// Registers a label tuple using `&'static str` values without allocating label strings.
@@ -336,42 +337,53 @@ impl<T, const K: usize> LabeledTable<T, K> {
         values: [&'static str; K],
         init: impl FnOnce() -> T,
     ) -> Option<SeriesId> {
-        if let Some(id) = self.find_id_lock_free(&values) {
+        let (found, scanned) = self.scan_lock_free(&values);
+        if let Some(id) = found {
             return Some(id);
         }
-        let _guard = self.reg_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let n = self.len.load(Ordering::Acquire);
-        for (idx, slot) in self.slots[..n].iter().enumerate() {
-            if let Some(entry) = slot.get()
-                && labels_eq(&entry.values, &values)
-            {
-                return Some(SeriesId(idx));
-            }
-        }
-        if n >= self.slots.len() {
+        if scanned >= self.capacity {
             self.dropped.inc();
             return None;
         }
-        let borrowed_values = core::array::from_fn(|i| Cow::Borrowed(values[i]));
-        let entry = LabeledEntry {
-            values: borrowed_values,
-            metric: init(),
-        };
-        let _ = self.slots[n].set(entry);
-        self.len.store(n + 1, Ordering::Release);
-        Some(SeriesId(n))
+        self.register_slow(scanned, &values, || {
+            let borrowed_values = core::array::from_fn(|i| Cow::Borrowed(values[i]));
+            Box::new(LabeledEntry {
+                values: borrowed_values,
+                metric: init(),
+            })
+        })
     }
 
     /// Returns the metric for `values`, registering it on first observation.
     ///
     /// After the first observation of a label tuple, subsequent calls take the
-    /// lock-free, zero-allocation fast path.
+    /// lock-free, zero-allocation fast path. When the table is full, unknown label
+    /// tuples are dropped after a single lock-free scan (never triple-scanned).
     #[inline]
     pub fn get_or_register(&self, values: [&str; K], init: impl FnOnce() -> T) -> Option<&T> {
-        if let Some(metric) = self.get_by_labels(values) {
-            return Some(metric);
+        let n = self.len.load(Ordering::Acquire);
+        if n > 0 {
+            if let Some(slots) = self.slots.get() {
+                for slot in &slots[..n] {
+                    if let Some(entry) = slot.get() {
+                        if labels_eq(&entry.values, &values) {
+                            return Some(&entry.metric);
+                        }
+                    }
+                }
+            }
         }
-        let id = self.register(values, init)?;
+        if n >= self.capacity {
+            self.dropped.inc();
+            return None;
+        }
+        let id = self.register_slow(n, &values, || {
+            let owned_values = core::array::from_fn(|i| Cow::Owned(values[i].to_owned()));
+            Box::new(LabeledEntry {
+                values: owned_values,
+                metric: init(),
+            })
+        })?;
         self.get_by_id(id)
     }
 
@@ -379,23 +391,70 @@ impl<T, const K: usize> LabeledTable<T, K> {
     /// entries for `/metrics` scraping.
     pub fn iter(&self) -> impl Iterator<Item = (&[Cow<'static, str>; K], &T)> {
         let n = self.len.load(Ordering::Acquire);
-        self.slots[..n]
+        let slice: &[OnceLock<Box<LabeledEntry<T, K>>>] = if n == 0 {
+            &[]
+        } else {
+            match self.slots.get() {
+                Some(slots) => &slots[..n],
+                None => &[],
+            }
+        };
+        slice
             .iter()
             .filter_map(OnceLock::get)
             .map(|e| (&e.values, &e.metric))
     }
 
     #[inline]
-    fn find_id_lock_free(&self, values: &[&str; K]) -> Option<SeriesId> {
+    fn scan_lock_free(&self, values: &[&str; K]) -> (Option<SeriesId>, usize) {
         let n = self.len.load(Ordering::Acquire);
-        for (idx, slot) in self.slots[..n].iter().enumerate() {
-            if let Some(entry) = slot.get()
-                && labels_eq(&entry.values, values)
-            {
-                return Some(SeriesId(idx));
+        if n == 0 {
+            return (None, 0);
+        }
+        if let Some(slots) = self.slots.get() {
+            for (idx, slot) in slots[..n].iter().enumerate() {
+                if let Some(entry) = slot.get() {
+                    if labels_eq(&entry.values, values) {
+                        return (Some(SeriesId(idx)), n);
+                    }
+                }
             }
         }
-        None
+        (None, n)
+    }
+
+    #[cold]
+    fn register_slow(
+        &self,
+        scanned: usize,
+        values: &[&str; K],
+        make_entry: impl FnOnce() -> Box<LabeledEntry<T, K>>,
+    ) -> Option<SeriesId> {
+        let _guard = self.reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_n = self.len.load(Ordering::Acquire);
+        if cur_n > scanned {
+            if let Some(slots) = self.slots.get() {
+                for (offset, slot) in slots[scanned..cur_n].iter().enumerate() {
+                    if let Some(entry) = slot.get() {
+                        if labels_eq(&entry.values, values) {
+                            return Some(SeriesId(scanned + offset));
+                        }
+                    }
+                }
+            }
+        }
+        if cur_n >= self.capacity {
+            self.dropped.inc();
+            return None;
+        }
+        let slots = self.slots.get_or_init(|| {
+            let mut v = Vec::with_capacity(self.capacity);
+            v.resize_with(self.capacity, OnceLock::new);
+            v.into_boxed_slice()
+        });
+        let _ = slots[cur_n].set(make_entry());
+        self.len.store(cur_n + 1, Ordering::Release);
+        Some(SeriesId(cur_n))
     }
 }
 

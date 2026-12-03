@@ -9,5 +9,18 @@ publish.workspace = true
 
 [dependencies]
 
-[lints]
-workspace = true
+# Mirror workspace lints with `unsafe_code = "deny"` at package level so `src/lib.rs`
+# strictly enforces `#![forbid(unsafe_code)]` while `tests/alloc.rs` can install a
+# `#[global_allocator]` (`unsafe impl GlobalAlloc`) to gate zero-allocation hot paths.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+large_futures = "deny"
+large_stack_arrays = "deny"
+result_large_err = "warn"
+dbg_macro = "deny"
+todo = "deny"
+await_holding_lock = "deny"

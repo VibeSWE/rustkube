@@ -2,14 +2,17 @@
 //! (`_bucket` prefix sums non-decreasing and `le="+Inf" == _count`) during concurrent
 //! writes and scrapes, plus exact totals and duplicate-free concurrent registration.
 
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use rk_metrics::{
-    APISERVER_DURATION_BUCKETS, ApiVerb, Counter, EtcdOp, Histogram, HttpCode, LabeledTable,
-    MetricsEncoder, MetricsRegistry, RequestScope, ScheduleResult, ShardedCounter,
+    APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, Counter, DEFAULT_SCHEDULER_PROFILE,
+    EtcdOp, FastHistogram, Histogram64, HttpCode, LabeledTable, MetricsEncoder, MetricsRegistry,
+    RequestScope, ScheduleResult, ShardedCounter,
 };
 
 #[test]
@@ -17,7 +20,8 @@ fn concurrent_observations_and_scrapes_preserve_monotonic_histogram_invariants()
     let registry = Arc::new(MetricsRegistry::new());
     let shared_counter = Arc::new(Counter::new());
     let sharded_counter = Arc::new(ShardedCounter::<4>::new());
-    let standalone_hist = Arc::new(Histogram::<15>::new());
+    let standalone_hist = Arc::new(Histogram64::<23>::new());
+    let fast_hist = Arc::new(FastHistogram::<23>::new());
     let done = Arc::new(AtomicBool::new(false));
 
     const WRITERS: usize = 6;
@@ -30,13 +34,14 @@ fn concurrent_observations_and_scrapes_preserve_monotonic_histogram_invariants()
         // histogram snapshot is monotonically non-decreasing with `+Inf == _count`.
         let reg_scrape = Arc::clone(&registry);
         let hist_scrape = Arc::clone(&standalone_hist);
+        let fast_scrape = Arc::clone(&fast_hist);
         let done_scrape = Arc::clone(&done);
         let scraper = outer.spawn(move || {
             let mut enc = MetricsEncoder::new();
-            let mut buf = String::with_capacity(32 * 1024);
+            let mut buf = String::with_capacity(64 * 1024);
             let mut count = 0usize;
             while !done_scrape.load(Ordering::Acquire) || count < 5 {
-                // Direct histogram snapshot check.
+                // Direct Histogram64 snapshot check.
                 let snap = hist_scrape.snapshot();
                 let mut prev = 0u64;
                 for b in snap.cumulative_buckets {
@@ -51,6 +56,18 @@ fn concurrent_observations_and_scrapes_preserve_monotonic_histogram_invariants()
                     "concurrent histogram count < last finite bucket: {} < {prev}",
                     snap.count
                 );
+
+                // Direct FastHistogram snapshot check.
+                let fsnap = fast_scrape.snapshot_estimated(&APISERVER_DURATION_BUCKETS);
+                let mut fprev = 0u64;
+                for b in fsnap.cumulative_buckets {
+                    assert!(
+                        b >= fprev,
+                        "concurrent fast histogram snapshot non-monotonic: {b} < {fprev}"
+                    );
+                    fprev = b;
+                }
+                assert!(fsnap.count >= fprev);
 
                 // Full streaming `/metrics` encode check.
                 let text = enc.encode_to_string(&reg_scrape, &mut buf);
@@ -67,6 +84,7 @@ fn concurrent_observations_and_scrapes_preserve_monotonic_histogram_invariants()
                 let cnt = Arc::clone(&shared_counter);
                 let sharded = Arc::clone(&sharded_counter);
                 let hist = Arc::clone(&standalone_hist);
+                let fast = Arc::clone(&fast_hist);
                 writers.spawn(move || {
                     let resources = ["pods", "services", "configmaps", "deployments"];
                     for i in 0..ITERS_PER_WRITER {
@@ -74,18 +92,27 @@ fn concurrent_observations_and_scrapes_preserve_monotonic_histogram_invariants()
                         sharded.inc(tid);
                         let dur_us = ((tid * 997 + i * 31) % 2_000_000) as u64;
                         let dur = Duration::from_micros(dur_us);
+                        let res = resources[(tid + i) % resources.len()];
 
                         hist.observe_duration(&APISERVER_DURATION_BUCKETS, dur);
+                        fast.observe_duration(&APISERVER_DURATION_BUCKETS, dur);
                         reg.apiserver().record_request(
-                            ApiVerb::Get,
-                            resources[(tid + i) % resources.len()],
-                            RequestScope::Resource,
+                            ApiRequestLabels::new(
+                                ApiVerb::Get,
+                                "",
+                                "v1",
+                                res,
+                                RequestScope::Resource,
+                            ),
                             HttpCode::Ok,
                             dur,
                         );
-                        reg.etcd().observe_request(EtcdOp::Get, dur);
-                        reg.scheduler()
-                            .observe_attempt(ScheduleResult::Scheduled, dur);
+                        reg.etcd().observe_request(EtcdOp::Get, "", "pods", dur);
+                        reg.scheduler().observe_attempt(
+                            ScheduleResult::Scheduled,
+                            DEFAULT_SCHEDULER_PROFILE,
+                            dur,
+                        );
                         reg.kubelet().observe_pleg_relist(dur);
                     }
                 });
@@ -106,6 +133,7 @@ fn concurrent_observations_and_scrapes_preserve_monotonic_histogram_invariants()
     assert_eq!(shared_counter.get(), expected_total);
     assert_eq!(sharded_counter.get(), expected_total);
     assert_eq!(standalone_hist.snapshot().count, expected_total);
+    assert_eq!(fast_hist.snapshot_buckets().count, expected_total);
     assert_eq!(
         registry
             .kubelet()
@@ -118,9 +146,9 @@ fn concurrent_observations_and_scrapes_preserve_monotonic_histogram_invariants()
         registry
             .etcd()
             .request_duration_seconds
-            .get(EtcdOp::Get)
+            .get_by_labels(["get", "", "pods"])
+            .expect("etcd get pods hist")
             .snapshot()
-            .expect("etcd get hist")
             .count,
         expected_total
     );
@@ -128,7 +156,8 @@ fn concurrent_observations_and_scrapes_preserve_monotonic_histogram_invariants()
         registry
             .scheduler()
             .schedule_attempts_total
-            .get(ScheduleResult::Scheduled)
+            .get_by_labels(["scheduled", DEFAULT_SCHEDULER_PROFILE])
+            .expect("scheduler attempts counter")
             .get(),
         expected_total
     );

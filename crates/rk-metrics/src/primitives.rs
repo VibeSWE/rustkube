@@ -6,18 +6,54 @@
 //!   scrape time.
 //! * [`Gauge`] / [`FloatGauge`] — packed 8-byte signed integer and IEEE-754 float
 //!   gauges with an RAII [`InflightGuard`].
-//! * [`Histogram`] — non-cumulative `AtomicU32` buckets plus fixed-point `AtomicU64`
-//!   sum (exactly 72 bytes for 15 finite buckets + `+Inf`); single atomic bucket
-//!   increment + single atomic sum add per observation (zero CAS loop), prefix-summed
-//!   at scrape time so cumulative monotonicity and `+Inf == _count` always hold.
-//! * [`Histogram64`] — wide 64-bit `AtomicU64` bucket variant for extreme-rate series.
-//! * [`SparseHistogram`] — on-first-observation `OnceLock<Box<Histogram<N>>>` that
+//! * [`Histogram`] — compact 32-bit non-cumulative `AtomicU32` buckets (saturating at
+//!   `u32::MAX` so buckets never wrap) plus saturating fixed-point `AtomicU64` sum
+//!   (exactly 72 bytes for 15 finite buckets + `+Inf`). Prefer [`Histogram64`] for
+//!   high-rate or long-lived control-plane series.
+//! * [`Histogram64`] — wide 64-bit `AtomicU64` bucket histogram + saturating
+//!   fixed-point `AtomicU64` sum used by all built-in Kubernetes control-plane series
+//!   so buckets never roll over after 2^32 observations.
+//! * [`FastHistogram`] — strictly **single atomic op per observation** (`AtomicU64`
+//!   bucket increment only, zero `_sum` atomic on the hot path), prefix-summed at
+//!   scrape time with optional midpoint-estimated `_sum`.
+//! * [`SparseHistogram`] — on-first-observation `OnceLock<Box<Histogram64<N>>>` that
 //!   allocates 0 heap bytes until observed and is omitted from `/metrics` scrapes
 //!   while empty.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+/// Maximum finite duration in seconds representable as integer nanoseconds without
+/// overflowing `u64`. Any finite `secs >= MAX_OBSERVABLE_SECS` is routed to the
+/// `+Inf` bucket without corrupting `_sum`.
+const MAX_OBSERVABLE_SECS: f64 = (u64::MAX as f64) / 1_000_000_000.0;
+
+#[inline]
+fn saturating_inc_u32(atom: &AtomicU32) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    while let Some(next) = cur.checked_add(1) {
+        match atom.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn saturating_add_u64(atom: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = atom.load(Ordering::Relaxed);
+    while cur != u64::MAX {
+        let next = cur.saturating_add(delta);
+        match atom.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Packed 8-byte monotonically increasing unsigned counter (ADR-018 / ADR-020).
 ///
@@ -247,7 +283,9 @@ pub enum FixedScale {
 /// Static compile-time specification of `N` finite histogram upper bounds.
 ///
 /// Bounds are strictly ascending and paired 1-to-1 with pre-formatted Prometheus `le`
-/// label strings so scraping never needs to format bucket bounds.
+/// label strings so scraping never needs to format bucket bounds. Both constructors
+/// enforce at compile time (`const fn`) that `bounds` are strictly ascending and that
+/// every `le_labels[i]` parses to the exact fixed-point value `bounds[i]`.
 #[derive(Copy, Clone, Debug)]
 pub struct BucketSpec<const N: usize> {
     /// Strictly ascending inclusive upper bounds in fixed-point units.
@@ -263,10 +301,11 @@ impl<const N: usize> BucketSpec<N> {
     ///
     /// # Panics
     /// Panics (at compile time in `const` context) if `bounds_ns` are not strictly
-    /// ascending.
+    /// ascending or if any `le_labels[i]` does not parse to `bounds_ns[i]`.
     #[must_use]
     pub const fn new_nanos(bounds_ns: [u64; N], le_labels: [&'static str; N]) -> Self {
         Self::assert_strictly_ascending(&bounds_ns);
+        Self::assert_labels_match_bounds(&bounds_ns, &le_labels, FixedScale::Nanoseconds);
         Self {
             bounds: bounds_ns,
             le_labels,
@@ -277,10 +316,12 @@ impl<const N: usize> BucketSpec<N> {
     /// Constructs a raw integer-unit [`BucketSpec`] (e.g., bytes or batch sizes).
     ///
     /// # Panics
-    /// Panics (at compile time in `const` context) if `bounds` are not strictly ascending.
+    /// Panics (at compile time in `const` context) if `bounds` are not strictly
+    /// ascending or if any `le_labels[i]` does not parse to `bounds[i]`.
     #[must_use]
     pub const fn new_units(bounds: [u64; N], le_labels: [&'static str; N]) -> Self {
         Self::assert_strictly_ascending(&bounds);
+        Self::assert_labels_match_bounds(&bounds, &le_labels, FixedScale::Units);
         Self {
             bounds,
             le_labels,
@@ -294,6 +335,22 @@ impl<const N: usize> BucketSpec<N> {
             assert!(
                 bounds[i] > bounds[i - 1],
                 "histogram bucket bounds must be strictly ascending"
+            );
+            i += 1;
+        }
+    }
+
+    const fn assert_labels_match_bounds(
+        bounds: &[u64; N],
+        le_labels: &[&'static str; N],
+        scale: FixedScale,
+    ) {
+        let mut i = 0usize;
+        while i < N {
+            let parsed = parse_le_label_fixed(le_labels[i], scale);
+            assert!(
+                parsed == bounds[i],
+                "histogram le_labels[i] must parse to exact bounds[i]"
             );
             i += 1;
         }
@@ -314,11 +371,91 @@ impl<const N: usize> BucketSpec<N> {
     }
 }
 
+const fn parse_le_label_fixed(label: &str, scale: FixedScale) -> u64 {
+    let bytes = label.as_bytes();
+    assert!(!bytes.is_empty(), "histogram le label must not be empty");
+    match scale {
+        FixedScale::Units => {
+            let mut val = 0u64;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                assert!(
+                    b.is_ascii_digit(),
+                    "unit histogram le label must contain only ASCII digits"
+                );
+                val = match val.checked_mul(10) {
+                    Some(v) => v,
+                    None => panic!("unit histogram le label overflows u64"),
+                };
+                val = match val.checked_add((b - b'0') as u64) {
+                    Some(v) => v,
+                    None => panic!("unit histogram le label overflows u64"),
+                };
+                i += 1;
+            }
+            val
+        }
+        FixedScale::Nanoseconds => {
+            let mut secs = 0u64;
+            let mut nanos_frac = 0u64;
+            let mut frac_digits = 0usize;
+            let mut seen_dot = false;
+            let mut seen_digit = false;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'.' {
+                    assert!(!seen_dot, "duration histogram le label has multiple '.'");
+                    seen_dot = true;
+                } else if b.is_ascii_digit() {
+                    seen_digit = true;
+                    let d = (b - b'0') as u64;
+                    if !seen_dot {
+                        secs = match secs.checked_mul(10) {
+                            Some(v) => v,
+                            None => panic!("duration histogram le label seconds overflow"),
+                        };
+                        secs = match secs.checked_add(d) {
+                            Some(v) => v,
+                            None => panic!("duration histogram le label seconds overflow"),
+                        };
+                    } else {
+                        assert!(
+                            frac_digits < 9,
+                            "duration histogram le label has more than 9 fractional digits"
+                        );
+                        nanos_frac = nanos_frac * 10 + d;
+                        frac_digits += 1;
+                    }
+                } else {
+                    panic!("duration histogram le label contains invalid character");
+                }
+                i += 1;
+            }
+            assert!(seen_digit, "duration histogram le label has no digits");
+            while frac_digits < 9 {
+                nanos_frac *= 10;
+                frac_digits += 1;
+            }
+            let secs_ns = match secs.checked_mul(1_000_000_000) {
+                Some(v) => v,
+                None => panic!("duration histogram le label overflows u64 nanoseconds"),
+            };
+            match secs_ns.checked_add(nanos_frac) {
+                Some(v) => v,
+                None => panic!("duration histogram le label overflows u64 nanoseconds"),
+            }
+        }
+    }
+}
+
 /// Consistent prefix-summed snapshot of a histogram taken at `/metrics` scrape time.
 ///
 /// By construction from non-cumulative buckets:
 /// * `cumulative_buckets[0] <= ... <= cumulative_buckets[N - 1] <= count`
 /// * `+Inf` bucket count is identically equal to `count`
+/// * `count == 0` implies `sum_fixed == 0`
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct HistogramSnapshot<const N: usize> {
     /// Cumulative observation counts for each finite upper bound `0..N`.
@@ -341,15 +478,19 @@ impl<const N: usize> HistogramSnapshot<N> {
     }
 }
 
-/// Compact non-cumulative atomic histogram (`AtomicU32` buckets + fixed-point `AtomicU64` sum).
+/// Compact 32-bit non-cumulative atomic histogram (`AtomicU32` buckets + saturating
+/// fixed-point `AtomicU64` sum).
 ///
 /// For `N = 15` finite buckets (+ 1 `+Inf` bucket), `size_of::<Histogram<15>>() == 72` bytes
 /// (vs. 2,048 bytes for `CachePadded` buckets).
 ///
-/// Recording an observation performs:
-/// 1. One branchless bucket lookup + **one** `AtomicU32::fetch_add(1, Relaxed)` on the
-///    single matching non-cumulative bucket.
-/// 2. **One** `AtomicU64::fetch_add(fixed_val, Relaxed)` on `sum` (zero CAS loop).
+/// ### Overflow & Concurrency Limits
+/// * Each individual bucket uses a saturating `AtomicU32` increment capped at `u32::MAX`
+///   (`4,294,967,295`) so a high-rate bucket **never wraps back to 0**.
+/// * `_sum` uses saturating `AtomicU64` accumulation so it **never wraps**.
+/// * For long-lived or high-rate control-plane series where a single bucket may approach
+///   `2^32` observations, prefer [`Histogram64`].
+/// * For a strictly single-atomic-op hot path without `_sum` tracking, use [`FastHistogram`].
 ///
 /// Cumulative buckets and `_count` are computed via prefix sum only at scrape time,
 /// guaranteeing monotonic bucket counts and `le="+Inf" == _count` even under concurrent
@@ -370,7 +511,7 @@ impl<const N: usize> Default for Histogram<N> {
 }
 
 impl<const N: usize> Histogram<N> {
-    /// Creates an empty histogram (usable in `static` and `const` items).
+    /// Creates an empty compact 32-bit-bucket histogram (usable in `static` and `const`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -380,47 +521,67 @@ impl<const N: usize> Histogram<N> {
         }
     }
 
+    #[inline]
+    fn inc_inf(&self) {
+        saturating_inc_u32(&self.inf);
+    }
+
     /// Records a raw fixed-point observation (nanoseconds for duration specs, raw units
     /// for integer specs).
+    ///
+    /// Bucket counts saturate at `u32::MAX` and `_sum` saturates at `u64::MAX`.
     #[inline]
     pub fn observe_raw(&self, spec: &BucketSpec<N>, value: u64) {
         let idx = spec.bucket_index(value);
         if idx < N {
-            self.finite[idx].fetch_add(1, Ordering::Relaxed);
+            saturating_inc_u32(&self.finite[idx]);
         } else {
-            self.inf.fetch_add(1, Ordering::Relaxed);
+            self.inc_inf();
         }
-        self.sum.fetch_add(value, Ordering::Relaxed);
+        saturating_add_u64(&self.sum, value);
     }
 
     /// Records a [`Duration`] observation (for nanosecond-scaled duration specs) with
     /// zero floating-point arithmetic on the hot path.
+    ///
+    /// Durations exceeding `u64::MAX` nanoseconds (~584 years) increment the `+Inf`
+    /// bucket without saturating or corrupting `_sum`.
     #[inline]
     pub fn observe_duration(&self, spec: &BucketSpec<N>, duration: Duration) {
-        let nanos = duration.as_nanos().min(u64::MAX as u128) as u64;
-        self.observe_raw(spec, nanos);
+        let nanos = duration.as_nanos();
+        if nanos > u128::from(u64::MAX) {
+            self.inc_inf();
+            return;
+        }
+        self.observe_raw(spec, nanos as u64);
     }
 
     /// Records a floating-point duration in seconds (for nanosecond-scaled specs).
     ///
-    /// `NaN` observations are ignored; negative finite values clamp to `0`; `+Inf`
-    /// increments only the `+Inf` bucket without wrapping `_sum`.
+    /// * `NaN` observations are ignored.
+    /// * Negative values (including `-Inf` and `-0.0`) clamp to `0`.
+    /// * `+Inf` and finite values exceeding `u64::MAX as f64 / 1e9` increment only
+    ///   the `+Inf` bucket without overflowing `_sum`.
+    /// * Finite representable values round to the nearest nanosecond (`ns.round() as u64`).
     #[inline]
     pub fn observe_secs(&self, spec: &BucketSpec<N>, secs: f64) {
         if secs.is_nan() {
             return;
         }
-        if secs.is_infinite() {
-            if secs.is_sign_positive() {
-                self.inf.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.observe_raw(spec, 0);
-            }
+        if secs <= 0.0 {
+            self.observe_raw(spec, 0);
             return;
         }
-        let clamped = if secs <= 0.0 { 0.0 } else { secs };
-        let nanos = (clamped * 1_000_000_000.0) as u64;
-        self.observe_raw(spec, nanos);
+        if !secs.is_finite() || secs >= MAX_OBSERVABLE_SECS {
+            self.inc_inf();
+            return;
+        }
+        let ns = (secs * 1_000_000_000.0).round();
+        if ns >= (u64::MAX as f64) {
+            self.inc_inf();
+            return;
+        }
+        self.observe_raw(spec, ns as u64);
     }
 
     /// Starts an RAII timer that records elapsed [`Duration`] into this histogram on drop.
@@ -456,12 +617,16 @@ impl<const N: usize> Histogram<N> {
         let mut acc = 0u64;
         let mut i = 0usize;
         while i < N {
-            acc += u64::from(self.finite[i].load(Ordering::Relaxed));
+            acc = acc.saturating_add(u64::from(self.finite[i].load(Ordering::Relaxed)));
             cumulative_buckets[i] = acc;
             i += 1;
         }
-        let count = acc + u64::from(self.inf.load(Ordering::Relaxed));
-        let sum_fixed = self.sum.load(Ordering::Relaxed);
+        let count = acc.saturating_add(u64::from(self.inf.load(Ordering::Relaxed)));
+        let sum_fixed = if count == 0 {
+            0
+        } else {
+            self.sum.load(Ordering::Relaxed)
+        };
         HistogramSnapshot {
             cumulative_buckets,
             count,
@@ -506,8 +671,12 @@ impl<const N: usize> Drop for HistogramTimer<'_, N> {
     }
 }
 
-/// Wide non-cumulative atomic histogram (`AtomicU64` buckets + `AtomicU64` sum) for
-/// ultra-high-frequency series where a single bucket may exceed `u32::MAX`.
+/// Wide non-cumulative atomic histogram (`AtomicU64` buckets + saturating `AtomicU64` sum)
+/// for high-rate control-plane series so buckets never roll over after `2^32` observations.
+///
+/// Recording an observation performs one relaxed `AtomicU64::fetch_add(1)` on the single
+/// matching non-cumulative bucket plus a saturating `AtomicU64` sum update. For a strictly
+/// single-atomic-op hot path without `_sum` tracking, see [`FastHistogram`].
 #[derive(Debug)]
 pub struct Histogram64<const N: usize> {
     sum: AtomicU64,
@@ -524,7 +693,7 @@ impl<const N: usize> Default for Histogram64<N> {
 }
 
 impl<const N: usize> Histogram64<N> {
-    /// Creates an empty 64-bit-bucket histogram.
+    /// Creates an empty 64-bit-bucket histogram (usable in `static` and `const`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -534,6 +703,11 @@ impl<const N: usize> Histogram64<N> {
         }
     }
 
+    #[inline]
+    fn inc_inf(&self) {
+        self.inf.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records a raw fixed-point observation.
     #[inline]
     pub fn observe_raw(&self, spec: &BucketSpec<N>, value: u64) {
@@ -541,16 +715,63 @@ impl<const N: usize> Histogram64<N> {
         if idx < N {
             self.finite[idx].fetch_add(1, Ordering::Relaxed);
         } else {
-            self.inf.fetch_add(1, Ordering::Relaxed);
+            self.inc_inf();
         }
-        self.sum.fetch_add(value, Ordering::Relaxed);
+        saturating_add_u64(&self.sum, value);
     }
 
     /// Records a [`Duration`] observation.
+    ///
+    /// Durations exceeding `u64::MAX` nanoseconds (~584 years) increment the `+Inf`
+    /// bucket without saturating or corrupting `_sum`.
     #[inline]
     pub fn observe_duration(&self, spec: &BucketSpec<N>, duration: Duration) {
-        let nanos = duration.as_nanos().min(u64::MAX as u128) as u64;
-        self.observe_raw(spec, nanos);
+        let nanos = duration.as_nanos();
+        if nanos > u128::from(u64::MAX) {
+            self.inc_inf();
+            return;
+        }
+        self.observe_raw(spec, nanos as u64);
+    }
+
+    /// Records a floating-point duration in seconds (for nanosecond-scaled specs).
+    ///
+    /// * `NaN` observations are ignored.
+    /// * Negative values (including `-Inf` and `-0.0`) clamp to `0`.
+    /// * `+Inf` and finite values exceeding `u64::MAX as f64 / 1e9` increment only
+    ///   the `+Inf` bucket without overflowing `_sum`.
+    /// * Finite representable values round to the nearest nanosecond (`ns.round() as u64`).
+    #[inline]
+    pub fn observe_secs(&self, spec: &BucketSpec<N>, secs: f64) {
+        if secs.is_nan() {
+            return;
+        }
+        if secs <= 0.0 {
+            self.observe_raw(spec, 0);
+            return;
+        }
+        if !secs.is_finite() || secs >= MAX_OBSERVABLE_SECS {
+            self.inc_inf();
+            return;
+        }
+        let ns = (secs * 1_000_000_000.0).round();
+        if ns >= (u64::MAX as f64) {
+            self.inc_inf();
+            return;
+        }
+        self.observe_raw(spec, ns as u64);
+    }
+
+    /// Starts an RAII timer that records elapsed [`Duration`] into this histogram on drop.
+    #[inline]
+    #[must_use]
+    pub fn start_timer<'a>(&'a self, spec: &'a BucketSpec<N>) -> Histogram64Timer<'a, N> {
+        Histogram64Timer {
+            histogram: self,
+            spec,
+            start: Instant::now(),
+            recorded: false,
+        }
     }
 
     /// Returns `true` if no observations have been recorded yet.
@@ -574,12 +795,16 @@ impl<const N: usize> Histogram64<N> {
         let mut acc = 0u64;
         let mut i = 0usize;
         while i < N {
-            acc = acc.wrapping_add(self.finite[i].load(Ordering::Relaxed));
+            acc = acc.saturating_add(self.finite[i].load(Ordering::Relaxed));
             cumulative_buckets[i] = acc;
             i += 1;
         }
-        let count = acc.wrapping_add(self.inf.load(Ordering::Relaxed));
-        let sum_fixed = self.sum.load(Ordering::Relaxed);
+        let count = acc.saturating_add(self.inf.load(Ordering::Relaxed));
+        let sum_fixed = if count == 0 {
+            0
+        } else {
+            self.sum.load(Ordering::Relaxed)
+        };
         HistogramSnapshot {
             cumulative_buckets,
             count,
@@ -588,16 +813,191 @@ impl<const N: usize> Histogram64<N> {
     }
 }
 
-/// On-first-observation sparse wrapper around [`Histogram`] (Track 10 §2.3).
+/// RAII timer that observes elapsed duration into a [`Histogram64`] when dropped or stopped.
+#[derive(Debug)]
+pub struct Histogram64Timer<'a, const N: usize> {
+    histogram: &'a Histogram64<N>,
+    spec: &'a BucketSpec<N>,
+    start: Instant,
+    recorded: bool,
+}
+
+impl<const N: usize> Histogram64Timer<'_, N> {
+    /// Stops the timer, records the elapsed duration, and returns it.
+    #[inline]
+    pub fn stop(mut self) -> Duration {
+        let elapsed = self.start.elapsed();
+        self.histogram.observe_duration(self.spec, elapsed);
+        self.recorded = true;
+        elapsed
+    }
+
+    /// Discards the timer without recording an observation.
+    #[inline]
+    pub fn discard(mut self) {
+        self.recorded = true;
+    }
+}
+
+impl<const N: usize> Drop for Histogram64Timer<'_, N> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.histogram
+                .observe_duration(self.spec, self.start.elapsed());
+        }
+    }
+}
+
+/// Ultra-fast bucket-only non-cumulative histogram executing **exactly one relaxed atomic
+/// operation per observation** (zero `_sum` atomic and zero CAS loops on the hot path).
+///
+/// Use `FastHistogram` on hot data paths where only quantile/SLO buckets are needed or
+/// where midpoint-estimated `_sum` at scrape time is acceptable. When exact `_sum` is
+/// required, use [`Histogram64`] (or compact [`Histogram`]).
+#[derive(Debug)]
+pub struct FastHistogram<const N: usize> {
+    finite: [AtomicU64; N],
+    inf: AtomicU64,
+}
+
+const _: () = assert!(core::mem::size_of::<FastHistogram<15>>() == 128);
+
+impl<const N: usize> Default for FastHistogram<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> FastHistogram<N> {
+    /// Creates an empty single-atomic-op bucket histogram (usable in `static` and `const`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            finite: [const { AtomicU64::new(0) }; N],
+            inf: AtomicU64::new(0),
+        }
+    }
+
+    /// Records a raw fixed-point observation using **one** relaxed `AtomicU64::fetch_add(1)`.
+    #[inline]
+    pub fn observe_raw(&self, spec: &BucketSpec<N>, value: u64) {
+        let idx = spec.bucket_index(value);
+        if idx < N {
+            self.finite[idx].fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.inf.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a [`Duration`] observation using **one** relaxed `AtomicU64::fetch_add(1)`.
+    #[inline]
+    pub fn observe_duration(&self, spec: &BucketSpec<N>, duration: Duration) {
+        let nanos = duration.as_nanos();
+        if nanos > u128::from(u64::MAX) {
+            self.inf.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.observe_raw(spec, nanos as u64);
+    }
+
+    /// Records a floating-point duration in seconds using **one** relaxed `AtomicU64::fetch_add(1)`.
+    #[inline]
+    pub fn observe_secs(&self, spec: &BucketSpec<N>, secs: f64) {
+        if secs.is_nan() {
+            return;
+        }
+        if secs <= 0.0 {
+            self.observe_raw(spec, 0);
+            return;
+        }
+        if !secs.is_finite() || secs >= MAX_OBSERVABLE_SECS {
+            self.inf.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let ns = (secs * 1_000_000_000.0).round();
+        if ns >= (u64::MAX as f64) {
+            self.inf.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.observe_raw(spec, ns as u64);
+    }
+
+    /// Returns `true` if no observations have been recorded yet.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        let mut i = 0usize;
+        while i < N {
+            if self.finite[i].load(Ordering::Relaxed) != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        self.inf.load(Ordering::Relaxed) == 0
+    }
+
+    /// Takes an exact bucket-only prefix-summed snapshot (`sum_fixed == 0`).
+    #[must_use]
+    pub fn snapshot_buckets(&self) -> HistogramSnapshot<N> {
+        let mut cumulative_buckets = [0u64; N];
+        let mut acc = 0u64;
+        let mut i = 0usize;
+        while i < N {
+            acc = acc.saturating_add(self.finite[i].load(Ordering::Relaxed));
+            cumulative_buckets[i] = acc;
+            i += 1;
+        }
+        let count = acc.saturating_add(self.inf.load(Ordering::Relaxed));
+        HistogramSnapshot {
+            cumulative_buckets,
+            count,
+            sum_fixed: 0,
+        }
+    }
+
+    /// Takes a prefix-summed snapshot with `sum_fixed` estimated from bucket midpoints
+    /// (and the highest finite bound for `+Inf` samples).
+    #[must_use]
+    pub fn snapshot_estimated(&self, spec: &BucketSpec<N>) -> HistogramSnapshot<N> {
+        let mut cumulative_buckets = [0u64; N];
+        let mut acc = 0u64;
+        let mut est_sum = 0u64;
+        let mut prev_bound = 0u64;
+        let mut i = 0usize;
+        while i < N {
+            let bucket_count = self.finite[i].load(Ordering::Relaxed);
+            acc = acc.saturating_add(bucket_count);
+            cumulative_buckets[i] = acc;
+            let bound = spec.bounds[i];
+            let midpoint = prev_bound.saturating_add(bound.saturating_sub(prev_bound) / 2);
+            est_sum = est_sum.saturating_add(bucket_count.saturating_mul(midpoint));
+            prev_bound = bound;
+            i += 1;
+        }
+        let inf_count = self.inf.load(Ordering::Relaxed);
+        let count = acc.saturating_add(inf_count);
+        if N > 0 {
+            est_sum = est_sum.saturating_add(inf_count.saturating_mul(spec.bounds[N - 1]));
+        }
+        HistogramSnapshot {
+            cumulative_buckets,
+            count,
+            sum_fixed: est_sum,
+        }
+    }
+}
+
+/// On-first-observation sparse wrapper around [`Histogram64`] (Track 10 §2.3).
 ///
 /// Before any observation is recorded, a `SparseHistogram` occupies only a single
-/// [`OnceLock<Box<Histogram<N>>>`] (16 bytes on 64-bit targets, 0 heap bytes) and is
+/// [`OnceLock<Box<Histogram64<N>>>`] (16 bytes on 64-bit targets, 0 heap bytes) and is
 /// completely skipped during `/metrics` scraping. On first observation it allocates
-/// the 72-byte [`Histogram`] once; every subsequent observation performs 0 heap
-/// allocations and 0 locks.
+/// the wide 64-bit [`Histogram64`] once (preventing `2^32` bucket rollover); every
+/// subsequent observation performs 0 heap allocations and 0 locks.
 #[derive(Debug)]
 pub struct SparseHistogram<const N: usize> {
-    inner: OnceLock<Box<Histogram<N>>>,
+    inner: OnceLock<Box<Histogram64<N>>>,
 }
 
 impl<const N: usize> Default for SparseHistogram<N> {
@@ -615,16 +1015,16 @@ impl<const N: usize> SparseHistogram<N> {
         }
     }
 
-    /// Returns the underlying [`Histogram`], allocating it on first call.
+    /// Returns the underlying [`Histogram64`], allocating it on first call.
     #[inline]
-    pub fn get_or_init(&self) -> &Histogram<N> {
-        self.inner.get_or_init(|| Box::new(Histogram::new()))
+    pub fn get_or_init(&self) -> &Histogram64<N> {
+        self.inner.get_or_init(|| Box::new(Histogram64::new()))
     }
 
-    /// Returns the underlying [`Histogram`] if it has already been observed.
+    /// Returns the underlying [`Histogram64`] if it has already been observed.
     #[inline]
     #[must_use]
-    pub fn get(&self) -> Option<&Histogram<N>> {
+    pub fn get(&self) -> Option<&Histogram64<N>> {
         self.inner.get().map(Box::as_ref)
     }
 
@@ -660,7 +1060,7 @@ impl<const N: usize> SparseHistogram<N> {
     #[inline]
     #[must_use]
     pub fn snapshot(&self) -> Option<HistogramSnapshot<N>> {
-        self.get().map(Histogram::snapshot)
+        self.get().map(Histogram64::snapshot)
     }
 }
 
@@ -735,11 +1135,92 @@ mod tests {
         assert_eq!(dh.snapshot().count, 2);
 
         // Edge cases on observe_secs.
+        let sum_before = dh.snapshot().sum_fixed;
         dh.observe_secs(&NANO_SPEC, f64::NAN);
         assert_eq!(dh.snapshot().count, 2);
         dh.observe_secs(&NANO_SPEC, f64::INFINITY);
         assert_eq!(dh.snapshot().count, 3);
-        dh.observe_secs(&NANO_SPEC, -5.0);
+        assert_eq!(dh.snapshot().sum_fixed, sum_before);
+        // Huge finite secs (> u64::MAX / 1e9) must go to +Inf without overflowing _sum.
+        dh.observe_secs(&NANO_SPEC, 1e15);
         assert_eq!(dh.snapshot().count, 4);
+        assert_eq!(dh.snapshot().sum_fixed, sum_before);
+        dh.observe_secs(&NANO_SPEC, f64::MAX);
+        assert_eq!(dh.snapshot().count, 5);
+        assert_eq!(dh.snapshot().sum_fixed, sum_before);
+        dh.observe_secs(&NANO_SPEC, -5.0);
+        assert_eq!(dh.snapshot().count, 6);
+        assert_eq!(dh.snapshot().sum_fixed, sum_before);
+    }
+
+    #[test]
+    fn observe_secs_rounds_instead_of_truncating_and_saturates_sum() {
+        let h64 = Histogram64::<3>::new();
+        // 0.029 * 1e9 == 28_999_999.999999996 in IEEE-754 f64; must round to 29_000_000 ns.
+        h64.observe_secs(&NANO_SPEC, 0.029);
+        assert_eq!(h64.snapshot().sum_fixed, 29_000_000);
+
+        // Huge finite secs goes to +Inf without corrupting _sum.
+        h64.observe_secs(&NANO_SPEC, 1e12);
+        let snap = h64.snapshot();
+        assert_eq!(snap.count, 2);
+        assert_eq!(snap.cumulative_buckets, [0, 0, 1]);
+        assert_eq!(snap.sum_fixed, 29_000_000);
+
+        // Saturating _sum: adding near-u64::MAX never wraps backwards.
+        h64.observe_raw(&NANO_SPEC, u64::MAX - 10);
+        assert_eq!(h64.snapshot().sum_fixed, u64::MAX);
+        h64.observe_raw(&NANO_SPEC, 1_000);
+        assert_eq!(h64.snapshot().sum_fixed, u64::MAX);
+
+        // Histogram64 RAII timer parity.
+        let timer_h = Histogram64::<3>::new();
+        {
+            let t = timer_h.start_timer(&NANO_SPEC);
+            let _ = t.stop();
+        }
+        {
+            let t = timer_h.start_timer(&NANO_SPEC);
+            t.discard();
+        }
+        {
+            let _t = timer_h.start_timer(&NANO_SPEC);
+        }
+        assert_eq!(timer_h.snapshot().count, 2);
+    }
+
+    #[test]
+    fn compact_u32_histogram_saturates_instead_of_wrapping() {
+        let h = Histogram::<3>::new();
+        h.finite[0].store(u32::MAX, Ordering::Relaxed);
+        h.observe_raw(&UNIT_SPEC, 5);
+        assert_eq!(h.finite[0].load(Ordering::Relaxed), u32::MAX);
+        assert_eq!(h.snapshot().cumulative_buckets[0], u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn fast_histogram_single_atomic_bucket_and_estimated_sum() {
+        let fh = FastHistogram::<3>::new();
+        assert!(fh.is_empty());
+        fh.observe_raw(&UNIT_SPEC, 5); // bucket 0 (0..=10, midpoint 5)
+        fh.observe_raw(&UNIT_SPEC, 50); // bucket 1 (10..=100, midpoint 55)
+        fh.observe_raw(&UNIT_SPEC, 5000); // +Inf (estimate 1000)
+        assert!(!fh.is_empty());
+
+        let exact_buckets = fh.snapshot_buckets();
+        assert_eq!(exact_buckets.cumulative_buckets, [1, 2, 2]);
+        assert_eq!(exact_buckets.count, 3);
+        assert_eq!(exact_buckets.sum_fixed, 0);
+
+        let est = fh.snapshot_estimated(&UNIT_SPEC);
+        assert_eq!(est.cumulative_buckets, [1, 2, 2]);
+        assert_eq!(est.count, 3);
+        assert_eq!(est.sum_fixed, 5 + 55 + 1000);
+    }
+
+    #[test]
+    #[should_panic(expected = "histogram le_labels[i] must parse to exact bounds[i]")]
+    fn mismatched_le_label_panics() {
+        let _ = BucketSpec::new_nanos([1_000_000], ["0.002"]);
     }
 }

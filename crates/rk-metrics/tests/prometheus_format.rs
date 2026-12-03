@@ -1,14 +1,18 @@
-//! Prometheus Text Exposition Format 0.0.4 & OpenMetrics 1.0.0 specification tests
-//! and canonical Kubernetes metric name verification.
+//! Prometheus Text Exposition Format 0.0.4 & OpenMetrics 1.0.0 specification tests,
+//! float formatting edge cases, and upstream Kubernetes v1.37 parity verification.
+
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use rk_metrics::{
-    APISERVER_DURATION_BUCKETS, ApiVerb, BucketSpec, ContainerState, EtcdOp,
-    FlowControlRejectReason, Format, Histogram, HttpCode, LabeledTable, MetricType, MetricsEncoder,
-    MetricsRegistry, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE, PendingQueue, RequestKind,
-    RequestScope, ScheduleResult, Subsystem, is_valid_label_name, is_valid_metric_name, names,
+    APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, BucketSpec, ContainerState,
+    DEFAULT_SCHEDULER_PROFILE, ETCD_DURATION_BUCKETS, EtcdOp, FlowControlRejectReason, Format,
+    Histogram, HttpCode, KUBELET_PLEG_RELIST_BUCKETS, KUBELET_POD_START_BUCKETS, LabeledTable,
+    MetricType, MetricsEncoder, MetricsRegistry, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE,
+    PROXY_DURATION_BUCKETS, PendingQueue, RequestKind, RequestScope, SCHEDULER_DURATION_BUCKETS,
+    ScheduleResult, Subsystem, is_valid_label_name, is_valid_metric_name, names,
 };
 
 type LabelSet = Vec<(String, String)>;
@@ -28,8 +32,32 @@ struct ParsedDoc {
     has_eof: bool,
 }
 
+/// Validates HELP text escaping strictly (especially OpenMetrics 1.0.0 unescaped `"` check).
+fn assert_valid_help_escaping(lineno: usize, help: &str, format: Format) {
+    let mut chars = help.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let esc = chars
+                .next()
+                .unwrap_or_else(|| panic!("line {lineno}: dangling escape in HELP: {help}"));
+            assert!(
+                matches!(esc, '\\' | 'n' | '"'),
+                "line {lineno}: invalid escape \\{esc} in HELP: {help}"
+            );
+        } else {
+            assert_ne!(ch, '\n', "line {lineno}: unescaped newline in HELP: {help}");
+            if format == Format::OpenMetrics100 {
+                assert_ne!(
+                    ch, '"',
+                    "line {lineno}: unescaped '\"' in OpenMetrics HELP: {help}"
+                );
+            }
+        }
+    }
+}
+
 /// Strict Prometheus 0.0.4 / OpenMetrics 1.0.0 text exposition parser for test verification.
-fn parse_prometheus_text(text: &str) -> ParsedDoc {
+fn parse_exposition(text: &str, format: Format) -> ParsedDoc {
     let mut helps = BTreeMap::new();
     let mut types = BTreeMap::new();
     let mut samples = Vec::new();
@@ -38,6 +66,11 @@ fn parse_prometheus_text(text: &str) -> ParsedDoc {
     for (line_no, line) in text.lines().enumerate() {
         let lineno = line_no + 1;
         if line.is_empty() {
+            assert_ne!(
+                format,
+                Format::OpenMetrics100,
+                "line {lineno}: blank lines are forbidden in OpenMetrics 1.0.0"
+            );
             continue;
         }
         assert!(
@@ -45,6 +78,11 @@ fn parse_prometheus_text(text: &str) -> ParsedDoc {
             "line {lineno}: unexpected content after # EOF: {line}"
         );
         if line == "# EOF" {
+            assert_eq!(
+                format,
+                Format::OpenMetrics100,
+                "line {lineno}: # EOF must not appear in Prometheus 0.0.4"
+            );
             has_eof = true;
             continue;
         }
@@ -56,6 +94,7 @@ fn parse_prometheus_text(text: &str) -> ParsedDoc {
                 is_valid_metric_name(name),
                 "line {lineno}: invalid metric name in HELP: {name}"
             );
+            assert_valid_help_escaping(lineno, help, format);
             assert!(
                 helps.insert(name.to_owned(), help.to_owned()).is_none(),
                 "line {lineno}: duplicate HELP for {name}"
@@ -70,13 +109,32 @@ fn parse_prometheus_text(text: &str) -> ParsedDoc {
                 is_valid_metric_name(name),
                 "line {lineno}: invalid metric name in TYPE: {name}"
             );
-            assert!(
-                matches!(
-                    mtype,
-                    "counter" | "gauge" | "histogram" | "summary" | "untyped" | "unknown"
-                ),
-                "line {lineno}: invalid TYPE {mtype}"
-            );
+            match format {
+                Format::PrometheusText004 => {
+                    assert!(
+                        matches!(
+                            mtype,
+                            "counter" | "gauge" | "histogram" | "summary" | "untyped"
+                        ),
+                        "line {lineno}: invalid Prometheus 0.0.4 TYPE {mtype}"
+                    );
+                }
+                Format::OpenMetrics100 => {
+                    assert!(
+                        matches!(
+                            mtype,
+                            "counter" | "gauge" | "histogram" | "summary" | "unknown"
+                        ),
+                        "line {lineno}: invalid OpenMetrics 1.0.0 TYPE {mtype}"
+                    );
+                    if mtype == "counter" {
+                        assert!(
+                            !name.ends_with("_total"),
+                            "line {lineno}: OpenMetrics counter family name must not end with _total: {name}"
+                        );
+                    }
+                }
+            }
             assert!(
                 types.insert(name.to_owned(), mtype.to_owned()).is_none(),
                 "line {lineno}: duplicate TYPE for {name}"
@@ -195,7 +253,11 @@ fn parse_prometheus_text(text: &str) -> ParsedDoc {
             }
         }
 
-        // Validate value syntax (Prometheus float/int/special token).
+        // Validate value syntax (Prometheus/OpenMetrics float/int/special token).
+        assert_ne!(
+            value_part, "-0",
+            "line {lineno}: bare -0 should be normalized"
+        );
         assert!(
             matches!(value_part, "NaN" | "+Inf" | "-Inf") || value_part.parse::<f64>().is_ok(),
             "line {lineno}: invalid metric value: {value_part}"
@@ -208,18 +270,70 @@ fn parse_prometheus_text(text: &str) -> ParsedDoc {
         });
     }
 
-    // Verify histogram structural invariants across all histogram families.
+    if format == Format::OpenMetrics100 {
+        assert!(has_eof, "OpenMetrics 1.0.0 must terminate with # EOF");
+        assert!(
+            text.ends_with("# EOF\n"),
+            "OpenMetrics 1.0.0 must end with '# EOF\\n'"
+        );
+    } else {
+        assert!(!has_eof, "Prometheus 0.0.4 must not emit # EOF");
+    }
+
+    // Verify every sample belongs to a declared family and follows OpenMetrics / Prometheus naming.
+    let mut allowed_sample_names: BTreeSet<String> = BTreeSet::new();
     for (family, mtype) in &types {
         assert!(
             helps.contains_key(family),
             "metric family {family} missing # HELP"
         );
+        match mtype.as_str() {
+            "counter" => match format {
+                Format::OpenMetrics100 => {
+                    let expected = format!("{family}_total");
+                    assert!(
+                        samples.iter().any(|s| s.name == expected),
+                        "OpenMetrics counter family {family} missing {expected} samples"
+                    );
+                    allowed_sample_names.insert(expected);
+                }
+                Format::PrometheusText004 => {
+                    assert!(
+                        samples.iter().any(|s| s.name == *family),
+                        "Prometheus counter family {family} missing samples"
+                    );
+                    allowed_sample_names.insert(family.clone());
+                }
+            },
+            "histogram" => {
+                allowed_sample_names.insert(format!("{family}_bucket"));
+                allowed_sample_names.insert(format!("{family}_sum"));
+                allowed_sample_names.insert(format!("{family}_count"));
+            }
+            _ => {
+                assert!(
+                    samples.iter().any(|s| s.name == *family),
+                    "metric family {family} ({mtype}) declared TYPE but emitted no samples"
+                );
+                allowed_sample_names.insert(family.clone());
+            }
+        }
+    }
+    for s in &samples {
+        assert!(
+            allowed_sample_names.contains(&s.name),
+            "sample {} does not match any declared metric family under {format:?}",
+            s.name
+        );
+    }
+
+    // Verify histogram structural invariants across all histogram families.
+    for (family, mtype) in &types {
         if mtype == "histogram" {
             let bucket_name = format!("{family}_bucket");
             let sum_name = format!("{family}_sum");
             let count_name = format!("{family}_count");
 
-            // Group by non-`le` labels.
             let mut series_buckets: BTreeMap<LabelSet, Vec<(String, u64)>> = BTreeMap::new();
             let mut series_counts: BTreeMap<LabelSet, u64> = BTreeMap::new();
             let mut series_sums: BTreeSet<LabelSet> = BTreeSet::new();
@@ -296,25 +410,42 @@ fn parse_prometheus_text(text: &str) -> ParsedDoc {
 }
 
 #[test]
-fn canonical_kubernetes_metrics_all_subsystems_valid_prometheus() {
+fn canonical_kubernetes_v137_metrics_all_subsystems_prometheus_and_openmetrics() {
     let reg = MetricsRegistry::new();
 
-    // API Server
+    // API Server (upstream labels + ApiVerb::Apply + non-standard HTTP status codes)
     let _inflight = reg.apiserver().track_inflight(RequestKind::ReadOnly);
     reg.apiserver().record_request(
-        ApiVerb::List,
-        "pods",
-        RequestScope::Cluster,
+        ApiRequestLabels::new(ApiVerb::List, "", "v1", "pods", RequestScope::Cluster),
         HttpCode::Ok,
         Duration::from_millis(12),
     );
     reg.apiserver().record_request(
-        ApiVerb::Create,
-        "deployments",
-        RequestScope::Namespace,
-        HttpCode::Created,
+        ApiRequestLabels::new(
+            ApiVerb::Apply,
+            "apps",
+            "v1",
+            "deployments",
+            RequestScope::Resource,
+        )
+        .with_dry_run("All")
+        .with_subresource("status"),
+        HttpCode::from_u16(202),
         Duration::from_millis(45),
     );
+    for raw_code in [405u16, 502, 507] {
+        reg.apiserver().record_request(
+            ApiRequestLabels::new(
+                ApiVerb::Patch,
+                "",
+                "v1",
+                "configmaps",
+                RequestScope::Resource,
+            ),
+            HttpCode::from_u16(raw_code),
+            Duration::from_millis(9),
+        );
+    }
     reg.apiserver().inc_watch_event("pods");
     let _ = reg
         .apiserver()
@@ -324,19 +455,29 @@ fn canonical_kubernetes_metrics_all_subsystems_valid_prometheus() {
     reg.apiserver()
         .inc_flowcontrol_rejected(FlowControlRejectReason::QueueFull);
 
-    // Storage / etcd
+    // Storage / etcd (modern upstream names + operation/group/resource labels)
     reg.etcd()
-        .observe_request(EtcdOp::Txn, Duration::from_micros(850));
-    reg.etcd()
-        .observe_request(EtcdOp::List, Duration::from_millis(3));
+        .observe_request(EtcdOp::Txn, "", "pods", Duration::from_micros(850));
+    reg.etcd().observe_request(
+        EtcdOp::List,
+        "apps",
+        "deployments",
+        Duration::from_millis(3),
+    );
     reg.etcd().set_object_count("pods", 59);
     reg.etcd().set_db_size_bytes(4 * 1024 * 1024);
 
-    // Scheduler
-    reg.scheduler()
-        .observe_attempt(ScheduleResult::Scheduled, Duration::from_micros(620));
-    reg.scheduler()
-        .observe_attempt(ScheduleResult::Unschedulable, Duration::from_millis(2));
+    // Scheduler (result + profile labels)
+    reg.scheduler().observe_attempt(
+        ScheduleResult::Scheduled,
+        DEFAULT_SCHEDULER_PROFILE,
+        Duration::from_micros(620),
+    );
+    reg.scheduler().observe_attempt(
+        ScheduleResult::Unschedulable,
+        "batch-scheduler",
+        Duration::from_millis(2),
+    );
     reg.scheduler().pending_pods(PendingQueue::Active).set(3);
 
     // Workqueue
@@ -354,7 +495,7 @@ fn canonical_kubernetes_metrics_all_subsystems_valid_prometheus() {
 
     // Kubelet
     reg.kubelet().observe_pleg_relist(Duration::from_millis(4));
-    reg.kubelet().observe_pod_start(Duration::from_millis(320));
+    reg.kubelet().observe_pod_start(Duration::from_secs(3));
     reg.kubelet().running_pods.set(19);
     reg.kubelet()
         .running_containers
@@ -373,16 +514,16 @@ fn canonical_kubernetes_metrics_all_subsystems_valid_prometheus() {
     reg.rustkube()
         .set_memory_bytes(Subsystem::Kubelet, 2 * 1024 * 1024);
 
+    // 1. Validate Prometheus 0.0.4 output.
     let mut enc = MetricsEncoder::new();
     assert_eq!(enc.content_type(), PROMETHEUS_CONTENT_TYPE);
     let mut out = String::new();
     let written = enc.encode_to_fmt(&reg, &mut out).expect("encode_to_fmt");
     assert_eq!(written, out.len());
 
-    let doc = parse_prometheus_text(&out);
-    assert!(!doc.has_eof, "Prometheus 0.0.4 must not emit # EOF");
+    let doc = parse_exposition(&out, Format::PrometheusText004);
+    assert!(!doc.has_eof);
 
-    // Every canonical upstream metric name must be present with exact type.
     let expected_families = [
         (names::APISERVER_REQUEST_TOTAL, "counter"),
         (names::APISERVER_REQUEST_DURATION_SECONDS, "histogram"),
@@ -394,8 +535,8 @@ fn canonical_kubernetes_metrics_all_subsystems_valid_prometheus() {
             "counter",
         ),
         (names::ETCD_REQUEST_DURATION_SECONDS, "histogram"),
-        (names::ETCD_OBJECT_COUNTS, "gauge"),
-        (names::ETCD_DB_TOTAL_SIZE_IN_BYTES, "gauge"),
+        (names::APISERVER_STORAGE_OBJECTS, "gauge"),
+        (names::APISERVER_STORAGE_DB_TOTAL_SIZE_IN_BYTES, "gauge"),
         (
             names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
             "histogram",
@@ -437,6 +578,73 @@ fn canonical_kubernetes_metrics_all_subsystems_valid_prometheus() {
         );
     }
 
+    // Verify exact upstream labels on apiserver_request_total, including APPLY & 202/405/502/507.
+    let apply_sample = doc
+        .samples
+        .iter()
+        .find(|s| {
+            s.name == names::APISERVER_REQUEST_TOTAL
+                && s.labels.iter().any(|(k, v)| k == "verb" && v == "APPLY")
+        })
+        .expect("APPLY sample missing");
+    assert_eq!(
+        apply_sample.labels,
+        vec![
+            ("verb".into(), "APPLY".into()),
+            ("dry_run".into(), "All".into()),
+            ("group".into(), "apps".into()),
+            ("version".into(), "v1".into()),
+            ("resource".into(), "deployments".into()),
+            ("subresource".into(), "status".into()),
+            ("scope".into(), "resource".into()),
+            ("component".into(), "apiserver".into()),
+            ("code".into(), "202".into()),
+        ]
+    );
+    for code_str in ["202", "405", "502", "507"] {
+        assert!(
+            doc.samples.iter().any(|s| {
+                s.name == names::APISERVER_REQUEST_TOTAL
+                    && s.labels.iter().any(|(k, v)| k == "code" && v == code_str)
+            }),
+            "missing exact HTTP status code {code_str}"
+        );
+    }
+    assert!(
+        !out.contains("code=\"other\""),
+        "unknown HTTP codes must never collapse to code=\"other\""
+    );
+
+    // Verify exact bucket counts for every upstream histogram ladder.
+    assert_eq!(
+        count_le_buckets(&doc, names::APISERVER_REQUEST_DURATION_SECONDS, 0),
+        APISERVER_DURATION_BUCKETS.bounds.len() + 1
+    );
+    assert_eq!(
+        count_le_buckets(&doc, names::ETCD_REQUEST_DURATION_SECONDS, 0),
+        ETCD_DURATION_BUCKETS.bounds.len() + 1
+    );
+    assert_eq!(
+        count_le_buckets(
+            &doc,
+            names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
+            0
+        ),
+        SCHEDULER_DURATION_BUCKETS.bounds.len() + 1
+    );
+    assert_eq!(
+        count_le_buckets(&doc, names::KUBELET_PLEG_RELIST_DURATION_SECONDS, 0),
+        KUBELET_PLEG_RELIST_BUCKETS.bounds.len() + 1
+    );
+    assert_eq!(
+        count_le_buckets(&doc, names::KUBELET_POD_START_DURATION_SECONDS, 0),
+        KUBELET_POD_START_BUCKETS.bounds.len() + 1
+    );
+    assert_eq!(
+        count_le_buckets(&doc, names::KUBEPROXY_SYNC_PROXY_RULES_DURATION_SECONDS, 0),
+        PROXY_DURATION_BUCKETS.bounds.len() + 1
+    );
+
     // Verify exact in-flight guard value (ReadOnly=1, Mutating=0).
     let readonly_inflight = doc
         .samples
@@ -448,16 +656,62 @@ fn canonical_kubernetes_metrics_all_subsystems_valid_prometheus() {
         .expect("readOnly inflight sample");
     assert_eq!(readonly_inflight.value, "1");
 
-    // Verify OpenMetrics 1.0.0 format.
+    // 2. Validate strict OpenMetrics 1.0.0 output.
     let mut om_enc = MetricsEncoder::new().with_format(Format::OpenMetrics100);
     assert_eq!(om_enc.content_type(), OPENMETRICS_CONTENT_TYPE);
     let mut om_out = String::new();
     let _ = om_enc.encode_to_string(&reg, &mut om_out);
-    let om_doc = parse_prometheus_text(&om_out);
-    assert!(
-        om_doc.has_eof,
-        "OpenMetrics 1.0.0 must terminate with # EOF"
-    );
+    let om_doc = parse_exposition(&om_out, Format::OpenMetrics100);
+    assert!(om_doc.has_eof);
+
+    // In OpenMetrics 1.0.0, every counter family header MUST strip `_total`,
+    // while sample lines MUST keep `_total`.
+    for (name, ty) in expected_families {
+        let expected_header = if ty == "counter" {
+            name.strip_suffix("_total").unwrap_or(name)
+        } else {
+            name
+        };
+        assert!(
+            om_doc.helps.contains_key(expected_header),
+            "OpenMetrics missing # HELP for family {expected_header}"
+        );
+        assert_eq!(
+            om_doc.types.get(expected_header).map(String::as_str),
+            Some(ty),
+            "OpenMetrics missing/mistyped # TYPE for family {expected_header}"
+        );
+        if ty == "counter" {
+            assert!(
+                !om_doc.types.contains_key(name),
+                "OpenMetrics must strip _total on # TYPE for counter {name}"
+            );
+            assert!(
+                om_doc.samples.iter().any(|s| s.name == name),
+                "OpenMetrics counter sample must keep _total: {name}"
+            );
+        }
+    }
+}
+
+fn count_le_buckets(doc: &ParsedDoc, family: &str, series_index: usize) -> usize {
+    let bucket_name = format!("{family}_bucket");
+    let mut by_series: BTreeMap<LabelSet, usize> = BTreeMap::new();
+    for s in &doc.samples {
+        if s.name == bucket_name {
+            let base: LabelSet = s
+                .labels
+                .iter()
+                .filter(|(k, _)| k != "le")
+                .cloned()
+                .collect();
+            *by_series.entry(base).or_default() += 1;
+        }
+    }
+    *by_series
+        .values()
+        .nth(series_index)
+        .expect("expected histogram series")
 }
 
 #[test]
@@ -471,60 +725,125 @@ fn lazy_subsystems_emit_nothing_until_initialized() {
     // Touch only kubelet (simulating a worker-only agent node).
     reg.kubelet().running_pods.set(5);
     let _ = enc.encode_to_string(&reg, &mut out);
-    let doc = parse_prometheus_text(&out);
+    let doc = parse_exposition(&out, Format::PrometheusText004);
     assert!(doc.types.contains_key(names::KUBELET_RUNNING_PODS));
     assert!(!doc.types.contains_key(names::APISERVER_REQUEST_TOTAL));
     assert!(!doc.types.contains_key(names::SCHEDULER_PENDING_PODS));
-    assert!(!doc.types.contains_key(names::ETCD_DB_TOTAL_SIZE_IN_BYTES));
+    assert!(
+        !doc.types
+            .contains_key(names::APISERVER_STORAGE_DB_TOTAL_SIZE_IN_BYTES)
+    );
 }
 
 #[test]
-fn label_and_help_escaping_and_special_numbers() {
-    let mut enc = MetricsEncoder::new();
-    let mut out = String::new();
-    let _ = enc
-        .encode_custom_to_fmt(&mut out, |w| {
-            w.write_header(
-                "custom_escape_test",
-                "Help with \\backslash and\nnewline",
-                MetricType::Gauge,
-            )?;
-            w.write_gauge_sample(
-                "custom_escape_test",
-                &[("path", "a\\b\"c\nd"), ("utf8", "k8s-λ-pod")],
-                i64::MIN,
-            )?;
-            w.write_header("custom_floats", "Special float values", MetricType::Gauge)?;
-            w.write_float_gauge_sample("custom_floats", &[("kind", "nan")], f64::NAN)?;
-            w.write_float_gauge_sample("custom_floats", &[("kind", "pos_inf")], f64::INFINITY)?;
-            w.write_float_gauge_sample("custom_floats", &[("kind", "neg_inf")], f64::NEG_INFINITY)?;
-            w.write_float_gauge_sample("custom_floats", &[("kind", "pi")], 3.25)?;
-            Ok(())
-        })
-        .expect("custom encode");
+fn label_and_help_escaping_and_extreme_floats() {
+    let extreme_cases: &[(&str, f64)] = &[
+        ("e100", 1e100),
+        ("e_neg100", 1e-100),
+        ("max", f64::MAX),
+        ("min", f64::MIN),
+        ("min_pos", f64::MIN_POSITIVE),
+        ("subnormal", f64::from_bits(1)),
+        ("pi", 3.25),
+    ];
 
-    assert!(out.contains("# HELP custom_escape_test Help with \\\\backslash and\\nnewline\n"));
-    assert!(out.contains("path=\"a\\\\b\\\"c\\nd\""));
-    assert!(out.contains(&format!(" {}", i64::MIN)));
-    assert!(out.contains("custom_floats{kind=\"nan\"} NaN\n"));
-    assert!(out.contains("custom_floats{kind=\"pos_inf\"} +Inf\n"));
-    assert!(out.contains("custom_floats{kind=\"neg_inf\"} -Inf\n"));
-    assert!(out.contains("custom_floats{kind=\"pi\"} 3.25\n"));
+    for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+        let mut enc = MetricsEncoder::new().with_format(format);
+        let mut out = String::new();
+        let _ = enc
+            .encode_custom_to_fmt(&mut out, |w| {
+                w.write_header(
+                    "custom_escape_test",
+                    "Help with \"quotes\", \\backslash and\nnewline",
+                    MetricType::Gauge,
+                )?;
+                w.write_gauge_sample(
+                    "custom_escape_test",
+                    &[("path", "a\\b\"c\nd"), ("utf8", "k8s-λ-pod")],
+                    i64::MIN,
+                )?;
+                w.write_header(
+                    "custom_floats",
+                    "Special & extreme floats",
+                    MetricType::Gauge,
+                )?;
+                w.write_float_gauge_sample("custom_floats", &[("kind", "nan")], f64::NAN)?;
+                w.write_float_gauge_sample("custom_floats", &[("kind", "pos_inf")], f64::INFINITY)?;
+                w.write_float_gauge_sample(
+                    "custom_floats",
+                    &[("kind", "neg_inf")],
+                    f64::NEG_INFINITY,
+                )?;
+                w.write_float_gauge_sample("custom_floats", &[("kind", "neg_zero")], -0.0)?;
+                w.write_float_gauge_sample("custom_floats", &[("kind", "pos_zero")], 0.0)?;
+                for &(kind, val) in extreme_cases {
+                    w.write_float_gauge_sample("custom_floats", &[("kind", kind)], val)?;
+                }
+                // Counter without _total suffix in custom emit should also satisfy OpenMetrics.
+                w.write_header(
+                    "custom_events_total",
+                    "Counter with _total",
+                    MetricType::Counter,
+                )?;
+                w.write_counter_sample("custom_events_total", &[], 42)?;
+                w.write_header(
+                    "custom_bare_counter",
+                    "Counter without _total",
+                    MetricType::Counter,
+                )?;
+                w.write_counter_sample("custom_bare_counter", &[], 7)?;
+                Ok(())
+            })
+            .expect("custom encode");
 
-    let doc = parse_prometheus_text(&out);
-    let escaped_sample = doc
-        .samples
-        .iter()
-        .find(|s| s.name == "custom_escape_test")
-        .expect("escaped sample");
-    assert_eq!(
-        escaped_sample.labels[0],
-        ("path".into(), "a\\b\"c\nd".into())
-    );
-    assert_eq!(
-        escaped_sample.labels[1],
-        ("utf8".into(), "k8s-λ-pod".into())
-    );
+        assert!(out.contains(
+            "# HELP custom_escape_test Help with \\\"quotes\\\", \\\\backslash and\\nnewline\n"
+        ));
+        assert!(out.contains("path=\"a\\\\b\\\"c\\nd\""));
+        assert!(out.contains(&format!(" {}", i64::MIN)));
+        assert!(out.contains("custom_floats{kind=\"nan\"} NaN\n"));
+        assert!(out.contains("custom_floats{kind=\"pos_inf\"} +Inf\n"));
+        assert!(out.contains("custom_floats{kind=\"neg_inf\"} -Inf\n"));
+        assert!(out.contains("custom_floats{kind=\"neg_zero\"} 0\n"));
+        assert!(out.contains("custom_floats{kind=\"pos_zero\"} 0\n"));
+
+        let doc = parse_exposition(&out, format);
+        let escaped_sample = doc
+            .samples
+            .iter()
+            .find(|s| s.name == "custom_escape_test")
+            .expect("escaped sample");
+        assert_eq!(
+            escaped_sample.labels[0],
+            ("path".into(), "a\\b\"c\nd".into())
+        );
+        assert_eq!(
+            escaped_sample.labels[1],
+            ("utf8".into(), "k8s-λ-pod".into())
+        );
+
+        // Every extreme finite float must round-trip accurately (never silently truncated!).
+        for &(kind, expected) in extreme_cases {
+            let sample = doc
+                .samples
+                .iter()
+                .find(|s| {
+                    s.name == "custom_floats"
+                        && s.labels.iter().any(|(k, v)| k == "kind" && v == kind)
+                })
+                .unwrap_or_else(|| panic!("missing float sample {kind}"));
+            let parsed: f64 = sample
+                .value
+                .parse()
+                .unwrap_or_else(|e| panic!("failed to parse {kind} ({}): {e}", sample.value));
+            assert_eq!(
+                parsed.to_bits(),
+                expected.to_bits(),
+                "float {kind} did not round-trip accurately: formatted as {}",
+                sample.value
+            );
+        }
+    }
 }
 
 #[test]
@@ -541,7 +860,7 @@ fn histogram_bucket_boundaries_and_exact_nanosecond_sum() {
     hist.observe_duration(&SPEC, Duration::from_millis(10));
     hist.observe_duration(&SPEC, Duration::from_millis(100));
     hist.observe_duration(&SPEC, Duration::from_millis(250));
-    // NaN is ignored; negative clamps to 0.
+    // NaN is ignored.
     hist.observe_secs(&SPEC, f64::NAN);
 
     let snap = hist.snapshot();
@@ -570,7 +889,7 @@ fn histogram_bucket_boundaries_and_exact_nanosecond_sum() {
     assert!(out.contains("test_dur_seconds_sum 0.362000001\n"));
     assert!(out.contains("test_dur_seconds_count 5\n"));
 
-    let _doc = parse_prometheus_text(&out);
+    let _doc = parse_exposition(&out, Format::PrometheusText004);
 }
 
 #[test]
@@ -593,14 +912,19 @@ fn labeled_table_cardinality_cap_and_name_validators() {
     assert_eq!(table.len(), 3);
     assert_eq!(table.dropped_count(), 0);
 
-    // 4th distinct label exceeds capacity and is cleanly dropped.
+    // 4th distinct label exceeds capacity and is cleanly dropped on a single lock-free scan.
     assert!(
         table
             .register(["secrets"], rk_metrics::Counter::new)
             .is_none()
     );
+    assert!(
+        table
+            .get_or_register(["events"], rk_metrics::Counter::new)
+            .is_none()
+    );
     assert_eq!(table.len(), 3);
-    assert_eq!(table.dropped_count(), 1);
+    assert_eq!(table.dropped_count(), 2);
 
     // Validators.
     assert!(is_valid_metric_name(
@@ -617,6 +941,6 @@ fn labeled_table_cardinality_cap_and_name_validators() {
     assert!(!is_valid_label_name("__name__"));
     assert!(!is_valid_label_name("1label"));
 
-    // Verify default buckets constant has strictly ascending bounds and exact label count.
-    assert_eq!(APISERVER_DURATION_BUCKETS.bounds.len(), 15);
+    // Verify upstream 23-bucket API server spec length.
+    assert_eq!(APISERVER_DURATION_BUCKETS.bounds.len(), 23);
 }

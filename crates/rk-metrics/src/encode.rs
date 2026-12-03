@@ -194,6 +194,11 @@ impl StackFmt {
     }
 
     #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
@@ -301,27 +306,44 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         }
     }
 
-    /// Writes `# HELP <name> <escaped_help>\n# TYPE <name> <type>\n`.
+    /// Writes `# HELP <family> <escaped_help>\n# TYPE <family> <type>\n`.
+    ///
+    /// In [`Format::OpenMetrics100`], counter family names strip any trailing `_total`
+    /// suffix on `# HELP` and `# TYPE` lines per OpenMetrics 1.0.0 §4.1, while
+    /// [`Self::write_counter_sample`] retains `_total` on sample lines. In
+    /// [`Format::PrometheusText004`], the full metric name is emitted unchanged.
     pub fn write_header(
         &mut self,
         name: &str,
         help: &str,
         metric_type: MetricType,
     ) -> Result<(), S::Error> {
+        let header_name =
+            if self.format == Format::OpenMetrics100 && metric_type == MetricType::Counter {
+                match name.strip_suffix("_total") {
+                    Some(base) if !base.is_empty() => base,
+                    _ => name,
+                }
+            } else {
+                name
+            };
+
         self.push_str("# HELP ")?;
-        self.push_str(name)?;
+        self.push_str(header_name)?;
         self.push_ascii(b' ')?;
         self.write_escaped_help(help)?;
         self.push_ascii(b'\n')?;
 
         self.push_str("# TYPE ")?;
-        self.push_str(name)?;
+        self.push_str(header_name)?;
         self.push_ascii(b' ')?;
         self.push_str(metric_type.as_str(self.format))?;
         self.push_ascii(b'\n')
     }
 
     /// Writes a counter sample line (`<name>{...} <value>\n`).
+    ///
+    /// In [`Format::OpenMetrics100`], ensures the sample line ends with `_total`.
     pub fn write_counter_sample(
         &mut self,
         name: &str,
@@ -329,6 +351,9 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         value: u64,
     ) -> Result<(), S::Error> {
         self.push_str(name)?;
+        if self.format == Format::OpenMetrics100 && !name.ends_with("_total") {
+            self.push_str("_total")?;
+        }
         self.write_labels(labels, None)?;
         self.push_ascii(b' ')?;
         self.write_u64(value)?;
@@ -446,6 +471,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         for (i, &b) in bytes.iter().enumerate() {
             let esc = match b {
                 b'\\' => "\\\\",
+                b'"' => "\\\"",
                 b'\n' => "\\n",
                 _ => continue,
             };
@@ -534,6 +560,11 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
 
     /// Formats `f64` using canonical Prometheus special tokens (`NaN`, `+Inf`, `-Inf`)
     /// and a 64-byte stack buffer for finite values.
+    ///
+    /// * Both `+0.0` and `-0.0` normalize cleanly to `"0"` (never bare `"-0"`).
+    /// * If decimal formatting exceeds 64 bytes (e.g., `1e100`, `1e-100`, `f64::MAX`,
+    ///   `f64::MIN_POSITIVE`), falls back to exact round-tripping scientific notation
+    ///   (`{v:e}`, always <= 24 bytes) instead of silently truncating.
     fn write_f64(&mut self, v: f64) -> Result<(), S::Error> {
         if v.is_nan() {
             return self.push_str("NaN");
@@ -544,8 +575,16 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         if v == f64::NEG_INFINITY {
             return self.push_str("-Inf");
         }
+        if v == 0.0 {
+            return self.push_ascii(b'0');
+        }
         let mut sf = StackFmt::new();
-        let _ = fmt::Write::write_fmt(&mut sf, format_args!("{v}"));
+        if fmt::Write::write_fmt(&mut sf, format_args!("{v}")).is_ok() {
+            return self.push_str(sf.as_str());
+        }
+        sf.clear();
+        fmt::Write::write_fmt(&mut sf, format_args!("{v:e}"))
+            .expect("scientific notation for finite f64 fits in 64-byte StackFmt");
         self.push_str(sf.as_str())
     }
 }
