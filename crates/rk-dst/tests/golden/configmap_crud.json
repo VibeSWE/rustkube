@@ -1,81 +1,408 @@
 {
   "name": "configmap-crud-cas",
-  "source": "kube-apiserver v1.37.2 (etcd 3.6) — hand-curated from upstream response shapes; re-record with a live cluster before Phase 1 exit",
-  "description": "Create / AlreadyExists / Get / CAS Update / stale-RV Conflict / NotFound / List / Delete preconditions. Upstream RVs are etcd revisions with gaps; uids, timestamps and managedFields are volatile and normalised away.",
+  "source": "kube-apiserver Kubernetes v1.37.3 (etcd Version: 3.7.3, live recording on gboat)",
+  "description": "Create / AlreadyExists / Get / CAS Update / stale-RV Conflict / NotFound / List / Delete preconditions. Recorded verbatim from upstream kube-apiserver; uids, timestamps and managedFields are normalised away at replay.",
   "steps": [
     {
       "note": "create",
-      "request": {"verb": "create", "resource": "configmaps", "namespace": "default",
-                  "body": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "app-config", "labels": {"app": "web"}}, "data": {"mode": "blue"}}},
-      "response": {"code": 201, "body": {"apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": "app-config", "namespace": "default", "uid": "6f1c4a52-1b7e-4c3e-9d0a-2f5b7c1e9a10", "resourceVersion": "48211",
-                     "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"app": "web"},
-                     "managedFields": [{"manager": "kubectl-create", "operation": "Update", "apiVersion": "v1", "time": "2026-11-30T10:00:00Z", "fieldsType": "FieldsV1", "fieldsV1": {"f:data": {".": {}, "f:mode": {}}}}]},
-        "data": {"mode": "blue"}}}
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "default",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "app-config",
+            "labels": {
+              "app": "web"
+            }
+          },
+          "data": {
+            "mode": "blue"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "app-config",
+            "namespace": "default",
+            "uid": "a98ab311-8c77-4b6a-b4fa-d7efc59b6e41",
+            "resourceVersion": "72",
+            "creationTimestamp": "2026-12-03T17:35:25Z",
+            "labels": {
+              "app": "web"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T17:35:25Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:mode": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "mode": "blue"
+          }
+        }
+      }
     },
     {
       "note": "create again -> 409 AlreadyExists",
-      "request": {"verb": "create", "resource": "configmaps", "namespace": "default",
-                  "body": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "app-config"}, "data": {"mode": "green"}}},
-      "response": {"code": 409, "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-        "message": "configmaps \"app-config\" already exists", "reason": "AlreadyExists", "details": {"name": "app-config", "kind": "configmaps"}, "code": 409}}
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "default",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "app-config"
+          },
+          "data": {
+            "mode": "green"
+          }
+        }
+      },
+      "response": {
+        "code": 409,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "configmaps \"app-config\" already exists",
+          "reason": "AlreadyExists",
+          "details": {
+            "name": "app-config",
+            "kind": "configmaps"
+          },
+          "code": 409
+        }
+      }
     },
     {
       "note": "get",
-      "request": {"verb": "get", "resource": "configmaps", "namespace": "default", "name": "app-config"},
-      "response": {"code": 200, "body": {"apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": "app-config", "namespace": "default", "uid": "6f1c4a52-1b7e-4c3e-9d0a-2f5b7c1e9a10", "resourceVersion": "48211",
-                     "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"app": "web"}},
-        "data": {"mode": "blue"}}}
+      "request": {
+        "verb": "get",
+        "resource": "configmaps",
+        "namespace": "default",
+        "name": "app-config"
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "app-config",
+            "namespace": "default",
+            "uid": "a98ab311-8c77-4b6a-b4fa-d7efc59b6e41",
+            "resourceVersion": "72",
+            "creationTimestamp": "2026-12-03T17:35:25Z",
+            "labels": {
+              "app": "web"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T17:35:25Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:mode": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "mode": "blue"
+          }
+        }
+      }
     },
     {
       "note": "CAS update with the create RV",
-      "request": {"verb": "update", "resource": "configmaps", "namespace": "default", "name": "app-config",
-                  "body": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "app-config", "resourceVersion": "$rv:0", "labels": {"app": "web"}}, "data": {"mode": "green"}}},
-      "response": {"code": 200, "body": {"apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": "app-config", "namespace": "default", "uid": "6f1c4a52-1b7e-4c3e-9d0a-2f5b7c1e9a10", "resourceVersion": "48215",
-                     "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"app": "web"}},
-        "data": {"mode": "green"}}}
+      "request": {
+        "verb": "update",
+        "resource": "configmaps",
+        "namespace": "default",
+        "name": "app-config",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "app-config",
+            "resourceVersion": "$rv:0",
+            "labels": {
+              "app": "web"
+            }
+          },
+          "data": {
+            "mode": "green"
+          }
+        }
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "app-config",
+            "namespace": "default",
+            "uid": "a98ab311-8c77-4b6a-b4fa-d7efc59b6e41",
+            "resourceVersion": "73",
+            "creationTimestamp": "2026-12-03T17:35:25Z",
+            "labels": {
+              "app": "web"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T17:35:25Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:mode": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "mode": "green"
+          }
+        }
+      }
     },
     {
       "note": "update with the now-stale RV -> 409 Conflict",
-      "request": {"verb": "update", "resource": "configmaps", "namespace": "default", "name": "app-config",
-                  "body": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "app-config", "resourceVersion": "$rv:0"}, "data": {"mode": "red"}}},
-      "response": {"code": 409, "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-        "message": "Operation cannot be fulfilled on configmaps \"app-config\": the object has been modified; please apply your changes to the latest version and try again",
-        "reason": "Conflict", "details": {"name": "app-config", "kind": "configmaps"}, "code": 409}}
+      "request": {
+        "verb": "update",
+        "resource": "configmaps",
+        "namespace": "default",
+        "name": "app-config",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "app-config",
+            "resourceVersion": "$rv:0"
+          },
+          "data": {
+            "mode": "red"
+          }
+        }
+      },
+      "response": {
+        "code": 409,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "Operation cannot be fulfilled on configmaps \"app-config\": the object has been modified; please apply your changes to the latest version and try again",
+          "reason": "Conflict",
+          "details": {
+            "name": "app-config",
+            "kind": "configmaps"
+          },
+          "code": 409
+        }
+      }
     },
     {
       "note": "get missing -> 404",
-      "request": {"verb": "get", "resource": "configmaps", "namespace": "default", "name": "nope"},
-      "response": {"code": 404, "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-        "message": "configmaps \"nope\" not found", "reason": "NotFound", "details": {"name": "nope", "kind": "configmaps"}, "code": 404}}
+      "request": {
+        "verb": "get",
+        "resource": "configmaps",
+        "namespace": "default",
+        "name": "nope"
+      },
+      "response": {
+        "code": 404,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "configmaps \"nope\" not found",
+          "reason": "NotFound",
+          "details": {
+            "name": "nope",
+            "kind": "configmaps"
+          },
+          "code": 404
+        }
+      }
     },
     {
       "note": "list (items omit apiVersion/kind; list RV is cluster-wide)",
-      "request": {"verb": "list", "resource": "configmaps", "namespace": "default"},
-      "response": {"code": 200, "body": {"kind": "ConfigMapList", "apiVersion": "v1", "metadata": {"resourceVersion": "48230"},
-        "items": [{"metadata": {"name": "app-config", "namespace": "default", "uid": "6f1c4a52-1b7e-4c3e-9d0a-2f5b7c1e9a10", "resourceVersion": "48215",
-                                "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"app": "web"}}, "data": {"mode": "green"}}]}}
+      "request": {
+        "verb": "list",
+        "resource": "configmaps",
+        "namespace": "default"
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMapList",
+          "apiVersion": "v1",
+          "metadata": {
+            "resourceVersion": "73"
+          },
+          "items": [
+            {
+              "metadata": {
+                "name": "app-config",
+                "namespace": "default",
+                "uid": "a98ab311-8c77-4b6a-b4fa-d7efc59b6e41",
+                "resourceVersion": "73",
+                "creationTimestamp": "2026-12-03T17:35:25Z",
+                "labels": {
+                  "app": "web"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T17:35:25Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:mode": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:app": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "mode": "green"
+              }
+            }
+          ]
+        }
+      }
     },
     {
       "note": "delete with stale precondition -> 409",
-      "request": {"verb": "delete", "resource": "configmaps", "namespace": "default", "name": "app-config", "resource_version": "$rv:0"},
-      "response": {"code": 409, "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-        "message": "Operation cannot be fulfilled on configmaps \"app-config\": Precondition failed: ResourceVersion in precondition: 48211, ResourceVersion in object meta: 48215",
-        "reason": "Conflict", "details": {"name": "app-config", "kind": "configmaps"}, "code": 409}}
+      "request": {
+        "verb": "delete",
+        "resource": "configmaps",
+        "namespace": "default",
+        "name": "app-config",
+        "resource_version": "$rv:0"
+      },
+      "response": {
+        "code": 409,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "Operation cannot be fulfilled on ConfigMap \"app-config\": the ResourceVersion in the precondition (72) does not match the ResourceVersion in record (73). The object might have been modified",
+          "reason": "Conflict",
+          "details": {
+            "name": "app-config",
+            "kind": "ConfigMap"
+          },
+          "code": 409
+        }
+      }
     },
     {
       "note": "delete",
-      "request": {"verb": "delete", "resource": "configmaps", "namespace": "default", "name": "app-config"},
-      "response": {"code": 200, "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success",
-        "details": {"name": "app-config", "kind": "configmaps", "uid": "6f1c4a52-1b7e-4c3e-9d0a-2f5b7c1e9a10"}}}
+      "request": {
+        "verb": "delete",
+        "resource": "configmaps",
+        "namespace": "default",
+        "name": "app-config"
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Success",
+          "details": {
+            "name": "app-config",
+            "kind": "configmaps",
+            "uid": "a98ab311-8c77-4b6a-b4fa-d7efc59b6e41"
+          }
+        }
+      }
     },
     {
       "note": "delete again -> 404",
-      "request": {"verb": "delete", "resource": "configmaps", "namespace": "default", "name": "app-config"},
-      "response": {"code": 404, "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-        "message": "configmaps \"app-config\" not found", "reason": "NotFound", "details": {"name": "app-config", "kind": "configmaps"}, "code": 404}}
+      "request": {
+        "verb": "delete",
+        "resource": "configmaps",
+        "namespace": "default",
+        "name": "app-config"
+      },
+      "response": {
+        "code": 404,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "configmaps \"app-config\" not found",
+          "reason": "NotFound",
+          "details": {
+            "name": "app-config",
+            "kind": "configmaps"
+          },
+          "code": 404
+        }
+      }
     }
   ]
 }

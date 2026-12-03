@@ -1,91 +1,583 @@
 {
   "name": "watch-resume-selector-watchlist-410",
-  "source": "kube-apiserver v1.37.2 watch cache (etcd 3.6, compaction via etcdctl) — hand-curated from upstream response shapes; re-record before Phase 2 exit",
-  "description": "Watch resume from RV, selector-transition synthesis (DELETED carries the previous object stamped with the event RV), WatchList initial events + initial-events-end BOOKMARK, 410 Expired ERROR event after compaction.",
+  "source": "kube-apiserver Kubernetes v1.37.3 (etcd Version: 3.7.3, --watch-cache=false, compaction via etcdctl, live recording on gboat)",
+  "description": "Watch resume from RV, selector-transition synthesis (DELETED carries the previous object stamped with the event RV), WatchList initial events + initial-events-end BOOKMARK, 410 Expired ERROR event after compaction. Recorded verbatim from upstream kube-apiserver.",
   "steps": [
     {
-      "request": {"verb": "create", "resource": "configmaps", "namespace": "team-a",
-                  "body": {"metadata": {"name": "a", "labels": {"tier": "fe"}}, "data": {"v": "1"}}},
-      "response": {"code": 201, "body": {"apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": "a", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000a", "resourceVersion": "100", "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"tier": "fe"}},
-        "data": {"v": "1"}}}
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "body": {
+          "metadata": {
+            "name": "a",
+            "labels": {
+              "tier": "fe"
+            }
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "a",
+            "namespace": "team-a",
+            "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
+            "resourceVersion": "83",
+            "creationTimestamp": "2026-12-03T17:35:28Z",
+            "labels": {
+              "tier": "fe"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T17:35:28Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:tier": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      }
     },
     {
-      "request": {"verb": "create", "resource": "configmaps", "namespace": "team-a",
-                  "body": {"metadata": {"name": "b", "labels": {"tier": "be"}}, "data": {"v": "1"}}},
-      "response": {"code": 201, "body": {"apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": "b", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000b", "resourceVersion": "101", "creationTimestamp": "2026-11-30T10:00:01Z", "labels": {"tier": "be"}},
-        "data": {"v": "1"}}}
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "body": {
+          "metadata": {
+            "name": "b",
+            "labels": {
+              "tier": "be"
+            }
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "b",
+            "namespace": "team-a",
+            "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d",
+            "resourceVersion": "84",
+            "creationTimestamp": "2026-12-03T17:35:28Z",
+            "labels": {
+              "tier": "be"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T17:35:28Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:tier": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      }
     },
     {
       "note": "resume after a: only b is delivered",
-      "request": {"verb": "watch", "resource": "configmaps", "namespace": "team-a", "resource_version": "$rv:0"},
-      "response": {"code": 200, "body": null, "events": [
-        {"type": "ADDED", "object": {"apiVersion": "v1", "kind": "ConfigMap",
-          "metadata": {"name": "b", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000b", "resourceVersion": "101", "creationTimestamp": "2026-11-30T10:00:01Z", "labels": {"tier": "be"}},
-          "data": {"v": "1"}}}]}
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "resource_version": "$rv:0"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "b",
+                "namespace": "team-a",
+                "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d",
+                "resourceVersion": "84",
+                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "labels": {
+                  "tier": "be"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T17:35:28Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          }
+        ]
+      }
     },
     {
       "note": "move a from tier=fe to tier=be",
-      "request": {"verb": "update", "resource": "configmaps", "namespace": "team-a", "name": "a",
-                  "body": {"metadata": {"name": "a", "resourceVersion": "$rv:0", "labels": {"tier": "be"}}, "data": {"v": "2"}}},
-      "response": {"code": 200, "body": {"apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": "a", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000a", "resourceVersion": "102", "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"tier": "be"}},
-        "data": {"v": "2"}}}
+      "request": {
+        "verb": "update",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "name": "a",
+        "body": {
+          "metadata": {
+            "name": "a",
+            "resourceVersion": "$rv:0",
+            "labels": {
+              "tier": "be"
+            }
+          },
+          "data": {
+            "v": "2"
+          }
+        }
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "a",
+            "namespace": "team-a",
+            "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
+            "resourceVersion": "88",
+            "creationTimestamp": "2026-12-03T17:35:28Z",
+            "labels": {
+              "tier": "be"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T17:35:30Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:tier": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "2"
+          }
+        }
+      }
     },
     {
       "note": "tier=fe watcher sees a selector-exit DELETED carrying the OLD object at the NEW RV",
-      "request": {"verb": "watch", "resource": "configmaps", "namespace": "team-a", "resource_version": "$rv:1", "label_selector": "tier=fe"},
-      "response": {"code": 200, "body": null, "events": [
-        {"type": "DELETED", "object": {"apiVersion": "v1", "kind": "ConfigMap",
-          "metadata": {"name": "a", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000a", "resourceVersion": "102", "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"tier": "fe"}},
-          "data": {"v": "1"}}}]}
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "resource_version": "$rv:1",
+        "label_selector": "tier=fe"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "DELETED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "a",
+                "namespace": "team-a",
+                "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
+                "resourceVersion": "88",
+                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "labels": {
+                  "tier": "fe"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T17:35:28Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          }
+        ]
+      }
     },
     {
       "note": "tier=be watcher sees a selector-enter ADDED",
-      "request": {"verb": "watch", "resource": "configmaps", "namespace": "team-a", "resource_version": "$rv:1", "label_selector": "tier=be"},
-      "response": {"code": 200, "body": null, "events": [
-        {"type": "ADDED", "object": {"apiVersion": "v1", "kind": "ConfigMap",
-          "metadata": {"name": "a", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000a", "resourceVersion": "102", "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"tier": "be"}},
-          "data": {"v": "2"}}}]}
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "resource_version": "$rv:1",
+        "label_selector": "tier=be"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "a",
+                "namespace": "team-a",
+                "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
+                "resourceVersion": "88",
+                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "labels": {
+                  "tier": "be"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T17:35:30Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "2"
+              }
+            }
+          }
+        ]
+      }
     },
     {
       "note": "WatchList: sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true",
-      "request": {"verb": "watch", "resource": "configmaps", "namespace": "team-a", "label_selector": "tier=be", "send_initial_events": true},
-      "response": {"code": 200, "body": null, "events": [
-        {"type": "ADDED", "object": {"apiVersion": "v1", "kind": "ConfigMap",
-          "metadata": {"name": "a", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000a", "resourceVersion": "102", "creationTimestamp": "2026-11-30T10:00:00Z", "labels": {"tier": "be"}},
-          "data": {"v": "2"}}},
-        {"type": "ADDED", "object": {"apiVersion": "v1", "kind": "ConfigMap",
-          "metadata": {"name": "b", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000b", "resourceVersion": "101", "creationTimestamp": "2026-11-30T10:00:01Z", "labels": {"tier": "be"}},
-          "data": {"v": "1"}}},
-        {"type": "BOOKMARK", "object": {"kind": "ConfigMap", "apiVersion": "v1",
-          "metadata": {"resourceVersion": "102", "annotations": {"k8s.io/initial-events-end": "true"}}}}]}
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "label_selector": "tier=be",
+        "send_initial_events": true
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "a",
+                "namespace": "team-a",
+                "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
+                "resourceVersion": "88",
+                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "labels": {
+                  "tier": "be"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T17:35:30Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "2"
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "b",
+                "namespace": "team-a",
+                "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d",
+                "resourceVersion": "84",
+                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "labels": {
+                  "tier": "be"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T17:35:28Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          },
+          {
+            "type": "BOOKMARK",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "resourceVersion": "88",
+                "annotations": {
+                  "k8s.io/initial-events-end": "true"
+                }
+              }
+            }
+          }
+        ]
+      }
     },
     {
       "note": "etcdctl compact <current>",
-      "request": {"verb": "compact"},
-      "response": {"code": 200, "body": {}}
+      "request": {
+        "verb": "compact"
+      },
+      "response": {
+        "code": 200,
+        "body": {}
+      }
     },
     {
       "note": "resume from a compacted RV -> ERROR event with 410 Expired",
-      "request": {"verb": "watch", "resource": "configmaps", "namespace": "team-a", "resource_version": "$rv:0"},
-      "response": {"code": 200, "body": null, "events": [
-        {"type": "ERROR", "object": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-          "message": "too old resource version: 100 (102)", "reason": "Expired", "code": 410}}]}
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "resource_version": "$rv:0"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ERROR",
+            "object": {
+              "kind": "Status",
+              "apiVersion": "v1",
+              "metadata": {},
+              "status": "Failure",
+              "message": "The resourceVersion for the provided watch is too old.",
+              "reason": "Expired",
+              "code": 410
+            }
+          }
+        ]
+      }
     },
     {
-      "request": {"verb": "delete", "resource": "configmaps", "namespace": "team-a", "name": "b"},
-      "response": {"code": 200, "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success",
-        "details": {"name": "b", "kind": "configmaps", "uid": "0d7a6f8e-0000-4000-8000-00000000000b"}}}
+      "request": {
+        "verb": "delete",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "name": "b"
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Success",
+          "details": {
+            "name": "b",
+            "kind": "configmaps",
+            "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d"
+          }
+        }
+      }
     },
     {
       "note": "resume after the update: DELETED b carries the last object at the deletion RV",
-      "request": {"verb": "watch", "resource": "configmaps", "namespace": "team-a", "resource_version": "$rv:3"},
-      "response": {"code": 200, "body": null, "events": [
-        {"type": "DELETED", "object": {"apiVersion": "v1", "kind": "ConfigMap",
-          "metadata": {"name": "b", "namespace": "team-a", "uid": "0d7a6f8e-0000-4000-8000-00000000000b", "resourceVersion": "103", "creationTimestamp": "2026-11-30T10:00:01Z", "labels": {"tier": "be"}},
-          "data": {"v": "1"}}}]}
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "team-a",
+        "resource_version": "$rv:3"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "DELETED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "b",
+                "namespace": "team-a",
+                "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d",
+                "resourceVersion": "89",
+                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "labels": {
+                  "tier": "be"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T17:35:28Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          }
+        ]
+      }
     }
   ]
 }

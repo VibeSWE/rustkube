@@ -211,6 +211,17 @@ fn conflict(resource: &str, name: &str) -> ApiResponse {
     ApiResponse::ok(409, status(409, "Conflict", msg, Some(name), resource))
 }
 
+/// Upstream `genericregistry/store.go` reports failed DELETE preconditions with the
+/// singular `Kind` (e.g. `"ConfigMap"`) in `Status.details.kind`, unlike PUT CAS
+/// conflicts which report the plural resource (`"configmaps"`).
+fn delete_precondition_conflict(resource: &str, name: &str) -> ApiResponse {
+    let (_, kind) = type_meta(resource);
+    let msg = format!(
+        "Operation cannot be fulfilled on {kind} \"{name}\": the ResourceVersion in the precondition does not match the ResourceVersion in record. The object might have been modified"
+    );
+    ApiResponse::ok(409, status(409, "Conflict", msg, Some(name), &kind))
+}
+
 fn bad_request(resource: &str, msg: String) -> ApiResponse {
     ApiResponse::ok(400, status(400, "BadRequest", msg, None, resource))
 }
@@ -443,7 +454,7 @@ impl ApiHandler for K8sModelOracle {
                     return not_found(resource, name);
                 };
                 if resource_version.as_deref().is_some_and(|rv| parse_rv(rv) != Some(cur.mod_rev)) {
-                    return conflict(resource, name);
+                    return delete_precondition_conflict(resource, name);
                 }
                 self.commit(resource, namespace, name, None);
                 ApiResponse::ok(200, delete_success(resource, name, cur.obj.pointer("/metadata/uid").unwrap_or(&Value::Null)))
@@ -593,8 +604,10 @@ impl<S: KvStore> StoreBackedApi<S> {
         name: &str,
         key: &Bytes,
         explicit: Option<Option<u64>>,
+        is_delete: bool,
         build: impl Fn(&KvEntry) -> TxnRequest,
     ) -> Result<(TxnOutcome, KvEntry), ApiResponse> {
+        let on_conflict = || if is_delete { delete_precondition_conflict(resource, name) } else { conflict(resource, name) };
         for _ in 0..16 {
             let cur = match block_on(self.store.get(key, None)) {
                 Ok((Some(c), _)) => c,
@@ -605,18 +618,18 @@ impl<S: KvStore> StoreBackedApi<S> {
             if let Some(expect) = explicit {
                 match expect {
                     Some(rv) => req.expect = rk_store_api::ExpectRev::Exact(Revision(rv)),
-                    None => return Err(conflict(resource, name)),
+                    None => return Err(on_conflict()),
                 }
             }
             match block_on(self.store.txn(req)) {
                 Ok(out @ TxnOutcome::Committed { .. }) => return Ok((out, cur)),
                 Ok(TxnOutcome::Conflict { current: None, .. }) | Err(StoreError::NotFound) => return Err(not_found(resource, name)),
-                Ok(TxnOutcome::Conflict { .. }) if explicit.is_some() => return Err(conflict(resource, name)),
+                Ok(TxnOutcome::Conflict { .. }) if explicit.is_some() => return Err(on_conflict()),
                 Ok(TxnOutcome::Conflict { .. }) => continue,
                 Err(e) => return Err(store_error(resource, name, &e)),
             }
         }
-        Err(conflict(resource, name))
+        Err(on_conflict())
     }
 
     fn drain(&self, resource: &str, mut w: S::Watch, filter: &SelectorWatchFilter) -> Vec<WatchRecord> {
@@ -670,7 +683,7 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
             ApiRequest::Update { resource, namespace, name, body } => {
                 let key = Self::key(resource, namespace, name);
                 let explicit = body.pointer("/metadata/resourceVersion").and_then(Value::as_str).map(parse_rv);
-                let result = self.cas(resource, name, &key, explicit, |cur| {
+                let result = self.cas(resource, name, &key, explicit, false, |cur| {
                     let obj = prepare_update(namespace, name, body, &Self::decode(cur));
                     TxnRequest::update(key.clone(), cur.mod_rev, Self::encode(&obj))
                 });
@@ -683,7 +696,7 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
             ApiRequest::Delete { resource, namespace, name, resource_version } => {
                 let key = Self::key(resource, namespace, name);
                 let explicit = resource_version.as_deref().map(parse_rv);
-                match self.cas(resource, name, &key, explicit, |cur| TxnRequest::delete(key.clone(), Some(cur.mod_rev))) {
+                match self.cas(resource, name, &key, explicit, true, |cur| TxnRequest::delete(key.clone(), Some(cur.mod_rev))) {
                     Ok((_, prev)) => {
                         let obj = Self::decode(&prev);
                         ApiResponse::ok(200, delete_success(resource, name, obj.pointer("/metadata/uid").unwrap_or(&Value::Null)))
