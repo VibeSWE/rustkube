@@ -54,6 +54,19 @@ pub use mtu::{
     validate_network_for_underlay_with_flannel_conf,
 };
 pub use netlink::{KernelLinkInfo, KernelRoute};
+
+/// Pure, socket-free `NETLINK_ROUTE` wire codecs behind the netns helpers.
+///
+/// Hidden and unstable: exposed only so property tests and fuzzers can drive the
+/// exact parsers that decode kernel replies (`tests/proptest_parsers.rs`).
+#[doc(hidden)]
+pub mod netlink_wire {
+    pub use crate::netlink::{
+        LinkLookup, MalformedNlmsg, NlMessages, NlMsg, RouteDumpProgress, decode_rtax_mtu,
+        encode_route_replace, nl_messages, nlmsg_errno, parse_ack, parse_getlink_reply,
+        parse_ifinfomsg, parse_route_dump, parse_rtmsg, rebuild_metrics_with_mtu,
+    };
+}
 pub use netns::{
     DEFAULT_NETNS_DIR, NetnsHandle, NetnsManager, clamp_routes_mtu_in_netns, delete_netns_path,
     get_link_info_in_netns, list_routes_in_netns, run_in_netns,

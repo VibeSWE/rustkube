@@ -263,6 +263,7 @@ dependencies = [
 name = "rk-cni"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "rustix",
  "serde",
  "serde_json",
@@ -300,6 +301,7 @@ name = "rk-mvcc-cacher"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "proptest",
  "rk-dst",
  "rk-meta-soa",
  "rk-store-api",
@@ -327,6 +329,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "miniz_oxide",
+ "proptest",
  "serde",
  "serde_json",
  "tokio",
