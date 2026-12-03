@@ -17,7 +17,7 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 25,
+  "pass": 29,
   "fail": 0,
   "skip": 0
  },
@@ -117,6 +117,154 @@
     },
     {
      "check": "metadata.annotations absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields-hidden",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "s1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.managedFields absent",
+     "ok": true
+    },
+    {
+     "check": "data == {\"a\": \"1\", \"b\": \"2\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields-hidden-yaml",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "yaml"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "apiVersion: v1\ndata:\n  a: \"1\"\n  b: \"2\"\nkind: ConfigMap\nmetadata:\n  creationTimestamp: \"<timestamp>\"\n  name: s1\n  namespace: <ns>\n  resourceVersion: \"<rv>\"\n  uid: <uid:1>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out lacks 'managedFields'",
+     "ok": true
+    },
+    {
+     "check": "out contains 'name: s1'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields-shown-yaml",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "yaml",
+    "--show-managed-fields"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "apiVersion: v1\ndata:\n  a: \"1\"\n  b: \"2\"\nkind: ConfigMap\nmetadata:\n  creationTimestamp: \"<timestamp>\"\n  managedFields:\n  - apiVersion: v1\n    fieldsType: FieldsV1\n    fieldsV1:\n      f:data:\n        f:a: {}\n        f:b: {}\n    manager: kubectl\n    operation: Apply\n    time: \"<timestamp>\"\n  name: s1\n  namespace: <ns>\n  resourceVersion: \"<rv>\"\n  uid: <uid:1>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'managedFields:', 'manager: kubectl', 'operation: Apply'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields-raw",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/s1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMap",
+     "apiVersion": "v1",
+     "metadata": {
+      "name": "s1",
+      "namespace": "<ns>",
+      "uid": "<uid:1>",
+      "resourceVersion": "<rv>",
+      "creationTimestamp": "<timestamp>",
+      "managedFields": [
+       {
+        "manager": "kubectl",
+        "operation": "Apply",
+        "apiVersion": "v1",
+        "time": "<timestamp>",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:data": {
+          "f:a": {},
+          "f:b": {}
+         }
+        }
+       }
+      ]
+     },
+     "data": {
+      "a": "1",
+      "b": "2"
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "API returns managedFields",
      "ok": true
     }
    ]

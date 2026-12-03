@@ -236,6 +236,7 @@
    "kind": "bg_start",
    "compare": "none",
    "cmd": [
+    "-v=8",
     "port-forward",
     "pod/${pod}",
     ":8080"
@@ -269,6 +270,7 @@
    "kind": "bg_start",
    "compare": "none",
    "cmd": [
+    "-v=8",
     "port-forward",
     "pod/${pod}",
     ":8080"
@@ -302,6 +304,7 @@
    "kind": "bg_start",
    "compare": "none",
    "cmd": [
+    "-v=8",
     "port-forward",
     "service/pf",
     ":80"
@@ -335,6 +338,7 @@
    "kind": "bg_start",
    "compare": "none",
    "cmd": [
+    "-v=8",
     "port-forward",
     "deployment/pf",
     ":8080"

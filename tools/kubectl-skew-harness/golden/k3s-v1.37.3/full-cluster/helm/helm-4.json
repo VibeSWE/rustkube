@@ -17,7 +17,7 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 27,
+  "pass": 31,
   "fail": 0,
   "skip": 0
  },
@@ -335,17 +335,128 @@
    ],
    "status": "pass",
    "rc": 0,
-   "stdout": {
-    "apiVersion": "v1",
-    "kind": "List",
-    "metadata": {
-     "resourceVersion": ""
+   "stdout": [
+    {
+     "name": "rel-api",
+     "replicas": 1,
+     "readyReplicas": 1,
+     "availableReplicas": 1
+    },
+    {
+     "name": "rel-web",
+     "replicas": 1,
+     "readyReplicas": 1,
+     "availableReplicas": 1
     }
+   ],
+   "stderr": "",
+   "checks": [
+    {
+     "check": "Deployments ['rel-api', 'rel-web'] each have 1/1 ready replicas",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "web-pod",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pods",
+    "-l",
+    "app.kubernetes.io/instance=rel,tier=web",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "len(items) == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "api-pod",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pods",
+    "-l",
+    "app.kubernetes.io/instance=rel,tier=api",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "len(items) == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "web-to-api-service",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/pods/<web_pod>:8080/proxy/dial?request=hostname&protocol=http&host=rel-api&port=80&tries=1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "reached": [
+     "rel-api"
+    ],
+    "errors": null
    },
    "stderr": "",
    "checks": [
     {
-     "check": "all Deployments ready",
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "pod -> Service rel-api answered by a rel-api pod",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "api-to-web-service",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/pods/<api_pod>:8080/proxy/dial?request=hostname&protocol=http&host=rel-web.<ns>.svc&port=80&tries=1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "reached": [
+     "rel-web"
+    ],
+    "errors": null
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "pod -> Service rel-web answered by a rel-web pod",
      "ok": true
     }
    ]

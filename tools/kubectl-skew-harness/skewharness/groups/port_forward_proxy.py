@@ -1,10 +1,27 @@
 from __future__ import annotations
 
-from ..dsl import (NODES, bg_start, bg_stop, bg_wait, cap_jp, cap_re, cm, deployment, err_has, has, http, jp, k, lines_eq,
-                   pending_pod, py)
+from ..dsl import (
+    NODES,
+    bg_start,
+    bg_stop,
+    bg_wait,
+    cap_jp,
+    cap_re,
+    cm,
+    deployment,
+    err_has,
+    has,
+    http,
+    jp,
+    k,
+    lines_eq,
+    pending_pod,
+    py,
+)
 from ..podio import local_get
 
 SPDY = {"KUBECTL_PORT_FORWARD_WEBSOCKETS": "false"}
+SPDY_MAX_MINOR = 37  # kubectl 1.38 always port-forwards over WebSocket
 FWD = r"Forwarding from 127\.0\.0\.1:(\d+) ->"
 
 
@@ -16,14 +33,19 @@ def _agnhost() -> dict:
     return d
 
 
-def _forward(name: str, target: str, port: str, env: dict | None = None) -> list:
+def _forward(name: str, target: str, port: str, env: dict | None = None, transport: str = "websocket") -> list:
+    """kubectl >= 1.31 port-forwards over WebSocket (SPDY tunnelled in WebSocket,
+    ``SPDY/3.1+portforward.k8s.io``) and silently falls back to SPDY; the forward
+    runs with -v=8 and the stop step asserts what was negotiated. kubectl 1.38
+    ignores the SPDY opt-out, so a forced-SPDY forward runs with kubectl <= 1.37."""
+    mm = {"max_minor": SPDY_MAX_MINOR} if transport == "spdy" else {}
     return [
-        bg_start(f"pf-{name}", "port-forward", target, port, env=env or {}, requires=NODES),
-        bg_wait(f"pf-{name}-ready", f"pf-{name}", until=lambda t: "Forwarding from 127.0.0.1" in t, timeout=30, requires=NODES,
+        bg_start(f"pf-{name}", "port-forward", target, port, env=env or {}, requires=NODES, **mm, transport=transport),
+        bg_wait(f"pf-{name}-ready", f"pf-{name}", until=lambda t: "Forwarding from 127.0.0.1" in t, timeout=30, requires=NODES, **mm,
                 capture={f"port_{name.replace('-', '_')}": cap_re(FWD)}),
-        py(f"pf-{name}-get", local_get(f"port_{name.replace('-', '_')}", "/hostname", n=8), requires=NODES, parse="json",
+        py(f"pf-{name}-get", local_get(f"port_{name.replace('-', '_')}", "/hostname", n=8), requires=NODES, **mm, parse="json",
            checks=[jp("ok", 8), jp("distinct", ['[200, "${pod}"]'])]),
-        bg_stop(f"pf-{name}-stop", f"pf-{name}", requires=NODES, compare="none"),
+        bg_stop(f"pf-{name}-stop", f"pf-{name}", requires=NODES, **mm, compare="none", transport=transport),
     ]
 
 
@@ -49,7 +71,7 @@ def steps():
         k("pf-pod", "get", "pods", "-l", "app=pf", "-o", "json", parse="json", requires=NODES, compare="rc",
           capture={"pod": cap_jp("items[0].metadata.name")}),
         *_forward("pod-ws", "pod/${pod}", ":8080"),
-        *_forward("pod-spdy", "pod/${pod}", ":8080", env=SPDY),
+        *_forward("pod-spdy", "pod/${pod}", ":8080", env=SPDY, transport="spdy"),
         *_forward("svc", "service/pf", ":80"),
         *_forward("deploy", "deployment/pf", ":8080"),
         # API server proxy subresources.

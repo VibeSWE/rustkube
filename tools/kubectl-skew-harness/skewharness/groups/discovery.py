@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from ..dsl import err_has, has, http, jp, jp_true, k, lacks
+from ..dsl import crd_steps, err_has, has, http, jp, jp_true, k, lacks, lines_eq
 
 # GA group-versions served by default by every conformant 1.36-1.38 API server.
 # Anything else (K3s' helm.cattle.io, metrics.k8s.io, beta APIs) is filtered out
@@ -16,11 +16,13 @@ GA = [
 ]
 GA_GROUPS = sorted({gv.split("/")[0] for gv in GA if "/" in gv})
 AGG_ACCEPT = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+OPENAPI_V2_PB = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf"
+OPENAPI_V2_PB_SERVED = "application/com.github.proto-openapi.spec.v2.v1.0+protobuf"  # what kube-apiserver answers with
 
 
 def _version(d):
     return {
-        "clientVersion": {k_: d["clientVersion"][k_] for k_ in ("major", "minor")},
+        "clientVersion": {k_: d["clientVersion"][k_] for k_ in ("major", "minor", "gitVersion")},
         "serverVersion": {"major": d["serverVersion"]["major"], "minor": re.sub(r"\D.*$", "", d["serverVersion"]["minor"]),
                           "gitVersion": re.sub(r"^(v\d+\.\d+)\..*$", r"\1.x", d["serverVersion"]["gitVersion"])},
     }
@@ -52,6 +54,21 @@ def _agg_filter(d):
 
 def _openapi_paths(d):
     return sorted(p for p in d.get("paths", {}) if p == "api/v1" or any(p == f"apis/{gv}" for gv in GA))
+
+
+def _openapi_v2(d):
+    """The v2 document differs per server (CRDs, aggregated APIs): keep what the checks assert."""
+    body = d.get("body") or {}
+    if "openapi" in body:  # protobuf, decoded
+        doc = body["openapi"]
+        defs = doc.get("definitions", [])
+        return {"status": d["status"], "headers": d["headers"], "swagger": doc.get("swagger"), "title": doc.get("title"),
+                "has_configmap": "io.k8s.api.core.v1.ConfigMap" in defs, "decodeError": body.get("decodeError")}
+    if not isinstance(body, dict):
+        return {"status": d["status"], "headers": d["headers"], "body": body if d["status"] != 200 else "<non-json>"}
+    return {"status": d["status"], "headers": d["headers"], "swagger": body.get("swagger"), "title": (body.get("info") or {}).get("title"),
+            "has_configmap": "io.k8s.api.core.v1.ConfigMap" in (body.get("definitions") or {}),
+            "configmap_get": "get" in ((body.get("paths") or {}).get("/api/v1/namespaces/{namespace}/configmaps/{name}") or {})}
 
 
 def _configmap_schema(d):
@@ -105,4 +122,29 @@ def steps():
         k("disco-cache-cold", "api-resources", "--cache-dir=${work}/disco", "--api-group=apps", "-o", "name", compare="rc"),
         k("disco-cache-warm", "api-resources", "--cached", "--cache-dir=${work}/disco", "--api-group=apps", "-o", "name", "-v=6", compare="stdout",
           checks=[has("deployments.apps\n"), lacks("/apis?timeout", where="err")]),
+        # OpenAPI v2 (kubectl explain / validation fallback, client-go): JSON and protobuf, ETag revalidation.
+        http("openapi-v2-json", "/openapi/v2", headers={"Accept": "application/json"}, timeout=60, filter=_openapi_v2,
+             capture={"etag_v2": lambda r: r.headers["etag"]},
+             checks=[jp("status", 200), jp("body.swagger", "2.0"), jp("body.info.title", "Kubernetes"),
+                     jp_true("body.definitions", lambda dd: "io.k8s.api.core.v1.ConfigMap" in dd, "ConfigMap definition present"),
+                     jp_true("headers", lambda h: "etag" in h, "ETag header present")]),
+        http("openapi-v2-json-304", "/openapi/v2", headers={"Accept": "application/json", "If-None-Match": "${etag_v2}"}, filter=_openapi_v2,
+             checks=[jp("status", 304)]),
+        http("openapi-v2-protobuf", "/openapi/v2", headers={"Accept": OPENAPI_V2_PB}, timeout=60, filter=_openapi_v2,
+             capture={"etag_v2pb": lambda r: r.headers["etag"]},
+             checks=[jp("status", 200), jp("headers.content-type", OPENAPI_V2_PB_SERVED), jp("body.openapi.swagger", "2.0"),
+                     jp("body.openapi.title", "Kubernetes"),
+                     jp_true("body.openapi.definitions", lambda dd: "io.k8s.api.core.v1.ConfigMap" in dd, "ConfigMap definition decoded from protobuf")]),
+        http("openapi-v2-protobuf-304", "/openapi/v2", headers={"Accept": OPENAPI_V2_PB, "If-None-Match": "${etag_v2pb}"}, filter=_openapi_v2,
+             checks=[jp("status", 304)]),
+        # A CRD created after the discovery cache was written: kubectl misses, invalidates the
+        # cache, re-discovers and finds the new resource; the refreshed cache then serves it.
+        k("disco-crd-miss-cached", "api-resources", "--cached", "--cache-dir=${work}/disco", "--api-group=${crdgroup}", "-o", "name",
+          rc=None, checks=[lacks("skewwidgets")]),
+        *crd_steps(),
+        k("disco-crd-get-refreshes", "get", "skewwidgets.${crdgroup}", "--cache-dir=${work}/disco", "-o", "name", retry=30,
+          checks=[lines_eq()]),
+        k("disco-crd-cached-after-refresh", "api-resources", "--cached", "--cache-dir=${work}/disco", "--api-group=${crdgroup}", "-o", "name",
+          checks=[lines_eq("skewwidgets.${crdgroup}")]),
+        k("disco-crd-shortname", "get", "skw", "--cache-dir=${work}/disco", "-o", "name", checks=[lines_eq()]),
     ]

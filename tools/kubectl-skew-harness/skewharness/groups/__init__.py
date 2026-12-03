@@ -9,8 +9,8 @@ the transcript records which steps were skipped for the active profile.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from ..dsl import API, CTRL
 from ..engine import Step
@@ -30,11 +30,24 @@ class Group:
 
 
 def _registry() -> dict[str, Group]:
-    from . import (apply_client, apply_ssa, auth, crud, discovery, exec_attach_cp, helm, logs, patch_edit,
-                   port_forward_proxy, rollout_scale_events, table_negotiation, watch)
+    from . import (
+        apply_client,
+        apply_ssa,
+        auth,
+        crud,
+        discovery,
+        exec_attach_cp,
+        helm,
+        logs,
+        patch_edit,
+        port_forward_proxy,
+        rollout_scale_events,
+        table_negotiation,
+        watch,
+    )
 
     groups = [
-        Group("discovery", "disc", "test-kubectl-discovery", "version, api-versions, api-resources, explain, /api /apis /openapi/v3, aggregated discovery + ETag", discovery.steps),
+        Group("discovery", "disc", "test-kubectl-discovery", "version, api-versions, api-resources, explain, /api /apis /openapi/v3, aggregated discovery + ETag, /openapi/v2, CRD discovery refresh", discovery.steps, uses_crd=True),
         Group("crud", "crud", "test-kubectl-crud", "create/get/list/replace/delete, output formats, selectors, chunked lists, field validation, cascade", crud.steps),
         Group("watch", "watch", "test-kubectl-watch", "get -w event order, raw watch resume from RV, WatchList bookmarks, kubectl wait", watch.steps, uses_crd=True),
         Group("table-and-negotiation", "tbl", "test-kubectl-table-and-negotiation", "server-side Table printing, PartialObjectMetadata, protobuf / 406 / gzip negotiation", table_negotiation.steps, uses_crd=True),

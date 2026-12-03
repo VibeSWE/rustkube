@@ -16,7 +16,7 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 5,
+  "pass": 6,
   "fail": 0,
   "skip": 23
  },
@@ -73,19 +73,38 @@
    "checks": []
   },
   {
+   "id": "cp-pending-source",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
    "id": "cp-pending",
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
     "cp",
-    "<work>/nothing",
+    "<work>/small.txt",
     "ep-pending:/tmp/x"
    ],
    "status": "pass",
    "rc": 1,
    "stdout": "",
-   "stderr": "error: <work>/nothing doesn't exist in local filesystem\n",
-   "checks": []
+   "stderr": "error: unable to upgrade connection: pod ep-pending does not have a host assigned\n",
+   "checks": [
+    {
+     "check": "err contains 'pod ep-pending does not have a host assigned'",
+     "ok": true
+    },
+    {
+     "check": "err lacks \"doesn't exist in local filesystem\"",
+     "ok": true
+    }
+   ]
   },
   {
    "id": "exec-not-found",
@@ -163,6 +182,7 @@
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "--",
@@ -178,6 +198,7 @@
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "-i",
     "ep1",
@@ -194,6 +215,7 @@
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "-c",
@@ -211,6 +233,7 @@
    "kind": "kubectl",
    "compare": "rc",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "--",
@@ -238,6 +261,7 @@
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "--",
@@ -253,6 +277,7 @@
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "-i",
     "ep1",
@@ -269,6 +294,7 @@
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "-c",
@@ -286,6 +312,7 @@
    "kind": "kubectl",
    "compare": "rc",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "--",

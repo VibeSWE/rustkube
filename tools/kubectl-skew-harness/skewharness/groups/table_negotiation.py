@@ -1,7 +1,26 @@
 from __future__ import annotations
 
+from ..dsl import (
+    NODES,
+    cap_jp,
+    cm,
+    crd_steps,
+    ctr,
+    deployment,
+    err_has,
+    has,
+    http,
+    jp,
+    jp_absent,
+    jp_len,
+    jp_true,
+    k,
+    lines_eq,
+    pod,
+    wait_ready,
+    widget,
+)
 from ..normalize import headless_table
-from ..dsl import cm, crd_steps, deployment, err_has, has, http, jp, jp_absent, jp_len, jp_true, k, lines_eq, widget
 
 TABLE = "application/json;as=Table;v=v1;g=meta.k8s.io"
 POM = "application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io"
@@ -16,8 +35,29 @@ def _cols(r, ctx):
 
 
 def _proto_only(d):
-    # Bytes length depends on RV/uid widths, so keep only the envelope.
-    return {"status": d["status"], "headers": d["headers"], "magic": (d.get("body") or {}).get("magic")}
+    """The decoded protobuf body (envelope + object) is the evidence; byte
+    lengths depend on RV/uid widths and are not kept."""
+    body = d.get("body") or {}
+    return {"status": d["status"], "headers": d["headers"], **{k_: v for k_, v in body.items() if k_ != "bytes"}}
+
+
+def _pb_items(d):
+    body = d.get("body") or {}
+    obj = (body.get("unknown") or {}).get("object") or {}
+    return {"status": d["status"], "headers": d["headers"], "magic": body.get("magic"),
+            "envelope": {k_: v for k_, v in (body.get("unknown") or {}).items() if k_ != "object"},
+            "kind": obj.get("kind"), "names": sorted(i.get("metadata", {}).get("name") for i in obj.get("items", []))}
+
+
+def _columns(d):
+    body = d.get("body") or {}
+    return {"status": d["status"], "kind": body.get("kind"), "columns": [(c["name"], c["type"], c.get("format", ""), c.get("priority", 0))
+                                                                          for c in body.get("columnDefinitions", [])],
+            "rows": len(body.get("rows") or [])}
+
+
+def _header_only(text):
+    return text.split("\n", 1)[0] + "\n"
 
 
 def _names_only(d):
@@ -80,17 +120,38 @@ def steps():
         http("as-pom", CMS + "/t1", headers={"Accept": POM},
              checks=[jp("body.kind", "PartialObjectMetadata"), jp("body.metadata.name", "t1"), jp_absent("body.data")]),
         http("as-pom-crd", WIDGETS + "/tw1", headers={"Accept": POM}, checks=[jp("body.kind", "PartialObjectMetadata"), jp_absent("body.spec")]),
+        # Protobuf is decoded, not just sniffed: k8s\0 magic + runtime.Unknown envelope + the object itself.
         http("protobuf-get", CMS + "/t1", headers={"Accept": PB}, filter=_proto_only,
-             checks=[jp("status", 200), jp("headers.content-type", PB), jp("body.magic", "6b387300")]),
-        http("protobuf-list", CMS, headers={"Accept": PB}, filter=_proto_only, checks=[jp("status", 200), jp("body.magic", "6b387300")]),
+             checks=[jp("status", 200), jp("headers.content-type", PB), jp("body.magic", "6b387300"),
+                     jp("body.unknown.apiVersion", "v1"), jp("body.unknown.kind", "ConfigMap"), jp("body.unknown.contentType", ""),
+                     jp("body.unknown.object.metadata.name", "t1"), jp("body.unknown.object.metadata.namespace", "${ns}"),
+                     jp("body.unknown.object.metadata.labels", {"tier": "web", "t": "yes"}),
+                     jp("body.unknown.object.data", {"a": "1", "b": "2"}), jp_absent("body.decodeError"), jp_absent("body.unknown.object._unknownFields"),
+                     jp_true("body.unknown.object.metadata.uid", bool, "uid decoded"), jp_true("body.unknown.object.metadata.resourceVersion", bool, "resourceVersion decoded")]),
+        http("protobuf-list", CMS + "?labelSelector=t%3Dyes", headers={"Accept": PB}, filter=_pb_items,
+             checks=[jp("status", 200), jp("body.magic", "6b387300"), jp("body.unknown.kind", "ConfigMapList"),
+                     jp_true("body.unknown.object.items", lambda it: sorted(i["metadata"]["name"] for i in it) == ["t1", "t2"], "items t1, t2 decoded")]),
+        # Protobuf watch: length-prefixed frames, each a WatchEvent envelope around a protobuf object.
+        http("protobuf-watch-start-rv", CMS + "?labelSelector=tier%3Dweb", capture={"rv_pbw": cap_jp("body.metadata.resourceVersion")}, compare="rc",
+             checks=[jp("status", 200)]),
+        k("protobuf-watch-change", "label", "configmap", "t1", "pbw=1", checks=[has("configmap/t1 labeled")]),
+        http("protobuf-watch", CMS + "?watch=1&timeoutSeconds=2&labelSelector=tier%3Dweb&resourceVersion=${rv_pbw}", headers={"Accept": PB},
+             timeout=20, rv="rank", filter=_proto_only,
+             checks=[jp("status", 200), jp("headers.content-type", PB + ";stream=watch"), jp_len("body.events", 1),
+                     jp("body.events[0].type", "MODIFIED"), jp("body.events[0].object.kind", "ConfigMap"),
+                     jp("body.events[0].object.metadata.name", "t1"), jp("body.events[0].object.metadata.labels.pbw", "1"),
+                     jp("body.events[0].object.data", {"a": "1", "b": "2"})]),
         http("protobuf-table-406", CMS, headers={"Accept": "application/vnd.kubernetes.protobuf;as=Table;v=v1;g=meta.k8s.io"}, filter=_proto_only, rc=1,
              checks=[jp("status", 406)]),
-        http("protobuf-pom-list", CMS, headers={"Accept": "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io"},
-             filter=_proto_only, checks=[jp("status", 200), jp("body.magic", "6b387300")]),
+        http("protobuf-pom-list", CMS + "?labelSelector=t%3Dyes", headers={"Accept": "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io"},
+             filter=_pb_items, checks=[jp("status", 200), jp("body.magic", "6b387300"), jp("body.unknown.apiVersion", "meta.k8s.io/v1"),
+                                       jp("body.unknown.kind", "PartialObjectMetadataList"),
+                                       jp_true("body.unknown.object.items", lambda it: sorted(i["metadata"]["name"] for i in it) == ["t1", "t2"], "metadata-only items t1, t2")]),
         http("protobuf-crd-fallback-json", WIDGETS + "/tw1", headers={"Accept": f"{PB}, application/json"},
              checks=[jp("status", 200), jp("headers.content-type", "application/json"), jp("body.spec.color", "blue")]),
         http("protobuf-crd-406", WIDGETS + "/tw1", headers={"Accept": PB}, rc=1, filter=_proto_only,
-             checks=[jp("status", 406), jp("headers.content-type", PB)]),
+             checks=[jp("status", 406), jp("headers.content-type", PB), jp("body.unknown.kind", "Status"),
+                     jp("body.unknown.object.code", 406), jp("body.unknown.object.reason", "NotAcceptable")]),
         http("bogus-accept-406", CMS + "/t1", headers={"Accept": "application/x-bogus"}, rc=1, checks=[jp("status", 406), jp("body.reason", "NotAcceptable")]),
         http("json-wildcard-accept", CMS + "/t1", headers={"Accept": "*/*"}, checks=[jp("status", 200), jp("headers.content-type", "application/json")]),
         http("unsupported-media-type", CMS, method="POST", headers={"Content-Type": "application/x-bogus"}, body="{}", rc=1,
@@ -101,5 +162,20 @@ def steps():
         http("gzip-small-not-compressed", CMS + "/t1", headers={"Accept-Encoding": "gzip"},
              checks=[jp_true("headers", lambda h: "content-encoding" not in h, "small responses are not gzipped")]),
     ]
-    return crd_steps() + setup + printing + wire
+    nodes = [
+        # Full cluster: Pod and Node printers (server-side Table columns and kubectl's rendering).
+        k("mk-pod", "create", "-f", "-", requires=NODES, stdin=pod("tp1", ctr("c", "sleep", "3600"))),
+        wait_ready("tp1-ready", "pod/tp1"),
+        k("table-pod-wide", "get", "pod", "tp1", "-o", "wide", requires=NODES,
+          checks=[has("NAME", "READY", "STATUS", "RESTARTS", "AGE", "IP", "NODE", "NOMINATED NODE", "READINESS GATES", "1/1", "Running")]),
+        http("as-table-pods", "/api/v1/namespaces/${ns}/pods", headers={"Accept": TABLE}, requires=NODES, filter=_columns,
+             checks=[jp_true("body.columnDefinitions", lambda c: [x["name"] for x in c] == ["Name", "Ready", "Status", "Restarts", "Age", "IP", "Node",
+                                                                                         "Nominated Node", "Readiness Gates"], "Pod columns")]),
+        # Node cells are host facts (OS image, kernel, runtime): only the header is compared.
+        k("table-node-wide", "get", "nodes", "-o", "wide", requires=NODES, filter=_header_only,
+          checks=[has("NAME", "STATUS", "ROLES", "AGE", "VERSION", "INTERNAL-IP", "EXTERNAL-IP", "OS-IMAGE", "KERNEL-VERSION", "CONTAINER-RUNTIME", "Ready")]),
+        http("as-table-nodes", "/api/v1/nodes", headers={"Accept": TABLE}, requires=NODES, filter=_columns,
+             checks=[jp_true("body.columnDefinitions", lambda c: [x["name"] for x in c][:5] == ["Name", "Status", "Roles", "Age", "Version"], "Node columns")]),
+    ]
+    return crd_steps() + setup + printing + wire + nodes
 

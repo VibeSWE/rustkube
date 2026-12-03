@@ -16,9 +16,9 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 53,
+  "pass": 64,
   "fail": 0,
-  "skip": 0
+  "skip": 7
  },
  "steps": [
   {
@@ -722,7 +722,7 @@
    "compare": "full",
    "cmd": [
     "GET",
-    "/api/v1/namespaces/<ns>/configmaps?labelSelector=chunk%3Dyes&limit=3&continue=eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6OTEzNCwic3RhcnQiOiIvY2h1bmstMlx1MDAwMCJ9"
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=chunk%3Dyes&limit=3&continue=<cont1>"
    ],
    "status": "pass",
    "rc": 0,
@@ -869,7 +869,7 @@
    "compare": "full",
    "cmd": [
     "GET",
-    "/api/v1/namespaces/<ns>/configmaps?labelSelector=chunk%3Dyes&limit=3&continue=eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6OTEzNCwic3RhcnQiOiIvY2h1bmstNVx1MDAwMCJ9"
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=chunk%3Dyes&limit=3&continue=<cont2>"
    ],
    "status": "pass",
    "rc": 0,
@@ -1722,6 +1722,381 @@
      "ok": true
     }
    ]
+  },
+  {
+   "id": "fin-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "k": "v"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "finalizers": [
+      "skew.rustkube.dev/hold"
+     ],
+     "name": "fin1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:14>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.finalizers == [\"skew.rustkube.dev/hold\"]",
+     "ok": true
+    },
+    {
+     "check": "metadata.deletionTimestamp absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "fin1",
+    "--wait=false"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"fin1\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"fin1\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-terminating",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "fin1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "k": "v"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "deletionGracePeriodSeconds": 0,
+     "deletionTimestamp": "<timestamp>",
+     "finalizers": [
+      "skew.rustkube.dev/hold"
+     ],
+     "name": "fin1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:14>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "deletionTimestamp set",
+     "ok": true
+    },
+    {
+     "check": "metadata.deletionGracePeriodSeconds == 0",
+     "ok": true
+    },
+    {
+     "check": "metadata.finalizers == [\"skew.rustkube.dev/hold\"]",
+     "ok": true
+    },
+    {
+     "check": "data == {\"k\": \"v\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-update-while-terminating",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "label",
+    "configmap",
+    "fin1",
+    "still=here"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/fin1 labeled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/fin1 labeled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-add-finalizer-rejected",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "fin1",
+    "--type=json",
+    "-p",
+    "[{\"op\":\"add\",\"path\":\"/metadata/finalizers/-\",\"value\":\"skew.rustkube.dev/late\"}]"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "The ConfigMap \"fin1\" is invalid: metadata.finalizers: Forbidden: no new finalizers can be added if the object is being deleted, found new finalizers []string{\"skew.rustkube.dev/late\"}\n",
+   "checks": [
+    {
+     "check": "err contains 'Forbidden', 'no new finalizers can be added if the object is being deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-delete-again",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "fin1",
+    "--wait=false"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"fin1\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"fin1\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-remove-finalizer",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "fin1",
+    "--type=json",
+    "-p",
+    "[{\"op\":\"remove\",\"path\":\"/metadata/finalizers\"}]"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/fin1 patched\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/fin1 patched'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-gone",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "fin1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): configmaps \"fin1\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'configmaps \"fin1\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pending-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/grace-pending created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod/grace-pending created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pending-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "pod",
+    "grace-pending",
+    "--grace-period=30",
+    "--wait=false"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod \"grace-pending\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod \"grace-pending\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pending-gone",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "pod",
+    "grace-pending"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): pods \"grace-pending\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"grace-pending\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pod-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "grace-pod-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/grace1",
+    "--timeout=180s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "grace-pod-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "pod",
+    "grace1",
+    "--grace-period=60",
+    "--wait=false"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "grace-pod-terminating",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pod",
+    "grace1",
+    "-o",
+    "json"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "grace-pod-still-there",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "pod",
+    "grace1",
+    "-o",
+    "name"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "grace-pod-shorten",
+   "kind": "http",
+   "compare": "rc",
+   "cmd": [
+    "DELETE",
+    "/api/v1/namespaces/<ns>/pods/grace1"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "grace-pod-gone",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "pod",
+    "grace1"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
   }
  ]
 }

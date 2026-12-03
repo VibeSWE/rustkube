@@ -1,6 +1,19 @@
 from __future__ import annotations
 
-from ..dsl import cm, deployment, err_has, has, jp, jp_absent, jp_true, k, lines_eq, py
+from ..dsl import (
+    cm,
+    deployment,
+    err_has,
+    has,
+    http,
+    jp,
+    jp_absent,
+    jp_true,
+    k,
+    lacks,
+    lines_eq,
+    py,
+)
 from .apply_client import _write
 
 
@@ -35,6 +48,13 @@ def steps():
           checks=[jp("metadata.managedFields[0].manager", "kubectl"), jp("metadata.managedFields[0].operation", "Apply"),
                   jp("metadata.managedFields[0].fieldsType", "FieldsV1"), _owner("kubectl", "a"),
                   jp_absent("metadata.annotations")]),
+        # managedFields are stored but hidden by `kubectl get` unless --show-managed-fields.
+        k("ssa-managed-fields-hidden", "get", "configmap", "s1", "-o", "json", parse="json",
+          checks=[jp_absent("metadata.managedFields"), jp("data", {"a": "1", "b": "2"})]),
+        k("ssa-managed-fields-hidden-yaml", "get", "configmap", "s1", "-o", "yaml", checks=[lacks("managedFields"), has("name: s1")]),
+        k("ssa-managed-fields-shown-yaml", "get", "configmap", "s1", "-o", "yaml", "--show-managed-fields", checks=[has("managedFields:", "manager: kubectl", "operation: Apply")]),
+        http("ssa-managed-fields-raw", "/api/v1/namespaces/${ns}/configmaps/s1",
+             checks=[jp("status", 200), jp_true("body.metadata.managedFields", lambda m: any(x.get("manager") == "kubectl" for x in m), "API returns managedFields")]),
         k("ssa-reapply", "apply", "--server-side", "-f", "${work}/s1.json", checks=[has("configmap/s1 serverside-applied")]),
         k("ssa-conflict", "apply", "--server-side", "--field-manager=other", "-f", "${work}/s1-other.json", rc=1,
           checks=[err_has("Apply failed with 1 conflict", 'conflict with "kubectl"', ".data.a")]),

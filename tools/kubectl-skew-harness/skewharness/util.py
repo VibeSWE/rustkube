@@ -1,0 +1,180 @@
+"""Small shared helpers: atomic writes, child-process tracking and klog parsing."""
+
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+
+def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+    """Write `text` to `path` via a temp file in the same directory + os.replace,
+    so a reader (or an interrupted run) never sees a half-written file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ---- child processes -----------------------------------------------------------
+#
+# Every long-lived child the harness starts in its own session (background
+# kubectl, pty/attach helpers) is registered here, so a SIGTERM/SIGINT handler
+# can terminate whole process groups before the run's cleanup deletes the
+# namespaces they talk to. (subprocess.run() children are killed by
+# subprocess.run itself when the interrupt exception propagates.)
+
+_CHILDREN: set[subprocess.Popen] = set()
+_LOCK = threading.Lock()
+
+
+def register_child(p: subprocess.Popen) -> subprocess.Popen:
+    with _LOCK:
+        _CHILDREN.add(p)
+    return p
+
+
+def unregister_child(p: subprocess.Popen) -> None:
+    with _LOCK:
+        _CHILDREN.discard(p)
+
+
+def kill_process_group(p: subprocess.Popen, sig: int = signal.SIGKILL) -> None:
+    if p.poll() is not None:
+        return
+    try:
+        os.killpg(p.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        try:
+            p.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
+
+def kill_children(grace: float = 2.0) -> int:
+    """SIGTERM every registered child process group, SIGKILL stragglers. Returns how many were alive."""
+    with _LOCK:
+        procs = list(_CHILDREN)
+        _CHILDREN.clear()
+    alive = [p for p in procs if p.poll() is None]
+    for p in alive:
+        kill_process_group(p, signal.SIGTERM)
+    for p in alive:
+        try:
+            p.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            kill_process_group(p, signal.SIGKILL)
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    return len(alive)
+
+
+# ---- klog (kubectl -v=N) ----------------------------------------------------------
+
+KLOG_HEADER = re.compile(r"^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d{6}\s+\d+ [\w.-]+:\d+\] ")
+_REQ = re.compile(r'"Request" verb="(?P<verb>\w+)" url="(?P<url>[^"]*)"')
+_RESP = re.compile(r'"Response" status="(?P<status>[^"]*)"')
+STREAM_SUBRESOURCES = ("/exec", "/attach", "/portforward")
+
+
+def split_klog(text: str) -> tuple[list[str], str]:
+    """Split kubectl stderr into klog entries (header line + tab-indented / ` >`
+    continuation lines) and the remaining, non-log stderr."""
+    entries: list[str] = []
+    rest: list[str] = []
+    cur: list[str] | None = None
+    for line in text.split("\n"):
+        if KLOG_HEADER.match(line):
+            if cur is not None:
+                entries.append("\n".join(cur))
+            cur = [line]
+        elif cur is not None and (line.startswith("\t") or line.startswith(" >")):
+            cur.append(line)
+        else:
+            if cur is not None:
+                entries.append("\n".join(cur))
+                cur = None
+            rest.append(line)
+    if cur is not None:
+        entries.append("\n".join(cur))
+    return entries, "\n".join(rest)
+
+
+def _headers(entry: str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for line in entry.split("\n")[1:]:
+        line = line.strip()
+        if ":" in line and not line.startswith(">"):
+            k, v = line.split(":", 1)
+            out.setdefault(k.strip().lower(), []).append(v.strip())
+    return out
+
+
+def transport_evidence(stderr: str) -> dict:
+    """What streaming transport kubectl really negotiated, from `-v=8` logs.
+
+    kubectl silently falls back from WebSocket to SPDY when the upgrade fails,
+    so a broken WebSocket server would otherwise pass every exec/attach/
+    port-forward check. Each upgrade attempt on an exec/attach/portforward URL is
+    recorded as {"offered": websocket|spdy, "status", "upgrade", "protocol"}."""
+    entries, _ = split_klog(stderr)
+    attempts: list[dict] = []
+    pending: dict | None = None
+    for e in entries:
+        m = _REQ.search(e)
+        if m:
+            url = m.group("url").split("?")[0]
+            if url.endswith(STREAM_SUBRESOURCES):
+                h = _headers(e)
+                offered = "websocket" if "sec-websocket-protocol" in h else ("spdy" if "x-stream-protocol-version" in h else "unknown")
+                pending = {"subresource": url.rsplit("/", 1)[-1], "offered": offered,
+                           "offered_protocols": h.get("sec-websocket-protocol") or h.get("x-stream-protocol-version") or []}
+                attempts.append(pending)
+            else:
+                pending = None
+            continue
+        m = _RESP.search(e)
+        if m and pending is not None and "status" not in pending:
+            h = _headers(e)
+            pending["status"] = m.group("status")
+            upgrade = (h.get("upgrade") or [""])[0]
+            pending["upgrade"] = "websocket" if upgrade.lower() == "websocket" else upgrade
+            pending["protocol"] = (h.get("sec-websocket-protocol") or h.get("x-stream-protocol-version") or [""])[0]
+            pending = None
+    for a in attempts:
+        a.setdefault("status", "<no response>")
+        a.setdefault("upgrade", "")
+        a.setdefault("protocol", "")
+    ok = [a for a in attempts if a["status"].startswith("101")]
+    negotiated = None
+    if ok:
+        negotiated = "websocket" if ok[-1]["upgrade"] == "websocket" else ("spdy" if ok[-1]["upgrade"].upper().startswith("SPDY") else ok[-1]["upgrade"])
+    return {
+        "negotiated": negotiated,
+        "protocol": ok[-1]["protocol"] if ok else None,
+        "attempts": [{k: a[k] for k in ("subresource", "offered", "status", "upgrade", "protocol")} for a in attempts],
+        "fallback": len(attempts) > 1 and attempts[0]["offered"] != attempts[-1]["offered"],
+    }
+
+
+def strip_klog(stderr: str) -> str:
+    return split_klog(stderr)[1]

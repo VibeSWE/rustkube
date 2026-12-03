@@ -102,6 +102,12 @@ def steps():
         k("as-nobody-forbidden", "get", "configmaps", "--as=nobody", rc=1, checks=[err_has('User "nobody" cannot list resource "configmaps"')]),
         k("as-nobody-masters", "get", "configmap", "ac1", "--as=nobody", "--as-group=system:masters", "-o", "name", checks=[lines_eq("configmap/ac1")]),
         k("as-uid", "auth", "whoami", "--as=jane", "--as-uid=1234", "-o", "json", parse="json", drop=DROP_EXTRA, checks=[jp("status.userInfo.uid", "1234")]),
+        # --as-user-extra (Impersonate-Extra-*): only the impersonated extras reach the request, so `extra` is compared whole.
+        k("as-user-extra", "auth", "whoami", "--as=jane", "--as-user-extra=reason=testing", "--as-user-extra=reason=second",
+          "--as-user-extra=team=skew", "-o", "json", parse="json",
+          checks=[jp("status.userInfo.username", "jane"), jp("status.userInfo.extra", {"reason": ["testing", "second"], "team": ["skew"]})]),
+        k("as-user-extra-denied", "get", "configmaps", "--as=" + SA, "--as-user-extra=reason=x", kubeconfig="reader_kc", rc=1,
+          checks=[err_has("Forbidden", "cannot impersonate resource")]),
         # auth reconcile
         k("reconcile-create", "auth", "reconcile", "-f", "-", stdin=_role("reconciled"), checks=[has("role.rbac.authorization.k8s.io/reconciled reconciled")]),
         k("reconcile-again", "auth", "reconcile", "-f", "-", stdin=_role("reconciled"), checks=[has("reconciled")]),

@@ -16,7 +16,7 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 36,
+  "pass": 44,
   "fail": 0,
   "skip": 0
  },
@@ -28,15 +28,130 @@
    "cmd": [
     "create",
     "-f",
-    "-"
+    "-",
+    "-o",
+    "json"
    ],
    "status": "pass",
    "rc": 0,
-   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created\n",
+   "stdout": {
+    "apiVersion": "apiextensions.k8s.io/v1",
+    "kind": "CustomResourceDefinition",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 1,
+     "labels": {
+      "skew.rustkube.dev/run-id": "<run-id>"
+     },
+     "name": "skewwidgets.<crdgroup>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "conversion": {
+      "strategy": "None"
+     },
+     "group": "<crdgroup>",
+     "names": {
+      "kind": "SkewWidget",
+      "listKind": "SkewWidgetList",
+      "plural": "skewwidgets",
+      "shortNames": [
+       "skw"
+      ],
+      "singular": "skewwidget"
+     },
+     "scope": "Namespaced",
+     "versions": [
+      {
+       "additionalPrinterColumns": [
+        {
+         "jsonPath": ".spec.color",
+         "name": "Color",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".spec.replicas",
+         "name": "Replicas",
+         "type": "integer"
+        },
+        {
+         "jsonPath": ".status.phase",
+         "name": "Phase",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".metadata.creationTimestamp",
+         "name": "Age",
+         "type": "date"
+        }
+       ],
+       "name": "v1",
+       "schema": {
+        "openAPIV3Schema": {
+         "properties": {
+          "spec": {
+           "properties": {
+            "color": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          },
+          "status": {
+           "properties": {
+            "conditions": {
+             "items": {
+              "type": "object",
+              "x-kubernetes-preserve-unknown-fields": true
+             },
+             "type": "array"
+            },
+            "phase": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          }
+         },
+         "type": "object"
+        }
+       },
+       "served": true,
+       "storage": true,
+       "subresources": {
+        "scale": {
+         "specReplicasPath": ".spec.replicas",
+         "statusReplicasPath": ".status.replicas"
+        },
+        "status": {}
+       }
+      }
+     ]
+    }
+   },
    "stderr": "",
    "checks": [
     {
-     "check": "out contains 'customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created'",
+     "check": "metadata.name == \"skewwidgets.<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "spec.group == \"<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.labels.skew\\.rustkube\\.dev/run-id == \"<run-id>\"",
+     "ok": true
+    },
+    {
+     "check": "uid assigned",
      "ok": true
     }
    ]
@@ -186,7 +301,7 @@
   {
    "id": "watch-stop",
    "kind": "bg_stop",
-   "compare": "full",
+   "compare": "stdout",
    "status": "pass",
    "rc": 1,
    "stdout": [
@@ -227,7 +342,7 @@
        "name": "w1",
        "namespace": "<ns>",
        "resourceVersion": "RV#1",
-       "uid": "<uid:1>"
+       "uid": "<uid:2>"
       }
      }
     },
@@ -277,7 +392,7 @@
        "name": "w1",
        "namespace": "<ns>",
        "resourceVersion": "RV#2",
-       "uid": "<uid:1>"
+       "uid": "<uid:2>"
       }
      }
     },
@@ -327,12 +442,12 @@
        "name": "w1",
        "namespace": "<ns>",
        "resourceVersion": "RV#3",
-       "uid": "<uid:1>"
+       "uid": "<uid:2>"
       }
      }
     }
    ],
-   "stderr": "",
+   "stderr": null,
    "checks": [
     {
      "check": "event types == ['ADDED', 'MODIFIED', 'DELETED']",
@@ -371,7 +486,7 @@
      "name": "w2",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:2>"
+     "uid": "<uid:3>"
     }
    },
    "stderr": "",
@@ -435,7 +550,7 @@
    "cmd": [
     "get",
     "--raw",
-    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=3&labelSelector=w%3D2&resourceVersion=9248"
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=3&labelSelector=w%3D2&resourceVersion=<rv_w2>"
    ],
    "status": "pass",
    "rc": 0,
@@ -448,7 +563,7 @@
       "metadata": {
        "name": "w2",
        "namespace": "<ns>",
-       "uid": "<uid:2>",
+       "uid": "<uid:3>",
        "resourceVersion": "RV#1",
        "creationTimestamp": "<timestamp>",
        "labels": {
@@ -498,7 +613,7 @@
       "metadata": {
        "name": "w2",
        "namespace": "<ns>",
-       "uid": "<uid:2>",
+       "uid": "<uid:3>",
        "resourceVersion": "RV#2",
        "creationTimestamp": "<timestamp>",
        "labels": {
@@ -548,7 +663,7 @@
       "metadata": {
        "name": "w2",
        "namespace": "<ns>",
-       "uid": "<uid:2>",
+       "uid": "<uid:3>",
        "resourceVersion": "RV#3",
        "creationTimestamp": "<timestamp>",
        "labels": {
@@ -614,7 +729,7 @@
    ],
    "status": "pass",
    "rc": 0,
-   "stdout": [],
+   "stdout": "",
    "stderr": "",
    "checks": [
     {
@@ -660,7 +775,7 @@
       "metadata": {
        "name": "w3a",
        "namespace": "<ns>",
-       "uid": "<uid:3>",
+       "uid": "<uid:4>",
        "resourceVersion": "RV#1",
        "creationTimestamp": "<timestamp>",
        "labels": {
@@ -694,7 +809,7 @@
       "metadata": {
        "name": "w3b",
        "namespace": "<ns>",
-       "uid": "<uid:4>",
+       "uid": "<uid:5>",
        "resourceVersion": "RV#2",
        "creationTimestamp": "<timestamp>",
        "labels": {
@@ -726,7 +841,7 @@
       "kind": "ConfigMap",
       "apiVersion": "v1",
       "metadata": {
-       "resourceVersion": "RV#2",
+       "resourceVersion": "<initial-events-end>",
        "annotations": {
         "k8s.io/initial-events-end": "true"
        }
@@ -738,6 +853,324 @@
    "checks": [
     {
      "check": "2 initial ADDED events then a BOOKMARK annotated k8s.io/initial-events-end=true",
+     "ok": true
+    },
+    {
+     "check": "initial-events-end bookmark RV >= every initial ADDED RV",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-expired-410",
+   "kind": "http",
+   "compare": "rc",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&resourceVersion=1&timeoutSeconds=5&labelSelector=w%3D4"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "watch from a too-old RV: exactly one ERROR event 410 Expired, or (history still held) an empty replay",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-relist",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=w%3D4"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "items": []
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "len(body.items) == 0",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "w4-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/w4\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/w4']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-resume-after-relist",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=3&labelSelector=w%3D4&resourceVersion=<rv_relist>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": [
+    {
+     "type": "ADDED",
+     "object": {
+      "kind": "ConfigMap",
+      "apiVersion": "v1",
+      "metadata": {
+       "name": "w4",
+       "namespace": "<ns>",
+       "uid": "<uid:6>",
+       "resourceVersion": "RV#1",
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "4"
+       },
+       "managedFields": [
+        {
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           ".": {},
+           "f:z": {}
+          },
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         }
+        }
+       ]
+      },
+      "data": {
+       "z": "1"
+      }
+     }
+    }
+   ],
+   "stderr": "",
+   "checks": [
+    {
+     "check": "event types == ['ADDED']",
+     "ok": true
+    },
+    {
+     "check": "[0].object.metadata.name == \"w4\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "list-rv-exact",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=w%3D4&resourceVersion=<rv_relist>&resourceVersionMatch=Exact"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "items": []
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "len(body.items) == 0",
+     "ok": true
+    },
+    {
+     "check": "body.metadata.resourceVersion == \"<rv_relist>\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "list-rv-not-older-than",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=w%3D4&resourceVersion=<rv_relist>&resourceVersionMatch=NotOlderThan"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "items": [
+      {
+       "metadata": {
+        "name": "w4",
+        "namespace": "<ns>",
+        "uid": "<uid:6>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "w": "4"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:z": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:w": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "z": "1"
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "len(body.items) == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "bookmark-start-rv",
+   "kind": "http",
+   "compare": "rc",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=w%3D5"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-bookmark",
+   "kind": "py",
+   "compare": "full",
+   "note": "GET /api/v1/namespaces/${ns}/configmaps?watch=1&allowWatchBookmarks=true&timeoutSeconds=8&labelSelector=w%3D5&resourceVersion=<rv_bm>",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "types": [
+     "BOOKMARK"
+    ],
+    "bookmark": {
+     "kind": "ConfigMap",
+     "apiVersion": "v1",
+     "metadata_keys": [
+      "resourceVersion"
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "idle watch with allowWatchBookmarks gets only BOOKMARK events with RV >= the start RV",
      "ok": true
     }
    ]

@@ -1,5 +1,5 @@
 {
-  "comment": "Pinned client tools for the kubectl skew harness. SHA256s are the publishers' own checksums (dl.k8s.io *.sha256, get.helm.sh *.sha256sum, GitHub release SHA256SUMS / checksums.txt), verified against the downloaded bytes on gboat on 2026-12-03. No v1.38 GA exists yet (dl.k8s.io stable-1.38.txt is empty; latest-1.38.txt = v1.38.0-beta.0), so the 1.38 slot pins the newest published 1.38 build; bump it to v1.38.0 once released.",
+  "comment": "Pinned client tools for the kubectl skew harness. SHA256s are the publishers' own checksums (dl.k8s.io *.sha256, get.helm.sh *.sha256sum, GitHub release SHA256SUMS / checksums.txt), verified against the downloaded bytes on gboat on 2026-12-03. No v1.38 GA exists yet (dl.k8s.io stable-1.38.txt returns HTTP 404; latest-1.38.txt = v1.38.0-beta.0), so the 1.38 slot pins the newest published 1.38 build; bump it to v1.38.0 once released.",
   "resolved_on": "2026-12-03",
   "kubectl": {
     "1.36": {

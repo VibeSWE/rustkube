@@ -8,7 +8,13 @@ values that are *legitimately* nondeterministic are rewritten:
 * identity: ``uid`` -> ``<uid:N>`` (N = order of first appearance in the
   transcript, so an ``ownerReferences[].uid`` still matches its owner's uid);
 * ``resourceVersion`` -> ``<rv>`` (opaque), or ``RV#k`` (rank among the RVs of
-  one document) for steps whose output order matters, e.g. watch streams;
+  one document) for steps whose output order matters, e.g. watch streams. Only
+  object/list metadata and object references are touched: a ConfigMap
+  ``data.resourceVersion`` key is user data and is kept. The WatchList
+  ``initial-events-end`` bookmark carries a snapshot RV that may legitimately
+  be ahead of the last initial event (an unrelated write in between), so it
+  becomes ``<initial-events-end>`` once it is checked to be ``>=`` every
+  initial ``ADDED`` RV (``<initial-events-end:stale>`` otherwise);
 * time: RFC 3339 strings (``creationTimestamp``, ``managedFields[].time``,
   conditions, ``restartedAt``), RFC 1123Z (``describe``), Go ``time.String()``
   (helm), and AGE-style duration cells in printed tables;
@@ -30,7 +36,8 @@ import copy
 import ipaddress
 import json
 import re
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 TS_RFC3339 = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")
 TS_RFC1123Z = re.compile(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} [+-]\d{4}")
@@ -40,8 +47,11 @@ TS_GO = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? [+-]\d{4}(?: 
 UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 JWT = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 RV_TEXT = re.compile(r'''(?P<k>["']?resourceVersion["']?\s*[:=]\s*)(?P<q>["']?)\d+(?P=q)''')
-LOOPBACK_PORT = re.compile(r"\b(127\.0\.0\.1|localhost|\[::1\]):\d{2,5}\b")
+B64_JWT = re.compile(r"\bZXlK[A-Za-z0-9+/]{30,}={0,2}")  # base64("eyJ...") e.g. Secret data.token
+LOOPBACK_PORT = re.compile(r"(\b127\.0\.0\.1|\blocalhost|\[::1\]):\d{2,5}\b")
 IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+# IPv6 candidates (validated with ipaddress); brackets are kept around the placeholder.
+IPV6 = re.compile(r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:[0-9A-Fa-f]{1,4}|(?:\d{1,3}\.){3}\d{1,3})?(?![\w:.])")
 # Directory names kubectl diff and friends create under $TMPDIR.
 TMP_DIRS = re.compile(r"(?:/[\w.+-]+)*/(LIVE|MERGED)-\d+")
 # Projected SA token volume names carry a random suffix.
@@ -66,9 +76,18 @@ OPAQUE_KEYS = {
     "nodeName": "<node>",
     "holderIdentity": "<holder>",
     "reportingInstance": "<instance>",
-    "token": "<token>",
-    "continue": "<continue>",
 }
+# Keys rewritten only under a known parent (never e.g. a ConfigMap `data.token`):
+# TokenRequest `status.token`, kubeconfig `user.token`, ListMeta `metadata.continue`.
+SCOPED_OPAQUE_KEYS = {
+    "token": ({"status", "user"}, "<token>"),
+    "continue": ({"metadata"}, "<continue>"),
+}
+# Parents whose `resourceVersion` is server-issued: ObjectMeta / ListMeta, object
+# references (core/v1 + events.k8s.io Events) and DeleteOptions preconditions.
+RV_PARENTS = {"metadata", "involvedObject", "regarding", "related", "preconditions"}
+INITIAL_EVENTS_END = "k8s.io/initial-events-end"
+
 HASH_LABELS = {"pod-template-hash", "controller-revision-hash"}
 LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
 
@@ -79,6 +98,22 @@ def _is_ip(s: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _v6(m: re.Match) -> str:
+    s = m.group(0)
+    if s.count(":") < 2:
+        return s
+    try:
+        ip = ipaddress.IPv6Address(s)
+    except ValueError:
+        return s
+    return s if ip.is_loopback or ip.is_unspecified else "<ip>"
+
+
+def _v4(m: re.Match) -> str:
+    s = m.group(0)
+    return s if s.startswith("127.") or not _is_ip(s) else "<ip>"
 
 
 class Normalizer:
@@ -92,6 +127,7 @@ class Normalizer:
         self._static: list[tuple[str, str]] = [(a, b) for a, b in replacements if a]
         self._learned: dict[str, str] = {}
         self.uids: dict[str, str] = {}
+        self.collisions: list[str] = []  # dict keys that normalised to an existing key
 
     # ---- replacements -------------------------------------------------
     def add_replacement(self, literal: str, placeholder: str) -> None:
@@ -119,6 +155,7 @@ class Normalizer:
         s = TS_GO.sub("<timestamp>", s)
         s = TS_ANSIC.sub("<timestamp>", s)
         s = JWT.sub("<jwt>", s)
+        s = B64_JWT.sub("<b64-jwt>", s)
         s = UUID.sub(lambda m: self.uid(m.group(0)), s)
         s = SA_VOLUME.sub("kube-api-access-<rand>", s)
         return s
@@ -128,6 +165,7 @@ class Normalizer:
         k = self.scalar(k)
         if k.startswith("k:{"):
             k = IPV4.sub(lambda m: "<ip>" if _is_ip(m.group(0)) else m.group(0), k)
+            k = IPV6.sub(_v6, k)
         return k
 
     def text(self, s: str, tables: bool = True) -> str:
@@ -137,6 +175,7 @@ class Normalizer:
         columns are still aligned), each cell is normalised, then the table is
         re-rendered; every other line is normalised as-is."""
         s = s.replace("\r\n", "\n")
+        s = scope_rv_text(s)
         if not tables:
             return self._line(s)
         return normalize_tables(s, cell=self._line)
@@ -150,10 +189,11 @@ class Normalizer:
         s = TS_GO.sub("<timestamp>", s)
         s = TS_ANSIC.sub("<timestamp>", s)
         s = JWT.sub("<jwt>", s)
+        s = B64_JWT.sub("<b64-jwt>", s)
         s = UUID.sub(lambda m: self.uid(m.group(0)), s)
-        s = RV_TEXT.sub(lambda m: f"{m.group('k')}{m.group('q')}<rv>{m.group('q')}", s)
         s = LOOPBACK_PORT.sub(lambda m: f"{m.group(1)}:<port>", s)
-        s = IPV4.sub(lambda m: m.group(0) if m.group(0).startswith("127.") else ("<ip>" if _is_ip(m.group(0)) else m.group(0)), s)
+        s = IPV4.sub(_v4, s)
+        s = IPV6.sub(_v6, s)
         s = POD_FROM_RS.sub(lambda m: f"{m.group(1)}-<hash>-<rand>", s)
         s = RS_NAME.sub(lambda m: f"{m.group(1)}-<hash>", s)
         s = SA_VOLUME.sub("kube-api-access-<rand>", s)
@@ -176,6 +216,7 @@ class Normalizer:
         docs = copy.deepcopy(docs)
         for d in docs:
             _drop_paths(d, list(drop))
+        pin_initial_events_end(docs)
         return self.json({"stream": docs}, rv_mode=rv_mode)["stream"]
 
     def json_stream(self, text: str, rv_mode: str = "rank", drop: Iterable[str] = ()) -> list[Any]:
@@ -209,7 +250,15 @@ class Normalizer:
             out = {}
             for k, v in node.items():
                 nk = self.key(k) if isinstance(k, str) else k
-                out[nk] = self._field(k, v, ranks)
+                if nk in out:
+                    # Two distinct keys normalised to the same one (e.g. two pod IPs in a
+                    # managedFields set key): keep both, visibly, instead of overwriting.
+                    n = 2
+                    while f"{nk}<collision:{n}>" in out:
+                        n += 1
+                    self.collisions.append(str(nk))
+                    nk = f"{nk}<collision:{n}>"
+                out[nk] = self._field(k, v, ranks, key)
             return out
         if isinstance(node, list):
             return [self._walk(v, key, ranks) for v in node]
@@ -217,11 +266,15 @@ class Normalizer:
             return self.scalar(node)
         return node
 
-    def _field(self, key: str, v: Any, ranks: dict[str, str] | None) -> Any:
+    def _field(self, key: str, v: Any, ranks: dict[str, str] | None, parent: str | None = None) -> Any:
         if key == "uid" and isinstance(v, str) and v:
             return self.uid(v)
-        if key == "resourceVersion" and isinstance(v, str) and v:
+        if key == "resourceVersion" and isinstance(v, str) and v and parent in RV_PARENTS:
+            if v.startswith("<"):
+                return v  # already a placeholder (initial-events-end bookmark)
             return ranks.get(v, "<rv>") if ranks is not None else "<rv>"
+        if key in SCOPED_OPAQUE_KEYS and isinstance(v, str) and v and parent in SCOPED_OPAQUE_KEYS[key][0]:
+            return SCOPED_OPAQUE_KEYS[key][1]
         if key in OPAQUE_KEYS and isinstance(v, str) and v:
             return OPAQUE_KEYS[key]
         if key in HASH_LABELS and isinstance(v, str) and v:
@@ -251,20 +304,100 @@ class Normalizer:
 def _rv_ranks(obj: Any) -> dict[str, str]:
     seen: set[str] = set()
 
-    def visit(n: Any) -> None:
+    def visit(n: Any, parent: str | None) -> None:
         if isinstance(n, dict):
             for k, v in n.items():
-                if k == "resourceVersion" and isinstance(v, str) and v:
-                    seen.add(v)
+                if k == "resourceVersion" and isinstance(v, str) and v and parent in RV_PARENTS:
+                    if not v.startswith("<"):
+                        seen.add(v)
                 else:
-                    visit(v)
+                    visit(v, k)
         elif isinstance(n, list):
             for v in n:
-                visit(v)
+                visit(v, parent)
 
-    visit(obj)
+    visit(obj, None)
     ordered = sorted(seen, key=lambda r: (0, int(r)) if r.isdigit() else (1, r))
     return {rv: f"RV#{i + 1}" for i, rv in enumerate(ordered)}
+
+
+def _is_initial_events_end(ev: Any) -> bool:
+    if not isinstance(ev, dict) or ev.get("type") != "BOOKMARK" or not isinstance(ev.get("object"), dict):
+        return False
+    ann = (ev["object"].get("metadata") or {}).get("annotations") or {}
+    return ann.get(INITIAL_EVENTS_END) == "true"
+
+
+def pin_initial_events_end(events: list[Any]) -> None:
+    """WatchList: the initial-events-end bookmark's RV is the snapshot RV, which
+    may be ahead of the last initial ADDED event when an unrelated object changed
+    in between. Replace it with a fixed placeholder when it is ``>=`` every
+    preceding ADDED RV (``<initial-events-end:stale>`` when it is not, which is a
+    real ordering bug), so the rank of ordinary events stays strict and
+    deterministic."""
+    max_added: int | None = None
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        obj = ev.get("object") if isinstance(ev.get("object"), dict) else {}
+        rv = (obj.get("metadata") or {}).get("resourceVersion")
+        if ev.get("type") == "ADDED" and isinstance(rv, str) and rv.isdigit():
+            max_added = int(rv) if max_added is None else max(max_added, int(rv))
+        elif _is_initial_events_end(ev) and isinstance(rv, str):
+            ok = rv.isdigit() and (max_added is None or int(rv) >= max_added)
+            obj["metadata"]["resourceVersion"] = "<initial-events-end>" if ok else "<initial-events-end:stale>"
+
+
+_YAML_KEY = re.compile(r'^(?P<ind>\s*)(?:- )?(?P<q>"?)(?P<k>[^":{}\[\]]+?)(?P=q)\s*:\s*(?P<v>.*)$')
+
+
+def _line_parent(prefix: str) -> str | None:
+    """Innermost ``"key": {`` enclosing the end of `prefix` (single-line JSON)."""
+    depth = 0
+    for m in reversed(list(re.finditer(r'"([^"]+)"\s*:\s*\{|[{}]', prefix))):
+        tok = m.group(0)
+        if tok == "}":
+            depth += 1
+        elif depth:
+            depth -= 1
+        elif m.group(1):
+            return m.group(1)
+        else:
+            return None
+    return None
+
+
+def scope_rv_text(text: str) -> str:
+    """Rewrite ``resourceVersion: "123"`` in YAML / JSON text only where its
+    parent is object metadata (or an object reference), found by indentation for
+    multi-line output or by brace nesting within a single line. A user key that
+    happens to be called ``resourceVersion`` (ConfigMap ``data``) is kept."""
+    if "esourceVersion" not in text:
+        return text
+    lines = text.split("\n")
+    stack: list[tuple[int, str]] = []  # (indent, key) of container-opening lines
+    out = []
+    for line in lines:
+        m = _YAML_KEY.match(line)
+        ind = len(line) - len(line.lstrip(" "))
+        if m:
+            ind = len(m.group("ind")) + (2 if line.lstrip().startswith("- ") else 0)
+        while stack and stack[-1][0] >= ind and line.strip():
+            stack.pop()
+        if RV_TEXT.search(line):
+            block_parent = stack[-1][1] if stack else None
+
+            def sub(mm: re.Match, line=line, block_parent=block_parent) -> str:
+                inline = _line_parent(line[: mm.start()])
+                parent = inline if inline is not None else block_parent
+                return f"{mm.group('k')}{mm.group('q')}<rv>{mm.group('q')}" if parent in RV_PARENTS else mm.group(0)
+            line = RV_TEXT.sub(sub, line)
+        if m:
+            v = m.group("v").strip()
+            if v in ("", "{", "[") or v.endswith("{") or v.endswith("["):
+                stack.append((ind, m.group("k").strip()))
+        out.append(line)
+    return "\n".join(out)
 
 
 def _drop_paths(obj: Any, paths: list[str]) -> None:

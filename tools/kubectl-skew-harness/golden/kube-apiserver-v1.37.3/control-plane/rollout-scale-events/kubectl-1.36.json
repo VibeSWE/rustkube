@@ -28,15 +28,130 @@
    "cmd": [
     "create",
     "-f",
-    "-"
+    "-",
+    "-o",
+    "json"
    ],
    "status": "pass",
    "rc": 0,
-   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created\n",
+   "stdout": {
+    "apiVersion": "apiextensions.k8s.io/v1",
+    "kind": "CustomResourceDefinition",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 1,
+     "labels": {
+      "skew.rustkube.dev/run-id": "<run-id>"
+     },
+     "name": "skewwidgets.<crdgroup>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "conversion": {
+      "strategy": "None"
+     },
+     "group": "<crdgroup>",
+     "names": {
+      "kind": "SkewWidget",
+      "listKind": "SkewWidgetList",
+      "plural": "skewwidgets",
+      "shortNames": [
+       "skw"
+      ],
+      "singular": "skewwidget"
+     },
+     "scope": "Namespaced",
+     "versions": [
+      {
+       "additionalPrinterColumns": [
+        {
+         "jsonPath": ".spec.color",
+         "name": "Color",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".spec.replicas",
+         "name": "Replicas",
+         "type": "integer"
+        },
+        {
+         "jsonPath": ".status.phase",
+         "name": "Phase",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".metadata.creationTimestamp",
+         "name": "Age",
+         "type": "date"
+        }
+       ],
+       "name": "v1",
+       "schema": {
+        "openAPIV3Schema": {
+         "properties": {
+          "spec": {
+           "properties": {
+            "color": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          },
+          "status": {
+           "properties": {
+            "conditions": {
+             "items": {
+              "type": "object",
+              "x-kubernetes-preserve-unknown-fields": true
+             },
+             "type": "array"
+            },
+            "phase": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          }
+         },
+         "type": "object"
+        }
+       },
+       "served": true,
+       "storage": true,
+       "subresources": {
+        "scale": {
+         "specReplicasPath": ".spec.replicas",
+         "statusReplicasPath": ".status.replicas"
+        },
+        "status": {}
+       }
+      }
+     ]
+    }
+   },
    "stderr": "",
    "checks": [
     {
-     "check": "out contains 'customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created'",
+     "check": "metadata.name == \"skewwidgets.<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "spec.group == \"<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.labels.skew\\.rustkube\\.dev/run-id == \"<run-id>\"",
+     "ok": true
+    },
+    {
+     "check": "uid assigned",
      "ok": true
     }
    ]
@@ -140,7 +255,7 @@
      "name": "rd1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     },
     "spec": {
      "replicas": 3
@@ -261,7 +376,7 @@
      "name": "rw1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:2>"
+     "uid": "<uid:3>"
     },
     "spec": {
      "replicas": 5
@@ -516,7 +631,7 @@
      "name": "rd1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     },
     "spec": {
      "progressDeadlineSeconds": 600,
@@ -658,7 +773,7 @@
      "name": "rd1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     },
     "spec": {
      "progressDeadlineSeconds": 600,
@@ -791,7 +906,7 @@
      "name": "ev1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:6>"
+     "uid": "<uid:7>"
     }
    },
    "stderr": "",
@@ -862,7 +977,7 @@
        "kind": "ConfigMap",
        "name": "ev1",
        "namespace": "<ns>",
-       "uid": "<uid:6>"
+       "uid": "<uid:7>"
       },
       "kind": "Event",
       "lastTimestamp": null,
@@ -872,7 +987,7 @@
        "name": "ev1.skew",
        "namespace": "<ns>",
        "resourceVersion": "<rv>",
-       "uid": "<uid:7>"
+       "uid": "<uid:8>"
       },
       "reason": "SkewTest",
       "reportingComponent": "skew.rustkube.dev/harness",

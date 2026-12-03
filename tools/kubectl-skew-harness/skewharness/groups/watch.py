@@ -1,9 +1,29 @@
 from __future__ import annotations
 
+import re
+import threading
 import time
 
-from ..dsl import (bg_start, bg_stop, bg_wait, cap_jp, cm, crd_steps, err_has, has, jp, jp_true, k, lines_eq, py, widget)
+from ..dsl import (
+    bg_start,
+    bg_stop,
+    bg_wait,
+    cap_jp,
+    cm,
+    crd_steps,
+    err_has,
+    has,
+    http,
+    jp,
+    jp_len,
+    jp_true,
+    k,
+    lines_eq,
+    py,
+    widget,
+)
 from ..engine import Res
+from ..normalize import INITIAL_EVENTS_END
 
 WATCH = "/api/v1/namespaces/${ns}/configmaps?watch=1&timeoutSeconds=3"
 
@@ -20,13 +40,115 @@ def _rv_increasing(r: Res, ctx):
     return all(a < b for a, b in zip(rvs, rvs[1:])), "event resourceVersions strictly increase"
 
 
+def _is_end(e) -> bool:
+    return e.get("type") == "BOOKMARK" and (e["object"].get("metadata", {}).get("annotations") or {}).get(INITIAL_EVENTS_END) == "true"
+
+
 def _initial_events_end(r: Res, ctx):
     evs = r.data or []
     added = [e for e in evs if e.get("type") == "ADDED"]
-    bm = [e for e in evs if e.get("type") == "BOOKMARK"
-          and (e["object"].get("metadata", {}).get("annotations") or {}).get("k8s.io/initial-events-end") == "true"]
+    bm = [e for e in evs if _is_end(e)]
     ok = len(added) == 2 and len(bm) == 1 and evs.index(bm[0]) == 2
     return ok, "2 initial ADDED events then a BOOKMARK annotated k8s.io/initial-events-end=true"
+
+
+def _bookmark_covers_initial(r: Res, ctx):
+    """The end bookmark carries the snapshot RV: it may be newer than the last
+    initial event (an unrelated write in between), never older."""
+    evs = r.data or []
+    try:
+        added = [int(e["object"]["metadata"]["resourceVersion"]) for e in evs if e.get("type") == "ADDED"]
+        bm = [int(e["object"]["metadata"]["resourceVersion"]) for e in evs if _is_end(e)]
+    except (KeyError, ValueError, TypeError):
+        return False, "initial-events-end bookmark RV >= every initial ADDED RV (unparseable RVs)"
+    return bool(bm) and all(b >= max(added, default=0) for b in bm), "initial-events-end bookmark RV >= every initial ADDED RV"
+
+
+def _expired(r: Res, ctx):
+    """A watch from a too-old RV: the server either rejects it with exactly one
+    ERROR event (410 Expired), or, when it still holds the whole history since
+    that RV (a fresh kube-apiserver whose watch cache never evicted an event
+    replays its current state as ADDED events), streams that history. No w=4
+    object exists yet, so the only valid history is an empty stream. Which of
+    the two a server does depends on cache eviction / compaction timing, so the
+    step compares rc + checks, not the stream."""
+    d = r.data if isinstance(r.data, dict) else {}
+    evs = d.get("events")
+    if evs is None:
+        evs = _watch_events(d).get("events") if "body" in d else None
+    desc = "watch from a too-old RV: exactly one ERROR event 410 Expired, or (history still held) an empty replay"
+    if not isinstance(evs, list):
+        return False, desc
+    expired = (len(evs) == 1 and evs[0].get("type") == "ERROR" and (evs[0].get("object") or {}).get("code") == 410
+               and (evs[0].get("object") or {}).get("reason") == "Expired")
+    return expired or evs == [], desc
+
+
+def _watch_events(d):
+    """HTTP watch response -> [{type, kind, name}] (single-event streams parse as one object)."""
+    body = d.get("body")
+    evs = body.get("stream") if isinstance(body, dict) and "stream" in body else ([body] if isinstance(body, dict) and body.get("type") else [])
+    return {"status": d["status"], "events": evs}
+
+
+def _expired_filter(d):
+    out = _watch_events(d)
+    # "too old resource version: 1 (12345)": the current RV is server state, keep the rest.
+    for e in out["events"]:
+        o = e.get("object") or {}
+        if isinstance(o.get("message"), str):
+            o["message"] = re.sub(r"\(\d+\)", "(<current-rv>)", o["message"])
+    return out
+
+
+def _bookmark_only(d):
+    """allowWatchBookmarks on an idle watch: the server sends a BOOKMARK ~2s
+    before timeoutSeconds. Repeated bookmarks are collapsed (timing)."""
+    evs = _watch_events(d)["events"]
+    types = []
+    for e in evs:
+        if not types or types[-1] != e.get("type"):
+            types.append(e.get("type"))
+    bm = next((e for e in evs if e.get("type") == "BOOKMARK"), None)
+    shape = None
+    if bm:
+        o = bm["object"]
+        shape = {"kind": o.get("kind"), "apiVersion": o.get("apiVersion"), "metadata_keys": sorted(o.get("metadata", {}))}
+    return {"status": d["status"], "types": types, "bookmark": shape}
+
+
+BOOKMARK_WATCH = "/api/v1/namespaces/${ns}/configmaps?watch=1&allowWatchBookmarks=true&timeoutSeconds=8&labelSelector=w%3D5&resourceVersion=${rv_bm}"
+
+
+def _watch_with_unrelated_write(ctx) -> Res:
+    """Idle (label-filtered) watch with allowWatchBookmarks: the server sends a
+    BOOKMARK ~2s before timeoutSeconds carrying its current RV. An unrelated
+    ConfigMap write during the watch advances that RV (no event matches the
+    selector), so the bookmark is the only thing the client receives."""
+    path = ctx.expand(BOOKMARK_WATCH)
+    box: dict = {}
+
+    def watch():
+        try:
+            box["res"] = ctx.client.request("GET", path, timeout=30)
+        except Exception as e:  # noqa: BLE001 - reported below
+            box["err"] = e
+    t = threading.Thread(target=watch, daemon=True)
+    t.start()
+    time.sleep(1.5)
+    ctx.run_kubectl("create", "configmap", "bm-unrelated", "--from-literal=x=1", check=True)
+    t.join(40)
+    if "res" not in box:
+        return Res(1, "", f"watch did not complete: {box.get('err')!r}")
+    return box["res"]
+
+
+def _bookmark_checks(r: Res, ctx):
+    evs = _watch_events(r.data)["events"] if isinstance(r.data, dict) else []
+    bms = [e for e in evs if e.get("type") == "BOOKMARK"]
+    start = int(ctx.vars.get("rv_bm", "0") or 0)
+    ok = bool(bms) and len(bms) == len(evs) and all(int(b["object"]["metadata"]["resourceVersion"]) >= start for b in bms)
+    return ok, "idle watch with allowWatchBookmarks gets only BOOKMARK events with RV >= the start RV"
 
 
 def _drop_periodic_bookmarks(evs):
@@ -50,7 +172,8 @@ def steps():
         k("w1-patch", "patch", "configmap", "w1", "--type=merge", "-p", '{"data":{"x":"2"}}', checks=[has("configmap/w1 patched")]),
         k("w1-delete", "delete", "configmap", "w1", checks=[has('configmap "w1" deleted')]),
         bg_wait("watch-drained", "watch", until=lambda t: t.count('"type": "DELETED"') >= 1 or t.count('"type":"DELETED"') >= 1),
-        bg_stop("watch-stop", "watch", parse="json-stream", rv="rank", checks=[_types(["ADDED", "MODIFIED", "DELETED"]), _rv_increasing]),
+        # Stopped by the harness: stderr is kill-timing noise ("context canceled"), not compared.
+        bg_stop("watch-stop", "watch", parse="json-stream", rv="rank", compare="stdout", checks=[_types(["ADDED", "MODIFIED", "DELETED"]), _rv_increasing]),
         # Watch resumes from a resourceVersion (raw watch, server closes after timeoutSeconds).
         k("w2-create", "create", "-f", "-", "-o", "json", parse="json", stdin=cm("w2", {"y": "0"}, labels={"w": "2"}),
           capture={"rv_w2": cap_jp("metadata.resourceVersion")}),
@@ -65,7 +188,27 @@ def steps():
         k("w3-create", "create", "-f", "-", "-o", "name",
           stdin={"apiVersion": "v1", "kind": "List", "items": [cm("w3a", labels={"w": "3"}), cm("w3b", labels={"w": "3"})]}),
         k("watch-list", "get", "--raw", WATCH + "&labelSelector=w%3D3&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true",
-          parse="json-stream", rv="rank", timeout=20, filter=_drop_periodic_bookmarks, checks=[_initial_events_end]),
+          parse="json-stream", rv="rank", timeout=20, filter=_drop_periodic_bookmarks, checks=[_initial_events_end, _bookmark_covers_initial]),
+        # A watch from a too-old RV fails with 410 Gone (an ERROR event, reason Expired) once the
+        # server no longer holds that history; the client then relists and resumes from the list
+        # RV without losing events.
+        http("watch-expired-410", "/api/v1/namespaces/${ns}/configmaps?watch=1&resourceVersion=1&timeoutSeconds=5&labelSelector=w%3D4",
+             timeout=20, filter=_expired_filter, compare="rc", checks=[jp("status", 200), _expired]),
+        http("watch-relist", "/api/v1/namespaces/${ns}/configmaps?labelSelector=w%3D4", capture={"rv_relist": cap_jp("body.metadata.resourceVersion")},
+             checks=[jp("status", 200), jp_len("body.items", 0)]),
+        k("w4-create", "create", "-f", "-", "-o", "name", stdin=cm("w4", {"z": "1"}, labels={"w": "4"}), checks=[lines_eq("configmap/w4")]),
+        k("watch-resume-after-relist", "get", "--raw", WATCH + "&labelSelector=w%3D4&resourceVersion=${rv_relist}", parse="json-stream", rv="rank",
+          timeout=20, checks=[_types(["ADDED"]), jp("[0].object.metadata.name", "w4")]),
+        # resourceVersionMatch=Exact serves the list at exactly the relist RV (w4 did not exist yet).
+        http("list-rv-exact", "/api/v1/namespaces/${ns}/configmaps?labelSelector=w%3D4&resourceVersion=${rv_relist}&resourceVersionMatch=Exact",
+             checks=[jp("status", 200), jp_len("body.items", 0), jp("body.metadata.resourceVersion", "${rv_relist}")]),
+        http("list-rv-not-older-than", "/api/v1/namespaces/${ns}/configmaps?labelSelector=w%3D4&resourceVersion=${rv_relist}&resourceVersionMatch=NotOlderThan",
+             checks=[jp("status", 200), jp_len("body.items", 1)]),
+        # Plain watch bookmarks: an idle watch with allowWatchBookmarks=true gets a BOOKMARK before it times out.
+        http("bookmark-start-rv", "/api/v1/namespaces/${ns}/configmaps?labelSelector=w%3D5", capture={"rv_bm": cap_jp("body.metadata.resourceVersion")},
+             compare="rc", checks=[jp("status", 200)]),
+        py("watch-bookmark", _watch_with_unrelated_write, timeout=60, filter=_bookmark_only, note="GET " + BOOKMARK_WATCH.replace("${rv_bm}", "<rv_bm>"),
+           checks=[jp("status", 200), _bookmark_checks]),
         k("watch-bad-rv", "get", "--raw", WATCH + "&resourceVersion=notanumber", rc=1, timeout=20, checks=[err_has('Invalid value: "notanumber"')]),
         # kubectl wait --for=delete / condition / jsonpath.
         k("wd-create", "create", "configmap", "wd"),

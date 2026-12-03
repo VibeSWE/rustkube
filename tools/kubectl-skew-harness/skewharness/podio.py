@@ -19,46 +19,70 @@ import urllib.request
 from pathlib import Path
 
 from .engine import Res
+from .util import kill_process_group, register_child, unregister_child
 
 
 def _winsize(fd: int, rows: int, cols: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def pty_exec(ctx, args: list[str], size=(40, 120), resize_to=None, resize_after: float = 1.0, env=None, timeout: float = 60) -> Res:
+def pty_exec(ctx, args: list[str], size=(40, 120), resize_to=None, resize_after: float = 1.0, env=None, timeout: float = 60,
+             verbose: bool = False) -> Res:
     """Run kubectl attached to a pseudo-terminal (so `-t` really allocates a TTY),
-    optionally resizing the window mid-session (SIGWINCH -> TTY resize stream)."""
-    cmd = ctx.kubectl(*ctx.expand(args))
+    optionally resizing the window mid-session (SIGWINCH -> TTY resize stream).
+    kubectl's own stderr goes to a pipe so `-v=8` transport logs (``verbose``)
+    stay out of the terminal output."""
+    cmd = ctx.kubectl(*ctx.expand(args), verbose=verbose)
     master, slave = pty.openpty()
     _winsize(slave, *size)
-    p = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=ctx.env(env), cwd=ctx.work, start_new_session=True,
-                         preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    p = register_child(subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=subprocess.PIPE, env=ctx.env(env), cwd=ctx.work,
+                                        start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)))
     os.close(slave)
-    out = b""
+    assert p.stderr is not None
+    out, err = b"", b""
     t0 = time.monotonic()
     resized = resize_to is None
-    while True:
-        if not resized and time.monotonic() - t0 >= resize_after:
-            _winsize(master, *resize_to)
-            os.killpg(p.pid, signal.SIGWINCH)
-            resized = True
-        r, _, _ = select.select([master], [], [], 0.1)
-        if r:
-            try:
-                chunk = os.read(master, 65536)
-            except OSError:
-                chunk = b""
-            if not chunk and p.poll() is not None:
+    master_open = True
+    try:
+        while True:
+            if not resized and time.monotonic() - t0 >= resize_after:
+                _winsize(master, *resize_to)
+                os.killpg(p.pid, signal.SIGWINCH)
+                resized = True
+            fds = ([master] if master_open else []) + ([p.stderr] if not p.stderr.closed else [])
+            r, _, _ = select.select(fds, [], [], 0.1) if fds else ([], [], [])
+            for fh in r:
+                if fh is master:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        chunk = b""
+                    if chunk:
+                        out += chunk
+                    elif p.poll() is not None:
+                        master_open = False
+                else:
+                    chunk = os.read(p.stderr.fileno(), 65536)
+                    if chunk:
+                        err += chunk
+                    else:
+                        p.stderr.close()
+            if not r and p.poll() is not None:
                 break
-            out += chunk
-        elif p.poll() is not None:
-            break
-        if time.monotonic() - t0 > timeout:
-            os.killpg(p.pid, signal.SIGKILL)
-            break
-    p.wait()
-    os.close(master)
-    return Res(p.returncode, out.decode("utf-8", "replace").replace("\r\n", "\n"))
+            if not fds and p.poll() is not None:
+                break
+            if time.monotonic() - t0 > timeout:
+                kill_process_group(p)
+                break
+        p.wait()
+        if not p.stderr.closed:
+            err += p.stderr.read()
+    finally:
+        kill_process_group(p)
+        p.wait()
+        unregister_child(p)
+        os.close(master)
+    return Res(p.returncode, out.decode("utf-8", "replace").replace("\r\n", "\n"), err.decode("utf-8", "replace"))
 
 
 def make_file(name: str, size: int, seed: int = 42):
@@ -113,11 +137,11 @@ def local_get(port_var: str, path: str, n: int = 1, host: str = "127.0.0.1", tim
     return f
 
 
-def attach_roundtrip(ctx, args: list[str], send: str, expect: str, env=None, timeout: float = 30) -> Res:
+def attach_roundtrip(ctx, args: list[str], send: str, expect: str, env=None, timeout: float = 30, verbose: bool = False) -> Res:
     """`kubectl attach -i`: wait until the stream is up (kubectl prints its prompt hint on
     stderr), then write `send` and wait for `expect` on stdout; stdin stays open throughout."""
-    p = subprocess.Popen(ctx.kubectl(*ctx.expand(args)), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         env=ctx.env(env), cwd=ctx.work, start_new_session=True)
+    p = register_child(subprocess.Popen(ctx.kubectl(*ctx.expand(args), verbose=verbose), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, env=ctx.env(env), cwd=ctx.work, start_new_session=True))
     out, err = b"", b""
     sent = False
     deadline = time.monotonic() + timeout
@@ -141,6 +165,14 @@ def attach_roundtrip(ctx, args: list[str], send: str, expect: str, env=None, tim
         os.killpg(p.pid, signal.SIGINT)
         p.wait(timeout=5)
     except (ProcessLookupError, subprocess.TimeoutExpired):
-        os.killpg(p.pid, signal.SIGKILL)
+        kill_process_group(p)
         p.wait()
+    unregister_child(p)
+    # Drain what kubectl logged after the round trip (the -v=8 upgrade lines are early, but be complete).
+    for fh, buf in ((p.stderr, "err"),):
+        try:
+            rest = fh.read()
+        except (OSError, ValueError):
+            rest = b""
+        err += rest or b""
     return Res(0 if ok else 1, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))

@@ -1,6 +1,21 @@
 from __future__ import annotations
 
-from ..dsl import NODES, bg_start, bg_stop, bg_wait, ctr, err_has, has, jp_true, k, lines_eq, matches, pending_pod, pod, wait_ready
+from ..dsl import (
+    NODES,
+    bg_start,
+    bg_stop,
+    bg_wait,
+    ctr,
+    err_has,
+    has,
+    jp_true,
+    k,
+    lines_eq,
+    matches,
+    pending_pod,
+    pod,
+    wait_ready,
+)
 from ..engine import Res
 
 N_ROT = 1_200_000  # ~8 MB of payload, ~55 MB of CRI log lines: crosses the 10 MiB rotation size several times
@@ -60,7 +75,9 @@ def steps():
         wait_ready("lp3-ready", "pod/lp3"),
         bg_start("follow", "logs", "-f", "lp3", requires=NODES),
         bg_wait("follow-wait", "follow", until=lambda t: "seq-29" in t, timeout=60, requires=NODES),
-        bg_stop("follow-stop", "follow", requires=NODES, checks=[lines_eq(*[f"seq-{i}" for i in range(30)])]),
+        # The harness stops the follower; whether kubectl gets to print "context canceled" before it
+        # exits is kill timing, so stderr is not compared (stdout, rc and checks are).
+        bg_stop("follow-stop", "follow", requires=NODES, compare="stdout", checks=[lines_eq(*[f"seq-{i}" for i in range(30)])]),
         # -f keeps following across kubelet log rotation (containerLogMaxSize 10Mi).
         k("mk-rotate", "create", "-f", "-", requires=NODES, stdin=pod("lp4", ctr("c", "sh", "-c", rotate_script))),
         wait_ready("lp4-ready", "pod/lp4"),

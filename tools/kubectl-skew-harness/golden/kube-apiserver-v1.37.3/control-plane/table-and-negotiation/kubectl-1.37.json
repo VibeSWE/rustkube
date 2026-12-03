@@ -16,9 +16,9 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 50,
+  "pass": 53,
   "fail": 0,
-  "skip": 0
+  "skip": 6
  },
  "steps": [
   {
@@ -28,15 +28,130 @@
    "cmd": [
     "create",
     "-f",
-    "-"
+    "-",
+    "-o",
+    "json"
    ],
    "status": "pass",
    "rc": 0,
-   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created\n",
+   "stdout": {
+    "apiVersion": "apiextensions.k8s.io/v1",
+    "kind": "CustomResourceDefinition",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 1,
+     "labels": {
+      "skew.rustkube.dev/run-id": "<run-id>"
+     },
+     "name": "skewwidgets.<crdgroup>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "conversion": {
+      "strategy": "None"
+     },
+     "group": "<crdgroup>",
+     "names": {
+      "kind": "SkewWidget",
+      "listKind": "SkewWidgetList",
+      "plural": "skewwidgets",
+      "shortNames": [
+       "skw"
+      ],
+      "singular": "skewwidget"
+     },
+     "scope": "Namespaced",
+     "versions": [
+      {
+       "additionalPrinterColumns": [
+        {
+         "jsonPath": ".spec.color",
+         "name": "Color",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".spec.replicas",
+         "name": "Replicas",
+         "type": "integer"
+        },
+        {
+         "jsonPath": ".status.phase",
+         "name": "Phase",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".metadata.creationTimestamp",
+         "name": "Age",
+         "type": "date"
+        }
+       ],
+       "name": "v1",
+       "schema": {
+        "openAPIV3Schema": {
+         "properties": {
+          "spec": {
+           "properties": {
+            "color": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          },
+          "status": {
+           "properties": {
+            "conditions": {
+             "items": {
+              "type": "object",
+              "x-kubernetes-preserve-unknown-fields": true
+             },
+             "type": "array"
+            },
+            "phase": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          }
+         },
+         "type": "object"
+        }
+       },
+       "served": true,
+       "storage": true,
+       "subresources": {
+        "scale": {
+         "specReplicasPath": ".spec.replicas",
+         "statusReplicasPath": ".status.replicas"
+        },
+        "status": {}
+       }
+      }
+     ]
+    }
+   },
    "stderr": "",
    "checks": [
     {
-     "check": "out contains 'customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created'",
+     "check": "metadata.name == \"skewwidgets.<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "spec.group == \"<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.labels.skew\\.rustkube\\.dev/run-id == \"<run-id>\"",
+     "ok": true
+    },
+    {
+     "check": "uid assigned",
      "ok": true
     }
    ]
@@ -790,7 +905,7 @@
         "metadata": {
          "name": "t1",
          "namespace": "<ns>",
-         "uid": "<uid:4>",
+         "uid": "<uid:5>",
          "resourceVersion": "<rv>",
          "creationTimestamp": "<timestamp>",
          "labels": {
@@ -917,7 +1032,7 @@
         "metadata": {
          "name": "tw1",
          "namespace": "<ns>",
-         "uid": "<uid:5>",
+         "uid": "<uid:6>",
          "resourceVersion": "<rv>",
          "generation": 1,
          "creationTimestamp": "<timestamp>",
@@ -1072,7 +1187,7 @@
        "metadata": {
         "name": "t1",
         "namespace": "<ns>",
-        "uid": "<uid:4>",
+        "uid": "<uid:5>",
         "resourceVersion": "<rv>",
         "creationTimestamp": "<timestamp>",
         "labels": {
@@ -1110,7 +1225,7 @@
        "metadata": {
         "name": "t2",
         "namespace": "<ns>",
-        "uid": "<uid:6>",
+        "uid": "<uid:7>",
         "resourceVersion": "<rv>",
         "creationTimestamp": "<timestamp>",
         "labels": {
@@ -1187,7 +1302,7 @@
      "metadata": {
       "name": "t1",
       "namespace": "<ns>",
-      "uid": "<uid:4>",
+      "uid": "<uid:5>",
       "resourceVersion": "<rv>",
       "creationTimestamp": "<timestamp>",
       "labels": {
@@ -1259,7 +1374,7 @@
      "metadata": {
       "name": "tw1",
       "namespace": "<ns>",
-      "uid": "<uid:5>",
+      "uid": "<uid:6>",
       "resourceVersion": "<rv>",
       "generation": 1,
       "creationTimestamp": "<timestamp>",
@@ -1311,7 +1426,59 @@
      "cache-control": "no-cache, private",
      "content-type": "application/vnd.kubernetes.protobuf"
     },
-    "magic": "6b387300"
+    "magic": "6b387300",
+    "unknown": {
+     "apiVersion": "v1",
+     "kind": "ConfigMap",
+     "contentEncoding": "",
+     "contentType": "",
+     "object": {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {
+       "name": "t1",
+       "generateName": "",
+       "namespace": "<ns>",
+       "selfLink": "",
+       "uid": "<uid:5>",
+       "resourceVersion": "<rv>",
+       "generation": 0,
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "t": "yes",
+        "tier": "web"
+       },
+       "managedFields": [
+        {
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           ".": {},
+           "f:a": {},
+           "f:b": {}
+          },
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:t": {},
+            "f:tier": {}
+           }
+          }
+         },
+         "subresource": ""
+        }
+       ]
+      },
+      "data": {
+       "a": "1",
+       "b": "2"
+      }
+     }
+    }
    },
    "stderr": "",
    "checks": [
@@ -1326,6 +1493,50 @@
     {
      "check": "body.magic == \"6b387300\"",
      "ok": true
+    },
+    {
+     "check": "body.unknown.apiVersion == \"v1\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.kind == \"ConfigMap\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.contentType == \"\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.object.metadata.name == \"t1\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.object.metadata.namespace == \"<ns>\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.object.metadata.labels == {\"tier\": \"web\", \"t\": \"yes\"}",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.object.data == {\"a\": \"1\", \"b\": \"2\"}",
+     "ok": true
+    },
+    {
+     "check": "body.decodeError absent",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.object._unknownFields absent",
+     "ok": true
+    },
+    {
+     "check": "uid decoded",
+     "ok": true
+    },
+    {
+     "check": "resourceVersion decoded",
+     "ok": true
     }
    ]
   },
@@ -1335,7 +1546,7 @@
    "compare": "full",
    "cmd": [
     "GET",
-    "/api/v1/namespaces/<ns>/configmaps",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=t%3Dyes",
     "Accept: application/vnd.kubernetes.protobuf"
    ],
    "status": "pass",
@@ -1346,7 +1557,18 @@
      "cache-control": "no-cache, private",
      "content-type": "application/vnd.kubernetes.protobuf"
     },
-    "magic": "6b387300"
+    "magic": "6b387300",
+    "envelope": {
+     "apiVersion": "v1",
+     "kind": "ConfigMapList",
+     "contentEncoding": "",
+     "contentType": ""
+    },
+    "kind": "ConfigMapList",
+    "names": [
+     "t1",
+     "t2"
+    ]
    },
    "stderr": "",
    "checks": [
@@ -1356,6 +1578,175 @@
     },
     {
      "check": "body.magic == \"6b387300\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.kind == \"ConfigMapList\"",
+     "ok": true
+    },
+    {
+     "check": "items t1, t2 decoded",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-watch-start-rv",
+   "kind": "http",
+   "compare": "rc",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=tier%3Dweb"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-watch-change",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "label",
+    "configmap",
+    "t1",
+    "pbw=1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/t1 labeled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/t1 labeled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-watch",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=2&labelSelector=tier%3Dweb&resourceVersion=<rv_pbw>",
+    "Accept: application/vnd.kubernetes.protobuf"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/vnd.kubernetes.protobuf;stream=watch"
+    },
+    "events": [
+     {
+      "type": "MODIFIED",
+      "object": {
+       "apiVersion": "v1",
+       "kind": "ConfigMap",
+       "metadata": {
+        "name": "t1",
+        "generateName": "",
+        "namespace": "<ns>",
+        "selfLink": "",
+        "uid": "<uid:5>",
+        "resourceVersion": "RV#1",
+        "generation": 0,
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "pbw": "1",
+         "t": "yes",
+         "tier": "web"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:a": {},
+            "f:b": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:t": {},
+             "f:tier": {}
+            }
+           }
+          },
+          "subresource": ""
+         },
+         {
+          "manager": "kubectl-label",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:metadata": {
+            "f:labels": {
+             "f:pbw": {}
+            }
+           }
+          },
+          "subresource": ""
+         }
+        ]
+       },
+       "data": {
+        "a": "1",
+        "b": "2"
+       }
+      }
+     }
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "headers.content-type == \"application/vnd.kubernetes.protobuf;stream=watch\"",
+     "ok": true
+    },
+    {
+     "check": "len(body.events) == 1",
+     "ok": true
+    },
+    {
+     "check": "body.events[0].type == \"MODIFIED\"",
+     "ok": true
+    },
+    {
+     "check": "body.events[0].object.kind == \"ConfigMap\"",
+     "ok": true
+    },
+    {
+     "check": "body.events[0].object.metadata.name == \"t1\"",
+     "ok": true
+    },
+    {
+     "check": "body.events[0].object.metadata.labels.pbw == \"1\"",
+     "ok": true
+    },
+    {
+     "check": "body.events[0].object.data == {\"a\": \"1\", \"b\": \"2\"}",
      "ok": true
     }
    ]
@@ -1372,12 +1763,17 @@
    "status": "pass",
    "rc": 1,
    "stdout": {
-    "status": 406,
+    "status": "Failure",
     "headers": {
      "cache-control": "no-cache, private",
      "content-type": "application/json"
     },
-    "magic": null
+    "kind": "Status",
+    "apiVersion": "v1",
+    "metadata": {},
+    "message": "only the following media types are accepted: application/json, application/yaml, application/vnd.kubernetes.protobuf",
+    "reason": "NotAcceptable",
+    "code": 406
    },
    "stderr": "",
    "checks": [
@@ -1393,7 +1789,7 @@
    "compare": "full",
    "cmd": [
     "GET",
-    "/api/v1/namespaces/<ns>/configmaps",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=t%3Dyes",
     "Accept: application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io"
    ],
    "status": "pass",
@@ -1404,7 +1800,18 @@
      "cache-control": "no-cache, private",
      "content-type": "application/vnd.kubernetes.protobuf"
     },
-    "magic": "6b387300"
+    "magic": "6b387300",
+    "envelope": {
+     "apiVersion": "meta.k8s.io/v1",
+     "kind": "PartialObjectMetadataList",
+     "contentEncoding": "",
+     "contentType": ""
+    },
+    "kind": "PartialObjectMetadataList",
+    "names": [
+     "t1",
+     "t2"
+    ]
    },
    "stderr": "",
    "checks": [
@@ -1414,6 +1821,18 @@
     },
     {
      "check": "body.magic == \"6b387300\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.apiVersion == \"meta.k8s.io/v1\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.kind == \"PartialObjectMetadataList\"",
+     "ok": true
+    },
+    {
+     "check": "metadata-only items t1, t2",
      "ok": true
     }
    ]
@@ -1460,7 +1879,7 @@
       "name": "tw1",
       "namespace": "<ns>",
       "resourceVersion": "<rv>",
-      "uid": "<uid:5>"
+      "uid": "<uid:6>"
      },
      "spec": {
       "color": "blue",
@@ -1501,7 +1920,26 @@
      "cache-control": "no-cache, private",
      "content-type": "application/vnd.kubernetes.protobuf"
     },
-    "magic": "6b387300"
+    "magic": "6b387300",
+    "unknown": {
+     "apiVersion": "v1",
+     "kind": "Status",
+     "contentEncoding": "",
+     "contentType": "",
+     "object": {
+      "apiVersion": "v1",
+      "kind": "Status",
+      "metadata": {
+       "selfLink": "",
+       "resourceVersion": "",
+       "continue": ""
+      },
+      "status": "Failure",
+      "message": "only the following media types are accepted: application/json, application/yaml, application/vnd.kubernetes.protobuf",
+      "reason": "NotAcceptable",
+      "code": 406
+     }
+    }
    },
    "stderr": "",
    "checks": [
@@ -1511,6 +1949,18 @@
     },
     {
      "check": "headers.content-type == \"application/vnd.kubernetes.protobuf\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.kind == \"Status\"",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.object.code == 406",
+     "ok": true
+    },
+    {
+     "check": "body.unknown.object.reason == \"NotAcceptable\"",
      "ok": true
     }
    ]
@@ -1578,10 +2028,11 @@
      "metadata": {
       "name": "t1",
       "namespace": "<ns>",
-      "uid": "<uid:4>",
+      "uid": "<uid:5>",
       "resourceVersion": "<rv>",
       "creationTimestamp": "<timestamp>",
       "labels": {
+       "pbw": "1",
        "t": "yes",
        "tier": "web"
       },
@@ -1603,6 +2054,20 @@
            ".": {},
            "f:t": {},
            "f:tier": {}
+          }
+         }
+        }
+       },
+       {
+        "manager": "kubectl-label",
+        "operation": "Update",
+        "apiVersion": "v1",
+        "time": "<timestamp>",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:metadata": {
+          "f:labels": {
+           "f:pbw": {}
           }
          }
         }
@@ -1741,10 +2206,11 @@
      "metadata": {
       "name": "t1",
       "namespace": "<ns>",
-      "uid": "<uid:4>",
+      "uid": "<uid:5>",
       "resourceVersion": "<rv>",
       "creationTimestamp": "<timestamp>",
       "labels": {
+       "pbw": "1",
        "t": "yes",
        "tier": "web"
       },
@@ -1769,6 +2235,20 @@
           }
          }
         }
+       },
+       {
+        "manager": "kubectl-label",
+        "operation": "Update",
+        "apiVersion": "v1",
+        "time": "<timestamp>",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:metadata": {
+          "f:labels": {
+           "f:pbw": {}
+          }
+         }
+        }
        }
       ]
      },
@@ -1785,6 +2265,82 @@
      "ok": true
     }
    ]
+  },
+  {
+   "id": "mk-pod",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "tp1-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/tp1",
+    "--timeout=180s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "table-pod-wide",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "pod",
+    "tp1",
+    "-o",
+    "wide"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "as-table-pods",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/pods",
+    "Accept: application/json;as=Table;v=v1;g=meta.k8s.io"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "table-node-wide",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "nodes",
+    "-o",
+    "wide"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "as-table-nodes",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/nodes",
+    "Accept: application/json;as=Table;v=v1;g=meta.k8s.io"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
   }
  ]
 }

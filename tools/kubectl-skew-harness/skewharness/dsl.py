@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .engine import Res, Step
 
@@ -93,9 +94,19 @@ def _data(r: Res) -> Any:
     return r.data
 
 
+def _rec(ctx, v: Any) -> str:
+    """How an expected value appears in a check description: captured server
+    values as ``<var>``, then normalised (descriptions are diffed)."""
+    return ctx.norm.scalar(json.dumps(ctx.expand(v, record=True)))
+
+
+def _rec_s(ctx, s: str) -> str:
+    return ctx.norm.scalar(ctx.expand(s, record=True))
+
+
 def _mk(fn: Callable[[Res], bool], desc: str):
     def chk(r: Res, ctx) -> tuple[bool, str]:
-        return fn(r), ctx.norm.scalar(ctx.expand(desc))
+        return fn(r), _rec_s(ctx, desc)
     chk.desc = desc  # type: ignore[attr-defined]
     return chk
 
@@ -106,8 +117,8 @@ def jp(path: str, expected: Any):
         try:
             got = get_path(_data(r), path)
         except (KeyError, ValueError) as e:
-            return False, f"{path} == {json.dumps(exp)} (missing: {e})"
-        return got == exp, f"{path} == {ctx.norm.scalar(json.dumps(exp))}" + ("" if got == exp else f" (got {ctx.norm.scalar(json.dumps(got))[:200]})")
+            return False, f"{path} == {_rec(ctx, expected)} (missing: {e})"
+        return got == exp, f"{path} == {_rec(ctx, expected)}" + ("" if got == exp else f" (got {ctx.norm.scalar(json.dumps(got))[:200]})")
     return f
 
 
@@ -118,8 +129,8 @@ def jp_has(path: str, item: Any):
         try:
             got = get_path(_data(r), path)
         except (KeyError, ValueError):
-            return False, f"{path} contains {json.dumps(exp)} (missing)"
-        return exp in got, f"{path} contains {ctx.norm.scalar(json.dumps(exp))}"
+            return False, f"{path} contains {_rec(ctx, item)} (missing)"
+        return exp in got, f"{path} contains {_rec(ctx, item)}"
     return f
 
 
@@ -156,7 +167,7 @@ def has(*subs: str, where: str = "out"):
     def f(r: Res, ctx):
         text = r.out if where == "out" else r.err
         miss = [s for s in subs if ctx.expand(s) not in text]
-        return not miss, f"{where} contains " + ", ".join(repr(ctx.norm.scalar(ctx.expand(s))) for s in subs)
+        return not miss, f"{where} contains " + ", ".join(repr(_rec_s(ctx, s)) for s in subs)
     return f
 
 
@@ -168,12 +179,12 @@ def lacks(*subs: str, where: str = "out"):
     def f(r: Res, ctx):
         text = r.out if where == "out" else r.err
         bad = [s for s in subs if ctx.expand(s) in text]
-        return not bad, f"{where} lacks " + ", ".join(repr(ctx.norm.scalar(ctx.expand(s))) for s in subs)
+        return not bad, f"{where} lacks " + ", ".join(repr(_rec_s(ctx, s)) for s in subs)
     return f
 
 
 def matches(regex: str, where: str = "out"):
-    rx = re.compile(regex, re.M)
+    rx = re.compile(regex, re.MULTILINE)
 
     def f(r: Res, ctx):
         return bool(rx.search(r.out if where == "out" else r.err)), f"{where} =~ /{regex}/"
@@ -184,7 +195,7 @@ def lines_eq(*expected: str):
     def f(r: Res, ctx):
         got = [ln.strip() for ln in r.out.strip().splitlines()]
         exp = [ctx.expand(e) for e in expected]
-        return got == exp, f"stdout lines == {[ctx.norm.scalar(e) for e in exp]}" + ("" if got == exp else f" (got {[ctx.norm.scalar(g) for g in got][:20]})")
+        return got == exp, f"stdout lines == {[_rec_s(ctx, e) for e in expected]}" + ("" if got == exp else f" (got {[ctx.norm.scalar(g) for g in got][:20]})")
     return f
 
 
@@ -233,7 +244,8 @@ def crd(plural: str = "skewwidgets", kind: str = "SkewWidget", group: str = "${c
     return {
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
-        "metadata": {"name": f"{plural}.{group}"},
+        # The run-id label lets an interrupted run recognise (and only then delete) its own CRD.
+        "metadata": {"name": f"{plural}.{group}", "labels": {"skew.rustkube.dev/run-id": "${run_id}"}},
         "spec": {
             "group": group,
             "scope": "Namespaced",
@@ -266,10 +278,16 @@ def crd(plural: str = "skewwidgets", kind: str = "SkewWidget", group: str = "${c
 
 
 def crd_steps(prefix: str = "crd") -> list[Step]:
-    """Create the per-run CRD and wait until it is Established and served."""
+    """Create the per-run CRD and wait until it is Established and served.
+
+    The create returns the object so its uid is captured (``crd_uid``): cleanup
+    deletes the CRD with that uid as a precondition, i.e. only the object this
+    run created, never a cluster-wide CRD someone else owns."""
     return [
-        k(f"{prefix}-create", "create", "-f", "-", stdin=crd(), namespaced=False, parse="text",
-          checks=[has("customresourcedefinition.apiextensions.k8s.io/skewwidgets.${crdgroup} created")]),
+        k(f"{prefix}-create", "create", "-f", "-", "-o", "json", stdin=crd(), namespaced=False, parse="json",
+          capture={"crd_uid": cap_jp("metadata.uid")}, drop=["status"],
+          checks=[jp("metadata.name", "skewwidgets.${crdgroup}"), jp("spec.group", "${crdgroup}"),
+                  jp("metadata.labels.skew\\.rustkube\\.dev/run-id", "${run_id}"), jp_true("metadata.uid", bool, "uid assigned")]),
         k(f"{prefix}-established", "wait", "--for=condition=Established", "crd/skewwidgets.${crdgroup}", "--timeout=60s",
           namespaced=False, checks=[has("condition met")], timeout=70),
         k(f"{prefix}-served", "get", "skewwidgets.${crdgroup}", "-o", "name", retry=30, compare="rc"),

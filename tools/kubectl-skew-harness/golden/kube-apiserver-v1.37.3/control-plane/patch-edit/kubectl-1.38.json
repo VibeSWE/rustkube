@@ -16,7 +16,7 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 53,
+  "pass": 56,
   "fail": 0,
   "skip": 0
  },
@@ -28,15 +28,130 @@
    "cmd": [
     "create",
     "-f",
-    "-"
+    "-",
+    "-o",
+    "json"
    ],
    "status": "pass",
    "rc": 0,
-   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created\n",
+   "stdout": {
+    "apiVersion": "apiextensions.k8s.io/v1",
+    "kind": "CustomResourceDefinition",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 1,
+     "labels": {
+      "skew.rustkube.dev/run-id": "<run-id>"
+     },
+     "name": "skewwidgets.<crdgroup>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "conversion": {
+      "strategy": "None"
+     },
+     "group": "<crdgroup>",
+     "names": {
+      "kind": "SkewWidget",
+      "listKind": "SkewWidgetList",
+      "plural": "skewwidgets",
+      "shortNames": [
+       "skw"
+      ],
+      "singular": "skewwidget"
+     },
+     "scope": "Namespaced",
+     "versions": [
+      {
+       "additionalPrinterColumns": [
+        {
+         "jsonPath": ".spec.color",
+         "name": "Color",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".spec.replicas",
+         "name": "Replicas",
+         "type": "integer"
+        },
+        {
+         "jsonPath": ".status.phase",
+         "name": "Phase",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".metadata.creationTimestamp",
+         "name": "Age",
+         "type": "date"
+        }
+       ],
+       "name": "v1",
+       "schema": {
+        "openAPIV3Schema": {
+         "properties": {
+          "spec": {
+           "properties": {
+            "color": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          },
+          "status": {
+           "properties": {
+            "conditions": {
+             "items": {
+              "type": "object",
+              "x-kubernetes-preserve-unknown-fields": true
+             },
+             "type": "array"
+            },
+            "phase": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          }
+         },
+         "type": "object"
+        }
+       },
+       "served": true,
+       "storage": true,
+       "subresources": {
+        "scale": {
+         "specReplicasPath": ".spec.replicas",
+         "statusReplicasPath": ".status.replicas"
+        },
+        "status": {}
+       }
+      }
+     ]
+    }
+   },
    "stderr": "",
    "checks": [
     {
-     "check": "out contains 'customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created'",
+     "check": "metadata.name == \"skewwidgets.<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "spec.group == \"<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.labels.skew\\.rustkube\\.dev/run-id == \"<run-id>\"",
+     "ok": true
+    },
+    {
+     "check": "uid assigned",
      "ok": true
     }
    ]
@@ -161,7 +276,7 @@
      "name": "pc1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     }
    },
    "stderr": "",
@@ -199,7 +314,7 @@
      "name": "pc1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     }
    },
    "stderr": "",
@@ -238,7 +353,7 @@
      "name": "pc1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     }
    },
    "stderr": "",
@@ -276,7 +391,7 @@
      "name": "pc1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     }
    },
    "stderr": "",
@@ -355,7 +470,7 @@
      "name": "pd1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:2>"
+     "uid": "<uid:3>"
     },
     "spec": {
      "progressDeadlineSeconds": 600,
@@ -443,7 +558,7 @@
      "name": "pd1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:2>"
+     "uid": "<uid:3>"
     },
     "spec": {
      "progressDeadlineSeconds": 600,
@@ -523,7 +638,7 @@
      "name": "pd1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:2>"
+     "uid": "<uid:3>"
     },
     "spec": {
      "progressDeadlineSeconds": 600,
@@ -627,7 +742,7 @@
      "name": "pw1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:3>"
+     "uid": "<uid:4>"
     },
     "spec": {
      "color": "green",
@@ -668,7 +783,7 @@
      "name": "pw1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:3>"
+     "uid": "<uid:4>"
     },
     "spec": {
      "color": "green",
@@ -712,7 +827,7 @@
      "name": "pw1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:3>"
+     "uid": "<uid:4>"
     },
     "spec": {
      "color": "green",
@@ -759,7 +874,7 @@
      "name": "pw1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:3>"
+     "uid": "<uid:4>"
     },
     "spec": {
      "color": "green",
@@ -802,7 +917,7 @@
      "name": "pw1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:3>"
+     "uid": "<uid:4>"
     },
     "spec": {
      "replicas": 3
@@ -848,7 +963,7 @@
      "name": "pd1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:2>"
+     "uid": "<uid:3>"
     },
     "spec": {},
     "status": {
@@ -891,7 +1006,7 @@
      "name": "pw1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:3>"
+     "uid": "<uid:4>"
     },
     "spec": {
      "color": "green",
@@ -937,7 +1052,7 @@
      "name": "pc1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     }
    },
    "stderr": "",
@@ -1209,6 +1324,137 @@
    ]
   },
   {
+   "id": "raw-put-stale-rv-409",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "PUT",
+    "/api/v1/namespaces/<ns>/configmaps/pc1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "status": 409,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Status",
+     "apiVersion": "v1",
+     "metadata": {},
+     "status": "Failure",
+     "message": "Operation cannot be fulfilled on configmaps \"pc1\": the object has been modified; please apply your changes to the latest version and try again",
+     "reason": "Conflict",
+     "details": {
+      "name": "pc1",
+      "kind": "configmaps"
+     },
+     "code": 409
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 409",
+     "ok": true
+    },
+    {
+     "check": "body.kind == \"Status\"",
+     "ok": true
+    },
+    {
+     "check": "body.reason == \"Conflict\"",
+     "ok": true
+    },
+    {
+     "check": "body.code == 409",
+     "ok": true
+    },
+    {
+     "check": "body.details.name == \"pc1\"",
+     "ok": true
+    },
+    {
+     "check": "body.details.kind == \"configmaps\"",
+     "ok": true
+    },
+    {
+     "check": "message says the object has been modified",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "raw-patch-stale-rv-409",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "PATCH",
+    "/api/v1/namespaces/<ns>/configmaps/pc1",
+    "Content-Type: application/merge-patch+json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "status": 409,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Status",
+     "apiVersion": "v1",
+     "metadata": {},
+     "status": "Failure",
+     "message": "Operation cannot be fulfilled on configmaps \"pc1\": the object has been modified; please apply your changes to the latest version and try again",
+     "reason": "Conflict",
+     "details": {
+      "name": "pc1",
+      "kind": "configmaps"
+     },
+     "code": 409
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 409",
+     "ok": true
+    },
+    {
+     "check": "body.reason == \"Conflict\"",
+     "ok": true
+    },
+    {
+     "check": "body.code == 409",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "raw-409-unchanged",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "pc1",
+    "-o",
+    "jsonpath={.data.a}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "9",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['9']",
+     "ok": true
+    }
+   ]
+  },
+  {
    "id": "label-selector-bulk",
    "kind": "kubectl",
    "compare": "rc",
@@ -1336,7 +1582,7 @@
      "name": "pd1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:2>"
+     "uid": "<uid:3>"
     },
     "spec": {
      "progressDeadlineSeconds": 600,
@@ -1431,7 +1677,7 @@
      "name": "pc1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     }
    },
    "stderr": "",
@@ -1510,7 +1756,7 @@
      "name": "pc1",
      "namespace": "<ns>",
      "resourceVersion": "<rv>",
-     "uid": "<uid:1>"
+     "uid": "<uid:2>"
     }
    },
    "stderr": "error: configmaps \"pc1\" is invalid\n",
@@ -1620,7 +1866,7 @@
    ],
    "status": "pass",
    "rc": 0,
-   "stdout": "Patch: {\"data\":{\"z\":\"26\"}}\n{\n    \"apiVersion\": \"v1\",\n    \"data\": {\n        \"a\": \"retried\",\n        \"z\": \"26\"\n    },\n    \"kind\": \"ConfigMap\",\n    \"metadata\": {\n        \"creationTimestamp\": \"<timestamp>\",\n        \"name\": \"pc1\",\n        \"namespace\": \"<ns>\",\n        \"resourceVersion\": \"<rv>\",\n        \"uid\": \"<uid:1>\"\n    }\n}\n",
+   "stdout": "Patch: {\"data\":{\"z\":\"26\"}}\n{\n    \"apiVersion\": \"v1\",\n    \"data\": {\n        \"a\": \"retried\",\n        \"z\": \"26\"\n    },\n    \"kind\": \"ConfigMap\",\n    \"metadata\": {\n        \"creationTimestamp\": \"<timestamp>\",\n        \"name\": \"pc1\",\n        \"namespace\": \"<ns>\",\n        \"resourceVersion\": \"<rv>\",\n        \"uid\": \"<uid:2>\"\n    }\n}\n",
    "stderr": "",
    "checks": [
     {

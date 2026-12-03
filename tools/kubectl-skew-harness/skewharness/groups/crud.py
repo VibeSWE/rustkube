@@ -1,6 +1,28 @@
 from __future__ import annotations
 
-from ..dsl import CTRL, cap_jp, cm, deployment, err_has, has, http, jp, jp_absent, jp_len, jp_true, k, lacks, lines_eq
+from ..dsl import (
+    CTRL,
+    NODES,
+    cap_jp,
+    cm,
+    ctr,
+    deployment,
+    err_has,
+    has,
+    http,
+    jp,
+    jp_absent,
+    jp_len,
+    jp_true,
+    k,
+    lacks,
+    lines_eq,
+    pending_pod,
+    pod,
+    wait_ready,
+)
+
+FINALIZER = "skew.rustkube.dev/hold"
 
 
 def _chunk_list():
@@ -93,6 +115,44 @@ def steps():
               {"apiVersion": "v1", "kind": "ConfigMap", "name": "owner", "uid": "${owner_uid}"}]}}),
         k("gc-delete-owner", "delete", "configmap", "owner", checks=[has('configmap "owner" deleted')]),
         k("gc-dependent-collected", "get", "configmap", "dependent", rc=1, requires=CTRL, retry=60, checks=[err_has("not found")]),
+        # Finalizers: DELETE only marks the object (deletionTimestamp); it goes once the finalizer is removed.
+        k("fin-create", "create", "-f", "-", "-o", "json", parse="json",
+          stdin={**cm("fin1", {"k": "v"}), "metadata": {"name": "fin1", "finalizers": [FINALIZER]}},
+          checks=[jp("metadata.finalizers", [FINALIZER]), jp_absent("metadata.deletionTimestamp")]),
+        k("fin-delete", "delete", "configmap", "fin1", "--wait=false", checks=[has('configmap "fin1" deleted')]),
+        k("fin-terminating", "get", "configmap", "fin1", "-o", "json", parse="json",
+          checks=[jp_true("metadata.deletionTimestamp", bool, "deletionTimestamp set"), jp("metadata.deletionGracePeriodSeconds", 0),
+                  jp("metadata.finalizers", [FINALIZER]), jp("data", {"k": "v"})]),
+        k("fin-update-while-terminating", "label", "configmap", "fin1", "still=here", checks=[has("configmap/fin1 labeled")]),
+        k("fin-add-finalizer-rejected", "patch", "configmap", "fin1", "--type=json", "-p",
+          '[{"op":"add","path":"/metadata/finalizers/-","value":"skew.rustkube.dev/late"}]', rc=1,
+          checks=[err_has("Forbidden", "no new finalizers can be added if the object is being deleted")]),
+        k("fin-delete-again", "delete", "configmap", "fin1", "--wait=false", checks=[has('configmap "fin1" deleted')]),
+        k("fin-remove-finalizer", "patch", "configmap", "fin1", "--type=json", "-p", '[{"op":"remove","path":"/metadata/finalizers"}]',
+          checks=[has("configmap/fin1 patched")]),
+        k("fin-gone", "get", "configmap", "fin1", rc=1, retry=10, checks=[err_has('configmaps "fin1" not found')]),
+        # Pod graceful deletion. An unscheduled pod has no kubelet to wait for: it is deleted at once.
+        k("grace-pending-create", "create", "-f", "-", stdin=pending_pod("grace-pending"), checks=[has("pod/grace-pending created")]),
+        k("grace-pending-delete", "delete", "pod", "grace-pending", "--grace-period=30", "--wait=false", checks=[has('pod "grace-pending" deleted')]),
+        k("grace-pending-gone", "get", "pod", "grace-pending", rc=1, checks=[err_has('pods "grace-pending" not found')]),
+        # A running pod is only marked: deletionTimestamp + deletionGracePeriodSeconds, then the kubelet finishes it.
+        k("grace-pod-create", "create", "-f", "-", requires=NODES,
+          stdin=pod("grace1", ctr("c", "sh", "-c", "trap '' TERM; sleep 3600"), terminationGracePeriodSeconds=120),
+          checks=[has("pod/grace1 created")]),
+        wait_ready("grace-pod-ready", "pod/grace1"),
+        k("grace-pod-delete", "delete", "pod", "grace1", "--grace-period=60", "--wait=false", requires=NODES, checks=[has('pod "grace1" deleted')]),
+        k("grace-pod-terminating", "get", "pod", "grace1", "-o", "json", parse="json", requires=NODES, compare="rc",
+          checks=[jp_true("metadata.deletionTimestamp", bool, "deletionTimestamp set"), jp("metadata.deletionGracePeriodSeconds", 60)]),
+        k("grace-pod-still-there", "get", "pod", "grace1", "-o", "name", requires=NODES, checks=[lines_eq("pod/grace1")]),
+        # A second DELETE may shorten the grace period (never extend it). The API response is the
+        # still-terminating Pod with the shorter deletionGracePeriodSeconds; how fast the kubelet
+        # then finishes is node behaviour (a stop already in progress keeps its timeout), so the
+        # final "gone" step allows the full original grace period.
+        http("grace-pod-shorten", "/api/v1/namespaces/${ns}/pods/grace1", method="DELETE", requires=NODES, compare="rc",
+             body={"apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 1},
+             checks=[jp("status", 200), jp("body.metadata.deletionGracePeriodSeconds", 1),
+                     jp_true("body.metadata.deletionTimestamp", bool, "deletionTimestamp set")]),
+        k("grace-pod-gone", "get", "pod", "grace1", rc=1, requires=NODES, retry=120, timeout=20, checks=[err_has('pods "grace1" not found')]),
     ]
 
 

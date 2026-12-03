@@ -16,7 +16,7 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 37,
+  "pass": 39,
   "fail": 0,
   "skip": 0
  },
@@ -820,6 +820,79 @@
    "checks": [
     {
      "check": "status.userInfo.uid == \"1234\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-user-extra",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "whoami",
+    "--as=jane",
+    "--as-user-extra=reason=testing",
+    "--as-user-extra=reason=second",
+    "--as-user-extra=team=skew",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "SelfSubjectReview",
+    "apiVersion": "authentication.k8s.io/v1",
+    "metadata": {
+     "creationTimestamp": "<timestamp>"
+    },
+    "status": {
+     "userInfo": {
+      "username": "jane",
+      "groups": [
+       "system:authenticated"
+      ],
+      "extra": {
+       "reason": [
+        "testing",
+        "second"
+       ],
+       "team": [
+        "skew"
+       ]
+      }
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status.userInfo.username == \"jane\"",
+     "ok": true
+    },
+    {
+     "check": "status.userInfo.extra == {\"reason\": [\"testing\", \"second\"], \"team\": [\"skew\"]}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-user-extra-denied",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "--as=system:serviceaccount:<ns>:reader",
+    "--as-user-extra=reason=x"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (Forbidden): serviceaccounts \"reader\" is forbidden: User \"system:serviceaccount:<ns>:reader\" cannot impersonate resource \"serviceaccounts\" in API group \"\" in the namespace \"<ns>\"\n",
+   "checks": [
+    {
+     "check": "err contains 'Forbidden', 'cannot impersonate resource'",
      "ok": true
     }
    ]

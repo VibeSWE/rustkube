@@ -10,10 +10,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from skewharness.diffing import diff_step, diff_transcripts, json_diff, text_diff  # noqa: E402
-from skewharness.dsl import get_path  # noqa: E402
-from skewharness.groups import GROUPS  # noqa: E402
-from skewharness.normalize import Normalizer, normalize_tables, parse_json_stream  # noqa: E402
+from skewharness.diffing import diff_step, diff_transcripts, json_diff, text_diff
+from skewharness.dsl import get_path
+from skewharness.groups import GROUPS
+from skewharness.normalize import Normalizer, normalize_tables, parse_json_stream
 
 UID_A = "0b6f6c55-3a6f-4c1e-9d7e-1f2a3b4c5d6e"
 UID_B = "9f8e7d6c-5b4a-4321-8fed-cba987654321"
@@ -210,9 +210,13 @@ class Diffing(unittest.TestCase):
         exp = {"id": "s", "rc": 0, "stdout": "a", "stderr": "warn", "compare": "full", "status": "pass"}
         self.assertEqual(diff_step(exp, {**exp}), [])
         self.assertTrue(diff_step(exp, {**exp, "stderr": "other"}))
-        self.assertEqual(diff_step({**exp, "compare": "stdout"}, {**exp, "stderr": "other"}), [])
-        self.assertEqual(diff_step({**exp, "compare": "rc"}, {**exp, "stdout": "b"}), [])
-        self.assertEqual(diff_step({**exp, "compare": "rc"}, {**exp, "rc": 1}), ["rc: expected 0 got 1"])
+        so = {**exp, "compare": "stdout"}
+        self.assertEqual(diff_step(so, {**so, "stderr": "other"}), [])
+        rc = {**exp, "compare": "rc"}
+        self.assertEqual(diff_step(rc, {**rc, "stdout": "b"}), [])
+        self.assertEqual(diff_step(rc, {**rc, "rc": 1}), ["rc: expected 0 got 1"])
+        # A different compare mode means a different harness version: reported.
+        self.assertTrue(diff_step(exp, so))
 
     def test_transcript_missing_steps(self):
         e = {"steps": [{"id": "a", "rc": 0}, {"id": "b", "rc": 0}]}

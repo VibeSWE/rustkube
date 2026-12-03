@@ -3,7 +3,21 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from ..dsl import cm, crd_steps, deployment, err_has, has, jp, jp_len, jp_true, k, lines_eq, py, widget
+from ..dsl import (
+    cm,
+    crd_steps,
+    deployment,
+    err_has,
+    has,
+    http,
+    jp,
+    jp_len,
+    jp_true,
+    k,
+    lines_eq,
+    py,
+    widget,
+)
 from ..engine import Res
 
 # KUBE_EDITOR helper. kubectl runs `$KUBE_EDITOR <file>`; with `-o json` the
@@ -113,6 +127,16 @@ def steps():
         k("annotate-overwrite", "annotate", "configmap", "pc1", "note=bye", "--overwrite", checks=[has("configmap/pc1 annotated")]),
         k("annotate-stale-rv", "annotate", "configmap", "pc1", "x=y", "--resource-version=1", rc=1, checks=[err_has("the object has been modified")]),
         k("annotate-remove", "annotate", "configmap", "pc1", "note-", checks=[has("configmap/pc1 annotated")]),
+        # Raw HTTP optimistic concurrency: a stale metadata.resourceVersion is 409 Conflict on PUT and PATCH.
+        http("raw-put-stale-rv-409", "/api/v1/namespaces/${ns}/configmaps/pc1", method="PUT", rc=1,
+             body={"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "pc1", "resourceVersion": "1"}, "data": {"a": "stale"}},
+             checks=[jp("status", 409), jp("body.kind", "Status"), jp("body.reason", "Conflict"), jp("body.code", 409),
+                     jp("body.details.name", "pc1"), jp("body.details.kind", "configmaps"),
+                     jp_true("body.message", lambda m: "the object has been modified" in m, "message says the object has been modified")]),
+        http("raw-patch-stale-rv-409", "/api/v1/namespaces/${ns}/configmaps/pc1", method="PATCH", rc=1,
+             headers={"Content-Type": "application/merge-patch+json"}, body={"metadata": {"resourceVersion": "1"}, "data": {"a": "stale"}},
+             checks=[jp("status", 409), jp("body.reason", "Conflict"), jp("body.code", 409)]),
+        k("raw-409-unchanged", "get", "configmap", "pc1", "-o", "jsonpath={.data.a}", checks=[lines_eq("9")]),
         k("label-selector-bulk", "label", "configmaps", "--all", "bulk=yes", "--overwrite", "--dry-run=server", compare="rc"),
         # kubectl set
         k("set-image", "set", "image", "deployment/pd1", "only=registry.k8s.io/pause:3.10", checks=[has("deployment.apps/pd1 image updated")]),

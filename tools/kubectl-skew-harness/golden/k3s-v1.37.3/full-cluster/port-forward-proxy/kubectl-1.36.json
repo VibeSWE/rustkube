@@ -254,8 +254,9 @@
    "kind": "bg_start",
    "compare": "none",
    "cmd": [
+    "-v=8",
     "port-forward",
-    "pod/pf-<hash>-<rand>",
+    "pod/<pod>",
     ":8080"
    ],
    "status": "pass",
@@ -294,7 +295,7 @@
      "ok": true
     },
     {
-     "check": "distinct == [\"[200, \\\"pf-<hash>-<rand>\\\"]\"]",
+     "check": "distinct == [\"[200, \\\"<pod>\\\"]\"]",
      "ok": true
     }
    ]
@@ -307,15 +308,35 @@
    "rc": 0,
    "stdout": null,
    "stderr": null,
-   "checks": []
+   "checks": [
+    {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    }
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "SPDY/3.1+portforward.k8s.io",
+    "attempts": [
+     {
+      "subresource": "portforward",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "SPDY/3.1+portforward.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "pf-pod-spdy",
    "kind": "bg_start",
    "compare": "none",
    "cmd": [
+    "-v=8",
     "port-forward",
-    "pod/pf-<hash>-<rand>",
+    "pod/<pod>",
     ":8080"
    ],
    "status": "pass",
@@ -354,7 +375,7 @@
      "ok": true
     },
     {
-     "check": "distinct == [\"[200, \\\"pf-<hash>-<rand>\\\"]\"]",
+     "check": "distinct == [\"[200, \\\"<pod>\\\"]\"]",
      "ok": true
     }
    ]
@@ -367,13 +388,33 @@
    "rc": 0,
    "stdout": null,
    "stderr": null,
-   "checks": []
+   "checks": [
+    {
+     "check": "negotiated spdy (no fallback)",
+     "ok": true
+    }
+   ],
+   "transport": {
+    "negotiated": "spdy",
+    "protocol": "portforward.k8s.io",
+    "attempts": [
+     {
+      "subresource": "portforward",
+      "offered": "spdy",
+      "status": "101 Switching Protocols",
+      "upgrade": "SPDY/3.1",
+      "protocol": "portforward.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "pf-svc",
    "kind": "bg_start",
    "compare": "none",
    "cmd": [
+    "-v=8",
     "port-forward",
     "service/pf",
     ":80"
@@ -414,7 +455,7 @@
      "ok": true
     },
     {
-     "check": "distinct == [\"[200, \\\"pf-<hash>-<rand>\\\"]\"]",
+     "check": "distinct == [\"[200, \\\"<pod>\\\"]\"]",
      "ok": true
     }
    ]
@@ -427,13 +468,33 @@
    "rc": 0,
    "stdout": null,
    "stderr": null,
-   "checks": []
+   "checks": [
+    {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    }
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "SPDY/3.1+portforward.k8s.io",
+    "attempts": [
+     {
+      "subresource": "portforward",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "SPDY/3.1+portforward.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "pf-deploy",
    "kind": "bg_start",
    "compare": "none",
    "cmd": [
+    "-v=8",
     "port-forward",
     "deployment/pf",
     ":8080"
@@ -474,7 +535,7 @@
      "ok": true
     },
     {
-     "check": "distinct == [\"[200, \\\"pf-<hash>-<rand>\\\"]\"]",
+     "check": "distinct == [\"[200, \\\"<pod>\\\"]\"]",
      "ok": true
     }
    ]
@@ -487,7 +548,26 @@
    "rc": 0,
    "stdout": null,
    "stderr": null,
-   "checks": []
+   "checks": [
+    {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    }
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "SPDY/3.1+portforward.k8s.io",
+    "attempts": [
+     {
+      "subresource": "portforward",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "SPDY/3.1+portforward.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "services-proxy",
@@ -514,7 +594,7 @@
      "ok": true
     },
     {
-     "check": "body == \"pf-<hash>-<rand>\"",
+     "check": "body == \"<pod>\"",
      "ok": true
     }
    ]
@@ -525,7 +605,7 @@
    "compare": "full",
    "cmd": [
     "GET",
-    "/api/v1/namespaces/<ns>/pods/pf-<hash>-<rand>:8080/proxy/hostname"
+    "/api/v1/namespaces/<ns>/pods/<pod>:8080/proxy/hostname"
    ],
    "status": "pass",
    "rc": 0,
@@ -544,7 +624,7 @@
      "ok": true
     },
     {
-     "check": "body == \"pf-<hash>-<rand>\"",
+     "check": "body == \"<pod>\"",
      "ok": true
     }
    ]
@@ -564,7 +644,7 @@
    "stderr": "",
    "checks": [
     {
-     "check": "stdout lines == ['pf-<hash>-<rand>']",
+     "check": "stdout lines == ['<pod>']",
      "ok": true
     }
    ]

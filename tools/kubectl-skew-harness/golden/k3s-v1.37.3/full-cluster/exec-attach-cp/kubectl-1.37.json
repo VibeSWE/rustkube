@@ -17,7 +17,7 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 28,
+  "pass": 29,
   "fail": 0,
   "skip": 0
  },
@@ -74,19 +74,38 @@
    "checks": []
   },
   {
+   "id": "cp-pending-source",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
    "id": "cp-pending",
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
     "cp",
-    "<work>/nothing",
+    "<work>/small.txt",
     "ep-pending:/tmp/x"
    ],
    "status": "pass",
    "rc": 1,
    "stdout": "",
-   "stderr": "error: <work>/nothing doesn't exist in local filesystem\n",
-   "checks": []
+   "stderr": "error: unable to upgrade connection: pod ep-pending does not have a host assigned\n",
+   "checks": [
+    {
+     "check": "err contains 'pod ep-pending does not have a host assigned'",
+     "ok": true
+    },
+    {
+     "check": "err lacks \"doesn't exist in local filesystem\"",
+     "ok": true
+    }
+   ]
   },
   {
    "id": "exec-not-found",
@@ -176,6 +195,7 @@
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "--",
@@ -189,6 +209,10 @@
    "stderr": "Defaulted container \"main\" out of: main, side\nerr\ncommand terminated with exit code 3\n",
    "checks": [
     {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    },
+    {
      "check": "stdout lines == ['out']",
      "ok": true
     },
@@ -196,13 +220,28 @@
      "check": "err contains 'err'",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "v5.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "v5.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-stdin-half-close-ws",
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "-i",
     "ep1",
@@ -217,16 +256,35 @@
    "stderr": "Defaulted container \"main\" out of: main, side\n",
    "checks": [
     {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    },
+    {
      "check": "stdout lines == ['abc', 'def', 'EOF-SEEN']",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "v5.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "v5.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-container-ws",
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "-c",
@@ -242,16 +300,35 @@
    "stderr": "",
    "checks": [
     {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    },
+    {
      "check": "stdout lines == ['from-side']",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "v5.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "v5.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-not-found-binary-ws",
    "kind": "kubectl",
    "compare": "rc",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "--",
@@ -261,7 +338,26 @@
    "rc": 1,
    "stdout": null,
    "stderr": null,
-   "checks": []
+   "checks": [
+    {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    }
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "v5.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "v5.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-tty-ws",
@@ -269,14 +365,32 @@
    "compare": "full",
    "status": "pass",
    "rc": 7,
-   "stdout": "40 120\ncommand terminated with exit code 7\n",
-   "stderr": "",
+   "stdout": "40 120\n",
+   "stderr": "command terminated with exit code 7\n",
    "checks": [
+    {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    },
     {
      "check": "out contains '40 120'",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "v5.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "v5.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-tty-resize-ws",
@@ -288,16 +402,35 @@
    "stderr": "",
    "checks": [
     {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    },
+    {
      "check": "out contains '40 120', '50 100'",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "v5.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "v5.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-rc-spdy",
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "--",
@@ -311,6 +444,10 @@
    "stderr": "Defaulted container \"main\" out of: main, side\nerr\ncommand terminated with exit code 3\n",
    "checks": [
     {
+     "check": "negotiated spdy (no fallback)",
+     "ok": true
+    },
+    {
      "check": "stdout lines == ['out']",
      "ok": true
     },
@@ -318,13 +455,28 @@
      "check": "err contains 'err'",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "spdy",
+    "protocol": "v4.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "spdy",
+      "status": "101 Switching Protocols",
+      "upgrade": "SPDY/3.1",
+      "protocol": "v4.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-stdin-half-close-spdy",
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "-i",
     "ep1",
@@ -339,16 +491,35 @@
    "stderr": "Defaulted container \"main\" out of: main, side\n",
    "checks": [
     {
+     "check": "negotiated spdy (no fallback)",
+     "ok": true
+    },
+    {
      "check": "stdout lines == ['abc', 'def', 'EOF-SEEN']",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "spdy",
+    "protocol": "v4.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "spdy",
+      "status": "101 Switching Protocols",
+      "upgrade": "SPDY/3.1",
+      "protocol": "v4.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-container-spdy",
    "kind": "kubectl",
    "compare": "full",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "-c",
@@ -364,16 +535,35 @@
    "stderr": "",
    "checks": [
     {
+     "check": "negotiated spdy (no fallback)",
+     "ok": true
+    },
+    {
      "check": "stdout lines == ['from-side']",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "spdy",
+    "protocol": "v4.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "spdy",
+      "status": "101 Switching Protocols",
+      "upgrade": "SPDY/3.1",
+      "protocol": "v4.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-not-found-binary-spdy",
    "kind": "kubectl",
    "compare": "rc",
    "cmd": [
+    "-v=8",
     "exec",
     "ep1",
     "--",
@@ -383,7 +573,26 @@
    "rc": 1,
    "stdout": null,
    "stderr": null,
-   "checks": []
+   "checks": [
+    {
+     "check": "negotiated spdy (no fallback)",
+     "ok": true
+    }
+   ],
+   "transport": {
+    "negotiated": "spdy",
+    "protocol": "v4.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "spdy",
+      "status": "101 Switching Protocols",
+      "upgrade": "SPDY/3.1",
+      "protocol": "v4.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-tty-spdy",
@@ -391,14 +600,32 @@
    "compare": "full",
    "status": "pass",
    "rc": 7,
-   "stdout": "40 120\ncommand terminated with exit code 7\n",
-   "stderr": "",
+   "stdout": "40 120\n",
+   "stderr": "command terminated with exit code 7\n",
    "checks": [
+    {
+     "check": "negotiated spdy (no fallback)",
+     "ok": true
+    },
     {
      "check": "out contains '40 120'",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "spdy",
+    "protocol": "v4.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "spdy",
+      "status": "101 Switching Protocols",
+      "upgrade": "SPDY/3.1",
+      "protocol": "v4.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "exec-tty-resize-spdy",
@@ -410,10 +637,28 @@
    "stderr": "",
    "checks": [
     {
+     "check": "negotiated spdy (no fallback)",
+     "ok": true
+    },
+    {
      "check": "out contains '40 120', '50 100'",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "spdy",
+    "protocol": "v4.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "exec",
+      "offered": "spdy",
+      "status": "101 Switching Protocols",
+      "upgrade": "SPDY/3.1",
+      "protocol": "v4.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "attach-ws",
@@ -425,10 +670,28 @@
    "stderr": "All commands and output from this session will be recorded in container logs, including credentials and sensitive information passed through the command prompt.\nIf you don't see a command prompt, try pressing enter.\n",
    "checks": [
     {
+     "check": "negotiated websocket (no fallback)",
+     "ok": true
+    },
+    {
      "check": "out contains 'got:hello'",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "websocket",
+    "protocol": "v5.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "attach",
+      "offered": "websocket",
+      "status": "101 Switching Protocols",
+      "upgrade": "websocket",
+      "protocol": "v5.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "attach-spdy",
@@ -440,10 +703,28 @@
    "stderr": "All commands and output from this session will be recorded in container logs, including credentials and sensitive information passed through the command prompt.\nIf you don't see a command prompt, try pressing enter.\n",
    "checks": [
     {
+     "check": "negotiated spdy (no fallback)",
+     "ok": true
+    },
+    {
      "check": "out contains 'got:hello'",
      "ok": true
     }
-   ]
+   ],
+   "transport": {
+    "negotiated": "spdy",
+    "protocol": "v4.channel.k8s.io",
+    "attempts": [
+     {
+      "subresource": "attach",
+      "offered": "spdy",
+      "status": "101 Switching Protocols",
+      "upgrade": "SPDY/3.1",
+      "protocol": "v4.channel.k8s.io"
+     }
+    ],
+    "fallback": false
+   }
   },
   {
    "id": "cp-make-file",

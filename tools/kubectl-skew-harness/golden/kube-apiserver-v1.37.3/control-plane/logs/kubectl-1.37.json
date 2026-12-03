@@ -355,7 +355,7 @@
   {
    "id": "follow-stop",
    "kind": "bg_stop",
-   "compare": "full",
+   "compare": "stdout",
    "status": "skip",
    "reason": "profile lacks: nodes"
   },

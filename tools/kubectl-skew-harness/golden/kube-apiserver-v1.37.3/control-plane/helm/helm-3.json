@@ -18,7 +18,7 @@
  "counts": {
   "pass": 26,
   "fail": 0,
-  "skip": 1
+  "skip": 5
  },
  "steps": [
   {
@@ -359,6 +359,58 @@
     "app.kubernetes.io/instance=rel",
     "-o",
     "json"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "web-pod",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pods",
+    "-l",
+    "app.kubernetes.io/instance=rel,tier=web",
+    "-o",
+    "json"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "api-pod",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pods",
+    "-l",
+    "app.kubernetes.io/instance=rel,tier=api",
+    "-o",
+    "json"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "web-to-api-service",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/pods/${web_pod}:8080/proxy/dial?request=hostname&protocol=http&host=rel-api&port=80&tries=1"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "api-to-web-service",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/pods/${api_pod}:8080/proxy/dial?request=hostname&protocol=http&host=rel-web.<ns>.svc&port=80&tries=1"
    ],
    "status": "skip",
    "reason": "profile lacks: nodes"

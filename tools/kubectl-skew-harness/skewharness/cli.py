@@ -6,30 +6,223 @@ import argparse
 import datetime as dt
 import ipaddress
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from . import controlplane, install
-from .diffing import diff_dirs
+from .diffing import DiffError, diff_dirs
 from .engine import PROFILES, Ctx, cleanup_bg, run_step
 from .groups import GROUPS, Group
 from .kube import KubeClient
 from .normalize import Normalizer
+from .util import atomic_write_text, kill_children
 
 HARNESS = "kubectl-skew-harness/1"
 LABEL = "skew.rustkube.dev/harness"
+RUN_ID_LABEL = "skew.rustkube.dev/run-id"
 PROTECTED_NS = {"default", "kube-system", "kube-public", "kube-node-lease"}
+EXIT_SKIP = 3
 
 
-# ---- helpers ----------------------------------------------------------------
+# ---- signals ------------------------------------------------------------------------
 
-def _kubectl(kubectl: Path, kubeconfig: Path, *args: str, stdin: str | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
-    return subprocess.run([str(kubectl), f"--kubeconfig={kubeconfig}", *args], input=stdin, capture_output=True, text=True, timeout=timeout)
+class Interrupted(BaseException):
+    """Raised in the main thread by SIGTERM / SIGINT (BaseException so that no
+    step-level ``except Exception`` swallows it)."""
+
+    def __init__(self, signum: int):
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+    @property
+    def exit_code(self) -> int:
+        return 128 + self.signum  # 143 for SIGTERM, 130 for SIGINT
+
+
+class SignalGuard:
+    """SIGTERM/SIGINT -> ``Interrupted`` once. Inside ``deferred()`` (cleanup) the
+    signal is held back and raised when the block ends, so cleanup of
+    run-owned objects is never cut short; further signals are ignored."""
+
+    SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+    def __init__(self) -> None:
+        self.received: int | None = None
+        self._depth = 0
+        self._raised = False
+        self._old: dict = {}
+
+    def _handler(self, signum, frame):
+        if self.received is None:
+            self.received = signum
+        if self._raised or self._depth:
+            print(f"kubectl-skew-harness: {signal.Signals(signum).name} received, cleaning up ...", file=sys.stderr)
+            return
+        self._raised = True
+        raise Interrupted(signum)
+
+    def __enter__(self) -> SignalGuard:
+        for s in self.SIGNALS:
+            self._old[s] = signal.signal(s, self._handler)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        for s, h in self._old.items():
+            signal.signal(s, h)
+
+    @contextmanager
+    def deferred(self):
+        self._depth += 1
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            if not self._depth and self.received is not None and not self._raised:
+                self._raised = True
+                raise Interrupted(self.received)
+
+
+# ---- run ownership ---------------------------------------------------------------------
+
+class RunOwner:
+    """Cluster objects created by *this* run. Cleanup deletes nothing else: every
+    delete carries a UID precondition and namespaces must also carry this run's
+    ``skew.rustkube.dev/run-id`` label."""
+
+    def __init__(self, client, run_id: str | None = None):
+        self.client = client
+        self.run_id = run_id or uuid.uuid4().hex
+        self.namespaces: dict[str, str] = {}  # name -> uid
+        self.crds: dict[str, str] = {}  # name -> uid
+        self.errors: list[str] = []
+
+    @staticmethod
+    def _delete_options(uid: str) -> bytes:
+        return json.dumps({"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background",
+                           "preconditions": {"uid": uid}}).encode()
+
+    def _status(self, r) -> int:
+        return (r.data or {}).get("status", 0)
+
+    def create_namespace(self, ns: str) -> tuple[int, dict]:
+        body = {"apiVersion": "v1", "kind": "Namespace",
+                "metadata": {"name": ns, "labels": {LABEL: "true", RUN_ID_LABEL: self.run_id}}}
+        r = self.client.request("POST", "/api/v1/namespaces", body=json.dumps(body).encode())
+        st = self._status(r)
+        obj = (r.data or {}).get("body") or {}
+        if st == 201 and isinstance(obj, dict):
+            self.namespaces[ns] = obj["metadata"]["uid"]
+        return st, obj
+
+    def get_namespace(self, ns: str) -> tuple[int, dict]:
+        r = self.client.request("GET", f"/api/v1/namespaces/{quote(ns)}")
+        body = (r.data or {}).get("body")
+        return self._status(r), body if isinstance(body, dict) else {}
+
+    def adopt_crd(self, name: str, uid: str | None) -> None:
+        """Register a CRD by the uid its create returned. Without one (create
+        interrupted / output lost) it is adopted only if it carries this run's
+        run-id label, with the uid read back from the server."""
+        if uid:
+            self.crds[name] = uid
+            return
+        r = self.client.request("GET", f"/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{quote(name)}")
+        body = (r.data or {}).get("body")
+        meta = body.get("metadata", {}) if self._status(r) == 200 and isinstance(body, dict) else {}
+        if (meta.get("labels") or {}).get(RUN_ID_LABEL) == self.run_id and meta.get("uid"):
+            self.crds[name] = meta["uid"]
+
+    def adopt_namespace(self, ns: str) -> None:
+        """A namespace whose create response was lost (interrupt) is ours only if
+        it carries this run's run-id label."""
+        if ns in self.namespaces:
+            return
+        st, obj = self.get_namespace(ns)
+        meta = obj.get("metadata") or {}
+        if st == 200 and (meta.get("labels") or {}).get(RUN_ID_LABEL) == self.run_id and meta.get("uid"):
+            self.namespaces[ns] = meta["uid"]
+
+    def delete_crd(self, name: str) -> list[str]:
+        uid = self.crds.pop(name, None)
+        if uid is None:
+            return []  # not created by this run: never touched
+        r = self.client.request("DELETE", f"/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{quote(name)}", body=self._delete_options(uid))
+        st = self._status(r)
+        if st in (200, 202, 404):
+            return []
+        if st == 409:
+            return [f"crd {name}: uid precondition failed (no longer the object this run created); left alone"]
+        return [f"crd {name}: delete returned HTTP {st}: {_msg(r)}"]
+
+    def delete_namespace(self, ns: str) -> list[str]:
+        uid = self.namespaces.pop(ns, None)
+        if uid is None:
+            return []
+        st, obj = self.get_namespace(ns)
+        if st == 404:
+            return []
+        if st != 200:
+            return [f"namespace {ns}: get returned HTTP {st}"]
+        meta = obj.get("metadata") or {}
+        if meta.get("uid") != uid or (meta.get("labels") or {}).get(RUN_ID_LABEL) != self.run_id:
+            return [f"namespace {ns}: uid/run-id label no longer match this run; left alone"]
+        r = self.client.request("DELETE", f"/api/v1/namespaces/{quote(ns)}", body=self._delete_options(uid))
+        st = self._status(r)
+        if st in (200, 202, 404):
+            return []
+        if st == 409:
+            return [f"namespace {ns}: uid precondition failed; left alone"]
+        return [f"namespace {ns}: delete returned HTTP {st}: {_msg(r)}"]
+
+    def cleanup_all(self, keep_namespaces: bool = False) -> list[str]:
+        errs: list[str] = []
+        for name in list(self.crds):
+            errs += self._safe(self.delete_crd, name)
+        if not keep_namespaces:
+            for ns in list(self.namespaces):
+                errs += self._safe(self.delete_namespace, ns)
+        self.errors += errs
+        return errs
+
+    @staticmethod
+    def _safe(fn, arg) -> list[str]:
+        try:
+            return fn(arg)
+        except Exception as e:  # noqa: BLE001 - reported, never swallowed silently
+            return [f"{arg}: cleanup raised {type(e).__name__}: {e}"]
+
+
+def _msg(r) -> str:
+    body = (r.data or {}).get("body")
+    if isinstance(body, dict):
+        return str(body.get("message", ""))[:200]
+    return str(body)[:200]
+
+
+# ---- helpers ----------------------------------------------------------------------------
+
+def base_env(home: Path) -> dict:
+    """Isolated environment for harness-internal kubectl calls (no inherited
+    KUBECONFIG / HTTPS_PROXY / kubectl plugins)."""
+    home.mkdir(parents=True, exist_ok=True)
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LANG": "C.UTF-8"}
+
+
+def _kubectl(kubectl: Path, kubeconfig: Path, *args: str, env: dict, stdin: str | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run([str(kubectl), f"--kubeconfig={kubeconfig}", *args], input=stdin, capture_output=True, text=True,
+                              timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as e:
+        return subprocess.CompletedProcess(e.cmd, 124, "", f"timed out after {timeout}s")
 
 
 def _is_local(server: str) -> bool:
@@ -42,6 +235,20 @@ def _is_local(server: str) -> bool:
         return False
 
 
+def check_target(client, confirm_context: str | None) -> None:
+    """Refuse anything that is not plainly this machine unless the operator
+    names the context: a non-loopback server, or any proxy-url (a loopback
+    address behind a proxy / tunnel can be anywhere)."""
+    reasons = []
+    if not _is_local(client.server):
+        reasons.append(f"server {client.server} is not loopback")
+    if getattr(client, "proxy_url", ""):
+        reasons.append(f"the kubeconfig routes through proxy-url {client.proxy_url}")
+    if reasons and confirm_context != client.context:
+        raise SystemExit(f"{' and '.join(reasons)}; re-run with --confirm-context {client.context!r} "
+                         f"once you have go-ahead to create scratch namespaces there")
+
+
 def _ns_name(prefix: str, group: Group, slot: str) -> str:
     name = f"{prefix}-{group.short}-{slot.replace('.', '')}"
     if len(name) > 63:
@@ -49,41 +256,55 @@ def _ns_name(prefix: str, group: Group, slot: str) -> str:
     return name
 
 
-def _prepare_namespace(kubectl: Path, kc: Path, ns: str, features: frozenset) -> None:
-    got = _kubectl(kubectl, kc, "get", "namespace", ns, "-o", "json")
-    if got.returncode == 0:
-        labels = json.loads(got.stdout).get("metadata", {}).get("labels") or {}
+class PrepareError(Exception):
+    pass
+
+
+def prepare_namespace(owner: RunOwner, ns: str, features: frozenset, kubectl: Path, kc: Path, env: dict,
+                      keep_namespaces: bool = False, reclaim_stale: bool = False) -> None:
+    st, obj = owner.get_namespace(ns)
+    if st == 200:
+        meta = obj.get("metadata") or {}
+        labels = meta.get("labels") or {}
         if labels.get(LABEL) != "true":
-            raise SystemExit(f"namespace {ns} exists and was not created by this harness; refusing to touch it")
-        _kubectl(kubectl, kc, "delete", "namespace", ns, "--wait=false")
+            raise PrepareError(f"namespace {ns} exists and was not created by this harness; refusing to touch it")
+        if keep_namespaces or not reclaim_stale:
+            raise PrepareError(f"namespace {ns} already exists (harness run {labels.get(RUN_ID_LABEL, '?')}, possibly still running); "
+                               "delete it yourself or pass --reclaim-stale-namespaces (not with --keep-namespaces)")
+        # Explicitly reclaiming a stale harness namespace: delete exactly the object we looked at.
+        stale = RunOwner(owner.client, labels.get(RUN_ID_LABEL, "?"))
+        stale.namespaces[ns] = meta["uid"]
+        errs = stale.delete_namespace(ns)
+        if errs:
+            raise PrepareError("; ".join(errs))
         deadline = time.monotonic() + (180 if "controllers" in features else 0)
-        while time.monotonic() < deadline:
-            if _kubectl(kubectl, kc, "get", "namespace", ns).returncode != 0:
-                break
+        while owner.get_namespace(ns)[0] == 200:
+            if time.monotonic() >= deadline:
+                raise PrepareError(f"namespace {ns} is still terminating (no namespace controller?); pick another --namespace prefix")
             time.sleep(1)
-        else:
-            if _kubectl(kubectl, kc, "get", "namespace", ns).returncode == 0:
-                raise SystemExit(f"namespace {ns} is still terminating (no namespace controller?); pick another --namespace prefix")
-    manifest = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns, "labels": {LABEL: "true"}}}
-    p = _kubectl(kubectl, kc, "create", "-f", "-", stdin=json.dumps(manifest))
-    if p.returncode != 0:
-        raise SystemExit(f"cannot create namespace {ns}: {p.stderr.strip()}")
+    elif st != 404:
+        raise PrepareError(f"cannot read namespace {ns}: HTTP {st}")
+    st, obj = owner.create_namespace(ns)
+    if st != 201:
+        raise PrepareError(f"cannot create namespace {ns}: HTTP {st} {obj.get('message', '') if isinstance(obj, dict) else obj}")
     # Pods need the default ServiceAccount; the SA controller creates it, a bare API server does not.
     deadline = time.monotonic() + (30 if "controllers" in features else 0)
-    while _kubectl(kubectl, kc, "-n", ns, "get", "serviceaccount", "default").returncode != 0:
+    while _kubectl(kubectl, kc, "-n", ns, "get", "serviceaccount", "default", env=env).returncode != 0:
         if time.monotonic() >= deadline:
-            _kubectl(kubectl, kc, "-n", ns, "create", "serviceaccount", "default")
+            p = _kubectl(kubectl, kc, "-n", ns, "create", "serviceaccount", "default", env=env)
+            if p.returncode != 0 and "AlreadyExists" not in p.stderr:
+                raise PrepareError(f"cannot create default ServiceAccount in {ns}: {p.stderr.strip()}")
             break
         time.sleep(0.5)
 
 
-def _server_facts(kubectl: Path, kc: Path) -> dict:
+def _server_facts(kubectl: Path, kc: Path, env: dict) -> dict:
     facts: dict = {}
-    v = _kubectl(kubectl, kc, "version", "-o", "json")
+    v = _kubectl(kubectl, kc, "version", "-o", "json", env=env)
     if v.returncode == 0:
         sv = json.loads(v.stdout).get("serverVersion", {})
         facts["serverVersion"] = sv.get("gitVersion")
-    nodes = _kubectl(kubectl, kc, "get", "nodes", "-o", "json")
+    nodes = _kubectl(kubectl, kc, "get", "nodes", "-o", "json", env=env)
     facts["nodes"] = []
     if nodes.returncode == 0:
         for n in json.loads(nodes.stdout).get("items", []):
@@ -93,7 +314,21 @@ def _server_facts(kubectl: Path, kc: Path) -> dict:
 
 # ---- run ------------------------------------------------------------------------
 
-def run_group(group: Group, slot: str, args, bins: dict, kc: Path, client: KubeClient, facts: dict, versions: dict, out_dir: Path) -> dict:
+def _print_step(group: Group, tool: str, slot: str, rec: dict, verbose: bool) -> None:
+    if not (verbose or rec["status"] == "fail"):
+        return
+    mark = {"pass": "ok  ", "fail": "FAIL", "skip": "skip"}[rec["status"]]
+    print(f"    [{mark}] {group.name}/{tool}-{slot} {rec['id']}", file=sys.stderr)
+    if rec["status"] == "fail":
+        for c in rec.get("checks", []):
+            if not c["ok"]:
+                print(f"           - {c['check']} {c.get('detail', '')}", file=sys.stderr)
+        if rec.get("stderr"):
+            print("           stderr: " + str(rec["stderr"]).strip()[:400].replace("\n", "\n                   "), file=sys.stderr)
+
+
+def run_group(group: Group, slot: str, args, bins: dict, kc: Path, client, facts: dict, versions: dict, out_dir: Path,
+              owner: RunOwner, guard: SignalGuard) -> dict:
     features = PROFILES[args.profile]
     if group.client == "helm":
         tool, version, minor = "helm", versions["helm"][slot]["version"], int(args.helm_kubectl.split(".")[1])
@@ -103,43 +338,55 @@ def run_group(group: Group, slot: str, args, bins: dict, kc: Path, client: KubeC
         kubectl_slot = slot
     ns = _ns_name(args.namespace, group, slot)
     crdgroup = f"{group.short}{slot.replace('.', '')}.{args.namespace}.skew.rustkube.dev"
+    crd_name = f"skewwidgets.{crdgroup}"
     work = Path(tempfile.mkdtemp(prefix=f"{group.short}-{slot}-", dir=args.workdir))
     norm = Normalizer([(crdgroup, "<crdgroup>"), (ns, "<ns>"), (client.server, "<server>"), (str(work), "<work>"), (str(kc), "<kubeconfig>")]
                       + [(n["name"], f"<node:{i + 1}>") for i, n in enumerate(facts.get("nodes", []))])
     ctx = Ctx(group=group.name, tool=tool, slot=slot, version=version, minor=minor, features=features, ns=ns, work=work,
               kubeconfig=kc, bins={"kubectl": bins[f"kubectl@{kubectl_slot}"], "helm": bins.get(f"helm@{slot}") if tool == "helm" else None,
-                                   "kustomize": bins["kustomize@5"]},
+                                   "kustomize": bins.get("kustomize@5")},
               norm=norm, client=client, images=args.images, verbose=args.verbose)
+    norm.add_replacement(owner.run_id, "<run-id>")
     ctx.vars.update({"ns": ns, "work": str(work), "kver": kubectl_slot, "crdgroup": crdgroup, "server": client.server,
-                     **{f"img_{k}": v for k, v in args.images.items()}})
+                     "run_id": owner.run_id, **{f"img_{k}": v for k, v in args.images.items()}})
     t0 = time.monotonic()
-    _prepare_namespace(bins[f"kubectl@{kubectl_slot}"], kc, ns, features)
-    records = []
+    records: list[dict] = []
+    prep_error = None
+    cleanup_errors: list[str] = []
     try:
-        for step in group.build():
-            step.requires = step.requires | group.requires
-            rec = run_step(step, ctx)
-            records.append(rec)
-            if args.verbose or rec["status"] == "fail":
-                mark = {"pass": "ok  ", "fail": "FAIL", "skip": "skip"}[rec["status"]]
-                print(f"    [{mark}] {group.name}/{tool}-{slot} {rec['id']}", file=sys.stderr)
-                if rec["status"] == "fail":
-                    for c in rec.get("checks", []):
-                        if not c["ok"]:
-                            print(f"           - {c['check']} {c.get('detail', '')}", file=sys.stderr)
-                    if rec.get("stderr"):
-                        print("           stderr: " + str(rec["stderr"]).strip()[:400].replace("\n", "\n                   "), file=sys.stderr)
-            if args.fail_fast and rec["status"] == "fail":
-                break
+        try:
+            prepare_namespace(owner, ns, features, ctx.bins["kubectl"], kc, ctx.env(),
+                              keep_namespaces=args.keep_namespaces, reclaim_stale=args.reclaim_stale_namespaces)
+        except PrepareError as e:
+            prep_error = str(e)
+        if prep_error is None:
+            for step in group.build():
+                step.requires = step.requires | group.requires
+                rec = run_step(step, ctx)
+                records.append(rec)
+                _print_step(group, tool, slot, rec, args.verbose)
+                if args.fail_fast and rec["status"] == "fail":
+                    break
     finally:
-        cleanup_bg(ctx)
-        if group.uses_crd:
-            _kubectl(ctx.bins["kubectl"], kc, "delete", "crd", f"skewwidgets.{crdgroup}", "--ignore-not-found", "--wait=false")
-        if not args.keep_namespaces:
-            _kubectl(ctx.bins["kubectl"], kc, "delete", "namespace", ns, "--wait=false", "--ignore-not-found")
-        if not args.keep_workdir:
-            shutil.rmtree(work, ignore_errors=True)
+        with guard.deferred():
+            cleanup_bg(ctx)
+            kill_children()
+            if group.uses_crd:
+                cleanup_errors += owner._safe(lambda n: owner.adopt_crd(n, ctx.vars.get("crd_uid")) or [], crd_name)
+                cleanup_errors += owner._safe(owner.delete_crd, crd_name)
+            cleanup_errors += owner._safe(lambda n: owner.adopt_namespace(n) or [], ns)
+            if not args.keep_namespaces:
+                cleanup_errors += owner._safe(owner.delete_namespace, ns)
+            owner.errors += cleanup_errors
+            for e in cleanup_errors:
+                print(f"    [CLEANUP] {group.name}/{tool}-{slot}: {e}", file=sys.stderr)
+            if not args.keep_workdir:
+                shutil.rmtree(work, ignore_errors=True)
+    if prep_error:
+        print(f"    [FAIL] {group.name}/{tool}-{slot}: {prep_error}", file=sys.stderr)
     counts = {s: sum(1 for r in records if r["status"] == s) for s in ("pass", "fail", "skip")}
+    if prep_error:
+        counts["fail"] += 1
     status = "FAIL" if counts["fail"] else ("SKIP" if counts["pass"] == 0 else "PASS")
     client_id = f"{tool}-{slot}"
     transcript = {
@@ -147,10 +394,48 @@ def run_group(group: Group, slot: str, args, bins: dict, kc: Path, client: KubeC
         "kubectl_for_aux": versions["kubectl"][kubectl_slot]["version"], "profile": args.profile, "features": sorted(features),
         "namespace": "<ns>", "status": status, "counts": counts, "steps": records,
     }
-    (out_dir / group.name).mkdir(parents=True, exist_ok=True)
-    (out_dir / group.name / f"{client_id}.json").write_text(json.dumps(transcript, indent=1, sort_keys=False) + "\n")
-    return {"group": group.name, "graph_node": group.node, "client": client_id, "version": version, "status": status,
-            **counts, "seconds": round(time.monotonic() - t0, 1)}
+    if prep_error:
+        transcript["error"] = norm.scalar(prep_error)
+    atomic_write_text(out_dir / group.name / f"{client_id}.json", json.dumps(transcript, indent=1, sort_keys=False) + "\n")
+    out = {"group": group.name, "graph_node": group.node, "client": client_id, "version": version, "status": status,
+           **counts, "seconds": round(time.monotonic() - t0, 1)}
+    if cleanup_errors:
+        out["cleanup_errors"] = cleanup_errors
+    return out
+
+
+def overall_status(results: list[dict], allow_skip: bool = False, interrupted: bool = False) -> str:
+    if interrupted:
+        return "INTERRUPTED"
+    if not results:
+        return "SKIP"
+    if any(r["status"] == "FAIL" or r.get("golden_diffs") or r.get("cleanup_errors") for r in results):
+        return "FAIL"
+    if any(r["status"] == "SKIP" for r in results) and not allow_skip:
+        return "SKIP"
+    return "PASS"
+
+
+def exit_code(overall: str) -> int:
+    return {"PASS": 0, "SKIP": EXIT_SKIP}.get(overall, 1)
+
+
+def execute_plan(plan: list[tuple[Group, str]], args, bins: dict, kc: Path, client, facts: dict, versions: dict, out_dir: Path,
+                 owner: RunOwner, guard: SignalGuard) -> tuple[list[dict], Interrupted | None]:
+    results: list[dict] = []
+    try:
+        for g, slot in plan:
+            print(f"  running {g.name} with {g.client}-{slot} ...", file=sys.stderr)
+            results.append(run_group(g, slot, args, bins, kc, client, facts, versions, out_dir, owner, guard))
+    except Interrupted as e:
+        with guard.deferred():
+            kill_children()
+            errs = owner.cleanup_all(keep_namespaces=args.keep_namespaces)
+            for err in errs:
+                print(f"    [CLEANUP] {err}", file=sys.stderr)
+        print(f"kubectl-skew-harness: interrupted by {signal.Signals(e.signum).name}; run-owned objects cleaned up", file=sys.stderr)
+        return results, e
+    return results, None
 
 
 def cmd_run(args) -> int:
@@ -159,7 +444,7 @@ def cmd_run(args) -> int:
     if args.all:
         names = list(GROUPS)
     elif args.group:
-        names = [g for spec in args.group for g in spec.split(",")]
+        names = [g for spec in args.group for g in spec.split(",") if g]
     else:
         raise SystemExit("select groups with --group NAME[,NAME] or --all")
     unknown = [n for n in names if n not in GROUPS]
@@ -169,6 +454,10 @@ def cmd_run(args) -> int:
         raise SystemExit(f"--namespace {args.namespace!r} is a system namespace; use a scratch prefix")
     kubectl_slots = args.kubectl.split(",") if args.kubectl else list(versions["kubectl"])
     helm_slots = args.helm.split(",") if args.helm else list(versions["helm"])
+    for kind, slots in (("kubectl", kubectl_slots), ("helm", helm_slots)):
+        bad = [s for s in slots if s not in versions[kind]]
+        if bad:
+            raise SystemExit(f"unknown {kind} slot(s) {bad}; pinned: {', '.join(versions[kind])}")
     args.images = {**{k: v for k, v in versions["images"].items() if k != "comment"}, **dict(i.split("=", 1) for i in args.image)}
     cache = Path(args.cache_dir)
     bins = {f"kubectl@{s}": install.resolve(cache, "kubectl", s) for s in set(kubectl_slots) | {args.helm_kubectl}}
@@ -178,40 +467,61 @@ def cmd_run(args) -> int:
     aux = bins[f"kubectl@{args.helm_kubectl}"]
     args.workdir = Path(args.workdir or tempfile.mkdtemp(prefix="skew-harness-"))
     args.workdir.mkdir(parents=True, exist_ok=True)
-    client = KubeClient(aux, kc, args.workdir)
-    if not _is_local(client.server) and args.confirm_context != client.context:
-        raise SystemExit(f"server {client.server} is not loopback; re-run with --confirm-context {client.context!r} "
-                         f"once you have go-ahead to create '{args.namespace}-*' namespaces there")
-    facts = _server_facts(aux, kc)
+    env = base_env(args.workdir / "home")
+    client = KubeClient(aux, kc, args.workdir, env=env)
+    check_target(client, args.confirm_context)
+    facts = _server_facts(aux, kc, env)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    started = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    owner = RunOwner(client)
     print(f"kubectl-skew-harness: server={client.server} ({facts.get('serverVersion')}) profile={args.profile} "
-          f"namespaces={args.namespace}-* groups={','.join(names)}", file=sys.stderr)
-    results = []
-    for name in names:
-        g = GROUPS[name]
-        for slot in (helm_slots if g.client == "helm" else kubectl_slots):
-            print(f"  running {name} with {g.client}-{slot} ...", file=sys.stderr)
-            results.append(run_group(g, slot, args, bins, kc, client, facts, versions, out_dir))
-    diffs = {}
-    if args.expected:
-        diffs = diff_dirs(Path(args.expected), out_dir, names)
-        for r in results:
-            r["golden_diffs"] = len(diffs.get(f"{r['group']}/{r['client']}", ["(no golden)"]))
-    summary = {
-        "harness": HARNESS, "started": started, "profile": args.profile, "server": {"version": facts.get("serverVersion"), "context": client.context},
-        "clients": {"kubectl": {s: versions["kubectl"][s]["version"] for s in kubectl_slots}, "helm": {s: versions["helm"][s]["version"] for s in helm_slots}},
-        "results": results,
-        "overall": "FAIL" if any(r["status"] == "FAIL" for r in results) or any(r.get("golden_diffs") for r in results) else "PASS",
-    }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    if diffs:
-        (out_dir / "golden-diff.json").write_text(json.dumps(diffs, indent=1) + "\n")
-    print(render_table(summary))
-    if args.json:
-        print(json.dumps(summary, indent=2))
-    return 0 if summary["overall"] == "PASS" else 1
+          f"namespaces={args.namespace}-* groups={','.join(names)} run-id={owner.run_id}", file=sys.stderr)
+    plan = [(GROUPS[n], slot) for n in names for slot in (helm_slots if GROUPS[n].client == "helm" else kubectl_slots)]
+    with SignalGuard() as guard:
+        results, interrupted = execute_plan(plan, args, bins, kc, client, facts, versions, out_dir, owner, guard)
+        try:
+            overall = _finish(args, names, results, interrupted, owner, facts, client, versions, kubectl_slots, helm_slots,
+                              started, out_dir, guard)
+        except Interrupted as e:  # a signal while writing the summary: it is written, just report the signal
+            return e.exit_code
+    if interrupted is not None:
+        return interrupted.exit_code
+    if overall == "SKIP":
+        print("kubectl-skew-harness: nothing runnable for the selected profile (all steps skipped); "
+              "pass --allow-skip to accept that", file=sys.stderr)
+    return exit_code(overall)
+
+
+def _finish(args, names, results, interrupted, owner, facts, client, versions, kubectl_slots, helm_slots, started, out_dir, guard) -> str:
+    with guard.deferred():
+        diffs: dict = {}
+        if args.expected and not interrupted:
+            try:
+                diffs = diff_dirs(Path(args.expected), out_dir, names, [r["client"] for r in results], known_groups=GROUPS)
+            except DiffError as e:
+                diffs = {f"{r['group']}/{r['client']}": [f"diff error: {e}"] for r in results}
+            for r in results:
+                r["golden_diffs"] = len(diffs.get(f"{r['group']}/{r['client']}", ["(no golden)"]))
+        overall = overall_status(results, allow_skip=args.allow_skip, interrupted=interrupted is not None)
+        summary = {
+            "harness": HARNESS, "run_id": owner.run_id, "started": started, "profile": args.profile,
+            "server": {"version": facts.get("serverVersion"), "context": client.context},
+            "clients": {"kubectl": {s: versions["kubectl"][s]["version"] for s in kubectl_slots}, "helm": {s: versions["helm"][s]["version"] for s in helm_slots}},
+            "results": results,
+            "overall": overall,
+        }
+        if interrupted is not None:
+            summary["interrupted_by"] = signal.Signals(interrupted.signum).name
+        if owner.errors:
+            summary["cleanup_errors"] = owner.errors
+        atomic_write_text(out_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
+        if diffs:
+            atomic_write_text(out_dir / "golden-diff.json", json.dumps(diffs, indent=1) + "\n")
+        print(render_table(summary))
+        if args.json:
+            print(json.dumps(summary, indent=2))
+    return overall
 
 
 def render_table(summary: dict) -> str:
@@ -221,6 +531,8 @@ def render_table(summary: dict) -> str:
         rows.append((r["group"], r["client"], r["version"], str(r["pass"]), str(r["fail"]), str(r["skip"]), str(r["seconds"]), golden, r["status"]))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip() for row in rows]
+    if summary.get("cleanup_errors"):
+        lines.append(f"cleanup errors: {len(summary['cleanup_errors'])}")
     lines.append(f"overall: {summary['overall']}  (profile {summary['profile']}, server {summary['server']['version']})")
     return "\n".join(lines)
 
@@ -244,19 +556,27 @@ def cmd_list(args) -> int:
 
 
 def cmd_diff(args) -> int:
-    diffs = diff_dirs(Path(args.expected), Path(args.actual), args.group or None)
+    groups = [g for spec in (args.group or []) for g in spec.split(",") if g]
+    clients = [c for spec in (args.client or []) for c in spec.split(",") if c]
+    try:
+        diffs = diff_dirs(Path(args.expected), Path(args.actual), groups or None, clients or None, known_groups=GROUPS)
+    except DiffError as e:
+        print(f"diff error: {e}", file=sys.stderr)
+        return 2
     bad = 0
+    total = 0
     for key, lines in diffs.items():
         print(f"{key}: {'same' if not lines else str(len(lines)) + ' difference(s)'}")
         for ln in lines[: args.max_lines]:
             print("   " + ln)
         bad += bool(lines)
+        total += len(lines)
+    print(f"compared {len(diffs)} transcript(s): {total} difference(s) in {bad} transcript(s)")
     return 1 if bad else 0
 
 
 def cmd_control_plane(args) -> int:
     d = Path(args.dir)
-    d.mkdir(parents=True, exist_ok=True)
     if args.action == "up":
         print(controlplane.up(d, Path(args.cache_dir), controllers=not args.no_controllers))
     elif args.action == "k3s-up":
@@ -292,10 +612,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", default="skew-results", help="transcripts + summary.json directory")
     p.add_argument("--expected", help="golden transcript dir to diff against (fails on differences)")
     p.add_argument("--image", action="append", default=[], help="override an image, NAME=REF")
-    p.add_argument("--confirm-context", help="required when the API server is not on loopback")
+    p.add_argument("--confirm-context", help="required when the API server is not on loopback or the kubeconfig sets proxy-url")
     p.add_argument("--workdir", help="scratch dir for manifests/editor files (default: temp)")
-    p.add_argument("--keep-namespaces", action="store_true")
+    p.add_argument("--keep-namespaces", action="store_true", help="leave this run's namespaces in place (never reclaims existing ones)")
+    p.add_argument("--reclaim-stale-namespaces", action="store_true",
+                   help="delete a pre-existing harness-labelled namespace of the same name (left by an earlier run) before starting")
     p.add_argument("--keep-workdir", action="store_true")
+    p.add_argument("--allow-skip", action="store_true", help="exit 0 even when a selected group had nothing runnable (all steps skipped)")
     p.add_argument("--fail-fast", action="store_true")
     p.add_argument("--json", action="store_true", help="also print summary.json to stdout")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -304,7 +627,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("diff", help="diff two transcript directories (expected vs actual)")
     p.add_argument("expected")
     p.add_argument("actual")
-    p.add_argument("--group", action="append")
+    p.add_argument("--group", action="append", help="only these groups (repeatable or comma separated)")
+    p.add_argument("--client", action="append", help="only these clients, e.g. kubectl-1.37, helm-4 (repeatable or comma separated)")
     p.add_argument("--max-lines", type=int, default=40)
     p.set_defaults(fn=cmd_diff)
 

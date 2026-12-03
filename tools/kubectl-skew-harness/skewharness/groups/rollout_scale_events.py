@@ -1,7 +1,23 @@
 from __future__ import annotations
 
-from ..dsl import (CTRL, NODES, bg_start, bg_stop, bg_wait, cap_jp, cm, crd_steps, deployment, err_has, has, jp, jp_true, k,
-                   lines_eq, widget)
+from ..dsl import (
+    CTRL,
+    NODES,
+    bg_start,
+    bg_stop,
+    bg_wait,
+    cap_jp,
+    cm,
+    crd_steps,
+    deployment,
+    err_has,
+    has,
+    jp,
+    jp_true,
+    k,
+    lines_eq,
+    widget,
+)
 
 TEMPLATE_IMAGE = "spec.template.spec.containers[0].image"
 IMG_V2 = "registry.k8s.io/pause:3.9"

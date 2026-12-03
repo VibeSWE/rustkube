@@ -20,11 +20,20 @@ import shutil
 import signal
 import subprocess
 import time
+import traceback
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .normalize import Normalizer, parse_json_stream
+from .util import (
+    kill_process_group,
+    register_child,
+    strip_klog,
+    transport_evidence,
+    unregister_child,
+)
 
 PROFILES: dict[str, frozenset[str]] = {
     # kube-apiserver (or rk-apiserver) alone: no controllers, no nodes.
@@ -36,6 +45,10 @@ PROFILES: dict[str, frozenset[str]] = {
 }
 
 _VAR = re.compile(r"\$\{(\w+)\}")
+# Server-issued values that must never land raw in a recorded `cmd`.
+CMD_RV = re.compile(r"((?:resourceVersion|resource-version)=)(\d{2,})")
+CMD_CONTINUE = re.compile(r"(continue=)([A-Za-z0-9_%=.-]{8,})")
+TRANSPORTS = ("websocket", "spdy")
 
 
 @dataclass
@@ -72,12 +85,17 @@ class Step:
     filter: Callable[[Any], Any] | None = None  # transform parsed/text output before normalising
     min_minor: int | None = None
     max_minor: int | None = None
-    fn: Callable[["Ctx"], Res] | None = None  # py steps
+    fn: Callable[[Ctx], Res] | None = None  # py steps
     http: dict | None = None  # {method, path, headers, body, stream}
     until: Callable[[str], bool] | None = None  # bg_wait condition
     namespaced: bool = True
     kubeconfig: str | None = None  # name of a ctx var holding an alternate kubeconfig path
     note: str = ""
+    # Expected streaming transport ("websocket" | "spdy"). kubectl / bg_start steps
+    # get `-v=8`; the step that sees kubectl's stderr (the kubectl step itself,
+    # bg_wait / bg_stop, or a py helper) asserts what was really negotiated, so a
+    # silent WebSocket -> SPDY fallback fails instead of passing.
+    transport: str | None = None
 
 
 @dataclass
@@ -99,15 +117,30 @@ class Ctx:
     raw: dict = field(default_factory=dict)  # step id -> raw stdout
     bg: dict = field(default_factory=dict)
     verbose: bool = False
+    captured: set = field(default_factory=set)  # vars captured from server output
 
-    def expand(self, v: Any) -> Any:
+    def expand(self, v: Any, record: bool = False) -> Any:
+        """Substitute ``${var}``. With ``record=True`` (transcripts), vars captured
+        from server output (RVs, continue tokens, ETags, pod names...) become
+        ``<var>`` instead of their raw value."""
         if isinstance(v, str):
-            return _VAR.sub(lambda m: str(self.vars.get(m.group(1), m.group(0))), v)
+            def sub(m):
+                name = m.group(1)
+                if record and name in self.captured:
+                    return f"<{name}>"
+                return str(self.vars.get(name, m.group(0)))
+            return _VAR.sub(sub, v)
         if isinstance(v, list):
-            return [self.expand(x) for x in v]
+            return [self.expand(x, record) for x in v]
         if isinstance(v, dict):
-            return {self.expand(k): self.expand(x) for k, x in v.items()}
+            return {self.expand(k, record): self.expand(x, record) for k, x in v.items()}
         return v
+
+    def record_str(self, s: str) -> str:
+        """Normalise a command-line / URL string for the transcript."""
+        s = self.norm.scalar(self.expand(s, record=True))
+        s = CMD_RV.sub(lambda m: f"{m.group(1)}<rv>", s)
+        return CMD_CONTINUE.sub(lambda m: f"{m.group(1)}<continue>", s)
 
     def env(self, extra: dict | None = None) -> dict:
         home = self.work / "home"
@@ -129,10 +162,12 @@ class Ctx:
             env[k] = self.expand(v)
         return env
 
-    def kubectl(self, *args: str, kubeconfig: Path | None = None, namespaced: bool = True) -> list[str]:
+    def kubectl(self, *args: str, kubeconfig: Path | None = None, namespaced: bool = True, verbose: bool = False) -> list[str]:
         cmd = [str(self.bins["kubectl"]), f"--kubeconfig={kubeconfig or self.kubeconfig}"]
         if namespaced:
             cmd.append(f"--namespace={self.ns}")
+        if verbose:
+            cmd.append("-v=8")
         return cmd + list(args)
 
     def run_kubectl(self, *args: str, stdin: str | None = None, timeout: float = 60, check: bool = False) -> Res:
@@ -161,7 +196,7 @@ def _command(step: Step, ctx: Ctx) -> list[str]:
     args = [str(a) for a in ctx.expand(list(step.args))]
     kc = Path(ctx.vars[step.kubeconfig]) if step.kubeconfig else ctx.kubeconfig
     if step.kind in ("kubectl", "bg_start") and (not args or args[0] not in ("@helm", "@kustomize")):
-        return ctx.kubectl(*args, kubeconfig=kc, namespaced=step.namespaced)
+        return ctx.kubectl(*args, kubeconfig=kc, namespaced=step.namespaced, verbose=bool(step.transport))
     tool = step.kind if step.kind in ("helm", "kustomize") else args.pop(0)[1:]
     cmd = [str(ctx.bins[tool])]
     if tool == "helm":
@@ -208,9 +243,10 @@ def _exec_bg(step: Step, ctx: Ctx) -> Res:
         out_f = ctx.work / f"bg-{step.id}.out"
         err_f = ctx.work / f"bg-{step.id}.err"
         stdin = _stdin_text(step, ctx)
-        p = subprocess.Popen(_command(step, ctx), stdout=open(out_f, "w"), stderr=open(err_f, "w"),
-                             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                             text=True, env=ctx.env(step.env), cwd=ctx.work, start_new_session=True)
+        with open(out_f, "w") as so, open(err_f, "w") as se:
+            p = register_child(subprocess.Popen(_command(step, ctx), stdout=so, stderr=se,
+                                                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                                text=True, env=ctx.env(step.env), cwd=ctx.work, start_new_session=True))
         if stdin is not None:
             assert p.stdin is not None
             p.stdin.write(stdin)
@@ -235,11 +271,9 @@ def _exec_bg(step: Step, ctx: Ctx) -> Res:
             os.killpg(p.pid, signal.SIGINT)
             p.wait(timeout=step.timeout or 10)
         except (subprocess.TimeoutExpired, ProcessLookupError):
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_process_group(p, signal.SIGKILL)
             p.wait()
+    unregister_child(p)
     ctx.bg.pop(name, None)
     return Res(p.returncode, out_f.read_text(), err_f.read_text())
 
@@ -257,19 +291,19 @@ def execute(step: Step, ctx: Ctx) -> Res:
     raise ValueError(f"unknown step kind {step.kind}")
 
 
-def _parse(step: Step, res: Res) -> None:
+def _parse(step: Step, res: Res) -> str | None:
+    """Parse stdout for json / json-stream steps. Returns an error description
+    when stdout is non-empty but does not parse (a failing check, never a crash)."""
     if res.data is not None or step.kind == "http":
-        return
-    if step.parse == "json":
-        try:
-            res.data = json.loads(res.out) if res.out.strip() else None
-        except ValueError:
-            res.data = None
-    elif step.parse == "json-stream":
-        try:
-            res.data = parse_json_stream(res.out)
-        except ValueError:
-            res.data = None
+        return None
+    if step.parse not in ("json", "json-stream") or not res.out.strip():
+        return None
+    try:
+        res.data = json.loads(res.out) if step.parse == "json" else parse_json_stream(res.out)
+    except ValueError as e:
+        res.data = None
+        return f"{type(e).__name__}: {e}"
+    return None
 
 
 def _normalise(step: Step, res: Res, ctx: Ctx) -> tuple[Any, str]:
@@ -289,14 +323,58 @@ def _normalise(step: Step, res: Res, ctx: Ctx) -> tuple[Any, str]:
     return out, ctx.norm.text(res.err, tables=False)
 
 
+def _record_cmd(step: Step, ctx: Ctx) -> list[str] | None:
+    if step.kind in ("kubectl", "helm", "kustomize", "bg_start"):
+        cmd = [ctx.record_str(str(a)) for a in step.args]
+        if step.transport and step.kind in ("kubectl", "bg_start"):
+            cmd = ["-v=8"] + cmd
+        return cmd
+    if step.kind == "http":
+        h = step.http or {}
+        return [h.get("method", "GET"), ctx.record_str(h["path"])] + [
+            f"{k}: {'<etag>' if k.lower() == 'if-none-match' else ctx.record_str(str(v))}" for k, v in sorted((h.get("headers") or {}).items())]
+    return None
+
+
+def _attempt(step: Step, ctx: Ctx) -> tuple[Res, list[dict], dict | None]:
+    """Execute once and evaluate rc + checks. Any harness-side exception (a
+    command that cannot start, a py helper that raises...) becomes a failed
+    step with diagnostics; KeyboardInterrupt / interrupts still propagate."""
+    checks: list[dict] = []
+    try:
+        res = execute(step, ctx)
+    except Exception as e:  # noqa: BLE001 - recorded as a failing step
+        res = Res(None, "", f"<harness: step raised {type(e).__name__}: {e}>\n{traceback.format_exc(limit=6)}")
+        checks.append({"check": "step executed", "ok": False, "detail": f"{type(e).__name__}: {e}"})
+    evidence = None
+    if step.transport and step.kind != "bg_start":
+        evidence = transport_evidence(res.err)
+        res.err = strip_klog(res.err)
+        ok = evidence["negotiated"] == step.transport and not evidence["fallback"]
+        checks.append({"check": f"negotiated {step.transport} (no fallback)", "ok": ok,
+                       **({} if ok else {"detail": f"got {evidence['negotiated']} attempts={evidence['attempts']}"})})
+    perr = _parse(step, res)
+    if perr:
+        checks.append({"check": f"stdout parses as {step.parse}", "ok": False, "detail": perr})
+    if step.rc is not None and res.rc != step.rc:
+        checks.append({"check": f"exit code == {step.rc}", "ok": False, "detail": f"got {res.rc}"})
+    for chk in step.checks:
+        try:
+            ok, desc = chk(res, ctx)
+        except Exception as e:  # a broken check is a failing check, never a crash
+            ok, desc = False, f"{getattr(chk, 'desc', 'check')}: raised {type(e).__name__}: {e}"
+        checks.append({"check": desc, "ok": bool(ok)})
+    return res, checks, evidence
+
+
 def run_step(step: Step, ctx: Ctx) -> dict:
     rec: dict[str, Any] = {"id": step.id, "kind": step.kind, "compare": step.compare}
-    if step.kind in ("kubectl", "helm", "kustomize", "bg_start"):
-        rec["cmd"] = [ctx.norm.scalar(a) for a in ctx.expand([str(a) for a in step.args])]
-    elif step.kind == "http":
-        h = ctx.expand(step.http or {})
-        rec["cmd"] = [h.get("method", "GET"), ctx.norm.scalar(h["path"])] + [
-            f"{k}: {'<etag>' if k.lower() == 'if-none-match' else ctx.norm.scalar(str(v))}" for k, v in sorted((h.get("headers") or {}).items())]
+    try:
+        cmd = _record_cmd(step, ctx)
+    except Exception as e:  # noqa: BLE001
+        cmd = [f"<harness: cannot render cmd: {type(e).__name__}: {e}>"]
+    if cmd is not None:
+        rec["cmd"] = cmd
     if step.note:
         rec["note"] = step.note
     missing = sorted(step.requires - ctx.features)
@@ -311,19 +389,8 @@ def run_step(step: Step, ctx: Ctx) -> dict:
     attempts = 0
     while True:
         attempts += 1
-        res = execute(step, ctx)
-        _parse(step, res)
-        checks = []
-        rc_ok = step.rc is None or res.rc == step.rc
-        if not rc_ok:
-            checks.append({"check": f"exit code == {step.rc}", "ok": False, "detail": f"got {res.rc}"})
-        for chk in step.checks:
-            try:
-                ok, desc = chk(res, ctx)
-            except Exception as e:  # a broken check is a failing check, never a crash
-                ok, desc = False, f"{getattr(chk, 'desc', 'check')}: raised {type(e).__name__}: {e}"
-            checks.append({"check": desc, "ok": bool(ok)})
-        passed = rc_ok and all(c["ok"] for c in checks)
+        res, checks, evidence = _attempt(step, ctx)
+        passed = all(c["ok"] for c in checks)
         if passed or time.monotonic() >= deadline:
             break
         time.sleep(min(1.0, max(0.2, step.retry / 20)))
@@ -331,10 +398,19 @@ def run_step(step: Step, ctx: Ctx) -> dict:
     for var, fn in step.capture.items():
         try:
             ctx.vars[var] = fn(res)
+            ctx.captured.add(var)
         except Exception as e:
             checks.append({"check": f"capture {var}", "ok": False, "detail": f"{type(e).__name__}: {e}"})
             passed = False
-    stdout, stderr = _normalise(step, res, ctx)
+    try:
+        stdout, stderr = _normalise(step, res, ctx)
+    except Exception as e:  # noqa: BLE001 - a broken filter / normaliser is a failing step, never a crash
+        checks.append({"check": "filter/normalise output", "ok": False, "detail": f"{type(e).__name__}: {e}"})
+        passed = False
+        try:
+            stdout, stderr = ctx.norm.text(res.out), ctx.norm.text(res.err, tables=False)
+        except Exception:  # noqa: BLE001
+            stdout, stderr = "<harness: output could not be normalised>", "<harness: output could not be normalised>"
     # Output a diff never looks at is not recorded (kept on failure for diagnosis):
     # it would only bloat goldens with timing-dependent or host-specific text.
     keep_out = not passed or step.compare in ("full", "stdout")
@@ -344,8 +420,10 @@ def run_step(step: Step, ctx: Ctx) -> dict:
         rc=res.rc,
         stdout=stdout if keep_out else None,
         stderr=stderr if keep_err else None,
-        checks=[{k: v for k, v in c.items()} for c in checks],
+        checks=[dict(c) for c in checks],
     )
+    if evidence is not None:
+        rec["transport"] = evidence
     if res.extra:
         rec["extra"] = res.extra
     if ctx.verbose:
@@ -357,11 +435,9 @@ def run_step(step: Step, ctx: Ctx) -> dict:
 def cleanup_bg(ctx: Ctx) -> None:
     for p, _, _ in list(ctx.bg.values()):
         if p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_process_group(p, signal.SIGKILL)
             p.wait()
+        unregister_child(p)
     ctx.bg.clear()
 
 

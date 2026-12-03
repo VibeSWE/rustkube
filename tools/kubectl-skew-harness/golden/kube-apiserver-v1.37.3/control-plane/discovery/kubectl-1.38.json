@@ -16,7 +16,7 @@
  "namespace": "<ns>",
  "status": "PASS",
  "counts": {
-  "pass": 27,
+  "pass": 38,
   "fail": 0,
   "skip": 0
  },
@@ -35,7 +35,8 @@
    "stdout": {
     "clientVersion": {
      "major": "1",
-     "minor": "38+"
+     "minor": "38+",
+     "gitVersion": "v1.38.0-beta.0"
     },
     "serverVersion": {
      "major": "1",
@@ -1872,6 +1873,428 @@
     },
     {
      "check": "err lacks '/apis?timeout'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v2-json",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/openapi/v2",
+    "Accept: application/json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "swagger": "2.0",
+    "title": "Kubernetes",
+    "has_configmap": true,
+    "configmap_get": true
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body.swagger == \"2.0\"",
+     "ok": true
+    },
+    {
+     "check": "body.info.title == \"Kubernetes\"",
+     "ok": true
+    },
+    {
+     "check": "ConfigMap definition present",
+     "ok": true
+    },
+    {
+     "check": "ETag header present",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v2-json-304",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/openapi/v2",
+    "Accept: application/json",
+    "If-None-Match: <etag>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 304,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "swagger": null,
+    "title": null,
+    "has_configmap": false,
+    "configmap_get": false
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 304",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v2-protobuf",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/openapi/v2",
+    "Accept: application/com.github.proto-openapi.spec.v2@v1.0+protobuf"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/com.github.proto-openapi.spec.v2.v1.0+protobuf",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "swagger": "2.0",
+    "title": "Kubernetes",
+    "has_configmap": true,
+    "decodeError": null
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "headers.content-type == \"application/com.github.proto-openapi.spec.v2.v1.0+protobuf\"",
+     "ok": true
+    },
+    {
+     "check": "body.openapi.swagger == \"2.0\"",
+     "ok": true
+    },
+    {
+     "check": "body.openapi.title == \"Kubernetes\"",
+     "ok": true
+    },
+    {
+     "check": "ConfigMap definition decoded from protobuf",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v2-protobuf-304",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/openapi/v2",
+    "Accept: application/com.github.proto-openapi.spec.v2@v1.0+protobuf",
+    "If-None-Match: <etag>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 304,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "swagger": null,
+    "title": null,
+    "has_configmap": false,
+    "configmap_get": false
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 304",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "disco-crd-miss-cached",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--cached",
+    "--cache-dir=<work>/disco",
+    "--api-group=<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out lacks 'skewwidgets'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apiextensions.k8s.io/v1",
+    "kind": "CustomResourceDefinition",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 1,
+     "labels": {
+      "skew.rustkube.dev/run-id": "<run-id>"
+     },
+     "name": "skewwidgets.<crdgroup>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "conversion": {
+      "strategy": "None"
+     },
+     "group": "<crdgroup>",
+     "names": {
+      "kind": "SkewWidget",
+      "listKind": "SkewWidgetList",
+      "plural": "skewwidgets",
+      "shortNames": [
+       "skw"
+      ],
+      "singular": "skewwidget"
+     },
+     "scope": "Namespaced",
+     "versions": [
+      {
+       "additionalPrinterColumns": [
+        {
+         "jsonPath": ".spec.color",
+         "name": "Color",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".spec.replicas",
+         "name": "Replicas",
+         "type": "integer"
+        },
+        {
+         "jsonPath": ".status.phase",
+         "name": "Phase",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".metadata.creationTimestamp",
+         "name": "Age",
+         "type": "date"
+        }
+       ],
+       "name": "v1",
+       "schema": {
+        "openAPIV3Schema": {
+         "properties": {
+          "spec": {
+           "properties": {
+            "color": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          },
+          "status": {
+           "properties": {
+            "conditions": {
+             "items": {
+              "type": "object",
+              "x-kubernetes-preserve-unknown-fields": true
+             },
+             "type": "array"
+            },
+            "phase": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          }
+         },
+         "type": "object"
+        }
+       },
+       "served": true,
+       "storage": true,
+       "subresources": {
+        "scale": {
+         "specReplicasPath": ".spec.replicas",
+         "statusReplicasPath": ".status.replicas"
+        },
+        "status": {}
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.name == \"skewwidgets.<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "spec.group == \"<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.labels.skew\\.rustkube\\.dev/run-id == \"<run-id>\"",
+     "ok": true
+    },
+    {
+     "check": "uid assigned",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-established",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=condition=Established",
+    "crd/skewwidgets.<crdgroup>",
+    "--timeout=60s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-served",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "disco-crd-get-refreshes",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "--cache-dir=<work>/disco",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "disco-crd-cached-after-refresh",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--cached",
+    "--cache-dir=<work>/disco",
+    "--api-group=<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidgets.<crdgroup>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['skewwidgets.<crdgroup>']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "disco-crd-shortname",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "skw",
+    "--cache-dir=<work>/disco",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
      "ok": true
     }
    ]
