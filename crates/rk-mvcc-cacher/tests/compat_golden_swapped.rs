@@ -12,8 +12,13 @@
 mod common;
 
 use common::DstMvcc;
-use rk_dst::oracle::{ApiResponse, GoldenStep, ReplayOptions, WatchRecord, replay, resolve_placeholders};
-use rk_dst::{ApiHandler, ApiRequest, DstCtx, DstRng, FaultPlan, GoldenTranscript, K8sModelOracle, StoreBackedApi, Sweep, dst_always, dst_sometimes};
+use rk_dst::oracle::{
+    ApiResponse, GoldenStep, ReplayOptions, WatchRecord, replay, resolve_placeholders,
+};
+use rk_dst::{
+    ApiHandler, ApiRequest, DstCtx, DstRng, FaultPlan, GoldenTranscript, K8sModelOracle,
+    StoreBackedApi, Sweep, dst_always, dst_sometimes,
+};
 use rk_mvcc_cacher::MvccCacher;
 use serde_json::json;
 
@@ -26,7 +31,13 @@ fn rustkube() -> StoreBackedApi<MvccCacher> {
 
 fn assert_clean<H: ApiHandler>(raw: &str, handler: &mut H) {
     let t = GoldenTranscript::from_json(raw).expect("valid transcript");
-    let report = replay(&t, handler, ReplayOptions { fixed_width_rv: true });
+    let report = replay(
+        &t,
+        handler,
+        ReplayOptions {
+            fixed_width_rv: true,
+        },
+    );
     assert!(report.is_clean(), "{}", report.render());
 }
 
@@ -43,13 +54,23 @@ fn golden_watch_semantics_mvcc_cacher() {
 #[test]
 fn golden_status_codes_and_fixed_width_rv() {
     let t = GoldenTranscript::from_json(CRUD).unwrap();
-    let report = replay(&t, &mut rustkube(), ReplayOptions { fixed_width_rv: true });
+    let report = replay(
+        &t,
+        &mut rustkube(),
+        ReplayOptions {
+            fixed_width_rv: true,
+        },
+    );
     let codes: Vec<u16> = report.actual.iter().map(|r| r.code).collect();
     assert_eq!(codes, [201, 409, 200, 200, 409, 404, 200, 409, 200, 404]);
     let rv = |i: usize| report.actual[i].body_rv().unwrap().parse::<u64>().unwrap();
     assert_eq!(rv(0), rk_store_api::INITIAL_REVISION + 1);
     assert!(rv(3) > rv(0));
-    assert_eq!(report.actual[0].body_rv().unwrap().len(), 13, "fixed-width RV (ADR-013)");
+    assert_eq!(
+        report.actual[0].body_rv().unwrap().len(),
+        13,
+        "fixed-width RV (ADR-013)"
+    );
 }
 
 /// Loses CAS conflicts (200 instead of 409).
@@ -59,7 +80,11 @@ impl ApiHandler for LostUpdateBug {
     fn handle(&mut self, req: &ApiRequest) -> ApiResponse {
         let mut r = self.0.handle(req);
         if r.code == 409 && matches!(req, ApiRequest::Update { .. }) {
-            r = ApiResponse { code: 200, body: json!({"kind": "ConfigMap"}), events: vec![] };
+            r = ApiResponse {
+                code: 200,
+                body: json!({"kind": "ConfigMap"}),
+                events: vec![],
+            };
         }
         r
     }
@@ -85,11 +110,32 @@ impl ApiHandler for WatchBug {
 fn diff_catches_regressions_over_mvcc_cacher() {
     let t = GoldenTranscript::from_json(CRUD).unwrap();
     let report = replay(&t, &mut LostUpdateBug(rustkube()), ReplayOptions::default());
-    assert!(report.diffs.iter().any(|d| d.path == "/code" && d.step == 4), "{}", report.render());
+    assert!(
+        report
+            .diffs
+            .iter()
+            .any(|d| d.path == "/code" && d.step == 4),
+        "{}",
+        report.render()
+    );
     let t = GoldenTranscript::from_json(WATCH).unwrap();
     let report = replay(&t, &mut WatchBug(rustkube()), ReplayOptions::default());
-    assert!(report.diffs.iter().any(|d| d.step == 4 && d.path == "/events/0/type"), "{}", report.render());
-    assert!(report.diffs.iter().any(|d| d.step == 8 && d.path == "/events"), "{}", report.render());
+    assert!(
+        report
+            .diffs
+            .iter()
+            .any(|d| d.step == 4 && d.path == "/events/0/type"),
+        "{}",
+        report.render()
+    );
+    assert!(
+        report
+            .diffs
+            .iter()
+            .any(|d| d.step == 8 && d.path == "/events"),
+        "{}",
+        report.render()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -101,7 +147,12 @@ fn gen_request(rng: &mut DstRng, responses: &[ApiResponse]) -> ApiRequest {
     let name = (*rng.choose(&names).unwrap()).to_owned();
     let tier = if rng.gen_bool() { "fe" } else { "be" };
     let (res, ns) = ("configmaps".to_owned(), "dst".to_owned());
-    let rv_steps: Vec<usize> = responses.iter().enumerate().filter(|(_, r)| r.body_rv().is_some()).map(|(i, _)| i).collect();
+    let rv_steps: Vec<usize> = responses
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.body_rv().is_some())
+        .map(|(i, _)| i)
+        .collect();
     let pick_rv = |rng: &mut DstRng| rng.choose(&rv_steps).map(|i| format!("$rv:{i}"));
     let selector = |rng: &mut DstRng| match rng.gen_index(4) {
         0 => None,
@@ -110,20 +161,54 @@ fn gen_request(rng: &mut DstRng, responses: &[ApiResponse]) -> ApiRequest {
         _ => Some("tier in (be),!legacy".to_owned()),
     };
     match rng.gen_index(12) {
-        0 | 1 => ApiRequest::Create { resource: res, namespace: ns, body: json!({"metadata": {"name": name, "labels": {"tier": tier}}, "data": {"n": rng.gen_range(0..100)}}) },
-        2 => ApiRequest::Get { resource: res, namespace: ns, name },
+        0 | 1 => ApiRequest::Create {
+            resource: res,
+            namespace: ns,
+            body: json!({"metadata": {"name": name, "labels": {"tier": tier}}, "data": {"n": rng.gen_range(0..100)}}),
+        },
+        2 => ApiRequest::Get {
+            resource: res,
+            namespace: ns,
+            name,
+        },
         3 | 4 => {
             let mut meta = json!({"name": name, "labels": {"tier": tier}});
             if let Some(rv) = pick_rv(rng).filter(|_| rng.chance(3, 4)) {
                 meta["resourceVersion"] = json!(rv);
             }
-            ApiRequest::Update { resource: res, namespace: ns, name, body: json!({"metadata": meta, "data": {"n": rng.gen_range(0..100)}}) }
+            ApiRequest::Update {
+                resource: res,
+                namespace: ns,
+                name,
+                body: json!({"metadata": meta, "data": {"n": rng.gen_range(0..100)}}),
+            }
         }
-        5 | 6 => ApiRequest::Delete { resource: res, namespace: ns, name, resource_version: pick_rv(rng).filter(|_| rng.gen_bool()) },
-        7 => ApiRequest::List { resource: res, namespace: ns, label_selector: selector(rng) },
+        5 | 6 => ApiRequest::Delete {
+            resource: res,
+            namespace: ns,
+            name,
+            resource_version: pick_rv(rng).filter(|_| rng.gen_bool()),
+        },
+        7 => ApiRequest::List {
+            resource: res,
+            namespace: ns,
+            label_selector: selector(rng),
+        },
         8..=10 => match pick_rv(rng) {
-            Some(rv) if rng.chance(4, 5) => ApiRequest::Watch { resource: res, namespace: ns, resource_version: Some(rv), label_selector: selector(rng), send_initial_events: false },
-            _ => ApiRequest::Watch { resource: res, namespace: ns, resource_version: None, label_selector: selector(rng), send_initial_events: true },
+            Some(rv) if rng.chance(4, 5) => ApiRequest::Watch {
+                resource: res,
+                namespace: ns,
+                resource_version: Some(rv),
+                label_selector: selector(rng),
+                send_initial_events: false,
+            },
+            _ => ApiRequest::Watch {
+                resource: res,
+                namespace: ns,
+                resource_version: None,
+                label_selector: selector(rng),
+                send_initial_events: true,
+            },
         },
         _ => ApiRequest::Compact,
     }
@@ -137,19 +222,64 @@ fn differential(ctx: &mut DstCtx) -> Result<(), String> {
         let req = gen_request(&mut ctx.rng, &responses);
         let resp = model.handle(&resolve_placeholders(&req, &responses));
         let kinds: Vec<&str> = resp.events.iter().map(|e| e.kind.as_str()).collect();
-        dst_sometimes!(resp.code == 409 && matches!(req, ApiRequest::Update { .. }), "differential: CAS 409 Conflict exercised");
+        dst_sometimes!(
+            resp.code == 409 && matches!(req, ApiRequest::Update { .. }),
+            "differential: CAS 409 Conflict exercised"
+        );
         dst_sometimes!(resp.code == 404, "differential: 404 NotFound exercised");
-        dst_sometimes!(kinds.contains(&"ERROR"), "differential: 410 Expired exercised");
-        dst_sometimes!(kinds.contains(&"BOOKMARK"), "differential: WatchList bookmark exercised");
+        dst_sometimes!(
+            kinds.contains(&"ERROR"),
+            "differential: 410 Expired exercised"
+        );
+        dst_sometimes!(
+            kinds.contains(&"BOOKMARK"),
+            "differential: WatchList bookmark exercised"
+        );
         responses.push(resp.clone());
-        steps.push(GoldenStep { note: String::new(), request: req, response: resp });
+        steps.push(GoldenStep {
+            note: String::new(),
+            request: req,
+            response: resp,
+        });
     }
-    let t = GoldenTranscript { name: format!("differential-seed-{}", ctx.seed), source: "K8sModelOracle".into(), description: String::new(), steps };
-    let bare = replay(&t, &mut StoreBackedApi::new(MvccCacher::new()), ReplayOptions { fixed_width_rv: true });
-    dst_always!(bare.is_clean(), "MvccCacher handler matches the reference model", "{}", bare.render());
-    let store = DstMvcc::new(MvccCacher::new(), ctx.fork_rng(9), ctx.trace.clone(), FaultPlan::none());
-    let slow = replay(&t, &mut StoreBackedApi::new(store), ReplayOptions { fixed_width_rv: true });
-    dst_always!(slow.is_clean(), "MvccCacher behind seeded latency matches the reference model", "{}", slow.render());
+    let t = GoldenTranscript {
+        name: format!("differential-seed-{}", ctx.seed),
+        source: "K8sModelOracle".into(),
+        description: String::new(),
+        steps,
+    };
+    let bare = replay(
+        &t,
+        &mut StoreBackedApi::new(MvccCacher::new()),
+        ReplayOptions {
+            fixed_width_rv: true,
+        },
+    );
+    dst_always!(
+        bare.is_clean(),
+        "MvccCacher handler matches the reference model",
+        "{}",
+        bare.render()
+    );
+    let store = DstMvcc::new(
+        MvccCacher::new(),
+        ctx.fork_rng(9),
+        ctx.trace.clone(),
+        FaultPlan::none(),
+    );
+    let slow = replay(
+        &t,
+        &mut StoreBackedApi::new(store),
+        ReplayOptions {
+            fixed_width_rv: true,
+        },
+    );
+    dst_always!(
+        slow.is_clean(),
+        "MvccCacher behind seeded latency matches the reference model",
+        "{}",
+        slow.render()
+    );
     Ok(())
 }
 

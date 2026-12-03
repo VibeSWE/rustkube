@@ -7,7 +7,8 @@
 //! | :--- | :--- |
 //! | CoW B+tree snapshot | Persistent `Arc` B+tree with subtree counts; each commit publishes an immutable [`Snapshot`] (one `Arc` swap). `get`/`list_page`/`watch_list` readers clone the `Arc` and never contend with writers. |
 //! | [`DeltaRing`] | Bounded, dense, revision-indexed history of `prev -> cur` deltas sharing the tree's `Arc<KvEntry>` buffers. Over-budget eviction advances the compaction floor. |
-//! | historical reads | `get`/`list_page` at `rev < head` overlay the reverse deltas `(rev, head]` on the newest snapshot — or hit a pinned snapshot from a paginated `LIST` (bounded TTL + capacity pin table). |
+//! | historical reads | `get`/`list_page` at `rev < head` overlay the reverse deltas `(rev, head]` on the newest snapshot — or hit a pinned snapshot from a paginated `LIST` (bounded TTL + capacity pin table). Latest reads (`at = None`) are served from the captured head snapshot and never fail with `410`. |
+//! | continuations | A `LIST` page that leaves more items leases its revision (TTL + capacity bounded). A continuation (`start_after` + `at`) is served only while that lease is active; TTL expiry, capacity eviction or compaction yields a deterministic `410 Gone` (Track 02 §2.1). |
 //! | watch hub | Prefix-scoped buckets, bounded per-watcher queues, deterministic `410 Gone` on overflow, catch-up from the ring, `WatchList` + `initial-events-end` bookmark, progress bookmarks. |
 //! | secondary index | Optional `rk-meta-soa` `HotMetaTable` label index kept atomically in step with the published snapshot ([`MvccCacher::select`]). |
 //!
@@ -29,7 +30,7 @@ mod watch;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::Waker;
 use std::time::Instant;
@@ -37,13 +38,13 @@ use std::time::Instant;
 use bytes::Bytes;
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{
-    Clock, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, MAX_REVISION, REVISION_DIGITS, Revision, RevisionError, StoreError,
-    TxnOutcome, TxnRequest, WriteOp,
+    Clock, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, MAX_REVISION, REVISION_DIGITS,
+    Revision, RevisionError, StoreError, TxnOutcome, TxnRequest, WriteOp,
 };
 
 use crate::btree::{Tree, prefix_end};
-pub use crate::index::{IndexSpec, LabelExtractor};
 use crate::index::SecondaryIndex;
+pub use crate::index::{IndexSpec, LabelExtractor};
 pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing};
 pub use crate::watch::{MvccWatch, WatchOptions};
 
@@ -72,6 +73,10 @@ pub struct MvccConfig {
     pub pin_capacity: usize,
     /// Lifetime of a pinned `continue` snapshot.
     pub pin_ttl_ns: u64,
+    /// Maximum WatchList cursors concurrently streaming (and therefore retaining)
+    /// an initial-events snapshot. Further `watch_list` calls fail with a
+    /// retryable [`StoreError::Transient`] (`503`) until one finishes.
+    pub max_watchlist_cursors: usize,
 }
 
 impl Default for MvccConfig {
@@ -82,6 +87,7 @@ impl Default for MvccConfig {
             watch_queue_capacity: 1024,
             pin_capacity: 64,
             pin_ttl_ns: 300 * 1_000_000_000,
+            max_watchlist_cursors: 64,
         }
     }
 }
@@ -121,8 +127,13 @@ impl Snapshot {
     }
 
     /// Entries starting with `prefix`, in key order.
-    pub fn iter_prefix<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a Arc<KvEntry>> + 'a {
-        self.tree.range_from(Bound::Included(prefix)).take_while(move |e| e.key.starts_with(prefix))
+    pub fn iter_prefix<'a>(
+        &'a self,
+        prefix: &'a [u8],
+    ) -> impl Iterator<Item = &'a Arc<KvEntry>> + 'a {
+        self.tree
+            .range_from(Bound::Included(prefix))
+            .take_while(move |e| e.key.starts_with(prefix))
     }
 }
 
@@ -162,14 +173,18 @@ pub struct MvccStats {
     pub watchers: usize,
     /// Watchers terminated with `410 Gone` because their queue overflowed.
     pub watch_overflows: u64,
-    /// Pinned `continue` snapshots.
+    /// Active `continue` leases (pinned snapshots or overlay-backed revisions).
     pub pins: usize,
+    /// WatchList cursors currently retaining an initial-events snapshot.
+    pub watchlist_snapshots: usize,
     /// Historical reads served from a pinned snapshot.
     pub pin_hits: u64,
     /// Historical reads served by reverse-delta overlay.
     pub overlay_reads: u64,
     /// Rows in the secondary index.
     pub index_rows: usize,
+    /// Live interned symbols in the secondary index.
+    pub index_symbols: usize,
 }
 
 /// `std::time::Instant`-backed [`Clock`] (default pin-TTL clock).
@@ -181,17 +196,23 @@ impl Clock for StdClock {
         u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
     fn now_wall_ns(&self) -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
     }
 }
 
+/// A `continue` lease on one revision. `snap` is the pinned immutable tree when
+/// the leasing page was served from one (head pages); historical pages served by
+/// reverse-delta overlay lease the revision without materializing a tree.
 #[derive(Debug)]
 struct Pin {
-    snap: Arc<Snapshot>,
+    rev: u64,
+    snap: Option<Arc<Snapshot>>,
     expires_ns: u64,
 }
 
-/// Bounded TTL table of snapshots pinned by in-flight paginated `LIST`s.
+/// Bounded TTL table of revisions leased by in-flight paginated `LIST`s.
 #[derive(Debug, Default)]
 struct PinTable {
     pins: VecDeque<Pin>,
@@ -202,22 +223,39 @@ impl PinTable {
         self.pins.retain(|p| p.expires_ns > now);
     }
 
-    fn get(&mut self, rev: u64, now: u64) -> Option<Arc<Snapshot>> {
+    /// The active lease for `rev`: `None` when there is none (expired, evicted,
+    /// compacted or never leased); `Some(snapshot-if-pinned)` otherwise.
+    fn lease(&mut self, rev: u64, now: u64) -> Option<Option<Arc<Snapshot>>> {
         self.expire(now);
-        self.pins.iter().find(|p| p.snap.rev == rev).map(|p| p.snap.clone())
+        self.pins
+            .iter()
+            .find(|p| p.rev == rev)
+            .map(|p| p.snap.clone())
     }
 
-    fn insert(&mut self, snap: Arc<Snapshot>, now: u64, ttl: u64, cap: usize) {
+    fn insert(&mut self, rev: u64, snap: Option<Arc<Snapshot>>, now: u64, ttl: u64, cap: usize) {
         self.expire(now);
         let expires_ns = now.saturating_add(ttl);
-        if let Some(p) = self.pins.iter_mut().find(|p| p.snap.rev == snap.rev) {
+        if let Some(p) = self.pins.iter_mut().find(|p| p.rev == rev) {
             p.expires_ns = expires_ns;
+            if p.snap.is_none() {
+                p.snap = snap;
+            }
             return;
         }
-        self.pins.push_back(Pin { snap, expires_ns });
+        self.pins.push_back(Pin {
+            rev,
+            snap,
+            expires_ns,
+        });
         while self.pins.len() > cap {
             self.pins.pop_front();
         }
+    }
+
+    /// Drop every lease below the compaction floor.
+    fn prune_below(&mut self, floor: u64) {
+        self.pins.retain(|p| p.rev >= floor);
     }
 }
 
@@ -237,6 +275,8 @@ pub(crate) struct Core {
     pub(crate) hub: Mutex<watch::Registry>,
     pins: Mutex<PinTable>,
     index: Option<RwLock<SecondaryIndex>>,
+    /// WatchList cursors currently holding an initial-events snapshot.
+    pub(crate) watchlists: AtomicUsize,
     /// Head revision whose watch fan-out has completed.
     pub(crate) rev: AtomicU64,
     floor: AtomicU64,
@@ -266,7 +306,9 @@ pub struct MvccCacherBuilder {
 
 impl std::fmt::Debug for MvccCacherBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MvccCacherBuilder").field("cfg", &self.cfg).finish_non_exhaustive()
+        f.debug_struct("MvccCacherBuilder")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
     }
 }
 
@@ -284,6 +326,9 @@ impl MvccCacherBuilder {
     }
 
     /// Maintain a label index for `specs`, extracting labels with `extractor`.
+    ///
+    /// Duplicate prefixes are resolved deterministically: the first spec for a
+    /// prefix wins and later duplicates are ignored.
     pub fn index(mut self, specs: Vec<IndexSpec>, extractor: impl LabelExtractor) -> Self {
         self.index = Some((specs, Box::new(extractor)));
         self
@@ -292,19 +337,31 @@ impl MvccCacherBuilder {
     /// Build an empty store at [`INITIAL_REVISION`].
     pub fn build(self) -> MvccCacher {
         let cfg = self.cfg;
-        let empty = Arc::new(Snapshot { rev: INITIAL_REVISION, tree: Tree::default() });
+        let empty = Arc::new(Snapshot {
+            rev: INITIAL_REVISION,
+            tree: Tree::default(),
+        });
         MvccCacher {
             core: Arc::new(Core {
                 cfg,
                 writer: Mutex::new(WriterState::default()),
                 current: RwLock::new(empty),
-                ring: RwLock::new(DeltaRing::new(INITIAL_REVISION, cfg.ring_max_events, cfg.ring_max_bytes)),
+                ring: RwLock::new(DeltaRing::new(
+                    INITIAL_REVISION,
+                    cfg.ring_max_events,
+                    cfg.ring_max_bytes,
+                )),
                 hub: Mutex::new(watch::Registry::default()),
                 pins: Mutex::new(PinTable::default()),
-                index: self.index.map(|(specs, ex)| RwLock::new(SecondaryIndex::new(specs, ex))),
+                index: self
+                    .index
+                    .map(|(specs, ex)| RwLock::new(SecondaryIndex::new(specs, ex))),
+                watchlists: AtomicUsize::new(0),
                 rev: AtomicU64::new(INITIAL_REVISION),
                 floor: AtomicU64::new(INITIAL_REVISION),
-                clock: self.clock.unwrap_or_else(|| Arc::new(StdClock(Instant::now()))),
+                clock: self
+                    .clock
+                    .unwrap_or_else(|| Arc::new(StdClock(Instant::now()))),
                 overflows: AtomicU64::new(0),
                 pin_hits: AtomicU64::new(0),
                 overlay_reads: AtomicU64::new(0),
@@ -374,10 +431,17 @@ impl MvccCacher {
             ring_bytes,
             watchers: lock(&self.core.hub).watchers(),
             watch_overflows: self.core.overflows.load(Ordering::Relaxed),
-            pins: lock(&self.core.pins).pins.len(),
+            pins: {
+                let now = self.now();
+                let mut pins = lock(&self.core.pins);
+                pins.expire(now);
+                pins.pins.len()
+            },
+            watchlist_snapshots: self.core.watchlists.load(Ordering::Acquire),
             pin_hits: self.core.pin_hits.load(Ordering::Relaxed),
             overlay_reads: self.core.overlay_reads.load(Ordering::Relaxed),
             index_rows: self.core.index.as_ref().map_or(0, |ix| read(ix).rows()),
+            index_symbols: self.core.index.as_ref().map_or(0, |ix| read(ix).symbols()),
         }
     }
 
@@ -395,7 +459,10 @@ impl MvccCacher {
             ExpectRev::Exact(r) => prev.as_ref().is_some_and(|p| p.mod_rev == r),
         };
         if !ok {
-            return Ok(TxnOutcome::Conflict { rev: Revision(snap.rev), current: prev.map(|p| KvEntry::clone(&p)) });
+            return Ok(TxnOutcome::Conflict {
+                rev: Revision(snap.rev),
+                current: prev.map(|p| KvEntry::clone(&p)),
+            });
         }
         if matches!(req.op, WriteOp::Delete) && prev.is_none() {
             return Err(StoreError::NotFound);
@@ -405,11 +472,14 @@ impl MvccCacher {
         }
         let rev = Revision(snap.rev + 1);
         let cur = match req.op {
-            WriteOp::Put { value, rv_offset, .. } => {
+            WriteOp::Put {
+                value, rv_offset, ..
+            } => {
                 let value = match rv_offset {
                     Some(off) => {
                         let mut buf = value.to_vec();
-                        rev.patch_fixed_ascii(&mut buf, off as usize).map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+                        rev.patch_fixed_ascii(&mut buf, off as usize)
+                            .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
                         Bytes::from(buf)
                     }
                     None => value,
@@ -424,6 +494,12 @@ impl MvccCacher {
             }
             WriteOp::Delete => None,
         };
+        // Run the user label extractor *before* mutating any shared state: a panic
+        // here leaves ring, snapshot, index and watchers exactly as they were.
+        let prepared = core
+            .index
+            .as_ref()
+            .and_then(|ix| read(ix).prepare(&req.key, cur.as_deref()));
         let mut tree = snap.tree.clone();
         drop(snap);
         match &cur {
@@ -434,16 +510,28 @@ impl MvccCacher {
                 tree.remove(&req.key);
             }
         }
-        let delta = Arc::new(Delta { rev: rev.get(), key: req.key, prev, cur });
+        let delta = Arc::new(Delta {
+            rev: rev.get(),
+            key: req.key,
+            prev,
+            cur,
+        });
         // 1. History first: any reader that sees snapshot `rev` finds its delta.
         let floor = write(&core.ring).push(delta.clone());
-        core.floor.store(floor, Ordering::Release);
+        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
+        if floor > prev_floor {
+            // Implicit (budget) compaction: dead leases must not displace live ones.
+            lock(&core.pins).prune_below(floor);
+        }
         // 2. Publish (atomically with the secondary index when configured).
-        let next = Arc::new(Snapshot { rev: rev.get(), tree });
+        let next = Arc::new(Snapshot {
+            rev: rev.get(),
+            tree,
+        });
         match &core.index {
             Some(ix) => {
                 let mut ix = write(ix);
-                ix.apply(&delta.key, delta.cur.as_deref());
+                ix.apply(&delta.key, delta.cur.as_deref(), prepared);
                 *write(&core.current) = next;
             }
             None => *write(&core.current) = next,
@@ -460,8 +548,16 @@ impl MvccCacher {
         let flags = req.return_flags;
         Ok(TxnOutcome::Committed {
             rev,
-            prev: if flags.return_prev { delta.prev.as_deref().cloned() } else { None },
-            current: if flags.return_current { delta.cur.as_deref().cloned() } else { None },
+            prev: if flags.return_prev {
+                delta.prev.as_deref().cloned()
+            } else {
+                None
+            },
+            current: if flags.return_current {
+                delta.cur.as_deref().cloned()
+            } else {
+                None
+            },
         })
     }
 
@@ -486,7 +582,7 @@ impl MvccCacher {
         let _w = lock(&core.writer);
         let floor = write(&core.ring).compact(rev.get());
         core.floor.store(floor, Ordering::Release);
-        lock(&core.pins).pins.retain(|p| p.snap.rev >= floor);
+        lock(&core.pins).prune_below(floor);
         Revision(floor)
     }
 
@@ -504,12 +600,21 @@ impl MvccCacher {
 
     // ------------------------------------------------------------------- reads
 
-    /// Validate `at` against the head/floor; `None` means the head itself.
+    /// Validate `at` against the head/floor.
+    ///
+    /// `None` (a latest read) resolves to the already-captured immutable head
+    /// snapshot and is **never** rejected with `410`, even if compaction advanced
+    /// the floor past it after capture.
     fn resolve_at(&self, snap: &Snapshot, at: Option<Revision>) -> Result<u64, StoreError> {
-        let at = at.map_or(snap.rev, Revision::get);
+        let Some(at) = at.map(Revision::get) else {
+            return Ok(snap.rev);
+        };
         let floor = self.core.floor.load(Ordering::Acquire);
         if at < floor {
-            return Err(StoreError::Compacted { requested: Revision(at), compacted: Revision(floor) });
+            return Err(StoreError::Compacted {
+                requested: Revision(at),
+                compacted: Revision(floor),
+            });
         }
         if at > snap.rev {
             return Err(StoreError::Transient("requested revision is in the future"));
@@ -517,9 +622,10 @@ impl MvccCacher {
         Ok(at)
     }
 
+    /// Pinned snapshot for `rev`, if an active lease holds one.
     fn pinned(&self, rev: u64) -> Option<Arc<Snapshot>> {
         let now = self.now();
-        let hit = lock(&self.core.pins).get(rev, now);
+        let hit = lock(&self.core.pins).lease(rev, now).flatten();
         if hit.is_some() {
             self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -527,7 +633,11 @@ impl MvccCacher {
     }
 
     /// Synchronous point read at `at` (or the head).
-    pub fn get_sync(&self, key: &[u8], at: Option<Revision>) -> Result<(Option<KvEntry>, Revision), StoreError> {
+    pub fn get_sync(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> Result<(Option<KvEntry>, Revision), StoreError> {
         let snap = self.snapshot();
         let at = self.resolve_at(&snap, at)?;
         let cur = snap.tree.get(key);
@@ -551,9 +661,18 @@ impl MvccCacher {
 
     /// Atomic, revision-pinned page of `prefix` plus exact `remainingItemCount`.
     ///
-    /// Pages that leave more items pin their snapshot so continuations
-    /// (`start_after = continue_after`, `at = Some(page.rev)`) are served in
-    /// `O(log N + limit)` from the same immutable tree, independent of concurrent writes.
+    /// Pages that leave more items lease their revision (pinning the immutable head
+    /// tree when served from it) so continuations (`start_after = continue_after`,
+    /// `at = Some(page.rev)`) are served in `O(log N + limit)` from the same
+    /// snapshot, independent of concurrent writes.
+    ///
+    /// A **continuation** — `start_after` together with `at` — requires that lease
+    /// to still be active: once it expired (TTL), was evicted (pin capacity) or was
+    /// compacted away, the call fails deterministically with
+    /// [`StoreError::Compacted`] (`410 Gone`; `compacted` is the first revision a
+    /// fresh `LIST` could be served at), even if `at` is still the head or still
+    /// inside the delta ring. `start_after` with `at = None` is a fresh listing
+    /// that starts after the given key and needs no lease.
     pub fn list_page_counted(
         &self,
         prefix: &[u8],
@@ -562,17 +681,45 @@ impl MvccCacher {
         at: Option<Revision>,
     ) -> Result<CountedPage, StoreError> {
         let head = self.snapshot();
+        let continuation = start_after.is_some() && at.is_some();
         let at = self.resolve_at(&head, at)?;
         let lo = match start_after {
             Some(s) if s >= prefix => Bound::Excluded(s),
             _ => Bound::Included(prefix),
         };
         let limit = if limit == 0 { usize::MAX } else { limit };
-        let base = if at == head.rev { Some(head.clone()) } else { self.pinned(at) };
+        let leased = {
+            let now = self.now();
+            lock(&self.core.pins).lease(at, now)
+        };
+        if continuation && leased.is_none() {
+            let floor = self.core.floor.load(Ordering::Acquire);
+            return Err(StoreError::Compacted {
+                requested: Revision(at),
+                compacted: Revision(floor.max(at.saturating_add(1))),
+            });
+        }
+        let base = match leased.flatten() {
+            Some(pinned) => {
+                self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
+                Some(pinned)
+            }
+            None if at == head.rev => Some(head.clone()),
+            None => None,
+        };
         let (entries, more, remaining) = match &base {
             Some(snap) => {
                 let (entries, more) = scan_page(&snap.tree, None, prefix, lo, limit);
-                let remaining = if more { count_after(&snap.tree, None, prefix, entries.last().map(|e| e.key.as_ref())) } else { 0 };
+                let remaining = if more {
+                    count_after(
+                        &snap.tree,
+                        None,
+                        prefix,
+                        entries.last().map(|e| e.key.as_ref()),
+                    )
+                } else {
+                    0
+                };
                 (entries, more, remaining)
             }
             None => {
@@ -589,66 +736,139 @@ impl MvccCacher {
                     ov
                 };
                 let (entries, more) = scan_page(&head.tree, Some(&overlay), prefix, lo, limit);
-                let remaining =
-                    if more { count_after(&head.tree, Some(&overlay), prefix, entries.last().map(|e| e.key.as_ref())) } else { 0 };
+                let remaining = if more {
+                    count_after(
+                        &head.tree,
+                        Some(&overlay),
+                        prefix,
+                        entries.last().map(|e| e.key.as_ref()),
+                    )
+                } else {
+                    0
+                };
                 (entries, more, remaining)
             }
         };
         if more {
-            if let Some(snap) = base {
-                let cfg = self.core.cfg;
-                let now = self.now();
-                lock(&self.core.pins).insert(snap, now, cfg.pin_ttl_ns, cfg.pin_capacity);
+            let cfg = self.core.cfg;
+            let now = self.now();
+            let mut pins = lock(&self.core.pins);
+            // A concurrent compaction may have raced this read: never lease below it.
+            if at >= self.core.floor.load(Ordering::Acquire) {
+                pins.insert(at, base, now, cfg.pin_ttl_ns, cfg.pin_capacity);
             }
         }
-        let continue_after = if more { entries.last().map(|e| e.key.clone()) } else { None };
-        Ok(CountedPage { page: ListPage { entries, rev: Revision(at), continue_after }, remaining_item_count: remaining as u64 })
+        let continue_after = if more {
+            entries.last().map(|e| e.key.clone())
+        } else {
+            None
+        };
+        Ok(CountedPage {
+            page: ListPage {
+                entries,
+                rev: Revision(at),
+                continue_after,
+            },
+            remaining_item_count: remaining as u64,
+        })
     }
 
-    /// Release the snapshot pinned for `rev` (a client finished or abandoned paging).
+    /// Release the lease (and any snapshot pinned) for `rev` (a client finished or
+    /// abandoned paging). Later continuations at `rev` fail with `410`.
     pub fn unpin(&self, rev: Revision) {
-        lock(&self.core.pins).pins.retain(|p| p.snap.rev != rev.get());
+        lock(&self.core.pins).pins.retain(|p| p.rev != rev.get());
     }
 
     /// Evaluate a label selector over the secondary index for `resource_prefix`
     /// (one of the configured [`IndexSpec`] prefixes), optionally restricted to one
     /// namespace. `None` when no index covers `resource_prefix`.
-    pub fn select(&self, resource_prefix: &[u8], namespace: Option<&str>, sel: &LabelSelector) -> Option<Selected> {
+    pub fn select(
+        &self,
+        resource_prefix: &[u8],
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+    ) -> Option<Selected> {
         let ix = read(self.core.index.as_ref()?);
         // Publication happens under the index write lock: this pair is consistent.
         let snap = self.snapshot();
         let entries = ix.select(&snap.tree, resource_prefix, namespace, sel)?;
-        Some(Selected { entries, rev: Revision(snap.rev) })
+        Some(Selected {
+            entries,
+            rev: Revision(snap.rev),
+        })
     }
 
     // ----------------------------------------------------------------- watches
 
     /// Watch `prefix` for events `> from_rev` with explicit [`WatchOptions`].
-    pub fn subscribe_with(&self, prefix: &[u8], from_rev: Revision, opts: WatchOptions) -> Result<MvccWatch, StoreError> {
+    ///
+    /// `from_rev` follows the [`KvStore::subscribe`] contract literally:
+    /// * `from_rev < compacted_revision()` — including `Revision(0)` — fails with
+    ///   `410 Gone` ([`StoreError::Compacted`]), exactly like the reference
+    ///   `rk-dst` `SimKvStore`. Kubernetes' "`resourceVersion=0` = any/most recent"
+    ///   is an API-server translation (use the head or `watch_list`), not a store
+    ///   revision.
+    /// * `from_rev > current_revision()` fails with the retryable
+    ///   [`StoreError::Transient`] (`503`, "requested revision is in the future")
+    ///   instead of registering a watcher that may never deliver anything while
+    ///   retaining a registry slot forever. Callers wanting "too large RV" waits
+    ///   should retry after `read_index`.
+    pub fn subscribe_with(
+        &self,
+        prefix: &[u8],
+        from_rev: Revision,
+        opts: WatchOptions,
+    ) -> Result<MvccWatch, StoreError> {
         let _w = lock(&self.core.writer);
         let head = read(&self.core.current).rev;
+        if from_rev.get() > head {
+            return Err(StoreError::Transient("requested revision is in the future"));
+        }
         MvccWatch::subscribe_locked(&self.core, head, prefix, from_rev.get(), opts)
     }
 
     /// `sendInitialEvents=true` WatchList with explicit [`WatchOptions`].
-    pub fn watch_list_with(&self, prefix: &[u8], opts: WatchOptions) -> MvccWatch {
+    ///
+    /// Fails with the retryable [`StoreError::Transient`] when
+    /// [`MvccConfig::max_watchlist_cursors`] cursors are already streaming their
+    /// initial snapshot (bounding retained historical trees).
+    pub fn watch_list_with(
+        &self,
+        prefix: &[u8],
+        opts: WatchOptions,
+    ) -> Result<MvccWatch, StoreError> {
         let _w = lock(&self.core.writer);
         let snap = read(&self.core.current).clone();
         MvccWatch::watch_list_locked(&self.core, snap, prefix, opts)
     }
 
     fn default_watch_options(&self) -> WatchOptions {
-        WatchOptions { queue_capacity: self.core.cfg.watch_queue_capacity, bookmarks: false }
+        WatchOptions {
+            queue_capacity: self.core.cfg.watch_queue_capacity,
+            bookmarks: false,
+        }
     }
 }
 
 /// Collect up to `limit` live entries of `prefix` from `lo`, merging the reverse
 /// overlay when reading a historical revision. Returns `(entries, more)`.
-fn scan_page(tree: &Tree, overlay: Option<&Overlay>, prefix: &[u8], lo: Bound<&[u8]>, limit: usize) -> (Vec<KvEntry>, bool) {
+fn scan_page(
+    tree: &Tree,
+    overlay: Option<&Overlay>,
+    prefix: &[u8],
+    lo: Bound<&[u8]>,
+    limit: usize,
+) -> (Vec<KvEntry>, bool) {
     let mut out = Vec::new();
-    let mut t = tree.range_from(lo).take_while(|e| e.key.starts_with(prefix)).peekable();
+    let mut t = tree
+        .range_from(lo)
+        .take_while(|e| e.key.starts_with(prefix))
+        .peekable();
     let empty = Overlay::new();
-    let mut o = overlay.unwrap_or(&empty).range::<[u8], _>((lo, Bound::Unbounded)).peekable();
+    let mut o = overlay
+        .unwrap_or(&empty)
+        .range::<[u8], _>((lo, Bound::Unbounded))
+        .peekable();
     loop {
         let take_tree = match (t.peek(), o.peek()) {
             (None, None) => return (out, false),
@@ -687,14 +907,23 @@ fn above(lo: Bound<&[u8]>, key: &[u8]) -> bool {
 }
 
 /// Live keys of `prefix` strictly after `last` (`O(log N)` + overlay size).
-fn count_after(tree: &Tree, overlay: Option<&Overlay>, prefix: &[u8], last: Option<&[u8]>) -> usize {
+fn count_after(
+    tree: &Tree,
+    overlay: Option<&Overlay>,
+    prefix: &[u8],
+    last: Option<&[u8]>,
+) -> usize {
     let lo = last.unwrap_or(prefix);
     let end = prefix_end(prefix);
     let hi = end.as_deref().map_or(tree.len(), |e| tree.rank(e, false));
     let lo_rank = tree.rank(lo, last.is_some());
     let mut n = hi.saturating_sub(lo_rank) as isize;
     if let Some(ov) = overlay {
-        let lo_b = if last.is_some() { Bound::Excluded(lo) } else { Bound::Included(lo) };
+        let lo_b = if last.is_some() {
+            Bound::Excluded(lo)
+        } else {
+            Bound::Included(lo)
+        };
         for (k, v) in ov.range::<[u8], _>((lo_b, Bound::Unbounded)) {
             if !k.starts_with(prefix) {
                 break;
@@ -714,8 +943,9 @@ pub fn encode_continue(rev: Revision, last_key: &[u8]) -> Result<Bytes, Revision
 }
 
 /// Decode a token produced by [`encode_continue`] into `(rev, start_after)`.
+/// An empty `start_after` (the empty storage key) round-trips.
 pub fn decode_continue(token: &[u8]) -> Result<(Revision, Bytes), RevisionError> {
-    if token.len() <= REVISION_DIGITS {
+    if token.len() < REVISION_DIGITS {
         return Err(RevisionError::BadWidth(token.len()));
     }
     let rev = Revision::parse_fixed(&token[..REVISION_DIGITS])?;
@@ -737,12 +967,23 @@ impl KvStore for MvccCacher {
         Ok(self.current_revision())
     }
 
-    async fn get(&self, key: &[u8], at: Option<Revision>) -> Result<(Option<KvEntry>, Revision), StoreError> {
+    async fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> Result<(Option<KvEntry>, Revision), StoreError> {
         self.get_sync(key, at)
     }
 
-    async fn list_page(&self, prefix: &[u8], start_after: Option<&[u8]>, limit: usize, at: Option<Revision>) -> Result<ListPage, StoreError> {
-        self.list_page_counted(prefix, start_after, limit, at).map(|c| c.page)
+    async fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> Result<ListPage, StoreError> {
+        self.list_page_counted(prefix, start_after, limit, at)
+            .map(|c| c.page)
     }
 
     async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
@@ -758,7 +999,7 @@ impl KvStore for MvccCacher {
     }
 
     fn watch_list(&self, prefix: &[u8]) -> Result<MvccWatch, StoreError> {
-        Ok(self.watch_list_with(prefix, self.default_watch_options()))
+        self.watch_list_with(prefix, self.default_watch_options())
     }
 }
 

@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rk_dst::{DstRng, Fault, FaultPlan, FaultPoint, Trace, yield_ticks};
 use rk_mvcc_cacher::{MvccCacher, MvccWatch};
-use rk_store_api::{Bytes, KvEntry, KvStore, ListPage, Revision, StoreError, TxnOutcome, TxnRequest, WatchEvent};
+use rk_store_api::{
+    Bytes, KvEntry, KvStore, ListPage, Revision, StoreError, TxnOutcome, TxnRequest, WatchEvent,
+};
 
 #[derive(Debug)]
 struct Ctl {
@@ -41,7 +43,16 @@ fn show(key: &[u8]) -> String {
 
 impl DstMvcc {
     pub fn new(store: MvccCacher, rng: DstRng, trace: Trace, faults: FaultPlan) -> Self {
-        DstMvcc { store, ctl: Arc::new(Mutex::new(Ctl { rng, faults, trace, max_latency: 3, audit: Vec::new() })) }
+        DstMvcc {
+            store,
+            ctl: Arc::new(Mutex::new(Ctl {
+                rng,
+                faults,
+                trace,
+                max_latency: 3,
+                audit: Vec::new(),
+            })),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Ctl> {
@@ -59,7 +70,11 @@ impl DstMvcc {
     fn latency(&self) -> u32 {
         let mut g = self.lock();
         let max = u64::from(g.max_latency);
-        if max == 0 { 0 } else { g.rng.gen_range(0..max + 1) as u32 }
+        if max == 0 {
+            0
+        } else {
+            g.rng.gen_range(0..max + 1) as u32
+        }
     }
 
     /// Mirrors `SimKvStore::fault`: applies `CompactionJump` inline (compacting the
@@ -79,8 +94,15 @@ impl DstMvcc {
 
     /// Live key/value snapshot straight from `MvccCacher` (head `LIST` of everything).
     pub fn snapshot_live(&self) -> BTreeMap<Bytes, KvEntry> {
-        let page = self.store.list_page_counted(b"", None, 0, None).expect("head list never fails");
-        page.page.entries.into_iter().map(|e| (e.key.clone(), e)).collect()
+        let page = self
+            .store
+            .list_page_counted(b"", None, 0, None)
+            .expect("head list never fails");
+        page.page
+            .entries
+            .into_iter()
+            .map(|e| (e.key.clone(), e))
+            .collect()
     }
 
     /// Every committed event, rebuilt from transaction outcomes (independent oracle).
@@ -94,8 +116,14 @@ impl DstMvcc {
         if let TxnOutcome::Committed { rev, prev, current } = outcome {
             let ev = match (prev, current) {
                 (None, Some(e)) => WatchEvent::Added { entry: e.clone() },
-                (Some(p), Some(e)) => WatchEvent::Modified { entry: e.clone(), prev: p.clone() },
-                (Some(p), None) => WatchEvent::Deleted { prev: p.clone(), rev: *rev },
+                (Some(p), Some(e)) => WatchEvent::Modified {
+                    entry: e.clone(),
+                    prev: p.clone(),
+                },
+                (Some(p), None) => WatchEvent::Deleted {
+                    prev: p.clone(),
+                    rev: *rev,
+                },
                 (None, None) => panic!("committed outcome without prev/current at {rev}"),
             };
             self.lock().audit.push(ev);
@@ -127,7 +155,11 @@ impl KvStore for DstMvcc {
         self.store.read_index().await
     }
 
-    async fn get(&self, key: &[u8], at: Option<Revision>) -> Result<(Option<KvEntry>, Revision), StoreError> {
+    async fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> Result<(Option<KvEntry>, Revision), StoreError> {
         yield_ticks(self.latency()).await;
         if let Some(f) = self.fault(FaultPoint::Read, Some(key)) {
             self.lock().trace.count(f.name());
@@ -135,11 +167,21 @@ impl KvStore for DstMvcc {
             return Err(StoreError::Transient("injected read failure"));
         }
         let r = self.store.get(key, at).await;
-        self.trace(format!("get {}@{at:?} -> {:?}", show(key), r.as_ref().map(|(e, _)| e.as_ref().map(|e| e.mod_rev.0))));
+        self.trace(format!(
+            "get {}@{at:?} -> {:?}",
+            show(key),
+            r.as_ref().map(|(e, _)| e.as_ref().map(|e| e.mod_rev.0))
+        ));
         r
     }
 
-    async fn list_page(&self, prefix: &[u8], start_after: Option<&[u8]>, limit: usize, at: Option<Revision>) -> Result<ListPage, StoreError> {
+    async fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> Result<ListPage, StoreError> {
         yield_ticks(self.latency()).await;
         if let Some(f) = self.fault(FaultPoint::Read, Some(prefix)) {
             self.lock().trace.count(f.name());
@@ -153,7 +195,10 @@ impl KvStore for DstMvcc {
         let fault = self.fault(FaultPoint::Write, Some(&req.key));
         if fault == Some(Fault::WriteNotCommitted) {
             self.lock().trace.count("write_not_committed");
-            self.trace(format!("txn {} -> FAULT write_not_committed", show(&req.key)));
+            self.trace(format!(
+                "txn {} -> FAULT write_not_committed",
+                show(&req.key)
+            ));
             return Err(StoreError::Transient("injected: write not committed"));
         }
         let key = req.key.clone();
@@ -184,12 +229,20 @@ impl KvStore for DstMvcc {
 
     fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<MvccWatch, StoreError> {
         let r = self.store.subscribe(prefix, from_rev);
-        self.trace(format!("watch {} from={from_rev} -> {}", show(prefix), if r.is_ok() { "ok" } else { "410" }));
+        self.trace(format!(
+            "watch {} from={from_rev} -> {}",
+            show(prefix),
+            if r.is_ok() { "ok" } else { "410" }
+        ));
         r
     }
 
     fn watch_list(&self, prefix: &[u8]) -> Result<MvccWatch, StoreError> {
-        self.trace(format!("watch_list {} @ {}", show(prefix), self.store.current_revision()));
+        self.trace(format!(
+            "watch_list {} @ {}",
+            show(prefix),
+            self.store.current_revision()
+        ));
         self.store.watch_list(prefix)
     }
 }

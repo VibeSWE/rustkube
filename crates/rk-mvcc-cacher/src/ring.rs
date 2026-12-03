@@ -9,6 +9,9 @@
 //! * exceeding the event / byte budget evicts the oldest deltas and **advances the
 //!   compaction floor** (implicit compaction), so a reader that needs evicted history
 //!   deterministically receives `410 Gone` instead of a silently incomplete answer.
+//!   The byte budget is strict: a single delta whose charge alone exceeds it is
+//!   evicted immediately (the floor advances to its revision) rather than kept
+//!   resident above budget.
 //!
 //! Byte accounting charges what the ring alone keeps alive: the superseded `prev`
 //! value/key (the live `cur` buffer is shared with the tree and charged when it is
@@ -40,9 +43,17 @@ impl Delta {
     /// Materialize the owned [`WatchEvent`] (two `Bytes` refcount bumps, no copies).
     pub fn to_event(&self) -> WatchEvent {
         match (&self.prev, &self.cur) {
-            (None, Some(cur)) => WatchEvent::Added { entry: KvEntry::clone(cur) },
-            (Some(prev), Some(cur)) => WatchEvent::Modified { entry: KvEntry::clone(cur), prev: KvEntry::clone(prev) },
-            (Some(prev), None) => WatchEvent::Deleted { prev: KvEntry::clone(prev), rev: Revision(self.rev) },
+            (None, Some(cur)) => WatchEvent::Added {
+                entry: KvEntry::clone(cur),
+            },
+            (Some(prev), Some(cur)) => WatchEvent::Modified {
+                entry: KvEntry::clone(cur),
+                prev: KvEntry::clone(prev),
+            },
+            (Some(prev), None) => WatchEvent::Deleted {
+                prev: KvEntry::clone(prev),
+                rev: Revision(self.rev),
+            },
             (None, None) => unreachable!("a delta always has prev or cur"),
         }
     }
@@ -68,7 +79,13 @@ pub type HistoryRing = DeltaRing;
 impl DeltaRing {
     /// Empty ring whose floor (and head) is `floor`.
     pub fn new(floor: u64, max_events: usize, max_bytes: usize) -> Self {
-        DeltaRing { deltas: VecDeque::new(), floor, charged: 0, max_events: max_events.max(1), max_bytes }
+        DeltaRing {
+            deltas: VecDeque::new(),
+            floor,
+            charged: 0,
+            max_events: max_events.max(1),
+            max_bytes,
+        }
     }
 
     /// Compaction floor: history `<= floor` is gone.
@@ -102,7 +119,9 @@ impl DeltaRing {
         debug_assert_eq!(delta.rev, self.head() + 1, "revisions are dense");
         self.charged += delta.charge();
         self.deltas.push_back(delta);
-        while self.deltas.len() > self.max_events || (self.charged > self.max_bytes && self.deltas.len() > 1) {
+        // Strict budgets: even the just-pushed delta is evicted when it alone exceeds
+        // the byte budget (its history is then compacted away, floor == head).
+        while self.deltas.len() > self.max_events || self.charged > self.max_bytes {
             self.evict_front();
         }
         self.floor
@@ -134,18 +153,27 @@ impl DeltaRing {
         self.deltas.get(usize::try_from(idx).ok()?)
     }
 
-    /// Deltas with revision in `(after, until]` (clamped to what is retained).
+    /// Deltas with revision in `(after, until]` (clamped to what is retained; empty
+    /// when `after >= head` or `until <= after`). Never panics.
     pub fn range(&self, after: u64, until: u64) -> impl Iterator<Item = &Arc<Delta>> {
-        let start = after.max(self.floor).saturating_sub(self.floor);
-        let end = until.min(self.head()).saturating_sub(self.floor);
-        let (start, end) = (start as usize, (end as usize).max(start as usize));
+        let len = self.deltas.len();
+        let offset = |rev: u64| {
+            usize::try_from(rev.saturating_sub(self.floor))
+                .unwrap_or(usize::MAX)
+                .min(len)
+        };
+        let start = offset(after);
+        let end = offset(until).max(start);
         self.deltas.range(start..end)
     }
 
     /// Fail with `410 Gone` if `rev` is below the floor.
     pub fn check(&self, rev: u64) -> Result<(), StoreError> {
         if rev < self.floor {
-            Err(StoreError::Compacted { requested: Revision(rev), compacted: Revision(self.floor) })
+            Err(StoreError::Compacted {
+                requested: Revision(rev),
+                compacted: Revision(self.floor),
+            })
         } else {
             Ok(())
         }
@@ -166,7 +194,12 @@ mod tests {
                 version: 1,
             })
         };
-        Arc::new(Delta { rev, key: Bytes::from_static(b"k"), prev: (prev_len > 0).then(|| entry(prev_len)), cur: Some(entry(1)) })
+        Arc::new(Delta {
+            rev,
+            key: Bytes::from_static(b"k"),
+            prev: (prev_len > 0).then(|| entry(prev_len)),
+            cur: Some(entry(1)),
+        })
     }
 
     #[test]
@@ -178,13 +211,19 @@ mod tests {
         assert_eq!((r.floor(), r.head(), r.len()), (100, 104, 4));
         assert_eq!(r.get(102).unwrap().rev, 102);
         assert!(r.get(100).is_none() && r.get(105).is_none());
-        assert_eq!(r.range(101, 103).map(|d| d.rev).collect::<Vec<_>>(), [102, 103]);
+        assert_eq!(
+            r.range(101, 103).map(|d| d.rev).collect::<Vec<_>>(),
+            [102, 103]
+        );
         // Over the event budget: oldest evicted, floor advances implicitly.
         assert_eq!(r.push(d(105, 0)), 101);
         assert!(matches!(r.check(100), Err(StoreError::Compacted { .. })));
         assert!(r.check(101).is_ok());
         assert_eq!(r.compact(103), 103);
-        assert_eq!(r.range(0, u64::MAX).map(|d| d.rev).collect::<Vec<_>>(), [104, 105]);
+        assert_eq!(
+            r.range(0, u64::MAX).map(|d| d.rev).collect::<Vec<_>>(),
+            [104, 105]
+        );
         assert_eq!(r.compact(999), 105, "clamped to head");
         assert!(r.is_empty());
         assert_eq!(r.charged_bytes(), 0);
@@ -196,5 +235,44 @@ mod tests {
         }
         assert!(b.charged_bytes() <= 3 * DELTA_OVERHEAD_BYTES + 3_000);
         assert!(b.floor() >= 7, "floor advanced to {}", b.floor());
+    }
+
+    #[test]
+    fn single_oversized_delta_is_not_retained_above_budget() {
+        let budget = DELTA_OVERHEAD_BYTES + 100;
+        let mut r = DeltaRing::new(0, 1_000, budget);
+        assert_eq!(r.push(d(1, 10)), 0, "within budget: retained");
+        assert_eq!(r.len(), 1);
+        // One delta whose charge alone exceeds the budget: evicted, floor -> its rev.
+        assert_eq!(r.push(d(2, 10_000)), 2);
+        assert!(r.is_empty());
+        assert_eq!((r.floor(), r.head(), r.charged_bytes()), (2, 2, 0));
+        assert!(r.charged_bytes() <= budget);
+        assert!(matches!(r.check(1), Err(StoreError::Compacted { .. })));
+        // Dense indexing continues after the eviction.
+        assert_eq!(r.push(d(3, 10)), 2);
+        assert_eq!(r.get(3).unwrap().rev, 3);
+        assert_eq!(r.range(0, u64::MAX).map(|d| d.rev).collect::<Vec<_>>(), [3]);
+        // Zero byte budget never retains anything.
+        let mut z = DeltaRing::new(0, 1_000, 0);
+        assert_eq!(z.push(d(1, 0)), 1);
+        assert_eq!((z.len(), z.charged_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn range_beyond_head_is_empty_not_a_panic() {
+        let r = DeltaRing::new(9, 4, usize::MAX);
+        assert_eq!(r.range(10, 11).count(), 0);
+        assert_eq!(r.range(u64::MAX - 1, u64::MAX).count(), 0);
+        assert_eq!(r.range(5, 3).count(), 0);
+        let mut r = DeltaRing::new(9, 8, usize::MAX);
+        for rev in 10..=12 {
+            r.push(d(rev, 0));
+        }
+        assert_eq!(r.range(12, 20).count(), 0, "after == head");
+        assert_eq!(r.range(15, 20).count(), 0, "after > head");
+        assert_eq!(r.range(11, 11).count(), 0, "empty interval");
+        assert_eq!(r.range(11, 9).count(), 0, "inverted interval");
+        assert_eq!(r.range(0, 11).map(|d| d.rev).collect::<Vec<_>>(), [10, 11]);
     }
 }

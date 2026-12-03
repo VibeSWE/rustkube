@@ -55,7 +55,9 @@ impl Node {
 /// Index of the child whose key range contains `key` (last child with `min <= key`).
 #[inline]
 fn child_index(children: &[Child], key: &[u8]) -> usize {
-    children.partition_point(|c| c.min.as_ref() <= key).saturating_sub(1)
+    children
+        .partition_point(|c| c.min.as_ref() <= key)
+        .saturating_sub(1)
 }
 
 #[inline]
@@ -72,7 +74,10 @@ pub(crate) struct Tree {
 
 impl Default for Tree {
     fn default() -> Self {
-        Tree { root: Arc::new(Node::Leaf(Vec::new())), len: 0 }
+        Tree {
+            root: Arc::new(Node::Leaf(Vec::new())),
+            len: 0,
+        }
     }
 }
 
@@ -104,8 +109,14 @@ impl Tree {
         if let Some(right) = split {
             let left = self.root.clone();
             let left_count = self.len + usize::from(replaced.is_none()) - right.count;
-            self.root =
-                Arc::new(Node::Internal(vec![Child { min: left.min_key(), count: left_count, node: left }, right]));
+            self.root = Arc::new(Node::Internal(vec![
+                Child {
+                    min: left.min_key(),
+                    count: left_count,
+                    node: left,
+                },
+                right,
+            ]));
         }
         if replaced.is_none() {
             self.len += 1;
@@ -142,7 +153,14 @@ impl Tree {
         loop {
             match node {
                 Node::Leaf(v) => {
-                    return acc + v.partition_point(|e| if inclusive { e.key.as_ref() <= key } else { e.key.as_ref() < key });
+                    return acc
+                        + v.partition_point(|e| {
+                            if inclusive {
+                                e.key.as_ref() <= key
+                            } else {
+                                e.key.as_ref() < key
+                            }
+                        });
                 }
                 Node::Internal(c) => {
                     if c.is_empty() {
@@ -190,7 +208,12 @@ impl Tree {
     /// Structural invariant check (tests): sorted keys, exact counts, uniform depth.
     #[cfg(test)]
     pub(crate) fn check(&self) {
-        fn walk(n: &Node, lo: Option<&Bytes>, depth: usize, leaf_depth: &mut Option<usize>) -> (usize, Option<Bytes>) {
+        fn walk(
+            n: &Node,
+            lo: Option<&Bytes>,
+            depth: usize,
+            leaf_depth: &mut Option<usize>,
+        ) -> (usize, Option<Bytes>) {
             match n {
                 Node::Leaf(v) => {
                     assert!(v.len() <= MAX);
@@ -241,7 +264,14 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
                     let right = v.split_off(v.len() / 2);
                     let min = right[0].key.clone();
                     let count = right.len();
-                    (None, Some(Child { min, count, node: Arc::new(Node::Leaf(right)) }))
+                    (
+                        None,
+                        Some(Child {
+                            min,
+                            count,
+                            node: Arc::new(Node::Leaf(right)),
+                        }),
+                    )
                 } else {
                     (None, None)
                 }
@@ -262,7 +292,14 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
                 let right = c.split_off(c.len() / 2);
                 let min = right[0].min.clone();
                 let count = right.iter().map(|c| c.count).sum();
-                (replaced, Some(Child { min, count, node: Arc::new(Node::Internal(right)) }))
+                (
+                    replaced,
+                    Some(Child {
+                        min,
+                        count,
+                        node: Arc::new(Node::Internal(right)),
+                    }),
+                )
             } else {
                 (replaced, None)
             }
@@ -409,9 +446,15 @@ mod tests {
             for step in 0..4000u64 {
                 let k = format!("/k/{:05}", mix(&mut s) % 1500);
                 if mix(&mut s) % 3 == 0 {
-                    assert_eq!(t.remove(k.as_bytes()).map(|e| e.mod_rev.0), model.remove(&k));
+                    assert_eq!(
+                        t.remove(k.as_bytes()).map(|e| e.mod_rev.0),
+                        model.remove(&k)
+                    );
                 } else {
-                    assert_eq!(t.upsert(e(&k, step)).map(|e| e.mod_rev.0), model.insert(k, step));
+                    assert_eq!(
+                        t.upsert(e(&k, step)).map(|e| e.mod_rev.0),
+                        model.insert(k, step)
+                    );
                 }
                 if step % 500 == 0 {
                     snaps.push((t.clone(), model.clone()));
@@ -431,10 +474,26 @@ mod tests {
             // rank / range_from agree with the model.
             for probe in ["/k/", "/k/00000", "/k/00750", "/k/00750x", "/k/01499", "/l"] {
                 let p = probe.as_bytes();
-                assert_eq!(t.rank(p, false), model.range::<str, _>((Bound::Unbounded, Bound::Excluded(probe))).count());
-                assert_eq!(t.rank(p, true), model.range::<str, _>((Bound::Unbounded, Bound::Included(probe))).count());
-                let first = t.range_from(Bound::Excluded(p)).next().map(|e| e.key.clone());
-                let want = model.range::<str, _>((Bound::Excluded(probe), Bound::Unbounded)).next().map(|(k, _)| k.clone());
+                assert_eq!(
+                    t.rank(p, false),
+                    model
+                        .range::<str, _>((Bound::Unbounded, Bound::Excluded(probe)))
+                        .count()
+                );
+                assert_eq!(
+                    t.rank(p, true),
+                    model
+                        .range::<str, _>((Bound::Unbounded, Bound::Included(probe)))
+                        .count()
+                );
+                let first = t
+                    .range_from(Bound::Excluded(p))
+                    .next()
+                    .map(|e| e.key.clone());
+                let want = model
+                    .range::<str, _>((Bound::Excluded(probe), Bound::Unbounded))
+                    .next()
+                    .map(|(k, _)| k.clone());
                 assert_eq!(first.map(|b| String::from_utf8(b.to_vec()).unwrap()), want);
             }
             // Drain completely: tree collapses back to an empty leaf.
