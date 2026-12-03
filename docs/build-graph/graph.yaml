@@ -2450,7 +2450,7 @@
   title: Conformance ledger ratchet and sonobuoy/e2e.test runner
   phase: 2
   track: '10'
-  status: in-progress
+  status: done
   depends_on:
   - workspace-ci-guardrails
   soft_after: []
@@ -2465,7 +2465,10 @@
   - fable
   - neon
   - astra
-  owner: neon-4 (wave-2)
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit e273b51 (xtask conformance-ratchet + 462/462 v1.37.3 [Conformance] ledger + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: cargo test --locked -p xtask 46/46 pass on rustc 1.100.1 & MSRV 1.85.0 (incl. 20-way locked concurrent promotions, Sonobuoy flag/help hardening, E2E_PARALLEL=y, strict JUnit truncation & multi-report merge, dry-run rejection, RAII archive cleanup), CI_ENFORCE_BUDGET=1 ./scripts/ci-tier1.sh PASS in 33s (budget <90s), clippy --locked -D warnings & fmt clean'
 - id: test-sonobuoy-quick
   kind: test-gate
   title: sonobuoy quick mode passes
