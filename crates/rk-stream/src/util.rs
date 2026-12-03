@@ -37,6 +37,40 @@ where
     .await
 }
 
+/// Like [`join2`], except that an error from `a` does not cancel `b`: `b` is driven to
+/// completion first (e.g. so a writer can flush the Close frame a failing reader queued
+/// for it), then `a`'s error is returned. An error from `b` still wins at once.
+pub(crate) async fn join2_drain<A, B>(a: A, b: B) -> Result<()>
+where
+    A: Future<Output = Result<()>>,
+    B: Future<Output = Result<()>>,
+{
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let (mut a_done, mut b_done) = (false, false);
+    let mut a_err = None;
+    poll_fn(|cx| {
+        if !a_done {
+            if let Poll::Ready(res) = a.as_mut().poll(cx) {
+                a_done = true;
+                a_err = res.err();
+            }
+        }
+        if !b_done {
+            if let Poll::Ready(res) = b.as_mut().poll(cx) {
+                res?;
+                b_done = true;
+            }
+        }
+        if a_done && b_done {
+            Poll::Ready(a_err.take().map_or(Ok(()), Err))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 /// Drive `primary` to completion while also polling `secondary`, whose outcome is
 /// ignored; `secondary` is dropped (cancelled) when `primary` finishes.
 pub(crate) async fn until_primary<P, S>(primary: P, secondary: S) -> Result<()>

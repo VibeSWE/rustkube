@@ -1,5 +1,6 @@
-//! Regression tests for the Astra 6.2 / DeepSeek 1017 review findings: session
-//! lifecycle, flow-control and header-cap hardening, and exec channel enforcement.
+//! Regression tests for the Astra 6.2 / DeepSeek 1017 review findings (and the Astra 6.2
+//! re-verification polish): session lifecycle, flow-control and header-cap hardening,
+//! and exec channel enforcement.
 //!
 //! Most tests drive an `rk-stream` [`Session`] against a hand-rolled raw SPDY peer so
 //! they can send exactly the hostile frames a real implementation never would.
@@ -12,7 +13,8 @@ use rk_stream::spdy::headers::HeaderEncoder;
 use rk_stream::spdy::session::{MAX_TRAILING_HEADER_BYTES, MAX_TRAILING_HEADER_FRAMES};
 use rk_stream::spdy::{Headers, Session, SessionConfig, exec::ExecStreams};
 use rk_stream::{
-    Channel, ChannelMsg, ChannelSet, Error, Role, StreamOptions, StreamProtocol, channel::status,
+    Channel, ChannelMsg, ChannelSet, Error, Role, StreamOptions, StreamProtocol, TerminalSize,
+    channel::status,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::time::timeout;
@@ -647,4 +649,175 @@ async fn spdy_exec_v2_carries_plain_text_status() {
     );
     timeout(T, pump).await.unwrap().unwrap().unwrap();
     timeout(T, server_task).await.unwrap().unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// Astra 6.2 re-verification polish
+// ---------------------------------------------------------------------------------------
+
+/// Wait until `cond` holds (or panic after `T`).
+async fn eventually(mut cond: impl FnMut() -> bool) {
+    timeout(T, async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("condition never held");
+}
+
+#[tokio::test]
+async fn partial_reads_keep_the_remainder_under_the_receive_cap() {
+    // A 1-byte `AsyncRead` of a 1024-byte chunk must leave 1023 bytes accounted for in
+    // the connection-wide buffer, so the next 1024-byte frame does *not* fit yet.
+    let cfg = SessionConfig {
+        max_recv_buffer: 1024,
+        ..SessionConfig::default()
+    };
+    let (server, mut raw) = RawPeer::start(Role::Server, cfg);
+    let mut out = BytesMut::new();
+    raw.syn_stream(&mut out, 1, &Headers::new());
+    frame::encode_data(&mut out, 1, 0, &[b'a'; 1024]);
+    frame::encode_data(&mut out, 1, frame::FLAG_FIN, &[b'b'; 1024]);
+    raw.send(out).await;
+    let mut stream = timeout(T, server.accept()).await.unwrap().unwrap();
+    eventually(|| server.buffered_bytes() == 1024).await;
+
+    let mut one = [0u8; 1];
+    assert_eq!(timeout(T, stream.read(&mut one)).await.unwrap().unwrap(), 1);
+    assert_eq!(one[0], b'a');
+    // Give the reader every chance to (wrongly) buffer the second frame.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        server.buffered_bytes(),
+        1023,
+        "remainder left the accounting"
+    );
+    assert_eq!(stream.buffered_bytes(), 1023);
+
+    // Small reads drain the first chunk in place; the cap holds throughout.
+    let mut got = vec![b'a'];
+    let mut small = [0u8; 100];
+    loop {
+        let n = timeout(T, stream.read(&mut small)).await.unwrap().unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&small[..n]);
+        assert!(server.buffered_bytes() <= 1024);
+    }
+    assert_eq!(got.len(), 2048);
+    assert!(got[..1024].iter().all(|&b| b == b'a'));
+    assert!(got[1024..].iter().all(|&b| b == b'b'));
+    assert_eq!(server.buffered_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spdy_exec_late_duplicate_and_unrequested_streams_are_refused() {
+    let (client, server) = pair(SessionConfig::default(), SessionConfig::default());
+    let opts = StreamOptions {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        tty: false,
+    };
+    let server_task = tokio::spawn(async move {
+        let streams = ExecStreams::accept(&server, opts, StreamProtocol::V4)
+            .await
+            .unwrap();
+        let (front, mut backend) = ChannelSet::pair(8);
+        let pump = tokio::spawn(streams.serve(front));
+        let msg = timeout(T, backend.rx.recv()).await.unwrap();
+        drop(backend);
+        timeout(T, pump).await.unwrap().unwrap().unwrap();
+        msg
+    });
+    let streams = ExecStreams::open(&client, opts, StreamProtocol::V4)
+        .await
+        .unwrap();
+    // While `serve` runs, late duplicates and unrequested stream types are refused at
+    // once instead of waiting forever for a SYN_REPLY.
+    for kind in ["stdout", "stdin", "error", "stderr", "resize", "bogus"] {
+        let headers = Headers::new().with("streamtype", kind);
+        assert_eq!(
+            timeout(T, client.open_stream(headers, false))
+                .await
+                .expect("late stream never answered")
+                .unwrap_err(),
+            Error::StreamReset(rst::REFUSED_STREAM),
+            "{kind}"
+        );
+    }
+    // The real streams are unaffected.
+    streams
+        .stdin
+        .as_ref()
+        .unwrap()
+        .send(b"still here")
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(T, server_task).await.unwrap().unwrap(),
+        Some(ChannelMsg::Data(
+            Channel::Stdin,
+            Bytes::from_static(b"still here")
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spdy_exec_stdout_reset_does_not_stop_stdin_or_resize() {
+    let (client, server) = pair(SessionConfig::default(), SessionConfig::default());
+    let opts = StreamOptions {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        tty: true,
+    };
+    let server_task = tokio::spawn(async move {
+        let streams = ExecStreams::accept(&server, opts, StreamProtocol::V4)
+            .await
+            .unwrap();
+        let (front, mut backend) = ChannelSet::pair(8);
+        let pump = tokio::spawn(streams.serve(front));
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            seen.push(timeout(T, backend.rx.recv()).await.unwrap().unwrap());
+        }
+        drop(backend);
+        timeout(T, pump).await.unwrap().unwrap().unwrap();
+        seen
+    });
+    let streams = ExecStreams::open(&client, opts, StreamProtocol::V4)
+        .await
+        .unwrap();
+    // The client abandons stdout: a stream-local reset of a discarded stream.
+    streams.stdout.as_ref().unwrap().reset(rst::CANCEL);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    streams
+        .stdin
+        .as_ref()
+        .unwrap()
+        .send(b"after reset")
+        .await
+        .unwrap();
+    streams
+        .resize
+        .as_ref()
+        .unwrap()
+        .send(b"{\"Width\":3,\"Height\":4}\n")
+        .await
+        .unwrap();
+    let mut seen = timeout(T, server_task).await.unwrap().unwrap();
+    seen.sort_by_key(|msg| matches!(msg, ChannelMsg::Resize(_)));
+    assert_eq!(
+        seen,
+        [
+            ChannelMsg::Data(Channel::Stdin, Bytes::from_static(b"after reset")),
+            ChannelMsg::Resize(TerminalSize {
+                width: 3,
+                height: 4
+            }),
+        ]
+    );
 }

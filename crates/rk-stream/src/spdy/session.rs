@@ -748,7 +748,6 @@ pub struct SpdyStream {
     id: u32,
     headers: Headers,
     reply_headers: Option<Headers>,
-    unread: Bytes,
 }
 
 impl SpdyStream {
@@ -758,7 +757,6 @@ impl SpdyStream {
             id,
             headers,
             reply_headers: None,
-            unread: Bytes::new(),
         }
     }
 
@@ -838,21 +836,33 @@ impl SpdyStream {
 
     /// Receive the next chunk; `Ok(None)` after the peer's `FLAG_FIN`.
     pub async fn recv(&mut self) -> Result<Option<Bytes>> {
-        if !self.unread.is_empty() {
-            return Ok(Some(core::mem::take(&mut self.unread)));
-        }
         poll_fn(|cx| self.poll_recv(cx)).await
     }
 
-    /// Poll form of [`SpdyStream::recv`] (ignores bytes buffered by `AsyncRead`).
+    /// Poll form of [`SpdyStream::recv`].
     pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>>> {
+        self.poll_take(cx, usize::MAX)
+    }
+
+    /// Take at most `max` (≥ 1) bytes off the front of the receive queue.
+    ///
+    /// A chunk larger than `max` is split *in place*: the remainder stays queued on the
+    /// stream, so it keeps counting against the stream window and the connection-wide
+    /// [`SessionConfig::max_recv_buffer`]. Only bytes actually handed to the caller are
+    /// released from `recv_buffered` and credited back to the peer's windows.
+    fn poll_take(&self, cx: &mut Context<'_>, max: usize) -> Poll<Result<Option<Bytes>>> {
         let mut guard = self.shared.lock();
         let inner = &mut *guard;
         let window = inner.cfg.initial_window_size;
         let Some(slot) = inner.streams.get_mut(&self.id) else {
             return Poll::Ready(Err(Error::StreamClosed));
         };
-        if let Some(chunk) = slot.recv.pop_front() {
+        let taken = match slot.recv.front_mut() {
+            Some(front) if front.len() > max => Some(front.split_to(max)),
+            Some(_) => slot.recv.pop_front(),
+            None => None,
+        };
+        if let Some(chunk) = taken {
             let len = chunk.len();
             slot.recv_bytes -= len;
             let mut update = None;
@@ -1011,21 +1021,24 @@ impl Drop for SpdyStream {
 
 impl AsyncRead for SpdyStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.unread.is_empty() {
-            match self.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
-                Poll::Ready(Ok(Some(chunk))) => self.unread = chunk,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
-            }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
-        let n = self.unread.len().min(buf.remaining());
-        buf.put_slice(&self.unread.split_to(n));
-        Poll::Ready(Ok(()))
+        // Copy straight out of the stream's queue: nothing is ever parked outside the
+        // session's receive accounting (`recv_buffered` / the receive windows).
+        match self.poll_take(cx, buf.remaining()) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(Some(chunk))) => {
+                buf.put_slice(&chunk);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err.into())),
+        }
     }
 }
 

@@ -26,7 +26,7 @@ use crate::channel::{
     status,
 };
 use crate::error::{Error, Result};
-use crate::util::join2;
+use crate::util::join2_drain;
 
 const fn bit(channel: Channel) -> u8 {
     1 << channel as u8
@@ -146,12 +146,14 @@ impl ExecCodec {
     /// Encode `msg` as one binary WebSocket frame into `dst`.
     ///
     /// Fails with [`Error::InvalidChannel`] for a channel this end may not write (e.g. a
-    /// client writing stdout, a server writing resize) or that the protocol lacks.
+    /// client writing stdout, a server writing resize), that the protocol lacks, or that
+    /// is not enabled for this exchange (e.g. stdout on a server restricted with
+    /// [`ExecCodec::with_options`] to `stdout: false`).
     /// `Close` is a no-op before v5 (those protocols cannot half-close a channel), and a
     /// `Status` is rendered as plain text — or omitted on success — before v4.
     pub fn encode(&self, msg: &ChannelMsg, ws: &mut WsCodec, dst: &mut BytesMut) -> Result<()> {
         let outbound = |ch: Channel| {
-            if self.is_inbound(ch) {
+            if self.is_inbound(ch) || !self.is_enabled(ch) {
                 Err(Error::InvalidChannel(ch as u8))
             } else {
                 Ok(())
@@ -238,7 +240,9 @@ where
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(4);
     let reader = exec_read_loop(rd, role, codec.clone(), tx, ctrl_tx, max_message);
     let writer = exec_write_loop(wr, role, codec, rx, ctrl_rx, ready);
-    join2(Box::pin(reader), Box::pin(writer)).await
+    // A reader failure queues `Close(1002)` for the writer: let the writer put it on the
+    // wire (and flush) before the reader's error is reported.
+    join2_drain(Box::pin(reader), Box::pin(writer)).await
 }
 
 async fn exec_read_loop<R: AsyncRead + Unpin>(
@@ -738,6 +742,99 @@ mod tests {
                 "{msg:?}"
             );
         }
+    }
+
+    /// A server restricted to `stdout: false` (or no TTY) can never put stdout, stderr,
+    /// resize or their v5 CLOSE on the wire; the always-enabled error channel still works.
+    #[test]
+    fn encode_refuses_disabled_channels() {
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: false,
+            stderr: true,
+            tty: true, // stderr is merged into stdout with a TTY
+        };
+        let server = ExecCodec::new(StreamProtocol::V5, Role::Server).with_options(opts);
+        let mut ws = WsCodec::new(Role::Server, 1 << 10);
+        for msg in [
+            ChannelMsg::Data(Channel::Stdout, Bytes::from_static(b"leak")),
+            ChannelMsg::Data(Channel::Stderr, Bytes::from_static(b"leak")),
+            ChannelMsg::Close(Channel::Stdout),
+            ChannelMsg::Close(Channel::Stderr),
+        ] {
+            let mut buf = BytesMut::new();
+            assert!(
+                matches!(
+                    server.encode(&msg, &mut ws, &mut buf),
+                    Err(Error::InvalidChannel(_))
+                ),
+                "{msg:?}"
+            );
+            assert!(buf.is_empty(), "{msg:?} reached the wire");
+        }
+        let status = ChannelMsg::Status(crate::channel::status::exit_code(1));
+        assert!(!wire(&server, &status).is_empty());
+
+        // A client without a TTY never sends resize; without stdin, never stdin or its CLOSE.
+        let opts = StreamOptions {
+            stdin: false,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+        let client = ExecCodec::new(StreamProtocol::V5, Role::Client).with_options(opts);
+        let mut ws = WsCodec::new(Role::Client, 1 << 10);
+        for msg in [
+            ChannelMsg::Resize(size(80, 24)),
+            ChannelMsg::Data(Channel::Stdin, Bytes::from_static(b"x")),
+            ChannelMsg::Close(Channel::Stdin),
+        ] {
+            let mut buf = BytesMut::new();
+            assert!(client.encode(&msg, &mut ws, &mut buf).is_err(), "{msg:?}");
+            assert!(buf.is_empty(), "{msg:?} reached the wire");
+        }
+    }
+
+    /// A malformed v5 CLOSE fails the pump, but only after the `Close(1002)` the reader
+    /// queued has been written and flushed to the peer.
+    #[tokio::test]
+    async fn malformed_v5_close_flushes_close_1002_before_failing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, mut b) = tokio::io::duplex(4096);
+        let (front, backend) = ChannelSet::pair(8);
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        let mut peer = WsCodec::new(Role::Client, 1 << 16);
+        let mut wire = BytesMut::new();
+        peer.encode(
+            &Message::Binary(Bytes::from_static(&[CLOSE_CHANNEL])),
+            &mut wire,
+        );
+        b.write_all(&wire).await.unwrap();
+        let codec = ExecCodec::new(StreamProtocol::V5, Role::Server);
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve_exec(a, Role::Server, codec, front, Some(opts), 1 << 16),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, Err(Error::Protocol(_))), "{res:?}");
+        let mut back = BytesMut::new();
+        while b.read_buf(&mut back).await.unwrap() > 0 {}
+        let mut frames = Vec::new();
+        while let Some(msg) = peer.decode(&mut back).unwrap() {
+            frames.push(msg);
+        }
+        assert_eq!(
+            frames.last(),
+            Some(&Message::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new())))),
+            "{frames:?}"
+        );
+        drop(backend);
     }
 
     #[test]

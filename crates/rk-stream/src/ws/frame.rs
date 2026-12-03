@@ -71,6 +71,21 @@ pub enum Message {
     Close(Option<(u16, Bytes)>),
 }
 
+impl Message {
+    /// A validated Close message: fails with [`Error::Protocol`] for a status code that
+    /// may not appear on the wire ([`is_valid_close_code`]) or a non-UTF-8 reason —
+    /// exactly what [`WsCodec::decode`] would reject. The reason is truncated to fit a
+    /// control frame on encode.
+    pub fn close(code: u16, reason: impl Into<Bytes>) -> Result<Self> {
+        if !is_valid_close_code(code) {
+            return Err(Error::Protocol("invalid close status code"));
+        }
+        let reason = reason.into();
+        core::str::from_utf8(&reason).map_err(|_| Error::Protocol("invalid UTF-8 close reason"))?;
+        Ok(Self::Close(Some((code, reason))))
+    }
+}
+
 /// Incremental WebSocket codec for one connection end.
 #[derive(Debug)]
 pub struct WsCodec {
@@ -161,6 +176,11 @@ impl WsCodec {
     }
 
     /// Encode `msg` as a single (unfragmented) frame.
+    ///
+    /// Never emits a Close frame this codec's decoder would reject: a status code outside
+    /// [`is_valid_close_code`] (e.g. the local-only 1005/1006/1015) is sent as a Close
+    /// without status, and a reason that is not valid UTF-8 is dropped. Build Close
+    /// messages with [`Message::close`] to catch such codes up front instead.
     pub fn encode(&mut self, msg: &Message, dst: &mut BytesMut) {
         match msg {
             Message::Text(b) => self.encode_frame(opcode::TEXT, &[b], dst),
@@ -172,10 +192,16 @@ impl WsCodec {
                 self.encode_frame(opcode::PONG, &[&b[..b.len().min(MAX_CONTROL_PAYLOAD)]], dst)
             }
             Message::Close(None) => self.encode_frame(opcode::CLOSE, &[], dst),
+            Message::Close(Some((code, _))) if !is_valid_close_code(*code) => {
+                self.encode_frame(opcode::CLOSE, &[], dst);
+            }
             Message::Close(Some((code, reason))) => {
                 // Truncate on a character boundary: a cut UTF-8 sequence would make the
                 // peer fail the connection (§5.5.1, §8.1).
-                let reason = &reason[..floor_char_boundary(reason, MAX_CONTROL_PAYLOAD - 2)];
+                let mut reason = &reason[..floor_char_boundary(reason, MAX_CONTROL_PAYLOAD - 2)];
+                if core::str::from_utf8(reason).is_err() {
+                    reason = &[];
+                }
                 self.encode_frame(opcode::CLOSE, &[&code.to_be_bytes(), reason], dst);
             }
         }
@@ -550,6 +576,63 @@ mod tests {
                 "code {code}"
             );
         }
+    }
+
+    /// Whatever the encoder emits for a Close, its own decoder accepts.
+    #[test]
+    fn outbound_close_codes_are_validated() {
+        for code in [0u16, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65_535] {
+            assert_eq!(
+                Message::close(code, Bytes::new()),
+                Err(Error::Protocol("invalid close status code")),
+                "code {code}"
+            );
+            for role in [Role::Client, Role::Server] {
+                let mut tx = WsCodec::new(role, 1024);
+                let mut rx = WsCodec::new(
+                    if role == Role::Client {
+                        Role::Server
+                    } else {
+                        Role::Client
+                    },
+                    1024,
+                );
+                let mut wire = BytesMut::new();
+                tx.encode(
+                    &Message::Close(Some((code, Bytes::from_static(b"why")))),
+                    &mut wire,
+                );
+                assert_eq!(
+                    rx.decode(&mut wire).unwrap(),
+                    Some(Message::Close(None)),
+                    "code {code} must not reach the wire"
+                );
+            }
+        }
+        for code in [1000u16, 1003, 1007, 1014, 3000, 4999] {
+            let msg = Message::close(code, "bye").unwrap();
+            let mut tx = WsCodec::new(Role::Server, 1024);
+            let mut rx = WsCodec::new(Role::Client, 1024);
+            let mut wire = BytesMut::new();
+            tx.encode(&msg, &mut wire);
+            assert_eq!(rx.decode(&mut wire).unwrap(), Some(msg), "code {code}");
+        }
+        // A non-UTF-8 reason is refused up front and dropped by the encoder.
+        assert_eq!(
+            Message::close(CLOSE_NORMAL, Bytes::from_static(&[0xFF, 0xFE])),
+            Err(Error::Protocol("invalid UTF-8 close reason"))
+        );
+        let mut tx = WsCodec::new(Role::Server, 1024);
+        let mut rx = WsCodec::new(Role::Client, 1024);
+        let mut wire = BytesMut::new();
+        tx.encode(
+            &Message::Close(Some((CLOSE_NORMAL, Bytes::from_static(&[b'o', 0xFF])))),
+            &mut wire,
+        );
+        assert_eq!(
+            rx.decode(&mut wire).unwrap(),
+            Some(Message::Close(Some((CLOSE_NORMAL, Bytes::new()))))
+        );
     }
 
     #[test]

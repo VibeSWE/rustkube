@@ -3,11 +3,13 @@
 //!
 //! Only `v1`–`v4.channel.k8s.io` exist over SPDY ([`StreamProtocol::SPDY_PREFERENCE`]);
 //! `v5` is WebSocket-only. The server accepts exactly the streams the request's
-//! [`StreamOptions`] enable — an unrequested or duplicate `streamtype` is reset — and
-//! data flowing the wrong way (client → server on stdout/stderr/error, server → client
-//! on stdin/resize) is discarded, never surfaced or buffered.
+//! [`StreamOptions`] enable — an unrequested or duplicate `streamtype` is reset, also
+//! when it arrives late, while [`ExecStreams::serve`] runs — and data flowing the wrong
+//! way (client → server on stdout/stderr/error, server → client on stdin/resize) is
+//! discarded, never surfaced or buffered. A peer resetting one stream only ends that
+//! stream's pump; the other channels keep flowing.
 
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 
 use bytes::BytesMut;
 use tokio::sync::mpsc;
@@ -39,6 +41,9 @@ pub struct ExecStreams {
     pub resize: Option<SpdyStream>,
     /// Negotiated protocol (`None` when assembled by hand: error payloads pass verbatim).
     protocol: Option<StreamProtocol>,
+    /// Server side: the session the streams were accepted from, so [`ExecStreams::serve`]
+    /// can refuse streams the client opens late.
+    session: Option<Session>,
 }
 
 impl ExecStreams {
@@ -102,6 +107,10 @@ impl ExecStreams {
     /// present. Streams with an unknown, unrequested (e.g. `stdin` when `opts.stdin` is
     /// false, `resize` without a TTY or before v3) or duplicate `streamtype` are reset
     /// with `PROTOCOL_ERROR`. Fails with [`Error::UnsupportedProtocol`] for `v5`.
+    ///
+    /// The returned streams keep a handle on `session`: [`ExecStreams::serve`] goes on
+    /// accepting from it and resets every stream opened after this returns with
+    /// `REFUSED_STREAM`, so the session must be dedicated to this exec exchange.
     pub async fn accept(
         session: &Session,
         opts: StreamOptions,
@@ -112,6 +121,7 @@ impl ExecStreams {
         }
         let mut streams = Self {
             protocol: Some(protocol),
+            session: Some(session.clone()),
             ..Self::default()
         };
         while !streams.complete(opts, protocol) {
@@ -138,6 +148,12 @@ impl ExecStreams {
     /// (for v1–v3 it is rendered as upstream's plain-text message, see
     /// [`status::encode_for`]). Anything the client writes on stdout/stderr/error is
     /// discarded.
+    ///
+    /// For streams from [`ExecStreams::accept`], any stream the client opens while this
+    /// runs (a late duplicate or unrequested `streamtype`) is reset at once with
+    /// `REFUSED_STREAM` instead of waiting forever for a `SYN_REPLY`. Inbound pumps are
+    /// independent: a reset of one stream (e.g. the client resetting stdout) never stops
+    /// stdin or resize forwarding.
     pub async fn serve(self, set: ChannelSet) -> Result<()> {
         let Self {
             stdin,
@@ -146,6 +162,7 @@ impl ExecStreams {
             error,
             resize,
             protocol,
+            session,
         } = self;
         let ChannelSet { tx, mut rx } = set;
         let (stdout, stderr, error) = (stdout.as_ref(), stderr.as_ref(), error.as_ref());
@@ -178,17 +195,22 @@ impl ExecStreams {
             }
             Ok(())
         };
+        // Each inbound pump runs to its own end: one failing never cancels the others
+        // (their outcomes are not reported anyway).
         let inbound = join2(
             Box::pin(join2(
-                Box::pin(pump_data_in(stdin, Channel::Stdin, tx.clone())),
-                Box::pin(pump_resize_in(resize, tx)),
+                Box::pin(independent(pump_data_in(stdin, Channel::Stdin, tx.clone()))),
+                Box::pin(independent(pump_resize_in(resize, tx))),
             )),
             Box::pin(join2(
-                Box::pin(discard_in(stdout)),
                 Box::pin(join2(
-                    Box::pin(discard_in(stderr)),
-                    Box::pin(discard_in(error)),
+                    Box::pin(discard_in(stdout)),
+                    Box::pin(join2(
+                        Box::pin(discard_in(stderr)),
+                        Box::pin(discard_in(error)),
+                    )),
                 )),
+                Box::pin(refuse_late_streams(session)),
             )),
         );
         until_primary(Box::pin(outbound), inbound).await
@@ -283,11 +305,40 @@ fn close_opt(stream: Option<&SpdyStream>) {
 
 /// Read and drop whatever the peer sends on a stream that only flows the other way, so
 /// it neither surfaces nor pins receive-window memory.
+///
+/// Ends with `Ok(())` at the peer's FIN *and* when the stream itself is reset or closed:
+/// a stream-local reset (e.g. the client resetting stdout) must not cancel sibling pumps
+/// such as stdin or resize. Only session-level failures are reported.
 async fn discard_in(stream: Option<&SpdyStream>) -> Result<()> {
     let Some(stream) = stream else {
         return Ok(());
     };
-    while poll_fn(|cx| stream.poll_recv(cx)).await?.is_some() {}
+    loop {
+        match poll_fn(|cx| stream.poll_recv(cx)).await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(Error::StreamReset(_) | Error::StreamClosed) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Run `fut` to completion, swallowing its error so that it cannot short-circuit a
+/// [`join2`] of sibling pumps.
+async fn independent(fut: impl Future<Output = Result<()>>) -> Result<()> {
+    let _ = fut.await;
+    Ok(())
+}
+
+/// Keep accepting from an exec session after its streams are assembled, resetting every
+/// late (duplicate or unrequested) stream with `REFUSED_STREAM` — otherwise the client
+/// would wait forever for a `SYN_REPLY` and the stream would sit in the accept queue.
+async fn refuse_late_streams(session: Option<Session>) -> Result<()> {
+    let Some(session) = session else {
+        return Ok(());
+    };
+    while let Some(stream) = session.accept().await {
+        stream.reset(rst::REFUSED_STREAM);
+    }
     Ok(())
 }
 

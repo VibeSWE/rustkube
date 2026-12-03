@@ -112,9 +112,16 @@ impl<T: AsyncWrite + Unpin> WsTunnel<T> {
         }
     }
 
-    /// Drain from the read side; only legal while `read_drives_write`.
+    /// Drain `wbuf`, then flush the transport.
+    fn poll_drain_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_drain(cx))?;
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    /// Drain and flush from the read side; only legal while `read_drives_write`, which
+    /// stays set until the transport's `poll_flush` has actually completed (or failed).
     fn poll_read_side_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let res = self.poll_drain(cx);
+        let res = self.poll_drain_flush(cx);
         if res.is_ready() {
             self.read_drives_write = false;
         }
@@ -136,16 +143,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsTunnel<T> {
                 return Poll::Ready(Ok(()));
             }
             if this.read_drives_write {
-                if this.read_closed {
-                    // Finish the closing handshake before reporting EOF. The peer may
-                    // already be gone; that only ends the handshake early.
-                    if std::task::ready!(this.poll_read_side_drain(cx)).is_err() {
-                        this.wbuf.clear();
-                    } else {
-                        let _ = std::task::ready!(Pin::new(&mut this.io).poll_flush(cx));
-                    }
-                } else if let Poll::Ready(Err(err)) = this.poll_read_side_drain(cx) {
-                    return Poll::Ready(Err(err));
+                match this.poll_read_side_drain(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    // The peer may already be gone; that only ends the handshake early.
+                    Poll::Ready(Err(_)) if this.read_closed => this.wbuf.clear(),
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    // Finish the closing handshake — Close written *and flushed* — before
+                    // reporting EOF.
+                    Poll::Pending if this.read_closed => return Poll::Pending,
+                    // A Pong still on its way out: keep reading meanwhile.
+                    Poll::Pending => {}
                 }
             }
             if this.read_closed {
@@ -281,6 +288,81 @@ mod tests {
         );
         assert!(tunnel.pending_pong.is_some(), "latest Pong still owed");
         drop(writer.await.unwrap());
+    }
+
+    /// Transport whose `poll_flush` stays pending for a while (re-waking itself), and
+    /// which records whether a flush ever completed.
+    struct SlowFlush<T> {
+        io: T,
+        pending_flushes: usize,
+        flushed: bool,
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for SlowFlush<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for SlowFlush<T> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.flushed = false;
+            Pin::new(&mut self.io).poll_write(cx, data)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.pending_flushes > 0 {
+                self.pending_flushes -= 1;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            std::task::ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+            self.flushed = true;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    /// EOF is only reported once the transport's flush of the Close acknowledgement has
+    /// actually completed, not merely once the bytes were handed to `poll_write`.
+    #[tokio::test]
+    async fn eof_waits_for_close_ack_flush_to_complete() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let slow = SlowFlush {
+            io: a,
+            pending_flushes: 3,
+            flushed: false,
+        };
+        let mut tunnel = WsTunnel::new(slow, Role::Server, 1024);
+        let mut peer = WsCodec::new(Role::Client, 1024);
+        let mut wire = BytesMut::new();
+        peer.encode(
+            &Message::Close(Some((CLOSE_NORMAL, Bytes::new()))),
+            &mut wire,
+        );
+        b.write_all(&wire).await.unwrap();
+        let mut sink = Vec::new();
+        assert_eq!(tunnel.read_to_end(&mut sink).await.unwrap(), 0);
+        assert!(tunnel.io.flushed, "EOF reported before the flush completed");
+        assert_eq!(tunnel.io.pending_flushes, 0);
+        assert!(!tunnel.read_drives_write);
+        let mut back = BytesMut::new();
+        b.read_buf(&mut back).await.unwrap();
+        assert_eq!(
+            peer.decode(&mut back).unwrap(),
+            Some(Message::Close(Some((CLOSE_NORMAL, Bytes::new()))))
+        );
     }
 
     /// The Close acknowledgement reaches the peer before EOF is reported.

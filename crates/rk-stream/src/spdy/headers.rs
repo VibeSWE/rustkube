@@ -62,8 +62,10 @@ impl Headers {
     /// Add one `value` under `name` (lowercased); appends with a NUL if `name` exists.
     ///
     /// Rejects an empty name, a NUL inside the name or the value (a NUL would silently
-    /// split the value into several on the wire), and a new name beyond
-    /// [`MAX_HEADER_COUNT`].
+    /// split the value into several on the wire), a new name beyond
+    /// [`MAX_HEADER_COUNT`], and any append that would leave an empty NUL-separated
+    /// segment — an empty value added to an existing name, or a second value added after
+    /// an empty one — since the decoder rejects a leading, trailing or doubled NUL.
     pub fn insert(&mut self, name: &str, value: &str) -> Result<()> {
         if name.is_empty() {
             return Err(Error::HeaderBlock("empty header name"));
@@ -75,10 +77,18 @@ impl Headers {
         self.push_joined(name, value)
     }
 
+    /// Whether appending `value` to `existing` with a NUL would create an empty segment.
+    fn empty_segment(existing: &str, value: &str) -> bool {
+        existing.is_empty() || value.is_empty()
+    }
+
     /// Append an already NUL-joined, validated `value` list under lowercase `name`.
     fn push_joined(&mut self, name: String, value: &str) -> Result<()> {
         match self.entries.iter_mut().find(|(n, _)| *n == name) {
             Some((_, existing)) => {
+                if Self::empty_segment(existing, value) {
+                    return Err(Error::HeaderBlock("empty value segment around NUL"));
+                }
                 existing.push(VALUE_SEPARATOR);
                 existing.push_str(value);
             }
@@ -93,13 +103,19 @@ impl Headers {
     }
 
     /// Merge every pair of `other` into `self` (values of an existing name are appended).
-    /// Fails without a partial merge beyond [`MAX_HEADER_COUNT`] names.
+    /// Fails without a partial merge beyond [`MAX_HEADER_COUNT`] names, or when appending
+    /// would leave an empty NUL-separated segment (see [`Headers::insert`]).
     pub fn merge(&mut self, other: Self) -> Result<()> {
-        let new_names = other
-            .entries
-            .iter()
-            .filter(|(n, _)| !self.entries.iter().any(|(m, _)| m == n))
-            .count();
+        let mut new_names = 0;
+        for (name, value) in &other.entries {
+            match self.entries.iter().find(|(m, _)| m == name) {
+                Some((_, existing)) if Self::empty_segment(existing, value) => {
+                    return Err(Error::HeaderBlock("empty value segment around NUL"));
+                }
+                Some(_) => {}
+                None => new_names += 1,
+            }
+        }
         if self.entries.len() + new_names > MAX_HEADER_COUNT {
             return Err(Error::HeaderBlock("too many header names"));
         }
@@ -485,6 +501,48 @@ mod tests {
             Headers::decode_block(&raw_block(&[("x", "a"), ("X", "b")])),
             Err(Error::HeaderBlock("duplicate header name"))
         );
+    }
+
+    /// Appending must never create an empty NUL-separated segment: whatever `insert` /
+    /// `merge` accept has to survive our own decoder.
+    #[test]
+    fn insert_and_merge_never_create_empty_segments() {
+        // An empty value on its own is fine...
+        let mut headers = Headers::new();
+        headers.insert("x", "").unwrap();
+        // ...but nothing may be appended after it (would encode as "\0b").
+        assert_eq!(
+            headers.insert("x", "b"),
+            Err(Error::HeaderBlock("empty value segment around NUL"))
+        );
+        assert_eq!(headers.get("x"), Some(""));
+        // An empty value appended onto an existing name (would encode as "a\0").
+        let mut headers = Headers::new().with("y", "a");
+        assert!(headers.insert("y", "").is_err());
+        assert!(headers.insert("Y", "").is_err(), "case-insensitive name");
+        headers.insert("y", "b").unwrap();
+        assert_eq!(headers.get_all("y").collect::<Vec<_>>(), ["a", "b"]);
+
+        // merge: validated up-front, no partial merge.
+        let mut base = Headers::new().with("a", "1").with("e", "");
+        for bad in [
+            Headers::new().with("new", "v").with("a", ""),
+            Headers::new().with("new", "v").with("e", "x"),
+        ] {
+            let before = base.clone();
+            assert_eq!(
+                base.merge(bad),
+                Err(Error::HeaderBlock("empty value segment around NUL"))
+            );
+            assert_eq!(base, before, "no partial merge");
+        }
+        base.merge(Headers::new().with("a", "2").with("e2", ""))
+            .unwrap();
+
+        // Everything that was accepted round-trips through the decoder.
+        let mut block = BytesMut::new();
+        base.encode_block(&mut block);
+        assert_eq!(Headers::decode_block(&block).unwrap(), base);
     }
 
     #[test]
