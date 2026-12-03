@@ -1,0 +1,5 @@
+duplicate field ".a"
+duplicate field "a"
+duplicate field "b...z"
+duplicate field "b."
+duplicate field "b.[0]."

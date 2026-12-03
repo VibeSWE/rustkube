@@ -2,6 +2,7 @@
 
 mod canon;
 mod de;
+mod isprint;
 pub mod scan;
 mod ser;
 
@@ -70,7 +71,8 @@ pub enum StrictKind {
 pub struct StrictIssue {
     /// Unknown or duplicate.
     pub kind: StrictKind,
-    /// Dotted path with `[i]` list indexes, e.g. `spec.containers[0].foo`.
+    /// Dotted path with `[i]` list indexes, e.g. `spec.containers[0].foo` (unquoted; the
+    /// `Display` form quotes it like Go's `strconv.Quote`).
     pub path: String,
 }
 
@@ -80,7 +82,88 @@ impl fmt::Display for StrictIssue {
             StrictKind::Unknown => "unknown",
             StrictKind::Duplicate => "duplicate",
         };
-        write!(f, "{kind} field \"{}\"", self.path)
+        write!(f, "{kind} field ")?;
+        go_quote(&self.path, f)
+    }
+}
+
+/// Go `strconv.Quote` (what `sigs.k8s.io/json`'s `strictError.Error` applies to the path):
+/// `"` and `\` backslash-escaped, printable runes (`unicode.IsPrint`: letters, marks,
+/// numbers, punctuation, symbols, ASCII space) kept, `\a\b\f\n\r\t\v`, other bytes below
+/// 0x20 and DEL as `\xHH`, other non-printable runes as `\uHHHH` / `\UHHHHHHHH`.
+pub fn go_quote(s: &str, f: &mut impl fmt::Write) -> fmt::Result {
+    f.write_char('"')?;
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                f.write_char('\\')?;
+                f.write_char(c)?;
+            }
+            ' '..='~' => f.write_char(c)?,
+            '\u{7}' => f.write_str("\\a")?,
+            '\u{8}' => f.write_str("\\b")?,
+            '\u{c}' => f.write_str("\\f")?,
+            '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
+            '\t' => f.write_str("\\t")?,
+            '\u{b}' => f.write_str("\\v")?,
+            '\0'..='\u{1f}' | '\u{7f}' => write!(f, "\\x{:02x}", c as u32)?,
+            c if isprint::is_print(c) => f.write_char(c)?,
+            c if (c as u32) < 0x10000 => write!(f, "\\u{:04x}", c as u32)?,
+            c => write!(f, "\\U{:08x}", c as u32)?,
+        }
+    }
+    f.write_char('"')
+}
+
+/// A `sigs.k8s.io/json` strict field path. Upstream keeps a stack of segments and joins a
+/// key with `.` whenever the stack is non-empty, so empty keys are real segments:
+/// `{"":{"a":1,"a":2}}` reports `.a`, not `a`. The rendered text alone cannot tell "no
+/// segment" from "one empty segment", hence the explicit count.
+#[derive(Debug, Default)]
+pub(crate) struct StrictPath {
+    text: String,
+    segments: usize,
+}
+
+/// A saved [`StrictPath`] position ([`StrictPath::mark`] / [`StrictPath::reset`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PathMark {
+    len: usize,
+    segments: usize,
+}
+
+impl StrictPath {
+    /// `appendStrictFieldStackKey`.
+    pub(crate) fn push_key(&mut self, key: &str) {
+        if self.segments > 0 {
+            self.text.push('.');
+        }
+        self.text.push_str(key);
+        self.segments += 1;
+    }
+
+    /// `appendStrictFieldStackIndex`.
+    pub(crate) fn push_index(&mut self, i: usize) {
+        use std::fmt::Write as _;
+        let _ = write!(self.text, "[{i}]");
+        self.segments += 1;
+    }
+
+    pub(crate) fn mark(&self) -> PathMark {
+        PathMark {
+            len: self.text.len(),
+            segments: self.segments,
+        }
+    }
+
+    pub(crate) fn reset(&mut self, m: PathMark) {
+        self.text.truncate(m.len);
+        self.segments = m.segments;
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
     }
 }
 

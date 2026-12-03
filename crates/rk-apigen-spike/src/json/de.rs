@@ -17,8 +17,10 @@
 use std::collections::HashSet;
 
 use super::canon::{self, Track};
-use super::scan::{find_string_special, skip_number, skip_string, skip_value, skip_ws};
-use super::{Issues, JsonError, StrictKind};
+use super::scan::{
+    MAX_DEPTH, find_string_special, skip_number, skip_string, skip_value_at, skip_ws,
+};
+use super::{Issues, JsonError, StrictKind, StrictPath};
 use crate::model::{FieldMut, FieldRef, FieldsV1, IntOrString, Message, Quantity, Time};
 use crate::quantity::QuantityError;
 use crate::schema::INLINE;
@@ -28,10 +30,13 @@ pub(crate) struct Decoder<'a> {
     buf: &'a [u8],
     pos: usize,
     /// Current JSON path (`spec.containers[0]`) — maintained only when `track`.
-    path: String,
+    path: StrictPath,
+    /// Containers open in the document at `pos` (Go's scanner caps the whole document at
+    /// [`MAX_DEPTH`]; skipped and preserved subtrees continue counting from here).
+    depth: usize,
     track: bool,
     pub(crate) issues: Issues,
-    /// Reusable bracket stack for [`skip_value`].
+    /// Reusable bracket stack for [`skip_value_at`].
     stack: Vec<u8>,
     key_buf: String,
 }
@@ -49,7 +54,8 @@ impl<'a> Decoder<'a> {
         Self {
             buf,
             pos: 0,
-            path: String::new(),
+            path: StrictPath::default(),
+            depth: 0,
             track,
             issues: Issues::default(),
             stack: Vec::new(),
@@ -98,20 +104,23 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn push_path_member(&mut self, key: &str) {
-        if !self.path.is_empty() {
-            self.path.push('.');
-        }
-        self.path.push_str(key);
-    }
-
     /// Records a finding at the current path (deduplicated, capped at 100).
     fn issue(&mut self, kind: StrictKind) {
-        self.issues.push(kind, &self.path);
+        self.issues.push(kind, self.path.as_str());
+    }
+
+    /// Enters a container (`{` / `[`) at `pos`; Go rejects the 10 001st nesting level.
+    fn enter(&mut self) -> Result<(), JsonError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.err("exceeded max depth"));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     /// Decodes `{...}` (at `{`) into `msg`, merging into existing field values.
     fn object(&mut self, msg: &mut dyn Message) -> Result<(), JsonError> {
+        self.enter()?;
         self.pos += 1;
         let mut seen = [0u64; 4];
         // Unknown members kept by a preserve-unknown message (duplicate detection, lazily).
@@ -119,6 +128,7 @@ impl<'a> Decoder<'a> {
         self.ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(());
         }
         loop {
@@ -130,9 +140,9 @@ impl<'a> Decoder<'a> {
             self.string_into(&mut key)?;
             self.expect(b':', "expected ':' after object key")?;
             self.ws();
-            let saved = self.path.len();
+            let saved = self.path.mark();
             if self.track {
-                self.push_path_member(&key);
+                self.path.push_key(&key);
             }
             match lookup(msg, key.as_bytes()) {
                 Some(loc) => {
@@ -155,15 +165,16 @@ impl<'a> Decoder<'a> {
                                 .get_or_insert_with(HashSet::new)
                                 .insert(key.clone())
                         {
-                            self.issues.push(StrictKind::Duplicate, &self.path);
+                            self.issues.push(StrictKind::Duplicate, self.path.as_str());
                         }
                         let track = self.track.then_some(Track {
                             path: &mut self.path,
                             issues: &mut self.issues,
                         });
                         let mut v = Vec::new();
-                        self.pos = canon::canonical_value(self.buf, self.pos, &mut v, track)
-                            .map_err(|offset| JsonError {
+                        self.pos =
+                            canon::canonical_value(self.buf, self.pos, &mut v, self.depth, track)
+                                .map_err(|offset| JsonError {
                                 offset,
                                 what: "invalid value",
                             })?;
@@ -178,12 +189,13 @@ impl<'a> Decoder<'a> {
                     }
                 }
             }
-            self.path.truncate(saved);
+            self.path.reset(saved);
             self.ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(());
                 }
                 _ => return Err(self.err("expected ',' or '}' after object member")),
@@ -192,10 +204,13 @@ impl<'a> Decoder<'a> {
     }
 
     fn skip(&mut self) -> Result<(), JsonError> {
-        self.pos = skip_value(self.buf, self.pos, &mut self.stack).map_err(|offset| JsonError {
-            offset,
-            what: "invalid value",
-        })?;
+        self.pos =
+            skip_value_at(self.buf, self.pos, &mut self.stack, self.depth).map_err(|offset| {
+                JsonError {
+                    offset,
+                    what: "invalid value",
+                }
+            })?;
         Ok(())
     }
 
@@ -340,6 +355,7 @@ impl<'a> Decoder<'a> {
                 }
                 l.ensure();
                 let mut n = 0;
+                self.enter()?;
                 self.pos += 1;
                 self.ws();
                 if self.peek() == Some(b']') {
@@ -347,9 +363,9 @@ impl<'a> Decoder<'a> {
                 } else {
                     loop {
                         self.ws();
-                        let saved = self.path.len();
+                        let saved = self.path.mark();
                         if self.track {
-                            self.push_index(n);
+                            self.path.push_index(n);
                         }
                         let elem = l.elem(n);
                         if self.at_null() {
@@ -359,7 +375,7 @@ impl<'a> Decoder<'a> {
                         } else {
                             return Err(self.err("cannot unmarshal non-object into struct"));
                         }
-                        self.path.truncate(saved);
+                        self.path.reset(saved);
                         n += 1;
                         self.ws();
                         match self.peek() {
@@ -372,6 +388,7 @@ impl<'a> Decoder<'a> {
                         }
                     }
                 }
+                self.depth -= 1;
                 l.truncate(n);
             }
             FieldMut::StrMap(mut s) => {
@@ -405,11 +422,6 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn push_index(&mut self, i: usize) {
-        use std::fmt::Write;
-        let _ = write!(self.path, "[{i}]");
-    }
-
     /// Scalar-array driver: elements are decoded in place (`elem(d, i)` with `i <= len`);
     /// returns the element count so the caller truncates (Go reuses the slice).
     fn array(
@@ -419,6 +431,7 @@ impl<'a> Decoder<'a> {
         if self.peek() != Some(b'[') {
             return Err(self.err("cannot unmarshal non-array into slice"));
         }
+        self.enter()?;
         self.pos += 1;
         self.ws();
         let mut n = 0;
@@ -440,6 +453,7 @@ impl<'a> Decoder<'a> {
                 }
             }
         }
+        self.depth -= 1;
         Ok(n)
     }
 
@@ -452,12 +466,14 @@ impl<'a> Decoder<'a> {
         if self.peek() != Some(b'{') {
             return Err(self.err("cannot unmarshal non-object into map"));
         }
+        self.enter()?;
         self.pos += 1;
         // Keys of this literal (`O(1)` duplicate checks; only allocated when tracking).
         let mut seen: HashSet<String> = HashSet::new();
         self.ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(());
         }
         loop {
@@ -470,10 +486,10 @@ impl<'a> Decoder<'a> {
             self.expect(b':', "expected ':' after object key")?;
             self.ws();
             if self.track && !seen.insert(key.clone()) {
-                let saved = self.path.len();
-                self.push_path_member(&key);
+                let saved = self.path.mark();
+                self.path.push_key(&key);
                 self.issue(StrictKind::Duplicate);
-                self.path.truncate(saved);
+                self.path.reset(saved);
             }
             entry(self, key)?;
             self.ws();
@@ -486,6 +502,7 @@ impl<'a> Decoder<'a> {
                 _ => return Err(self.err("expected ',' or '}' after object member")),
             }
         }
+        self.depth -= 1;
         Ok(())
     }
 

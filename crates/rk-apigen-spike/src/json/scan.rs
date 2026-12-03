@@ -172,18 +172,36 @@ fn skip_literal(b: &[u8], i: usize, lit: &[u8]) -> Result<usize, usize> {
 /// Validates one complete JSON value starting at `b[i]` (after whitespace) and returns the
 /// index just past it. Iterative: nesting lives in `stack` (one byte per level, reused).
 pub fn skip_value(b: &[u8], i: usize, stack: &mut Vec<u8>) -> Result<usize, usize> {
+    skip_value_at(b, i, stack, 0)
+}
+
+/// [`skip_value`] for a value nested inside `outer_depth` open containers of the enclosing
+/// document: the whole document's nesting is capped at [`MAX_DEPTH`], exactly like Go's
+/// scanner (`maxNestingDepth`: depth 10 000 accepted, 10 001 rejected).
+pub fn skip_value_at(
+    b: &[u8],
+    i: usize,
+    stack: &mut Vec<u8>,
+    outer_depth: usize,
+) -> Result<usize, usize> {
     let base = stack.len();
-    let r = skip_inner(b, i, stack, base);
+    let r = skip_inner(b, i, stack, base, MAX_DEPTH.saturating_sub(outer_depth));
     stack.truncate(base);
     r
 }
 
-fn skip_inner(b: &[u8], mut i: usize, stack: &mut Vec<u8>, base: usize) -> Result<usize, usize> {
+fn skip_inner(
+    b: &[u8],
+    mut i: usize,
+    stack: &mut Vec<u8>,
+    base: usize,
+    max_depth: usize,
+) -> Result<usize, usize> {
     'value: loop {
         i = skip_ws(b, i);
         i = match b.get(i) {
             Some(b'{') => {
-                if stack.len() - base >= MAX_DEPTH {
+                if stack.len() - base >= max_depth {
                     return Err(i);
                 }
                 i = skip_ws(b, i + 1);
@@ -203,7 +221,7 @@ fn skip_inner(b: &[u8], mut i: usize, stack: &mut Vec<u8>, base: usize) -> Resul
                 }
             }
             Some(b'[') => {
-                if stack.len() - base >= MAX_DEPTH {
+                if stack.len() - base >= max_depth {
                     return Err(i);
                 }
                 i = skip_ws(b, i + 1);
@@ -251,6 +269,56 @@ fn skip_inner(b: &[u8], mut i: usize, stack: &mut Vec<u8>, base: usize) -> Resul
                 }
                 _ => return Err(i),
             }
+        }
+    }
+}
+
+/// The value of the *top-level* string member `key` of the JSON object document `b`
+/// (last occurrence wins, like `json.Unmarshal` into a struct), unescaped. Only depth-1
+/// members are considered: nested objects, arrays and string contents are skipped with the
+/// validating [`skip_value`], so `{"metadata":{"labels":{"kind":"PodList"}}}` has no
+/// top-level `kind`. Returns `None` when the member is absent, not a string, or the document
+/// is not a well-formed object up to the point where scanning stops.
+pub fn top_level_string(b: &[u8], key: &str) -> Option<String> {
+    let mut stack = Vec::new();
+    let mut found = None;
+    let mut i = skip_ws(b, 0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+    if b.get(i) == Some(&b'}') {
+        return None;
+    }
+    loop {
+        if b.get(i) != Some(&b'"') {
+            return None;
+        }
+        let (end, _) = skip_string(b, i).ok()?;
+        let mut k = String::new();
+        super::de::unescape(&b[i + 1..end - 1], &mut k);
+        i = skip_ws(b, end);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(b, i + 1);
+        let start = i;
+        i = skip_value(b, i, &mut stack).ok()?;
+        if k == key {
+            found = match b[start] {
+                b'"' => {
+                    let mut v = String::new();
+                    super::de::unescape(&b[start + 1..i - 1], &mut v);
+                    Some(v)
+                }
+                _ => None,
+            };
+        }
+        i = skip_ws(b, i);
+        match b.get(i) {
+            Some(b',') => i = skip_ws(b, i + 1),
+            Some(b'}') => return found,
+            _ => return None,
         }
     }
 }
@@ -307,5 +375,59 @@ mod tests {
         }
         let deep = vec![b'['; MAX_DEPTH + 1];
         assert!(skip_value(&deep, 0, &mut st).is_err());
+    }
+
+    /// Regression (Astra 6.2 re-verification P3): the cap is on the whole document, so a
+    /// value nested `outer` levels deep may itself open only `MAX_DEPTH - outer` levels.
+    #[test]
+    fn skip_value_at_counts_enclosing_depth() {
+        let mut st = Vec::new();
+        for outer in [0, 1, 17, MAX_DEPTH - 1] {
+            let ok = format!(
+                "{}{}",
+                "[".repeat(MAX_DEPTH - outer),
+                "]".repeat(MAX_DEPTH - outer)
+            );
+            assert_eq!(
+                skip_value_at(ok.as_bytes(), 0, &mut st, outer),
+                Ok(ok.len())
+            );
+            let bad = format!("[{ok}]");
+            assert!(skip_value_at(bad.as_bytes(), 0, &mut st, outer).is_err());
+        }
+        assert!(skip_value_at(b"[]", 0, &mut st, MAX_DEPTH).is_err());
+        assert_eq!(skip_value_at(b"1", 0, &mut st, MAX_DEPTH), Ok(1));
+    }
+
+    /// Regression (Astra 6.2 re-verification P2): only depth-1 members count.
+    #[test]
+    fn top_level_string_ignores_nested_members() {
+        let get = |s: &str| top_level_string(s.as_bytes(), "kind");
+        assert_eq!(get(r#"{"kind":"PodList"}"#).as_deref(), Some("PodList"));
+        assert_eq!(
+            get("{ \"kind\" \t:\n \"PodList\" , \"items\": [] }").as_deref(),
+            Some("PodList")
+        );
+        assert_eq!(
+            get(r#"{"kind":"Pod","kind":"PodList"}"#).as_deref(),
+            Some("PodList")
+        );
+        assert_eq!(get(r#"{"kind":"PodList","kind":7}"#), None);
+        assert_eq!(
+            get(r#"{"k\u0069nd":"Pod\u004cist"}"#).as_deref(),
+            Some("PodList")
+        );
+        for nested in [
+            r#"{"metadata":{"labels":{"kind":"PodList"}},"kind":"Pod"}"#,
+            r#"{"metadata":{"labels":{"kind":"PodList"}}}"#,
+            r#"{"x":["kind","PodList",{"kind":"PodList"}]}"#,
+            r#"{"x":"\"kind\":\"PodList\""}"#,
+            r#"{"x":{"kind" : "PodList"}, "kind" : "Pod"}"#,
+            "[{\"kind\":\"PodList\"}]",
+            "",
+            "{",
+        ] {
+            assert_ne!(get(nested).as_deref(), Some("PodList"), "{nested}");
+        }
     }
 }

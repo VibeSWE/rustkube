@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,6 +19,8 @@ import (
 // float64):
 //
 //	X.out.json    the encoded wire bytes (json.Encoder output, trailing '\n' included)
+//	X.json2json.json  decode + encode of X.out.json, when it differs from X.out.json
+//	              (e.g. a float -0 is written as `-0`, which PreserveInts re-reads as int 0)
 //	X.strict.txt  fieldValidation=Strict findings, one per line (omitted when none): the
 //	              JSON serializer's strict path for unstructured objects is
 //	              sigs.k8s.io/json UnmarshalStrict into map[string]interface{}
@@ -29,7 +32,7 @@ func genUnstructured(dir string) error {
 	}
 	for _, in := range ins {
 		base := strings.TrimSuffix(in, ".in.json")
-		for _, ext := range []string{".out.json", ".strict.txt", ".error.txt"} {
+		for _, ext := range []string{".out.json", ".json2json.json", ".strict.txt", ".error.txt"} {
 			_ = os.Remove(base + ext)
 		}
 		data, err := os.ReadFile(in)
@@ -49,6 +52,19 @@ func genUnstructured(dir string) error {
 		}
 		if err := os.WriteFile(base+".out.json", out, 0o644); err != nil {
 			return err
+		}
+		again, _, err := unstructured.UnstructuredJSONScheme.Decode(out, nil, nil)
+		if err != nil {
+			return fmt.Errorf("%s: re-decode: %w", in, err)
+		}
+		out2, err := runtime.Encode(unstructured.UnstructuredJSONScheme, again)
+		if err != nil {
+			return fmt.Errorf("%s: re-encode: %w", in, err)
+		}
+		if !bytes.Equal(out2, out) {
+			if err := os.WriteFile(base+".json2json.json", out2, 0o644); err != nil {
+				return err
+			}
 		}
 		var m map[string]interface{}
 		strictErrs, err := sjson.UnmarshalStrict(data, &m)

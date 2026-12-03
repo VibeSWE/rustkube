@@ -1,0 +1,8 @@
+unknown field ""
+unknown field "q\"k"
+unknown field "\x01\t\x7f\u0085\u00a0\u2028\u200b\ufeffé😀\ue000\\\"\n"
+unknown field "́"
+duplicate field "metadata.labels.a\"b"
+duplicate field "metadata.labels.\t"
+unknown field "metadata.\u00a0"
+unknown field "spec.containers[0].\\"

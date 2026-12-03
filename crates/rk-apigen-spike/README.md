@@ -68,7 +68,7 @@ To add a case, drop `name.in.json` or `name.in.pb` into `testdata/cases/` and ru
 
 Each output file is written only when it differs from the one it would default to. `oracle/fixtures.go` documents the layout. JSON outputs are the exact wire bytes, so they end with the `\n` that upstream's `json.Encoder` writes.
 
-`testdata/preserve/` holds `x-kubernetes-preserve-unknown-fields` documents. `oracle unstructured` writes `.out.json` (the `UnstructuredJSONScheme` round trip), `.strict.txt` (`sigs.k8s.io/json` `UnmarshalStrict` findings) and `.error.txt` (upstream rejects the document).
+`testdata/preserve/` holds `x-kubernetes-preserve-unknown-fields` documents. `oracle unstructured` writes `.out.json` (the `UnstructuredJSONScheme` round trip), `.strict.txt` (`sigs.k8s.io/json` `UnmarshalStrict` findings), `.error.txt` (upstream rejects the document) and, when upstream's own second pass differs from `.out.json`, `.json2json.json` (a float `-0` is re-read as the integer `0`).
 
 ## Live captures
 

@@ -1,0 +1,1 @@
+{"metadata":{"name":"p","labels":{"kind":"PodList","app":"web"}},"spec":{"containers":[{"name":"c","image":"nginx"}]},"kind":"Pod","apiVersion":"v1"}

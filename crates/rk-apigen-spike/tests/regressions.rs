@@ -246,3 +246,90 @@ fn comma_fractional_seconds_are_accepted() {
     let (pod, _) = warn(r#"{"metadata":{"creationTimestamp":"2024-01-01T00:00:00,5Z"}}"#);
     assert!(pod_json(&pod).contains("\"creationTimestamp\":\"2024-01-01T00:00:00Z\""));
 }
+
+// ---- Astra 6.2 re-verification polish ----------------------------------------------------
+
+fn requests_memory(input: &str) -> Result<String, DecodeError> {
+    let mut pod = Pod::default();
+    json::decode_object(input.as_bytes(), &mut pod, FieldValidation::Strict)?;
+    let c = &pod.spec.containers.as_ref().expect("containers")[0];
+    Ok(c.resources.requests["memory"].as_str().to_owned())
+}
+
+fn memory_pod(q: &str) -> String {
+    format!(
+        r#"{{"kind":"Pod","apiVersion":"v1","spec":{{"containers":[{{"name":"c","image":"i","resources":{{"requests":{{"memory":"{q}"}}}}}}]}}}}"#
+    )
+}
+
+/// P1 (`testdata/cases/bad-quantity-no-digits-*`, `quantity-no-digits`): a quantity whose
+/// numeric part has no digit is rejected exactly where upstream's `inf.Dec` slow path runs
+/// (`"Ei"`, `"+Pi"`, `".Ei"`, `"e-20"`), with upstream's message; the int64 fast path reads
+/// the implied `"0"` (`"m"`, `"Ki"`, `"+Ki"`, `"-m"`, `".Ki"`, `"+"`, `"-"`), like Go.
+#[test]
+fn quantity_without_digits_matches_upstream() {
+    for bad in ["Ei", "+Ei", "-Ei", ".Ei", "Pi", "e-20"] {
+        match requests_memory(&memory_pod(bad)) {
+            Err(DecodeError::Json(e)) => {
+                assert_eq!(
+                    e.what, "unable to parse numeric part of quantity",
+                    "{bad:?}"
+                );
+            }
+            r => panic!("{bad:?}: upstream rejects it, got {r:?}"),
+        }
+        assert_eq!(Quantity::parse(bad), Err(QuantityError::Numeric), "{bad:?}");
+    }
+    for zero in ["m", "Ki", "+Ki", "-m", ".Ki", "+", "-"] {
+        assert_eq!(
+            requests_memory(&memory_pod(zero)).as_deref(),
+            Ok("0"),
+            "{zero:?}"
+        );
+    }
+}
+
+/// P2 (`testdata/cases/strict-quoted-keys`): finding paths keep empty-key segments and are
+/// quoted with Go's `strconv.Quote`, exactly as `sigs.k8s.io/json` prints them.
+#[test]
+fn strict_findings_quote_paths_like_go() {
+    let (_, issues) = warn(
+        r#"{"":1,"q\"k":1,"\u0001\t\u2028\\":1,"metadata":{"labels":{"a\"b":"1","a\"b":"2"}},"spec":{"containers":[{"name":"c","\u00a0":1}]}}"#,
+    );
+    assert_eq!(
+        issues,
+        [
+            r#"unknown field """#,
+            r#"unknown field "q\"k""#,
+            r#"unknown field "\x01\t\u2028\\""#,
+            r#"duplicate field "metadata.labels.a\"b""#,
+            r#"unknown field "spec.containers[0].\u00a0""#,
+        ]
+    );
+}
+
+/// P3 (`testdata/cases/depth-10000*`, `bad-depth-10001*`, `testdata/preserve/depth-*`): the
+/// whole document is capped at Go's 10 000 nesting levels, counting the schema levels
+/// around an unknown (skipped) subtree: depth 10 000 decodes, 10 001 is rejected.
+#[test]
+fn document_depth_cap_is_exactly_10000() {
+    // root { spec { containers [ { -> 4 levels open around "x".
+    let pod = |total: usize| {
+        let n = total - 4;
+        format!(
+            r#"{{"spec":{{"containers":[{{"name":"c","x":{}{}}}]}}}}"#,
+            "[".repeat(n),
+            "]".repeat(n)
+        )
+    };
+    let (_, issues) = warn(&pod(10_000));
+    assert_eq!(issues, ["unknown field \"spec.containers[0].x\""]);
+    assert!(
+        json::decode_object(
+            pod(10_001).as_bytes(),
+            &mut Pod::default(),
+            FieldValidation::Ignore
+        )
+        .is_err()
+    );
+}

@@ -532,7 +532,13 @@ pub(crate) fn parse(s: &[u8]) -> Result<Parsed, QuantityError> {
         }
     }
 
-    // Slow path (`inf.Dec`).
+    // Slow path (`inf.Dec`). `inf.Dec.SetString(value)` fails ("no digits read") when the
+    // numeric part has no digit at all: `"Ei"`, `"+Pi"`, `".Ei"`, `"e-20"`. (The fast path
+    // above already accepted digit-less inputs it can handle, e.g. `"m"`, `"Ki"`, `"-"` and
+    // `"+"`, as zero: `strconv.ParseInt("0")` succeeds there, exactly like upstream.)
+    if !p.value.iter().any(u8::is_ascii_digit) {
+        return Err(QuantityError::Numeric);
+    }
     let mut d = BigDec::parse(p.value);
     if d.is_zero() {
         // Upstream skips rounding for zero, and `String()` of any zero is "0".
@@ -638,6 +644,25 @@ mod tests {
         }
         assert_eq!(canon("1kM"), Err(QuantityError::Suffix));
         assert_eq!(canon("1 "), Err(QuantityError::FormatWrong));
+    }
+
+    /// Regression (Astra 6.2 re-verification P1, `testdata/cases/bad-quantity-no-digits-*`
+    /// and `quantity-no-digits`): a numeric part without any digit used to be read as zero
+    /// on the `inf.Dec` slow path. Upstream's `SetString` fails there, but the int64 fast
+    /// path happily parses the implied `"0"`, so which inputs fail depends on the suffix.
+    /// Every expectation below was checked against `resource.ParseQuantity` v0.37.3.
+    #[test]
+    fn missing_numeric_part_matches_upstream() {
+        for bad in [
+            "Ei", "+Ei", "-Ei", ".Ei", "+.Ei", "Pi", "+Pi", "e-20", "E-10",
+        ] {
+            assert_eq!(canon(bad), Err(QuantityError::Numeric), "{bad:?}");
+        }
+        for zero in [
+            "m", "Ki", "+Ki", "-m", ".Ki", "+", "-", ".", "-.", "Ti", "e5", "E", "n", "u", "0Ei",
+        ] {
+            assert_eq!(canon(zero).as_deref(), Ok("0"), "{zero:?}");
+        }
     }
 
     #[test]

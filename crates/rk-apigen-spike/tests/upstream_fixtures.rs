@@ -26,32 +26,15 @@ fn new_object(kind: &str) -> Box<dyn Object> {
     }
 }
 
-/// True when `input` has a `"kind"` member whose value is `"PodList"`, with any JSON
-/// whitespace around the colon (`"kind" : "PodList"`). An apiserver knows the kind from the
-/// request path; the fixtures only need to tell Pods from PodLists.
+/// The kind to decode `input` as: `PodList` when the document's *top-level* `kind` member is
+/// `"PodList"`, else `Pod`. An apiserver knows the kind from the request path; the fixtures
+/// only need to tell Pods from PodLists. Nested members (labels, annotations, unknown
+/// subtrees, string contents) never count.
 fn json_kind(input: &[u8]) -> &'static str {
-    let ws = |b: &[u8], mut i: usize| {
-        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        }
-        i
-    };
-    let needle = b"\"kind\"";
-    let mut from = 0;
-    while let Some(off) = input[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-    {
-        let mut i = ws(input, from + off + needle.len());
-        if input.get(i) == Some(&b':') {
-            i = ws(input, i + 1);
-            if input[i..].starts_with(b"\"PodList\"") {
-                return "PodList";
-            }
-        }
-        from += off + 1;
+    match json::scan::top_level_string(input, "kind").as_deref() {
+        Some("PodList") => "PodList",
+        _ => "Pod",
     }
-    "Pod"
 }
 
 #[test]
@@ -66,6 +49,32 @@ fn json_kind_tolerates_whitespace() {
         json_kind(br#"{"metadata":{"name":"kind"},"kind":"Pod"}"#),
         "Pod"
     );
+}
+
+/// Regression (Astra 6.2 re-verification P2, `testdata/cases/label-kind-podlist`): a Pod
+/// carrying `metadata.labels["kind"] = "PodList"` used to be routed to the PodList decoder
+/// by the substring scan. Only top-level members count now; the Pod keeps its labels and
+/// spec.
+#[test]
+fn json_kind_ignores_nested_kind_members() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cases/label-kind-podlist");
+    let input = read(&case.with_extension("in.json")).expect("fixture");
+    let want = read(&case.with_extension("out.json")).expect("oracle output");
+    assert_eq!(json_kind(&input), "Pod");
+    // Also when the nested member is the only `kind` in the document.
+    assert_eq!(
+        json_kind(br#"{"metadata":{"labels":{"kind" : "PodList"}}}"#),
+        "Pod"
+    );
+    let (obj, warnings) = decode_json(&input, FieldValidation::Strict).expect("decodes as Pod");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let got = to_json(obj.as_ref()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&want)
+    );
+    let text = String::from_utf8(got).unwrap();
+    assert!(text.starts_with(r#"{"kind":"Pod","apiVersion":"v1","metadata":{"name":"p","labels":{"app":"web","kind":"PodList"}},"spec":{"containers":[{"name":"c","image":"nginx""#), "{text}");
 }
 
 fn pb_kind(input: &[u8]) -> String {

@@ -8,7 +8,9 @@
 //! * `X.strict.txt`: `fieldValidation=Strict` findings, i.e. `sigs.k8s.io/json`
 //!   `UnmarshalStrict` into `map[string]interface{}` (what the JSON serializer does for
 //!   unstructured objects), one per line;
-//! * `X.error.txt`: upstream rejects the document.
+//! * `X.error.txt`: upstream rejects the document;
+//! * `X.json2json.json`: upstream's decode + encode of `X.out.json` when it differs from
+//!   `X.out.json` (a float `-0` comes back as the integer `0`).
 //!
 //! No core/v1 type sets the flag, so the message here is hand-written exactly like
 //! `generated.rs` would emit it: offset-indexed tables plus accessor `match`es, with an
@@ -141,10 +143,14 @@ fn preserved_unknown_fields_match_upstream_unstructured() {
                 r => panic!("{name}: Strict must reject, got {r:?}"),
             }
         }
+        // Upstream's own second pass (`X.json2json.json`, written only when it differs:
+        // a float `-0` is re-read by PreserveInts as the integer 0).
+        let want_again = std::fs::read(format!("{base}.json2json.json")).unwrap_or(want.clone());
         let (_, again, _) = roundtrip(&want).expect("re-decode upstream output");
         assert_eq!(
-            again, want,
-            "{name}: re-encoding upstream output must be idempotent"
+            String::from_utf8_lossy(&again),
+            String::from_utf8_lossy(&want_again),
+            "{name}: re-encoding upstream output must match upstream's second pass"
         );
     }
     assert!(n >= 6, "expected >= 6 preserve cases, found {n}");
