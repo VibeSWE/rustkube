@@ -44,7 +44,7 @@
   title: Re-runnable K3s/RustKube measurement harness
   phase: 0
   track: '10'
-  status: in-progress
+  status: done
   depends_on: []
   soft_after: []
   deliverable: One script set capturing PSS/RSS per process, per-pod shim RAM, API and etcd p50/p95, alloc churn, PLEG RPC rate and idle CPU into
@@ -59,7 +59,10 @@
   - fable
   - neon
   notes: Built once here so the Phase 3 comparison is apples-to-apples instead of re-deriving the overview.md numbers.
-  owner: neon-4 (wave-1)
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit df159d7 (tools/baseline-harness + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: python3 -m unittest -v tools/baseline-harness/test_measure.py 27/27 pass (incl. HA merge coverage, legacy provenance, complete cgroup v2 & eBPF memlock accounting, local-node shim denominator, URL query credential redaction, continuous perf coverage, CoreDNS/aux_system isolation)'
 - id: k3s-baseline-captured
   kind: milestone
   title: K3s baseline captured and backup in place
@@ -391,7 +394,7 @@
   title: Re-runnable golden-transcript recorder against pinned kube-apiserver
   phase: 1
   track: test
-  status: in-progress
+  status: done
   depends_on:
   - rk-dst
   soft_after:
@@ -410,7 +413,10 @@
   notes: 'Two fixtures were recorded by hand on 2026-12-03 (commit b4268f4) and caught a real quirk: a failed DELETE precondition returns the
     singular Kind in Status.details.kind. That recorder script was not saved, so this node rebuilds it; the recording setup is described in dst-and-property-testing.md
     §7.2.'
-  owner: neon-4 (wave-1)
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 0039f6c (scripts/record-golden.{py,sh}, 7 v1.37.3 fixtures, rk-dst oracle + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: cargo test --locked -p rk-dst 52/52 pass (22 unit + 25 compat_golden_oracle incl. all 7 v1.37.3 fixtures, PDB eviction budget consumption, Binding name check, caller timestamp preservation + 5 DST suites), py_compile + bash -n OK, clippy --locked -D warnings clean, dep-lint OK'
 - id: rk-metrics
   kind: crate
   title: Zero-dep atomic counters and histograms
