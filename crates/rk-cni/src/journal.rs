@@ -133,8 +133,11 @@ impl JournalEntry {
         }
     }
 
-    /// Reconstruct an effective [`Attachment`] preferring journaled `netns`, `pod_args`,
-    /// and `runtime_config`, falling back to caller fields only when absent in the journal.
+    /// Reconstruct an effective [`Attachment`] from a journaled record for `CHECK` or `DEL`.
+    ///
+    /// Replays the recorded `pod_args` and `runtime_config` verbatim (even when empty,
+    /// so caller-supplied fields absent during `ADD` are never injected on restart),
+    /// falling back to `caller.netns` only when the journaled `netns` path is empty.
     pub fn merge_with_caller(&self, caller: &Attachment) -> Attachment {
         let netns = if !self.netns.as_os_str().is_empty() {
             self.netns.clone()
@@ -145,10 +148,8 @@ impl JournalEntry {
             container_id: self.container_id.clone(),
             netns,
             ifname: self.ifname.clone(),
-            pod_args: self.pod_args.merge_with_fallback(&caller.pod_args),
-            runtime_config: self
-                .runtime_config
-                .merge_with_fallback(&caller.runtime_config),
+            pod_args: self.pod_args.clone(),
+            runtime_config: self.runtime_config.clone(),
         }
     }
 }
@@ -722,5 +723,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_with_caller_preserves_recorded_empty_pod_args_and_runtime_config() {
+        let cfg = NetworkConfigList::from_json_str(
+            r#"{"cniVersion":"1.1.0","name":"podnet","plugins":[{"type":"loopback"}]}"#,
+            true,
+        )
+        .unwrap();
+        let add_att = Attachment::new("cid-empty", "/run/netns/sb-empty");
+        let entry = JournalEntry::new_pending(&cfg, &add_att);
+
+        let mut caller = Attachment::new("cid-empty", "/run/netns/sb-caller");
+        caller.pod_args.pod_namespace = "injected-ns".to_string();
+        caller.pod_args.pod_name = "injected-pod".to_string();
+        caller
+            .pod_args
+            .extra
+            .insert("EXTRA_KEY".to_string(), "extra-val".to_string());
+        caller.runtime_config.mac = Some("02:aa:bb:cc:dd:ee".to_string());
+
+        let merged = entry.merge_with_caller(&caller);
+        assert_eq!(merged.netns, PathBuf::from("/run/netns/sb-empty"));
+        assert_eq!(merged.pod_args, PodArgs::default());
+        assert_eq!(merged.runtime_config, RuntimeConfigInput::default());
+
+        // Only empty journaled netns falls back to caller.netns; pod_args/runtime_config stay verbatim.
+        let mut no_ns_entry = entry;
+        no_ns_entry.netns = PathBuf::new();
+        let merged_no_ns = no_ns_entry.merge_with_caller(&caller);
+        assert_eq!(merged_no_ns.netns, PathBuf::from("/run/netns/sb-caller"));
+        assert_eq!(merged_no_ns.pod_args, PodArgs::default());
+        assert_eq!(merged_no_ns.runtime_config, RuntimeConfigInput::default());
     }
 }

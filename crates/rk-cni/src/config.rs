@@ -132,43 +132,59 @@ impl NetworkConfigList {
             }
         }
 
-        let cni_version = if let Some(ver_str) = explicit_version {
-            let parsed_ver: CniVersion = ver_str.parse()?;
-            if !parsed_ver.is_cni_1x() {
-                return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-                    required: "1.0.0 or 1.1.0".to_string(),
-                    found: ver_str,
-                }));
+        // Evaluate the union of `cniVersion` and `cniVersions` per the CNI spec so
+        // backwards-compatible configs like `cniVersion: "0.4.0"` + `cniVersions: ["1.1.0"]`
+        // select the highest supported CNI 1.x version instead of being rejected.
+        let mut offered_versions = Vec::new();
+        if let Some(ver_str) = explicit_version {
+            // Validate semver syntax.
+            let _: CniVersion = ver_str.parse()?;
+            offered_versions.push(ver_str);
+        }
+        for v in &cni_versions {
+            if !offered_versions.iter().any(|existing| existing == v) {
+                offered_versions.push(v.clone());
             }
-            ver_str
-        } else if !cni_versions.is_empty() {
-            // Select the highest CNI 1.x version offered in `cniVersions`.
-            let mut best: Option<(CniVersion, String)> = None;
-            for v_str in &cni_versions {
-                let parsed: CniVersion = v_str.parse()?;
-                if parsed.is_cni_1x() {
-                    let replace = match &best {
-                        Some((cur, _)) => parsed > *cur,
-                        None => true,
-                    };
-                    if replace {
-                        best = Some((parsed, v_str.clone()));
-                    }
-                }
-            }
-            match best {
-                Some((_, s)) => s,
-                None => {
-                    return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-                        required: "1.0.0 or 1.1.0".to_string(),
-                        found: cni_versions.join(", "),
-                    }));
-                }
-            }
-        } else {
+        }
+
+        if offered_versions.is_empty() {
             return Err(CniError::invalid_config(
                 "CNI config missing 'cniVersion' or 'cniVersions'",
             ));
+        }
+
+        // When `cniVersions` was supplied alongside `cniVersion`, retain the full
+        // union in `cni_versions` so negotiation can still pick `cniVersion` if a
+        // plugin only supports it.
+        if !cni_versions.is_empty() {
+            for v in &offered_versions {
+                if !cni_versions.iter().any(|existing| existing == v) {
+                    cni_versions.push(v.clone());
+                }
+            }
+        }
+
+        let mut best: Option<(CniVersion, String)> = None;
+        for v_str in &offered_versions {
+            let parsed: CniVersion = v_str.parse()?;
+            if parsed.is_cni_1x() {
+                let replace = match &best {
+                    Some((cur, _)) => parsed > *cur,
+                    None => true,
+                };
+                if replace {
+                    best = Some((parsed, v_str.clone()));
+                }
+            }
+        }
+        let cni_version = match best {
+            Some((_, s)) => s,
+            None => {
+                return Err(CniError::new(CniErrorKind::UnsupportedVersion {
+                    required: "1.0.0 or 1.1.0".to_string(),
+                    found: offered_versions.join(", "),
+                }));
+            }
         };
 
         let name = obj
@@ -234,26 +250,24 @@ impl NetworkConfigList {
         })
     }
 
-    /// Return all supported CNI 1.x candidate versions for plugin negotiation,
-    /// sorted from highest to lowest.
+    /// Return all supported CNI 1.x candidate versions from the union of
+    /// `cniVersion` and `cniVersions`, sorted from highest to lowest.
     pub fn candidate_versions(&self) -> Result<Vec<CniVersion>, CniError> {
         let mut versions = Vec::new();
-        if self.cni_versions.is_empty() {
-            versions.push(self.parsed_version()?);
-        } else {
-            for v in &self.cni_versions {
-                let parsed: CniVersion = v.parse()?;
-                if parsed.is_cni_1x() && !versions.contains(&parsed) {
-                    versions.push(parsed);
-                }
+        for v in &self.cni_versions {
+            let parsed: CniVersion = v.parse()?;
+            if parsed.is_cni_1x() && !versions.contains(&parsed) {
+                versions.push(parsed);
             }
+        }
+        if !self.cni_version.trim().is_empty() {
             let primary = self.parsed_version()?;
             if primary.is_cni_1x() && !versions.contains(&primary) {
                 versions.push(primary);
             }
-            // Highest version first for negotiation.
-            versions.sort_by(|a, b| b.cmp(a));
         }
+        // Highest version first for negotiation.
+        versions.sort_by(|a, b| b.cmp(a));
         Ok(versions)
     }
 
@@ -546,5 +560,52 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["cniVersion"], "1.1.0");
         assert!(parsed.get("cniVersions").is_none());
+    }
+
+    #[test]
+    fn accepts_combined_cni_version_0_4_with_cni_versions_1_1_union() {
+        let raw = r#"{
+            "cniVersion": "0.4.0",
+            "cniVersions": ["1.1.0"],
+            "name": "compat-net",
+            "plugins": [{ "type": "loopback" }]
+        }"#;
+        let list = NetworkConfigList::from_json_str(raw, true).unwrap();
+        assert_eq!(list.cni_version, "1.1.0");
+        assert_eq!(list.candidate_versions().unwrap(), vec![CniVersion::V1_1_0]);
+
+        let bytes = list
+            .build_plugin_stdin(&list.plugins[0], None, None, None)
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["cniVersion"], "1.1.0");
+        assert!(parsed.get("cniVersions").is_none());
+
+        // Combined cniVersion 1.0.0 + cniVersions [0.4.0, 1.1.0] selects 1.1.0 and retains 1.0.0.
+        let both = r#"{
+            "cniVersion": "1.0.0",
+            "cniVersions": ["0.4.0", "1.1.0"],
+            "name": "union-net",
+            "plugins": [{ "type": "loopback" }]
+        }"#;
+        let both_list = NetworkConfigList::from_json_str(both, true).unwrap();
+        assert_eq!(both_list.cni_version, "1.1.0");
+        assert_eq!(
+            both_list.candidate_versions().unwrap(),
+            vec![CniVersion::V1_1_0, CniVersion::V1_0_0]
+        );
+
+        // Union with no 1.x version is still rejected.
+        let unsupported = r#"{
+            "cniVersion": "0.4.0",
+            "cniVersions": ["0.3.1"],
+            "name": "old-net",
+            "plugins": [{ "type": "loopback" }]
+        }"#;
+        let err = NetworkConfigList::from_json_str(unsupported, true).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            CniErrorKind::UnsupportedVersion { .. }
+        ));
     }
 }

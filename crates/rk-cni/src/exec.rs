@@ -323,6 +323,9 @@ impl PluginExecutor {
             Ok(buf) => buf,
             Err(_) => {
                 kill_process_group_raw(child_pid);
+                let drain_grace = Duration::from_millis(50);
+                let _ = stdout_rx.recv_timeout(drain_grace);
+                let _ = stderr_rx.recv_timeout(drain_grace);
                 return Err(CniError::new(CniErrorKind::PluginTimeout {
                     plugin: plugin_type.to_string(),
                     command: env.command.as_str().to_string(),
@@ -334,7 +337,18 @@ impl PluginExecutor {
         let stderr_wait = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(50));
-        let stderr_bytes = stderr_rx.recv_timeout(stderr_wait).unwrap_or_default();
+        let stderr_bytes = match stderr_rx.recv_timeout(stderr_wait) {
+            Ok(buf) => buf,
+            Err(_) => {
+                kill_process_group_raw(child_pid);
+                let _ = stderr_rx.recv_timeout(Duration::from_millis(50));
+                return Err(CniError::new(CniErrorKind::PluginTimeout {
+                    plugin: plugin_type.to_string(),
+                    command: env.command.as_str().to_string(),
+                    timeout_ms: self.timeout.as_millis() as u64,
+                }));
+            }
+        };
         let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
         if !status.success() {
@@ -524,6 +538,64 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "timeout must not hang on >64KiB stdin or inherited pipes (took {elapsed:?})"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaked_descendant_holding_stderr_open_after_exit_returns_timeout_and_kills_pgroup() {
+        let dir = temp_bin_dir("stderr-timeout");
+        let pid_file = dir.join("descendant.pid");
+        // Plugin writes valid JSON to stdout and exits 0 immediately, while spawning
+        // a background descendant that closes stdin/stdout but keeps stderr open.
+        write_script(
+            &dir.join("leak-stderr-plugin"),
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 printf '{{\"cniVersion\":\"1.1.0\"}}'\n\
+                 sleep 30 </dev/null >/dev/null &\n\
+                 printf '%s' \"$!\" > \"{}\"\n\
+                 exit 0\n",
+                pid_file.display()
+            ),
+        );
+
+        let exec = PluginExecutor::new(vec![dir.clone()], Duration::from_millis(200));
+        let env = ExecEnv::for_command(CniCommand::Add);
+
+        let start = Instant::now();
+        let err = exec.exec("leak-stderr-plugin", &env, b"{}").unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(err.kind(), CniErrorKind::PluginTimeout { .. }),
+            "expected PluginTimeout when leaked descendant holds stderr open, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stderr drain timeout must not hang (took {elapsed:?})"
+        );
+
+        // Verify the leaked descendant process group was killed.
+        if let Ok(pid_str) = fs::read_to_string(&pid_file) {
+            if let Ok(raw_pid) = pid_str.trim().parse::<i32>() {
+                if let Some(pid) = rustix::process::Pid::from_raw(raw_pid) {
+                    // Wait briefly for kernel process teardown after SIGKILL.
+                    let mut alive = true;
+                    for _ in 0..20 {
+                        if rustix::process::test_kill_process(pid).is_err() {
+                            alive = false;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(
+                        !alive,
+                        "leaked descendant pid {raw_pid} holding stderr must be killed on timeout"
+                    );
+                }
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

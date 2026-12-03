@@ -1535,3 +1535,508 @@ exit 0
     );
     assert!(rt.journal().list_pending().unwrap().is_empty());
 }
+
+#[test]
+fn retrying_add_resolves_existing_pending_intent_with_different_ipam_dir_zero_leaks() {
+    let ws = TempWorkspace::new("retry-pending-ipam-change");
+    let ipam_dir_1 = ws.subdir("ipam-old");
+    let ipam_dir_2 = ws.subdir("ipam-new");
+    let empty_sysfs = ws.subdir("sysfs");
+    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs);
+
+    let cfg_old = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.1.0",
+                "name": "rk-pending-retry",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.6.0/24",
+                                    "rangeStart": "10.246.6.10",
+                                    "rangeEnd": "10.246.6.10",
+                                    "gateway": "10.246.6.1"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ipam = ipam_dir_1.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let cfg_new = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.1.0",
+                "name": "rk-pending-retry",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.7.0/24",
+                                    "rangeStart": "10.246.7.10",
+                                    "rangeEnd": "10.246.7.10",
+                                    "gateway": "10.246.7.1"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ipam = ipam_dir_2.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let ns = rt.netns().create("rk-pending-retry-sb").unwrap();
+    let cid = derive_sandbox_container_id("pod-pending-retry", 0);
+    let att = Attachment::new(&cid, &ns.path).with_ifname("eth0");
+
+    // 1. Interrupted ADD allocates 10.246.6.10 in ipam_dir_1 and leaves `.rkcni.pending`.
+    let crash_err = rt
+        .add_with_failpoint(&cfg_old, &att, FailPoint::AfterAddBeforeCommit)
+        .unwrap_err();
+    assert!(matches!(
+        crash_err.kind(),
+        CniErrorKind::SimulatedCrash {
+            point: "AfterAddBeforeCommit"
+        }
+    ));
+    let old_ip_file = ipam_dir_1.join("rk-pending-retry").join("10.246.6.10");
+    assert!(
+        old_ip_file.exists(),
+        "interrupted ADD must have allocated original IP in ipam_dir_1"
+    );
+    assert!(
+        rt.journal()
+            .load_pending("rk-pending-retry", &cid, "eth0")
+            .unwrap()
+            .is_some()
+    );
+
+    // 2. Retry ADD directly with a different IPAM dataDir (without calling recover_pending):
+    //    must reverse-DEL the saved pending intent first so ipam_dir_1's lease is NOT leaked!
+    let res = rt
+        .add(&cfg_new, &att)
+        .expect("retried ADD with new IPAM dir must resolve pending intent and succeed");
+    assert_eq!(
+        res.pod_ips("eth0", false),
+        vec!["10.246.7.10".parse::<IpAddr>().unwrap()]
+    );
+    assert!(
+        !old_ip_file.exists(),
+        "original host-local lease in ipam_dir_1 must be reclaimed before writing new pending intent"
+    );
+    let new_ip_file = ipam_dir_2.join("rk-pending-retry").join("10.246.7.10");
+    assert!(
+        new_ip_file.exists(),
+        "new host-local lease in ipam_dir_2 must be allocated"
+    );
+    assert!(
+        rt.journal()
+            .load_pending("rk-pending-retry", &cid, "eth0")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        rt.journal()
+            .load_committed("rk-pending-retry", &cid, "eth0")
+            .unwrap()
+            .is_some()
+    );
+
+    rt.del(&cfg_new, &att).unwrap();
+    assert!(!new_ip_file.exists());
+    rt.netns().delete(&ns.path).unwrap();
+}
+
+#[test]
+fn gc_reclaims_stale_committed_lease_even_when_current_config_has_missing_plugin() {
+    let ws = TempWorkspace::new("gc-missing-plugin");
+    let ipam_dir = ws.subdir("ipam");
+    let empty_sysfs = ws.subdir("sysfs");
+    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs);
+
+    let cfg_old = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.1.0",
+                "name": "rk-gc-missing",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.8.0/24",
+                                    "rangeStart": "10.246.8.10",
+                                    "rangeEnd": "10.246.8.10",
+                                    "gateway": "10.246.8.1"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ipam = ipam_dir.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let ns = rt.netns().create("rk-gc-missing-sb").unwrap();
+    let cid = derive_sandbox_container_id("pod-gc-missing", 0);
+    let att = Attachment::new(&cid, &ns.path).with_ifname("eth0");
+
+    rt.add(&cfg_old, &att).expect("initial ADD must succeed");
+    let ip_file = ipam_dir.join("rk-gc-missing").join("10.246.8.10");
+    assert!(ip_file.exists());
+
+    // Delete netns without DEL to simulate a vanished sandbox.
+    rt.netns().delete(&ns.path).unwrap();
+
+    // Current network config adds a plugin binary that does not exist on disk.
+    let cfg_with_missing = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.1.0",
+                "name": "rk-gc-missing",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.8.0/24",
+                                    "rangeStart": "10.246.8.10",
+                                    "rangeEnd": "10.246.8.10",
+                                    "gateway": "10.246.8.1"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }},
+                    {{ "type": "newly-added-missing-plugin" }}
+                ]
+            }}"#,
+            ipam = ipam_dir.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let err = rt.gc(&cfg_with_missing, &[]).unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            CniErrorKind::PluginNotFound { plugin, .. } if plugin == "newly-added-missing-plugin"
+        ),
+        "GC should report missing plugin in current config, got: {err}"
+    );
+    assert!(
+        !ip_file.exists(),
+        "stale committed attachment IPAM lease MUST be reclaimed BEFORE version-negotiating current config"
+    );
+    assert!(
+        rt.journal()
+            .load_committed("rk-gc-missing", &cid, "eth0")
+            .unwrap()
+            .is_none(),
+        "stale committed journal entry must be removed after reverse DEL succeeds"
+    );
+    assert!(
+        rt.journal()
+            .load_deleting("rk-gc-missing", &cid, "eth0")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn restart_check_and_del_preserve_recorded_empty_pod_args_and_runtime_config() {
+    let ws = TempWorkspace::new("preserve-empty-journal");
+    let bin_dir = ws.subdir("bin");
+    let check_stdin_log = ws.root.join("check-stdin.json");
+    let check_env_log = ws.root.join("check-env.log");
+    let del_stdin_log = ws.root.join("del-stdin.json");
+    let del_env_log = ws.root.join("del-env.log");
+
+    write_executable(
+        &bin_dir.join("strict-replay-plugin"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}}'
+  exit 0
+fi
+STDIN="$(cat)"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"1.1.0","interfaces":[{{"name":"eth0","sandbox":"'"$CNI_NETNS"'"}}],"ips":[{{"address":"10.246.9.2/24","interface":0}}]}}'
+  exit 0
+fi
+if [ "$CNI_COMMAND" = "CHECK" ]; then
+  printf '%s' "$STDIN" > "{check_stdin}"
+  printf '%s' "$CNI_ARGS" > "{check_env}"
+  exit 0
+fi
+if [ "$CNI_COMMAND" = "DEL" ]; then
+  printf '%s' "$STDIN" > "{del_stdin}"
+  printf '%s' "$CNI_ARGS" > "{del_env}"
+  exit 0
+fi
+exit 0
+"#,
+            check_stdin = check_stdin_log.display(),
+            check_env = check_env_log.display(),
+            del_stdin = del_stdin_log.display(),
+            del_env = del_env_log.display()
+        ),
+    );
+
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+
+    let cfg = NetworkConfigList::from_json_str(
+        r#"{
+            "cniVersion": "1.1.0",
+            "name": "rk-empty-replay",
+            "plugins": [
+                {
+                    "type": "strict-replay-plugin",
+                    "capabilities": { "mac": true, "portMappings": true }
+                }
+            ]
+        }"#,
+        true,
+    )
+    .unwrap();
+
+    let netns_file = ws.root.join("pinned-empty-ns");
+    fs::write(&netns_file, b"").unwrap();
+    let cid = derive_sandbox_container_id("pod-empty-replay", 0);
+
+    // ADD with empty pod_args and empty runtime_config!
+    let add_att = Attachment::new(&cid, &netns_file).with_ifname("eth0");
+    rt.add(&cfg, &add_att).expect("ADD must succeed");
+
+    // Simulate restart where caller passes extra MAC / pod_args that were NOT present at ADD.
+    let restarted = CniRuntime::new(rt.config().clone());
+    let mut caller_with_extras = Attachment::new(&cid, &netns_file)
+        .with_ifname("eth0")
+        .with_pod_args(PodArgs {
+            pod_namespace: "unexpected-ns".to_string(),
+            pod_name: "unexpected-pod".to_string(),
+            ..Default::default()
+        })
+        .with_runtime_config(RuntimeConfigInput {
+            mac: Some("02:de:ad:be:ef:01".to_string()),
+            port_mappings: vec![PortMapping {
+                host_port: 19999,
+                container_port: 80,
+                protocol: "tcp".to_string(),
+                host_ip: String::new(),
+            }],
+            ..Default::default()
+        });
+    caller_with_extras
+        .pod_args
+        .extra
+        .insert("EXTRA".to_string(), "should-not-inject".to_string());
+
+    // 1. CHECK must replay the recorded EMPTY pod_args and runtime_config verbatim!
+    restarted
+        .check(&cfg, &caller_with_extras)
+        .expect("CHECK must succeed");
+    let check_stdin: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&check_stdin_log).unwrap()).unwrap();
+    assert!(
+        check_stdin.get("runtimeConfig").is_none(),
+        "CHECK must NOT inject caller MAC/portMappings absent during ADD, got: {check_stdin}"
+    );
+    let check_args = fs::read_to_string(&check_env_log).unwrap();
+    assert_eq!(
+        check_args, "IgnoreUnknown=1",
+        "CHECK must preserve recorded empty pod_args, got: {check_args}"
+    );
+
+    // 2. DEL while journal record exists must replay recorded EMPTY pod_args & runtime_config!
+    restarted
+        .del(&cfg, &caller_with_extras)
+        .expect("journaled DEL must succeed");
+    let del_stdin: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&del_stdin_log).unwrap()).unwrap();
+    assert!(
+        del_stdin.get("runtimeConfig").is_none(),
+        "journaled DEL must NOT inject caller MAC/portMappings absent during ADD, got: {del_stdin}"
+    );
+    let del_args = fs::read_to_string(&del_env_log).unwrap();
+    assert_eq!(
+        del_args, "IgnoreUnknown=1",
+        "journaled DEL must preserve recorded empty pod_args, got: {del_args}"
+    );
+
+    // 3. Subsequent DEL when NO journal record exists must use caller pod_args & runtime_config.
+    restarted
+        .del(&cfg, &caller_with_extras)
+        .expect("unjournaled DEL must succeed");
+    let fallback_stdin: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&del_stdin_log).unwrap()).unwrap();
+    assert_eq!(
+        fallback_stdin["runtimeConfig"]["mac"], "02:de:ad:be:ef:01",
+        "DEL with no journal record must use caller runtime_config"
+    );
+    let fallback_args = fs::read_to_string(&del_env_log).unwrap();
+    assert!(
+        fallback_args.contains("K8S_POD_NAMESPACE=unexpected-ns")
+            && fallback_args.contains("EXTRA=should-not-inject"),
+        "DEL with no journal record must use caller pod_args, got: {fallback_args}"
+    );
+}
+
+#[test]
+fn combined_cni_version_0_4_and_cni_versions_1_1_negotiates_highest_mutually_supported() {
+    let ws = TempWorkspace::new("cni-versions-union");
+    let bin_dir = ws.subdir("bin");
+    let seen_ver_log = ws.root.join("seen-version.log");
+
+    write_executable(
+        &bin_dir.join("ver-11-plugin"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["0.4.0","1.0.0","1.1.0"]}}'
+  exit 0
+fi
+STDIN="$(cat)"
+VER="$(printf '%s' "$STDIN" | sed -n 's/.*"cniVersion":"\([^"]*\)".*/\1/p')"
+echo "ver-11-plugin:$CNI_COMMAND:$VER" >> "{log}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"'"$VER"'"}}'
+fi
+exit 0
+"#,
+            log = seen_ver_log.display()
+        ),
+    );
+    write_executable(
+        &bin_dir.join("ver-10-only-plugin"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.0.0","supportedVersions":["0.4.0","1.0.0"]}}'
+  exit 0
+fi
+STDIN="$(cat)"
+VER="$(printf '%s' "$STDIN" | sed -n 's/.*"cniVersion":"\([^"]*\)".*/\1/p')"
+echo "ver-10-only-plugin:$CNI_COMMAND:$VER" >> "{log}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"'"$VER"'"}}'
+fi
+exit 0
+"#,
+            log = seen_ver_log.display()
+        ),
+    );
+
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+
+    // 1. cniVersion: "0.4.0" + cniVersions: ["1.1.0"] -> accepted and runs at 1.1.0!
+    let cfg_11 = NetworkConfigList::from_json_str(
+        r#"{
+            "cniVersion": "0.4.0",
+            "cniVersions": ["1.1.0"],
+            "name": "union-11-net",
+            "plugins": [{ "type": "ver-11-plugin" }]
+        }"#,
+        true,
+    )
+    .unwrap();
+    let cid1 = derive_sandbox_container_id("pod-union-11", 0);
+    let att1 = Attachment::new(&cid1, "/run/netns/fake-union-11");
+    let res1 = rt.add(&cfg_11, &att1).expect("ADD at 1.1.0 must succeed");
+    assert_eq!(res1.cni_version, "1.1.0");
+    rt.status(&cfg_11).expect("STATUS at 1.1.0 must succeed");
+    rt.del(&cfg_11, &att1).unwrap();
+
+    // 2. cniVersion: "0.4.0" + cniVersions: ["1.0.0", "1.1.0"] with a 1.0.0-only plugin
+    //    must negotiate down to 1.0.0 (highest mutually supported)!
+    let cfg_mixed = NetworkConfigList::from_json_str(
+        r#"{
+            "cniVersion": "0.4.0",
+            "cniVersions": ["1.0.0", "1.1.0"],
+            "name": "union-10-net",
+            "plugins": [
+                { "type": "ver-11-plugin" },
+                { "type": "ver-10-only-plugin" }
+            ]
+        }"#,
+        true,
+    )
+    .unwrap();
+    let cid2 = derive_sandbox_container_id("pod-union-10", 0);
+    let att2 = Attachment::new(&cid2, "/run/netns/fake-union-10");
+    let res2 = rt
+        .add(&cfg_mixed, &att2)
+        .expect("mixed chain must negotiate 1.0.0");
+    assert_eq!(res2.cni_version, "1.0.0");
+    rt.del(&cfg_mixed, &att2).unwrap();
+
+    let lines: Vec<String> = fs::read_to_string(&seen_ver_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "ver-11-plugin:ADD:1.1.0",
+            "ver-11-plugin:STATUS:1.1.0",
+            "ver-11-plugin:DEL:1.1.0",
+            "ver-11-plugin:ADD:1.0.0",
+            "ver-10-only-plugin:ADD:1.0.0",
+            "ver-10-only-plugin:DEL:1.0.0",
+            "ver-11-plugin:DEL:1.0.0",
+        ]
+    );
+}

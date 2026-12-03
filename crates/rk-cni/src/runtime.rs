@@ -245,7 +245,35 @@ impl CniRuntime {
         let cni_args = attachment.pod_args.to_cni_args()?;
         let netns_str = attachment.netns.to_string_lossy().into_owned();
 
-        // 3. Write-ahead intent journal BEFORE plugin 0 executes (fsync + atomic rename + dir fsync).
+        // 3. Before writing a new `.pending` intent, resolve any existing unresolved
+        //    `.pending` record for `(network, container_id, ifname)` via reverse `DEL`
+        //    using its saved config/args/IPAM dataDir and clear it so retrying `ADD`
+        //    with a different config (e.g. a new IPAM dataDir) never leaks the prior lease.
+        if let Some(existing_pending) = self.journal.load_pending(
+            &effective_config.name,
+            &attachment.container_id,
+            &attachment.ifname,
+        )? {
+            let pending_att = existing_pending.to_attachment();
+            let pending_cni_args = pending_att.pod_args.to_cni_args()?;
+            let last_idx = existing_pending.config_list.plugins.len().saturating_sub(1);
+            self.exec_reverse_del(
+                &existing_pending.config_list,
+                last_idx,
+                &pending_att,
+                &pending_cni_args,
+                existing_pending.result.as_ref(),
+                DelErrorMode::BestEffortContinue,
+                FailPoint::None,
+            )?;
+            self.journal.remove_pending(
+                &existing_pending.network_name,
+                &existing_pending.container_id,
+                &existing_pending.ifname,
+            )?;
+        }
+
+        // 4. Write-ahead intent journal BEFORE plugin 0 executes (fsync + atomic rename + dir fsync).
         let mut journal_entry = JournalEntry::new_pending(&effective_config, attachment);
         self.journal.write_pending(&journal_entry)?;
 
@@ -405,8 +433,9 @@ impl CniRuntime {
         )?;
 
         // Prefer the journaled record (`deleting` -> `committed` -> `pending`) so
-        // restart teardown replays exact `config_list`, `prevResult`, `pod_args`,
-        // `runtime_config`, and `netns` (falling back to caller fields only when absent).
+        // restart teardown replays exact recorded `config_list`, `prevResult`, `pod_args`,
+        // `runtime_config`, and `netns` verbatim (using caller `pod_args`/`runtime_config`
+        // only when no journal record exists).
         let journaled = deleting
             .as_ref()
             .or(committed.as_ref())
@@ -570,9 +599,6 @@ impl CniRuntime {
         if config.disable_gc {
             return Ok(());
         }
-        let mut effective_config = config.clone();
-        effective_config.cni_version =
-            self.negotiate_chain_version(&effective_config, Some(CniVersion::V1_1_0))?;
 
         // Writer-preferring exclusive barrier: block new operations immediately and
         // wait for all in-flight operations to drain before GC runs.
@@ -585,11 +611,11 @@ impl CniRuntime {
 
         let mut errors: Vec<CniError> = Vec::new();
 
-        // 1. Reclaim stale cached committed attachments via reverse DEL before removing records.
-        for entry in self
-            .journal
-            .list_committed_for_network(&effective_config.name)?
-        {
+        // 1. Reclaim stale cached committed attachments via reverse DEL (using each
+        //    entry's own saved `config_list`) BEFORE negotiating versions / running
+        //    plugin `GC` on the current config, so a newly added missing plugin in the
+        //    current config never blocks reclaiming old attachments' IPAM leases.
+        for entry in self.journal.list_committed_for_network(&config.name)? {
             if live.contains(&(entry.container_id.as_str(), entry.ifname.as_str())) {
                 continue;
             }
@@ -649,22 +675,32 @@ impl CniRuntime {
             }
         }
 
-        // 2. Run plugin `GC` in configuration (forward) order, collecting all errors.
-        for plugin in &effective_config.plugins {
-            let stdin_bytes = match effective_config.build_plugin_stdin(
-                plugin,
-                None,
-                None,
-                Some(valid_attachments),
-            ) {
-                Ok(b) => b,
-                Err(err) => {
-                    errors.push(err);
-                    continue;
+        // 2. Negotiate CNI >= 1.1.0 for the current config and run plugin `GC` in
+        //    configuration (forward) order, collecting all errors.
+        let mut effective_config = config.clone();
+        match self.negotiate_chain_version(&effective_config, Some(CniVersion::V1_1_0)) {
+            Ok(negotiated) => {
+                effective_config.cni_version = negotiated;
+                for plugin in &effective_config.plugins {
+                    let stdin_bytes = match effective_config.build_plugin_stdin(
+                        plugin,
+                        None,
+                        None,
+                        Some(valid_attachments),
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            errors.push(err);
+                            continue;
+                        }
+                    };
+                    let env = ExecEnv::for_command(CniCommand::Gc);
+                    if let Err(err) = self.executor.exec(&plugin.plugin_type, &env, &stdin_bytes) {
+                        errors.push(err);
+                    }
                 }
-            };
-            let env = ExecEnv::for_command(CniCommand::Gc);
-            if let Err(err) = self.executor.exec(&plugin.plugin_type, &env, &stdin_bytes) {
+            }
+            Err(err) => {
                 errors.push(err);
             }
         }
