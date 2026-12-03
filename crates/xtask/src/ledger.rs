@@ -8,7 +8,7 @@
 //! * Zero `"fail"` entries allowed in a checked-in ledger.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -115,6 +115,139 @@ pub fn load_ledger(path: &Path) -> Result<ConformanceLedger, String> {
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("failed to read ledger `{}`: {err}", path.display()))?;
     parse_ledger(&raw)
+}
+
+/// Default header comment block emitted at the top of `conformance/ledger.toml`.
+pub const DEFAULT_LEDGER_HEADER: &str = "\
+# RustKube CNCF Conformance Ratchet Ledger (ADR-012 / Track 10 §3)
+#
+# Monotonic pass-only invariant:
+#   Once a test reaches status = \"pass\", no subsequent PR may regress it to
+#   \"pending\" or \"fail\", or delete its entry. Enforced on every PR by:
+#     cargo xtask ledger-check   (alias: cargo xtask conformance-check)
+#
+# Wire transport:
+#   All conformance runs MUST use native Kubernetes Protobuf
+#   (`application/vnd.kubernetes.protobuf`); forcing JSON is prohibited.";
+
+/// Formats a string as a TOML basic string literal (`"..."`), escaping all
+/// quotes, backslashes, and control characters so arbitrary upstream Ginkgo
+/// test names round-trip losslessly through [`parse_ledger`].
+pub fn format_toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Serializes a [`ConformanceLedger`] into canonical deterministic TOML.
+///
+/// Every non-empty optional metadata field (`track`, `owner`, `since`, `notes`)
+/// is written in stable field order so diffs stay minimal and readable.
+pub fn format_ledger(ledger: &ConformanceLedger, header_comments: Option<&str>) -> String {
+    let mut out = String::new();
+    let header = header_comments.unwrap_or(DEFAULT_LEDGER_HEADER);
+    for line in header.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            out.push('\n');
+        } else if trimmed.starts_with('#') {
+            out.push_str(trimmed);
+            out.push('\n');
+        } else {
+            out.push_str("# ");
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    if !header.is_empty() {
+        out.push('\n');
+    }
+
+    let _ = writeln!(out, "schema_version = {}", ledger.schema_version);
+    let _ = writeln!(
+        out,
+        "kubernetes_version = {}",
+        format_toml_string(&ledger.kubernetes_version)
+    );
+    let _ = writeln!(
+        out,
+        "wire_content_type = {}",
+        format_toml_string(&ledger.wire_content_type)
+    );
+
+    if ledger.tests.is_empty() {
+        out.push_str("\ntests = []\n");
+        return out;
+    }
+
+    for entry in &ledger.tests {
+        out.push_str("\n[[tests]]\n");
+        let _ = writeln!(out, "id = {}", format_toml_string(&entry.id));
+        let _ = writeln!(
+            out,
+            "status = {}",
+            format_toml_string(&entry.status.to_string())
+        );
+        if !entry.track.is_empty() {
+            let _ = writeln!(out, "track = {}", format_toml_string(&entry.track));
+        }
+        if !entry.owner.is_empty() {
+            let _ = writeln!(out, "owner = {}", format_toml_string(&entry.owner));
+        }
+        if !entry.since.is_empty() {
+            let _ = writeln!(out, "since = {}", format_toml_string(&entry.since));
+        }
+        if !entry.notes.is_empty() {
+            let _ = writeln!(out, "notes = {}", format_toml_string(&entry.notes));
+        }
+    }
+
+    out
+}
+
+/// Formats, round-trip verifies, and writes a [`ConformanceLedger`] to `path`.
+pub fn write_ledger(
+    path: &Path,
+    ledger: &ConformanceLedger,
+    header_comments: Option<&str>,
+) -> Result<(), String> {
+    let rendered = format_ledger(ledger, header_comments);
+    let reparsed = parse_ledger(&rendered).map_err(|err| {
+        format!("internal error: serialized ledger failed round-trip parse: {err}")
+    })?;
+    if &reparsed != ledger {
+        return Err("internal error: serialized ledger did not round-trip identically".to_owned());
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create parent directory `{}`: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    fs::write(path, rendered)
+        .map_err(|err| format!("failed to write ledger `{}`: {err}", path.display()))
 }
 
 /// Loads a baseline ledger from a git ref (`git show <git_ref>:<rel_path>`).
@@ -474,9 +607,8 @@ fn parse_toml_string(val: &str, line_no: usize) -> Result<String, String> {
                     };
                     hex.push(h);
                 }
-                let code = u32::from_str_radix(&hex, 16).map_err(|_| {
-                    format!("line {line_no}: invalid hex in `\\{esc}{hex}` escape")
-                })?;
+                let code = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| format!("line {line_no}: invalid hex in `\\{esc}{hex}` escape"))?;
                 let ch = char::from_u32(code).ok_or_else(|| {
                     format!("line {line_no}: invalid unicode scalar `\\{esc}{hex}`")
                 })?;
@@ -572,7 +704,10 @@ pub fn check_ratchet(
         for t in &base.tests {
             if base_seen.insert(t.id.as_str(), t.status).is_some() {
                 violations.push(LedgerViolation {
-                    message: format!("baseline ledger has duplicate conformance test id `{}`", t.id),
+                    message: format!(
+                        "baseline ledger has duplicate conformance test id `{}`",
+                        t.id
+                    ),
                 });
             }
         }
@@ -757,5 +892,40 @@ status = "pending"
         let ledger = parse_ledger(&bad).expect("parses syntactically");
         let errs = check_ratchet(None, &ledger).expect_err("must reject JSON wire type");
         assert!(errs.iter().any(|e| e.message.contains("wire_content_type")));
+    }
+
+    #[test]
+    fn round_trips_special_characters_in_ginkgo_test_ids() {
+        let ledger = ConformanceLedger {
+            schema_version: EXPECTED_SCHEMA_VERSION,
+            kubernetes_version: "v1.37.3".to_owned(),
+            wire_content_type: REQUIRED_WIRE_CONTENT_TYPE.to_owned(),
+            tests: vec![
+                TestEntry {
+                    id: r#"[sig-api-machinery] CustomResourceDefinition "quoted" #hash [brackets] \backslash = equals 'single' [Conformance]"#.to_owned(),
+                    status: TestStatus::Pending,
+                    track: "03-type-system".to_owned(),
+                    owner: "sig-api-machinery".to_owned(),
+                    since: String::new(),
+                    notes: "line1\t\"quoted\" # not a comment".to_owned(),
+                },
+                TestEntry {
+                    id: "[sig-node] Pods should handle control char \u{001B} and unicode π [Conformance]".to_owned(),
+                    status: TestStatus::Pass,
+                    track: "07-kubelet-runtime".to_owned(),
+                    owner: "sig-node".to_owned(),
+                    since: "abc1234".to_owned(),
+                    notes: String::new(),
+                },
+            ],
+        };
+
+        let rendered = format_ledger(&ledger, None);
+        let reparsed = parse_ledger(&rendered).expect("round-trip parse must succeed");
+        assert_eq!(reparsed, ledger);
+        let summary = check_ratchet(None, &reparsed).expect("round-tripped ledger must validate");
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.passed, 1);
+        assert_eq!(summary.pending, 1);
     }
 }
