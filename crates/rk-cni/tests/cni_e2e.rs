@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_cni::{
-    Attachment, CniErrorKind, CniRuntime, CniRuntimeConfig, EncapOverhead, FailPoint,
-    MtuClampMode, MtuPolicy, NetworkConfigList, PodArgs, PortMapping, RuntimeConfigInput,
-    ValidAttachment, derive_sandbox_container_id, get_link_info_in_netns, list_routes_in_netns,
+    Attachment, CniErrorKind, CniRuntime, CniRuntimeConfig, EncapOverhead, FailPoint, MtuClampMode,
+    MtuPolicy, NetworkConfigList, PodArgs, PortMapping, RuntimeConfigInput, ValidAttachment,
+    derive_sandbox_container_id, get_link_info_in_netns, list_routes_in_netns,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -24,9 +24,14 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(label: &str) -> Self {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir()
-            .join(format!("rk-cni-e2e-{label}-{}-{seq}-{nanos}", std::process::id()));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rk-cni-e2e-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&root).unwrap();
         Self { root }
     }
@@ -53,6 +58,7 @@ fn make_runtime(ws: &TempWorkspace, mtu_policy: MtuPolicy, sysfs_net_dir: PathBu
         timeout: Duration::from_secs(20),
         mtu_policy,
         sysfs_net_dir,
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
     })
 }
 
@@ -124,7 +130,8 @@ fn real_cni_1_1_bridge_host_local_portmap_lifecycle() {
     assert_eq!(cfg.plugins.len(), 2);
 
     // 1. CNI 1.1.0 STATUS
-    rt.status(&cfg).expect("CNI 1.1.0 STATUS on bridge + portmap should succeed");
+    rt.status(&cfg)
+        .expect("CNI 1.1.0 STATUS on bridge + portmap should succeed");
 
     // 2. Create real nsfs-pinned netns (verifies unshare + lo UP + bind-mount with zero unsafe).
     let ns = rt.netns().create("rk-e2e-bridge-1").unwrap();
@@ -158,38 +165,73 @@ fn real_cni_1_1_bridge_host_local_portmap_lifecycle() {
             ..Default::default()
         });
 
-    let result = rt.add(&cfg, &att).expect("CNI ADD on bridge + portmap should succeed");
+    let result = rt
+        .add(&cfg, &att)
+        .expect("CNI ADD on bridge + portmap should succeed");
     let pod_ips = result.pod_ips("eth0", false);
     assert_eq!(pod_ips.len(), 1);
     assert_eq!(pod_ips[0], "10.241.0.10".parse::<IpAddr>().unwrap());
 
     // Committed journal must exist; pending file must be gone.
-    assert!(rt.journal().load_committed(&cfg.name, &cid, "eth0").unwrap().is_some());
-    assert!(rt.journal().load_pending(&cfg.name, &cid, "eth0").unwrap().is_none());
+    assert!(
+        rt.journal()
+            .load_committed(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        rt.journal()
+            .load_pending(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_none()
+    );
 
     // 4. Simulate node-agent restart: construct a fresh CniRuntime on the same state_dir
     //    and run CHECK + GC + DEL using the persisted prevResult!
     let restarted = CniRuntime::new(rt.config().clone());
-    restarted.check(&cfg, &att).expect("CNI CHECK after restart should succeed");
+    restarted
+        .check(&cfg, &att)
+        .expect("CNI CHECK after restart should succeed");
 
     // 5. CNI 1.1.0 GC with the active attachment present must keep it valid.
     let live = vec![att.to_valid_attachment()];
-    restarted.gc(&cfg, &live).expect("CNI 1.1.0 GC with live attachment should succeed");
-    assert!(restarted.journal().load_committed(&cfg.name, &cid, "eth0").unwrap().is_some());
+    restarted
+        .gc(&cfg, &live)
+        .expect("CNI 1.1.0 GC with live attachment should succeed");
+    assert!(
+        restarted
+            .journal()
+            .load_committed(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_some()
+    );
 
     // 6. Strict reverse DEL (portmap -> bridge -> host-local).
-    restarted.del(&cfg, &att).expect("CNI DEL on bridge + portmap should succeed");
-    assert!(restarted.journal().load_committed(&cfg.name, &cid, "eth0").unwrap().is_none());
+    restarted
+        .del(&cfg, &att)
+        .expect("CNI DEL on bridge + portmap should succeed");
+    assert!(
+        restarted
+            .journal()
+            .load_committed(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_none()
+    );
 
     // Verify host-local IPAM released 10.241.0.10.
     let ip_file = ipam_dir.join("rk-bridge-test").join("10.241.0.10");
-    assert!(!ip_file.exists(), "host-local IP file must be removed after DEL");
+    assert!(
+        !ip_file.exists(),
+        "host-local IP file must be removed after DEL"
+    );
 
     // 7. DEL is idempotent even when netns is already deleted/empty.
     restarted.netns().delete(&ns.path).unwrap();
     assert!(!ns.path.exists());
     let att_empty_ns = Attachment::new(&cid, PathBuf::new()).with_ifname("eth0");
-    restarted.del(&cfg, &att_empty_ns).expect("idempotent DEL with empty netns should succeed");
+    restarted
+        .del(&cfg, &att_empty_ns)
+        .expect("idempotent DEL with empty netns should succeed");
 }
 
 #[test]
@@ -238,8 +280,10 @@ fn real_cni_1_0_ptp_and_loopback_lifecycle() {
 
     // Loopback plugin ADD + CHECK + DEL.
     let lo_att = Attachment::new(&cid, &ns.path).with_ifname("lo");
-    rt.add(&lo_cfg, &lo_att).expect("loopback ADD should succeed");
-    rt.check(&lo_cfg, &lo_att).expect("loopback CHECK should succeed");
+    rt.add(&lo_cfg, &lo_att)
+        .expect("loopback ADD should succeed");
+    rt.check(&lo_cfg, &lo_att)
+        .expect("loopback CHECK should succeed");
 
     // ptp + host-local ADD + CHECK + DEL.
     let ptp_att = Attachment::new(&cid, &ns.path).with_ifname("eth0");
@@ -247,15 +291,23 @@ fn real_cni_1_0_ptp_and_loopback_lifecycle() {
     let ips = ptp_res.pod_ips("eth0", false);
     assert_eq!(ips, vec!["10.242.0.5".parse::<IpAddr>().unwrap()]);
 
-    rt.check(&ptp_cfg, &ptp_att).expect("ptp CHECK should succeed");
+    rt.check(&ptp_cfg, &ptp_att)
+        .expect("ptp CHECK should succeed");
     rt.del(&ptp_cfg, &ptp_att).expect("ptp DEL should succeed");
-    rt.del(&lo_cfg, &lo_att).expect("loopback DEL should succeed");
+    rt.del(&lo_cfg, &lo_att)
+        .expect("loopback DEL should succeed");
 
     // Verify CNI 1.0.0 rejects STATUS/GC cleanly with UnsupportedVersion.
     let status_err = rt.status(&ptp_cfg).unwrap_err();
-    assert!(matches!(status_err.kind(), CniErrorKind::UnsupportedVersion { .. }));
+    assert!(matches!(
+        status_err.kind(),
+        CniErrorKind::UnsupportedVersion { .. }
+    ));
     let gc_err = rt.gc(&ptp_cfg, &[]).unwrap_err();
-    assert!(matches!(gc_err.kind(), CniErrorKind::UnsupportedVersion { .. }));
+    assert!(matches!(
+        gc_err.kind(),
+        CniErrorKind::UnsupportedVersion { .. }
+    ));
 
     rt.netns().delete(&ns.path).unwrap();
 }
@@ -285,9 +337,11 @@ fi
 STDIN="$(cat)"
 HAS_PREV=0
 HAS_VA=0
+HAS_ATT=0
 echo "$STDIN" | grep -q '"prevResult"' && HAS_PREV=1 || true
 echo "$STDIN" | grep -q '"cni.dev/valid-attachments"' && HAS_VA=1 || true
-echo "{name}:$CNI_COMMAND:prev=$HAS_PREV:va=$HAS_VA" >> "{trace}"
+echo "$STDIN" | grep -q '"cni.dev/attachments"' && HAS_ATT=1 || true
+echo "{name}:$CNI_COMMAND:prev=$HAS_PREV:va=$HAS_VA:att=$HAS_ATT" >> "{trace}"
 {fail_block}
 if [ "$CNI_COMMAND" = "ADD" ]; then
   echo '{{"cniVersion":"1.1.0","interfaces":[{{"name":"eth0","sandbox":"/run/netns/x"}}],"ips":[{{"address":"10.243.0.2/24","interface":0}}]}}'
@@ -300,9 +354,18 @@ exit 0
         )
     };
 
-    write_executable(&bin_dir.join("order-a"), &make_trace_plugin("order-a", false));
-    write_executable(&bin_dir.join("order-b"), &make_trace_plugin("order-b", false));
-    write_executable(&bin_dir.join("order-fail"), &make_trace_plugin("order-fail", true));
+    write_executable(
+        &bin_dir.join("order-a"),
+        &make_trace_plugin("order-a", false),
+    );
+    write_executable(
+        &bin_dir.join("order-b"),
+        &make_trace_plugin("order-b", false),
+    );
+    write_executable(
+        &bin_dir.join("order-fail"),
+        &make_trace_plugin("order-fail", true),
+    );
 
     let rt = CniRuntime::new(CniRuntimeConfig {
         conf_dir: ws.subdir("net.d"),
@@ -312,6 +375,7 @@ exit 0
         timeout: Duration::from_secs(10),
         mtu_policy: MtuPolicy::Disabled,
         sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
     });
 
     let cfg = NetworkConfigList::from_json_str(
@@ -333,30 +397,39 @@ exit 0
     rt.add(&cfg, &att).unwrap();
     rt.check(&cfg, &att).unwrap();
     rt.status(&cfg).unwrap();
-    rt.gc(&cfg, &[ValidAttachment { container_id: cid.clone(), ifname: "eth0".to_string() }])
-        .unwrap();
+    rt.gc(
+        &cfg,
+        &[ValidAttachment {
+            container_id: cid.clone(),
+            ifname: "eth0".to_string(),
+        }],
+    )
+    .unwrap();
     rt.del(&cfg, &att).unwrap();
 
-    let lines: Vec<String> =
-        fs::read_to_string(&trace_file).unwrap().lines().map(str::to_string).collect();
+    let lines: Vec<String> = fs::read_to_string(&trace_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
     assert_eq!(
         lines,
         vec![
             // ADD forward (prevResult threaded to plugin 1)
-            "order-a:ADD:prev=0:va=0",
-            "order-b:ADD:prev=1:va=0",
+            "order-a:ADD:prev=0:va=0:att=0",
+            "order-b:ADD:prev=1:va=0:att=0",
             // CHECK forward (both receive cached prevResult)
-            "order-a:CHECK:prev=1:va=0",
-            "order-b:CHECK:prev=1:va=0",
+            "order-a:CHECK:prev=1:va=0:att=0",
+            "order-b:CHECK:prev=1:va=0:att=0",
             // STATUS forward
-            "order-a:STATUS:prev=0:va=0",
-            "order-b:STATUS:prev=0:va=0",
-            // GC reverse with cni.dev/valid-attachments
-            "order-b:GC:prev=0:va=1",
-            "order-a:GC:prev=0:va=1",
+            "order-a:STATUS:prev=0:va=0:att=0",
+            "order-b:STATUS:prev=0:va=0:att=0",
+            // GC configuration (forward) order with BOTH cni.dev/valid-attachments & cni.dev/attachments
+            "order-a:GC:prev=0:va=1:att=1",
+            "order-b:GC:prev=0:va=1:att=1",
             // DEL STRICT REVERSE (order-b BEFORE order-a, both receive cached prevResult)
-            "order-b:DEL:prev=1:va=0",
-            "order-a:DEL:prev=1:va=0",
+            "order-b:DEL:prev=1:va=0:att=0",
+            "order-a:DEL:prev=1:va=0:att=0",
         ]
     );
 
@@ -376,20 +449,25 @@ exit 0
     .unwrap();
 
     let err = rt.add(&fail_cfg, &att).unwrap_err();
-    let perr = err.plugin_error().expect("must decode structured CNI plugin error");
+    let perr = err
+        .plugin_error()
+        .expect("must decode structured CNI plugin error");
     assert_eq!(perr.code, 101);
     assert_eq!(perr.msg, "simulated plugin failure");
     assert_eq!(perr.details, "injected");
 
-    let rollback_lines: Vec<String> =
-        fs::read_to_string(&trace_file).unwrap().lines().map(str::to_string).collect();
+    let rollback_lines: Vec<String> = fs::read_to_string(&trace_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
     assert_eq!(
         rollback_lines,
         vec![
-            "order-a:ADD:prev=0:va=0",
-            "order-fail:ADD:prev=1:va=0",
-            "order-fail:DEL:prev=1:va=0",
-            "order-a:DEL:prev=1:va=0",
+            "order-a:ADD:prev=0:va=0:att=0",
+            "order-fail:ADD:prev=1:va=0:att=0",
+            "order-fail:DEL:prev=1:va=0:att=0",
+            "order-a:DEL:prev=1:va=0:att=0",
         ]
     );
     assert!(rt.journal().list_pending().unwrap().is_empty());
@@ -447,15 +525,30 @@ fn crash_between_add_and_journal_commit_reclaims_host_local_ipam_zero_leaks() {
         .unwrap_err();
     assert!(matches!(
         crash_err.kind(),
-        CniErrorKind::SimulatedCrash { point: "AfterAddBeforeCommit" }
+        CniErrorKind::SimulatedCrash {
+            point: "AfterAddBeforeCommit"
+        }
     ));
 
     // Confirm write-ahead `.pending` exists on disk, committed record does NOT exist,
     // AND real `host-local` IPAM holds the single IP `10.244.99.10`!
-    assert!(rt.journal().load_pending(&cfg.name, &cid1, "eth0").unwrap().is_some());
-    assert!(rt.journal().load_committed(&cfg.name, &cid1, "eth0").unwrap().is_none());
+    assert!(
+        rt.journal()
+            .load_pending(&cfg.name, &cid1, "eth0")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        rt.journal()
+            .load_committed(&cfg.name, &cid1, "eth0")
+            .unwrap()
+            .is_none()
+    );
     let ip_file = ipam_dir.join("rk-crash-pool").join("10.244.99.10");
-    assert!(ip_file.exists(), "host-local IPAM must have allocated 10.244.99.10 before crash");
+    assert!(
+        ip_file.exists(),
+        "host-local IPAM must have allocated 10.244.99.10 before crash"
+    );
 
     // Prove the 1-IP pool is currently exhausted before crash recovery runs.
     let exhausted_err = rt.add(&cfg, &att2).unwrap_err();
@@ -467,19 +560,27 @@ fn crash_between_add_and_journal_commit_reclaims_host_local_ipam_zero_leaks() {
     // 2. Simulate process restart: instantiate a brand-new CniRuntime on the same state_dir
     //    and run `recover_pending()`.
     let restarted = CniRuntime::new(rt.config().clone());
-    let report = restarted.recover_pending().expect("crash recovery must succeed");
+    let report = restarted
+        .recover_pending()
+        .expect("crash recovery must succeed");
     assert_eq!(report.reclaimed, vec![att1.to_valid_attachment()]);
     assert!(report.failed.is_empty());
 
     // 3. Prove ZERO IP leak: `10.244.99.10` is reclaimed from host-local IPAM,
     //    no pending records remain, and a new sandbox immediately allocates `10.244.99.10`!
-    assert!(!ip_file.exists(), "host-local IPAM file must be reclaimed by crash recovery");
+    assert!(
+        !ip_file.exists(),
+        "host-local IPAM file must be reclaimed by crash recovery"
+    );
     assert!(restarted.journal().list_pending().unwrap().is_empty());
 
     let res2 = restarted
         .add(&cfg, &att2)
         .expect("ADD after crash recovery must immediately reuse reclaimed IP");
-    assert_eq!(res2.pod_ips("eth0", false), vec!["10.244.99.10".parse::<IpAddr>().unwrap()]);
+    assert_eq!(
+        res2.pod_ips("eth0", false),
+        vec!["10.244.99.10".parse::<IpAddr>().unwrap()]
+    );
 
     restarted.del(&cfg, &att2).unwrap();
     assert!(!ip_file.exists());
@@ -530,7 +631,10 @@ fn tailscale0_auto_mtu_clamp_1280_per_route_rtax_mtu_and_reject_flannel_host_gw(
         true,
     )
     .unwrap();
-    let reject_att = Attachment::new(derive_sandbox_container_id("pod-flannel", 0), &ns_reject.path);
+    let reject_att = Attachment::new(
+        derive_sandbox_container_id("pod-flannel", 0),
+        &ns_reject.path,
+    );
     let reject_err = rt.add(&flannel_host_gw, &reject_att).unwrap_err();
     assert!(
         matches!(reject_err.kind(), CniErrorKind::IncompatibleUnderlay { .. }),
@@ -572,7 +676,9 @@ fn tailscale0_auto_mtu_clamp_1280_per_route_rtax_mtu_and_reject_flannel_host_gw(
     let cid1 = derive_sandbox_container_id("pod-ts-rtax", 0);
     let att1 = Attachment::new(&cid1, &ns1.path).with_ifname("eth0");
 
-    let res1 = rt.add(&ptp_cfg, &att1).expect("ptp ADD with tailscale0 RTAX_MTU clamp must succeed");
+    let res1 = rt
+        .add(&ptp_cfg, &att1)
+        .expect("ptp ADD with tailscale0 RTAX_MTU clamp must succeed");
     assert_eq!(res1.routes.first().and_then(|r| r.mtu), Some(1280));
 
     // Read actual kernel routes inside the pod netns via pure-Rust NETLINK_ROUTE!
@@ -591,7 +697,11 @@ fn tailscale0_auto_mtu_clamp_1280_per_route_rtax_mtu_and_reject_flannel_host_gw(
     let eth0_info = get_link_info_in_netns(&ns1.path, "eth0")
         .unwrap()
         .expect("eth0 must exist inside pod netns");
-    assert_eq!(eth0_info.mtu, Some(1500), "ADR-023: pod veth MTU must stay 1500 while RTAX_MTU=1280");
+    assert_eq!(
+        eth0_info.mtu,
+        Some(1500),
+        "ADR-023: pod veth MTU must stay 1500 while RTAX_MTU=1280"
+    );
 
     rt.del(&ptp_cfg, &att1).unwrap();
     rt.netns().delete(&ns1.path).unwrap();
@@ -610,12 +720,818 @@ fn tailscale0_auto_mtu_clamp_1280_per_route_rtax_mtu_and_reject_flannel_host_gw(
     let cid2 = derive_sandbox_container_id("pod-ts-devmtu", 0);
     let att2 = Attachment::new(&cid2, &ns2.path).with_ifname("eth0");
 
-    rt_dev.add(&ptp_cfg, &att2).expect("ptp ADD with PluginConfigMtu must succeed");
+    rt_dev
+        .add(&ptp_cfg, &att2)
+        .expect("ptp ADD with PluginConfigMtu must succeed");
     let eth0_clamped = get_link_info_in_netns(&ns2.path, "eth0")
         .unwrap()
         .expect("eth0 must exist inside pod netns");
-    assert_eq!(eth0_clamped.mtu, Some(1280), "PluginConfigMtu mode must clamp pod eth0 MTU to 1280");
+    assert_eq!(
+        eth0_clamped.mtu,
+        Some(1280),
+        "PluginConfigMtu mode must clamp pod eth0 MTU to 1280"
+    );
 
     rt_dev.del(&ptp_cfg, &att2).unwrap();
     rt_dev.netns().delete(&ns2.path).unwrap();
+}
+
+#[test]
+fn gc_empty_after_netns_removal_reclaims_real_host_local_lease() {
+    let ws = TempWorkspace::new("gc-reclaim");
+    let ipam_dir = ws.subdir("ipam");
+    let empty_sysfs = ws.subdir("sysfs");
+    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs);
+
+    let cfg = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.1.0",
+                "name": "rk-gc-reclaim",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.1.0/24",
+                                    "rangeStart": "10.246.1.10",
+                                    "rangeEnd": "10.246.1.10",
+                                    "gateway": "10.246.1.1"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ipam = ipam_dir.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let ns1 = rt.netns().create("rk-gc-sb1").unwrap();
+    let cid1 = derive_sandbox_container_id("pod-gc-1", 0);
+    let att1 = Attachment::new(&cid1, &ns1.path).with_ifname("eth0");
+
+    let res1 = rt.add(&cfg, &att1).expect("initial ADD must succeed");
+    assert_eq!(
+        res1.pod_ips("eth0", false),
+        vec!["10.246.1.10".parse::<IpAddr>().unwrap()]
+    );
+
+    let ip_file = ipam_dir.join("rk-gc-reclaim").join("10.246.1.10");
+    assert!(ip_file.exists(), "host-local lease must exist after ADD");
+    assert!(
+        rt.journal()
+            .load_committed(&cfg.name, &cid1, "eth0")
+            .unwrap()
+            .is_some()
+    );
+
+    // Delete the netns WITHOUT calling DEL, simulating a vanished pod sandbox.
+    rt.netns().delete(&ns1.path).unwrap();
+    assert!(!ns1.path.exists());
+
+    // Running GC with empty valid_attachments must run reverse DEL (omitting dead CNI_NETNS),
+    // reclaim the real host-local IPAM lease, and remove the stale committed journal record!
+    rt.gc(&cfg, &[])
+        .expect("GC(&[]) must reclaim stale attachment and host-local lease");
+
+    assert!(
+        !ip_file.exists(),
+        "host-local IP file must be reclaimed by GC(&[])"
+    );
+    assert!(
+        rt.journal()
+            .load_committed(&cfg.name, &cid1, "eth0")
+            .unwrap()
+            .is_none(),
+        "stale committed journal entry must be pruned after successful GC DEL"
+    );
+
+    // Prove the 1-IP pool is immediately reusable.
+    let ns2 = rt.netns().create("rk-gc-sb2").unwrap();
+    let cid2 = derive_sandbox_container_id("pod-gc-2", 0);
+    let att2 = Attachment::new(&cid2, &ns2.path).with_ifname("eth0");
+    let res2 = rt
+        .add(&cfg, &att2)
+        .expect("ADD after GC must reuse reclaimed 10.246.1.10");
+    assert_eq!(
+        res2.pod_ips("eth0", false),
+        vec!["10.246.1.10".parse::<IpAddr>().unwrap()]
+    );
+
+    rt.del(&cfg, &att2).unwrap();
+    rt.netns().delete(&ns2.path).unwrap();
+}
+
+#[test]
+fn network_name_with_dot_tmp_dot_recovers_pending_crash_record_cleanly() {
+    let ws = TempWorkspace::new("review-tmp-net");
+    let ipam_dir = ws.subdir("ipam");
+    let empty_sysfs = ws.subdir("sysfs");
+    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs);
+
+    let cfg = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.1.0",
+                "name": "review.tmp.net",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.2.0/24",
+                                    "rangeStart": "10.246.2.10",
+                                    "rangeEnd": "10.246.2.10",
+                                    "gateway": "10.246.2.1"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ipam = ipam_dir.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let ns = rt.netns().create("rk-dottmp-sb").unwrap();
+    let cid = derive_sandbox_container_id("pod-dottmp", 0);
+    let att = Attachment::new(&cid, &ns.path).with_ifname("eth0");
+
+    let err = rt
+        .add_with_failpoint(&cfg, &att, FailPoint::AfterAddBeforeCommit)
+        .unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        CniErrorKind::SimulatedCrash {
+            point: "AfterAddBeforeCommit"
+        }
+    ));
+
+    let ip_file = ipam_dir.join("review.tmp.net").join("10.246.2.10");
+    assert!(
+        ip_file.exists(),
+        "host-local IP must be allocated before crash"
+    );
+
+    let restarted = CniRuntime::new(rt.config().clone());
+    let report = restarted
+        .recover_pending()
+        .expect("recover_pending must handle review.tmp.net");
+    assert_eq!(report.reclaimed, vec![att.to_valid_attachment()]);
+    assert!(report.failed.is_empty());
+    assert!(
+        !ip_file.exists(),
+        "review.tmp.net IP lease must be reclaimed by recover_pending"
+    );
+    assert!(restarted.journal().list_pending().unwrap().is_empty());
+
+    restarted.netns().delete(&ns.path).unwrap();
+}
+
+#[test]
+fn retrying_add_on_committed_attachment_does_not_tear_down_live_lease() {
+    let ws = TempWorkspace::new("retry-add-live");
+    let ipam_dir = ws.subdir("ipam");
+    let empty_sysfs = ws.subdir("sysfs");
+    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs);
+
+    let cfg = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.1.0",
+                "name": "rk-retry-add",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.3.0/24",
+                                    "rangeStart": "10.246.3.10",
+                                    "rangeEnd": "10.246.3.10",
+                                    "gateway": "10.246.3.1"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ipam = ipam_dir.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let ns = rt.netns().create("rk-retry-sb").unwrap();
+    let cid = derive_sandbox_container_id("pod-retry-add", 0);
+    let att = Attachment::new(&cid, &ns.path).with_ifname("eth0");
+
+    let first = rt.add(&cfg, &att).expect("first ADD must succeed");
+    let ip_file = ipam_dir.join("rk-retry-add").join("10.246.3.10");
+    assert!(ip_file.exists());
+
+    // Retrying ADD on the exact same (network, container_id, ifname) must converge on the
+    // cached committed result without invoking rollback DEL or releasing the live lease!
+    let retried = rt
+        .add(&cfg, &att)
+        .expect("retried ADD must return cached committed result");
+    assert_eq!(retried, first);
+    assert!(
+        ip_file.exists(),
+        "live host-local lease MUST remain intact after retried ADD"
+    );
+    rt.check(&cfg, &att)
+        .expect("live attachment must still pass CHECK after retried ADD");
+
+    rt.del(&cfg, &att).unwrap();
+    assert!(!ip_file.exists());
+    rt.netns().delete(&ns.path).unwrap();
+}
+
+#[test]
+fn interrupted_del_leaves_durable_deleting_state_and_recover_pending_completes_teardown() {
+    let ws = TempWorkspace::new("interrupted-del");
+    let ipam_dir = ws.subdir("ipam");
+    let empty_sysfs = ws.subdir("sysfs");
+    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs);
+
+    let cfg = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.1.0",
+                "name": "rk-del-crash",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.4.0/24",
+                                    "rangeStart": "10.246.4.10",
+                                    "rangeEnd": "10.246.4.10",
+                                    "gateway": "10.246.4.1"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ipam = ipam_dir.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let ns = rt.netns().create("rk-delcrash-sb").unwrap();
+    let cid = derive_sandbox_container_id("pod-del-crash", 0);
+    let att = Attachment::new(&cid, &ns.path).with_ifname("eth0");
+
+    rt.add(&cfg, &att).expect("ADD must succeed");
+    let ip_file = ipam_dir.join("rk-del-crash").join("10.246.4.10");
+    assert!(ip_file.exists());
+
+    // Inject crash immediately after durable `.deleting` intent is persisted, before DEL runs.
+    let err = rt
+        .del_with_failpoint(&cfg, &att, FailPoint::AfterDeletingIntent)
+        .unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        CniErrorKind::SimulatedCrash {
+            point: "AfterDeletingIntent"
+        }
+    ));
+
+    assert!(
+        rt.journal()
+            .load_deleting(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_some(),
+        "durable .deleting intent must remain on disk after interrupted DEL"
+    );
+    assert!(
+        ip_file.exists(),
+        "IPAM lease still exists prior to recovery"
+    );
+
+    // Simulate restart and run recover_pending() -> must replay `.deleting` and reclaim IPAM!
+    let restarted = CniRuntime::new(rt.config().clone());
+    let report = restarted
+        .recover_pending()
+        .expect("recover_pending must replay .deleting");
+    assert_eq!(report.reclaimed, vec![att.to_valid_attachment()]);
+    assert!(report.failed.is_empty());
+    assert!(
+        !ip_file.exists(),
+        "host-local IP lease must be reclaimed by .deleting recovery"
+    );
+    assert!(
+        restarted
+            .journal()
+            .load_deleting(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        restarted
+            .journal()
+            .load_committed(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_none()
+    );
+
+    restarted.netns().delete(&ns.path).unwrap();
+}
+
+#[test]
+fn restart_del_with_ids_only_replays_saved_runtime_config_and_pod_args() {
+    let ws = TempWorkspace::new("replay-rc");
+    let bin_dir = ws.subdir("bin");
+    let del_stdin_log = ws.root.join("del-stdin.json");
+    let del_env_log = ws.root.join("del-env.log");
+
+    write_executable(
+        &bin_dir.join("capture-plugin"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}}'
+  exit 0
+fi
+STDIN="$(cat)"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"1.1.0","interfaces":[{{"name":"eth0","sandbox":"'"$CNI_NETNS"'"}}],"ips":[{{"address":"10.246.5.2/24","interface":0}}]}}'
+  exit 0
+fi
+if [ "$CNI_COMMAND" = "DEL" ]; then
+  printf '%s' "$STDIN" > "{stdin_log}"
+  printf 'NETNS=%s\nARGS=%s\n' "$CNI_NETNS" "$CNI_ARGS" > "{env_log}"
+  exit 0
+fi
+exit 0
+"#,
+            stdin_log = del_stdin_log.display(),
+            env_log = del_env_log.display()
+        ),
+    );
+
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+
+    let cfg = NetworkConfigList::from_json_str(
+        r#"{
+            "cniVersion": "1.1.0",
+            "name": "rk-replay-net",
+            "plugins": [
+                {
+                    "type": "capture-plugin",
+                    "capabilities": { "portMappings": true }
+                }
+            ]
+        }"#,
+        true,
+    )
+    .unwrap();
+
+    // Create a real file as the fake netns so `exists()` is true during DEL.
+    let netns_file = ws.root.join("pinned-ns");
+    fs::write(&netns_file, b"").unwrap();
+
+    let cid = derive_sandbox_container_id("pod-replay-rc", 0);
+    let add_att = Attachment::new(&cid, &netns_file)
+        .with_ifname("eth0")
+        .with_pod_args(PodArgs {
+            pod_namespace: "prod".to_string(),
+            pod_name: "api-0".to_string(),
+            pod_infra_container_id: cid.clone(),
+            pod_uid: "uid-replay".to_string(),
+            ..Default::default()
+        })
+        .with_runtime_config(RuntimeConfigInput {
+            port_mappings: vec![PortMapping {
+                host_port: 19090,
+                container_port: 9090,
+                protocol: "tcp".to_string(),
+                host_ip: String::new(),
+            }],
+            ..Default::default()
+        });
+
+    rt.add(&cfg, &add_att).expect("ADD must succeed");
+
+    // Simulate restart: caller invokes DEL with ONLY container_id + ifname (empty netns,
+    // empty pod_args, empty runtime_config)!
+    let restarted = CniRuntime::new(rt.config().clone());
+    let ids_only_att = Attachment::new(&cid, PathBuf::new()).with_ifname("eth0");
+    restarted
+        .del(&cfg, &ids_only_att)
+        .expect("restart DEL with IDs only must succeed");
+
+    let stdin_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&del_stdin_log).unwrap()).unwrap();
+    assert!(
+        stdin_json.get("capabilities").is_none(),
+        "capabilities must be stripped from plugin stdin"
+    );
+    assert_eq!(
+        stdin_json["runtimeConfig"]["portMappings"][0]["hostPort"], 19090,
+        "restart DEL must replay saved journaled portMappings"
+    );
+    assert!(
+        stdin_json["prevResult"].is_object(),
+        "restart DEL must replay saved prevResult"
+    );
+
+    let env_text = fs::read_to_string(&del_env_log).unwrap();
+    assert!(
+        env_text.contains(&format!("NETNS={}", netns_file.display())),
+        "restart DEL must replay existing journaled netns, got: {env_text}"
+    );
+    assert!(
+        env_text.contains("K8S_POD_NAMESPACE=prod") && env_text.contains("K8S_POD_NAME=api-0"),
+        "restart DEL must replay saved journaled pod_args, got: {env_text}"
+    );
+}
+
+#[test]
+fn same_container_eth0_and_net1_serialize_under_sandbox_lock() {
+    let ws = TempWorkspace::new("sandbox-lock");
+    let bin_dir = ws.subdir("bin");
+    let events_file = ws.root.join("events.log");
+
+    write_executable(
+        &bin_dir.join("slow-plugin"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo "ENTER:$CNI_IFNAME" >> "{events}"
+  sleep 0.15
+  echo "EXIT:$CNI_IFNAME" >> "{events}"
+  echo '{{"cniVersion":"1.1.0","interfaces":[{{"name":"'"$CNI_IFNAME"'","sandbox":"/run/netns/x"}}]}}'
+fi
+exit 0
+"#,
+            events = events_file.display()
+        ),
+    );
+
+    let rt = std::sync::Arc::new(CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    }));
+
+    let cfg = std::sync::Arc::new(
+        NetworkConfigList::from_json_str(
+            r#"{
+                "cniVersion": "1.1.0",
+                "name": "rk-lock-net",
+                "plugins": [{ "type": "slow-plugin" }]
+            }"#,
+            true,
+        )
+        .unwrap(),
+    );
+
+    // Pre-warm VERSION cache so both threads hit ADD concurrently.
+    rt.version("slow-plugin").unwrap();
+
+    let cid = derive_sandbox_container_id("pod-same-container", 0);
+    let rt1 = std::sync::Arc::clone(&rt);
+    let cfg1 = std::sync::Arc::clone(&cfg);
+    let cid1 = cid.clone();
+    let t1 = std::thread::spawn(move || {
+        let att = Attachment::new(cid1, "/run/netns/fake-lock").with_ifname("eth0");
+        rt1.add(&cfg1, &att).unwrap();
+    });
+
+    let rt2 = std::sync::Arc::clone(&rt);
+    let cfg2 = std::sync::Arc::clone(&cfg);
+    let cid2 = cid.clone();
+    let t2 = std::thread::spawn(move || {
+        let att = Attachment::new(cid2, "/run/netns/fake-lock").with_ifname("net1");
+        rt2.add(&cfg2, &att).unwrap();
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let lines: Vec<String> = fs::read_to_string(&events_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 4 enter/exit events, got: {lines:?}"
+    );
+    // Strict serialization: first attachment must ENTER then EXIT before second ENTERs!
+    let first_iface = lines[0]
+        .strip_prefix("ENTER:")
+        .expect("first event must be ENTER");
+    assert_eq!(
+        lines[1],
+        format!("EXIT:{first_iface}"),
+        "same container_id eth0 & net1 must NOT overlap, events: {lines:?}"
+    );
+    let second_iface = lines[2]
+        .strip_prefix("ENTER:")
+        .expect("third event must be ENTER");
+    assert_ne!(first_iface, second_iface);
+    assert_eq!(lines[3], format!("EXIT:{second_iface}"));
+}
+
+#[test]
+fn stock_flannel_net_conf_host_gw_is_rejected_over_tailscale0() {
+    let ws = TempWorkspace::new("stock-flannel");
+    let sysfs = ws.subdir("sysfs");
+    let ts_dir = sysfs.join("tailscale0");
+    fs::create_dir_all(&ts_dir).unwrap();
+    fs::write(ts_dir.join("mtu"), "1280\n").unwrap();
+    fs::write(ts_dir.join("type"), "65534\n").unwrap();
+
+    let flannel_net_conf = ws.root.join("net-conf.json");
+    fs::write(
+        &flannel_net_conf,
+        r#"{
+            "Network": "10.244.0.0/16",
+            "Backend": {
+                "Type": "host-gw"
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![PathBuf::from("/opt/cni/bin")],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::default(),
+        sysfs_net_dir: sysfs,
+        flannel_net_conf_path: flannel_net_conf,
+    });
+
+    // Stock Flannel CNI conflist has NO inline backend field — backend comes from net-conf.json.
+    let stock_flannel_cfg = NetworkConfigList::from_json_str(
+        r#"{
+            "cniVersion": "1.0.0",
+            "name": "cbr0",
+            "plugins": [
+                {
+                    "type": "flannel",
+                    "delegate": {
+                        "hairpinMode": true,
+                        "isDefaultGateway": true
+                    }
+                }
+            ]
+        }"#,
+        true,
+    )
+    .unwrap();
+
+    let cid = derive_sandbox_container_id("pod-stock-flannel", 0);
+    let att = Attachment::new(&cid, "/run/netns/fake-flannel");
+    let err = rt.add(&stock_flannel_cfg, &att).unwrap_err();
+    assert!(
+        matches!(err.kind(), CniErrorKind::IncompatibleUnderlay { .. }),
+        "stock Flannel net-conf.json host-gw must be rejected over tailscale0, got: {err}"
+    );
+}
+
+#[test]
+fn normal_del_stops_on_first_plugin_error_preserving_journal() {
+    let ws = TempWorkspace::new("del-stop-first");
+    let bin_dir = ws.subdir("bin");
+    let trace_file = ws.root.join("trace.log");
+
+    write_executable(
+        &bin_dir.join("del-first"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+echo "del-first:$CNI_COMMAND" >> "{trace}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"1.1.0"}}'
+fi
+exit 0
+"#,
+            trace = trace_file.display()
+        ),
+    );
+    write_executable(
+        &bin_dir.join("del-fail"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+echo "del-fail:$CNI_COMMAND" >> "{trace}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"1.1.0"}}'
+  exit 0
+fi
+if [ "$CNI_COMMAND" = "DEL" ]; then
+  echo '{{"cniVersion":"1.1.0","code":102,"msg":"del failed"}}'
+  exit 1
+fi
+exit 0
+"#,
+            trace = trace_file.display()
+        ),
+    );
+
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+
+    let cfg = NetworkConfigList::from_json_str(
+        r#"{
+            "cniVersion": "1.1.0",
+            "name": "del-stop-net",
+            "plugins": [
+                { "type": "del-first" },
+                { "type": "del-fail" }
+            ]
+        }"#,
+        true,
+    )
+    .unwrap();
+
+    let cid = derive_sandbox_container_id("pod-del-stop", 0);
+    let att = Attachment::new(&cid, "/run/netns/fake-stop");
+    rt.add(&cfg, &att).unwrap();
+
+    fs::write(&trace_file, "").unwrap();
+    let err = rt.del(&cfg, &att).unwrap_err();
+    assert_eq!(err.plugin_error().unwrap().code, 102);
+
+    // Normal DEL must STOP on del-fail and NOT call del-first, while preserving journal!
+    let lines: Vec<String> = fs::read_to_string(&trace_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines, vec!["del-fail:DEL"]);
+    assert!(
+        rt.journal()
+            .load_committed(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_some(),
+        "committed journal must be preserved when normal DEL fails"
+    );
+    assert!(
+        rt.journal()
+            .load_deleting(&cfg.name, &cid, "eth0")
+            .unwrap()
+            .is_some(),
+        "deleting intent must be preserved when normal DEL fails"
+    );
+}
+
+#[test]
+fn mid_chain_add_invalid_json_stdout_triggers_reverse_del_rollback() {
+    let ws = TempWorkspace::new("add-bad-json-rollback");
+    let bin_dir = ws.subdir("bin");
+    let trace_file = ws.root.join("trace.log");
+
+    write_executable(
+        &bin_dir.join("good-p0"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+echo "good-p0:$CNI_COMMAND" >> "{trace}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"1.1.0"}}'
+fi
+exit 0
+"#,
+            trace = trace_file.display()
+        ),
+    );
+    write_executable(
+        &bin_dir.join("bad-json-p1"),
+        &format!(
+            r#"#!/usr/bin/env bash
+set -e
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+echo "bad-json-p1:$CNI_COMMAND" >> "{trace}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo 'NOT_VALID_JSON'
+fi
+exit 0
+"#,
+            trace = trace_file.display()
+        ),
+    );
+
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+
+    let cfg = NetworkConfigList::from_json_str(
+        r#"{
+            "cniVersion": "1.1.0",
+            "name": "bad-json-net",
+            "plugins": [
+                { "type": "good-p0" },
+                { "type": "bad-json-p1" }
+            ]
+        }"#,
+        true,
+    )
+    .unwrap();
+
+    let cid = derive_sandbox_container_id("pod-bad-json", 0);
+    let att = Attachment::new(&cid, "/run/netns/fake-badjson");
+    let err = rt.add(&cfg, &att).unwrap_err();
+    assert!(matches!(err.kind(), CniErrorKind::Json { .. }));
+
+    let lines: Vec<String> = fs::read_to_string(&trace_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "good-p0:ADD",
+            "bad-json-p1:ADD",
+            "bad-json-p1:DEL",
+            "good-p0:DEL",
+        ]
+    );
+    assert!(rt.journal().list_pending().unwrap().is_empty());
 }

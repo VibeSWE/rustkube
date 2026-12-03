@@ -47,21 +47,20 @@ pub use error::{
 };
 pub use journal::{DEFAULT_STATE_DIR, JournalEntry, JournalState, ResultJournal};
 pub use mtu::{
-    ARPHRD_NONE, ARPHRD_TUNNEL, ARPHRD_TUNNEL6, DEFAULT_SYSFS_NET_DIR, EncapOverhead,
-    MtuClampMode, MtuPolicy, ResolvedMtuPlan, TAILSCALE_IFACE, TAILSCALE_MTU, UnderlayInfo,
-    apply_plugin_config_mtu, apply_pod_route_mtu_clamp, probe_interface, resolve_mtu_plan,
-    validate_network_for_underlay,
+    ARPHRD_NONE, ARPHRD_TUNNEL, ARPHRD_TUNNEL6, DEFAULT_FLANNEL_NET_CONF_PATH,
+    DEFAULT_SYSFS_NET_DIR, EncapOverhead, MtuClampMode, MtuPolicy, ResolvedMtuPlan,
+    TAILSCALE_IFACE, TAILSCALE_MTU, UnderlayInfo, apply_plugin_config_mtu,
+    apply_pod_route_mtu_clamp, probe_interface, resolve_mtu_plan, validate_network_for_underlay,
+    validate_network_for_underlay_with_flannel_conf,
 };
 pub use netlink::{KernelLinkInfo, KernelRoute};
 pub use netns::{
     DEFAULT_NETNS_DIR, NetnsHandle, NetnsManager, clamp_routes_mtu_in_netns, delete_netns_path,
     get_link_info_in_netns, list_routes_in_netns, run_in_netns,
 };
-pub use runtime::{
-    CniRuntime, CniRuntimeConfig, DEFAULT_CONF_DIR, FailPoint, RecoveryReport,
-};
+pub use runtime::{CniRuntime, CniRuntimeConfig, DEFAULT_CONF_DIR, FailPoint, RecoveryReport};
 pub use types::{
-    Attachment, BandwidthConfig, CniCommand, CniResult, CniVersion, DnsConfig, Interface,
-    IpConfig, IpRange, PodArgs, PortMapping, Route, RuntimeConfigInput, RuntimeDnsConfig,
-    ValidAttachment, VersionInfo, derive_container_id, derive_sandbox_container_id,
+    Attachment, BandwidthConfig, CniCommand, CniResult, CniVersion, DnsConfig, Interface, IpConfig,
+    IpRange, PodArgs, PortMapping, Route, RuntimeConfigInput, RuntimeDnsConfig, ValidAttachment,
+    VersionInfo, derive_container_id, derive_sandbox_container_id,
 };

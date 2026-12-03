@@ -1,24 +1,25 @@
 //! High-level spec-strict CNI 1.0/1.1 runtime orchestrator.
 //!
 //! Coordinates lexicographical config discovery, per-sandbox concurrency
-//! locking, Tailscale/underlay validation & MTU clamping, write-ahead intent
-//! journaling (`pending` -> `committed` atomic rename + `fsync`), forward `ADD`,
+//! locking (keyed by `container_id` with a writer-preferring GC barrier),
+//! Tailscale/underlay validation & MTU clamping, write-ahead intent journaling
+//! (`pending` -> `committed`, durable `deleting` intent), forward `ADD`,
 //! strict reverse `DEL`, `CHECK`, CNI 1.1.0 `STATUS` / `GC`, and crash recovery.
 
 use std::collections::HashSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::config::{
-    NetworkConfigList, discover_default_network, discover_network_configs,
-};
+use crate::config::{NetworkConfigList, discover_default_network, discover_network_configs};
 use crate::error::{CniError, CniErrorKind};
 use crate::exec::{DEFAULT_BIN_DIR, DEFAULT_TIMEOUT, ExecEnv, PluginExecutor};
 use crate::journal::{DEFAULT_STATE_DIR, JournalEntry, ResultJournal};
 use crate::lock::SandboxLocker;
 use crate::mtu::{
-    DEFAULT_SYSFS_NET_DIR, MtuPolicy, ResolvedMtuPlan, apply_plugin_config_mtu,
-    apply_pod_route_mtu_clamp, resolve_mtu_plan, validate_network_for_underlay,
+    DEFAULT_FLANNEL_NET_CONF_PATH, DEFAULT_SYSFS_NET_DIR, MtuPolicy, ResolvedMtuPlan,
+    apply_plugin_config_mtu, apply_pod_route_mtu_clamp, resolve_mtu_plan,
+    validate_network_for_underlay_with_flannel_conf,
 };
 use crate::netns::{DEFAULT_NETNS_DIR, NetnsManager};
 use crate::types::{Attachment, CniCommand, CniResult, CniVersion, ValidAttachment, VersionInfo};
@@ -39,6 +40,21 @@ pub enum FailPoint {
     /// succeeded (e.g., `host-local` IPAM has already allocated an IP on disk!)
     /// and **before** the atomic `pending` -> `committed` journal rename.
     AfterAddBeforeCommit,
+    /// Simulate an abrupt crash right after persisting the durable `.deleting`
+    /// intent and before running reverse `DEL`.
+    AfterDeletingIntent,
+    /// Simulate an abrupt crash immediately after plugin `idx` finishes `DEL`
+    /// during reverse teardown (leaving `.deleting` on disk).
+    AfterPluginDel(usize),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DelErrorMode {
+    /// Normal `DEL`: stop on first plugin error, preserving journal records for retry.
+    StopOnFirstError,
+    /// Rollback / crash-recovery / GC stale teardown: attempt all remaining plugins
+    /// in reverse order and report errors so journal is retained on failure.
+    BestEffortContinue,
 }
 
 /// Configuration for [`CniRuntime`].
@@ -59,6 +75,9 @@ pub struct CniRuntimeConfig {
     pub mtu_policy: MtuPolicy,
     /// Sysfs net directory used to probe underlay MTU/type (default `/sys/class/net`).
     pub sysfs_net_dir: PathBuf,
+    /// Stock Flannel `net-conf.json` path checked for `Backend.Type == "host-gw"`
+    /// over L3 TUN underlays (default `/etc/kube-flannel/net-conf.json`).
+    pub flannel_net_conf_path: PathBuf,
 }
 
 impl Default for CniRuntimeConfig {
@@ -71,6 +90,7 @@ impl Default for CniRuntimeConfig {
             timeout: DEFAULT_TIMEOUT,
             mtu_policy: MtuPolicy::default(),
             sysfs_net_dir: PathBuf::from(DEFAULT_SYSFS_NET_DIR),
+            flannel_net_conf_path: PathBuf::from(DEFAULT_FLANNEL_NET_CONF_PATH),
         }
     }
 }
@@ -78,12 +98,14 @@ impl Default for CniRuntimeConfig {
 /// Summary returned by [`CniRuntime::recover_pending`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RecoveryReport {
-    /// Pending entries that were uncommitted and torn down via strict reverse `DEL`.
+    /// Uncommitted `.pending` or interrupted `.deleting` entries torn down via strict reverse `DEL`.
     pub reclaimed: Vec<ValidAttachment>,
     /// Stale `.pending` files whose committed record already existed (unlinked without teardown).
     pub finalized_stale_pending: Vec<ValidAttachment>,
-    /// Entries whose recovery `DEL` failed (their `.pending` files remain on disk for retry).
+    /// Entries whose recovery `DEL` failed (their journal files remain on disk for retry).
     pub failed: Vec<(ValidAttachment, String)>,
+    /// Corrupt `.pending` / `.deleting` files quarantined individually without aborting recovery.
+    pub quarantined_corrupt: Vec<(PathBuf, String)>,
 }
 
 /// Spec-strict CNI 1.0.0 / 1.1.0 runtime orchestrator (`libcni` equivalent).
@@ -102,7 +124,13 @@ impl CniRuntime {
         let executor = PluginExecutor::new(cfg.bin_dirs.clone(), cfg.timeout);
         let journal = ResultJournal::new(cfg.state_dir.clone());
         let netns = NetnsManager::new(cfg.netns_dir.clone());
-        Self { cfg, executor, journal, netns, locker: SandboxLocker::new() }
+        Self {
+            cfg,
+            executor,
+            journal,
+            netns,
+            locker: SandboxLocker::new(),
+        }
     }
 
     /// Access the active runtime configuration.
@@ -158,16 +186,61 @@ impl CniRuntime {
         failpoint: FailPoint,
     ) -> Result<CniResult, CniError> {
         validate_attachment_for_add(attachment)?;
-        let _guard = self.locker.lock_attachment(&attachment.container_id, &attachment.ifname);
+        let _guard = self.locker.lock_sandbox(&attachment.container_id);
+
+        // 0. Under the per-sandbox lock, check if this attachment already has an
+        //    incomplete DEL or an existing committed record BEFORE touching plugin 0.
+        //    Retrying ADD on an already-committed attachment converges on the cached
+        //    result and NEVER runs rollback DEL against a live attachment!
+        if self
+            .journal
+            .load_deleting(&config.name, &attachment.container_id, &attachment.ifname)?
+            .is_some()
+        {
+            return Err(CniError::journal(
+                "ADD",
+                format!(
+                    "attachment network='{}' container='{}' ifname='{}' has an incomplete DEL in progress; finish DEL or run recover_pending first",
+                    config.name, attachment.container_id, attachment.ifname
+                ),
+            ));
+        }
+
+        if let Some(committed) = self.journal.load_committed(
+            &config.name,
+            &attachment.container_id,
+            &attachment.ifname,
+        )? {
+            // Remove any leftover stale `.pending` file for this committed attachment.
+            let _ = self.journal.remove_pending(
+                &config.name,
+                &attachment.container_id,
+                &attachment.ifname,
+            );
+            return committed.result.ok_or_else(|| {
+                CniError::journal(
+                    "ADD",
+                    format!(
+                        "committed journal record for network='{}' container='{}' ifname='{}' is missing cached result",
+                        config.name, attachment.container_id, attachment.ifname
+                    ),
+                )
+            });
+        }
 
         // 1. Probe underlay, reject incompatible configs (e.g. flannel host-gw over L3 TUN tailscale0),
         //    and apply plugin-config MTU clamp if selected.
         let mtu_plan = self.resolve_mtu_plan()?;
-        validate_network_for_underlay(config, mtu_plan.underlay.as_ref())?;
-        let effective_config = apply_plugin_config_mtu(config, &mtu_plan);
+        validate_network_for_underlay_with_flannel_conf(
+            config,
+            mtu_plan.underlay.as_ref(),
+            Some(&self.cfg.flannel_net_conf_path),
+        )?;
+        let mut effective_config = apply_plugin_config_mtu(config, &mtu_plan);
 
-        // 2. Validate that all plugins support the config's cniVersion before mutating kernel/IPAM state.
-        self.verify_chain_versions(&effective_config)?;
+        // 2. Negotiate / validate that all plugins support a compatible CNI version
+        //    (handling both `cniVersion` and `cniVersions`) before mutating state.
+        effective_config.cni_version = self.negotiate_chain_version(&effective_config, None)?;
 
         let cni_args = attachment.pod_args.to_cni_args()?;
         let netns_str = attachment.netns.to_string_lossy().into_owned();
@@ -177,37 +250,43 @@ impl CniRuntime {
         self.journal.write_pending(&journal_entry)?;
 
         // 4. Execute plugin chain in strict forward order (0..N), threading prevResult.
+        //    Funnel ALL per-step errors (`build_plugin_stdin`, `exec`, JSON decode)
+        //    through the same reverse-DEL rollback path.
         let mut prev_result: Option<CniResult> = None;
         for (idx, plugin) in effective_config.plugins.iter().enumerate() {
-            let stdin_bytes = effective_config.build_plugin_stdin(
-                plugin,
-                prev_result.as_ref(),
-                Some(&attachment.runtime_config),
-                None,
-            )?;
+            let step_res: Result<CniResult, CniError> = (|| {
+                let stdin_bytes = effective_config.build_plugin_stdin(
+                    plugin,
+                    prev_result.as_ref(),
+                    Some(&attachment.runtime_config),
+                    None,
+                )?;
+                let env = ExecEnv {
+                    command: CniCommand::Add,
+                    container_id: Some(&attachment.container_id),
+                    netns: Some(&netns_str),
+                    ifname: Some(&attachment.ifname),
+                    cni_args: Some(&cni_args),
+                };
+                let out = self
+                    .executor
+                    .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
+                serde_json::from_slice(&out.stdout).map_err(|e| {
+                    CniError::json(
+                        format!("decode CNI ADD result from '{}'", plugin.plugin_type),
+                        e,
+                    )
+                })
+            })();
 
-            let env = ExecEnv {
-                command: CniCommand::Add,
-                container_id: Some(&attachment.container_id),
-                netns: Some(&netns_str),
-                ifname: Some(&attachment.ifname),
-                cni_args: Some(&cni_args),
-            };
-
-            match self.executor.exec(&plugin.plugin_type, &env, &stdin_bytes) {
-                Ok(out) => {
-                    let parsed: CniResult = serde_json::from_slice(&out.stdout).map_err(|e| {
-                        CniError::json(
-                            format!("decode CNI ADD result from '{}'", plugin.plugin_type),
-                            e,
-                        )
-                    })?;
+            match step_res {
+                Ok(parsed) => {
                     prev_result = Some(parsed);
                     journal_entry.completed_plugins = idx + 1;
                     journal_entry.result = prev_result.clone();
 
                     if failpoint == FailPoint::AfterPluginAdd(idx) {
-                        // Persist partial progress if needed and abort WITHOUT cleanup to simulate SIGKILL!
+                        // Persist partial progress and abort WITHOUT cleanup to simulate SIGKILL!
                         let _ = self.journal.write_pending(&journal_entry);
                         return Err(CniError::new(CniErrorKind::SimulatedCrash {
                             point: "AfterPluginAdd",
@@ -216,13 +295,15 @@ impl CniRuntime {
                 }
                 Err(add_err) => {
                     // Roll back in strict reverse order including plugin `idx` (which may have
-                    // partially allocated IPAM state before failing).
+                    // partially allocated IPAM state before failing or returning invalid JSON).
                     let rollback_res = self.exec_reverse_del(
                         &effective_config,
                         idx,
                         attachment,
                         &cni_args,
                         prev_result.as_ref(),
+                        DelErrorMode::BestEffortContinue,
+                        FailPoint::None,
                     );
                     if rollback_res.is_ok() {
                         let _ = self.journal.remove_pending(
@@ -251,6 +332,8 @@ impl CniRuntime {
                 attachment,
                 &cni_args,
                 Some(&final_result),
+                DelErrorMode::BestEffortContinue,
+                FailPoint::None,
             );
             if rollback_res.is_ok() {
                 let _ = self.journal.remove_pending(
@@ -284,15 +367,32 @@ impl CniRuntime {
     }
 
     /// Detach a sandbox from `config` by executing the plugin chain in **strict
-    /// reverse order** (`N-1` down to `0`), passing cached `prevResult` from disk.
+    /// reverse order** (`N-1` down to `0`), persisting a durable `.deleting` intent
+    /// before teardown and replaying saved journaled `config_list`, `prevResult`,
+    /// `pod_args`, `runtime_config`, and `netns` (omitting `CNI_NETNS` if the
+    /// netns path no longer exists).
     ///
-    /// Idempotent and valid even when `attachment.netns` is empty or already removed.
-    /// Journal entries are removed ONLY after reverse `DEL` succeeds; on failure
-    /// the journal is retained so retries never lose `prevResult`.
+    /// Normal `DEL` stops on the first plugin error, retaining journal records so
+    /// retries or [`Self::recover_pending`] can complete teardown cleanly.
     pub fn del(&self, config: &NetworkConfigList, attachment: &Attachment) -> Result<(), CniError> {
-        validate_attachment_ids(attachment)?;
-        let _guard = self.locker.lock_attachment(&attachment.container_id, &attachment.ifname);
+        self.del_with_failpoint(config, attachment, FailPoint::None)
+    }
 
+    /// Same as [`Self::del`], with an explicit [`FailPoint`] for interrupted-DEL testing.
+    pub fn del_with_failpoint(
+        &self,
+        config: &NetworkConfigList,
+        attachment: &Attachment,
+        failpoint: FailPoint,
+    ) -> Result<(), CniError> {
+        validate_attachment_ids(attachment)?;
+        let _guard = self.locker.lock_sandbox(&attachment.container_id);
+
+        let deleting = self.journal.load_deleting(
+            &config.name,
+            &attachment.container_id,
+            &attachment.ifname,
+        )?;
         let committed = self.journal.load_committed(
             &config.name,
             &attachment.container_id,
@@ -304,30 +404,69 @@ impl CniRuntime {
             &attachment.ifname,
         )?;
 
-        // Prefer the exact effective config_list & prevResult persisted at ADD time.
-        let effective_config = committed
+        // Prefer the journaled record (`deleting` -> `committed` -> `pending`) so
+        // restart teardown replays exact `config_list`, `prevResult`, `pod_args`,
+        // `runtime_config`, and `netns` (falling back to caller fields only when absent).
+        let journaled = deleting
             .as_ref()
-            .or(pending.as_ref())
-            .map(|e| &e.config_list)
-            .unwrap_or(config);
-        let prev_result = committed
+            .or(committed.as_ref())
+            .or(pending.as_ref());
+        let effective_config = journaled.map(|e| &e.config_list).unwrap_or(config);
+        let prev_result = deleting
             .as_ref()
             .and_then(|e| e.result.as_ref())
+            .or_else(|| committed.as_ref().and_then(|e| e.result.as_ref()))
             .or_else(|| pending.as_ref().and_then(|e| e.result.as_ref()));
+        let effective_attachment = match journaled {
+            Some(entry) => entry.merge_with_caller(attachment),
+            None => attachment.clone(),
+        };
 
-        let cni_args = attachment.pod_args.to_cni_args()?;
+        let cni_args = effective_attachment.pod_args.to_cni_args()?;
+
+        // Persist durable `.deleting` intent BEFORE executing reverse DEL so an
+        // interrupted DEL is always replayed by `recover_pending()`.
+        let deleting_entry = JournalEntry::new_deleting(
+            effective_config,
+            &effective_attachment,
+            prev_result.cloned(),
+        );
+        self.journal.write_deleting(&deleting_entry)?;
+
+        if failpoint == FailPoint::AfterDeletingIntent {
+            return Err(CniError::new(CniErrorKind::SimulatedCrash {
+                point: "AfterDeletingIntent",
+            }));
+        }
+
         let last_idx = effective_config.plugins.len().saturating_sub(1);
+        self.exec_reverse_del(
+            effective_config,
+            last_idx,
+            &effective_attachment,
+            &cni_args,
+            prev_result,
+            DelErrorMode::StopOnFirstError,
+            failpoint,
+        )?;
 
-        self.exec_reverse_del(effective_config, last_idx, attachment, &cni_args, prev_result)?;
-
-        // Remove journal files only after DEL succeeded cleanly.
-        self.journal.remove_committed(&config.name, &attachment.container_id, &attachment.ifname)?;
-        self.journal.remove_pending(&config.name, &attachment.container_id, &attachment.ifname)?;
+        // Remove committed and pending first, and remove `.deleting` LAST so any
+        // crash mid-cleanup still triggers idempotent replay on restart.
+        self.journal.remove_committed(
+            &config.name,
+            &attachment.container_id,
+            &attachment.ifname,
+        )?;
+        self.journal
+            .remove_pending(&config.name, &attachment.container_id, &attachment.ifname)?;
+        self.journal
+            .remove_deleting(&config.name, &attachment.container_id, &attachment.ifname)?;
         Ok(())
     }
 
     /// Verify a live attachment via CNI `CHECK` in forward order, supplying the
-    /// persisted `prevResult` from disk. Honors `config.disable_check`.
+    /// persisted `prevResult`, `pod_args`, `runtime_config`, and `netns` from disk.
+    /// Honors `config.disable_check`.
     pub fn check(
         &self,
         config: &NetworkConfigList,
@@ -336,50 +475,63 @@ impl CniRuntime {
         if config.disable_check {
             return Ok(());
         }
-        validate_attachment_for_add(attachment)?;
-        let ver = config.parsed_version()?;
-        if !ver.supports_check() {
-            return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-                required: ">= 0.4.0".to_string(),
-                found: config.cni_version.clone(),
-            }));
-        }
+        validate_attachment_ids(attachment)?;
 
-        let _guard = self.locker.lock_attachment(&attachment.container_id, &attachment.ifname);
-        let cached = self.journal.load_committed(
-            &config.name,
-            &attachment.container_id,
-            &attachment.ifname,
-        )?;
-        let prev_result = cached.as_ref().and_then(|e| e.result.as_ref()).ok_or_else(|| {
+        let _guard = self.locker.lock_sandbox(&attachment.container_id);
+        let cached = self
+            .journal
+            .load_committed(&config.name, &attachment.container_id, &attachment.ifname)?
+            .ok_or_else(|| {
+                CniError::journal(
+                    "CHECK",
+                    format!(
+                        "no committed CNI result cached for network='{}' container='{}' ifname='{}'",
+                        config.name, attachment.container_id, attachment.ifname
+                    ),
+                )
+            })?;
+
+        let prev_result = cached.result.as_ref().ok_or_else(|| {
             CniError::journal(
                 "CHECK",
                 format!(
-                    "no committed CNI result cached for network='{}' container='{}' ifname='{}'",
+                    "committed CNI record missing result for network='{}' container='{}' ifname='{}'",
                     config.name, attachment.container_id, attachment.ifname
                 ),
             )
         })?;
 
-        let effective_config = cached.as_ref().map(|e| &e.config_list).unwrap_or(config);
-        let cni_args = attachment.pod_args.to_cni_args()?;
-        let netns_str = attachment.netns.to_string_lossy().into_owned();
+        let effective_config = &cached.config_list;
+        let ver = effective_config.parsed_version()?;
+        if !ver.supports_check() {
+            return Err(CniError::new(CniErrorKind::UnsupportedVersion {
+                required: ">= 0.4.0".to_string(),
+                found: effective_config.cni_version.clone(),
+            }));
+        }
+
+        let effective_attachment = cached.merge_with_caller(attachment);
+        validate_attachment_for_add(&effective_attachment)?;
+
+        let cni_args = effective_attachment.pod_args.to_cni_args()?;
+        let netns_str = effective_attachment.netns.to_string_lossy().into_owned();
 
         for plugin in &effective_config.plugins {
             let stdin_bytes = effective_config.build_plugin_stdin(
                 plugin,
                 Some(prev_result),
-                Some(&attachment.runtime_config),
+                Some(&effective_attachment.runtime_config),
                 None,
             )?;
             let env = ExecEnv {
                 command: CniCommand::Check,
-                container_id: Some(&attachment.container_id),
+                container_id: Some(&effective_attachment.container_id),
                 netns: Some(&netns_str),
-                ifname: Some(&attachment.ifname),
+                ifname: Some(&effective_attachment.ifname),
                 cni_args: Some(&cni_args),
             };
-            self.executor.exec(&plugin.plugin_type, &env, &stdin_bytes)?;
+            self.executor
+                .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
         }
 
         Ok(())
@@ -387,26 +539,29 @@ impl CniRuntime {
 
     /// Run CNI 1.1.0 `STATUS` across all plugins in `config` in forward order.
     pub fn status(&self, config: &NetworkConfigList) -> Result<(), CniError> {
-        let ver = config.parsed_version()?;
-        if !ver.supports_status() {
-            return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-                required: "1.1.0".to_string(),
-                found: config.cni_version.clone(),
-            }));
-        }
-        self.verify_chain_versions(config)?;
+        let mut effective_config = config.clone();
+        effective_config.cni_version =
+            self.negotiate_chain_version(&effective_config, Some(CniVersion::V1_1_0))?;
 
-        for plugin in &config.plugins {
-            let stdin_bytes = config.build_plugin_stdin(plugin, None, None, None)?;
+        for plugin in &effective_config.plugins {
+            let stdin_bytes = effective_config.build_plugin_stdin(plugin, None, None, None)?;
             let env = ExecEnv::for_command(CniCommand::Status);
-            self.executor.exec(&plugin.plugin_type, &env, &stdin_bytes)?;
+            self.executor
+                .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
         }
         Ok(())
     }
 
-    /// Run CNI 1.1.0 `GC` across all plugins in `config` in reverse order with
-    /// `"cni.dev/valid-attachments"`, excluding concurrent `ADD`/`DEL`/`CHECK`
-    /// operations via the GC barrier, and prune stale committed journal files.
+    /// Run CNI 1.1.0 `GC` under the writer-preferring exclusive GC barrier:
+    ///
+    /// 1. For every cached committed attachment belonging to `config.name` that
+    ///    is **not** in `valid_attachments`, execute reverse `DEL` using its
+    ///    journaled parameters (`config_list`, `prevResult`, `pod_args`,
+    ///    `runtime_config`, and `netns` if it still exists else omitted), and
+    ///    remove the committed record **only** if `DEL` succeeds.
+    /// 2. Execute plugin `GC` in **configuration (forward) order**, injecting
+    ///    both `cni.dev/valid-attachments` and `cni.dev/attachments`, collecting
+    ///    all errors across the chain.
     pub fn gc(
         &self,
         config: &NetworkConfigList,
@@ -415,77 +570,233 @@ impl CniRuntime {
         if config.disable_gc {
             return Ok(());
         }
-        let ver = config.parsed_version()?;
-        if !ver.supports_gc() {
-            return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-                required: "1.1.0".to_string(),
-                found: config.cni_version.clone(),
-            }));
-        }
-        self.verify_chain_versions(config)?;
+        let mut effective_config = config.clone();
+        effective_config.cni_version =
+            self.negotiate_chain_version(&effective_config, Some(CniVersion::V1_1_0))?;
 
-        // Exclusive barrier: wait for in-flight ADD/DEL and prevent new ones during GC.
+        // Writer-preferring exclusive barrier: block new operations immediately and
+        // wait for all in-flight operations to drain before GC runs.
         let _gc_guard = self.locker.lock_gc();
 
-        let mut first_err: Option<CniError> = None;
-        for plugin in config.plugins.iter().rev() {
-            let stdin_bytes =
-                config.build_plugin_stdin(plugin, None, None, Some(valid_attachments))?;
-            let env = ExecEnv::for_command(CniCommand::Gc);
-            if let Err(err) = self.executor.exec(&plugin.plugin_type, &env, &stdin_bytes)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-
-        // Prune committed journal files for this network absent from `valid_attachments`.
         let live: HashSet<(&str, &str)> = valid_attachments
             .iter()
             .map(|va| (va.container_id.as_str(), va.ifname.as_str()))
             .collect();
-        for entry in self.journal.list_committed_for_network(&config.name)? {
-            if !live.contains(&(entry.container_id.as_str(), entry.ifname.as_str())) {
-                self.journal.remove_committed(
-                    &entry.network_name,
-                    &entry.container_id,
-                    &entry.ifname,
-                )?;
+
+        let mut errors: Vec<CniError> = Vec::new();
+
+        // 1. Reclaim stale cached committed attachments via reverse DEL before removing records.
+        for entry in self
+            .journal
+            .list_committed_for_network(&effective_config.name)?
+        {
+            if live.contains(&(entry.container_id.as_str(), entry.ifname.as_str())) {
+                continue;
+            }
+
+            let att = entry.to_attachment();
+            let cni_args = match att.pod_args.to_cni_args() {
+                Ok(a) => a,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+
+            let deleting_entry =
+                JournalEntry::new_deleting(&entry.config_list, &att, entry.result.clone());
+            if let Err(err) = self.journal.write_deleting(&deleting_entry) {
+                errors.push(err);
+                continue;
+            }
+
+            let last_idx = entry.config_list.plugins.len().saturating_sub(1);
+            match self.exec_reverse_del(
+                &entry.config_list,
+                last_idx,
+                &att,
+                &cni_args,
+                entry.result.as_ref(),
+                DelErrorMode::BestEffortContinue,
+                FailPoint::None,
+            ) {
+                Ok(()) => {
+                    if let Err(err) = self.journal.remove_committed(
+                        &entry.network_name,
+                        &entry.container_id,
+                        &entry.ifname,
+                    ) {
+                        errors.push(err);
+                        continue;
+                    }
+                    let _ = self.journal.remove_pending(
+                        &entry.network_name,
+                        &entry.container_id,
+                        &entry.ifname,
+                    );
+                    if let Err(err) = self.journal.remove_deleting(
+                        &entry.network_name,
+                        &entry.container_id,
+                        &entry.ifname,
+                    ) {
+                        errors.push(err);
+                    }
+                }
+                Err(err) => {
+                    // Preserve the committed & deleting records so future GC / recovery retries!
+                    errors.push(err);
+                }
             }
         }
 
-        Ok(())
+        // 2. Run plugin `GC` in configuration (forward) order, collecting all errors.
+        for plugin in &effective_config.plugins {
+            let stdin_bytes = match effective_config.build_plugin_stdin(
+                plugin,
+                None,
+                None,
+                Some(valid_attachments),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+            let env = ExecEnv::for_command(CniCommand::Gc);
+            if let Err(err) = self.executor.exec(&plugin.plugin_type, &env, &stdin_bytes) {
+                errors.push(err);
+            }
+        }
+
+        if errors.is_empty() {
+            return Ok(());
+        }
+        if errors.len() == 1 {
+            return Err(errors.remove(0));
+        }
+        let combined = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(CniError::journal(
+            "GC",
+            format!("{} GC errors: {combined}", errors.len()),
+        ))
     }
 
-    /// Scan `state_dir` for uncommitted `*.pending` write-ahead intent entries
-    /// left behind by a prior crash and reclaim their resources via strict
-    /// reverse `DEL`.
+    /// Scan `state_dir` for interrupted `.deleting` and uncommitted `.pending`
+    /// write-ahead intent entries left behind by a prior crash, quarantine any
+    /// corrupt files individually, and reclaim resources via strict reverse `DEL`.
     pub fn recover_pending(&self) -> Result<RecoveryReport, CniError> {
-        let pending_entries = self.journal.list_pending()?;
-        let mut report = RecoveryReport::default();
+        let deleting_scan = self.journal.scan_deleting_with_quarantine()?;
+        let pending_scan = self.journal.scan_pending_with_quarantine()?;
 
-        for entry in pending_entries {
-            let _guard = self.locker.lock_attachment(&entry.container_id, &entry.ifname);
+        let mut report = RecoveryReport::default();
+        report.quarantined_corrupt.extend(deleting_scan.quarantined);
+        report.quarantined_corrupt.extend(pending_scan.quarantined);
+
+        // 1. Replay interrupted `.deleting` entries first.
+        for entry in deleting_scan.entries {
+            let _guard = self.locker.lock_sandbox(&entry.container_id);
             let va = ValidAttachment {
                 container_id: entry.container_id.clone(),
                 ifname: entry.ifname.clone(),
             };
 
+            let Some(current) = self.journal.load_deleting(
+                &entry.network_name,
+                &entry.container_id,
+                &entry.ifname,
+            )?
+            else {
+                continue;
+            };
+
+            let attachment = current.to_attachment();
+            let cni_args = attachment.pod_args.to_cni_args().unwrap_or_default();
+            let last_idx = current.config_list.plugins.len().saturating_sub(1);
+
+            match self.exec_reverse_del(
+                &current.config_list,
+                last_idx,
+                &attachment,
+                &cni_args,
+                current.result.as_ref(),
+                DelErrorMode::BestEffortContinue,
+                FailPoint::None,
+            ) {
+                Ok(()) => {
+                    self.journal.remove_committed(
+                        &current.network_name,
+                        &current.container_id,
+                        &current.ifname,
+                    )?;
+                    self.journal.remove_pending(
+                        &current.network_name,
+                        &current.container_id,
+                        &current.ifname,
+                    )?;
+                    self.journal.remove_deleting(
+                        &current.network_name,
+                        &current.container_id,
+                        &current.ifname,
+                    )?;
+                    report.reclaimed.push(va);
+                }
+                Err(err) => {
+                    report.failed.push((va, err.to_string()));
+                }
+            }
+        }
+
+        // 2. Replay uncommitted `.pending` entries.
+        for entry in pending_scan.entries {
+            let _guard = self.locker.lock_sandbox(&entry.container_id);
+            let va = ValidAttachment {
+                container_id: entry.container_id.clone(),
+                ifname: entry.ifname.clone(),
+            };
+
+            // Re-check under the lock in case `.deleting` replay or another caller removed it.
+            let Some(current) = self.journal.load_pending(
+                &entry.network_name,
+                &entry.container_id,
+                &entry.ifname,
+            )?
+            else {
+                continue;
+            };
+
+            // If an unresolved `.deleting` record exists for the same key, defer to it.
+            if self
+                .journal
+                .load_deleting(
+                    &current.network_name,
+                    &current.container_id,
+                    &current.ifname,
+                )?
+                .is_some()
+            {
+                continue;
+            }
+
             // If the committed record already exists, the crash happened right after
             // atomic commit and before unlinking `.pending` — simply remove `.pending`.
             if self
                 .journal
-                .load_committed(&entry.network_name, &entry.container_id, &entry.ifname)?
+                .load_committed(
+                    &current.network_name,
+                    &current.container_id,
+                    &current.ifname,
+                )?
                 .is_some()
             {
                 self.journal.remove_pending(
-                    &entry.network_name,
-                    &entry.container_id,
-                    &entry.ifname,
+                    &current.network_name,
+                    &current.container_id,
+                    &current.ifname,
                 )?;
                 report.finalized_stale_pending.push(va);
                 continue;
@@ -494,22 +805,24 @@ impl CniRuntime {
             // Otherwise, the crash happened during ADD or between ADD and commit.
             // Run strict reverse DEL across the entire effective plugin chain so every
             // plugin (especially IPAM like `host-local`) reclaims any allocated state.
-            let attachment = entry.to_attachment();
+            let attachment = current.to_attachment();
             let cni_args = attachment.pod_args.to_cni_args().unwrap_or_default();
-            let last_idx = entry.config_list.plugins.len().saturating_sub(1);
+            let last_idx = current.config_list.plugins.len().saturating_sub(1);
 
             match self.exec_reverse_del(
-                &entry.config_list,
+                &current.config_list,
                 last_idx,
                 &attachment,
                 &cni_args,
-                entry.result.as_ref(),
+                current.result.as_ref(),
+                DelErrorMode::BestEffortContinue,
+                FailPoint::None,
             ) {
                 Ok(()) => {
                     self.journal.remove_pending(
-                        &entry.network_name,
-                        &entry.container_id,
-                        &entry.ifname,
+                        &current.network_name,
+                        &current.container_id,
+                        &current.ifname,
                     )?;
                     report.reclaimed.push(va);
                 }
@@ -523,21 +836,58 @@ impl CniRuntime {
         Ok(report)
     }
 
-    fn verify_chain_versions(&self, config: &NetworkConfigList) -> Result<(), CniError> {
-        let wanted: CniVersion = config.parsed_version()?;
-        let wanted_str = wanted.to_string();
+    fn negotiate_chain_version(
+        &self,
+        config: &NetworkConfigList,
+        min_required: Option<CniVersion>,
+    ) -> Result<String, CniError> {
+        let candidates = config.candidate_versions()?;
+        let eligible: Vec<CniVersion> = match min_required {
+            Some(min_ver) => candidates.into_iter().filter(|v| *v >= min_ver).collect(),
+            None => candidates,
+        };
+        if eligible.is_empty() {
+            return Err(CniError::new(CniErrorKind::UnsupportedVersion {
+                required: min_required
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "1.0.0 or 1.1.0".to_string()),
+                found: config.cni_version.clone(),
+            }));
+        }
+
+        let mut plugin_infos = Vec::with_capacity(config.plugins.len());
         for plugin in &config.plugins {
             let info = self.executor.query_version(&plugin.plugin_type)?;
-            if !info.supports(&wanted_str) {
-                return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-                    required: format!("plugin '{}' supporting {}", plugin.plugin_type, wanted_str),
-                    found: info.supported_versions.join(", "),
-                }));
+            plugin_infos.push((plugin.plugin_type.as_str(), info));
+        }
+
+        for candidate in &eligible {
+            let cand_str = candidate.to_string();
+            if plugin_infos
+                .iter()
+                .all(|(_, info)| info.supports(&cand_str))
+            {
+                return Ok(cand_str);
             }
         }
-        Ok(())
+
+        let wanted = eligible
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let details = plugin_infos
+            .iter()
+            .map(|(p, info)| format!("{p}: [{}]", info.supported_versions.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(CniError::new(CniErrorKind::UnsupportedVersion {
+            required: format!("all plugins supporting {wanted}"),
+            found: details,
+        }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_reverse_del(
         &self,
         config: &NetworkConfigList,
@@ -545,33 +895,61 @@ impl CniRuntime {
         attachment: &Attachment,
         cni_args: &str,
         prev_result: Option<&CniResult>,
+        mode: DelErrorMode,
+        failpoint: FailPoint,
     ) -> Result<(), CniError> {
         if config.plugins.is_empty() {
             return Ok(());
         }
         let max_idx = from_idx.min(config.plugins.len() - 1);
-        let netns_str = attachment.netns.to_string_lossy().into_owned();
+
+        // For DEL, omit `CNI_NETNS` when the path is empty OR no longer exists on disk
+        // so plugins (like `bridge` / `host-local`) tear down IPAM cleanly after netns removal.
+        let netns_opt = if !attachment.netns.as_os_str().is_empty() && attachment.netns.exists() {
+            Some(attachment.netns.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
         let mut first_err: Option<CniError> = None;
 
         // Strict reverse order: max_idx down to 0!
-        for plugin in config.plugins[..=max_idx].iter().rev() {
-            let stdin_bytes = config.build_plugin_stdin(
-                plugin,
-                prev_result,
-                Some(&attachment.runtime_config),
-                None,
-            )?;
-            let env = ExecEnv {
-                command: CniCommand::Del,
-                container_id: Some(&attachment.container_id),
-                netns: if netns_str.is_empty() { None } else { Some(&netns_str) },
-                ifname: Some(&attachment.ifname),
-                cni_args: Some(cni_args),
-            };
-            if let Err(err) = self.executor.exec(&plugin.plugin_type, &env, &stdin_bytes)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+        for (idx, plugin) in config.plugins[..=max_idx].iter().enumerate().rev() {
+            let step_res = (|| {
+                let stdin_bytes = config.build_plugin_stdin(
+                    plugin,
+                    prev_result,
+                    Some(&attachment.runtime_config),
+                    None,
+                )?;
+                let env = ExecEnv {
+                    command: CniCommand::Del,
+                    container_id: Some(&attachment.container_id),
+                    netns: netns_opt.as_deref(),
+                    ifname: Some(&attachment.ifname),
+                    cni_args: Some(cni_args),
+                };
+                self.executor
+                    .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
+                Ok(())
+            })();
+
+            match step_res {
+                Ok(()) => {
+                    if failpoint == FailPoint::AfterPluginDel(idx) {
+                        return Err(CniError::new(CniErrorKind::SimulatedCrash {
+                            point: "AfterPluginDel",
+                        }));
+                    }
+                }
+                Err(err) => match mode {
+                    DelErrorMode::StopOnFirstError => return Err(err),
+                    DelErrorMode::BestEffortContinue => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                },
             }
         }
 
@@ -584,10 +962,27 @@ impl CniRuntime {
 
 fn validate_attachment_ids(attachment: &Attachment) -> Result<(), CniError> {
     if attachment.container_id.trim().is_empty() {
-        return Err(CniError::invalid_config("CNI_CONTAINERID must not be empty"));
+        return Err(CniError::invalid_config(
+            "CNI_CONTAINERID must not be empty",
+        ));
+    }
+    if attachment.container_id.contains('\0') {
+        return Err(CniError::invalid_config(
+            "CNI_CONTAINERID must not contain interior NUL bytes",
+        ));
     }
     if attachment.ifname.trim().is_empty() {
         return Err(CniError::invalid_config("CNI_IFNAME must not be empty"));
+    }
+    if attachment.ifname.contains('\0') {
+        return Err(CniError::invalid_config(
+            "CNI_IFNAME must not contain interior NUL bytes",
+        ));
+    }
+    if attachment.netns.as_os_str().as_bytes().contains(&0) {
+        return Err(CniError::invalid_config(
+            "CNI_NETNS must not contain interior NUL bytes",
+        ));
     }
     Ok(())
 }
@@ -595,7 +990,9 @@ fn validate_attachment_ids(attachment: &Attachment) -> Result<(), CniError> {
 fn validate_attachment_for_add(attachment: &Attachment) -> Result<(), CniError> {
     validate_attachment_ids(attachment)?;
     if attachment.netns.as_os_str().is_empty() {
-        return Err(CniError::invalid_config("CNI_NETNS must not be empty for ADD/CHECK"));
+        return Err(CniError::invalid_config(
+            "CNI_NETNS must not be empty for ADD/CHECK",
+        ));
     }
     Ok(())
 }

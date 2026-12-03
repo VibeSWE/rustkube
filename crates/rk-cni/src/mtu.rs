@@ -22,6 +22,8 @@ pub const ARPHRD_TUNNEL: u16 = 768;
 pub const ARPHRD_TUNNEL6: u16 = 769;
 /// Default Linux sysfs net directory.
 pub const DEFAULT_SYSFS_NET_DIR: &str = "/sys/class/net";
+/// Default stock Flannel network configuration path (`Backend.Type == "host-gw"`).
+pub const DEFAULT_FLANNEL_NET_CONF_PATH: &str = "/etc/kube-flannel/net-conf.json";
 
 /// Detected properties of the cluster's underlay network interface.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -143,7 +145,10 @@ pub struct ResolvedMtuPlan {
 
 /// Inspect `/sys/class/net/<iface>` (or a custom sysfs root for tests) for
 /// interface MTU and L3 TUN detection.
-pub fn probe_interface(sysfs_net_dir: &Path, iface: &str) -> Result<Option<UnderlayInfo>, CniError> {
+pub fn probe_interface(
+    sysfs_net_dir: &Path,
+    iface: &str,
+) -> Result<Option<UnderlayInfo>, CniError> {
     let dir = sysfs_net_dir.join(iface);
     if !dir.exists() {
         return Ok(None);
@@ -167,7 +172,10 @@ pub fn probe_interface(sysfs_net_dir: &Path, iface: &str) -> Result<Option<Under
     let has_tun_flags = dir.join("tun_flags").exists();
     let is_l3_tun = iface == TAILSCALE_IFACE
         || has_tun_flags
-        || matches!(arphrd_type, Some(ARPHRD_NONE | ARPHRD_TUNNEL | ARPHRD_TUNNEL6));
+        || matches!(
+            arphrd_type,
+            Some(ARPHRD_NONE | ARPHRD_TUNNEL | ARPHRD_TUNNEL6)
+        );
 
     Ok(Some(UnderlayInfo {
         interface: iface.to_string(),
@@ -185,13 +193,25 @@ pub fn resolve_mtu_plan(
     match policy {
         MtuPolicy::Disabled => {
             let underlay = probe_interface(sysfs_net_dir, TAILSCALE_IFACE)?;
-            Ok(ResolvedMtuPlan { underlay, clamp_mtu: None, mode: MtuClampMode::PerRouteRtaxMtu })
+            Ok(ResolvedMtuPlan {
+                underlay,
+                clamp_mtu: None,
+                mode: MtuClampMode::PerRouteRtaxMtu,
+            })
         }
         MtuPolicy::Fixed { mtu, mode } => {
             let underlay = probe_interface(sysfs_net_dir, TAILSCALE_IFACE)?;
-            Ok(ResolvedMtuPlan { underlay, clamp_mtu: Some(*mtu), mode: *mode })
+            Ok(ResolvedMtuPlan {
+                underlay,
+                clamp_mtu: Some(*mtu),
+                mode: *mode,
+            })
         }
-        MtuPolicy::Auto { underlay_iface, encap, mode } => {
+        MtuPolicy::Auto {
+            underlay_iface,
+            encap,
+            mode,
+        } => {
             let target_iface = underlay_iface.as_deref().unwrap_or(TAILSCALE_IFACE);
             let underlay = probe_interface(sysfs_net_dir, target_iface)?;
             let clamp_mtu = underlay.as_ref().and_then(|u| {
@@ -202,7 +222,11 @@ pub fn resolve_mtu_plan(
                     None
                 }
             });
-            Ok(ResolvedMtuPlan { underlay, clamp_mtu, mode: *mode })
+            Ok(ResolvedMtuPlan {
+                underlay,
+                clamp_mtu,
+                mode: *mode,
+            })
         }
     }
 }
@@ -210,12 +234,25 @@ pub fn resolve_mtu_plan(
 /// Validate that `config` is compatible with the detected `underlay`.
 ///
 /// Specifically rejects `flannel` configured with the `host-gw` backend over an
-/// L3 TUN underlay such as `tailscale0` (Track 08 §2.3 & Fable §3.7), because
-/// `host-gw` installs L2 next-hop routes requiring direct Ethernet adjacency and
-/// silently fails or blackholes traffic over an L3 TUN device.
+/// L3 TUN underlay such as `tailscale0` (Track 08 §2.3 & Fable §3.7), checking
+/// inline plugin JSON, Flannel `subnetFile`, and `/etc/kube-flannel/net-conf.json`.
 pub fn validate_network_for_underlay(
     config: &NetworkConfigList,
     underlay: Option<&UnderlayInfo>,
+) -> Result<(), CniError> {
+    validate_network_for_underlay_with_flannel_conf(
+        config,
+        underlay,
+        Some(Path::new(DEFAULT_FLANNEL_NET_CONF_PATH)),
+    )
+}
+
+/// Same as [`validate_network_for_underlay`], with an explicit Flannel
+/// `net-conf.json` path (default [`DEFAULT_FLANNEL_NET_CONF_PATH`]).
+pub fn validate_network_for_underlay_with_flannel_conf(
+    config: &NetworkConfigList,
+    underlay: Option<&UnderlayInfo>,
+    flannel_net_conf_path: Option<&Path>,
 ) -> Result<(), CniError> {
     let Some(underlay) = underlay else {
         return Ok(());
@@ -225,7 +262,9 @@ pub fn validate_network_for_underlay(
     }
 
     for plugin in &config.plugins {
-        if plugin.plugin_type == "flannel" && is_flannel_host_gw(&plugin.raw)? {
+        if plugin.plugin_type == "flannel"
+            && is_flannel_host_gw(&plugin.raw, flannel_net_conf_path)?
+        {
             return Err(CniError::new(CniErrorKind::IncompatibleUnderlay {
                 plugin: "flannel (host-gw)".to_string(),
                 underlay: underlay.interface.clone(),
@@ -236,52 +275,90 @@ pub fn validate_network_for_underlay(
     Ok(())
 }
 
-fn is_flannel_host_gw(raw: &serde_json::Map<String, Value>) -> Result<bool, CniError> {
-    // Check inline backend fields sometimes present in flannel configs / tests:
-    //   "backend": { "type": "host-gw" } or "Backend": { "Type": "host-gw" }
-    //   "backendType": "host-gw" or "flannelBackend": "host-gw"
+fn extract_inline_flannel_backend(raw: &serde_json::Map<String, Value>) -> Option<&str> {
     for key in ["backendType", "flannelBackend", "backend_type"] {
-        if let Some(s) = raw.get(key).and_then(Value::as_str)
-            && s.eq_ignore_ascii_case("host-gw")
-        {
-            return Ok(true);
+        if let Some(s) = raw.get(key).and_then(Value::as_str) {
+            return Some(s);
         }
     }
 
     for key in ["backend", "Backend"] {
         if let Some(val) = raw.get(key) {
-            if let Some(s) = val.as_str()
-                && s.eq_ignore_ascii_case("host-gw")
-            {
-                return Ok(true);
+            if let Some(s) = val.as_str() {
+                return Some(s);
             }
             if let Some(obj) = val.as_object() {
                 for tk in ["type", "Type"] {
-                    if let Some(s) = obj.get(tk).and_then(Value::as_str)
-                        && s.eq_ignore_ascii_case("host-gw")
-                    {
-                        return Ok(true);
+                    if let Some(s) = obj.get(tk).and_then(Value::as_str) {
+                        return Some(s);
                     }
                 }
             }
         }
     }
 
-    // Check flannel's subnetFile (default `/run/flannel/subnet.env`) if explicitly
-    // configured via `subnetFile` and readable on disk (FLANNEL_BACKEND_TYPE=host-gw).
+    None
+}
+
+fn check_flannel_net_conf_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&content) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if let Some(backend) = extract_inline_flannel_backend(obj) {
+        return backend.eq_ignore_ascii_case("host-gw");
+    }
+    false
+}
+
+fn is_flannel_host_gw(
+    raw: &serde_json::Map<String, Value>,
+    flannel_net_conf_path: Option<&Path>,
+) -> Result<bool, CniError> {
+    // 1. Check inline backend fields sometimes present in flannel configs / tests:
+    //    "backend": { "type": "host-gw" } or "Backend": { "Type": "host-gw" }
+    //    "backendType": "host-gw" or "flannelBackend": "host-gw"
+    if let Some(backend) = extract_inline_flannel_backend(raw) {
+        return Ok(backend.eq_ignore_ascii_case("host-gw"));
+    }
+
+    // 2. Check flannel's subnetFile (e.g. `/run/flannel/subnet.env`) if explicitly
+    //    configured via `subnetFile` and readable on disk (`FLANNEL_BACKEND_TYPE=host-gw`).
     if let Some(subnet_file) = raw.get("subnetFile").and_then(Value::as_str) {
         let path = PathBuf::from(subnet_file);
-        if path.is_file()
-            && let Ok(content) = fs::read_to_string(&path)
-        {
-            for line in content.lines() {
-                let line = line.trim();
-                if let Some(val) = line.strip_prefix("FLANNEL_BACKEND_TYPE=")
-                    && val.trim_matches('"').eq_ignore_ascii_case("host-gw")
-                {
-                    return Ok(true);
+        if path.is_file() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                for line in content.lines() {
+                    let line = line.trim();
+                    if let Some(val) = line.strip_prefix("FLANNEL_BACKEND_TYPE=") {
+                        if val.trim_matches('"').eq_ignore_ascii_case("host-gw") {
+                            return Ok(true);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    // 3. Check stock Flannel `net-conf.json` (inline `netConfFile` override if present,
+    //    or the configured `flannel_net_conf_path` such as `/etc/kube-flannel/net-conf.json`)
+    //    parsing `Backend.Type == "host-gw"`.
+    if let Some(custom_net_conf) = raw.get("netConfFile").and_then(Value::as_str) {
+        if check_flannel_net_conf_file(Path::new(custom_net_conf)) {
+            return Ok(true);
+        }
+    }
+    if let Some(net_conf_path) = flannel_net_conf_path {
+        if check_flannel_net_conf_file(net_conf_path) {
+            return Ok(true);
         }
     }
 
@@ -297,7 +374,10 @@ pub fn apply_plugin_config_mtu(
     let Some(clamp_mtu) = plan.clamp_mtu else {
         return config.clone();
     };
-    if !matches!(plan.mode, MtuClampMode::PluginConfigMtu | MtuClampMode::Both) {
+    if !matches!(
+        plan.mode,
+        MtuClampMode::PluginConfigMtu | MtuClampMode::Both
+    ) {
         return config.clone();
     }
 
@@ -344,7 +424,10 @@ pub fn apply_pod_route_mtu_clamp(
     let Some(clamp_mtu) = plan.clamp_mtu else {
         return Ok(0);
     };
-    if !matches!(plan.mode, MtuClampMode::PerRouteRtaxMtu | MtuClampMode::Both) {
+    if !matches!(
+        plan.mode,
+        MtuClampMode::PerRouteRtaxMtu | MtuClampMode::Both
+    ) {
         return Ok(0);
     }
     if netns_path.as_os_str().is_empty() {
@@ -399,7 +482,10 @@ mod tests {
         )
         .unwrap();
         let err = validate_network_for_underlay(&host_gw_cfg, Some(underlay)).unwrap_err();
-        assert!(matches!(err.kind(), CniErrorKind::IncompatibleUnderlay { .. }));
+        assert!(matches!(
+            err.kind(),
+            CniErrorKind::IncompatibleUnderlay { .. }
+        ));
 
         // Allow flannel vxlan over tailscale0 (and verify vxlan overhead calculation = 1230).
         let vxlan_cfg = NetworkConfigList::from_json_str(
@@ -415,6 +501,74 @@ mod tests {
         .unwrap();
         validate_network_for_underlay(&vxlan_cfg, Some(underlay)).unwrap();
         assert_eq!(underlay.effective_pod_mtu(EncapOverhead::Vxlan), 1230);
+
+        let _ = fs::remove_dir_all(&sysfs);
+    }
+
+    #[test]
+    fn rejects_stock_flannel_net_conf_json_host_gw_over_tailscale() {
+        let sysfs = temp_sysfs("flannel-netconf");
+        let net_conf = sysfs.join("net-conf.json");
+        fs::write(
+            &net_conf,
+            r#"{
+                "Network": "10.244.0.0/16",
+                "Backend": {
+                    "Type": "host-gw"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let underlay = UnderlayInfo {
+            interface: TAILSCALE_IFACE.to_string(),
+            mtu: TAILSCALE_MTU,
+            arphrd_type: Some(ARPHRD_NONE),
+            is_l3_tun: true,
+        };
+
+        // Stock Flannel CNI conflist has NO inline backend field.
+        let stock_flannel = NetworkConfigList::from_json_str(
+            r#"{
+                "cniVersion": "1.0.0",
+                "name": "cbr0",
+                "plugins": [
+                    {
+                        "type": "flannel",
+                        "delegate": {
+                            "hairpinMode": true,
+                            "isDefaultGateway": true
+                        }
+                    }
+                ]
+            }"#,
+            true,
+        )
+        .unwrap();
+
+        let err = validate_network_for_underlay_with_flannel_conf(
+            &stock_flannel,
+            Some(&underlay),
+            Some(&net_conf),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            CniErrorKind::IncompatibleUnderlay { .. }
+        ));
+
+        // Switching net-conf.json to vxlan must succeed.
+        fs::write(
+            &net_conf,
+            r#"{"Network":"10.244.0.0/16","Backend":{"Type":"vxlan"}}"#,
+        )
+        .unwrap();
+        validate_network_for_underlay_with_flannel_conf(
+            &stock_flannel,
+            Some(&underlay),
+            Some(&net_conf),
+        )
+        .unwrap();
 
         let _ = fs::remove_dir_all(&sysfs);
     }

@@ -31,7 +31,9 @@ impl PluginConfig {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| CniError::invalid_config("plugin config missing non-empty 'type' field"))?
+            .ok_or_else(|| {
+                CniError::invalid_config("plugin config missing non-empty 'type' field")
+            })?
             .to_string();
 
         validate_plugin_type(&plugin_type)?;
@@ -53,15 +55,22 @@ impl PluginConfig {
             }
         }
 
-        Ok(Self { plugin_type, capabilities, raw: obj })
+        Ok(Self {
+            plugin_type,
+            capabilities,
+            raw: obj,
+        })
     }
 }
 
 /// Normalized CNI network configuration list (from `.conflist`, `.conf`, or `.json`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkConfigList {
-    /// CNI specification version (`"1.0.0"` or `"1.1.0"`).
+    /// Selected CNI specification version (`"1.0.0"` or `"1.1.0"`).
     pub cni_version: String,
+    /// Optional CNI 1.1.0 `cniVersions` array for multi-version negotiation with plugins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cni_versions: Vec<String>,
     /// Network name.
     pub name: String,
     /// When `true`, `CHECK` is skipped and treated as a no-op.
@@ -93,21 +102,74 @@ impl NetworkConfigList {
             .as_object()
             .ok_or_else(|| CniError::invalid_config("CNI config root must be a JSON object"))?;
 
-        let cni_version = obj
+        let explicit_version = obj
             .get("cniVersion")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| CniError::invalid_config("CNI config missing 'cniVersion'"))?
-            .to_string();
+            .map(str::to_string);
 
-        let parsed_ver: CniVersion = cni_version.parse()?;
-        if !parsed_ver.is_cni_1x() {
-            return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-                required: "1.0.0 or 1.1.0".to_string(),
-                found: cni_version,
-            }));
+        let mut cni_versions = Vec::new();
+        if let Some(vers_val) = obj.get("cniVersions") {
+            let arr = vers_val.as_array().ok_or_else(|| {
+                CniError::invalid_config("CNI config 'cniVersions' must be an array of strings")
+            })?;
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CniError::invalid_config(
+                            "CNI config 'cniVersions' entries must be non-empty strings",
+                        )
+                    })?;
+                // Validate semver syntax.
+                let _: CniVersion = s.parse()?;
+                if !cni_versions.iter().any(|existing| existing == s) {
+                    cni_versions.push(s.to_string());
+                }
+            }
         }
+
+        let cni_version = if let Some(ver_str) = explicit_version {
+            let parsed_ver: CniVersion = ver_str.parse()?;
+            if !parsed_ver.is_cni_1x() {
+                return Err(CniError::new(CniErrorKind::UnsupportedVersion {
+                    required: "1.0.0 or 1.1.0".to_string(),
+                    found: ver_str,
+                }));
+            }
+            ver_str
+        } else if !cni_versions.is_empty() {
+            // Select the highest CNI 1.x version offered in `cniVersions`.
+            let mut best: Option<(CniVersion, String)> = None;
+            for v_str in &cni_versions {
+                let parsed: CniVersion = v_str.parse()?;
+                if parsed.is_cni_1x() {
+                    let replace = match &best {
+                        Some((cur, _)) => parsed > *cur,
+                        None => true,
+                    };
+                    if replace {
+                        best = Some((parsed, v_str.clone()));
+                    }
+                }
+            }
+            match best {
+                Some((_, s)) => s,
+                None => {
+                    return Err(CniError::new(CniErrorKind::UnsupportedVersion {
+                        required: "1.0.0 or 1.1.0".to_string(),
+                        found: cni_versions.join(", "),
+                    }));
+                }
+            }
+        } else {
+            return Err(CniError::invalid_config(
+                "CNI config missing 'cniVersion' or 'cniVersions'",
+            ));
+        };
 
         let name = obj
             .get("name")
@@ -119,10 +181,18 @@ impl NetworkConfigList {
 
         validate_network_name(&name)?;
 
-        let disable_check = obj.get("disableCheck").and_then(Value::as_bool).unwrap_or(false);
-        let disable_gc = obj.get("disableGC").and_then(Value::as_bool).unwrap_or(false);
-        let load_only_in_memory =
-            obj.get("loadOnlyInMemory").and_then(Value::as_bool).unwrap_or(false);
+        let disable_check = obj
+            .get("disableCheck")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let disable_gc = obj
+            .get("disableGC")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let load_only_in_memory = obj
+            .get("loadOnlyInMemory")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let plugins = if is_conflist || obj.contains_key("plugins") {
             let arr = obj
@@ -130,7 +200,9 @@ impl NetworkConfigList {
                 .and_then(Value::as_array)
                 .ok_or_else(|| CniError::invalid_config(".conflist missing 'plugins' array"))?;
             if arr.is_empty() {
-                return Err(CniError::invalid_config(".conflist 'plugins' array must not be empty"));
+                return Err(CniError::invalid_config(
+                    ".conflist 'plugins' array must not be empty",
+                ));
             }
             let mut out = Vec::with_capacity(arr.len());
             for (idx, item) in arr.iter().enumerate() {
@@ -146,11 +218,13 @@ impl NetworkConfigList {
             plugin_obj.remove("disableCheck");
             plugin_obj.remove("disableGC");
             plugin_obj.remove("loadOnlyInMemory");
+            plugin_obj.remove("cniVersions");
             vec![PluginConfig::from_json_object(plugin_obj)?]
         };
 
         Ok(Self {
             cni_version,
+            cni_versions,
             name,
             disable_check,
             disable_gc,
@@ -158,6 +232,29 @@ impl NetworkConfigList {
             plugins,
             source_path: None,
         })
+    }
+
+    /// Return all supported CNI 1.x candidate versions for plugin negotiation,
+    /// sorted from highest to lowest.
+    pub fn candidate_versions(&self) -> Result<Vec<CniVersion>, CniError> {
+        let mut versions = Vec::new();
+        if self.cni_versions.is_empty() {
+            versions.push(self.parsed_version()?);
+        } else {
+            for v in &self.cni_versions {
+                let parsed: CniVersion = v.parse()?;
+                if parsed.is_cni_1x() && !versions.contains(&parsed) {
+                    versions.push(parsed);
+                }
+            }
+            let primary = self.parsed_version()?;
+            if primary.is_cni_1x() && !versions.contains(&primary) {
+                versions.push(primary);
+            }
+            // Highest version first for negotiation.
+            versions.sort_by(|a, b| b.cmp(a));
+        }
+        Ok(versions)
     }
 
     /// Load a CNI configuration file from disk (`.conflist`, `.conf`, or `.json`).
@@ -184,13 +281,19 @@ impl NetworkConfigList {
         valid_attachments: Option<&[ValidAttachment]>,
     ) -> Result<Vec<u8>, CniError> {
         let mut obj = plugin.raw.clone();
-        obj.insert("cniVersion".to_string(), Value::String(self.cni_version.clone()));
+        obj.insert(
+            "cniVersion".to_string(),
+            Value::String(self.cni_version.clone()),
+        );
         obj.insert("name".to_string(), Value::String(self.name.clone()));
 
-        // Strip any stale runtime-injected keys before setting fresh ones.
+        // Strip configuration-only and stale runtime-injected keys before setting fresh ones.
+        obj.remove("capabilities");
+        obj.remove("cniVersions");
         obj.remove("prevResult");
         obj.remove("runtimeConfig");
         obj.remove("cni.dev/valid-attachments");
+        obj.remove("cni.dev/attachments");
 
         if let Some(prev) = prev_result {
             let val = serde_json::to_value(prev)
@@ -208,7 +311,8 @@ impl NetworkConfigList {
         if let Some(attachments) = valid_attachments {
             let val = serde_json::to_value(attachments)
                 .map_err(|e| CniError::json("serialize cni.dev/valid-attachments", e))?;
-            obj.insert("cni.dev/valid-attachments".to_string(), val);
+            obj.insert("cni.dev/valid-attachments".to_string(), val.clone());
+            obj.insert("cni.dev/attachments".to_string(), val);
         }
 
         serde_json::to_vec(&Value::Object(obj))
@@ -290,14 +394,18 @@ pub(crate) fn validate_plugin_type(plugin_type: &str) -> Result<(), CniError> {
         || plugin_type.contains('\\')
         || plugin_type.contains('\0')
     {
-        return Err(CniError::invalid_config(format!("unsafe CNI plugin type '{plugin_type}'")));
+        return Err(CniError::invalid_config(format!(
+            "unsafe CNI plugin type '{plugin_type}'"
+        )));
     }
     Ok(())
 }
 
 fn validate_network_name(name: &str) -> Result<(), CniError> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
-        return Err(CniError::invalid_config(format!("invalid CNI network name '{name}'")));
+        return Err(CniError::invalid_config(format!(
+            "invalid CNI network name '{name}'"
+        )));
     }
     Ok(())
 }
@@ -350,7 +458,10 @@ mod tests {
         assert_eq!(default_net.name, "zzz-net");
         assert_eq!(default_net.cni_version, "1.1.0");
         assert_eq!(default_net.plugins.len(), 2);
-        assert_eq!(default_net.plugins[0].raw.get("customField"), Some(&Value::from(42)));
+        assert_eq!(
+            default_net.plugins[0].raw.get("customField"),
+            Some(&Value::from(42))
+        );
 
         let all = discover_network_configs(&dir).unwrap();
         assert_eq!(all.len(), 2);
@@ -375,7 +486,10 @@ mod tests {
             ]
         }"#;
         let list = NetworkConfigList::from_json_str(raw, true).unwrap();
-        let prev = CniResult { cni_version: "1.1.0".to_string(), ..Default::default() };
+        let prev = CniResult {
+            cni_version: "1.1.0".to_string(),
+            ..Default::default()
+        };
         let rc = RuntimeConfigInput {
             port_mappings: vec![PortMapping {
                 host_port: 8080,
@@ -387,13 +501,50 @@ mod tests {
             ..Default::default()
         };
 
-        let bytes = list.build_plugin_stdin(&list.plugins[0], Some(&prev), Some(&rc), None).unwrap();
+        let bytes = list
+            .build_plugin_stdin(
+                &list.plugins[0],
+                Some(&prev),
+                Some(&rc),
+                Some(&[ValidAttachment {
+                    container_id: "cid-1".to_string(),
+                    ifname: "eth0".to_string(),
+                }]),
+            )
+            .unwrap();
         let parsed: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["cniVersion"], "1.1.0");
         assert_eq!(parsed["name"], "test-net");
         assert_eq!(parsed["x-custom"], "keep-me");
+        assert!(
+            parsed.get("capabilities").is_none(),
+            "capabilities must be stripped from stdin"
+        );
         assert!(parsed["prevResult"].is_object());
         assert!(parsed["runtimeConfig"]["portMappings"].is_array());
         assert!(parsed["runtimeConfig"].get("ips").is_none());
+        assert!(parsed["cni.dev/valid-attachments"].is_array());
+        assert!(parsed["cni.dev/attachments"].is_array());
+    }
+
+    #[test]
+    fn parses_cni_versions_array_without_cni_version() {
+        let raw = r#"{
+            "cniVersions": ["0.4.0", "1.0.0", "1.1.0"],
+            "name": "multi-ver",
+            "plugins": [{ "type": "loopback" }]
+        }"#;
+        let list = NetworkConfigList::from_json_str(raw, true).unwrap();
+        assert_eq!(list.cni_version, "1.1.0");
+        assert_eq!(list.cni_versions, vec!["0.4.0", "1.0.0", "1.1.0"]);
+        let cands = list.candidate_versions().unwrap();
+        assert_eq!(cands, vec![CniVersion::V1_1_0, CniVersion::V1_0_0]);
+
+        let bytes = list
+            .build_plugin_stdin(&list.plugins[0], None, None, None)
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["cniVersion"], "1.1.0");
+        assert!(parsed.get("cniVersions").is_none());
     }
 }

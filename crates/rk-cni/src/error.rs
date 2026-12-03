@@ -30,7 +30,11 @@ pub const ERR_PLUGIN_LIMITED_AVAILABILITY: u32 = 51;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CniPluginError {
     /// CNI spec version reported by the plugin, if present.
-    #[serde(rename = "cniVersion", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "cniVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cni_version: Option<String>,
     /// Numeric CNI error code (1-99 reserved by the CNI specification; >= 100 plugin-specific).
     pub code: u32,
@@ -171,7 +175,9 @@ impl CniError {
     /// Wrap a [`CniErrorKind`] into a [`CniError`].
     #[inline]
     pub fn new(kind: CniErrorKind) -> Self {
-        Self { kind: Box::new(kind) }
+        Self {
+            kind: Box::new(kind),
+        }
     }
 
     /// Borrow the inner [`CniErrorKind`].
@@ -182,32 +188,49 @@ impl CniError {
 
     /// Construct an I/O error with context.
     pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
-        Self::new(CniErrorKind::Io { context: context.into(), source })
+        Self::new(CniErrorKind::Io {
+            context: context.into(),
+            source,
+        })
     }
 
     /// Construct a JSON error with context.
     pub fn json(context: impl Into<String>, source: serde_json::Error) -> Self {
-        Self::new(CniErrorKind::Json { context: context.into(), source })
+        Self::new(CniErrorKind::Json {
+            context: context.into(),
+            source,
+        })
     }
 
     /// Construct an invalid-configuration error.
     pub fn invalid_config(message: impl Into<String>) -> Self {
-        Self::new(CniErrorKind::InvalidConfig { message: message.into() })
+        Self::new(CniErrorKind::InvalidConfig {
+            message: message.into(),
+        })
     }
 
     /// Construct a network-namespace error.
     pub fn netns(context: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(CniErrorKind::Netns { context: context.into(), message: message.into() })
+        Self::new(CniErrorKind::Netns {
+            context: context.into(),
+            message: message.into(),
+        })
     }
 
     /// Construct a netlink error.
     pub fn netlink(context: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(CniErrorKind::Netlink { context: context.into(), message: message.into() })
+        Self::new(CniErrorKind::Netlink {
+            context: context.into(),
+            message: message.into(),
+        })
     }
 
     /// Construct a journal error.
     pub fn journal(context: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(CniErrorKind::Journal { context: context.into(), message: message.into() })
+        Self::new(CniErrorKind::Journal {
+            context: context.into(),
+            message: message.into(),
+        })
     }
 
     /// Return the structured [`CniPluginError`] if this error originated from a plugin failure.
@@ -225,26 +248,46 @@ impl fmt::Display for CniError {
             CniErrorKind::Io { context, source } => write!(f, "{context}: {source}"),
             CniErrorKind::Json { context, source } => write!(f, "{context}: {source}"),
             CniErrorKind::NoNetworkConfig { conf_dir } => {
-                write!(f, "no valid CNI network configuration found in {}", conf_dir.display())
+                write!(
+                    f,
+                    "no valid CNI network configuration found in {}",
+                    conf_dir.display()
+                )
             }
             CniErrorKind::InvalidConfig { message } => write!(f, "invalid CNI config: {message}"),
             CniErrorKind::PluginNotFound { plugin, searched } => {
                 write!(f, "CNI plugin '{plugin}' not found in {searched:?}")
             }
             CniErrorKind::PluginFailed(err) => fmt::Display::fmt(err, f),
-            CniErrorKind::PluginTimeout { plugin, command, timeout_ms } => {
-                write!(f, "CNI plugin '{plugin}' {command} timed out after {timeout_ms}ms")
+            CniErrorKind::PluginTimeout {
+                plugin,
+                command,
+                timeout_ms,
+            } => {
+                write!(
+                    f,
+                    "CNI plugin '{plugin}' {command} timed out after {timeout_ms}ms"
+                )
             }
             CniErrorKind::UnsupportedVersion { required, found } => {
                 write!(f, "unsupported CNI version '{found}' (requires {required})")
             }
-            CniErrorKind::IncompatibleUnderlay { plugin, underlay, reason } => {
-                write!(f, "CNI plugin '{plugin}' is incompatible with underlay '{underlay}': {reason}")
+            CniErrorKind::IncompatibleUnderlay {
+                plugin,
+                underlay,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "CNI plugin '{plugin}' is incompatible with underlay '{underlay}': {reason}"
+                )
             }
             CniErrorKind::Netns { context, message } => write!(f, "netns {context}: {message}"),
             CniErrorKind::Netlink { context, message } => write!(f, "netlink {context}: {message}"),
             CniErrorKind::Journal { context, message } => write!(f, "journal {context}: {message}"),
-            CniErrorKind::SimulatedCrash { point } => write!(f, "simulated crash at failpoint '{point}'"),
+            CniErrorKind::SimulatedCrash { point } => {
+                write!(f, "simulated crash at failpoint '{point}'")
+            }
         }
     }
 }

@@ -41,7 +41,9 @@ impl Default for NetnsManager {
 impl NetnsManager {
     /// Create a [`NetnsManager`] pinning namespaces under `run_dir`.
     pub fn new(run_dir: impl Into<PathBuf>) -> Self {
-        Self { run_dir: run_dir.into() }
+        Self {
+            run_dir: run_dir.into(),
+        }
     }
 
     /// Directory where namespaces are pinned.
@@ -56,9 +58,8 @@ impl NetnsManager {
     /// calling thread's network namespace is never modified.
     pub fn create(&self, name: &str) -> Result<NetnsHandle, CniError> {
         validate_netns_name(name)?;
-        fs::create_dir_all(&self.run_dir).map_err(|e| {
-            CniError::io(format!("create netns dir {}", self.run_dir.display()), e)
-        })?;
+        fs::create_dir_all(&self.run_dir)
+            .map_err(|e| CniError::io(format!("create netns dir {}", self.run_dir.display()), e))?;
 
         let target = self.run_dir.join(name);
         // Create the mountpoint file before entering the worker thread.
@@ -67,7 +68,9 @@ impl NetnsManager {
             .write(true)
             .truncate(false)
             .open(&target)
-            .map_err(|e| CniError::io(format!("create netns mountpoint {}", target.display()), e))?;
+            .map_err(|e| {
+                CniError::io(format!("create netns mountpoint {}", target.display()), e)
+            })?;
 
         let target_for_thread = target.clone();
         let handle = thread::Builder::new()
@@ -85,7 +88,10 @@ impl NetnsManager {
                 // Pin the thread's new netns onto the mountpoint path.
                 mount_bind("/proc/thread-self/ns/net", &target_for_thread).map_err(|e| {
                     CniError::netns(
-                        format!("bind-mount /proc/thread-self/ns/net -> {}", target_for_thread.display()),
+                        format!(
+                            "bind-mount /proc/thread-self/ns/net -> {}",
+                            target_for_thread.display()
+                        ),
                         e.to_string(),
                     )
                 })?;
@@ -97,7 +103,10 @@ impl NetnsManager {
                     )
                 })?;
 
-                Ok(NetnsHandle { path: target_for_thread, inode: meta.ino() })
+                Ok(NetnsHandle {
+                    path: target_for_thread,
+                    inode: meta.ino(),
+                })
             })
             .map_err(|e| CniError::io("spawn netns creation thread", e))?;
 
@@ -141,7 +150,10 @@ pub fn delete_netns_path(path: &Path) -> Result<(), CniError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(CniError::io(format!("remove netns file {}", path.display()), e)),
+        Err(e) => Err(CniError::io(
+            format!("remove netns file {}", path.display()),
+            e,
+        )),
     }
 }
 
@@ -164,9 +176,8 @@ where
         .spawn(move || -> Result<T, CniError> {
             let file = File::open(&path)
                 .map_err(|e| CniError::io(format!("open netns {}", path.display()), e))?;
-            move_into_link_name_space(file.as_fd(), Some(LinkNameSpaceType::Network)).map_err(|e| {
-                CniError::netns(format!("setns {}", path.display()), e.to_string())
-            })?;
+            move_into_link_name_space(file.as_fd(), Some(LinkNameSpaceType::Network))
+                .map_err(|e| CniError::netns(format!("setns {}", path.display()), e.to_string()))?;
             drop(file);
             f()
         })
@@ -206,7 +217,9 @@ fn validate_netns_name(name: &str) -> Result<(), CniError> {
         || name.contains('\\')
         || name.contains('\0')
     {
-        return Err(CniError::invalid_config(format!("invalid netns name '{name}'")));
+        return Err(CniError::invalid_config(format!(
+            "invalid netns name '{name}'"
+        )));
     }
     Ok(())
 }

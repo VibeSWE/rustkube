@@ -24,11 +24,16 @@ const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 0x0001;
 const NLM_F_MULTI: u16 = 0x0002;
 const NLM_F_ACK: u16 = 0x0004;
+const NLM_F_DUMP_INTR: u16 = 0x0010;
 const NLM_F_ROOT: u16 = 0x0100;
 const NLM_F_MATCH: u16 = 0x0200;
 const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 const NLM_F_REPLACE: u16 = 0x0100;
 const NLM_F_CREATE: u16 = 0x0400;
+
+// Standard Linux errno for missing network device (identical across Linux architectures).
+const ENODEV: i32 = 19;
+const MAX_DUMP_RETRIES: usize = 3;
 
 // rtnetlink message types (uapi/linux/rtnetlink.h).
 const RTM_NEWLINK: u16 = 16;
@@ -161,13 +166,28 @@ fn push_nlmsghdr(buf: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32) {
     buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid = 0 (kernel)
 }
 
-fn finalize_nlmsg(buf: &mut [u8]) {
-    let len = buf.len() as u32;
+fn finalize_nlmsg(buf: &mut [u8]) -> Result<(), CniError> {
+    let len = u32::try_from(buf.len()).map_err(|_| {
+        CniError::netlink(
+            "encode netlink header",
+            format!("netlink message length {} exceeds u32::MAX", buf.len()),
+        )
+    })?;
     buf[0..4].copy_from_slice(&len.to_ne_bytes());
+    Ok(())
 }
 
-fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
-    let nla_len = (4 + payload.len()) as u16;
+fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Result<(), CniError> {
+    let total_len = payload
+        .len()
+        .checked_add(4)
+        .ok_or_else(|| CniError::netlink("encode NLA", "attribute length overflow"))?;
+    let nla_len = u16::try_from(total_len).map_err(|_| {
+        CniError::netlink(
+            "encode NLA",
+            format!("attribute length {total_len} exceeds u16::MAX"),
+        )
+    })?;
     buf.extend_from_slice(&nla_len.to_ne_bytes());
     buf.extend_from_slice(&nla_type.to_ne_bytes());
     buf.extend_from_slice(payload);
@@ -175,9 +195,15 @@ fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
     for _ in 0..pad {
         buf.push(0);
     }
+    Ok(())
 }
 
-fn send_and_expect_ack(sock: &OwnedFd, msg: &[u8], expected_seq: u32, ctx: &str) -> Result<(), CniError> {
+fn send_and_expect_ack(
+    sock: &OwnedFd,
+    msg: &[u8],
+    expected_seq: u32,
+    ctx: &str,
+) -> Result<(), CniError> {
     rustix::net::send(sock, msg, SendFlags::empty())
         .map_err(|e| CniError::netlink(ctx, format!("send failed: {e}")))?;
 
@@ -187,7 +213,8 @@ fn send_and_expect_ack(sock: &OwnedFd, msg: &[u8], expected_seq: u32, ctx: &str)
             .map_err(|e| CniError::netlink(ctx, format!("recv failed: {e}")))?;
         let mut offset = 0;
         while offset + NLMSG_HDRLEN <= n {
-            let nl_len = u32::from_ne_bytes(recv_buf[offset..offset + 4].try_into().unwrap()) as usize;
+            let nl_len =
+                u32::from_ne_bytes(recv_buf[offset..offset + 4].try_into().unwrap()) as usize;
             let nl_type = u16::from_ne_bytes(recv_buf[offset + 4..offset + 6].try_into().unwrap());
             let nl_seq = u32::from_ne_bytes(recv_buf[offset + 8..offset + 12].try_into().unwrap());
             if nl_len < NLMSG_HDRLEN || offset + nl_len > n {
@@ -198,13 +225,18 @@ fn send_and_expect_ack(sock: &OwnedFd, msg: &[u8], expected_seq: u32, ctx: &str)
                     return Err(CniError::netlink(ctx, "truncated NLMSG_ERROR"));
                 }
                 let errno = i32::from_ne_bytes(
-                    recv_buf[offset + NLMSG_HDRLEN..offset + NLMSG_HDRLEN + 4].try_into().unwrap(),
+                    recv_buf[offset + NLMSG_HDRLEN..offset + NLMSG_HDRLEN + 4]
+                        .try_into()
+                        .unwrap(),
                 );
                 if errno == 0 {
                     return Ok(());
                 }
                 let os_err = std::io::Error::from_raw_os_error(-errno);
-                return Err(CniError::netlink(ctx, format!("kernel rejected request: {os_err}")));
+                return Err(CniError::netlink(
+                    ctx,
+                    format!("kernel rejected request: {os_err}"),
+                ));
             }
             offset += align4(nl_len);
         }
@@ -228,9 +260,47 @@ pub(crate) fn set_loopback_up() -> Result<(), CniError> {
     msg.extend_from_slice(&(lo_index as i32).to_ne_bytes());
     msg.extend_from_slice(&IFF_UP.to_ne_bytes());
     msg.extend_from_slice(&IFF_UP.to_ne_bytes());
-    finalize_nlmsg(&mut msg);
+    finalize_nlmsg(&mut msg)?;
 
     send_and_expect_ack(&sock, &msg, seq, "bring lo interface UP")
+}
+
+fn classify_getlink_error(
+    ifname: &str,
+    nl_payload: &[u8],
+) -> Result<Option<KernelLinkInfo>, CniError> {
+    if nl_payload.len() < 4 {
+        return Err(CniError::netlink(
+            format!("RTM_GETLINK {ifname}"),
+            "truncated NLMSG_ERROR",
+        ));
+    }
+    let errno = i32::from_ne_bytes(nl_payload[0..4].try_into().unwrap());
+    if errno == -ENODEV {
+        return Ok(None);
+    }
+    if errno == 0 {
+        return Ok(None);
+    }
+    let os_err = std::io::Error::from_raw_os_error(-errno);
+    Err(CniError::netlink(
+        format!("RTM_GETLINK {ifname}"),
+        format!("kernel error: {os_err}"),
+    ))
+}
+
+fn decode_nlmsg_done_error(nl_payload: &[u8]) -> Result<(), CniError> {
+    if nl_payload.len() >= 4 {
+        let code = i32::from_ne_bytes(nl_payload[0..4].try_into().unwrap());
+        if code < 0 {
+            let os_err = std::io::Error::from_raw_os_error(-code);
+            return Err(CniError::netlink(
+                "RTM_GETROUTE dump",
+                format!("NLMSG_DONE reported kernel error: {os_err}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn get_link_info_on(sock: &OwnedFd, ifname: &str) -> Result<Option<KernelLinkInfo>, CniError> {
@@ -242,57 +312,76 @@ fn get_link_info_on(sock: &OwnedFd, ifname: &str) -> Result<Option<KernelLinkInf
     let mut name_nul = Vec::with_capacity(ifname.len() + 1);
     name_nul.extend_from_slice(ifname.as_bytes());
     name_nul.push(0);
-    push_nla(&mut msg, IFLA_IFNAME, &name_nul);
-    finalize_nlmsg(&mut msg);
+    push_nla(&mut msg, IFLA_IFNAME, &name_nul)?;
+    finalize_nlmsg(&mut msg)?;
 
-    rustix::net::send(sock, &msg, SendFlags::empty())
-        .map_err(|e| CniError::netlink(format!("RTM_GETLINK {ifname}"), format!("send failed: {e}")))?;
+    rustix::net::send(sock, &msg, SendFlags::empty()).map_err(|e| {
+        CniError::netlink(format!("RTM_GETLINK {ifname}"), format!("send failed: {e}"))
+    })?;
 
     let mut recv_buf = vec![0u8; 8192];
-    let (n, _) = rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty())
-        .map_err(|e| CniError::netlink(format!("RTM_GETLINK {ifname}"), format!("recv failed: {e}")))?;
+    loop {
+        let (n, _) = rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty()).map_err(|e| {
+            CniError::netlink(format!("RTM_GETLINK {ifname}"), format!("recv failed: {e}"))
+        })?;
+        if n == 0 {
+            return Err(CniError::netlink(
+                format!("RTM_GETLINK {ifname}"),
+                "unexpected EOF on netlink socket",
+            ));
+        }
 
-    let mut offset = 0;
-    while offset + NLMSG_HDRLEN <= n {
-        let nl_len = u32::from_ne_bytes(recv_buf[offset..offset + 4].try_into().unwrap()) as usize;
-        let nl_type = u16::from_ne_bytes(recv_buf[offset + 4..offset + 6].try_into().unwrap());
-        let nl_seq = u32::from_ne_bytes(recv_buf[offset + 8..offset + 12].try_into().unwrap());
-        if nl_len < NLMSG_HDRLEN || offset + nl_len > n {
-            break;
-        }
-        if nl_seq == seq {
-            if nl_type == RTM_NEWLINK && nl_len >= NLMSG_HDRLEN + 16 {
-                let body = &recv_buf[offset + NLMSG_HDRLEN..offset + nl_len];
-                let ifi_index = i32::from_ne_bytes(body[4..8].try_into().unwrap());
-                let ifi_flags = u32::from_ne_bytes(body[8..12].try_into().unwrap());
-                let mut mtu = None;
-                let mut pos = 16;
-                while pos + 4 <= body.len() {
-                    let rta_len = u16::from_ne_bytes(body[pos..pos + 2].try_into().unwrap()) as usize;
-                    let rta_type =
-                        u16::from_ne_bytes(body[pos + 2..pos + 4].try_into().unwrap()) & NLA_TYPE_MASK;
-                    if rta_len < 4 || pos + rta_len > body.len() {
-                        break;
-                    }
-                    if rta_type == IFLA_MTU && rta_len >= 8 {
-                        mtu = Some(u32::from_ne_bytes(body[pos + 4..pos + 8].try_into().unwrap()));
-                    }
-                    pos += align4(rta_len);
-                }
-                if ifi_index > 0 {
-                    return Ok(Some(KernelLinkInfo {
-                        index: ifi_index as u32,
-                        flags: ifi_flags,
-                        mtu,
-                    }));
-                }
-            } else if nl_type == NLMSG_ERROR {
-                return Ok(None);
+        let mut offset = 0;
+        while offset + NLMSG_HDRLEN <= n {
+            let nl_len =
+                u32::from_ne_bytes(recv_buf[offset..offset + 4].try_into().unwrap()) as usize;
+            let nl_type = u16::from_ne_bytes(recv_buf[offset + 4..offset + 6].try_into().unwrap());
+            let nl_seq = u32::from_ne_bytes(recv_buf[offset + 8..offset + 12].try_into().unwrap());
+            if nl_len < NLMSG_HDRLEN || offset + nl_len > n {
+                return Err(CniError::netlink(
+                    format!("RTM_GETLINK {ifname}"),
+                    "malformed netlink message length",
+                ));
             }
+            if nl_seq == seq {
+                if nl_type == RTM_NEWLINK && nl_len >= NLMSG_HDRLEN + 16 {
+                    let body = &recv_buf[offset + NLMSG_HDRLEN..offset + nl_len];
+                    let ifi_index = i32::from_ne_bytes(body[4..8].try_into().unwrap());
+                    let ifi_flags = u32::from_ne_bytes(body[8..12].try_into().unwrap());
+                    let mut mtu = None;
+                    let mut pos = 16;
+                    while pos + 4 <= body.len() {
+                        let rta_len =
+                            u16::from_ne_bytes(body[pos..pos + 2].try_into().unwrap()) as usize;
+                        let rta_type =
+                            u16::from_ne_bytes(body[pos + 2..pos + 4].try_into().unwrap())
+                                & NLA_TYPE_MASK;
+                        if rta_len < 4 || pos + rta_len > body.len() {
+                            break;
+                        }
+                        if rta_type == IFLA_MTU && rta_len >= 8 {
+                            mtu = Some(u32::from_ne_bytes(
+                                body[pos + 4..pos + 8].try_into().unwrap(),
+                            ));
+                        }
+                        pos += align4(rta_len);
+                    }
+                    if ifi_index > 0 {
+                        return Ok(Some(KernelLinkInfo {
+                            index: ifi_index as u32,
+                            flags: ifi_flags,
+                            mtu,
+                        }));
+                    }
+                    return Ok(None);
+                } else if nl_type == NLMSG_ERROR {
+                    let payload = &recv_buf[offset + NLMSG_HDRLEN..offset + nl_len];
+                    return classify_getlink_error(ifname, payload);
+                }
+            }
+            offset += align4(nl_len);
         }
-        offset += align4(nl_len);
     }
-    Ok(None)
 }
 
 /// List all IPv4 and IPv6 kernel routes in the caller's current network namespace.
@@ -302,39 +391,65 @@ pub(crate) fn list_routes() -> Result<Vec<KernelRoute>, CniError> {
 }
 
 fn list_routes_on(sock: &OwnedFd) -> Result<Vec<KernelRoute>, CniError> {
-    let seq = next_seq();
-    let mut msg = Vec::with_capacity(32);
-    push_nlmsghdr(&mut msg, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, seq);
-    // struct rtmsg (12 bytes), all zeros -> AF_UNSPEC (both IPv4 & IPv6).
-    msg.extend_from_slice(&[0u8; 12]);
-    finalize_nlmsg(&mut msg);
+    for _attempt in 0..MAX_DUMP_RETRIES {
+        let seq = next_seq();
+        let mut msg = Vec::with_capacity(32);
+        push_nlmsghdr(&mut msg, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, seq);
+        // struct rtmsg (12 bytes), all zeros -> AF_UNSPEC (both IPv4 & IPv6).
+        msg.extend_from_slice(&[0u8; 12]);
+        finalize_nlmsg(&mut msg)?;
 
-    rustix::net::send(sock, &msg, SendFlags::empty())
-        .map_err(|e| CniError::netlink("RTM_GETROUTE dump", format!("send failed: {e}")))?;
+        rustix::net::send(sock, &msg, SendFlags::empty())
+            .map_err(|e| CniError::netlink("RTM_GETROUTE dump", format!("send failed: {e}")))?;
 
-    let mut routes = Vec::new();
-    let mut recv_buf = vec![0u8; 32768];
-    loop {
-        let (n, _) = rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty())
-            .map_err(|e| CniError::netlink("RTM_GETROUTE dump", format!("recv failed: {e}")))?;
-        let mut offset = 0;
-        let mut done = false;
-        while offset + NLMSG_HDRLEN <= n {
-            let nl_len = u32::from_ne_bytes(recv_buf[offset..offset + 4].try_into().unwrap()) as usize;
-            let nl_type = u16::from_ne_bytes(recv_buf[offset + 4..offset + 6].try_into().unwrap());
-            let nl_flags = u16::from_ne_bytes(recv_buf[offset + 6..offset + 8].try_into().unwrap());
-            let nl_seq = u32::from_ne_bytes(recv_buf[offset + 8..offset + 12].try_into().unwrap());
-            if nl_len < NLMSG_HDRLEN || offset + nl_len > n {
-                return Err(CniError::netlink("RTM_GETROUTE dump", "malformed netlink message"));
+        let mut routes = Vec::new();
+        let mut recv_buf = vec![0u8; 32768];
+        let mut dump_interrupted = false;
+
+        loop {
+            let (n, _) = rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty())
+                .map_err(|e| CniError::netlink("RTM_GETROUTE dump", format!("recv failed: {e}")))?;
+            if n == 0 {
+                return Err(CniError::netlink(
+                    "RTM_GETROUTE dump",
+                    "unexpected EOF during route dump",
+                ));
             }
-            if nl_seq == seq {
-                match nl_type {
-                    NLMSG_DONE => {
-                        done = true;
-                        break;
+            let mut offset = 0;
+            let mut done = false;
+            while offset + NLMSG_HDRLEN <= n {
+                let nl_len =
+                    u32::from_ne_bytes(recv_buf[offset..offset + 4].try_into().unwrap()) as usize;
+                let nl_type =
+                    u16::from_ne_bytes(recv_buf[offset + 4..offset + 6].try_into().unwrap());
+                let nl_flags =
+                    u16::from_ne_bytes(recv_buf[offset + 6..offset + 8].try_into().unwrap());
+                let nl_seq =
+                    u32::from_ne_bytes(recv_buf[offset + 8..offset + 12].try_into().unwrap());
+                if nl_len < NLMSG_HDRLEN || offset + nl_len > n {
+                    return Err(CniError::netlink(
+                        "RTM_GETROUTE dump",
+                        "malformed netlink message",
+                    ));
+                }
+                if nl_seq == seq {
+                    if (nl_flags & NLM_F_DUMP_INTR) != 0 {
+                        dump_interrupted = true;
                     }
-                    NLMSG_ERROR => {
-                        if nl_len >= NLMSG_HDRLEN + 4 {
+                    match nl_type {
+                        NLMSG_DONE => {
+                            let payload = &recv_buf[offset + NLMSG_HDRLEN..offset + nl_len];
+                            decode_nlmsg_done_error(payload)?;
+                            done = true;
+                            break;
+                        }
+                        NLMSG_ERROR => {
+                            if nl_len < NLMSG_HDRLEN + 4 {
+                                return Err(CniError::netlink(
+                                    "RTM_GETROUTE dump",
+                                    "truncated NLMSG_ERROR",
+                                ));
+                            }
                             let errno = i32::from_ne_bytes(
                                 recv_buf[offset + NLMSG_HDRLEN..offset + NLMSG_HDRLEN + 4]
                                     .try_into()
@@ -347,29 +462,37 @@ fn list_routes_on(sock: &OwnedFd) -> Result<Vec<KernelRoute>, CniError> {
                                     format!("kernel error: {os_err}"),
                                 ));
                             }
-                        }
-                        done = true;
-                        break;
-                    }
-                    RTM_NEWROUTE => {
-                        let body = &recv_buf[offset + NLMSG_HDRLEN..offset + nl_len];
-                        if let Some(route) = parse_rtmsg(body) {
-                            routes.push(route);
-                        }
-                        if (nl_flags & NLM_F_MULTI) == 0 {
                             done = true;
+                            break;
                         }
+                        RTM_NEWROUTE => {
+                            let body = &recv_buf[offset + NLMSG_HDRLEN..offset + nl_len];
+                            if let Some(route) = parse_rtmsg(body) {
+                                routes.push(route);
+                            }
+                            if (nl_flags & NLM_F_MULTI) == 0 {
+                                done = true;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                offset += align4(nl_len);
             }
-            offset += align4(nl_len);
+            if done {
+                break;
+            }
         }
-        if done {
-            break;
+
+        if !dump_interrupted {
+            return Ok(routes);
         }
     }
-    Ok(routes)
+
+    Err(CniError::netlink(
+        "RTM_GETROUTE dump",
+        "kernel reported NLM_F_DUMP_INTR (inconsistent dump after retries)",
+    ))
 }
 
 fn parse_rtmsg(body: &[u8]) -> Option<KernelRoute> {
@@ -468,19 +591,22 @@ fn decode_rtax_mtu(metrics_payload: &[u8]) -> Option<u32> {
     let mut pos = 0;
     while pos + 4 <= metrics_payload.len() {
         let len = u16::from_ne_bytes(metrics_payload[pos..pos + 2].try_into().ok()?) as usize;
-        let kind = u16::from_ne_bytes(metrics_payload[pos + 2..pos + 4].try_into().ok()?) & NLA_TYPE_MASK;
+        let kind =
+            u16::from_ne_bytes(metrics_payload[pos + 2..pos + 4].try_into().ok()?) & NLA_TYPE_MASK;
         if len < 4 || pos + len > metrics_payload.len() {
             break;
         }
         if kind == RTAX_MTU && len >= 8 {
-            return Some(u32::from_ne_bytes(metrics_payload[pos + 4..pos + 8].try_into().ok()?));
+            return Some(u32::from_ne_bytes(
+                metrics_payload[pos + 4..pos + 8].try_into().ok()?,
+            ));
         }
         pos += align4(len);
     }
     None
 }
 
-fn rebuild_metrics_with_mtu(existing: Option<&[u8]>, max_mtu: u32) -> Vec<u8> {
+fn rebuild_metrics_with_mtu(existing: Option<&[u8]>, max_mtu: u32) -> Result<Vec<u8>, CniError> {
     let mut out = Vec::new();
     let mut replaced = false;
     if let Some(buf) = existing {
@@ -493,18 +619,18 @@ fn rebuild_metrics_with_mtu(existing: Option<&[u8]>, max_mtu: u32) -> Vec<u8> {
             }
             let kind = kind_raw & NLA_TYPE_MASK;
             if kind == RTAX_MTU {
-                push_nla(&mut out, RTAX_MTU, &max_mtu.to_ne_bytes());
+                push_nla(&mut out, RTAX_MTU, &max_mtu.to_ne_bytes())?;
                 replaced = true;
             } else {
-                push_nla(&mut out, kind_raw, &buf[pos + 4..pos + len]);
+                push_nla(&mut out, kind_raw, &buf[pos + 4..pos + len])?;
             }
             pos += align4(len);
         }
     }
     if !replaced {
-        push_nla(&mut out, RTAX_MTU, &max_mtu.to_ne_bytes());
+        push_nla(&mut out, RTAX_MTU, &max_mtu.to_ne_bytes())?;
     }
-    out
+    Ok(out)
 }
 
 /// Clamp per-route `RTAX_MTU` to `max_mtu` on all routed/default unicast main-table
@@ -549,7 +675,11 @@ fn replace_route_mtu(sock: &OwnedFd, route: &KernelRoute, max_mtu: u32) -> Resul
     );
 
     // struct rtmsg (12 bytes)
-    let rtm_table_byte = if route.table < 256 { route.table as u8 } else { RT_TABLE_UNSPEC };
+    let rtm_table_byte = if route.table < 256 {
+        route.table as u8
+    } else {
+        RT_TABLE_UNSPEC
+    };
     msg.push(route.family);
     msg.push(route.dst_len);
     msg.push(route.src_len);
@@ -568,16 +698,18 @@ fn replace_route_mtu(sock: &OwnedFd, route: &KernelRoute, max_mtu: u32) -> Resul
             continue;
         }
         // Skip kernel-computed cacheinfo / expires attributes on replace.
-        if rta_type == 12 /* RTA_CACHEINFO */ || rta_type == 23 /* RTA_EXPIRES */ {
+        if rta_type == 12 /* RTA_CACHEINFO */ || rta_type == 23
+        /* RTA_EXPIRES */
+        {
             continue;
         }
-        push_nla(&mut msg, *rta_type_raw, payload);
+        push_nla(&mut msg, *rta_type_raw, payload)?;
     }
 
-    let metrics_payload = rebuild_metrics_with_mtu(existing_metrics, max_mtu);
-    push_nla(&mut msg, RTA_METRICS | NLA_F_NESTED, &metrics_payload);
+    let metrics_payload = rebuild_metrics_with_mtu(existing_metrics, max_mtu)?;
+    push_nla(&mut msg, RTA_METRICS | NLA_F_NESTED, &metrics_payload)?;
 
-    finalize_nlmsg(&mut msg);
+    finalize_nlmsg(&mut msg)?;
     send_and_expect_ack(sock, &msg, seq, "replace route with RTAX_MTU")
 }
 
@@ -587,10 +719,30 @@ mod tests {
 
     #[test]
     fn metrics_encode_and_decode_rtax_mtu() {
-        let built = rebuild_metrics_with_mtu(None, 1280);
+        let built = rebuild_metrics_with_mtu(None, 1280).unwrap();
         assert_eq!(decode_rtax_mtu(&built), Some(1280));
 
-        let updated = rebuild_metrics_with_mtu(Some(&built), 1230);
+        let updated = rebuild_metrics_with_mtu(Some(&built), 1230).unwrap();
         assert_eq!(decode_rtax_mtu(&updated), Some(1230));
+    }
+
+    #[test]
+    fn push_nla_rejects_oversized_payload() {
+        let mut buf = Vec::new();
+        let oversized = vec![0u8; usize::from(u16::MAX) - 3];
+        assert!(push_nla(&mut buf, IFLA_IFNAME, &oversized).is_err());
+    }
+
+    #[test]
+    fn nlmsg_done_negative_error_and_getlink_enodev_handling() {
+        assert!(decode_nlmsg_done_error(&0i32.to_ne_bytes()).is_ok());
+        assert!(decode_nlmsg_done_error(&(-12i32).to_ne_bytes()).is_err());
+
+        // -ENODEV maps to Ok(None); other kernel errors like -EPERM (-1) return Err.
+        assert_eq!(
+            classify_getlink_error("eth0", &(-ENODEV).to_ne_bytes()).unwrap(),
+            None
+        );
+        assert!(classify_getlink_error("eth0", &(-1i32).to_ne_bytes()).is_err());
     }
 }

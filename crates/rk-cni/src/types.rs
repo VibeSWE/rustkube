@@ -26,9 +26,17 @@ pub struct CniVersion {
 
 impl CniVersion {
     /// CNI specification v1.0.0.
-    pub const V1_0_0: Self = Self { major: 1, minor: 0, patch: 0 };
+    pub const V1_0_0: Self = Self {
+        major: 1,
+        minor: 0,
+        patch: 0,
+    };
     /// CNI specification v1.1.0 (adds `STATUS` and `GC`).
-    pub const V1_1_0: Self = Self { major: 1, minor: 1, patch: 0 };
+    pub const V1_1_0: Self = Self {
+        major: 1,
+        minor: 1,
+        patch: 0,
+    };
 
     /// Returns `true` if this version supports `CHECK` (>= 0.4.0).
     #[inline]
@@ -79,9 +87,15 @@ impl FromStr for CniVersion {
             .and_then(|p| p.parse::<u32>().ok())
             .ok_or_else(|| CniError::invalid_config(format!("invalid CNI version '{s}'")))?;
         if parts.next().is_some() {
-            return Err(CniError::invalid_config(format!("invalid CNI version '{s}'")));
+            return Err(CniError::invalid_config(format!(
+                "invalid CNI version '{s}'"
+            )));
         }
-        Ok(Self { major, minor, patch })
+        Ok(Self {
+            major,
+            minor,
+            patch,
+        })
     }
 }
 
@@ -180,11 +194,12 @@ impl CniResult {
                 }),
                 None => true,
             };
-            if matches_sandbox
-                && let Some(addr) = ip.ip_addr()
-                && !out.contains(&addr)
-            {
-                out.push(addr);
+            if matches_sandbox {
+                if let Some(addr) = ip.ip_addr() {
+                    if !out.contains(&addr) {
+                        out.push(addr);
+                    }
+                }
             }
         }
         out
@@ -235,7 +250,11 @@ pub struct Interface {
     #[serde(rename = "pciID", default, skip_serializing_if = "String::is_empty")]
     pub pci_id: String,
     /// Unix socket path, if vhost-user/memif.
-    #[serde(rename = "socketPath", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "socketPath",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub socket_path: String,
     /// Additional unknown fields preserved verbatim.
     #[serde(flatten)]
@@ -374,7 +393,11 @@ pub struct IpRange {
     /// Subnet in CIDR notation.
     pub subnet: String,
     /// Optional first IP in range.
-    #[serde(rename = "rangeStart", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "rangeStart",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub range_start: Option<String>,
     /// Optional last IP in range.
     #[serde(rename = "rangeEnd", default, skip_serializing_if = "Option::is_none")]
@@ -406,12 +429,71 @@ pub struct RuntimeConfigInput {
     /// Requested MAC address (`capabilities.mac: true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
+    /// Requested InfiniBand GUID (`capabilities.infinibandGUID: true`).
+    #[serde(
+        rename = "infinibandGUID",
+        alias = "infiniband_guid",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub infiniband_guid: Option<String>,
     /// Custom capability entries keyed by capability name.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
 }
 
 impl RuntimeConfigInput {
+    /// Reconstruct an effective [`RuntimeConfigInput`] preferring fields from `self`
+    /// (typically a journaled record) and falling back to `fallback` (caller-provided
+    /// fields) only when absent in `self`.
+    pub fn merge_with_fallback(&self, fallback: &Self) -> Self {
+        let mut extra = fallback.extra.clone();
+        for (k, v) in &self.extra {
+            extra.insert(k.clone(), v.clone());
+        }
+        Self {
+            port_mappings: if !self.port_mappings.is_empty() {
+                self.port_mappings.clone()
+            } else {
+                fallback.port_mappings.clone()
+            },
+            bandwidth: self
+                .bandwidth
+                .clone()
+                .or_else(|| fallback.bandwidth.clone()),
+            dns: self.dns.clone().or_else(|| fallback.dns.clone()),
+            ips: if !self.ips.is_empty() {
+                self.ips.clone()
+            } else {
+                fallback.ips.clone()
+            },
+            ip_ranges: if !self.ip_ranges.is_empty() {
+                self.ip_ranges.clone()
+            } else {
+                fallback.ip_ranges.clone()
+            },
+            mac: self
+                .mac
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| fallback.mac.as_ref().filter(|s| !s.is_empty()).cloned()),
+            infiniband_guid: self
+                .infiniband_guid
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| {
+                    fallback
+                        .infiniband_guid
+                        .as_ref()
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                }),
+            extra,
+        }
+    }
+
     /// Filter runtime configuration values to include **only** keys for which
     /// `capabilities` declares `true` (CNI Conventions §RuntimeConfig).
     pub fn filter_for_capabilities(
@@ -430,24 +512,24 @@ impl RuntimeConfigInput {
             );
         }
 
-        if capabilities.get("bandwidth").copied().unwrap_or(false)
-            && let Some(bw) = &self.bandwidth
-        {
-            out.insert(
-                "bandwidth".to_string(),
-                serde_json::to_value(bw)
-                    .map_err(|e| CniError::json("serialize runtimeConfig.bandwidth", e))?,
-            );
+        if capabilities.get("bandwidth").copied().unwrap_or(false) {
+            if let Some(bw) = &self.bandwidth {
+                out.insert(
+                    "bandwidth".to_string(),
+                    serde_json::to_value(bw)
+                        .map_err(|e| CniError::json("serialize runtimeConfig.bandwidth", e))?,
+                );
+            }
         }
 
-        if capabilities.get("dns").copied().unwrap_or(false)
-            && let Some(dns) = &self.dns
-        {
-            out.insert(
-                "dns".to_string(),
-                serde_json::to_value(dns)
-                    .map_err(|e| CniError::json("serialize runtimeConfig.dns", e))?,
-            );
+        if capabilities.get("dns").copied().unwrap_or(false) {
+            if let Some(dns) = &self.dns {
+                out.insert(
+                    "dns".to_string(),
+                    serde_json::to_value(dns)
+                        .map_err(|e| CniError::json("serialize runtimeConfig.dns", e))?,
+                );
+            }
         }
 
         if capabilities.get("ips").copied().unwrap_or(false) && !self.ips.is_empty() {
@@ -466,11 +548,20 @@ impl RuntimeConfigInput {
             );
         }
 
-        if capabilities.get("mac").copied().unwrap_or(false)
-            && let Some(mac) = &self.mac
-            && !mac.is_empty()
-        {
-            out.insert("mac".to_string(), Value::String(mac.clone()));
+        if capabilities.get("mac").copied().unwrap_or(false) {
+            if let Some(mac) = &self.mac {
+                if !mac.is_empty() {
+                    out.insert("mac".to_string(), Value::String(mac.clone()));
+                }
+            }
+        }
+
+        if capabilities.get("infinibandGUID").copied().unwrap_or(false) {
+            if let Some(guid) = &self.infiniband_guid {
+                if !guid.is_empty() {
+                    out.insert("infinibandGUID".to_string(), Value::String(guid.clone()));
+                }
+            }
         }
 
         for (cap, val) in &self.extra {
@@ -504,6 +595,38 @@ pub struct PodArgs {
 }
 
 impl PodArgs {
+    /// Reconstruct effective [`PodArgs`] preferring fields from `self`
+    /// (journaled values) and falling back to `fallback` only when absent.
+    pub fn merge_with_fallback(&self, fallback: &Self) -> Self {
+        let mut extra = fallback.extra.clone();
+        for (k, v) in &self.extra {
+            extra.insert(k.clone(), v.clone());
+        }
+        Self {
+            pod_namespace: if !self.pod_namespace.is_empty() {
+                self.pod_namespace.clone()
+            } else {
+                fallback.pod_namespace.clone()
+            },
+            pod_name: if !self.pod_name.is_empty() {
+                self.pod_name.clone()
+            } else {
+                fallback.pod_name.clone()
+            },
+            pod_infra_container_id: if !self.pod_infra_container_id.is_empty() {
+                self.pod_infra_container_id.clone()
+            } else {
+                fallback.pod_infra_container_id.clone()
+            },
+            pod_uid: if !self.pod_uid.is_empty() {
+                self.pod_uid.clone()
+            } else {
+                fallback.pod_uid.clone()
+            },
+            extra,
+        }
+    }
+
     /// Format `CNI_ARGS` (`IgnoreUnknown=1;K8S_POD_NAMESPACE=...;...`).
     pub fn to_cni_args(&self) -> Result<String, CniError> {
         let mut parts = Vec::with_capacity(5 + self.extra.len());
@@ -512,7 +635,10 @@ impl PodArgs {
         let known = [
             ("K8S_POD_NAMESPACE", self.pod_namespace.as_str()),
             ("K8S_POD_NAME", self.pod_name.as_str()),
-            ("K8S_POD_INFRA_CONTAINER_ID", self.pod_infra_container_id.as_str()),
+            (
+                "K8S_POD_INFRA_CONTAINER_ID",
+                self.pod_infra_container_id.as_str(),
+            ),
             ("K8S_POD_UID", self.pod_uid.as_str()),
         ];
 
@@ -533,12 +659,14 @@ impl PodArgs {
 }
 
 fn validate_cni_arg_token(key: &str, value: &str) -> Result<(), CniError> {
-    if key.is_empty() || key.contains(';') || key.contains('=') {
-        return Err(CniError::invalid_config(format!("invalid CNI_ARGS key '{key}'")));
-    }
-    if value.contains(';') || value.contains('=') {
+    if key.is_empty() || key.contains(';') || key.contains('=') || key.contains('\0') {
         return Err(CniError::invalid_config(format!(
-            "invalid CNI_ARGS value for '{key}': contains ';' or '='"
+            "invalid CNI_ARGS key '{key}'"
+        )));
+    }
+    if value.contains(';') || value.contains('=') || value.contains('\0') {
+        return Err(CniError::invalid_config(format!(
+            "invalid CNI_ARGS value for '{key}': contains ';', '=', or NUL"
         )));
     }
     Ok(())
@@ -604,7 +732,10 @@ impl Attachment {
 
     /// Convert into a CNI 1.1.0 [`ValidAttachment`] descriptor.
     pub fn to_valid_attachment(&self) -> ValidAttachment {
-        ValidAttachment { container_id: self.container_id.clone(), ifname: self.ifname.clone() }
+        ValidAttachment {
+            container_id: self.container_id.clone(),
+            ifname: self.ifname.clone(),
+        }
     }
 }
 
@@ -643,7 +774,10 @@ mod tests {
         let res = CniResult {
             cni_version: "1.0.0".to_string(),
             interfaces: vec![
-                Interface { name: "cni0".to_string(), ..Default::default() },
+                Interface {
+                    name: "cni0".to_string(),
+                    ..Default::default()
+                },
                 Interface {
                     name: "veth1234".to_string(),
                     ..Default::default()
@@ -681,13 +815,19 @@ mod tests {
         let v4_first = res.pod_ips("eth0", false);
         assert_eq!(
             v4_first,
-            vec!["10.88.0.5".parse::<IpAddr>().unwrap(), "fd00:10:88::5".parse::<IpAddr>().unwrap()]
+            vec![
+                "10.88.0.5".parse::<IpAddr>().unwrap(),
+                "fd00:10:88::5".parse::<IpAddr>().unwrap()
+            ]
         );
 
         let v6_first = res.pod_ips("eth0", true);
         assert_eq!(
             v6_first,
-            vec!["fd00:10:88::5".parse::<IpAddr>().unwrap(), "10.88.0.5".parse::<IpAddr>().unwrap()]
+            vec![
+                "fd00:10:88::5".parse::<IpAddr>().unwrap(),
+                "10.88.0.5".parse::<IpAddr>().unwrap()
+            ]
         );
     }
 
@@ -712,6 +852,7 @@ mod tests {
                 options: vec!["ndots:5".to_string()],
             }),
             ips: vec!["10.88.0.99".to_string()],
+            infiniband_guid: Some("00:02:c9:03:00:31:78:f2".to_string()),
             ..Default::default()
         };
 
@@ -719,10 +860,15 @@ mod tests {
         caps.insert("portMappings".to_string(), true);
         caps.insert("bandwidth".to_string(), false);
         caps.insert("ips".to_string(), true);
+        caps.insert("infinibandGUID".to_string(), true);
 
         let filtered = rc.filter_for_capabilities(&caps).unwrap();
         assert!(filtered.contains_key("portMappings"));
         assert!(filtered.contains_key("ips"));
+        assert_eq!(
+            filtered.get("infinibandGUID"),
+            Some(&Value::String("00:02:c9:03:00:31:78:f2".to_string()))
+        );
         assert!(!filtered.contains_key("bandwidth"));
         assert!(!filtered.contains_key("dns"));
     }
@@ -741,7 +887,16 @@ mod tests {
             "IgnoreUnknown=1;K8S_POD_NAMESPACE=default;K8S_POD_NAME=web-0;K8S_POD_INFRA_CONTAINER_ID=abcdef;K8S_POD_UID=uid-1"
         );
 
-        let bad = PodArgs { pod_name: "bad;inject=1".to_string(), ..Default::default() };
+        let bad = PodArgs {
+            pod_name: "bad;inject=1".to_string(),
+            ..Default::default()
+        };
         assert!(bad.to_cni_args().is_err());
+
+        let bad_nul = PodArgs {
+            pod_name: "bad\0nul".to_string(),
+            ..Default::default()
+        };
+        assert!(bad_nul.to_cni_args().is_err());
     }
 }
