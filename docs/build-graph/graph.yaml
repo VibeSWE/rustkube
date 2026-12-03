@@ -416,7 +416,7 @@
   title: Zero-dep atomic counters and histograms
   phase: 1
   track: '10'
-  status: in-progress
+  status: done
   depends_on: []
   soft_after: []
   deliverable: Tier-0 metrics crate emitting upstream canonical metric names.
@@ -429,7 +429,11 @@
   proposed_by:
   - fable
   - neon
-  owner: neon-4 (wave-1)
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 70d2307 (rk-metrics + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat: cargo tree -p rk-metrics (0 deps), 20/20 tests debug+release+MSRV 1.85.0 incl. CountingAlloc 0-alloc gate, prometheus_client.openmetrics.parser
+    27/27 strict pass, CI_ENFORCE_BUDGET=1 ./scripts/ci-tier1.sh PASS'
 - id: xtask-apigen
   kind: tooling
   title: Offline API type and FieldDesc codegen
