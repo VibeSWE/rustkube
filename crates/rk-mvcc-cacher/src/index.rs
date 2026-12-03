@@ -14,10 +14,16 @@ use rk_store_api::KvEntry;
 
 use crate::btree::Tree;
 
-/// Minimum symbol-table growth between mark/sweep passes. The actual threshold is
-/// `max(SWEEP_EVERY, live symbols after the previous sweep)`, so sweeps are
-/// amortized `O(1)` per interned symbol while dead symbols stay bounded by
-/// `max(SWEEP_EVERY, live)` — for removals *and* label-only updates.
+/// Minimum work between mark/sweep passes. A pass runs when **either**
+///
+/// * the symbol table grew by `max(SWEEP_EVERY, live symbols after the previous
+///   sweep)` — reclaims label-only (relabel) churn on live rows, which never
+///   removes a row; or
+/// * `max(SWEEP_EVERY, live rows)` rows were removed since the previous sweep —
+///   reclaims bulk deletions, which kill symbols without growing the table.
+///
+/// Both thresholds scale with the live set, so sweeps stay amortized `O(1)` per
+/// interned symbol / removed row while dead symbols stay bounded.
 pub(crate) const SWEEP_EVERY: usize = 1024;
 
 /// Labels extracted for one committed mutation, computed by
@@ -79,6 +85,8 @@ pub(crate) struct SecondaryIndex {
     extractor: Box<dyn LabelExtractor>,
     /// Symbol-table size that triggers the next mark/sweep pass.
     sweep_at: usize,
+    /// Rows removed since the last mark/sweep pass.
+    removals_since_sweep: usize,
 }
 
 impl std::fmt::Debug for SecondaryIndex {
@@ -111,6 +119,7 @@ impl SecondaryIndex {
             table: HotMetaTable::new(),
             extractor,
             sweep_at,
+            removals_since_sweep: 0,
         }
     }
 
@@ -184,17 +193,21 @@ impl SecondaryIndex {
             }
             (Some(_), None) => debug_assert!(false, "indexed upsert without prepared labels"),
             (None, _) => {
-                self.table.remove(&self.syms, gvk, ns, name);
+                if self.table.remove(&self.syms, gvk, ns, name).is_some() {
+                    self.removals_since_sweep += 1;
+                }
             }
         }
         self.maybe_sweep();
     }
 
-    /// Epoch mark/sweep of dead symbols once the table has grown by
-    /// `max(SWEEP_EVERY, live)` since the last pass. Triggered by growth, so pure
-    /// relabel churn on live rows is reclaimed exactly like create/delete churn.
+    /// Epoch mark/sweep of dead symbols (see [`SWEEP_EVERY`]): triggered by
+    /// symbol-table growth (relabel churn) *and* by row removals (bulk deletes,
+    /// which free symbols without growing the table).
     fn maybe_sweep(&mut self) {
-        if self.syms.len() < self.sweep_at {
+        let grown = self.syms.len() >= self.sweep_at;
+        let removed = self.removals_since_sweep >= SWEEP_EVERY.max(self.table.len());
+        if !grown && !removed {
             return;
         }
         self.syms.advance_epoch();
@@ -203,6 +216,7 @@ impl SecondaryIndex {
         self.table.maintain();
         let live = self.syms.len();
         self.sweep_at = live + live.max(SWEEP_EVERY);
+        self.removals_since_sweep = 0;
     }
 
     /// Entries of `resource_prefix` (optionally one namespace) matching `sel`, read

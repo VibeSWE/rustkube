@@ -1280,3 +1280,330 @@ fn snapshot_helpers() {
     assert!(snap.get(b"/s/zz").is_none(), "snapshots are immutable");
     assert_eq!(s.snapshot().count_prefix(b"/s/"), 41);
 }
+
+// --------------------------------------------- Astra 6.2 re-verification (r2)
+
+/// Drain every immediately available event revision from `w`.
+fn drain_revs(w: &mut MvccWatch) -> Vec<Revision> {
+    let mut out = Vec::new();
+    while let Some(ev) = w.try_next().unwrap() {
+        out.push(ev.rev());
+    }
+    out
+}
+
+/// P1: an overflow that lands after the poll's pre-delivery overflow check (the
+/// writer frees the queue) must not let the empty-queue branch advance
+/// `position()` past the queued-then-dropped event.
+#[test]
+fn overflow_racing_live_poll_keeps_position_before_undelivered_event() {
+    let s = MvccCacher::new();
+    put(&s, "/p/seed", "v");
+    let start = s.current_revision();
+    let mut w = s
+        .subscribe_with(
+            b"/p/",
+            start,
+            WatchOptions {
+                queue_capacity: 1,
+                bookmarks: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(w.try_next().unwrap(), None);
+    assert_eq!(w.position(), start);
+    let a = put(&s, "/p/a", "A");
+    assert_eq!(w.queued(), 1, "A is queued on the capacity-1 cursor");
+    let b = put(&s, "/p/b", "B");
+    assert_eq!(s.stats().watch_overflows, 1, "B overflowed the cursor");
+    assert_eq!(w.queued(), 0, "overflow freed the queue (A dropped)");
+    // Deterministically replay the race window: the live step runs as if the
+    // overflow landed after `poll_event`'s up-front `check_overflow`.
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(w.poll_live(&mut cx).is_none());
+    assert_eq!(
+        w.position(),
+        start,
+        "position must not advance past undelivered A"
+    );
+    assert_eq!(
+        w.try_next().unwrap_err(),
+        StoreError::Compacted {
+            requested: start,
+            compacted: b
+        }
+    );
+    assert!(w.position() < a);
+    // Resuming from `position()` delivers both A and B.
+    let mut again = s.subscribe(b"/p/", w.position()).unwrap();
+    assert_eq!(drain_revs(&mut again), [a, b]);
+}
+
+/// P5: `queue_capacity == 0` holds zero live events: the first matching live event
+/// overflows the watcher immediately (catch-up is not counted against the bound).
+#[test]
+fn zero_capacity_watch_overflows_on_first_live_event() {
+    let s = MvccCacher::new();
+    let start = s.current_revision();
+    let opts = WatchOptions {
+        queue_capacity: 0,
+        bookmarks: true,
+    };
+    let mut w = s.subscribe_with(b"/z/", start, opts).unwrap();
+    assert_eq!(w.try_next().unwrap(), None);
+    // Unrelated prefix: no effect.
+    put(&s, "/other", "v");
+    // Bookmarks never fit a zero-capacity queue (and never overflow it).
+    assert_eq!(s.broadcast_bookmark(), 0);
+    assert_eq!(w.queued(), 0);
+    assert!(!w.is_failed());
+    let r = put(&s, "/z/a", "v");
+    assert_eq!(w.queued(), 0, "no live event is ever buffered");
+    assert_eq!(s.stats().watch_overflows, 1);
+    assert_eq!(
+        w.try_next().unwrap_err(),
+        StoreError::Compacted {
+            requested: start,
+            compacted: r
+        }
+    );
+    assert!(w.is_failed());
+    assert_eq!(w.position(), start);
+    // Catch-up from history is still served at capacity 0; the next live event
+    // overflows it.
+    let mut c = s.subscribe_with(b"/z/", start, opts).unwrap();
+    assert_eq!(drain_revs(&mut c), [r]);
+    let r2 = put(&s, "/z/b", "v");
+    assert_eq!(c.queued(), 0);
+    assert_eq!(
+        c.try_next().unwrap_err(),
+        StoreError::Compacted {
+            requested: r,
+            compacted: r2
+        }
+    );
+}
+
+/// P2: a continuation in flight when its lease is revoked (`unpin`) must not
+/// resurrect it, nor renew a *newer* lease on the same revision.
+#[test]
+fn in_flight_continuation_cannot_resurrect_unpinned_lease() {
+    let (s, clock) = manual_store(MvccConfig {
+        pin_capacity: 8,
+        pin_ttl_ns: 100,
+        ..MvccConfig::default()
+    });
+    for i in 0..8 {
+        put(&s, &format!("/c/{i}"), "v");
+    }
+    let p1 = s.list_page_counted(b"/c/", None, 2, None).unwrap();
+    let rev = p1.page.rev;
+    assert_eq!(s.stats().pins, 1);
+
+    // (a) Revoked mid-page: the page is served, the lease stays revoked.
+    let s2 = s.clone();
+    *lock(&s.core.before_lease_renew) = Some(Box::new(move || s2.unpin(rev)));
+    let p2 = s
+        .list_page_counted(b"/c/", p1.page.continue_after.as_deref(), 2, Some(rev))
+        .unwrap();
+    *lock(&s.core.before_lease_renew) = None;
+    assert_eq!(keys(&p2.page.entries), ["/c/2", "/c/3"]);
+    assert_eq!(s.stats().pins, 0, "unpinned lease was resurrected");
+    assert!(is_410(s.list_page_counted(
+        b"/c/",
+        p2.page.continue_after.as_deref(),
+        2,
+        Some(rev)
+    )));
+
+    // (b) Revoked and re-leased (new generation) mid-page: the stale continuation
+    // must not extend the new lease's TTL.
+    let p1 = s.list_page_counted(b"/c/", None, 2, Some(rev)).unwrap();
+    assert_eq!(s.stats().pins, 1);
+    let (s2, c2) = (s.clone(), clock.clone());
+    *lock(&s.core.before_lease_renew) = Some(Box::new(move || {
+        s2.unpin(rev);
+        c2.0.store(10, Ordering::SeqCst);
+        // A different client's fresh page re-leases `rev` (expires at 110).
+        s2.list_page_counted(b"/c/", None, 2, Some(rev)).unwrap();
+        c2.0.store(90, Ordering::SeqCst);
+    }));
+    s.list_page_counted(b"/c/", p1.page.continue_after.as_deref(), 2, Some(rev))
+        .unwrap();
+    *lock(&s.core.before_lease_renew) = None;
+    assert_eq!(s.stats().pins, 1, "the new lease is live");
+    clock.0.store(120, Ordering::SeqCst);
+    assert_eq!(
+        s.stats().pins,
+        0,
+        "stale continuation must not renew the newer lease (would expire at 190)"
+    );
+
+    // Control: an uninterrupted continuation renews its own lease.
+    let p1 = s.list_page_counted(b"/c/", None, 2, None).unwrap();
+    clock.0.store(200, Ordering::SeqCst);
+    let p2 = s
+        .list_page_counted(b"/c/", p1.page.continue_after.as_deref(), 2, Some(rev))
+        .unwrap();
+    clock.0.store(290, Ordering::SeqCst);
+    assert!(
+        s.list_page_counted(b"/c/", p2.page.continue_after.as_deref(), 2, Some(rev))
+            .is_ok(),
+        "renewed at t=200, still live at t=290"
+    );
+}
+
+/// P3: bulk deletion of indexed rows (no symbol-table growth) still sweeps the
+/// dead name symbols.
+#[test]
+fn bulk_delete_sweeps_dead_index_symbols() {
+    let s = MvccCacher::builder()
+        .index(vec![IndexSpec::namespaced("/registry/pods/")], csv_labels)
+        .build();
+    for i in 0..4096 {
+        put(&s, &format!("/registry/pods/default/p{i}"), "app=web");
+    }
+    let st = s.stats();
+    assert_eq!(st.index_rows, 4096);
+    assert!(st.index_symbols >= 4096);
+    for i in 0..4096 {
+        del(&s, &format!("/registry/pods/default/p{i}"));
+    }
+    let st = s.stats();
+    assert_eq!(st.index_rows, 0);
+    assert!(
+        st.index_symbols <= 3,
+        "{} dead symbols retained after deleting every row",
+        st.index_symbols
+    );
+    // The index still works after the sweeps.
+    put(&s, "/registry/pods/default/again", "app=web");
+    let r = s
+        .select(
+            b"/registry/pods/",
+            None,
+            &LabelSelector::parse("app=web").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(keys(&r.entries), ["/registry/pods/default/again"]);
+}
+
+/// P4: unpaginated fresh head reads never touch the pin table — they complete
+/// while another thread holds the pin-table mutex, under concurrent readers and
+/// active leases.
+#[test]
+fn unpaginated_fresh_head_reads_never_lock_pin_table() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let s = MvccCacher::new();
+    for i in 0..64 {
+        put(&s, &format!("/h/{i:02}"), "v");
+    }
+    // Active leases from paginated readers at several revisions.
+    for i in 0..4 {
+        assert!(
+            s.list_page_counted(b"/h/", None, 8, None)
+                .unwrap()
+                .page
+                .continue_after
+                .is_some()
+        );
+        put(&s, &format!("/bump/{i}"), "v");
+    }
+    assert_eq!(s.stats().pins, 4);
+    // Any pin-table access from a reader would now block.
+    let held = lock(&s.core.pins);
+    let (tx, rx) = mpsc::channel();
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (s, tx) = (s.clone(), tx.clone());
+            std::thread::spawn(move || {
+                for _ in 0..2_000 {
+                    let all = s.list_page_counted(b"/h/", None, 0, None).unwrap();
+                    assert_eq!(all.page.entries.len(), 64);
+                    assert_eq!(all.page.continue_after, None);
+                    let fits = s.list_page_counted(b"/h/", None, 64, None).unwrap();
+                    assert_eq!(fits.remaining_item_count, 0);
+                    let tail = s
+                        .list_page_counted(b"/h/", Some(b"/h/60"), 10, None)
+                        .unwrap();
+                    assert_eq!(tail.page.entries.len(), 3);
+                    assert!(s.get_sync(b"/h/07", None).unwrap().0.is_some());
+                }
+                tx.send(()).unwrap();
+            })
+        })
+        .collect();
+    for _ in 0..readers.len() {
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("unpaginated fresh head read blocked on the pin-table mutex");
+    }
+    assert_eq!(held.pins.len(), 4, "no lease issued by unpaginated reads");
+    drop(held);
+    for r in readers {
+        r.join().unwrap();
+    }
+    // A paginated fresh head read still issues a lease.
+    let rev = s.current_revision();
+    let p = s.list_page_counted(b"/h/", None, 8, None).unwrap();
+    assert_eq!(p.page.rev, rev);
+    assert_eq!(s.stats().pins, 5);
+}
+
+/// P6: a failed continuation never reports a compaction "floor" past the head —
+/// a fresh read/list at the reported `compacted` revision must succeed (never `503`).
+#[test]
+fn lease_failure_reports_servable_compacted_revision() {
+    let (s, clock) = manual_store(MvccConfig {
+        pin_capacity: 1,
+        pin_ttl_ns: 100,
+        ..MvccConfig::default()
+    });
+    for i in 0..6 {
+        put(&s, &format!("/f/{i}"), "v");
+    }
+    let check = |s: &MvccCacher, p: &CountedPage| {
+        let err = s
+            .list_page_counted(
+                b"/f/",
+                p.page.continue_after.as_deref(),
+                2,
+                Some(p.page.rev),
+            )
+            .unwrap_err();
+        let StoreError::Compacted {
+            requested,
+            compacted,
+        } = err
+        else {
+            panic!("{err:?}");
+        };
+        assert_eq!(requested, p.page.rev);
+        assert!(compacted <= s.current_revision(), "{compacted} past head");
+        assert!(compacted >= s.compacted_revision());
+        let fresh = s.list_page_counted(b"/f/", None, 0, Some(compacted));
+        assert!(fresh.is_ok(), "fresh list at {compacted}: {fresh:?}");
+        assert!(s.get_sync(b"/f/0", Some(compacted)).is_ok());
+        assert!(s.subscribe(b"/f/", compacted).is_ok());
+    };
+    // Unpinned lease on the head revision (formerly reported head + 1).
+    let p = s.list_page_counted(b"/f/", None, 2, None).unwrap();
+    assert_eq!(p.page.rev, s.current_revision());
+    s.unpin(p.page.rev);
+    check(&s, &p);
+    // TTL-expired lease on the head revision.
+    let p = s.list_page_counted(b"/f/", None, 2, None).unwrap();
+    clock.0.store(500, Ordering::SeqCst);
+    check(&s, &p);
+    // Capacity-evicted lease on an older revision.
+    let old = s.list_page_counted(b"/f/", None, 2, None).unwrap();
+    put(&s, "/f/9", "v");
+    s.list_page_counted(b"/f/", None, 2, None).unwrap();
+    check(&s, &old);
+    // Compacted lease: the floor (== head here) is reported.
+    let p = s.list_page_counted(b"/f/", None, 2, None).unwrap();
+    put(&s, "/f/10", "v");
+    s.compact_sync(s.current_revision());
+    check(&s, &p);
+}

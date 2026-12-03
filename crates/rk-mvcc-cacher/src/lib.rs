@@ -208,14 +208,28 @@ impl Clock for StdClock {
 #[derive(Debug)]
 struct Pin {
     rev: u64,
+    /// Unique, monotonic lease identity. A lease that is revoked (`unpin`),
+    /// evicted, expired or compacted is gone for good: a later lease on the same
+    /// revision gets a new generation, so an in-flight continuation holding the old
+    /// one can never renew (resurrect) it.
+    generation: u64,
     snap: Option<Arc<Snapshot>>,
     expires_ns: u64,
+}
+
+/// An active lease observed by a reader: `(generation, snapshot-if-pinned)`.
+#[derive(Debug)]
+struct Lease {
+    generation: u64,
+    snap: Option<Arc<Snapshot>>,
 }
 
 /// Bounded TTL table of revisions leased by in-flight paginated `LIST`s.
 #[derive(Debug, Default)]
 struct PinTable {
     pins: VecDeque<Pin>,
+    /// Last issued lease generation.
+    next_generation: u64,
 }
 
 impl PinTable {
@@ -224,15 +238,17 @@ impl PinTable {
     }
 
     /// The active lease for `rev`: `None` when there is none (expired, evicted,
-    /// compacted or never leased); `Some(snapshot-if-pinned)` otherwise.
-    fn lease(&mut self, rev: u64, now: u64) -> Option<Option<Arc<Snapshot>>> {
+    /// compacted, revoked or never leased).
+    fn lease(&mut self, rev: u64, now: u64) -> Option<Lease> {
         self.expire(now);
-        self.pins
-            .iter()
-            .find(|p| p.rev == rev)
-            .map(|p| p.snap.clone())
+        self.pins.iter().find(|p| p.rev == rev).map(|p| Lease {
+            generation: p.generation,
+            snap: p.snap.clone(),
+        })
     }
 
+    /// Lease `rev` for a *fresh* (non-continuation) page: refresh the active lease
+    /// on `rev` if there is one, otherwise issue a new generation.
     fn insert(&mut self, rev: u64, snap: Option<Arc<Snapshot>>, now: u64, ttl: u64, cap: usize) {
         self.expire(now);
         let expires_ns = now.saturating_add(ttl);
@@ -243,13 +259,34 @@ impl PinTable {
             }
             return;
         }
+        self.next_generation += 1;
         self.pins.push_back(Pin {
             rev,
+            generation: self.next_generation,
             snap,
             expires_ns,
         });
         while self.pins.len() > cap {
             self.pins.pop_front();
+        }
+    }
+
+    /// Extend the TTL of the exact lease `(rev, generation)` a continuation was
+    /// served under. Never re-inserts: if that lease was revoked, evicted, expired
+    /// or compacted while the page was in flight, nothing happens and `false` is
+    /// returned (the next continuation fails with `410`).
+    fn renew(&mut self, rev: u64, generation: u64, now: u64, ttl: u64) -> bool {
+        self.expire(now);
+        match self
+            .pins
+            .iter_mut()
+            .find(|p| p.rev == rev && p.generation == generation)
+        {
+            Some(p) => {
+                p.expires_ns = now.saturating_add(ttl);
+                true
+            }
+            None => false,
         }
     }
 
@@ -284,6 +321,10 @@ pub(crate) struct Core {
     overflows: AtomicU64,
     pin_hits: AtomicU64,
     overlay_reads: AtomicU64,
+    /// Test-only hook run by a continuation `list_page_counted` after the page was
+    /// read and *before* its lease is renewed (no locks held).
+    #[cfg(test)]
+    pub(crate) before_lease_renew: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl std::fmt::Debug for Core {
@@ -365,6 +406,8 @@ impl MvccCacherBuilder {
                 overflows: AtomicU64::new(0),
                 pin_hits: AtomicU64::new(0),
                 overlay_reads: AtomicU64::new(0),
+                #[cfg(test)]
+                before_lease_renew: Mutex::new(None),
             }),
         }
     }
@@ -625,7 +668,7 @@ impl MvccCacher {
     /// Pinned snapshot for `rev`, if an active lease holds one.
     fn pinned(&self, rev: u64) -> Option<Arc<Snapshot>> {
         let now = self.now();
-        let hit = lock(&self.core.pins).lease(rev, now).flatten();
+        let hit = lock(&self.core.pins).lease(rev, now).and_then(|l| l.snap);
         if hit.is_some() {
             self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -667,12 +710,19 @@ impl MvccCacher {
     /// snapshot, independent of concurrent writes.
     ///
     /// A **continuation** — `start_after` together with `at` — requires that lease
-    /// to still be active: once it expired (TTL), was evicted (pin capacity) or was
-    /// compacted away, the call fails deterministically with
-    /// [`StoreError::Compacted`] (`410 Gone`; `compacted` is the first revision a
-    /// fresh `LIST` could be served at), even if `at` is still the head or still
-    /// inside the delta ring. `start_after` with `at = None` is a fresh listing
-    /// that starts after the given key and needs no lease.
+    /// to still be active: once it expired (TTL), was evicted (pin capacity), was
+    /// released ([`Self::unpin`]) or was compacted away, the call fails
+    /// deterministically with [`StoreError::Compacted`] (`410 Gone`), even if `at`
+    /// is still the head or still inside the delta ring. `compacted` then names a
+    /// revision a fresh `LIST` is guaranteed to be served at — never past the head
+    /// (`max(compaction floor, head)`). A continuation renews only the exact lease
+    /// it was served under: one revoked while the page was in flight stays revoked.
+    /// `start_after` with `at = None` is a fresh listing that starts after the
+    /// given key and needs no lease.
+    ///
+    /// Fresh head reads (`at = None`) are served from the captured head snapshot
+    /// and touch the pin table only when they issue a `continue` lease (the page
+    /// leaves more items); unpaginated head reads never take the pin-table lock.
     pub fn list_page_counted(
         &self,
         prefix: &[u8],
@@ -681,6 +731,7 @@ impl MvccCacher {
         at: Option<Revision>,
     ) -> Result<CountedPage, StoreError> {
         let head = self.snapshot();
+        let fresh_head = at.is_none();
         let continuation = start_after.is_some() && at.is_some();
         let at = self.resolve_at(&head, at)?;
         let lo = match start_after {
@@ -688,18 +739,26 @@ impl MvccCacher {
             _ => Bound::Included(prefix),
         };
         let limit = if limit == 0 { usize::MAX } else { limit };
-        let leased = {
+        // Fresh head reads use the captured head directly: no pin-table lock.
+        let leased = if fresh_head {
+            None
+        } else {
             let now = self.now();
             lock(&self.core.pins).lease(at, now)
         };
         if continuation && leased.is_none() {
+            // `max(floor, head)` is always servable by a fresh read: it is at or
+            // above the floor and never past the current head (the floor never
+            // exceeds the head), unlike `at + 1` which is `head + 1` (a `503`) for
+            // a lease on the head revision.
             let floor = self.core.floor.load(Ordering::Acquire);
             return Err(StoreError::Compacted {
                 requested: Revision(at),
-                compacted: Revision(floor.max(at.saturating_add(1))),
+                compacted: Revision(floor.max(head.rev)),
             });
         }
-        let base = match leased.flatten() {
+        let generation = leased.as_ref().map(|l| l.generation);
+        let base = match leased.and_then(|l| l.snap) {
             Some(pinned) => {
                 self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
                 Some(pinned)
@@ -751,11 +810,26 @@ impl MvccCacher {
         };
         if more {
             let cfg = self.core.cfg;
-            let now = self.now();
-            let mut pins = lock(&self.core.pins);
-            // A concurrent compaction may have raced this read: never lease below it.
-            if at >= self.core.floor.load(Ordering::Acquire) {
-                pins.insert(at, base, now, cfg.pin_ttl_ns, cfg.pin_capacity);
+            match (continuation, generation) {
+                // Continuation: renew only the exact lease it was served under.
+                (true, Some(generation)) => {
+                    #[cfg(test)]
+                    if let Some(hook) = lock(&self.core.before_lease_renew).as_ref() {
+                        hook();
+                    }
+                    let now = self.now();
+                    lock(&self.core.pins).renew(at, generation, now, cfg.pin_ttl_ns);
+                }
+                // Fresh page: issue (or refresh) a lease.
+                _ => {
+                    let now = self.now();
+                    let mut pins = lock(&self.core.pins);
+                    // A concurrent compaction may have raced this read: never
+                    // lease below it.
+                    if at >= self.core.floor.load(Ordering::Acquire) {
+                        pins.insert(at, base, now, cfg.pin_ttl_ns, cfg.pin_capacity);
+                    }
+                }
             }
         }
         let continue_after = if more {

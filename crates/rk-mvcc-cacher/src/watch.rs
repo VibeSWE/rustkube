@@ -44,6 +44,10 @@ const SCAN_BUDGET: usize = 1024;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct WatchOptions {
     /// Maximum undelivered live events before the watcher overflows with `410 Gone`.
+    ///
+    /// `0` is honoured literally: the queue holds no live events, so the first
+    /// matching live event overflows the watcher (catch-up from history and
+    /// WatchList initial events are not counted against this bound).
     pub queue_capacity: usize,
     /// Receive progress bookmarks from [`crate::MvccCacher::broadcast_bookmark`]
     /// (`allowWatchBookmarks=true`).
@@ -115,7 +119,8 @@ impl Slot {
         Arc::new(Slot {
             state: Mutex::new(SlotState {
                 queue: VecDeque::new(),
-                cap: opts.queue_capacity.max(1),
+                // Never clamped: `0` means "no live events may be buffered".
+                cap: opts.queue_capacity,
                 skip_through,
                 overflow: None,
                 waker: None,
@@ -469,12 +474,19 @@ impl MvccWatch {
     }
 
     /// Pop exactly one live item (no prefetch: undelivered live events stay in the
-    /// bounded shared queue where the writer accounts for them). `None` = pending.
-    fn poll_live(&mut self, cx: &mut Context<'_>) -> Option<Item> {
+    /// bounded shared queue where the writer accounts for them). `None` = pending
+    /// (or overflowed: the caller's [`Self::check_overflow`] then fails the cursor).
+    pub(crate) fn poll_live(&mut self, cx: &mut Context<'_>) -> Option<Item> {
         // Load the fanned-out head *before* inspecting the queue: if the queue is
         // empty afterwards, every event `<= head` for this prefix was delivered.
         let head = self.core.rev.load(Ordering::Acquire);
         let mut st = lock(&self.slot.state);
+        // An overflow frees the queue, so an empty queue does *not* prove delivery:
+        // events that were queued (then dropped) are undelivered. Never advance
+        // `pos` past them — resuming from `position()` must replay them.
+        if st.overflow.is_some() {
+            return None;
+        }
         if let Some(item) = st.queue.pop_front() {
             return Some(item);
         }
