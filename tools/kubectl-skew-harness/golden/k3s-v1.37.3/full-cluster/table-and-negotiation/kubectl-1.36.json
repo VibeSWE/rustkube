@@ -1,0 +1,1791 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "table-and-negotiation",
+ "graph_node": "test-kubectl-table-and-negotiation",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.36",
+  "version": "v1.36.7"
+ },
+ "kubectl_for_aux": "v1.36.7",
+ "profile": "full-cluster",
+ "features": [
+  "api",
+  "controllers",
+  "nodes"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 50,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "crd-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-established",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=condition=Established",
+    "crd/skewwidgets.<crdgroup>",
+    "--timeout=60s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-served",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "mk-cm",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/t1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-cm2",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/t2 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-secret",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "secret",
+    "generic",
+    "ts1",
+    "--from-literal=k=v"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "secret/ts1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-svc",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "service",
+    "clusterip",
+    "ts1",
+    "--tcp=80:8080"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "service/ts1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-svc-headless",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "service",
+    "clusterip",
+    "ts2",
+    "--clusterip=None",
+    "--tcp=80:8080"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "service/ts2 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-deploy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/td1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-sa",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "serviceaccount",
+    "tsa"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "serviceaccount/tsa created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-role",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "role",
+    "tr",
+    "--verb=get,list",
+    "--resource=configmaps"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "role.rbac.authorization.k8s.io/tr created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-rolebinding",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "rolebinding",
+    "trb",
+    "--role=tr",
+    "--serviceaccount=<ns>:tsa",
+    "--user=jane"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "rolebinding.rbac.authorization.k8s.io/trb created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-widget",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/tw1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "table-cm",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "t1",
+    "t2"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   DATA   AGE\nt1     2      <age>\nt2     1      <age>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'NAME', 'DATA', 'AGE'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-cm-wide",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "t=yes",
+    "-o",
+    "wide"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   DATA   AGE\nt1     2      <age>\nt2     1      <age>\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "table-cm-show-labels",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "t=yes",
+    "--show-labels"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   DATA   AGE     LABELS\nt1     2      <age>   t=yes,tier=web\nt2     1      <age>   t=yes,tier=db\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'LABELS', 't=yes,tier=web'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-cm-label-columns",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "t=yes",
+    "-L",
+    "tier"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   DATA   AGE     TIER\nt1     2      <age>   web\nt2     1      <age>   db\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'TIER', 'web', 'db'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-cm-no-headers",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "t=yes",
+    "--no-headers",
+    "--sort-by=.metadata.name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "t1   2   <age>\nt2   1   <age>\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "table-secret",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "secret",
+    "ts1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   TYPE     DATA   AGE\nts1    Opaque   1      <age>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'TYPE', 'Opaque'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-svc-wide",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "services",
+    "ts1",
+    "ts2",
+    "-o",
+    "wide"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE     SELECTOR\nts1    ClusterIP   <ip>         <none>        80/TCP    <age>   app=ts1\nts2    ClusterIP   None         <none>        80/TCP    <age>   app=ts2\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'CLUSTER-IP', 'None', '80/TCP', 'SELECTOR'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-deploy-wide",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "deployment",
+    "td1",
+    "-o",
+    "wide"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   READY   UP-TO-DATE   AVAILABLE   AGE     CONTAINERS   IMAGES                         SELECTOR\ntd1    0/0     0            0           <age>   app          registry.k8s.io/pause:3.10.1   app=td1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'READY', 'UP-TO-DATE', 'AVAILABLE', 'CONTAINERS', 'IMAGES', 'SELECTOR'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-sa",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "serviceaccount",
+    "tsa"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   AGE\ntsa    <age>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'NAME', 'AGE'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-role",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "role",
+    "tr",
+    "-o",
+    "wide"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   CREATED AT\ntr     <timestamp>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'CREATED AT'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-rolebinding-wide",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "rolebinding",
+    "trb",
+    "-o",
+    "wide"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   ROLE      AGE     USERS   GROUPS   SERVICEACCOUNTS\ntrb    Role/tr   <age>   jane             <ns>/tsa\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'Role/tr', 'jane', '<ns>/tsa'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-namespace",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "namespace",
+    "<ns>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   STATUS   AGE\n<ns>   Active   <age>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'STATUS', 'Active'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-crd-columns",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "tw1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   COLOR   REPLICAS   PHASE   AGE\ntw1    blue    2                  <age>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'COLOR', 'REPLICAS', 'PHASE', 'blue'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-crd-shortname",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "skw",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/tw1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['skewwidget.<crdgroup>/tw1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "table-multi-kind",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap/t1",
+    "secret/ts1",
+    "service/ts1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME           DATA   AGE\nconfigmap/t1   2      <age>\n\nNAME         TYPE     DATA   AGE\nsecret/ts1   Opaque   1      <age>\n\nNAME          TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE\nservice/ts1   ClusterIP   <ip>         <none>        80/TCP    <age>\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "table-multi-kind-comma",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps,secrets",
+    "-l",
+    "t=yes"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME           DATA   AGE\nconfigmap/t1   2      <age>\nconfigmap/t2   1      <age>\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "table-negotiation-accept",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "configmap",
+    "t1",
+    "-v=8"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "err contains 'as=Table'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-table-list",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=t%3Dyes",
+    "Accept: application/json;as=Table;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Table",
+     "apiVersion": "meta.k8s.io/v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "columnDefinitions": [
+      {
+       "name": "Name",
+       "type": "string",
+       "format": "name",
+       "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+       "priority": 0
+      },
+      {
+       "name": "Data",
+       "type": "string",
+       "format": "",
+       "description": "Data contains the configuration data. Each key must consist of alphanumeric characters, '-', '_' or '.'. Values with non-UTF-8 byte sequences must use the BinaryData field. The keys stored in Data must not overlap with the keys in the BinaryData field, this is enforced during validation process.",
+       "priority": 0
+      },
+      {
+       "name": "Age",
+       "type": "string",
+       "format": "",
+       "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+       "priority": 0
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "body.kind == \"Table\"",
+     "ok": true
+    },
+    {
+     "check": "body.apiVersion == \"meta.k8s.io/v1\"",
+     "ok": true
+    },
+    {
+     "check": "columns Name, Data, Age",
+     "ok": true
+    },
+    {
+     "check": "len(body.rows) == 2",
+     "ok": true
+    },
+    {
+     "check": "body.rows[0].object.kind == \"PartialObjectMetadata\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-table-include-none",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/t1?includeObject=None",
+    "Accept: application/json;as=Table;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Table",
+     "apiVersion": "meta.k8s.io/v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "columnDefinitions": [
+      {
+       "name": "Name",
+       "type": "string",
+       "format": "name",
+       "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+       "priority": 0
+      },
+      {
+       "name": "Data",
+       "type": "string",
+       "format": "",
+       "description": "Data contains the configuration data. Each key must consist of alphanumeric characters, '-', '_' or '.'. Values with non-UTF-8 byte sequences must use the BinaryData field. The keys stored in Data must not overlap with the keys in the BinaryData field, this is enforced during validation process.",
+       "priority": 0
+      },
+      {
+       "name": "Age",
+       "type": "string",
+       "format": "",
+       "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+       "priority": 0
+      }
+     ],
+     "rows": [
+      {
+       "cells": [
+        "t1",
+        2,
+        "<age>"
+       ],
+       "object": null
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "body.kind == \"Table\"",
+     "ok": true
+    },
+    {
+     "check": "row carries no object",
+     "ok": true
+    },
+    {
+     "check": "body.rows[0].cells[1] == 2",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-table-include-object",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/t1?includeObject=Object",
+    "Accept: application/json;as=Table;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Table",
+     "apiVersion": "meta.k8s.io/v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "columnDefinitions": [
+      {
+       "name": "Name",
+       "type": "string",
+       "format": "name",
+       "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+       "priority": 0
+      },
+      {
+       "name": "Data",
+       "type": "string",
+       "format": "",
+       "description": "Data contains the configuration data. Each key must consist of alphanumeric characters, '-', '_' or '.'. Values with non-UTF-8 byte sequences must use the BinaryData field. The keys stored in Data must not overlap with the keys in the BinaryData field, this is enforced during validation process.",
+       "priority": 0
+      },
+      {
+       "name": "Age",
+       "type": "string",
+       "format": "",
+       "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+       "priority": 0
+      }
+     ],
+     "rows": [
+      {
+       "cells": [
+        "t1",
+        2,
+        "<age>"
+       ],
+       "object": {
+        "kind": "ConfigMap",
+        "apiVersion": "v1",
+        "metadata": {
+         "name": "t1",
+         "namespace": "<ns>",
+         "uid": "<uid:4>",
+         "resourceVersion": "<rv>",
+         "creationTimestamp": "<timestamp>",
+         "labels": {
+          "t": "yes",
+          "tier": "web"
+         },
+         "managedFields": [
+          {
+           "manager": "kubectl-create",
+           "operation": "Update",
+           "apiVersion": "v1",
+           "time": "<timestamp>",
+           "fieldsType": "FieldsV1",
+           "fieldsV1": {
+            "f:data": {
+             ".": {},
+             "f:a": {},
+             "f:b": {}
+            },
+            "f:metadata": {
+             "f:labels": {
+              ".": {},
+              "f:t": {},
+              "f:tier": {}
+             }
+            }
+           }
+          }
+         ]
+        },
+        "data": {
+         "a": "1",
+         "b": "2"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "body.rows[0].object.kind == \"ConfigMap\"",
+     "ok": true
+    },
+    {
+     "check": "body.rows[0].object.data.a == \"1\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-table-crd",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/apis/<crdgroup>/v1/namespaces/<ns>/skewwidgets",
+    "Accept: application/json;as=Table;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Table",
+     "apiVersion": "meta.k8s.io/v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "columnDefinitions": [
+      {
+       "name": "Name",
+       "type": "string",
+       "format": "name",
+       "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+       "priority": 0
+      },
+      {
+       "name": "Color",
+       "type": "string",
+       "format": "",
+       "description": "Custom resource definition column (in JSONPath format): .spec.color",
+       "priority": 0
+      },
+      {
+       "name": "Replicas",
+       "type": "integer",
+       "format": "",
+       "description": "Custom resource definition column (in JSONPath format): .spec.replicas",
+       "priority": 0
+      },
+      {
+       "name": "Phase",
+       "type": "string",
+       "format": "",
+       "description": "Custom resource definition column (in JSONPath format): .status.phase",
+       "priority": 0
+      },
+      {
+       "name": "Age",
+       "type": "date",
+       "format": "",
+       "description": "Custom resource definition column (in JSONPath format): .metadata.creationTimestamp",
+       "priority": 0
+      }
+     ],
+     "rows": [
+      {
+       "cells": [
+        "tw1",
+        "blue",
+        2,
+        null,
+        "<age>"
+       ],
+       "object": {
+        "kind": "PartialObjectMetadata",
+        "apiVersion": "meta.k8s.io/v1",
+        "metadata": {
+         "name": "tw1",
+         "namespace": "<ns>",
+         "uid": "<uid:5>",
+         "resourceVersion": "<rv>",
+         "generation": 1,
+         "creationTimestamp": "<timestamp>",
+         "managedFields": [
+          {
+           "manager": "kubectl-create",
+           "operation": "Update",
+           "apiVersion": "<crdgroup>/v1",
+           "time": "<timestamp>",
+           "fieldsType": "FieldsV1",
+           "fieldsV1": {
+            "f:spec": {
+             ".": {},
+             "f:color": {},
+             "f:replicas": {}
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "CRD printer columns",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-table-deployment-wide",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/apis/apps/v1/namespaces/<ns>/deployments/td1",
+    "Accept: application/json;as=Table;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Table",
+     "apiVersion": "meta.k8s.io/v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "columnDefinitions": [
+      {
+       "name": "Name",
+       "type": "string",
+       "format": "name",
+       "description": "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+       "priority": 0
+      },
+      {
+       "name": "Ready",
+       "type": "string",
+       "format": "",
+       "description": "Number of the pod with ready state",
+       "priority": 0
+      },
+      {
+       "name": "Up-to-date",
+       "type": "string",
+       "format": "",
+       "description": "Total number of non-terminating pods targeted by this deployment that have the desired template spec.",
+       "priority": 0
+      },
+      {
+       "name": "Available",
+       "type": "string",
+       "format": "",
+       "description": "Total number of available non-terminating pods (ready for at least minReadySeconds) targeted by this deployment.",
+       "priority": 0
+      },
+      {
+       "name": "Age",
+       "type": "string",
+       "format": "",
+       "description": "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+       "priority": 0
+      },
+      {
+       "name": "Containers",
+       "type": "string",
+       "format": "",
+       "description": "Names of each container in the template.",
+       "priority": 1
+      },
+      {
+       "name": "Images",
+       "type": "string",
+       "format": "",
+       "description": "Images referenced by each container in the template.",
+       "priority": 1
+      },
+      {
+       "name": "Selector",
+       "type": "string",
+       "format": "",
+       "description": "Label selector for pods. Existing ReplicaSets whose pods are selected by this will be the ones affected by this deployment. It must match the pod template's labels.",
+       "priority": 1
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "wide columns present",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-pom-list",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=t%3Dyes",
+    "Accept: application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "PartialObjectMetadataList",
+     "apiVersion": "meta.k8s.io/v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "items": [
+      {
+       "kind": "PartialObjectMetadata",
+       "apiVersion": "meta.k8s.io/v1",
+       "metadata": {
+        "name": "t1",
+        "namespace": "<ns>",
+        "uid": "<uid:4>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "t": "yes",
+         "tier": "web"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:a": {},
+            "f:b": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:t": {},
+             "f:tier": {}
+            }
+           }
+          }
+         }
+        ]
+       }
+      },
+      {
+       "kind": "PartialObjectMetadata",
+       "apiVersion": "meta.k8s.io/v1",
+       "metadata": {
+        "name": "t2",
+        "namespace": "<ns>",
+        "uid": "<uid:6>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "t": "yes",
+         "tier": "db"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:c": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:t": {},
+             "f:tier": {}
+            }
+           }
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "body.kind == \"PartialObjectMetadataList\"",
+     "ok": true
+    },
+    {
+     "check": "body.apiVersion == \"meta.k8s.io/v1\"",
+     "ok": true
+    },
+    {
+     "check": "len(body.items) == 2",
+     "ok": true
+    },
+    {
+     "check": "body.items[0].data absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-pom",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/t1",
+    "Accept: application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "PartialObjectMetadata",
+     "apiVersion": "meta.k8s.io/v1",
+     "metadata": {
+      "name": "t1",
+      "namespace": "<ns>",
+      "uid": "<uid:4>",
+      "resourceVersion": "<rv>",
+      "creationTimestamp": "<timestamp>",
+      "labels": {
+       "t": "yes",
+       "tier": "web"
+      },
+      "managedFields": [
+       {
+        "manager": "kubectl-create",
+        "operation": "Update",
+        "apiVersion": "v1",
+        "time": "<timestamp>",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:data": {
+          ".": {},
+          "f:a": {},
+          "f:b": {}
+         },
+         "f:metadata": {
+          "f:labels": {
+           ".": {},
+           "f:t": {},
+           "f:tier": {}
+          }
+         }
+        }
+       }
+      ]
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "body.kind == \"PartialObjectMetadata\"",
+     "ok": true
+    },
+    {
+     "check": "body.metadata.name == \"t1\"",
+     "ok": true
+    },
+    {
+     "check": "body.data absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-pom-crd",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/apis/<crdgroup>/v1/namespaces/<ns>/skewwidgets/tw1",
+    "Accept: application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "PartialObjectMetadata",
+     "apiVersion": "meta.k8s.io/v1",
+     "metadata": {
+      "name": "tw1",
+      "namespace": "<ns>",
+      "uid": "<uid:5>",
+      "resourceVersion": "<rv>",
+      "generation": 1,
+      "creationTimestamp": "<timestamp>",
+      "managedFields": [
+       {
+        "manager": "kubectl-create",
+        "operation": "Update",
+        "apiVersion": "<crdgroup>/v1",
+        "time": "<timestamp>",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:spec": {
+          ".": {},
+          "f:color": {},
+          "f:replicas": {}
+         }
+        }
+       }
+      ]
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "body.kind == \"PartialObjectMetadata\"",
+     "ok": true
+    },
+    {
+     "check": "body.spec absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-get",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/t1",
+    "Accept: application/vnd.kubernetes.protobuf"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/vnd.kubernetes.protobuf"
+    },
+    "magic": "6b387300"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "headers.content-type == \"application/vnd.kubernetes.protobuf\"",
+     "ok": true
+    },
+    {
+     "check": "body.magic == \"6b387300\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-list",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps",
+    "Accept: application/vnd.kubernetes.protobuf"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/vnd.kubernetes.protobuf"
+    },
+    "magic": "6b387300"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body.magic == \"6b387300\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-table-406",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps",
+    "Accept: application/vnd.kubernetes.protobuf;as=Table;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "status": 406,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "magic": null
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 406",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-pom-list",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps",
+    "Accept: application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/vnd.kubernetes.protobuf"
+    },
+    "magic": "6b387300"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body.magic == \"6b387300\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-crd-fallback-json",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/apis/<crdgroup>/v1/namespaces/<ns>/skewwidgets/tw1",
+    "Accept: application/vnd.kubernetes.protobuf, application/json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "apiVersion": "<crdgroup>/v1",
+     "kind": "SkewWidget",
+     "metadata": {
+      "creationTimestamp": "<timestamp>",
+      "generation": 1,
+      "managedFields": [
+       {
+        "apiVersion": "<crdgroup>/v1",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:spec": {
+          ".": {},
+          "f:color": {},
+          "f:replicas": {}
+         }
+        },
+        "manager": "kubectl-create",
+        "operation": "Update",
+        "time": "<timestamp>"
+       }
+      ],
+      "name": "tw1",
+      "namespace": "<ns>",
+      "resourceVersion": "<rv>",
+      "uid": "<uid:5>"
+     },
+     "spec": {
+      "color": "blue",
+      "replicas": 2
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "headers.content-type == \"application/json\"",
+     "ok": true
+    },
+    {
+     "check": "body.spec.color == \"blue\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "protobuf-crd-406",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/apis/<crdgroup>/v1/namespaces/<ns>/skewwidgets/tw1",
+    "Accept: application/vnd.kubernetes.protobuf"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "status": 406,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/vnd.kubernetes.protobuf"
+    },
+    "magic": "6b387300"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 406",
+     "ok": true
+    },
+    {
+     "check": "headers.content-type == \"application/vnd.kubernetes.protobuf\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "bogus-accept-406",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/t1",
+    "Accept: application/x-bogus"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "status": 406,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Status",
+     "apiVersion": "v1",
+     "metadata": {},
+     "status": "Failure",
+     "message": "406: Not Acceptable\n\nAvailable representations: application/json, application/yaml, application/vnd.kubernetes.protobuf",
+     "reason": "NotAcceptable",
+     "details": {},
+     "code": 406
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 406",
+     "ok": true
+    },
+    {
+     "check": "body.reason == \"NotAcceptable\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "json-wildcard-accept",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/t1",
+    "Accept: */*"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMap",
+     "apiVersion": "v1",
+     "metadata": {
+      "name": "t1",
+      "namespace": "<ns>",
+      "uid": "<uid:4>",
+      "resourceVersion": "<rv>",
+      "creationTimestamp": "<timestamp>",
+      "labels": {
+       "t": "yes",
+       "tier": "web"
+      },
+      "managedFields": [
+       {
+        "manager": "kubectl-create",
+        "operation": "Update",
+        "apiVersion": "v1",
+        "time": "<timestamp>",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:data": {
+          ".": {},
+          "f:a": {},
+          "f:b": {}
+         },
+         "f:metadata": {
+          "f:labels": {
+           ".": {},
+           "f:t": {},
+           "f:tier": {}
+          }
+         }
+        }
+       }
+      ]
+     },
+     "data": {
+      "a": "1",
+      "b": "2"
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "headers.content-type == \"application/json\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "unsupported-media-type",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "POST",
+    "/api/v1/namespaces/<ns>/configmaps",
+    "Content-Type: application/x-bogus"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "status": 415,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Status",
+     "apiVersion": "v1",
+     "metadata": {},
+     "status": "Failure",
+     "message": "the body of the request was in an unknown format - accepted media types include: application/json, application/yaml, application/vnd.kubernetes.protobuf",
+     "reason": "UnsupportedMediaType",
+     "code": 415
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 415",
+     "ok": true
+    },
+    {
+     "check": "body.reason == \"UnsupportedMediaType\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-big",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "gzip-large-list",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=size%3Dbig",
+    "Accept: application/json",
+    "Accept-Encoding: gzip"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-encoding": "gzip",
+     "content-type": "application/json",
+     "vary": "Accept-Encoding"
+    },
+    "kind": "ConfigMapList",
+    "names": [
+     "big"
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "headers.content-encoding == \"gzip\"",
+     "ok": true
+    },
+    {
+     "check": "body.items[0].metadata.name == \"big\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "gzip-small-not-compressed",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/t1",
+    "Accept-Encoding: gzip"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMap",
+     "apiVersion": "v1",
+     "metadata": {
+      "name": "t1",
+      "namespace": "<ns>",
+      "uid": "<uid:4>",
+      "resourceVersion": "<rv>",
+      "creationTimestamp": "<timestamp>",
+      "labels": {
+       "t": "yes",
+       "tier": "web"
+      },
+      "managedFields": [
+       {
+        "manager": "kubectl-create",
+        "operation": "Update",
+        "apiVersion": "v1",
+        "time": "<timestamp>",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:data": {
+          ".": {},
+          "f:a": {},
+          "f:b": {}
+         },
+         "f:metadata": {
+          "f:labels": {
+           ".": {},
+           "f:t": {},
+           "f:tier": {}
+          }
+         }
+        }
+       }
+      ]
+     },
+     "data": {
+      "a": "1",
+      "b": "2"
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "small responses are not gzipped",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

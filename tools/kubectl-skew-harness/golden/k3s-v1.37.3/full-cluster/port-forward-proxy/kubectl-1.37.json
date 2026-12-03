@@ -1,0 +1,573 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "port-forward-proxy",
+ "graph_node": "test-kubectl-port-forward-proxy",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.37",
+  "version": "v1.37.3"
+ },
+ "kubectl_for_aux": "v1.37.3",
+ "profile": "full-cluster",
+ "features": [
+  "api",
+  "controllers",
+  "nodes"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 33,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "mk-cm",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "proxy",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "proxy",
+    "--port=0"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "proxy-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "proxy-get-cm",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "requests": 1,
+    "ok": 1
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ok == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "proxy-get-version",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "ok": 1
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ok == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "proxy-reject-exec",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "requests": 1,
+    "ok": 0,
+    "distinct": [
+     "[0, \"HTTPError\"]"
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "distinct == [\"[0, \\\"HTTPError\\\"]\"]",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "proxy-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "pass",
+   "rc": -2,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "mk-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/pf-pending created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "port-forward-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "port-forward",
+    "pod/pf-pending",
+    ":8080",
+    "--pod-running-timeout=2s"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: unable to forward port because pod is not running. Current status=Pending\n",
+   "checks": []
+  },
+  {
+   "id": "port-forward-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "port-forward",
+    "pod/nope",
+    ":8080"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): pods \"nope\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"nope\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-deploy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/pf created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-svc",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "expose",
+    "deployment",
+    "pf",
+    "--port=80",
+    "--target-port=8080"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "service/pf exposed\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'service/pf exposed'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pf-rollout",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "rollout",
+    "status",
+    "deployment/pf",
+    "--timeout=180s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-pod",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pods",
+    "-l",
+    "app=pf",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-pod-ws",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "port-forward",
+    "pod/pf-<hash>-<rand>",
+    ":8080"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-pod-ws-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-pod-ws-get",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "requests": 8,
+    "ok": 8,
+    "distinct": [
+     "[200, \"pf-<hash>-<rand>\"]"
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ok == 8",
+     "ok": true
+    },
+    {
+     "check": "distinct == [\"[200, \\\"pf-<hash>-<rand>\\\"]\"]",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pf-pod-ws-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-pod-spdy",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "port-forward",
+    "pod/pf-<hash>-<rand>",
+    ":8080"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-pod-spdy-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-pod-spdy-get",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "requests": 8,
+    "ok": 8,
+    "distinct": [
+     "[200, \"pf-<hash>-<rand>\"]"
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ok == 8",
+     "ok": true
+    },
+    {
+     "check": "distinct == [\"[200, \\\"pf-<hash>-<rand>\\\"]\"]",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pf-pod-spdy-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-svc",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "port-forward",
+    "service/pf",
+    ":80"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-svc-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-svc-get",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "requests": 8,
+    "ok": 8,
+    "distinct": [
+     "[200, \"pf-<hash>-<rand>\"]"
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ok == 8",
+     "ok": true
+    },
+    {
+     "check": "distinct == [\"[200, \\\"pf-<hash>-<rand>\\\"]\"]",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pf-svc-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-deploy",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "port-forward",
+    "deployment/pf",
+    ":8080"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-deploy-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "pf-deploy-get",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "requests": 8,
+    "ok": 8,
+    "distinct": [
+     "[200, \"pf-<hash>-<rand>\"]"
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ok == 8",
+     "ok": true
+    },
+    {
+     "check": "distinct == [\"[200, \\\"pf-<hash>-<rand>\\\"]\"]",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pf-deploy-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "services-proxy",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/services/pf:80/proxy/hostname"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "text/plain; charset=utf-8"
+    },
+    "body": "pf-<hash>-<rand>"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body == \"pf-<hash>-<rand>\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pods-proxy",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/pods/pf-<hash>-<rand>:8080/proxy/hostname"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "text/plain; charset=utf-8"
+    },
+    "body": "pf-<hash>-<rand>"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body == \"pf-<hash>-<rand>\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "raw-services-proxy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1/namespaces/<ns>/services/pf:80/proxy/hostname"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pf-<hash>-<rand>",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['pf-<hash>-<rand>']",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

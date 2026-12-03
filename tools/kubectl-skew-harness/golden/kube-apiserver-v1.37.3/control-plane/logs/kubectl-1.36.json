@@ -1,0 +1,414 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "logs",
+ "graph_node": "test-kubectl-logs",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.36",
+  "version": "v1.36.7"
+ },
+ "kubectl_for_aux": "v1.36.7",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 4,
+  "fail": 0,
+  "skip": 26
+ },
+ "steps": [
+  {
+   "id": "mk-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/lp-pending created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod/lp-pending created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp-pending",
+    "--pod-running-timeout=2s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "logs-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "nope"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: error from server (NotFound): pods \"nope\" not found in namespace \"<ns>\"\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"nope\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-bad-container",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp-pending",
+    "-c",
+    "nope"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: container nope is not valid for pod lp-pending out of: c\n",
+   "checks": [
+    {
+     "check": "err contains 'nope'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-pod",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "lp1-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/lp1",
+    "--timeout=180s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-container",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-default-container",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-tail",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--tail=2"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-since",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--since=1h"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-since-time",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--since-time=<timestamp>"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-limit-bytes",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--limit-bytes=7"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-timestamps",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--timestamps"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-all-containers-prefix",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "--all-containers",
+    "--prefix"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-selector",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "-l",
+    "app=lp1",
+    "-c",
+    "c2"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-previous-none",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--previous"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "mk-restarter",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "lp2-restarted",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pod",
+    "lp2",
+    "-o",
+    "json"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "logs-previous",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp2",
+    "--previous"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "lp2-last-state",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pod",
+    "lp2",
+    "-o",
+    "json"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "mk-follow",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "lp3-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/lp3",
+    "--timeout=180s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "follow",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "logs",
+    "-f",
+    "lp3"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "follow-wait",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "follow-stop",
+   "kind": "bg_stop",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "mk-rotate",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "lp4-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/lp4",
+    "--timeout=180s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "follow-rotate",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "logs",
+    "-f",
+    "lp4"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "follow-rotate-wait",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "follow-rotate-stop",
+   "kind": "bg_stop",
+   "compare": "rc",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  }
+ ]
+}

@@ -1,0 +1,401 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "port-forward-proxy",
+ "graph_node": "test-kubectl-port-forward-proxy",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.38",
+  "version": "v1.38.0-beta.0"
+ },
+ "kubectl_for_aux": "v1.38.0-beta.0",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 10,
+  "fail": 0,
+  "skip": 23
+ },
+ "steps": [
+  {
+   "id": "mk-cm",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "proxy",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "proxy",
+    "--port=0"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "proxy-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "proxy-get-cm",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "requests": 1,
+    "ok": 1
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ok == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "proxy-get-version",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "ok": 1
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ok == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "proxy-reject-exec",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "requests": 1,
+    "ok": 0,
+    "distinct": [
+     "[0, \"HTTPError\"]"
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "distinct == [\"[0, \\\"HTTPError\\\"]\"]",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "proxy-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "pass",
+   "rc": -2,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "mk-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/pf-pending created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "port-forward-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "port-forward",
+    "pod/pf-pending",
+    ":8080",
+    "--pod-running-timeout=2s"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: unable to forward port because pod is not running. Current status=Pending\n",
+   "checks": []
+  },
+  {
+   "id": "port-forward-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "port-forward",
+    "pod/nope",
+    ":8080"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): pods \"nope\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"nope\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-deploy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "mk-svc",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "expose",
+    "deployment",
+    "pf",
+    "--port=80",
+    "--target-port=8080"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-rollout",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "rollout",
+    "status",
+    "deployment/pf",
+    "--timeout=180s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pods",
+    "-l",
+    "app=pf",
+    "-o",
+    "json"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod-ws",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "port-forward",
+    "pod/${pod}",
+    ":8080"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod-ws-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod-ws-get",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod-ws-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod-spdy",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "port-forward",
+    "pod/${pod}",
+    ":8080"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod-spdy-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod-spdy-get",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-pod-spdy-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-svc",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "port-forward",
+    "service/pf",
+    ":80"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-svc-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-svc-get",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-svc-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-deploy",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "port-forward",
+    "deployment/pf",
+    ":8080"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-deploy-ready",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-deploy-get",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pf-deploy-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "services-proxy",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/services/pf:80/proxy/hostname"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "pods-proxy",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/pods/${pod}:8080/proxy/hostname"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "raw-services-proxy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1/namespaces/<ns>/services/pf:80/proxy/hostname"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  }
+ ]
+}

@@ -1,0 +1,1656 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "patch-edit",
+ "graph_node": "test-kubectl-patch-edit",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.37",
+  "version": "v1.37.3"
+ },
+ "kubectl_for_aux": "v1.37.3",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 53,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "crd-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-established",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=condition=Established",
+    "crd/skewwidgets.<crdgroup>",
+    "--timeout=60s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-served",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "editor",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "mk-cm",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-deploy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/pd1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-widget",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/pw1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "patch-merge",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=merge",
+    "-p",
+    "{\"data\":{\"b\":\"2\"}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pc1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"1\", \"b\": \"2\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-merge-null-deletes",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=merge",
+    "-p",
+    "{\"data\":{\"b\":null}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pc1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"1\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-json",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=json",
+    "-p",
+    "[{\"op\":\"add\",\"path\":\"/data/c\",\"value\":\"3\"},{\"op\":\"replace\",\"path\":\"/data/a\",\"value\":\"9\"}]",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "9",
+     "c": "3"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pc1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"9\", \"c\": \"3\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-json-remove",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=json",
+    "-p",
+    "[{\"op\":\"remove\",\"path\":\"/data/c\"}]",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "9"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pc1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"9\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-json-test-fails",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=json",
+    "-p",
+    "[{\"op\":\"test\",\"path\":\"/data/a\",\"value\":\"nope\"}]"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "The request is invalid: the server rejected our request due to an error in our request\n",
+   "checks": [
+    {
+     "check": "err contains 'The request is invalid'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-json-bad-path",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=json",
+    "-p",
+    "[{\"op\":\"remove\",\"path\":\"/data/zzz\"}]"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "The request is invalid: the server rejected our request due to an error in our request\n",
+   "checks": []
+  },
+  {
+   "id": "patch-strategic-add-container",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "deployment",
+    "pd1",
+    "-p",
+    "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"sidecar\",\"image\":\"registry.k8s.io/pause:3.9\"}]}}}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+     "annotations": {
+      "deployment.kubernetes.io/revision": "1"
+     },
+     "creationTimestamp": "<timestamp>",
+     "generation": 2,
+     "name": "pd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:2>"
+    },
+    "spec": {
+     "progressDeadlineSeconds": 600,
+     "replicas": 0,
+     "revisionHistoryLimit": 10,
+     "selector": {
+      "matchLabels": {
+       "app": "pd1"
+      }
+     },
+     "strategy": {
+      "rollingUpdate": {
+       "maxSurge": "25%",
+       "maxUnavailable": "25%"
+      },
+      "type": "RollingUpdate"
+     },
+     "template": {
+      "metadata": {
+       "labels": {
+        "app": "pd1"
+       }
+      },
+      "spec": {
+       "containers": [
+        {
+         "image": "registry.k8s.io/pause:3.9",
+         "imagePullPolicy": "IfNotPresent",
+         "name": "sidecar",
+         "resources": {},
+         "terminationMessagePath": "/dev/termination-log",
+         "terminationMessagePolicy": "File"
+        },
+        {
+         "image": "registry.k8s.io/pause:3.10.1",
+         "imagePullPolicy": "IfNotPresent",
+         "name": "app",
+         "resources": {},
+         "terminationMessagePath": "/dev/termination-log",
+         "terminationMessagePolicy": "File"
+        }
+       ],
+       "dnsPolicy": "ClusterFirst",
+       "restartPolicy": "Always",
+       "schedulerName": "default-scheduler",
+       "securityContext": {},
+       "terminationGracePeriodSeconds": 1
+      }
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "SMP merges by name (patch entries first)",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-strategic-delete-directive",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "deployment",
+    "pd1",
+    "--type=strategic",
+    "-p",
+    "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"sidecar\",\"$patch\":\"delete\"}]}}}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+     "annotations": {
+      "deployment.kubernetes.io/revision": "2"
+     },
+     "creationTimestamp": "<timestamp>",
+     "generation": 3,
+     "name": "pd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:2>"
+    },
+    "spec": {
+     "progressDeadlineSeconds": 600,
+     "replicas": 0,
+     "revisionHistoryLimit": 10,
+     "selector": {
+      "matchLabels": {
+       "app": "pd1"
+      }
+     },
+     "strategy": {
+      "rollingUpdate": {
+       "maxSurge": "25%",
+       "maxUnavailable": "25%"
+      },
+      "type": "RollingUpdate"
+     },
+     "template": {
+      "metadata": {
+       "labels": {
+        "app": "pd1"
+       }
+      },
+      "spec": {
+       "containers": [
+        {
+         "image": "registry.k8s.io/pause:3.10.1",
+         "imagePullPolicy": "IfNotPresent",
+         "name": "app",
+         "resources": {},
+         "terminationMessagePath": "/dev/termination-log",
+         "terminationMessagePolicy": "File"
+        }
+       ],
+       "dnsPolicy": "ClusterFirst",
+       "restartPolicy": "Always",
+       "schedulerName": "default-scheduler",
+       "securityContext": {},
+       "terminationGracePeriodSeconds": 1
+      }
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "len(spec.template.spec.containers) == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-merge-replaces-list",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "deployment",
+    "pd1",
+    "--type=merge",
+    "-p",
+    "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"only\",\"image\":\"registry.k8s.io/pause:3.9\"}]}}}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+     "annotations": {
+      "deployment.kubernetes.io/revision": "3"
+     },
+     "creationTimestamp": "<timestamp>",
+     "generation": 4,
+     "name": "pd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:2>"
+    },
+    "spec": {
+     "progressDeadlineSeconds": 600,
+     "replicas": 0,
+     "revisionHistoryLimit": 10,
+     "selector": {
+      "matchLabels": {
+       "app": "pd1"
+      }
+     },
+     "strategy": {
+      "rollingUpdate": {
+       "maxSurge": "25%",
+       "maxUnavailable": "25%"
+      },
+      "type": "RollingUpdate"
+     },
+     "template": {
+      "metadata": {
+       "labels": {
+        "app": "pd1"
+       }
+      },
+      "spec": {
+       "containers": [
+        {
+         "image": "registry.k8s.io/pause:3.9",
+         "imagePullPolicy": "IfNotPresent",
+         "name": "only",
+         "resources": {},
+         "terminationMessagePath": "/dev/termination-log",
+         "terminationMessagePolicy": "File"
+        }
+       ],
+       "dnsPolicy": "ClusterFirst",
+       "restartPolicy": "Always",
+       "schedulerName": "default-scheduler",
+       "securityContext": {},
+       "terminationGracePeriodSeconds": 1
+      }
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "len(spec.template.spec.containers) == 1",
+     "ok": true
+    },
+    {
+     "check": "spec.template.spec.containers[0].name == \"only\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-strategic-crd-unsupported",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "skewwidget.<crdgroup>",
+    "pw1",
+    "--type=strategic",
+    "-p",
+    "{\"spec\":{\"color\":\"x\"}}"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: application/strategic-merge-patch+json is not supported by <crdgroup>/v1, Kind=SkewWidget: the body of the request was in an unknown format - accepted media types include: application/json-patch+json, application/merge-patch+json, application/apply-patch+yaml\n",
+   "checks": [
+    {
+     "check": "err contains 'application/strategic-merge-patch+json is not supported'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-crd-merge",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "skewwidget.<crdgroup>",
+    "pw1",
+    "--type=merge",
+    "-p",
+    "{\"spec\":{\"color\":\"green\"}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "<crdgroup>/v1",
+    "kind": "SkewWidget",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 2,
+     "name": "pw1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    },
+    "spec": {
+     "color": "green",
+     "replicas": 1
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "spec.color == \"green\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-status",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "skewwidget.<crdgroup>",
+    "pw1",
+    "--subresource=status",
+    "--type=merge",
+    "-p",
+    "{\"status\":{\"phase\":\"Ready\"}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "<crdgroup>/v1",
+    "kind": "SkewWidget",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 2,
+     "name": "pw1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    },
+    "spec": {
+     "color": "green",
+     "replicas": 1
+    },
+    "status": {
+     "phase": "Ready"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status.phase == \"Ready\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-status-ignores-spec",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "skewwidget.<crdgroup>",
+    "pw1",
+    "--subresource=status",
+    "--type=merge",
+    "-p",
+    "{\"spec\":{\"color\":\"purple\"},\"status\":{\"phase\":\"Done\"}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "<crdgroup>/v1",
+    "kind": "SkewWidget",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 2,
+     "name": "pw1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    },
+    "spec": {
+     "color": "green",
+     "replicas": 1
+    },
+    "status": {
+     "phase": "Done"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "spec.color == \"green\"",
+     "ok": true
+    },
+    {
+     "check": "status.phase == \"Done\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-main-ignores-status",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "skewwidget.<crdgroup>",
+    "pw1",
+    "--type=merge",
+    "-p",
+    "{\"status\":{\"phase\":\"Nope\"}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "<crdgroup>/v1",
+    "kind": "SkewWidget",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 2,
+     "name": "pw1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    },
+    "spec": {
+     "color": "green",
+     "replicas": 1
+    },
+    "status": {
+     "phase": "Done"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status.phase == \"Done\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-scale",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "skewwidget.<crdgroup>",
+    "pw1",
+    "--subresource=scale",
+    "--type=merge",
+    "-p",
+    "{\"spec\":{\"replicas\":3}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "autoscaling/v1",
+    "kind": "Scale",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pw1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    },
+    "spec": {
+     "replicas": 3
+    },
+    "status": {
+     "replicas": 0
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"Scale\"",
+     "ok": true
+    },
+    {
+     "check": "spec.replicas == 3",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-scale-deployment",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "deployment",
+    "pd1",
+    "--subresource=scale",
+    "--type=merge",
+    "-p",
+    "{\"spec\":{\"replicas\":0}}",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "autoscaling/v1",
+    "kind": "Scale",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:2>"
+    },
+    "spec": {},
+    "status": {
+     "replicas": 0,
+     "selector": "app=pd1"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"Scale\"",
+     "ok": true
+    },
+    {
+     "check": "apiVersion == \"autoscaling/v1\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-status-subresource",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "skewwidget.<crdgroup>",
+    "pw1",
+    "--subresource=status",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "<crdgroup>/v1",
+    "kind": "SkewWidget",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 3,
+     "name": "pw1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    },
+    "spec": {
+     "color": "green",
+     "replicas": 3
+    },
+    "status": {
+     "phase": "Done"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status.phase == \"Done\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-dry-run",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=merge",
+    "-p",
+    "{\"data\":{\"a\":\"dry\"}}",
+    "--dry-run=server",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "dry"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pc1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data.a == \"dry\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-dry-run-not-persisted",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "pc1",
+    "-o",
+    "jsonpath={.data.a}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "9",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['9']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-unknown-field-warns",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=merge",
+    "-p",
+    "{\"bogus\":1}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 patched (no change)\n",
+   "stderr": "Warning: unknown field \"bogus\"\n",
+   "checks": [
+    {
+     "check": "err contains 'Warning: unknown field \"bogus\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "patch-no-change",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "pc1",
+    "--type=merge",
+    "-p",
+    "{\"data\":{\"a\":\"9\"}}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 patched (no change)\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/pc1 patched (no change)'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "label",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "label",
+    "configmap",
+    "pc1",
+    "tier=web"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 labeled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/pc1 labeled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "label-no-overwrite",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "label",
+    "configmap",
+    "pc1",
+    "tier=db"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: 'tier' already has a value (web), and --overwrite is false\n",
+   "checks": [
+    {
+     "check": "err contains '--overwrite is false'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "label-overwrite",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "label",
+    "configmap",
+    "pc1",
+    "tier=db",
+    "--overwrite"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 labeled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/pc1 labeled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "label-list",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "label",
+    "configmap",
+    "pc1",
+    "--list"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "tier=db\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'tier=db'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "label-remove",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "label",
+    "configmap",
+    "pc1",
+    "tier-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 unlabeled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/pc1 unlabeled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "annotate",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "annotate",
+    "configmap",
+    "pc1",
+    "note=hello"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 annotated\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/pc1 annotated'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "annotate-overwrite",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "annotate",
+    "configmap",
+    "pc1",
+    "note=bye",
+    "--overwrite"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 annotated\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/pc1 annotated'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "annotate-stale-rv",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "annotate",
+    "configmap",
+    "pc1",
+    "x=y",
+    "--resource-version=1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (Conflict): Operation cannot be fulfilled on configmaps \"pc1\": the object has been modified; please apply your changes to the latest version and try again\n",
+   "checks": [
+    {
+     "check": "err contains 'the object has been modified'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "annotate-remove",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "annotate",
+    "configmap",
+    "pc1",
+    "note-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/pc1 annotated\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/pc1 annotated'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "label-selector-bulk",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "label",
+    "configmaps",
+    "--all",
+    "bulk=yes",
+    "--overwrite",
+    "--dry-run=server"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "set-image",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "set",
+    "image",
+    "deployment/pd1",
+    "only=registry.k8s.io/pause:3.10"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/pd1 image updated\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/pd1 image updated'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "set-env",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "set",
+    "env",
+    "deployment/pd1",
+    "FOO=bar"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/pd1 env updated\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/pd1 env updated'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "set-env-list",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "set",
+    "env",
+    "deployment/pd1",
+    "--list"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "# Deployment pd1, container only\nFOO=bar\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'FOO=bar'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "set-resources",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "set",
+    "resources",
+    "deployment/pd1",
+    "-c=only",
+    "--limits=cpu=200m,memory=64Mi"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/pd1 resource requirements updated\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/pd1 resource requirements updated'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "set-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "deployment",
+    "pd1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+     "annotations": {
+      "deployment.kubernetes.io/revision": "7"
+     },
+     "creationTimestamp": "<timestamp>",
+     "generation": 7,
+     "name": "pd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:2>"
+    },
+    "spec": {
+     "progressDeadlineSeconds": 600,
+     "replicas": 0,
+     "revisionHistoryLimit": 10,
+     "selector": {
+      "matchLabels": {
+       "app": "pd1"
+      }
+     },
+     "strategy": {
+      "rollingUpdate": {
+       "maxSurge": "25%",
+       "maxUnavailable": "25%"
+      },
+      "type": "RollingUpdate"
+     },
+     "template": {
+      "metadata": {
+       "labels": {
+        "app": "pd1"
+       }
+      },
+      "spec": {
+       "containers": [
+        {
+         "env": [
+          {
+           "name": "FOO",
+           "value": "bar"
+          }
+         ],
+         "image": "registry.k8s.io/pause:3.10",
+         "imagePullPolicy": "IfNotPresent",
+         "name": "only",
+         "resources": {
+          "limits": {
+           "cpu": "200m",
+           "memory": "64Mi"
+          }
+         },
+         "terminationMessagePath": "/dev/termination-log",
+         "terminationMessagePolicy": "File"
+        }
+       ],
+       "dnsPolicy": "ClusterFirst",
+       "restartPolicy": "Always",
+       "schedulerName": "default-scheduler",
+       "securityContext": {},
+       "terminationGracePeriodSeconds": 1
+      }
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "spec.template.spec.containers[0].image == \"registry.k8s.io/pause:3.10\"",
+     "ok": true
+    },
+    {
+     "check": "spec.template.spec.containers[0].env == [{\"name\": \"FOO\", \"value\": \"bar\"}]",
+     "ok": true
+    },
+    {
+     "check": "spec.template.spec.containers[0].resources.limits == {\"cpu\": \"200m\", \"memory\": \"64Mi\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "edit",
+    "configmap",
+    "pc1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "edited"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pc1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data.a == \"edited\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "pc1",
+    "-o",
+    "jsonpath={.data.a}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "edited",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['edited']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-noop",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "edit",
+    "configmap",
+    "pc1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "Edit cancelled, no changes made.\n",
+   "checks": [
+    {
+     "check": "err contains 'Edit cancelled, no changes made.'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-invalid-retry",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "edit",
+    "configmap",
+    "pc1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "retried"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "pc1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "error: configmaps \"pc1\" is invalid\n",
+   "checks": [
+    {
+     "check": "data.a == \"retried\"",
+     "ok": true
+    },
+    {
+     "check": "err contains 'configmaps \"pc1\" is invalid'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-invalid-reopened",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": "editor invoked 2 time(s)\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "editor re-opened once after the invalid save",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-invalid-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "pc1",
+    "-o",
+    "jsonpath={.data.a}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "retried",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['retried']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-conflict",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "edit",
+    "configmap",
+    "pc1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: configmaps \"pc1\" could not be patched: Operation cannot be fulfilled on configmaps \"pc1\": the object has been modified; please apply your changes to the latest version and try again\nYou can run `kubectl replace -f <work>/tmp/kubectl-edit-<n>.json` to try this update again.\n",
+   "checks": [
+    {
+     "check": "err contains 'the object has been modified'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-conflict-unchanged",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "pc1",
+    "-o",
+    "jsonpath={.data.a}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "retried",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['retried']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-output-patch",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "edit",
+    "configmap",
+    "pc1",
+    "-o",
+    "json",
+    "--output-patch"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "Patch: {\"data\":{\"z\":\"26\"}}\n{\n    \"apiVersion\": \"v1\",\n    \"data\": {\n        \"a\": \"retried\",\n        \"z\": \"26\"\n    },\n    \"kind\": \"ConfigMap\",\n    \"metadata\": {\n        \"creationTimestamp\": \"<timestamp>\",\n        \"name\": \"pc1\",\n        \"namespace\": \"<ns>\",\n        \"resourceVersion\": \"<rv>\",\n        \"uid\": \"<uid:1>\"\n    }\n}\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '{\"data\":{\"z\":\"26\"}}'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-subresource-status",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "edit",
+    "skewwidget.<crdgroup>",
+    "pw1",
+    "--subresource=status",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "Edit cancelled, no changes made.\n",
+   "checks": [
+    {
+     "check": "err contains 'Edit cancelled'",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

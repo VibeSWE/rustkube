@@ -1,0 +1,532 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "exec-attach-cp",
+ "graph_node": "test-kubectl-exec-attach-cp",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.36",
+  "version": "v1.36.7"
+ },
+ "kubectl_for_aux": "v1.36.7",
+ "profile": "full-cluster",
+ "features": [
+  "api",
+  "controllers",
+  "nodes"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 28,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "mk-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/ep-pending created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod/ep-pending created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep-pending",
+    "--",
+    "true"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: unable to upgrade connection: pod ep-pending does not have a host assigned\n",
+   "checks": []
+  },
+  {
+   "id": "attach-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "attach",
+    "ep-pending",
+    "--pod-running-timeout=2s"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "All commands and output from this session will be recorded in container logs, including credentials and sensitive information passed through the command prompt.\nIf you don't see a command prompt, try pressing enter.\nerror: unable to upgrade connection: pod ep-pending does not have a host assigned\n",
+   "checks": []
+  },
+  {
+   "id": "cp-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "cp",
+    "<work>/nothing",
+    "ep-pending:/tmp/x"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: <work>/nothing doesn't exist in local filesystem\n",
+   "checks": []
+  },
+  {
+   "id": "exec-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "nope",
+    "--",
+    "true"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): pods \"nope\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"nope\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-pod",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/ep1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-attach-pod",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/ep-attach created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "ep1-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/ep1",
+    "--timeout=180s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "ep-attach-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/ep-attach",
+    "--timeout=180s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "exec-rc-ws",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep1",
+    "--",
+    "sh",
+    "-c",
+    "echo out; echo err >&2; exit 3"
+   ],
+   "status": "pass",
+   "rc": 3,
+   "stdout": "out\n",
+   "stderr": "Defaulted container \"main\" out of: main, side\nerr\ncommand terminated with exit code 3\n",
+   "checks": [
+    {
+     "check": "stdout lines == ['out']",
+     "ok": true
+    },
+    {
+     "check": "err contains 'err'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-stdin-half-close-ws",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "-i",
+    "ep1",
+    "--",
+    "sh",
+    "-c",
+    "cat; echo EOF-SEEN"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "abc\ndef\nEOF-SEEN\n",
+   "stderr": "Defaulted container \"main\" out of: main, side\n",
+   "checks": [
+    {
+     "check": "stdout lines == ['abc', 'def', 'EOF-SEEN']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-container-ws",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep1",
+    "-c",
+    "side",
+    "--",
+    "sh",
+    "-c",
+    "echo from-side"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "from-side\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['from-side']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-not-found-binary-ws",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "exec",
+    "ep1",
+    "--",
+    "/no/such/binary"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "exec-tty-ws",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 7,
+   "stdout": "40 120\ncommand terminated with exit code 7\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '40 120'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-tty-resize-ws",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": "40 120\n50 100\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '40 120', '50 100'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-rc-spdy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep1",
+    "--",
+    "sh",
+    "-c",
+    "echo out; echo err >&2; exit 3"
+   ],
+   "status": "pass",
+   "rc": 3,
+   "stdout": "out\n",
+   "stderr": "Defaulted container \"main\" out of: main, side\nerr\ncommand terminated with exit code 3\n",
+   "checks": [
+    {
+     "check": "stdout lines == ['out']",
+     "ok": true
+    },
+    {
+     "check": "err contains 'err'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-stdin-half-close-spdy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "-i",
+    "ep1",
+    "--",
+    "sh",
+    "-c",
+    "cat; echo EOF-SEEN"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "abc\ndef\nEOF-SEEN\n",
+   "stderr": "Defaulted container \"main\" out of: main, side\n",
+   "checks": [
+    {
+     "check": "stdout lines == ['abc', 'def', 'EOF-SEEN']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-container-spdy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep1",
+    "-c",
+    "side",
+    "--",
+    "sh",
+    "-c",
+    "echo from-side"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "from-side\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['from-side']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-not-found-binary-spdy",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "exec",
+    "ep1",
+    "--",
+    "/no/such/binary"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "exec-tty-spdy",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 7,
+   "stdout": "40 120\ncommand terminated with exit code 7\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '40 120'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-tty-resize-spdy",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": "40 120\n50 100\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '40 120', '50 100'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "attach-ws",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": "got:hello\n",
+   "stderr": "All commands and output from this session will be recorded in container logs, including credentials and sensitive information passed through the command prompt.\nIf you don't see a command prompt, try pressing enter.\n",
+   "checks": [
+    {
+     "check": "out contains 'got:hello'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "attach-spdy",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": "got:hello\n",
+   "stderr": "All commands and output from this session will be recorded in container logs, including credentials and sensitive information passed through the command prompt.\nIf you don't see a command prompt, try pressing enter.\n",
+   "checks": [
+    {
+     "check": "out contains 'got:hello'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "cp-make-file",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "cp-upload",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "cp",
+    "<work>/big.bin",
+    "ep1:/tmp/big.bin",
+    "-c",
+    "main"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "cp-remote-sha",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "exec",
+    "ep1",
+    "-c",
+    "main",
+    "--",
+    "sha256sum",
+    "/tmp/big.bin"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains '5d6d4e12d1a9446768ccaf0ab8458b680ee3038be46b6168b2e51abf9613db64'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "cp-download",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "cp",
+    "ep1:/tmp/big.bin",
+    "<work>/big-back.bin",
+    "-c",
+    "main"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "tar: removing leading '/' from member names\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "cp-download-sha",
+   "kind": "py",
+   "compare": "rc",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains '5d6d4e12d1a9446768ccaf0ab8458b680ee3038be46b6168b2e51abf9613db64'",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

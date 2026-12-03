@@ -1,0 +1,1120 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "rollout-scale-events",
+ "graph_node": "test-kubectl-rollout-scale-events",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.36",
+  "version": "v1.36.7"
+ },
+ "kubectl_for_aux": "v1.36.7",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 44,
+  "fail": 0,
+  "skip": 2
+ },
+ "steps": [
+  {
+   "id": "crd-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-established",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=condition=Established",
+    "crd/skewwidgets.<crdgroup>",
+    "--timeout=60s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-served",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "mk-deploy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/rd1 created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "scale",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "scale",
+    "deployment/rd1",
+    "--replicas=3"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 scaled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/rd1 scaled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-scale",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "deployment",
+    "rd1",
+    "--subresource=scale",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "autoscaling/v1",
+    "kind": "Scale",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "rd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "replicas": 3
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"Scale\"",
+     "ok": true
+    },
+    {
+     "check": "apiVersion == \"autoscaling/v1\"",
+     "ok": true
+    },
+    {
+     "check": "spec.replicas == 3",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "scale-precondition",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "scale",
+    "deployment/rd1",
+    "--current-replicas=2",
+    "--replicas=4"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: Expected replicas to be 2, was 3\n",
+   "checks": [
+    {
+     "check": "err contains 'Expected replicas to be 2, was 3'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "scale-dry-run",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "scale",
+    "deployment/rd1",
+    "--replicas=9",
+    "--dry-run=server"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 scaled (server dry run)\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'scaled (server dry run)'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-widget",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/rw1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "scale-crd",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "scale",
+    "skewwidget.<crdgroup>/rw1",
+    "--replicas=5"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/rw1 scaled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'skewwidget.<crdgroup>/rw1 scaled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-scale-crd",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "skewwidget.<crdgroup>",
+    "rw1",
+    "--subresource=scale",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "autoscaling/v1",
+    "kind": "Scale",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "rw1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:2>"
+    },
+    "spec": {
+     "replicas": 5
+    },
+    "status": {
+     "replicas": 0
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"Scale\"",
+     "ok": true
+    },
+    {
+     "check": "spec.replicas == 5",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pause",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "pause",
+    "deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 paused\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/rd1 paused'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pause-again",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "pause",
+    "deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: deployments.apps \"rd1\" is already paused\n",
+   "checks": [
+    {
+     "check": "err contains 'already paused'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "paused-spec",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "deployment",
+    "rd1",
+    "-o",
+    "jsonpath={.spec.paused}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "true",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['true']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "resume",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "resume",
+    "deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 resumed\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/rd1 resumed'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "resume-again",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "resume",
+    "deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: deployments.apps \"rd1\" is not paused\n",
+   "checks": [
+    {
+     "check": "err contains 'is not paused'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "history-1",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "history",
+    "deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 \nREVISION  CHANGE-CAUSE\n1         <none>\n\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'REVISION', 'CHANGE-CAUSE'",
+     "ok": true
+    },
+    {
+     "check": "1 revisions in history",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "set-image",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "set",
+    "image",
+    "deployment/rd1",
+    "app=registry.k8s.io/pause:3.9"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 image updated\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'image updated'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "history-2",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "history",
+    "deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 \nREVISION  CHANGE-CAUSE\n1         <none>\n2         <none>\n\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "2 revisions in history",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "history-revision",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "history",
+    "deployment/rd1",
+    "--revision=2"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 with revision #2\nPod Template:\n  Labels:\tapp=rd1\n\tpod-template-hash=7849fb6444\n  Containers:\n   app:\n    Image:\tregistry.k8s.io/pause:3.9\n    Port:\t<none>\n    Host Port:\t<none>\n    Environment:\t<none>\n    Mounts:\t<none>\n  Volumes:\t<none>\n  Node-Selectors:\t<none>\n  Tolerations:\t<none>\n\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'registry.k8s.io/pause:3.9'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "undo",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "undo",
+    "deployment/rd1",
+    "--to-revision=1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 rolled back\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/rd1 rolled back'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "undo-image",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "deployment",
+    "rd1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+     "annotations": {
+      "deployment.kubernetes.io/revision": "3"
+     },
+     "creationTimestamp": "<timestamp>",
+     "generation": 6,
+     "name": "rd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "progressDeadlineSeconds": 600,
+     "replicas": 3,
+     "revisionHistoryLimit": 10,
+     "selector": {
+      "matchLabels": {
+       "app": "rd1"
+      }
+     },
+     "strategy": {
+      "rollingUpdate": {
+       "maxSurge": "25%",
+       "maxUnavailable": "25%"
+      },
+      "type": "RollingUpdate"
+     },
+     "template": {
+      "metadata": {
+       "labels": {
+        "app": "rd1"
+       }
+      },
+      "spec": {
+       "containers": [
+        {
+         "image": "registry.k8s.io/pause:3.10.1",
+         "imagePullPolicy": "IfNotPresent",
+         "name": "app",
+         "resources": {},
+         "terminationMessagePath": "/dev/termination-log",
+         "terminationMessagePolicy": "File"
+        }
+       ],
+       "dnsPolicy": "ClusterFirst",
+       "restartPolicy": "Always",
+       "schedulerName": "default-scheduler",
+       "securityContext": {},
+       "terminationGracePeriodSeconds": 1
+      }
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "spec.template.spec.containers[0].image == \"registry.k8s.io/pause:3.10.1\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "history-3",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "history",
+    "deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 \nREVISION  CHANGE-CAUSE\n2         <none>\n3         <none>\n\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "2 revisions in history",
+     "ok": true
+    },
+    {
+     "check": "out contains '3'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "undo-missing-revision",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "undo",
+    "deployment/rd1",
+    "--to-revision=42"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: unable to find specified revision 42 in history\n",
+   "checks": [
+    {
+     "check": "err contains 'unable to find specified revision'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "restart",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "rollout",
+    "restart",
+    "deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 restarted\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/rd1 restarted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "restart-annotation",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "deployment",
+    "rd1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+     "annotations": {
+      "deployment.kubernetes.io/revision": "4"
+     },
+     "creationTimestamp": "<timestamp>",
+     "generation": 7,
+     "name": "rd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "progressDeadlineSeconds": 600,
+     "replicas": 3,
+     "revisionHistoryLimit": 10,
+     "selector": {
+      "matchLabels": {
+       "app": "rd1"
+      }
+     },
+     "strategy": {
+      "rollingUpdate": {
+       "maxSurge": "25%",
+       "maxUnavailable": "25%"
+      },
+      "type": "RollingUpdate"
+     },
+     "template": {
+      "metadata": {
+       "annotations": {
+        "kubectl.kubernetes.io/restartedAt": "<timestamp>"
+       },
+       "labels": {
+        "app": "rd1"
+       }
+      },
+      "spec": {
+       "containers": [
+        {
+         "image": "registry.k8s.io/pause:3.10.1",
+         "imagePullPolicy": "IfNotPresent",
+         "name": "app",
+         "resources": {},
+         "terminationMessagePath": "/dev/termination-log",
+         "terminationMessagePolicy": "File"
+        }
+       ],
+       "dnsPolicy": "ClusterFirst",
+       "restartPolicy": "Always",
+       "schedulerName": "default-scheduler",
+       "securityContext": {},
+       "terminationGracePeriodSeconds": 1
+      }
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "restartedAt annotation set",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "status-no-watch",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "rollout",
+    "status",
+    "deployment/rd1",
+    "--watch=false"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains 'rd1'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "status-wait",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "rollout",
+    "status",
+    "deployment/rd1",
+    "--timeout=240s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "rs-owned",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "replicasets",
+    "-l",
+    "app=rd1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "ReplicaSets owned by rd1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-target",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "ev1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:6>"
+    }
+   },
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "mk-event",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "event.events.k8s.io/ev1.skew created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'event.events.k8s.io/ev1.skew created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "events-for",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "events",
+    "--for=configmap/ev1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "LAST SEEN   TYPE     REASON     OBJECT          MESSAGE\n<age>       Normal   SkewTest   ConfigMap/ev1   hello from the harness\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'SkewTest', 'hello from the harness'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "events-core-v1",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "events",
+    "--field-selector=involvedObject.name=ev1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "items": [
+     {
+      "action": "Testing",
+      "apiVersion": "v1",
+      "eventTime": "<timestamp>",
+      "firstTimestamp": null,
+      "involvedObject": {
+       "apiVersion": "v1",
+       "kind": "ConfigMap",
+       "name": "ev1",
+       "namespace": "<ns>",
+       "uid": "<uid:6>"
+      },
+      "kind": "Event",
+      "lastTimestamp": null,
+      "message": "hello from the harness",
+      "metadata": {
+       "creationTimestamp": "<timestamp>",
+       "name": "ev1.skew",
+       "namespace": "<ns>",
+       "resourceVersion": "<rv>",
+       "uid": "<uid:7>"
+      },
+      "reason": "SkewTest",
+      "reportingComponent": "skew.rustkube.dev/harness",
+      "reportingInstance": "<instance>",
+      "source": {},
+      "type": "Normal"
+     }
+    ],
+    "kind": "List",
+    "metadata": {
+     "resourceVersion": ""
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "items[0].reason == \"SkewTest\"",
+     "ok": true
+    },
+    {
+     "check": "items[0].message == \"hello from the harness\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "events-types-filter",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "events",
+    "--for=configmap/ev1",
+    "--types=Warning"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "No events found in <ns> namespace.\n",
+   "checks": [
+    {
+     "check": "err contains 'No events found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "describe-cm",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "describe",
+    "configmap",
+    "ev1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "Name:         ev1\nNamespace:    <ns>\nLabels:       <none>\nAnnotations:  <none>\n\nData\n====\n\nBinaryData\n====\n\nEvents:\n  Type     Reason     Age     From                        Message\n  ----     ------     ----    ----                        -------\n  Normal   SkewTest   <age>   skew.rustkube.dev/harness   hello from the harness\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'Events:', 'SkewTest'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "events-watch",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "events",
+    "--watch",
+    "--for=configmap/ev1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "events-watch-initial",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "mk-event-2",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "event.events.k8s.io/ev1.skew2 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "events-watch-new",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "events-watch-stop",
+   "kind": "bg_stop",
+   "compare": "none",
+   "status": "pass",
+   "rc": 1,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains 'SkewTest', 'SkewTestTwo'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "events-controller",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "events",
+    "--for=deployment/rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains 'ScalingReplicaSet'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "events-scheduler-kubelet",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "events",
+    "--types=Normal"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "describe-deployment",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "describe",
+    "deployment",
+    "rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains 'Name:', 'rd1', 'Replicas:', 'StrategyType:'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "describe-deployment-events",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "describe",
+    "deployment",
+    "rd1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains 'ScalingReplicaSet'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "scale-to-zero",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "scale",
+    "deployment/rd1",
+    "--replicas=0"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/rd1 scaled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'scaled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "pods-gone",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "pods",
+    "-l",
+    "app=rd1",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

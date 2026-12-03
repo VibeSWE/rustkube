@@ -1,0 +1,384 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "exec-attach-cp",
+ "graph_node": "test-kubectl-exec-attach-cp",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.38",
+  "version": "v1.38.0-beta.0"
+ },
+ "kubectl_for_aux": "v1.38.0-beta.0",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 5,
+  "fail": 0,
+  "skip": 23
+ },
+ "steps": [
+  {
+   "id": "mk-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/ep-pending created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod/ep-pending created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "exec-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep-pending",
+    "--",
+    "true"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: unable to upgrade connection: pod ep-pending does not have a host assigned\n",
+   "checks": []
+  },
+  {
+   "id": "attach-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "attach",
+    "ep-pending",
+    "--pod-running-timeout=2s"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "All commands and output from this session will be recorded in container logs, including credentials and sensitive information passed through the command prompt.\nIf you don't see a command prompt, try pressing enter.\nerror: unable to upgrade connection: pod ep-pending does not have a host assigned\n",
+   "checks": []
+  },
+  {
+   "id": "cp-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "cp",
+    "<work>/nothing",
+    "ep-pending:/tmp/x"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: <work>/nothing doesn't exist in local filesystem\n",
+   "checks": []
+  },
+  {
+   "id": "exec-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "nope",
+    "--",
+    "true"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): pods \"nope\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"nope\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-pod",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "mk-attach-pod",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "ep1-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/ep1",
+    "--timeout=180s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "ep-attach-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/ep-attach",
+    "--timeout=180s"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-rc-ws",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep1",
+    "--",
+    "sh",
+    "-c",
+    "echo out; echo err >&2; exit 3"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-stdin-half-close-ws",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "-i",
+    "ep1",
+    "--",
+    "sh",
+    "-c",
+    "cat; echo EOF-SEEN"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-container-ws",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep1",
+    "-c",
+    "side",
+    "--",
+    "sh",
+    "-c",
+    "echo from-side"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-not-found-binary-ws",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "exec",
+    "ep1",
+    "--",
+    "/no/such/binary"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-tty-ws",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-tty-resize-ws",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-rc-spdy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep1",
+    "--",
+    "sh",
+    "-c",
+    "echo out; echo err >&2; exit 3"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-stdin-half-close-spdy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "-i",
+    "ep1",
+    "--",
+    "sh",
+    "-c",
+    "cat; echo EOF-SEEN"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-container-spdy",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "exec",
+    "ep1",
+    "-c",
+    "side",
+    "--",
+    "sh",
+    "-c",
+    "echo from-side"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-not-found-binary-spdy",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "exec",
+    "ep1",
+    "--",
+    "/no/such/binary"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-tty-spdy",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "exec-tty-resize-spdy",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "attach-ws",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "attach-spdy",
+   "kind": "py",
+   "compare": "full",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "cp-make-file",
+   "kind": "py",
+   "compare": "none",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "cp-upload",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "cp",
+    "<work>/big.bin",
+    "ep1:/tmp/big.bin",
+    "-c",
+    "main"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "cp-remote-sha",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "exec",
+    "ep1",
+    "-c",
+    "main",
+    "--",
+    "sha256sum",
+    "/tmp/big.bin"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "cp-download",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "cp",
+    "ep1:/tmp/big.bin",
+    "<work>/big-back.bin",
+    "-c",
+    "main"
+   ],
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  },
+  {
+   "id": "cp-download-sha",
+   "kind": "py",
+   "compare": "rc",
+   "status": "skip",
+   "reason": "profile lacks: nodes"
+  }
+ ]
+}

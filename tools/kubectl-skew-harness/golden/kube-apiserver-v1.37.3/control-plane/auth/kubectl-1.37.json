@@ -1,0 +1,916 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "auth",
+ "graph_node": "test-kubectl-auth",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.37",
+  "version": "v1.37.3"
+ },
+ "kubectl_for_aux": "v1.37.3",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 37,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "mk-sa",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "serviceaccount",
+    "reader"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "serviceaccount/reader created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'serviceaccount/reader created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-role",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "role",
+    "cm-reader",
+    "--verb=get,list,watch",
+    "--resource=configmaps"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "role.rbac.authorization.k8s.io/cm-reader created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'role.rbac.authorization.k8s.io/cm-reader created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-rolebinding",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "rolebinding",
+    "reader-cm",
+    "--role=cm-reader",
+    "--serviceaccount=<ns>:reader"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "rolebinding.rbac.authorization.k8s.io/reader-cm created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'rolebinding.rbac.authorization.k8s.io/reader-cm created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-cm",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/ac1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "can-i-admin",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "list",
+    "configmaps"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "yes\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['yes']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-admin-everything",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "*",
+    "*",
+    "--all-namespaces"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "yes\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['yes']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-sa-list",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "list",
+    "configmaps",
+    "--as=system:serviceaccount:<ns>:reader"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "yes\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['yes']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-sa-get-named",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "get",
+    "configmaps/ac1",
+    "--as=system:serviceaccount:<ns>:reader"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "yes\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['yes']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-sa-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "delete",
+    "configmaps",
+    "--as=system:serviceaccount:<ns>:reader"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "no\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['no']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-sa-secrets",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "list",
+    "secrets",
+    "--as=system:serviceaccount:<ns>:reader"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "no\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['no']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-sa-exec",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "create",
+    "pods",
+    "--subresource=exec",
+    "--as=system:serviceaccount:<ns>:reader"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "no\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['no']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-sa-impersonate",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "impersonate",
+    "users",
+    "--as=system:serviceaccount:<ns>:reader"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "no\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['no']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-quiet",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "delete",
+    "configmaps",
+    "--as=system:serviceaccount:<ns>:reader",
+    "--quiet"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-list",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "can-i",
+    "--list",
+    "--as=system:serviceaccount:<ns>:reader"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "Resources                                       Non-Resource URLs                      Resource Names   Verbs\nselfsubjectreviews.authentication.k8s.io        []                                     []               [create]\nselfsubjectaccessreviews.authorization.k8s.io   []                                     []               [create]\nselfsubjectrulesreviews.authorization.k8s.io    []                                     []               [create]\nconfigmaps                                      []                                     []               [get list watch]\nclustertrustbundles.certificates.k8s.io         []                                     []               [get list watch]\n                                                [/.well-known/openid-configuration/]   []               [get]\n                                                [/.well-known/openid-configuration]    []               [get]\n                                                [/api/*]                               []               [get]\n                                                [/api]                                 []               [get]\n                                                [/apis/*]                              []               [get]\n                                                [/apis]                                []               [get]\n                                                [/healthz]                             []               [get]\n                                                [/healthz]                             []               [get]\n                                                [/livez]                               []               [get]\n                                                [/livez]                               []               [get]\n                                                [/openapi/*]                           []               [get]\n                                                [/openapi]                             []               [get]\n                                                [/openid/v1/jwks/]                     []               [get]\n                                                [/openid/v1/jwks]                      []               [get]\n                                                [/readyz]                              []               [get]\n                                                [/readyz]                              []               [get]\n                                                [/version/]                            []               [get]\n                                                [/version/]                            []               [get]\n                                                [/version]                             []               [get]\n                                                [/version]                             []               [get]\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmaps', '[get list watch]', 'selfsubjectreviews.authentication.k8s.io'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "can-i-list-json",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "auth",
+    "can-i",
+    "--list",
+    "--as=system:serviceaccount:<ns>:reader",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "ssar-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "authorization.k8s.io/v1",
+    "kind": "SelfSubjectAccessReview",
+    "metadata": {},
+    "spec": {
+     "resourceAttributes": {
+      "namespace": "<ns>",
+      "resource": "configmaps",
+      "verb": "list"
+     }
+    },
+    "status": {
+     "allowed": true
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status.allowed == true",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "whoami-admin",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "whoami",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "SelfSubjectReview",
+    "apiVersion": "authentication.k8s.io/v1",
+    "metadata": {
+     "creationTimestamp": "<timestamp>"
+    },
+    "status": {
+     "userInfo": {
+      "username": "system:admin",
+      "groups": [
+       "system:masters",
+       "system:authenticated"
+      ]
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"SelfSubjectReview\"",
+     "ok": true
+    },
+    {
+     "check": "status.userInfo.groups contains \"system:authenticated\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "whoami-as-sa",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "whoami",
+    "--as=system:serviceaccount:<ns>:reader",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "SelfSubjectReview",
+    "apiVersion": "authentication.k8s.io/v1",
+    "metadata": {
+     "creationTimestamp": "<timestamp>"
+    },
+    "status": {
+     "userInfo": {
+      "username": "system:serviceaccount:<ns>:reader",
+      "groups": [
+       "system:serviceaccounts",
+       "system:serviceaccounts:<ns>",
+       "system:authenticated"
+      ]
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status.userInfo.username == \"system:serviceaccount:<ns>:reader\"",
+     "ok": true
+    },
+    {
+     "check": "status.userInfo.groups contains \"system:serviceaccounts:<ns>\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "whoami-as-user-groups",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "whoami",
+    "--as=jane",
+    "--as-group=devs",
+    "--as-group=qa"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "ATTRIBUTE   VALUE\nUsername    jane\nGroups      [devs qa system:authenticated]\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'jane', 'devs', 'qa'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "create-token",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "token",
+    "reader",
+    "--duration=10m"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "<jwt>",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'eyJ'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "token-claims",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "sub": "system:serviceaccount:<ns>:reader",
+    "lifetime": 600,
+    "has_nbf": true,
+    "serviceaccount": "reader",
+    "namespace": "<ns>"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "sub == \"system:serviceaccount:<ns>:reader\"",
+     "ok": true
+    },
+    {
+     "check": "lifetime == 600",
+     "ok": true
+    },
+    {
+     "check": "serviceaccount == \"reader\"",
+     "ok": true
+    },
+    {
+     "check": "namespace == \"<ns>\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "create-token-audience",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "token",
+    "reader",
+    "--audience=skew-test",
+    "--duration=10m"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "<jwt>",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "token-audience-claims",
+   "kind": "py",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "sub": "system:serviceaccount:<ns>:reader",
+    "lifetime": 600,
+    "has_nbf": true,
+    "aud": [
+     "skew-test"
+    ],
+    "serviceaccount": "reader",
+    "namespace": "<ns>"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "aud == [\"skew-test\"]",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "create-token-missing-sa",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "token",
+    "nobody"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: failed to create token: serviceaccounts \"nobody\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'serviceaccounts \"nobody\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "reader-kubeconfig",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "token-whoami",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "whoami",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "SelfSubjectReview",
+    "apiVersion": "authentication.k8s.io/v1",
+    "metadata": {
+     "creationTimestamp": "<timestamp>"
+    },
+    "status": {
+     "userInfo": {
+      "username": "system:serviceaccount:<ns>:reader",
+      "uid": "<uid:1>",
+      "groups": [
+       "system:serviceaccounts",
+       "system:serviceaccounts:<ns>",
+       "system:authenticated"
+      ]
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status.userInfo.username == \"system:serviceaccount:<ns>:reader\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "token-get-allowed",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "ac1",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/ac1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/ac1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "token-delete-forbidden",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "ac1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (Forbidden): configmaps \"ac1\" is forbidden: User \"system:serviceaccount:<ns>:reader\" cannot delete resource \"configmaps\" in API group \"\" in the namespace \"<ns>\"\n",
+   "checks": [
+    {
+     "check": "err contains 'Forbidden', 'User \"system:serviceaccount:<ns>:reader\" cannot delete resource \"configmaps\" in API group \"\" in the namespace \"<ns>\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "token-secrets-forbidden",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "secrets"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (Forbidden): secrets is forbidden: User \"system:serviceaccount:<ns>:reader\" cannot list resource \"secrets\" in API group \"\" in the namespace \"<ns>\"\n",
+   "checks": [
+    {
+     "check": "err contains 'cannot list resource \"secrets\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "token-impersonation-denied",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "--as=jane"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (Forbidden): configmaps is forbidden: User \"system:serviceaccount:<ns>:reader\" cannot impersonate-on:user-info:list resource \"configmaps\" in API group \"\" in the namespace \"<ns>\"\n",
+   "checks": [
+    {
+     "check": "err contains 'Forbidden', 'impersonate'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "bad-token",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "--token=not-a-real-token"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: You must be logged in to the server (Unauthorized)\n",
+   "checks": [
+    {
+     "check": "err contains 'Unauthorized'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-nobody-forbidden",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "--as=nobody"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (Forbidden): configmaps is forbidden: User \"nobody\" cannot list resource \"configmaps\" in API group \"\" in the namespace \"<ns>\"\n",
+   "checks": [
+    {
+     "check": "err contains 'User \"nobody\" cannot list resource \"configmaps\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-nobody-masters",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "ac1",
+    "--as=nobody",
+    "--as-group=system:masters",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/ac1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/ac1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "as-uid",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "whoami",
+    "--as=jane",
+    "--as-uid=1234",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "SelfSubjectReview",
+    "apiVersion": "authentication.k8s.io/v1",
+    "metadata": {
+     "creationTimestamp": "<timestamp>"
+    },
+    "status": {
+     "userInfo": {
+      "username": "jane",
+      "uid": "<uid:2>",
+      "groups": [
+       "system:authenticated"
+      ]
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status.userInfo.uid == \"1234\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "reconcile-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "reconcile",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "role.rbac.authorization.k8s.io/reconciled reconciled\n",
+   "stderr": "\treconciliation required create\n\tmissing rules added:\n\t\t{Verbs:[get list] APIGroups:[] Resources:[configmaps] ResourceNames:[] NonResourceURLs:[]}\n",
+   "checks": [
+    {
+     "check": "out contains 'role.rbac.authorization.k8s.io/reconciled reconciled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "reconcile-again",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "auth",
+    "reconcile",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "role.rbac.authorization.k8s.io/reconciled reconciled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'reconciled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "reconcile-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "role",
+    "reconciled",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "rbac.authorization.k8s.io/v1",
+    "kind": "Role",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "reconciled",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    },
+    "rules": [
+     {
+      "apiGroups": [
+       ""
+      ],
+      "resources": [
+       "configmaps"
+      ],
+      "verbs": [
+       "get",
+       "list"
+      ]
+     }
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "rules[0].verbs == [\"get\", \"list\"]",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}
