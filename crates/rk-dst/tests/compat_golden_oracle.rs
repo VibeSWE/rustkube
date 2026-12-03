@@ -9,12 +9,17 @@
 //! * A seeded DST sweep generates random request sequences, records them against the
 //!   model, and replays them against the store-backed handler (differential oracle).
 
-use rk_dst::oracle::{ApiResponse, GoldenStep, ReplayOptions, WatchRecord, normalize_run, replay, resolve_placeholders};
+use rk_dst::oracle::{ApiResponse, GoldenStep, ReplayOptions, WatchRecord, check_invariants, normalize_run, replay, resolve_placeholders};
 use rk_dst::{ApiHandler, ApiRequest, DstCtx, DstRng, FaultPlan, GoldenTranscript, K8sModelOracle, SimKvStore, StoreBackedApi, Sweep, dst_always, dst_sometimes};
 use serde_json::json;
 
 const CRUD: &str = include_str!("golden/configmap_crud.json");
 const WATCH: &str = include_str!("golden/watch_semantics.json");
+const WATCHLIST: &str = include_str!("golden/watchlist.json");
+const COMPACTION_410: &str = include_str!("golden/compaction_410.json");
+const PODS_STATUS: &str = include_str!("golden/pods_status.json");
+const BINDING: &str = include_str!("golden/binding.json");
+const EVICTION: &str = include_str!("golden/eviction.json");
 
 fn rustkube() -> StoreBackedApi<SimKvStore> {
     StoreBackedApi::new(SimKvStore::quiet())
@@ -44,6 +49,166 @@ fn golden_watch_semantics_rustkube() {
 #[test]
 fn golden_watch_semantics_reference_model() {
     assert_clean(WATCH, &mut K8sModelOracle::new(), true);
+}
+
+#[test]
+fn golden_watchlist_rustkube() {
+    assert_clean(WATCHLIST, &mut rustkube(), true);
+}
+
+#[test]
+fn golden_watchlist_reference_model() {
+    assert_clean(WATCHLIST, &mut K8sModelOracle::new(), true);
+}
+
+#[test]
+fn golden_compaction_410_rustkube() {
+    assert_clean(COMPACTION_410, &mut rustkube(), true);
+}
+
+#[test]
+fn golden_compaction_410_reference_model() {
+    assert_clean(COMPACTION_410, &mut K8sModelOracle::new(), true);
+}
+
+fn validate_upstream_fixture(raw: &str, expected_codes: &[u16]) -> GoldenTranscript {
+    let t = GoldenTranscript::from_json(raw).expect("valid transcript");
+    assert_eq!(GoldenTranscript::from_json(&t.to_json_pretty()).expect("roundtrip"), t);
+    let codes: Vec<u16> = t.steps.iter().map(|s| s.response.code).collect();
+    assert_eq!(codes, expected_codes, "status codes for {:?}", t.name);
+
+    let reqs: Vec<ApiRequest> = t.steps.iter().map(|s| s.request.clone()).collect();
+    let resps: Vec<ApiResponse> = t.steps.iter().map(|s| s.response.clone()).collect();
+    let violations = check_invariants(&reqs, &resps, false);
+    assert!(violations.is_empty(), "invariants for {:?}: {violations:?}", t.name);
+
+    // Normalisation must be deterministic and strip volatile metadata/timestamps.
+    let norm = normalize_run(&resps);
+    assert_eq!(norm.len(), resps.len());
+    for resp in &norm {
+        assert!(resp.body.pointer("/metadata/uid").is_none());
+        assert!(resp.body.pointer("/metadata/creationTimestamp").is_none());
+        assert!(resp.body.pointer("/metadata/managedFields").is_none());
+        if let Some(conds) = resp.body.pointer("/status/conditions").and_then(|v| v.as_array()) {
+            for c in conds {
+                assert!(c.get("lastTransitionTime").is_none(), "condition timestamp must normalise away");
+            }
+        }
+    }
+    t
+}
+
+#[test]
+fn all_golden_fixtures_carry_pinned_versions() {
+    for (file, raw) in [
+        ("configmap_crud.json", CRUD),
+        ("watch_semantics.json", WATCH),
+        ("watchlist.json", WATCHLIST),
+        ("compaction_410.json", COMPACTION_410),
+        ("pods_status.json", PODS_STATUS),
+        ("binding.json", BINDING),
+        ("eviction.json", EVICTION),
+    ] {
+        let t = GoldenTranscript::from_json(raw).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(t.source.contains("Kubernetes v1.37.3"), "{file} missing pinned kube-apiserver version: {:?}", t.source);
+        assert!(t.source.contains("etcd Version: 3.7.3"), "{file} missing pinned etcd version: {:?}", t.source);
+    }
+}
+
+#[test]
+fn golden_pods_status_upstream_invariants() {
+    let t = validate_upstream_fixture(PODS_STATUS, &[201, 200, 200, 200, 409, 404, 404]);
+    // Step 2: PUT pods/status updates status while ignoring spec edits and leaving generation unchanged.
+    let after = &t.steps[2].response.body;
+    assert_eq!(after.pointer("/status/phase"), Some(&json!("Running")));
+    assert_eq!(after.pointer("/status/podIP"), Some(&json!("10.42.0.10")));
+    assert_eq!(after.pointer("/spec/containers/0/image"), Some(&json!("registry.k8s.io/pause:3.10")));
+    assert_eq!(after.pointer("/metadata/generation"), Some(&json!(1)));
+    // Step 4: stale RV on /status returns 409 Conflict.
+    assert_eq!(t.steps[4].response.body.get("reason"), Some(&json!("Conflict")));
+}
+
+#[test]
+fn golden_binding_upstream_invariants() {
+    let t = validate_upstream_fixture(BINDING, &[201, 201, 200, 409, 404]);
+    assert_eq!(t.steps[1].response.body.get("status"), Some(&json!("Success")));
+    let bound = &t.steps[2].response.body;
+    assert_eq!(bound.pointer("/spec/nodeName"), Some(&json!("worker-1")));
+    assert_eq!(bound.pointer("/status/conditions/0/type"), Some(&json!("PodScheduled")));
+    assert_eq!(bound.pointer("/status/conditions/0/status"), Some(&json!("True")));
+    // Step 3: re-binding an already bound pod returns 409 Conflict with details.kind == "pods/binding".
+    assert_eq!(t.steps[3].response.body.get("reason"), Some(&json!("Conflict")));
+    assert_eq!(t.steps[3].response.body.pointer("/details/kind"), Some(&json!("pods/binding")));
+}
+
+#[test]
+fn golden_eviction_upstream_invariants() {
+    let t = validate_upstream_fixture(EVICTION, &[201, 201, 404, 404, 201, 200, 201, 200, 429, 200]);
+    assert_eq!(t.steps[1].response.body.get("status"), Some(&json!("Success")));
+    // Step 8: PDB with disruptionsAllowed=0 rejects eviction with 429 TooManyRequests / DisruptionBudget.
+    assert_eq!(t.steps[8].response.body.get("reason"), Some(&json!("TooManyRequests")));
+    assert_eq!(t.steps[8].response.body.pointer("/details/causes/0/reason"), Some(&json!("DisruptionBudget")));
+    // Step 9: guarded pod remains present after 429.
+    assert_eq!(t.steps[9].response.body.pointer("/metadata/name"), Some(&json!("evict-guarded")));
+}
+
+#[test]
+fn subresource_model_matches_rustkube() {
+    let reqs = vec![
+        ApiRequest::Create {
+            api_group: None,
+            resource: "pods".into(),
+            namespace: "sub".into(),
+            name: None,
+            subresource: None,
+            body: json!({"metadata": {"name": "p1"}, "spec": {"containers": [{"name": "c", "image": "pause:3.10"}]}, "status": {"phase": "Pending"}}),
+        },
+        ApiRequest::Update {
+            api_group: None,
+            resource: "pods".into(),
+            namespace: "sub".into(),
+            name: "p1".into(),
+            subresource: Some("status".into()),
+            body: json!({"metadata": {"name": "p1", "resourceVersion": "$rv:0"}, "spec": {"containers": [{"name": "c", "image": "ignored"}]}, "status": {"phase": "Running"}}),
+        },
+        ApiRequest::Update {
+            api_group: None,
+            resource: "pods".into(),
+            namespace: "sub".into(),
+            name: "p1".into(),
+            subresource: Some("status".into()),
+            body: json!({"metadata": {"name": "p1", "resourceVersion": "$rv:0"}, "status": {"phase": "Failed"}}),
+        },
+        ApiRequest::Create {
+            api_group: None,
+            resource: "pods".into(),
+            namespace: "sub".into(),
+            name: Some("p1".into()),
+            subresource: Some("binding".into()),
+            body: json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": "p1"}, "target": {"kind": "Node", "name": "node-1"}}),
+        },
+        ApiRequest::Get { api_group: None, resource: "pods".into(), namespace: "sub".into(), name: "p1".into(), subresource: None },
+        ApiRequest::Create {
+            api_group: None,
+            resource: "pods".into(),
+            namespace: "sub".into(),
+            name: Some("p1".into()),
+            subresource: Some("binding".into()),
+            body: json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": "p1"}, "target": {"kind": "Node", "name": "node-2"}}),
+        },
+        ApiRequest::Create {
+            api_group: None,
+            resource: "pods".into(),
+            namespace: "sub".into(),
+            name: Some("p1".into()),
+            subresource: Some("eviction".into()),
+            body: json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "p1"}}),
+        },
+        ApiRequest::Get { api_group: None, resource: "pods".into(), namespace: "sub".into(), name: "p1".into(), subresource: None },
+    ];
+    let t = GoldenTranscript::record("subresources-model", "K8sModelOracle", &mut K8sModelOracle::new(), reqs);
+    let report = replay(&t, &mut rustkube(), ReplayOptions { fixed_width_rv: true });
+    assert!(report.is_clean(), "{}", report.render());
 }
 
 #[test]
@@ -122,7 +287,7 @@ fn transcript_json_roundtrip_and_placeholders() {
     let t = GoldenTranscript::from_json(WATCH).unwrap();
     assert_eq!(GoldenTranscript::from_json(&t.to_json_pretty()).unwrap(), t);
     let prior = vec![ApiResponse { code: 201, body: json!({"metadata": {"resourceVersion": "42"}}), events: vec![] }];
-    let req = ApiRequest::Watch { resource: "pods".into(), namespace: "d".into(), resource_version: Some("$rv:0".into()), label_selector: None, send_initial_events: false };
+    let req = ApiRequest::Watch { api_group: None, resource: "pods".into(), namespace: "d".into(), resource_version: Some("$rv:0".into()), label_selector: None, send_initial_events: false };
     match resolve_placeholders(&req, &prior) {
         ApiRequest::Watch { resource_version, .. } => assert_eq!(resource_version.as_deref(), Some("42")),
         other => panic!("{other:?}"),
@@ -147,20 +312,20 @@ fn gen_request(rng: &mut DstRng, responses: &[ApiResponse]) -> ApiRequest {
         _ => Some("tier in (be),!legacy".to_owned()),
     };
     match rng.gen_index(12) {
-        0 | 1 => ApiRequest::Create { resource: res, namespace: ns, body: json!({"metadata": {"name": name, "labels": {"tier": tier}}, "data": {"n": rng.gen_range(0..100)}}) },
-        2 => ApiRequest::Get { resource: res, namespace: ns, name },
+        0 | 1 => ApiRequest::Create { api_group: None, resource: res, namespace: ns, name: None, subresource: None, body: json!({"metadata": {"name": name, "labels": {"tier": tier}}, "data": {"n": rng.gen_range(0..100)}}) },
+        2 => ApiRequest::Get { api_group: None, resource: res, namespace: ns, name, subresource: None },
         3 | 4 => {
             let mut meta = json!({"name": name, "labels": {"tier": tier}});
             if let Some(rv) = pick_rv(rng).filter(|_| rng.chance(3, 4)) {
                 meta["resourceVersion"] = json!(rv);
             }
-            ApiRequest::Update { resource: res, namespace: ns, name, body: json!({"metadata": meta, "data": {"n": rng.gen_range(0..100)}}) }
+            ApiRequest::Update { api_group: None, resource: res, namespace: ns, name, subresource: None, body: json!({"metadata": meta, "data": {"n": rng.gen_range(0..100)}}) }
         }
-        5 | 6 => ApiRequest::Delete { resource: res, namespace: ns, name, resource_version: pick_rv(rng).filter(|_| rng.gen_bool()) },
-        7 => ApiRequest::List { resource: res, namespace: ns, label_selector: selector(rng) },
+        5 | 6 => ApiRequest::Delete { api_group: None, resource: res, namespace: ns, name, resource_version: pick_rv(rng).filter(|_| rng.gen_bool()) },
+        7 => ApiRequest::List { api_group: None, resource: res, namespace: ns, label_selector: selector(rng) },
         8..=10 => match pick_rv(rng) {
-            Some(rv) if rng.chance(4, 5) => ApiRequest::Watch { resource: res, namespace: ns, resource_version: Some(rv), label_selector: selector(rng), send_initial_events: false },
-            _ => ApiRequest::Watch { resource: res, namespace: ns, resource_version: None, label_selector: selector(rng), send_initial_events: true },
+            Some(rv) if rng.chance(4, 5) => ApiRequest::Watch { api_group: None, resource: res, namespace: ns, resource_version: Some(rv), label_selector: selector(rng), send_initial_events: false },
+            _ => ApiRequest::Watch { api_group: None, resource: res, namespace: ns, resource_version: None, label_selector: selector(rng), send_initial_events: true },
         },
         _ => ApiRequest::Compact,
     }

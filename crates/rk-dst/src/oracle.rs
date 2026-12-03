@@ -48,37 +48,61 @@ pub const INITIAL_EVENTS_END: &str = "k8s.io/initial-events-end";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "snake_case")]
 pub enum ApiRequest {
-    /// `POST /api/v1/namespaces/{ns}/{resource}`
+    /// `POST /api/v1/namespaces/{ns}/{resource}` (or `.../{name}/{subresource}`).
     Create {
-        /// Plural resource, e.g. `configmaps`.
+        /// Optional API group/version (e.g. `"policy/v1"`); `None` means core `v1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_group: Option<String>,
+        /// Plural resource, e.g. `configmaps`, `pods`.
         resource: String,
         /// Namespace.
         namespace: String,
+        /// Target object name for subresource POSTs (e.g. `pods/{name}/binding`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Optional subresource, e.g. `"binding"`, `"eviction"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subresource: Option<String>,
         /// Object body.
         body: Value,
     },
-    /// `GET .../{name}`
+    /// `GET .../{name}` (or `.../{name}/{subresource}`).
     Get {
+        /// Optional API group/version (`None` means core `v1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_group: Option<String>,
         /// Plural resource.
         resource: String,
         /// Namespace.
         namespace: String,
         /// Name.
         name: String,
+        /// Optional subresource, e.g. `"status"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subresource: Option<String>,
     },
-    /// `PUT .../{name}` (CAS when `body.metadata.resourceVersion` is set).
+    /// `PUT .../{name}` (or `.../{name}/{subresource}`; CAS when `body.metadata.resourceVersion` is set).
     Update {
+        /// Optional API group/version (`None` means core `v1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_group: Option<String>,
         /// Plural resource.
         resource: String,
         /// Namespace.
         namespace: String,
         /// Name.
         name: String,
+        /// Optional subresource, e.g. `"status"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subresource: Option<String>,
         /// Full object body.
         body: Value,
     },
     /// `DELETE .../{name}` with optional `preconditions.resourceVersion`.
     Delete {
+        /// Optional API group/version (`None` means core `v1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_group: Option<String>,
         /// Plural resource.
         resource: String,
         /// Namespace.
@@ -91,6 +115,9 @@ pub enum ApiRequest {
     },
     /// `GET .../{resource}?labelSelector=`
     List {
+        /// Optional API group/version (`None` means core `v1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_group: Option<String>,
         /// Plural resource.
         resource: String,
         /// Namespace.
@@ -102,6 +129,9 @@ pub enum ApiRequest {
     /// `GET .../{resource}?watch=1&resourceVersion=&labelSelector=&sendInitialEvents=`.
     /// Returns every event available *now* (non-blocking drain).
     Watch {
+        /// Optional API group/version (`None` means core `v1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_group: Option<String>,
         /// Plural resource.
         resource: String,
         /// Namespace.
@@ -176,6 +206,7 @@ pub fn type_meta(resource: &str) -> (String, String) {
         "pods" => ("v1".into(), "Pod".into()),
         "services" => ("v1".into(), "Service".into()),
         "leases" => ("coordination.k8s.io/v1".into(), "Lease".into()),
+        "poddisruptionbudgets" => ("policy/v1".into(), "PodDisruptionBudget".into()),
         other => {
             let singular = other.strip_suffix('s').unwrap_or(other);
             let mut c = singular.chars();
@@ -243,6 +274,15 @@ fn store_error(resource: &str, name: &str, e: &StoreError) -> ApiResponse {
 fn delete_success(resource: &str, name: &str, uid: &Value) -> Value {
     json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success",
            "details": {"name": name, "kind": resource, "uid": uid}})
+}
+
+fn created_status() -> ApiResponse {
+    ApiResponse::ok(201, json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201}))
+}
+
+fn binding_conflict(name: &str, node: &str) -> ApiResponse {
+    let msg = format!("Operation cannot be fulfilled on pods/binding \"{name}\": pod {name} is already assigned to node \"{node}\"");
+    ApiResponse::ok(409, status(409, "Conflict", msg, Some(name), "pods/binding"))
 }
 
 /// Return `obj` with `metadata.resourceVersion` set to `rv`.
@@ -341,6 +381,46 @@ fn prepare_update(namespace: &str, name: &str, body: &Value, current: &Value) ->
     obj
 }
 
+/// Build the stored form of a `/status` subresource update: only `status` changes;
+/// `spec` and `metadata` identity are preserved from `current`.
+fn prepare_status_update(body: &Value, current: &Value) -> Value {
+    let mut obj = current.clone();
+    if let Some(o) = obj.as_object_mut() {
+        let new_status = body.get("status").cloned().unwrap_or_else(|| Value::Object(Map::new()));
+        o.insert("status".into(), new_status);
+    }
+    obj
+}
+
+/// Apply a `v1/Binding` target node to a Pod, rejecting if already bound.
+fn apply_binding(current: &Value, body: &Value) -> Result<Value, String> {
+    if let Some(existing) = current.pointer("/spec/nodeName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Err(existing.to_owned());
+    }
+    let target_node = body.pointer("/target/name").and_then(Value::as_str).unwrap_or_default();
+    let mut obj = current.clone();
+    if let Some(o) = obj.as_object_mut() {
+        let spec = o.entry("spec").or_insert_with(|| Value::Object(Map::new()));
+        if let Some(s) = spec.as_object_mut() {
+            s.insert("nodeName".into(), Value::String(target_node.to_owned()));
+        }
+        let st = o.entry("status").or_insert_with(|| Value::Object(Map::new()));
+        if let Some(st_obj) = st.as_object_mut() {
+            let conds = st_obj.entry("conditions").or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = conds.as_array_mut() {
+                arr.retain(|c| c.get("type").and_then(Value::as_str) != Some("PodScheduled"));
+                arr.push(json!({
+                    "type": "PodScheduled",
+                    "status": "True",
+                    "lastProbeTime": null,
+                    "lastTransitionTime": "1970-01-01T00:00:00Z"
+                }));
+            }
+        }
+    }
+    Ok(obj)
+}
+
 fn parse_rv(raw: &str) -> Option<u64> {
     raw.parse().ok()
 }
@@ -419,7 +499,29 @@ impl K8sModelOracle {
 impl ApiHandler for K8sModelOracle {
     fn handle(&mut self, req: &ApiRequest) -> ApiResponse {
         match req {
-            ApiRequest::Create { resource, namespace, body } => {
+            ApiRequest::Create { resource, namespace, name: Some(target_name), subresource: Some(sub), body, .. } => match sub.as_str() {
+                "binding" => {
+                    let Some(cur) = self.objects.get(&Self::key(resource, namespace, target_name)).cloned() else {
+                        return not_found(resource, target_name);
+                    };
+                    match apply_binding(&cur.obj, body) {
+                        Ok(bound) => {
+                            self.commit(resource, namespace, target_name, Some(bound));
+                            created_status()
+                        }
+                        Err(existing_node) => binding_conflict(target_name, &existing_node),
+                    }
+                }
+                "eviction" => {
+                    if !self.objects.contains_key(&Self::key(resource, namespace, target_name)) {
+                        return not_found(resource, target_name);
+                    }
+                    self.commit(resource, namespace, target_name, None);
+                    created_status()
+                }
+                other => bad_request(resource, format!("unsupported create subresource {other:?}")),
+            },
+            ApiRequest::Create { resource, namespace, body, .. } => {
                 self.uid_seq += 1;
                 let uid = format!("model-{:04}", self.uid_seq);
                 let (name, obj) = match prepare_new(resource, namespace, body, uid, "1970-01-01T00:00:00Z") {
@@ -432,11 +534,11 @@ impl ApiHandler for K8sModelOracle {
                 let rev = self.commit(resource, namespace, &name, Some(obj.clone()));
                 ApiResponse::ok(201, with_rv(&obj, rev))
             }
-            ApiRequest::Get { resource, namespace, name } => match self.objects.get(&Self::key(resource, namespace, name)) {
+            ApiRequest::Get { resource, namespace, name, .. } => match self.objects.get(&Self::key(resource, namespace, name)) {
                 Some(o) => ApiResponse::ok(200, with_rv(&o.obj, o.mod_rev)),
                 None => not_found(resource, name),
             },
-            ApiRequest::Update { resource, namespace, name, body } => {
+            ApiRequest::Update { resource, namespace, name, subresource, body, .. } => {
                 let Some(cur) = self.objects.get(&Self::key(resource, namespace, name)).cloned() else {
                     return not_found(resource, name);
                 };
@@ -445,11 +547,15 @@ impl ApiHandler for K8sModelOracle {
                         return conflict(resource, name);
                     }
                 }
-                let obj = prepare_update(namespace, name, body, &cur.obj);
+                let obj = if subresource.as_deref() == Some("status") {
+                    prepare_status_update(body, &cur.obj)
+                } else {
+                    prepare_update(namespace, name, body, &cur.obj)
+                };
                 let rev = self.commit(resource, namespace, name, Some(obj.clone()));
                 ApiResponse::ok(200, with_rv(&obj, rev))
             }
-            ApiRequest::Delete { resource, namespace, name, resource_version } => {
+            ApiRequest::Delete { resource, namespace, name, resource_version, .. } => {
                 let Some(cur) = self.objects.get(&Self::key(resource, namespace, name)).cloned() else {
                     return not_found(resource, name);
                 };
@@ -459,7 +565,7 @@ impl ApiHandler for K8sModelOracle {
                 self.commit(resource, namespace, name, None);
                 ApiResponse::ok(200, delete_success(resource, name, cur.obj.pointer("/metadata/uid").unwrap_or(&Value::Null)))
             }
-            ApiRequest::List { resource, namespace, label_selector } => {
+            ApiRequest::List { resource, namespace, label_selector, .. } => {
                 let sel = match parse_selector(resource, label_selector.as_deref()) {
                     Ok(s) => s,
                     Err(r) => return r,
@@ -472,7 +578,7 @@ impl ApiHandler for K8sModelOracle {
                            "metadata": {"resourceVersion": self.rev.to_string()}, "items": items}),
                 )
             }
-            ApiRequest::Watch { resource, namespace, resource_version, label_selector, send_initial_events } => {
+            ApiRequest::Watch { resource, namespace, resource_version, label_selector, send_initial_events, .. } => {
                 let sel = match parse_selector(resource, label_selector.as_deref()) {
                     Ok(s) => s,
                     Err(r) => return r,
@@ -662,7 +768,37 @@ impl<S: KvStore> StoreBackedApi<S> {
 impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
     fn handle(&mut self, req: &ApiRequest) -> ApiResponse {
         match req {
-            ApiRequest::Create { resource, namespace, body } => {
+            ApiRequest::Create { resource, namespace, name: Some(target_name), subresource: Some(sub), body, .. } => {
+                let key = Self::key(resource, namespace, target_name);
+                match sub.as_str() {
+                    "binding" => {
+                        for _ in 0..16 {
+                            let cur = match block_on(self.store.get(&key, None)) {
+                                Ok((Some(c), _)) => c,
+                                Ok((None, _)) => return not_found(resource, target_name),
+                                Err(e) => return store_error(resource, target_name, &e),
+                            };
+                            let bound = match apply_binding(&Self::decode(&cur), body) {
+                                Ok(v) => v,
+                                Err(existing_node) => return binding_conflict(target_name, &existing_node),
+                            };
+                            match block_on(self.store.txn(TxnRequest::update(key.clone(), cur.mod_rev, Self::encode(&bound)))) {
+                                Ok(TxnOutcome::Committed { .. }) => return created_status(),
+                                Ok(TxnOutcome::Conflict { current: None, .. }) | Err(StoreError::NotFound) => return not_found(resource, target_name),
+                                Ok(TxnOutcome::Conflict { .. }) => continue,
+                                Err(e) => return store_error(resource, target_name, &e),
+                            }
+                        }
+                        conflict(resource, target_name)
+                    }
+                    "eviction" => match self.cas(resource, target_name, &key, None, true, |cur| TxnRequest::delete(key.clone(), Some(cur.mod_rev))) {
+                        Ok(_) => created_status(),
+                        Err(r) => r,
+                    },
+                    other => bad_request(resource, format!("unsupported create subresource {other:?}")),
+                }
+            }
+            ApiRequest::Create { resource, namespace, body, .. } => {
                 self.uid_seq += 1;
                 let uid = format!("{:08x}-0000-4000-8000-{:012x}", self.uid_seq, self.uid_seq);
                 let (name, obj) = match prepare_new(resource, namespace, body, uid, "2026-01-01T00:00:00Z") {
@@ -675,16 +811,18 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
                     Err(e) => store_error(resource, &name, &e),
                 }
             }
-            ApiRequest::Get { resource, namespace, name } => match block_on(self.store.get(&Self::key(resource, namespace, name), None)) {
+            ApiRequest::Get { resource, namespace, name, .. } => match block_on(self.store.get(&Self::key(resource, namespace, name), None)) {
                 Ok((Some(e), _)) => ApiResponse::ok(200, with_rv(&Self::decode(&e), e.mod_rev.get())),
                 Ok((None, _)) => not_found(resource, name),
                 Err(e) => store_error(resource, name, &e),
             },
-            ApiRequest::Update { resource, namespace, name, body } => {
+            ApiRequest::Update { resource, namespace, name, subresource, body, .. } => {
                 let key = Self::key(resource, namespace, name);
                 let explicit = body.pointer("/metadata/resourceVersion").and_then(Value::as_str).map(parse_rv);
+                let is_status = subresource.as_deref() == Some("status");
                 let result = self.cas(resource, name, &key, explicit, false, |cur| {
-                    let obj = prepare_update(namespace, name, body, &Self::decode(cur));
+                    let decoded = Self::decode(cur);
+                    let obj = if is_status { prepare_status_update(body, &decoded) } else { prepare_update(namespace, name, body, &decoded) };
                     TxnRequest::update(key.clone(), cur.mod_rev, Self::encode(&obj))
                 });
                 match result {
@@ -693,7 +831,7 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
                     Err(r) => r,
                 }
             }
-            ApiRequest::Delete { resource, namespace, name, resource_version } => {
+            ApiRequest::Delete { resource, namespace, name, resource_version, .. } => {
                 let key = Self::key(resource, namespace, name);
                 let explicit = resource_version.as_deref().map(parse_rv);
                 match self.cas(resource, name, &key, explicit, true, |cur| TxnRequest::delete(key.clone(), Some(cur.mod_rev))) {
@@ -704,7 +842,7 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
                     Err(r) => r,
                 }
             }
-            ApiRequest::List { resource, namespace, label_selector } => {
+            ApiRequest::List { resource, namespace, label_selector, .. } => {
                 let sel = match parse_selector(resource, label_selector.as_deref()) {
                     Ok(s) => s,
                     Err(r) => return r,
@@ -728,7 +866,7 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
                     Err(e) => store_error(resource, "", &e),
                 }
             }
-            ApiRequest::Watch { resource, namespace, resource_version, label_selector, send_initial_events } => {
+            ApiRequest::Watch { resource, namespace, resource_version, label_selector, send_initial_events, .. } => {
                 let sel = match parse_selector(resource, label_selector.as_deref()) {
                     Ok(s) => s,
                     Err(r) => return r,
@@ -923,6 +1061,15 @@ pub fn normalize_run(responses: &[ApiResponse]) -> Vec<ApiResponse> {
                     Role::ListMeta => "RV:list".into(),
                     _ => "RV:bookmark".into(),
                 };
+            }
+            if role == Role::Object {
+                if let Some(conds) = v.pointer_mut("/status/conditions").and_then(Value::as_array_mut) {
+                    for c in conds {
+                        if let Some(obj) = c.as_object_mut() {
+                            obj.remove("lastTransitionTime");
+                        }
+                    }
+                }
             }
         });
     }

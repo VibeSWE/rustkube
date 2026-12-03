@@ -1,0 +1,623 @@
+{
+  "name": "compaction-410-expired-and-recovery",
+  "source": "kube-apiserver Kubernetes v1.37.3 (etcd Version: 3.7.3, --watch-cache=false, compaction via etcdctl, live recording on gboat)",
+  "description": "Storage compaction floor boundary and 410 Expired recovery: watch below compaction floor yields ERROR 410 Expired, watch at the exact compaction floor succeeds, and relist/WatchList recovery establishes a fresh cursor for subsequent watches. Recorded verbatim from upstream kube-apiserver.",
+  "steps": [
+    {
+      "note": "create item-1 v1",
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "item-1",
+            "labels": {
+              "tier": "core"
+            }
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "item-1",
+            "namespace": "compact-test",
+            "uid": "1a0718f3-2198-44ff-bb51-d1630ca9416e",
+            "resourceVersion": "68",
+            "creationTimestamp": "2026-12-03T19:22:13Z",
+            "labels": {
+              "tier": "core"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:22:13Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:tier": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      }
+    },
+    {
+      "note": "update item-1 v2",
+      "request": {
+        "verb": "update",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "name": "item-1",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "item-1",
+            "resourceVersion": "$rv:0",
+            "labels": {
+              "tier": "core"
+            }
+          },
+          "data": {
+            "v": "2"
+          }
+        }
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "item-1",
+            "namespace": "compact-test",
+            "uid": "1a0718f3-2198-44ff-bb51-d1630ca9416e",
+            "resourceVersion": "69",
+            "creationTimestamp": "2026-12-03T19:22:13Z",
+            "labels": {
+              "tier": "core"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:22:13Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:tier": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "2"
+          }
+        }
+      }
+    },
+    {
+      "note": "update item-1 v3",
+      "request": {
+        "verb": "update",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "name": "item-1",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "item-1",
+            "resourceVersion": "$rv:1",
+            "labels": {
+              "tier": "core"
+            }
+          },
+          "data": {
+            "v": "3"
+          }
+        }
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "item-1",
+            "namespace": "compact-test",
+            "uid": "1a0718f3-2198-44ff-bb51-d1630ca9416e",
+            "resourceVersion": "70",
+            "creationTimestamp": "2026-12-03T19:22:13Z",
+            "labels": {
+              "tier": "core"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:22:13Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:tier": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "3"
+          }
+        }
+      }
+    },
+    {
+      "note": "update item-1 v4 (establishes compaction floor strictly past $rv:1 + 1)",
+      "request": {
+        "verb": "update",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "name": "item-1",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "item-1",
+            "resourceVersion": "$rv:2",
+            "labels": {
+              "tier": "core"
+            }
+          },
+          "data": {
+            "v": "4"
+          }
+        }
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "item-1",
+            "namespace": "compact-test",
+            "uid": "1a0718f3-2198-44ff-bb51-d1630ca9416e",
+            "resourceVersion": "71",
+            "creationTimestamp": "2026-12-03T19:22:13Z",
+            "labels": {
+              "tier": "core"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:22:13Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:tier": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "4"
+          }
+        }
+      }
+    },
+    {
+      "note": "compact storage to step 3 revision",
+      "request": {
+        "verb": "compact"
+      },
+      "response": {
+        "code": 200,
+        "body": {}
+      }
+    },
+    {
+      "note": "watch from compacted RV ($rv:0) -> ERROR 410 Expired",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "resource_version": "$rv:0"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ERROR",
+            "object": {
+              "kind": "Status",
+              "apiVersion": "v1",
+              "metadata": {},
+              "status": "Failure",
+              "message": "The resourceVersion for the provided watch is too old.",
+              "reason": "Expired",
+              "code": 410
+            }
+          }
+        ]
+      }
+    },
+    {
+      "note": "watch from compacted RV ($rv:1) -> ERROR 410 Expired",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "resource_version": "$rv:1"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ERROR",
+            "object": {
+              "kind": "Status",
+              "apiVersion": "v1",
+              "metadata": {},
+              "status": "Failure",
+              "message": "The resourceVersion for the provided watch is too old.",
+              "reason": "Expired",
+              "code": 410
+            }
+          }
+        ]
+      }
+    },
+    {
+      "note": "watch at exact compaction floor ($rv:3) succeeds with no events",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "resource_version": "$rv:3"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": []
+      }
+    },
+    {
+      "note": "relist after 410 to obtain a fresh RV",
+      "request": {
+        "verb": "list",
+        "resource": "configmaps",
+        "namespace": "compact-test"
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMapList",
+          "apiVersion": "v1",
+          "metadata": {
+            "resourceVersion": "76"
+          },
+          "items": [
+            {
+              "metadata": {
+                "name": "item-1",
+                "namespace": "compact-test",
+                "uid": "1a0718f3-2198-44ff-bb51-d1630ca9416e",
+                "resourceVersion": "71",
+                "creationTimestamp": "2026-12-03T19:22:13Z",
+                "labels": {
+                  "tier": "core"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:22:13Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "4"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "create item-2 after relist",
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "item-2",
+            "labels": {
+              "tier": "core"
+            }
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "item-2",
+            "namespace": "compact-test",
+            "uid": "b1f44d6f-f591-415f-a81b-2ca4b8a7cd63",
+            "resourceVersion": "77",
+            "creationTimestamp": "2026-12-03T19:22:15Z",
+            "labels": {
+              "tier": "core"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:22:15Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:tier": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      }
+    },
+    {
+      "note": "resume watch from post-compaction list RV ($rv:8) delivers ADDED item-2",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "resource_version": "$rv:8"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "item-2",
+                "namespace": "compact-test",
+                "uid": "b1f44d6f-f591-415f-a81b-2ca4b8a7cd63",
+                "resourceVersion": "77",
+                "creationTimestamp": "2026-12-03T19:22:15Z",
+                "labels": {
+                  "tier": "core"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:22:15Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "note": "WatchList recovery after compaction streams live objects + BOOKMARK",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "compact-test",
+        "send_initial_events": true
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "item-1",
+                "namespace": "compact-test",
+                "uid": "1a0718f3-2198-44ff-bb51-d1630ca9416e",
+                "resourceVersion": "71",
+                "creationTimestamp": "2026-12-03T19:22:13Z",
+                "labels": {
+                  "tier": "core"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:22:13Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "4"
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "item-2",
+                "namespace": "compact-test",
+                "uid": "b1f44d6f-f591-415f-a81b-2ca4b8a7cd63",
+                "resourceVersion": "77",
+                "creationTimestamp": "2026-12-03T19:22:15Z",
+                "labels": {
+                  "tier": "core"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:22:15Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:tier": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          },
+          {
+            "type": "BOOKMARK",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "resourceVersion": "77",
+                "annotations": {
+                  "k8s.io/initial-events-end": "true"
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,668 @@
+{
+  "name": "watchlist-initial-events-and-resume",
+  "source": "kube-apiserver Kubernetes v1.37.3 (etcd Version: 3.7.3, --watch-cache=false, live recording on gboat)",
+  "description": "KEP-3157 WatchList semantics: empty-namespace initial-events-end BOOKMARK, unfiltered and label-filtered initial ADDED stream + BOOKMARK, and seamless Watch resume from the BOOKMARK RV via $rv:N:event:M. Recorded verbatim from upstream kube-apiserver.",
+  "steps": [
+    {
+      "note": "WatchList on empty namespace still emits initial-events-end BOOKMARK",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "send_initial_events": true
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "BOOKMARK",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "resourceVersion": "67",
+                "annotations": {
+                  "k8s.io/initial-events-end": "true"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "note": "create cm-1 (app=api)",
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "cm-1",
+            "labels": {
+              "app": "api"
+            }
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "cm-1",
+            "namespace": "wl-test",
+            "uid": "7ec7dc29-95f3-478e-94fd-0786d630ccb0",
+            "resourceVersion": "68",
+            "creationTimestamp": "2026-12-03T19:14:49Z",
+            "labels": {
+              "app": "api"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:14:49Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      }
+    },
+    {
+      "note": "create cm-2 (app=worker)",
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "cm-2",
+            "labels": {
+              "app": "worker"
+            }
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "cm-2",
+            "namespace": "wl-test",
+            "uid": "b68bcf0a-097d-4c92-a1dc-91afddc3a9a2",
+            "resourceVersion": "69",
+            "creationTimestamp": "2026-12-03T19:14:49Z",
+            "labels": {
+              "app": "worker"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:14:49Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      }
+    },
+    {
+      "note": "create cm-3 (app=api)",
+      "request": {
+        "verb": "create",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "cm-3",
+            "labels": {
+              "app": "api"
+            }
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "cm-3",
+            "namespace": "wl-test",
+            "uid": "be84f8e9-48a7-4385-a04e-7b6053c0b99f",
+            "resourceVersion": "70",
+            "creationTimestamp": "2026-12-03T19:14:49Z",
+            "labels": {
+              "app": "api"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:14:49Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "1"
+          }
+        }
+      }
+    },
+    {
+      "note": "unfiltered WatchList streams all 3 objects + initial-events-end BOOKMARK",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "send_initial_events": true
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "cm-1",
+                "namespace": "wl-test",
+                "uid": "7ec7dc29-95f3-478e-94fd-0786d630ccb0",
+                "resourceVersion": "68",
+                "creationTimestamp": "2026-12-03T19:14:49Z",
+                "labels": {
+                  "app": "api"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:14:49Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:app": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "cm-2",
+                "namespace": "wl-test",
+                "uid": "b68bcf0a-097d-4c92-a1dc-91afddc3a9a2",
+                "resourceVersion": "69",
+                "creationTimestamp": "2026-12-03T19:14:49Z",
+                "labels": {
+                  "app": "worker"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:14:49Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:app": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "cm-3",
+                "namespace": "wl-test",
+                "uid": "be84f8e9-48a7-4385-a04e-7b6053c0b99f",
+                "resourceVersion": "70",
+                "creationTimestamp": "2026-12-03T19:14:49Z",
+                "labels": {
+                  "app": "api"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:14:49Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:app": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          },
+          {
+            "type": "BOOKMARK",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "resourceVersion": "70",
+                "annotations": {
+                  "k8s.io/initial-events-end": "true"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "note": "selector-filtered WatchList streams matching objects (cm-1, cm-3) + BOOKMARK",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "label_selector": "app=api",
+        "send_initial_events": true
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "cm-1",
+                "namespace": "wl-test",
+                "uid": "7ec7dc29-95f3-478e-94fd-0786d630ccb0",
+                "resourceVersion": "68",
+                "creationTimestamp": "2026-12-03T19:14:49Z",
+                "labels": {
+                  "app": "api"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:14:49Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:app": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "cm-3",
+                "namespace": "wl-test",
+                "uid": "be84f8e9-48a7-4385-a04e-7b6053c0b99f",
+                "resourceVersion": "70",
+                "creationTimestamp": "2026-12-03T19:14:49Z",
+                "labels": {
+                  "app": "api"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:14:49Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:app": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          },
+          {
+            "type": "BOOKMARK",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "resourceVersion": "70",
+                "annotations": {
+                  "k8s.io/initial-events-end": "true"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "note": "mutate cm-1 after WatchList snapshot",
+      "request": {
+        "verb": "update",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "name": "cm-1",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "cm-1",
+            "resourceVersion": "$rv:1",
+            "labels": {
+              "app": "api"
+            }
+          },
+          "data": {
+            "v": "2"
+          }
+        }
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "ConfigMap",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "cm-1",
+            "namespace": "wl-test",
+            "uid": "7ec7dc29-95f3-478e-94fd-0786d630ccb0",
+            "resourceVersion": "71",
+            "creationTimestamp": "2026-12-03T19:14:49Z",
+            "labels": {
+              "app": "api"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:14:49Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:data": {
+                    ".": {},
+                    "f:v": {}
+                  },
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "data": {
+            "v": "2"
+          }
+        }
+      }
+    },
+    {
+      "note": "delete cm-3 after WatchList snapshot",
+      "request": {
+        "verb": "delete",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "name": "cm-3"
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Success",
+          "details": {
+            "name": "cm-3",
+            "kind": "configmaps",
+            "uid": "be84f8e9-48a7-4385-a04e-7b6053c0b99f"
+          }
+        }
+      }
+    },
+    {
+      "note": "resume watch from WatchList bookmark RV ($rv:5:event:2) delivers MODIFIED cm-1 and DELETED cm-3",
+      "request": {
+        "verb": "watch",
+        "resource": "configmaps",
+        "namespace": "wl-test",
+        "resource_version": "$rv:5:event:2",
+        "label_selector": "app=api"
+      },
+      "response": {
+        "code": 200,
+        "body": null,
+        "events": [
+          {
+            "type": "MODIFIED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "cm-1",
+                "namespace": "wl-test",
+                "uid": "7ec7dc29-95f3-478e-94fd-0786d630ccb0",
+                "resourceVersion": "71",
+                "creationTimestamp": "2026-12-03T19:14:49Z",
+                "labels": {
+                  "app": "api"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:14:49Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:app": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "2"
+              }
+            }
+          },
+          {
+            "type": "DELETED",
+            "object": {
+              "kind": "ConfigMap",
+              "apiVersion": "v1",
+              "metadata": {
+                "name": "cm-3",
+                "namespace": "wl-test",
+                "uid": "be84f8e9-48a7-4385-a04e-7b6053c0b99f",
+                "resourceVersion": "72",
+                "creationTimestamp": "2026-12-03T19:14:49Z",
+                "labels": {
+                  "app": "api"
+                },
+                "managedFields": [
+                  {
+                    "manager": "Python-urllib",
+                    "operation": "Update",
+                    "apiVersion": "v1",
+                    "time": "2026-12-03T19:14:49Z",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {
+                      "f:data": {
+                        ".": {},
+                        "f:v": {}
+                      },
+                      "f:metadata": {
+                        "f:labels": {
+                          ".": {},
+                          "f:app": {}
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "v": "1"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
