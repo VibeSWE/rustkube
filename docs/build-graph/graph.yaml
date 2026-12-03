@@ -719,7 +719,7 @@
   title: CNI 1.0/1.1 plugin runner with netns management and journal
   phase: 1
   track: 08
-  status: in-progress
+  status: done
   depends_on: []
   soft_after:
   - spike-tailscale-hybrid-proxy
@@ -734,7 +734,11 @@
   - fable
   - neon
   - astra
-  owner: neon-4 (wave-1)
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 9db5e86 (rk-cni + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat rustkube-dev-v2: cargo test --locked -p rk-cni 41/41 pass (23 unit + 18 real /opt/cni/bin CNI 1.0/1.1 E2E incl. crash IPAM zero-leak,
+    GC reclaim, tailscale0 RTAX_MTU=1280, flannel host-gw reject), clippy -D warnings clean, dep-lint 6/6 crates OK'
 - id: rk-kubelet-core
   kind: crate
   title: Kubelet core (register, lease, pod workers, probes, status)
