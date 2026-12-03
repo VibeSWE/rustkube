@@ -26,13 +26,46 @@ fn new_object(kind: &str) -> Box<dyn Object> {
     }
 }
 
+/// True when `input` has a `"kind"` member whose value is `"PodList"`, with any JSON
+/// whitespace around the colon (`"kind" : "PodList"`). An apiserver knows the kind from the
+/// request path; the fixtures only need to tell Pods from PodLists.
 fn json_kind(input: &[u8]) -> &'static str {
-    let s = String::from_utf8_lossy(input);
-    if s.contains("\"kind\":\"PodList\"") {
-        "PodList"
-    } else {
-        "Pod"
+    let ws = |b: &[u8], mut i: usize| {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let needle = b"\"kind\"";
+    let mut from = 0;
+    while let Some(off) = input[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
+        let mut i = ws(input, from + off + needle.len());
+        if input.get(i) == Some(&b':') {
+            i = ws(input, i + 1);
+            if input[i..].starts_with(b"\"PodList\"") {
+                return "PodList";
+            }
+        }
+        from += off + 1;
     }
+    "Pod"
+}
+
+#[test]
+fn json_kind_tolerates_whitespace() {
+    assert_eq!(json_kind(br#"{"kind":"PodList"}"#), "PodList");
+    assert_eq!(
+        json_kind(b"{ \"kind\" \t:\n \"PodList\" , \"items\": [] }"),
+        "PodList"
+    );
+    assert_eq!(json_kind(br#"{"kind" : "Pod", "x": "\"kind\""}"#), "Pod");
+    assert_eq!(
+        json_kind(br#"{"metadata":{"name":"kind"},"kind":"Pod"}"#),
+        "Pod"
+    );
 }
 
 fn pb_kind(input: &[u8]) -> String {
@@ -99,7 +132,11 @@ fn diff(label: &str, got: &[u8], want: &[u8], fails: &mut Vec<String>) -> bool {
 #[derive(Default)]
 struct Stats {
     cases: usize,
-    comparisons: usize,
+    /// Byte-for-byte comparisons of an encoded wire document against upstream's bytes.
+    wire: usize,
+    /// `fieldValidation` checks: Warn findings (exact text + order) and Strict outcome.
+    validation: usize,
+    /// Inputs upstream rejects (each checked to be rejected too).
     rejected: usize,
     bytes: usize,
 }
@@ -159,7 +196,7 @@ fn run_case(input_path: &Path, stats: &mut Stats, fails: &mut Vec<String>) {
                want: &[u8],
                stats: &mut Stats,
                fails: &mut Vec<String>| {
-        stats.comparisons += 1;
+        stats.wire += 1;
         match got {
             Ok(g) => {
                 diff(&format!("{name} [{label}]"), &g, want, fails);
@@ -207,7 +244,7 @@ fn run_case(input_path: &Path, stats: &mut Stats, fails: &mut Vec<String>) {
         let want = read(&with(".strict.txt"))
             .map(|b| String::from_utf8(b).unwrap())
             .unwrap_or_default();
-        stats.comparisons += 2;
+        stats.validation += 2;
         match decode_json(&input, FieldValidation::Warn) {
             Ok((_, warnings)) => {
                 let got: String = warnings.iter().fold(String::new(), |mut s, w| {
@@ -259,12 +296,14 @@ fn check(dir: &Path) -> Stats {
     let mut fails = Vec::new();
     run_dir(dir, &mut stats, &mut fails);
     println!(
-        "{}: {} cases ({} expected rejections), {} byte-exact comparisons over {} input bytes",
+        "{}: {} cases over {} input bytes: {} byte-exact wire comparisons, {} fieldValidation \
+         checks (Warn findings + Strict outcome), {} expected rejections",
         dir.display(),
         stats.cases,
-        stats.rejected,
-        stats.comparisons,
-        stats.bytes
+        stats.bytes,
+        stats.wire,
+        stats.validation,
+        stats.rejected
     );
     assert!(
         fails.is_empty(),
@@ -296,4 +335,71 @@ fn live_captures() {
         }
         None => println!("RK_LIVE_DIR not set; skipping live kube-apiserver captures"),
     }
+}
+
+/// Every committed JSON expectation is the unmodified upstream wire output, which
+/// `json.Encoder.Encode` terminates with exactly one `\n`.
+#[test]
+fn json_expectations_end_with_one_newline() {
+    let mut n = 0;
+    for sub in ["testdata/cases", "testdata/fuzz", "testdata/preserve"] {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(sub);
+        for e in std::fs::read_dir(&dir).expect("read testdata") {
+            let p = e.expect("dir entry").path();
+            let name = p.display().to_string();
+            let is_output = name.ends_with(".out.json")
+                || name.ends_with(".pb2json.json")
+                || name.ends_with(".json2json.json");
+            if !is_output {
+                continue;
+            }
+            let b = std::fs::read(&p).expect("read");
+            assert!(
+                b.ends_with(b"\n") && !b.ends_with(b"\n\n"),
+                "{name}: upstream wire JSON ends with exactly one newline"
+            );
+            n += 1;
+        }
+    }
+    assert!(n > 20, "found only {n} JSON expectations");
+}
+
+/// Regression (finding 2): upstream `protobuf.Serializer.Decode` calls `Reset()` on the
+/// destination before unmarshalling, so decoding an unlabeled Pod into a previously decoded,
+/// labeled Pod must not keep the stale labels (or any other field).
+#[test]
+fn protobuf_decode_resets_reused_destination() {
+    let mut labeled = Pod::default();
+    json::decode_object(
+        br#"{"kind":"Pod","apiVersion":"v1","metadata":{"name":"old","labels":{"app":"x"},"annotations":{"a":"b"}},"spec":{"nodeName":"n1","containers":[{"name":"c","image":"i"}]},"status":{"phase":"Running"}}"#,
+        &mut labeled,
+        FieldValidation::Strict,
+    )
+    .expect("decode labeled pod");
+    let mut plain = Pod::default();
+    json::decode_object(
+        br#"{"kind":"Pod","apiVersion":"v1","metadata":{"name":"new"}}"#,
+        &mut plain,
+        FieldValidation::Strict,
+    )
+    .expect("decode plain pod");
+    let plain_pb = to_pb(&plain);
+
+    // Reuse the labeled object as the destination.
+    let mut reused = labeled;
+    envelope::decode(&plain_pb, &mut reused).expect("decode into reused destination");
+    assert_eq!(reused.metadata.name, "new");
+    assert!(reused.metadata.labels.is_empty(), "stale labels survived");
+    assert!(
+        reused.metadata.annotations.is_empty(),
+        "stale annotations survived"
+    );
+    assert_eq!(reused.spec.node_name, "");
+    assert!(
+        reused.spec.containers.is_none(),
+        "stale containers survived"
+    );
+    assert_eq!(reused.status.phase, "");
+    assert_eq!(to_pb(&reused), plain_pb);
+    assert_eq!(to_json(&reused).unwrap(), to_json(&plain).unwrap());
 }

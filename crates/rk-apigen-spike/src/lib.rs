@@ -23,6 +23,7 @@ pub mod generated;
 pub mod json;
 pub mod model;
 pub mod proto;
+pub mod quantity;
 pub mod schema;
 pub mod time;
 
@@ -35,3 +36,4 @@ pub use model::{
     FieldMut, FieldRef, FieldsV1, IntOrString, Message, MessageSeq, MessageVec, Object, OptMessage,
     Quantity, Slot, Time, UnknownFields,
 };
+pub use quantity::QuantityError;

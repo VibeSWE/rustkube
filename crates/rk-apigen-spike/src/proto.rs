@@ -34,8 +34,14 @@ pub enum ProtoError {
     TooDeep,
     /// Missing `k8s\0` magic.
     Magic,
-    /// Envelope without `kind` / `apiVersion`.
+    /// Envelope (after optional GVK defaulting) without `kind`.
     MissingKind,
+    /// Envelope (after optional GVK defaulting) without a version in `apiVersion`.
+    MissingVersion,
+    /// `k8s\0` magic with nothing after it (upstream: "empty body").
+    EmptyBody,
+    /// Length prefix does not fit `usize` (only reachable on 32-bit targets).
+    Length,
 }
 
 impl fmt::Display for ProtoError {
@@ -48,7 +54,7 @@ impl std::error::Error for ProtoError {}
 
 const WT_VARINT: u32 = 0;
 const WT_I64: u32 = 1;
-const WT_LEN: u32 = 2;
+pub(crate) const WT_LEN: u32 = 2;
 const WT_SGROUP: u32 = 3;
 const WT_EGROUP: u32 = 4;
 const WT_I32: u32 = 5;
@@ -242,7 +248,11 @@ pub fn encode(msg: &dyn Message, out: &mut Vec<u8>) {
     write_message(msg, out);
 }
 
-/// Reads a varint at `*i`.
+/// Reads a varint at `*i`, exactly like the generated `generated.pb.go` unmarshalers:
+/// at most 10 bytes (`shift >= 64` is `ErrIntOverflowGenerated`), and bits of the 10th byte
+/// beyond bit 63 are silently dropped. k8s.io/api v0.37.3's generated code has no
+/// `protowire`-style "10th byte must be 0 or 1" check, so `ff ff ff ff ff ff ff ff ff 02`
+/// decodes to `i64::MAX` upstream; the oracle fixture `crafted-varint-overflow` locks this in.
 #[inline]
 pub fn read_varint(b: &[u8], i: &mut usize) -> Result<u64, ProtoError> {
     let mut v = 0u64;
@@ -257,8 +267,9 @@ pub fn read_varint(b: &[u8], i: &mut usize) -> Result<u64, ProtoError> {
     Err(ProtoError::VarintOverflow)
 }
 
-fn read_len<'b>(b: &'b [u8], i: &mut usize) -> Result<&'b [u8], ProtoError> {
-    let n = read_varint(b, i)? as usize;
+/// Reads a length-delimited value at `*i` (length checked without truncation).
+pub(crate) fn read_len<'b>(b: &'b [u8], i: &mut usize) -> Result<&'b [u8], ProtoError> {
+    let n = usize::try_from(read_varint(b, i)?).map_err(|_| ProtoError::Length)?;
     let end = i
         .checked_add(n)
         .filter(|&e| e <= b.len())
@@ -268,7 +279,8 @@ fn read_len<'b>(b: &'b [u8], i: &mut usize) -> Result<&'b [u8], ProtoError> {
     Ok(s)
 }
 
-fn skip_field(b: &[u8], i: &mut usize, wt: u32, depth: usize) -> Result<(), ProtoError> {
+/// Skips one field of wire type `wt` (gogo `skipGenerated`).
+pub(crate) fn skip_field(b: &[u8], i: &mut usize, wt: u32, depth: usize) -> Result<(), ProtoError> {
     match wt {
         WT_VARINT => {
             read_varint(b, i)?;
@@ -309,7 +321,7 @@ fn string(b: &[u8]) -> String {
     s
 }
 
-fn expect(wt: u32, want: u32, tag: u32) -> Result<(), ProtoError> {
+pub(crate) fn expect(wt: u32, want: u32, tag: u32) -> Result<(), ProtoError> {
     if wt == want {
         Ok(())
     } else {
@@ -318,19 +330,20 @@ fn expect(wt: u32, want: u32, tag: u32) -> Result<(), ProtoError> {
 }
 
 /// Iterates `(tag, wire type)` pairs of a message body, calling `f` with the cursor
-/// positioned at the field value.
-fn fields(
+/// positioned at the field value. Like gogo, the field number is `int32(key >> 3)` and must
+/// be positive (so `0` and keys whose low 32 bits are negative are illegal).
+pub(crate) fn fields(
     b: &[u8],
     mut f: impl FnMut(u32, u32, &mut usize) -> Result<(), ProtoError>,
 ) -> Result<(), ProtoError> {
     let mut i = 0;
     while i < b.len() {
         let k = read_varint(b, &mut i)?;
-        let (tag, wt) = ((k >> 3) as u32, (k & 7) as u32);
-        if tag == 0 {
+        let (tag, wt) = ((k >> 3) as u32 as i32, (k & 7) as u32);
+        if tag <= 0 {
             return Err(ProtoError::IllegalTag);
         }
-        f(tag, wt, &mut i)?;
+        f(tag as u32, wt, &mut i)?;
     }
     Ok(())
 }
@@ -357,21 +370,24 @@ fn time(b: &[u8]) -> Result<Time, ProtoError> {
     Ok(Time { secs, nanos: 0 })
 }
 
-fn quantity(b: &[u8]) -> Result<Quantity, ProtoError> {
-    let mut s = String::new();
+/// `Quantity.Unmarshal` into `q`: each `string` field (1) is `ParseQuantity`d verbatim (no
+/// trimming, unlike `UnmarshalJSON`) and replaces `q`; a message without it (including an
+/// empty one) leaves `q` untouched, so a fresh value stays the zero quantity `"0"`.
+fn quantity_into(b: &[u8], q: &mut Quantity) -> Result<(), ProtoError> {
     fields(b, |tag, wt, i| match tag {
         1 => {
             expect(wt, WT_LEN, tag)?;
-            s = string(read_len(b, i)?);
+            *q = Quantity::parse_bytes(read_len(b, i)?).map_err(|_| ProtoError::BadQuantity)?;
             Ok(())
         }
         _ => skip_field(b, i, wt, 0),
-    })?;
-    if Quantity::is_valid(s.trim()) {
-        Ok(Quantity(s))
-    } else {
-        Err(ProtoError::BadQuantity)
-    }
+    })
+}
+
+fn quantity(b: &[u8]) -> Result<Quantity, ProtoError> {
+    let mut q = Quantity::default();
+    quantity_into(b, &mut q)?;
+    Ok(q)
 }
 
 fn int_or_string(b: &[u8], x: &mut IntOrString) -> Result<(), ProtoError> {
@@ -495,11 +511,11 @@ fn decode_at(b: &[u8], msg: &mut dyn Message, depth: usize) -> Result<(), ProtoE
             }
             FieldMut::Qty(q) => {
                 expect(wt, WT_LEN, tag)?;
-                *q = quantity(read_len(b, i)?)?;
+                quantity_into(read_len(b, i)?, q)?;
             }
             FieldMut::OptQty(q) => {
                 expect(wt, WT_LEN, tag)?;
-                *q = Some(quantity(read_len(b, i)?)?);
+                quantity_into(read_len(b, i)?, q.get_or_insert_with(Quantity::default))?;
             }
             FieldMut::IntStr(x) => {
                 expect(wt, WT_LEN, tag)?;

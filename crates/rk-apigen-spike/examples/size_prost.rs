@@ -3,6 +3,8 @@
 
 use std::io::Write as _;
 
+#[path = "common/kind.rs"]
+mod kind;
 #[path = "common/prost_engine.rs"]
 mod prost_engine;
 #[rustfmt::skip]
@@ -24,15 +26,11 @@ fn main() {
     let mut obj = if data.starts_with(b"k8s\0") {
         prost_engine::decode_pb(&data)
     } else {
-        prost_engine::decode_json(&data, {
-            const K: &[u8] = b"\"kind\":\"PodList\"";
-            data.windows(K.len()).any(|w| w == K)
-        })
+        prost_engine::decode_json(&data, kind::json_is_pod_list(&data))
     }
     .unwrap_or_else(|e| fail(e));
     let mut out = Vec::with_capacity(data.len() * 2);
     prost_engine::encode_json(&obj, &mut out).unwrap_or_else(|e| fail(e));
-    out.push(b'\n');
     prost_engine::encode_pb(&mut obj, &mut out);
     let _ = std::io::stdout().write_all(&out);
 }

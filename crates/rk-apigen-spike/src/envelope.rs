@@ -6,9 +6,17 @@
 //! ```
 //! Exactly what `protobuf.Serializer.Encode` writes via `Unknown.NestedMarshalTo`; the body
 //! is written straight into the envelope (no intermediate buffer).
+//!
+//! Decoding follows `protobuf.Serializer.Decode`: the generated `Unknown.Unmarshal` (wire
+//! types checked per field, unknown fields of any wire type skipped, so newer envelopes with
+//! extra fields still decode), `copyKindDefaults` from an optional default GVK, the
+//! missing-kind / missing-version checks, then `Reset()` of the destination before the body
+//! is unmarshalled into it.
 
-use crate::model::Object;
-use crate::proto::{self, ProtoError, put_varint, read_varint, varint_len};
+use crate::model::{self, Object};
+use crate::proto::{
+    self, ProtoError, WT_LEN, expect, fields, put_varint, read_len, skip_field, varint_len,
+};
 
 /// The 4-byte protobuf content-type prefix.
 pub const MAGIC: [u8; 4] = *b"k8s\0";
@@ -16,14 +24,27 @@ pub const MAGIC: [u8; 4] = *b"k8s\0";
 /// `runtime.TypeMeta` / `runtime.Unknown` fields recovered from an envelope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Envelope {
-    /// `typeMeta.apiVersion`.
+    /// Effective `apiVersion` (`GroupVersion.String()` of the parsed, defaulted GVK; what
+    /// upstream's `SetGroupVersionKind` writes into the decoded object).
     pub api_version: String,
-    /// `typeMeta.kind`.
+    /// Effective `kind` (after defaulting).
     pub kind: String,
     /// `contentEncoding`.
     pub content_encoding: String,
     /// `contentType`.
     pub content_type: String,
+}
+
+/// A default group/version/kind for envelopes whose `typeMeta` is (partly) empty — the
+/// `gvk` argument of `Serializer.Decode`, or the target type's registered kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DefaultGvk<'a> {
+    /// API group (`""` for core).
+    pub group: &'a str,
+    /// API version.
+    pub version: &'a str,
+    /// Kind.
+    pub kind: &'a str,
 }
 
 fn ld(n: usize) -> usize {
@@ -48,61 +69,306 @@ pub fn encode(obj: &dyn Object, out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x1a, 0x00, 0x22, 0x00]);
 }
 
-fn take<'b>(b: &'b [u8], i: &mut usize) -> Result<&'b [u8], ProtoError> {
-    let n = read_varint(b, i)? as usize;
-    let end = i
-        .checked_add(n)
-        .filter(|&e| e <= b.len())
-        .ok_or(ProtoError::Truncated)?;
-    let s = &b[*i..end];
-    *i = end;
-    Ok(s)
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
 }
 
-/// Splits an envelope into its metadata and the raw object body.
-pub fn open(data: &[u8]) -> Result<(Envelope, &[u8]), ProtoError> {
-    let b = data.strip_prefix(&MAGIC).ok_or(ProtoError::Magic)?;
-    let mut env = Envelope::default();
-    let mut raw: &[u8] = &[];
-    let mut i = 0;
-    while i < b.len() {
-        let k = read_varint(b, &mut i)?;
-        if k & 7 != 2 {
-            return Err(ProtoError::WireType((k >> 3) as u32));
-        }
-        let v = take(b, &mut i)?;
-        let s = || String::from_utf8_lossy(v).into_owned();
-        match k >> 3 {
+/// `runtime.TypeMeta.Unmarshal` (merging into `api_version` / `kind`).
+fn type_meta(v: &[u8], api_version: &mut String, kind: &mut String) -> Result<(), ProtoError> {
+    fields(v, |tag, wt, j| {
+        match tag {
             1 => {
-                let mut j = 0;
-                while j < v.len() {
-                    let k2 = read_varint(v, &mut j)?;
-                    let f = take(v, &mut j)?;
-                    match k2 >> 3 {
-                        1 => env.api_version = String::from_utf8_lossy(f).into_owned(),
-                        2 => env.kind = String::from_utf8_lossy(f).into_owned(),
-                        _ => {}
-                    }
-                }
+                expect(wt, WT_LEN, tag)?;
+                *api_version = lossy(read_len(v, j)?);
             }
-            2 => raw = v,
-            3 => env.content_encoding = s(),
-            4 => env.content_type = s(),
-            _ => {}
+            2 => {
+                expect(wt, WT_LEN, tag)?;
+                *kind = lossy(read_len(v, j)?);
+            }
+            _ => skip_field(v, j, wt, 0)?,
+        }
+        Ok(())
+    })
+}
+
+/// `schema.ParseGroupVersion`; `None` is its error case (more than one `/`).
+fn parse_group_version(gv: &str) -> Option<(&str, &str)> {
+    if gv.is_empty() || gv == "/" {
+        return Some(("", ""));
+    }
+    match gv.split_once('/') {
+        None => Some(("", gv)),
+        Some((g, v)) if !v.contains('/') => Some((g, v)),
+        Some(_) => None,
+    }
+}
+
+/// Splits an envelope into its metadata and the raw object body (no defaulting).
+pub fn open(data: &[u8]) -> Result<(Envelope, &[u8]), ProtoError> {
+    open_with_default(data, None)
+}
+
+/// [`open`] with upstream `copyKindDefaults`: an empty `kind` is taken from `default`, and
+/// an empty version takes `default`'s group *and* version. Still fails with
+/// [`ProtoError::MissingKind`] / [`ProtoError::MissingVersion`] when neither the envelope nor
+/// the default provides them.
+pub fn open_with_default<'d>(
+    data: &'d [u8],
+    default: Option<DefaultGvk<'_>>,
+) -> Result<(Envelope, &'d [u8]), ProtoError> {
+    let b = data.strip_prefix(&MAGIC).ok_or(ProtoError::Magic)?;
+    if b.is_empty() {
+        return Err(ProtoError::EmptyBody);
+    }
+    let (mut api_version, mut kind) = (String::new(), String::new());
+    let (mut content_encoding, mut content_type) = (String::new(), String::new());
+    let mut raw: &[u8] = &[];
+    fields(b, |tag, wt, i| {
+        match tag {
+            1 => {
+                expect(wt, WT_LEN, tag)?;
+                type_meta(read_len(b, i)?, &mut api_version, &mut kind)?;
+            }
+            2 => {
+                expect(wt, WT_LEN, tag)?;
+                raw = read_len(b, i)?;
+            }
+            3 => {
+                expect(wt, WT_LEN, tag)?;
+                content_encoding = lossy(read_len(b, i)?);
+            }
+            4 => {
+                expect(wt, WT_LEN, tag)?;
+                content_type = lossy(read_len(b, i)?);
+            }
+            // Forward compatibility: skip by the field's actual wire type.
+            _ => skip_field(b, i, wt, 0)?,
+        }
+        Ok(())
+    })?;
+
+    // `TypeMeta.GroupVersionKind()`: an unparsable apiVersion yields an empty group/version.
+    let (mut group, mut version) = parse_group_version(&api_version).unwrap_or(("", ""));
+    let mut kind: &str = &kind;
+    if let Some(d) = default {
+        if kind.is_empty() {
+            kind = d.kind;
+        }
+        if version.is_empty() && !d.version.is_empty() {
+            group = d.group;
+            version = d.version;
         }
     }
-    if env.kind.is_empty() || env.api_version.is_empty() {
+    if kind.is_empty() {
         return Err(ProtoError::MissingKind);
     }
-    Ok((env, raw))
+    if version.is_empty() {
+        return Err(ProtoError::MissingVersion);
+    }
+    let api_version = if group.is_empty() {
+        version.to_owned()
+    } else {
+        format!("{group}/{version}")
+    };
+    Ok((
+        Envelope {
+            api_version,
+            kind: kind.to_owned(),
+            content_encoding,
+            content_type,
+        },
+        raw,
+    ))
 }
 
-/// Decodes an envelope into `obj` (sets its `TypeMeta` from the envelope, like upstream).
+/// Decodes an envelope into `obj`: resets it (gogo `Reset()`, so fields of whatever `obj`
+/// held before never leak into the result), unmarshals the body, then sets its `TypeMeta`
+/// from the envelope, like upstream.
 pub fn decode(data: &[u8], obj: &mut dyn Object) -> Result<Envelope, ProtoError> {
-    let (env, raw) = open(data)?;
+    decode_with_default(data, obj, None)
+}
+
+/// [`decode`] with GVK defaulting (see [`open_with_default`]).
+pub fn decode_with_default(
+    data: &[u8],
+    obj: &mut dyn Object,
+    default: Option<DefaultGvk<'_>>,
+) -> Result<Envelope, ProtoError> {
+    let (env, raw) = open_with_default(data, default)?;
+    model::reset(obj.as_message_mut());
     proto::decode(raw, obj.as_message_mut())?;
     let tm = obj.type_meta_mut();
     tm.api_version.clone_from(&env.api_version);
     tm.kind.clone_from(&env.kind);
     Ok(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generated::Pod;
+
+    fn key(field: u64, wt: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        put_varint(&mut v, (field << 3) | wt);
+        v
+    }
+
+    fn ld_field(field: u64, body: &[u8]) -> Vec<u8> {
+        let mut v = key(field, 2);
+        put_varint(&mut v, body.len() as u64);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn type_meta_bytes(api_version: &str, kind: &str) -> Vec<u8> {
+        [
+            ld_field(1, api_version.as_bytes()),
+            ld_field(2, kind.as_bytes()),
+        ]
+        .concat()
+    }
+
+    fn envelope(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        for p in parts {
+            out.extend_from_slice(p);
+        }
+        out
+    }
+
+    fn pod_envelope(tm: &[u8], body: &[u8]) -> Vec<u8> {
+        envelope(&[
+            ld_field(1, tm),
+            ld_field(2, body),
+            ld_field(3, b""),
+            ld_field(4, b""),
+        ])
+    }
+
+    /// Regression (finding 6): legal protobuf extensions of `runtime.Unknown` (a varint
+    /// field 5, fixed32/fixed64/groups) used to be rejected with `WireType`.
+    #[test]
+    fn unknown_envelope_fields_are_skipped_by_wire_type() {
+        let tm = type_meta_bytes("v1", "Pod");
+        let mut extra_varint = key(5, 0);
+        put_varint(&mut extra_varint, 300);
+        let fixed64 = [key(6, 1), vec![0; 8]].concat();
+        let fixed32 = [key(7, 5), vec![0; 4]].concat();
+        let group = [key(8, 3), key(1, 0), vec![1], key(8, 4)].concat();
+        let mut tm_ext = tm.clone();
+        tm_ext.extend_from_slice(&key(9, 0));
+        tm_ext.push(7);
+        let data = envelope(&[
+            extra_varint,
+            ld_field(1, &tm_ext),
+            fixed64,
+            ld_field(2, b""),
+            fixed32,
+            group,
+            ld_field(3, b""),
+            ld_field(4, b""),
+        ]);
+        let mut pod = Pod::default();
+        let env = decode(&data, &mut pod).expect("extensions are skipped");
+        assert_eq!((env.api_version.as_str(), env.kind.as_str()), ("v1", "Pod"));
+        assert_eq!(pod.type_meta.kind, "Pod");
+    }
+
+    #[test]
+    fn malformed_wire_types_and_tags_are_rejected() {
+        let tm = type_meta_bytes("v1", "Pod");
+        // Known outer field with the wrong wire type.
+        let mut bad = key(2, 0);
+        bad.push(1);
+        let data = envelope(&[ld_field(1, &tm), bad]);
+        assert_eq!(open(&data), Err(ProtoError::WireType(2)));
+        // Inner TypeMeta field 1 as a varint.
+        let mut inner = key(1, 0);
+        inner.push(1);
+        inner.extend_from_slice(&ld_field(2, b"Pod"));
+        assert_eq!(
+            open(&pod_envelope(&inner, b"")),
+            Err(ProtoError::WireType(1))
+        );
+        // Inner TypeMeta field 2 as fixed32.
+        let inner = [ld_field(1, b"v1"), key(2, 5), vec![0; 4]].concat();
+        assert_eq!(
+            open(&pod_envelope(&inner, b"")),
+            Err(ProtoError::WireType(2))
+        );
+        // Tag 0, outer and inner.
+        let data = envelope(&[ld_field(0, b""), ld_field(1, &tm)]);
+        assert_eq!(open(&data), Err(ProtoError::IllegalTag));
+        let inner = [ld_field(0, b"x"), tm.clone()].concat();
+        assert_eq!(
+            open(&pod_envelope(&inner, b"")),
+            Err(ProtoError::IllegalTag)
+        );
+        // End-group without a group, and an illegal wire type.
+        assert!(open(&envelope(&[key(9, 4), ld_field(1, &tm)])).is_err());
+        assert!(open(&envelope(&[key(9, 6), ld_field(1, &tm)])).is_err());
+        // Magic only.
+        assert_eq!(open(b"k8s\0"), Err(ProtoError::EmptyBody));
+    }
+
+    #[test]
+    fn gvk_defaulting_matches_copy_kind_defaults() {
+        let core = DefaultGvk {
+            group: "",
+            version: "v1",
+            kind: "Pod",
+        };
+        // Empty TypeMeta: everything from the default.
+        let empty = pod_envelope(&[], b"");
+        assert_eq!(open(&empty), Err(ProtoError::MissingKind));
+        let mut pod = Pod::default();
+        let env = decode_with_default(&empty, &mut pod, Some(core)).unwrap();
+        assert_eq!((env.api_version.as_str(), env.kind.as_str()), ("v1", "Pod"));
+        assert_eq!(
+            (
+                pod.type_meta.api_version.as_str(),
+                pod.type_meta.kind.as_str()
+            ),
+            ("v1", "Pod")
+        );
+        // Kind present, version missing: group+version come from the default together.
+        let apps = DefaultGvk {
+            group: "apps",
+            version: "v1",
+            kind: "Deployment",
+        };
+        let data = pod_envelope(&type_meta_bytes("", "Pod"), b"");
+        assert_eq!(open(&data), Err(ProtoError::MissingVersion));
+        let (env, _) = open_with_default(&data, Some(apps)).unwrap();
+        assert_eq!(
+            (env.api_version.as_str(), env.kind.as_str()),
+            ("apps/v1", "Pod")
+        );
+        // The envelope's own values win.
+        let data = pod_envelope(&type_meta_bytes("batch/v2", "Job"), b"");
+        let (env, _) = open_with_default(&data, Some(apps)).unwrap();
+        assert_eq!(
+            (env.api_version.as_str(), env.kind.as_str()),
+            ("batch/v2", "Job")
+        );
+        // A default without a version cannot supply one.
+        let no_version = DefaultGvk {
+            group: "",
+            version: "",
+            kind: "Pod",
+        };
+        assert_eq!(
+            open_with_default(&empty, Some(no_version)),
+            Err(ProtoError::MissingVersion)
+        );
+        // `ParseGroupVersion`: "a/b/c" is an error (empty GV), "/v1" normalises to "v1",
+        // "apps/" has no version.
+        let data = pod_envelope(&type_meta_bytes("a/b/c", "Pod"), b"");
+        assert_eq!(open(&data), Err(ProtoError::MissingVersion));
+        let data = pod_envelope(&type_meta_bytes("/v1", "Pod"), b"");
+        assert_eq!(open(&data).unwrap().0.api_version, "v1");
+        let data = pod_envelope(&type_meta_bytes("apps/", "Pod"), b"");
+        assert_eq!(open(&data), Err(ProtoError::MissingVersion));
+    }
 }

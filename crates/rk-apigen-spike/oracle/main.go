@@ -13,8 +13,9 @@
 //	                               also generates randomized (randfill) Pod fixtures.
 //	oracle expect    <dir>         same as fixtures, for an ad-hoc directory of live
 //	                               captures (never committed).
-//	oracle unstructured <dir>      expected output for x-kubernetes-preserve-unknown-fields
-//	                               documents (UnstructuredJSONScheme round trip).
+//	oracle unstructured <dir>      expected output, strict findings and rejections for
+//	                               x-kubernetes-preserve-unknown-fields documents
+//	                               (UnstructuredJSONScheme round trip).
 package main
 
 import (
@@ -73,13 +74,14 @@ func newCodecs() *codecs {
 	}
 }
 
-// encodeJSON returns the compact wire JSON (json.Encoder output minus its trailing '\n').
+// encodeJSON returns the exact wire JSON: the serializer writes through json.Encoder, so
+// the compact document is terminated by one '\n', which is part of the response body.
 func (c *codecs) encodeJSON(obj runtime.Object) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := c.json.Encode(obj, &buf); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	return buf.Bytes(), nil
 }
 
 // encodePB returns the full `k8s\0` + runtime.Unknown envelope.

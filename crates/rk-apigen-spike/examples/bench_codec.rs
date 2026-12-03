@@ -48,8 +48,7 @@ fn is_list(data: &[u8]) -> bool {
             .map(|(e, _)| e.kind == "PodList")
             .unwrap_or(false);
     }
-    const K: &[u8] = b"\"kind\":\"PodList\"";
-    data.windows(K.len()).any(|w| w == K)
+    common::kind::json_is_pod_list(data)
 }
 
 fn load(dir: &Path, cases: &mut Vec<Case>) {

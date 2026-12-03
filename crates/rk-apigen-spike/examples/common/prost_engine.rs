@@ -93,11 +93,14 @@ pub fn decode_json(data: &[u8], list: bool) -> Result<Obj, String> {
     Ok(obj.normalize())
 }
 
+/// Wire JSON, terminated by `\n` like upstream's `json.Encoder` (and the FieldDesc engine).
 pub fn encode_json(obj: &Obj, out: &mut Vec<u8>) -> Result<(), String> {
-    let mut ser = serde_json::Serializer::with_formatter(out, GoFormatter);
+    let mut ser = serde_json::Serializer::with_formatter(&mut *out, GoFormatter);
     match obj {
         Obj::Pod(p) => serde::Serialize::serialize(p.as_ref(), &mut ser),
         Obj::PodList(l) => serde::Serialize::serialize(l.as_ref(), &mut ser),
     }
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    out.push(b'\n');
+    Ok(())
 }

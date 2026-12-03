@@ -5,9 +5,10 @@ mod de;
 pub mod scan;
 mod ser;
 
+use std::collections::HashSet;
 use std::fmt;
 
-pub use canon::go_float;
+pub use canon::{MAX_CANON_DEPTH, go_float};
 pub use ser::{compact, encode, write_str};
 
 use crate::model::{Message, Object};
@@ -38,6 +39,8 @@ pub enum EncodeError {
     ImpossibleIntOrString,
     /// `FieldsV1.Raw` is not valid JSON (Go: "error calling MarshalJSON").
     InvalidRawJson,
+    /// NaN or ±Inf float (Go: `json: unsupported value`).
+    UnsupportedFloat,
 }
 
 impl fmt::Display for EncodeError {
@@ -46,6 +49,7 @@ impl fmt::Display for EncodeError {
             EncodeError::Absent => "field accessor out of range",
             EncodeError::ImpossibleIntOrString => "impossible IntOrString.Type",
             EncodeError::InvalidRawJson => "FieldsV1 is not valid JSON",
+            EncodeError::UnsupportedFloat => "unsupported float value (NaN or Inf)",
         })
     }
 }
@@ -53,7 +57,7 @@ impl fmt::Display for EncodeError {
 impl std::error::Error for EncodeError {}
 
 /// Kind of a strict-decoding finding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StrictKind {
     /// Member not in the schema (and not preserved).
     Unknown,
@@ -77,6 +81,31 @@ impl fmt::Display for StrictIssue {
             StrictKind::Duplicate => "duplicate",
         };
         write!(f, "{kind} field \"{}\"", self.path)
+    }
+}
+
+/// `sigs.k8s.io/json` stops recording strict findings after this many (`saveStrictError`).
+pub const MAX_STRICT_ISSUES: usize = 100;
+
+/// Strict findings in encounter order, deduplicated by `(kind, path)` and capped at
+/// [`MAX_STRICT_ISSUES`], exactly like `sigs.k8s.io/json`'s `saveStrictError`.
+#[derive(Debug, Default)]
+pub(crate) struct Issues {
+    pub(crate) list: Vec<StrictIssue>,
+    seen: HashSet<(StrictKind, String)>,
+}
+
+impl Issues {
+    pub(crate) fn push(&mut self, kind: StrictKind, path: &str) {
+        if self.list.len() >= MAX_STRICT_ISSUES {
+            return;
+        }
+        if self.seen.insert((kind, path.to_owned())) {
+            self.list.push(StrictIssue {
+                kind,
+                path: path.to_owned(),
+            });
+        }
     }
 }
 
@@ -136,11 +165,12 @@ pub fn decode(
 ) -> Result<Vec<StrictIssue>, DecodeError> {
     let mut d = de::Decoder::new(input, mode != FieldValidation::Ignore);
     d.document(msg)?;
+    let issues = d.issues.list;
     match mode {
         FieldValidation::Ignore => Ok(Vec::new()),
-        FieldValidation::Warn => Ok(d.issues),
-        FieldValidation::Strict if d.issues.is_empty() => Ok(Vec::new()),
-        FieldValidation::Strict => Err(DecodeError::Strict(d.issues)),
+        FieldValidation::Warn => Ok(issues),
+        FieldValidation::Strict if issues.is_empty() => Ok(Vec::new()),
+        FieldValidation::Strict => Err(DecodeError::Strict(issues)),
     }
 }
 

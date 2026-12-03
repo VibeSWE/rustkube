@@ -21,8 +21,12 @@ The engine is verified byte-for-byte against upstream `k8s.io/api` v0.37.3. It i
 | `src/generated.rs` | **Generated.** The types, the per-type accessor `match`es, and the `NAMES` / `FIELDS` / `MESSAGES` / `PROTO_ORDER` / `TAG_LUT` tables. |
 | `src/json/` | SWAR scanner, decoder (null rules, duplicates, `fieldValidation`, preserve-unknown), Go-compatible encoder, and unstructured canonicalisation. |
 | `src/proto.rs`, `src/envelope.rs` | gogo-compatible protobuf decode, single-pass encode, and the `k8s\0` + `runtime.Unknown` envelope. |
+| `src/quantity.rs` | `resource.Quantity` port: `ParseQuantity` + canonical `String()`, including upstream's cached-input quirks. |
 | `tests/upstream_fixtures.rs` | Differential test against the oracle outputs in `testdata/`. |
+| `tests/preserve_unknown.rs` | Preserve-unknown documents vs `UnstructuredJSONScheme` bytes and `UnmarshalStrict` findings. |
+| `tests/regressions.rs` | Direct checks for the review findings, each mirrored by an oracle fixture. |
 | `testdata/cases/` | Hand-written edge cases and crafted protobuf, plus upstream outputs. |
+| `testdata/preserve/` | Preserve-unknown (CRD-like) documents, plus upstream outputs and strict findings. |
 | `testdata/fuzz/` | Randomised (`randfill`) Pods and PodLists, plus upstream outputs. |
 | `oracle/` | Go program using the real `k8s.io/api` serializers. It generates the Rust code, the fixtures and the prost comparison model. |
 | `examples/size_*.rs` | Binary-size probes: baseline, FieldDesc, and prost + serde. |
@@ -52,6 +56,7 @@ Run all of these from `crates/rk-apigen-spike` with Go ≥ 1.26 (the oracle's `g
 /tmp/oracle gen-rust  src/generated.rs                    # types + FieldDesc tables
 /tmp/oracle gen-prost examples/common/prost_model.rs      # comparison model only
 /tmp/oracle fixtures  testdata                            # regenerates fuzz/ + crafted, re-derives every expected output
+/tmp/oracle unstructured testdata/preserve                # preserve-unknown outputs, strict findings, rejections
 /tmp/oracle expect    /path/to/captures                   # expected outputs for live captures
 ```
 
@@ -61,7 +66,9 @@ To add a case, drop `name.in.json` or `name.in.pb` into `testdata/cases/` and ru
 - `.pb2json.json`, `.json2pb.pb`, `.pb2pb.pb`, `.json2json.json`
 - `.strict.txt` and `.error.txt`
 
-Each output file is written only when it differs from the one it would default to. `oracle/fixtures.go` documents the layout.
+Each output file is written only when it differs from the one it would default to. `oracle/fixtures.go` documents the layout. JSON outputs are the exact wire bytes, so they end with the `\n` that upstream's `json.Encoder` writes.
+
+`testdata/preserve/` holds `x-kubernetes-preserve-unknown-fields` documents. `oracle unstructured` writes `.out.json` (the `UnstructuredJSONScheme` round trip), `.strict.txt` (`sigs.k8s.io/json` `UnmarshalStrict` findings) and `.error.txt` (upstream rejects the document).
 
 ## Live captures
 

@@ -15,10 +15,17 @@ use crate::schema::{FieldDesc, INLINE, OMIT_EMPTY, OMIT_ZERO, PRESERVE_UNKNOWN};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Encodes `msg` as compact Kubernetes wire JSON (no trailing newline).
+/// Encodes `msg` as Kubernetes wire JSON: the compact document followed by one `\n`.
+///
+/// This is the top-level wire boundary: upstream's `runtime/serializer/json` writes objects
+/// with `json.NewEncoder(w).Encode(obj)`, which terminates every document with a newline, so
+/// the bytes on the wire (and in every committed `*.out.json` fixture) end in `0x0a`.
+/// Nested values never carry one.
 pub fn encode(msg: &dyn Message, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     let mut stack = Vec::new();
-    message(msg, out, &mut stack)
+    message(msg, out, &mut stack)?;
+    out.push(b'\n');
+    Ok(())
 }
 
 fn message(msg: &dyn Message, out: &mut Vec<u8>, stack: &mut Vec<u8>) -> Result<(), EncodeError> {
@@ -65,22 +72,14 @@ fn members(
 
 /// `x-kubernetes-preserve-unknown-fields` objects are unstructured upstream
 /// (`map[string]interface{}`), so known and preserved members come out sorted by key.
+/// Inline structs (e.g. an embedded `TypeMeta`) are flattened into the same key space.
 fn sorted_members(
     msg: &dyn Message,
     out: &mut Vec<u8>,
     stack: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    let schema = msg.schema();
     let mut entries: Vec<(&[u8], Vec<u8>)> = Vec::new();
-    for (i, fd) in schema.fields.iter().enumerate() {
-        let v = msg.field(i);
-        if fd.has(INLINE) || omit(fd, &v) {
-            continue;
-        }
-        let mut buf = Vec::new();
-        value(v, &mut buf, stack)?;
-        entries.push((schema.json_name(i), buf));
-    }
+    collect_known(msg, &mut entries, stack)?;
     if let Some(unknown) = msg.unknown() {
         for (k, v) in &unknown.members {
             entries.push((k.as_bytes(), v.clone()));
@@ -94,6 +93,32 @@ fn sorted_members(
         write_str_bytes(k, out);
         out.push(b':');
         out.extend_from_slice(v);
+    }
+    Ok(())
+}
+
+/// Known, non-omitted members of `msg` with inline structs flattened (depth is bounded by the
+/// schema, like [`members`]).
+fn collect_known(
+    msg: &dyn Message,
+    entries: &mut Vec<(&[u8], Vec<u8>)>,
+    stack: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
+    let schema = msg.schema();
+    for (i, fd) in schema.fields.iter().enumerate() {
+        let v = msg.field(i);
+        if fd.has(INLINE) {
+            if let FieldRef::Msg(inner) = v {
+                collect_known(inner, entries, stack)?;
+            }
+            continue;
+        }
+        if omit(fd, &v) {
+            continue;
+        }
+        let mut buf = Vec::new();
+        value(v, &mut buf, stack)?;
+        entries.push((schema.json_name(i), buf));
     }
     Ok(())
 }

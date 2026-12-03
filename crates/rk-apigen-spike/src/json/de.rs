@@ -2,7 +2,9 @@
 //!
 //! * case-sensitive member matching (`"Kind"` is an unknown field, not `kind`);
 //! * strict findings collected in encounter order with upstream paths
-//!   (`unknown field "spec.containers[0].foo"`, `duplicate field "metadata.labels.x"`);
+//!   (`unknown field "spec.containers[0].foo"`, `duplicate field "metadata.labels.x"`),
+//!   deduplicated by `(kind, path)` and capped at 100 like `saveStrictError`, including
+//!   duplicates inside `x-kubernetes-preserve-unknown-fields` subtrees;
 //! * Go `null` rules: no-op for value types, nil for pointers/slices/maps, zero for
 //!   `metav1.Time` / `Quantity`, `Type=Int` for `IntOrString`;
 //! * duplicate members decode again into the same Go value: structs and maps merge,
@@ -12,10 +14,13 @@
 //! The decoder never recurses on input-controlled depth outside the (bounded) schema:
 //! unknown subtrees are skipped by the iterative validator in [`super::scan`].
 
-use super::canon;
+use std::collections::HashSet;
+
+use super::canon::{self, Track};
 use super::scan::{find_string_special, skip_number, skip_string, skip_value, skip_ws};
-use super::{JsonError, StrictIssue, StrictKind};
+use super::{Issues, JsonError, StrictKind};
 use crate::model::{FieldMut, FieldRef, FieldsV1, IntOrString, Message, Quantity, Time};
+use crate::quantity::QuantityError;
 use crate::schema::INLINE;
 
 /// Decoder state over one input document.
@@ -25,11 +30,9 @@ pub(crate) struct Decoder<'a> {
     /// Current JSON path (`spec.containers[0]`) — maintained only when `track`.
     path: String,
     track: bool,
-    pub(crate) issues: Vec<StrictIssue>,
+    pub(crate) issues: Issues,
     /// Reusable bracket stack for [`skip_value`].
     stack: Vec<u8>,
-    /// Decoded map keys seen in the current map literal(s) (duplicate detection).
-    seen_keys: Vec<String>,
     key_buf: String,
 }
 
@@ -48,9 +51,8 @@ impl<'a> Decoder<'a> {
             pos: 0,
             path: String::new(),
             track,
-            issues: Vec::new(),
+            issues: Issues::default(),
             stack: Vec::new(),
-            seen_keys: Vec::new(),
             key_buf: String::new(),
         }
     }
@@ -103,17 +105,17 @@ impl<'a> Decoder<'a> {
         self.path.push_str(key);
     }
 
+    /// Records a finding at the current path (deduplicated, capped at 100).
     fn issue(&mut self, kind: StrictKind) {
-        self.issues.push(StrictIssue {
-            kind,
-            path: self.path.clone(),
-        });
+        self.issues.push(kind, &self.path);
     }
 
     /// Decodes `{...}` (at `{`) into `msg`, merging into existing field values.
     fn object(&mut self, msg: &mut dyn Message) -> Result<(), JsonError> {
         self.pos += 1;
         let mut seen = [0u64; 4];
+        // Unknown members kept by a preserve-unknown message (duplicate detection, lazily).
+        let mut preserved: Option<HashSet<String>> = None;
         self.ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -146,13 +148,25 @@ impl<'a> Decoder<'a> {
                 }
                 None => {
                     if let Some(unknown) = msg.unknown_mut() {
+                        // Upstream decodes preserved content as `map[string]interface{}`, so a
+                        // repeated unknown key is a duplicate and nested duplicates are found too.
+                        if self.track
+                            && !preserved
+                                .get_or_insert_with(HashSet::new)
+                                .insert(key.clone())
+                        {
+                            self.issues.push(StrictKind::Duplicate, &self.path);
+                        }
+                        let track = self.track.then_some(Track {
+                            path: &mut self.path,
+                            issues: &mut self.issues,
+                        });
                         let mut v = Vec::new();
-                        self.pos = canon::canonical_value(self.buf, self.pos, &mut v, 0).map_err(
-                            |offset| JsonError {
+                        self.pos = canon::canonical_value(self.buf, self.pos, &mut v, track)
+                            .map_err(|offset| JsonError {
                                 offset,
                                 what: "invalid value",
-                            },
-                        )?;
+                            })?;
                         unknown.set(key.clone(), v);
                         self.key_buf = key;
                     } else {
@@ -223,7 +237,7 @@ impl<'a> Decoder<'a> {
                 FieldMut::OptMsg(x) => x.set_none(),
                 // Custom unmarshalers called with `null`.
                 FieldMut::Time(t) => *t = Time::ZERO,
-                FieldMut::Qty(q) => *q = Quantity::default(),
+                FieldMut::Qty(q) => q.unmarshal_json_null(),
                 FieldMut::IntStr(x) => x.type_ = 0,
                 FieldMut::StrList(mut s) => s.set_nil(),
                 FieldMut::I32List(mut s) => s.set_nil(),
@@ -439,7 +453,8 @@ impl<'a> Decoder<'a> {
             return Err(self.err("cannot unmarshal non-object into map"));
         }
         self.pos += 1;
-        let base = self.seen_keys.len();
+        // Keys of this literal (`O(1)` duplicate checks; only allocated when tracking).
+        let mut seen: HashSet<String> = HashSet::new();
         self.ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -454,15 +469,11 @@ impl<'a> Decoder<'a> {
             self.string_into(&mut key)?;
             self.expect(b':', "expected ':' after object key")?;
             self.ws();
-            if self.track {
-                if self.seen_keys[base..].contains(&key) {
-                    let saved = self.path.len();
-                    self.push_path_member(&key);
-                    self.issue(StrictKind::Duplicate);
-                    self.path.truncate(saved);
-                } else {
-                    self.seen_keys.push(key.clone());
-                }
+            if self.track && !seen.insert(key.clone()) {
+                let saved = self.path.len();
+                self.push_path_member(&key);
+                self.issue(StrictKind::Duplicate);
+                self.path.truncate(saved);
             }
             entry(self, key)?;
             self.ws();
@@ -475,7 +486,6 @@ impl<'a> Decoder<'a> {
                 _ => return Err(self.err("expected ',' or '}' after object member")),
             }
         }
-        self.seen_keys.truncate(base);
         Ok(())
     }
 
@@ -567,7 +577,8 @@ impl<'a> Decoder<'a> {
         crate::time::parse_rfc3339(s.as_bytes()).ok_or_else(|| self.err("invalid RFC 3339 time"))
     }
 
-    /// `Quantity.UnmarshalJSON`: strips the quotes (no unescaping), trims spaces, parses.
+    /// `Quantity.UnmarshalJSON`: strips the quotes (no unescaping), trims Unicode white
+    /// space (`strings.TrimSpace`), then `ParseQuantity` + canonical `String()`.
     fn quantity(&mut self) -> Result<Quantity, JsonError> {
         let start = self.pos;
         self.skip()?;
@@ -575,13 +586,16 @@ impl<'a> Decoder<'a> {
         if raw.len() >= 2 && raw[0] == b'"' && raw[raw.len() - 1] == b'"' {
             raw = &raw[1..raw.len() - 1];
         }
-        let s = std::str::from_utf8(raw)
-            .map_err(|_| self.err("invalid quantity"))?
-            .trim();
-        if !Quantity::is_valid(s) {
-            return Err(self.err("quantities must match the regular expression"));
-        }
-        Ok(Quantity(s.to_owned()))
+        let err = |e: QuantityError| JsonError {
+            offset: start,
+            what: match e {
+                QuantityError::FormatWrong => "quantities must match the regular expression",
+                QuantityError::Numeric => "unable to parse numeric part of quantity",
+                QuantityError::Suffix => "unable to parse quantity's suffix",
+            },
+        };
+        let s = std::str::from_utf8(raw).map_err(|_| err(QuantityError::FormatWrong))?;
+        Quantity::parse(s.trim()).map_err(err)
     }
 
     fn int_or_string(&mut self, x: &mut IntOrString) -> Result<(), JsonError> {

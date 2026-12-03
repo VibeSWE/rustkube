@@ -3,6 +3,9 @@
 
 use std::io::Write as _;
 
+#[path = "common/kind.rs"]
+mod kind;
+
 use rk_apigen_spike::json::{self, FieldValidation};
 use rk_apigen_spike::{Object, Pod, PodList, envelope};
 
@@ -22,10 +25,7 @@ fn main() {
             .map(|(e, _)| e.kind == "PodList")
             .unwrap_or_else(|e| fail(e))
     } else {
-        {
-            const K: &[u8] = b"\"kind\":\"PodList\"";
-            data.windows(K.len()).any(|w| w == K)
-        }
+        kind::json_is_pod_list(&data)
     };
     let mut obj: Box<dyn Object> = if list {
         Box::<PodList>::default()
@@ -43,7 +43,6 @@ fn main() {
     }
     let mut out = Vec::with_capacity(data.len() * 2);
     json::encode_object(obj.as_ref(), &mut out).unwrap_or_else(|e| fail(e));
-    out.push(b'\n');
     envelope::encode(obj.as_ref(), &mut out);
     let _ = std::io::stdout().write_all(&out);
 }

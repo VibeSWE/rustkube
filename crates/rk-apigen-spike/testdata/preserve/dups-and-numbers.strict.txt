@@ -1,0 +1,3 @@
+duplicate field "x"
+duplicate field "name"
+duplicate field "replicas"

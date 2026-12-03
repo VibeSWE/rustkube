@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","metadata":{"name":"c","labels":{"k":"3"}},"spec":{"containers":[{"name":"z","resources":{}}]},"status":{}}

@@ -8,34 +8,61 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	sjson "sigs.k8s.io/json"
 )
 
-// genUnstructured writes X.out.json for every X.in.json in dir: the bytes kube-apiserver
-// emits for an object whose schema sets x-kubernetes-preserve-unknown-fields (custom
-// resources are decoded and re-encoded as unstructured map[string]interface{} content via
+// genUnstructured writes, for every X.in.json in dir, the bytes kube-apiserver produces for
+// an object whose schema sets x-kubernetes-preserve-unknown-fields (custom resources are
+// decoded and re-encoded as unstructured map[string]interface{} content via
 // UnstructuredJSONScheme: keys sorted, last duplicate wins, int64 kept, other numbers as
-// float64).
+// float64):
+//
+//	X.out.json    the encoded wire bytes (json.Encoder output, trailing '\n' included)
+//	X.strict.txt  fieldValidation=Strict findings, one per line (omitted when none): the
+//	              JSON serializer's strict path for unstructured objects is
+//	              sigs.k8s.io/json UnmarshalStrict into map[string]interface{}
+//	X.error.txt   the decode error when upstream rejects the document
 func genUnstructured(dir string) error {
 	ins, err := filepath.Glob(filepath.Join(dir, "*.in.json"))
 	if err != nil {
 		return err
 	}
 	for _, in := range ins {
+		base := strings.TrimSuffix(in, ".in.json")
+		for _, ext := range []string{".out.json", ".strict.txt", ".error.txt"} {
+			_ = os.Remove(base + ext)
+		}
 		data, err := os.ReadFile(in)
 		if err != nil {
 			return err
 		}
 		obj, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, nil)
 		if err != nil {
-			return fmt.Errorf("%s: %w", in, err)
+			if err := os.WriteFile(base+".error.txt", []byte(err.Error()+"\n"), 0o644); err != nil {
+				return err
+			}
+			continue
 		}
 		out, err := runtime.Encode(unstructured.UnstructuredJSONScheme, obj)
 		if err != nil {
 			return fmt.Errorf("%s: %w", in, err)
 		}
-		out = []byte(strings.TrimSuffix(string(out), "\n"))
-		if err := os.WriteFile(strings.TrimSuffix(in, ".in.json")+".out.json", out, 0o644); err != nil {
+		if err := os.WriteFile(base+".out.json", out, 0o644); err != nil {
 			return err
+		}
+		var m map[string]interface{}
+		strictErrs, err := sjson.UnmarshalStrict(data, &m)
+		if err != nil {
+			return fmt.Errorf("%s: strict decode: %w", in, err)
+		}
+		if len(strictErrs) > 0 {
+			lines := make([]string, len(strictErrs))
+			for i, e := range strictErrs {
+				lines[i] = e.Error()
+			}
+			if err := os.WriteFile(base+".strict.txt", []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+				return err
+			}
 		}
 	}
 	fmt.Printf("oracle: %d unstructured cases under %s\n", len(ins), dir)

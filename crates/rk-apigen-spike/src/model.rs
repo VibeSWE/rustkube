@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::generated::TypeMeta;
+use crate::quantity::{self, QuantityError};
 use crate::schema::Schema;
 
 /// A generated (or hand-written) Kubernetes struct.
@@ -353,52 +354,56 @@ impl Time {
     }
 }
 
-/// `resource.Quantity`, kept as its canonical string (the form every Go encoder emits).
-/// An empty string is the zero value and encodes as `"0"`.
+/// `resource.Quantity`, kept as its `String()` output (what both Go encoders emit), plus
+/// whether that string is the verbatim input upstream cached during `ParseQuantity`.
+/// The default value is the zero quantity and encodes as `"0"`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Quantity(pub String);
+pub struct Quantity {
+    repr: String,
+    cached: bool,
+}
 
 impl Quantity {
-    /// Canonical string (`"0"` for the zero value).
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        if self.0.is_empty() { "0" } else { &self.0 }
+    /// `resource.ParseQuantity(s)` (no whitespace trimming: that is `UnmarshalJSON`'s job).
+    pub fn parse(s: &str) -> Result<Self, QuantityError> {
+        Self::parse_bytes(s.as_bytes())
     }
 
-    /// `ParseQuantity` syntax check: `[+-]digits[.digits][suffix]` with a known suffix.
+    /// [`Quantity::parse`] over raw bytes (invalid UTF-8 is a format error, as upstream).
+    pub fn parse_bytes(s: &[u8]) -> Result<Self, QuantityError> {
+        let p = quantity::parse(s)?;
+        Ok(Self {
+            repr: p.repr,
+            cached: p.cached,
+        })
+    }
+
+    /// Canonical string (`Quantity.String()`; `"0"` for the zero value).
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        if self.repr.is_empty() {
+            "0"
+        } else {
+            &self.repr
+        }
+    }
+
+    /// True for the zero quantity.
+    pub fn is_zero(&self) -> bool {
+        self.as_str() == "0"
+    }
+
+    /// `ParseQuantity` acceptance check.
     pub fn is_valid(s: &str) -> bool {
-        let b = s.as_bytes();
-        let mut i = 0;
-        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-            i += 1;
-        }
-        let d0 = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        let mut digits = i - d0;
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            let f0 = i;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            digits += i - f0;
-        }
-        if digits == 0 {
-            return false;
-        }
-        match &b[i..] {
-            b"" | b"n" | b"u" | b"m" | b"k" | b"M" | b"G" | b"T" | b"P" | b"E" => true,
-            b"Ki" | b"Mi" | b"Gi" | b"Ti" | b"Pi" | b"Ei" => true,
-            [b'e' | b'E', rest @ ..] => {
-                let rest = match rest {
-                    [b'+' | b'-', r @ ..] => r,
-                    r => r,
-                };
-                !rest.is_empty() && rest.iter().all(u8::is_ascii_digit)
-            }
-            _ => false,
+        Self::parse(s).is_ok()
+    }
+
+    /// `Quantity.UnmarshalJSON(null)` on a non-pointer field: upstream zeroes the amount but
+    /// keeps the cached string, so a previously parsed canonical input survives (`"1m"` then
+    /// `null` stays `"1m"`) while a re-canonicalised one (`"0.5"` then `null`) becomes `"0"`.
+    pub fn unmarshal_json_null(&mut self) {
+        if !self.cached {
+            *self = Self::default();
         }
     }
 }
@@ -442,20 +447,53 @@ pub struct FieldsV1 {
 }
 
 /// Unknown JSON members kept for `x-kubernetes-preserve-unknown-fields` messages:
-/// `(key, compact canonical JSON value)` in last-wins insertion order.
+/// `key -> compact canonical JSON value`, sorted by key (the order upstream re-emits them).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnknownFields {
     /// Members.
-    pub members: Vec<(String, Vec<u8>)>,
+    pub members: BTreeMap<String, Vec<u8>>,
 }
 
 impl UnknownFields {
-    /// Inserts or replaces (JSON objects decode last-wins, like a Go map).
+    /// Inserts or replaces (JSON objects decode last-wins, like a Go map). `O(log n)`.
     pub fn set(&mut self, key: String, value: Vec<u8>) {
-        if let Some(slot) = self.members.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value;
-        } else {
-            self.members.push((key, value));
+        self.members.insert(key, value);
+    }
+}
+
+/// Resets `msg` to its zero value in place (gogo `Reset()`: `*m = T{}`), including inline
+/// `TypeMeta`, nested structs and preserved unknown members. Recursion follows embedded
+/// structs only, so its depth is bounded by the (acyclic) schema.
+pub fn reset(msg: &mut dyn Message) {
+    for i in 0..msg.schema().fields.len() {
+        match msg.field_mut(i) {
+            FieldMut::Str(s) => s.clear(),
+            FieldMut::OptStr(x) => *x = None,
+            FieldMut::Bool(b) => *b = false,
+            FieldMut::OptBool(x) => *x = None,
+            FieldMut::I32(v) => *v = 0,
+            FieldMut::OptI32(x) => *x = None,
+            FieldMut::I64(v) => *v = 0,
+            FieldMut::OptI64(x) => *x = None,
+            FieldMut::Time(t) => *t = Time::ZERO,
+            FieldMut::OptTime(x) => *x = None,
+            FieldMut::Qty(q) => *q = Quantity::default(),
+            FieldMut::OptQty(x) => *x = None,
+            FieldMut::IntStr(x) => *x = IntOrString::default(),
+            FieldMut::OptIntStr(x) => *x = None,
+            FieldMut::OptFields(x) => *x = None,
+            FieldMut::Msg(m) => reset(m),
+            FieldMut::OptMsg(m) => m.set_none(),
+            FieldMut::StrList(mut s) => s.set_nil(),
+            FieldMut::I32List(mut s) => s.set_nil(),
+            FieldMut::I64List(mut s) => s.set_nil(),
+            FieldMut::MsgList(l) => l.set_nil(),
+            FieldMut::StrMap(mut s) => s.set_nil(),
+            FieldMut::QtyMap(mut s) => s.set_nil(),
+            FieldMut::Absent => {}
         }
+    }
+    if let Some(u) = msg.unknown_mut() {
+        u.members.clear();
     }
 }

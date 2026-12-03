@@ -1,0 +1,7 @@
+duplicate field "x.a"
+duplicate field "x.b[0].c"
+duplicate field "x.b[1].d.e"
+duplicate field "x"
+duplicate field "name"
+duplicate field "y"
+duplicate field "kind"

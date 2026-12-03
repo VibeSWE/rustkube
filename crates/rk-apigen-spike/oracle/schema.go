@@ -104,8 +104,23 @@ func collect() []*gmsg {
 	return msgs
 }
 
-// checkMessage rejects duplicate proto tags and duplicate (flattened) JSON names.
+// Limits baked into the Rust tables (see src/schema.rs and src/json/de.rs):
+//   - TAG_LUT / PROTO_ORDER store field indexes as u8 with 255 as the "unknown tag"
+//     sentinel, and MessageDesc.n_fields is a u8, so a message has at most 255 fields;
+//   - the decoder's per-object duplicate bitset has one slot per flattened JSON name and
+//     its lookup path (`Loc.path: [u8; 4]`) holds at most 4 field indexes, i.e. a leaf
+//     may sit under at most 3 inline structs.
+const (
+	maxFields      = 255
+	maxInlineDepth = 4
+)
+
+// checkMessage rejects duplicate proto tags and duplicate (flattened) JSON names, and
+// enforces the table limits above.
 func checkMessage(m *gmsg, index map[reflect.Type]*gmsg) {
+	if len(m.fields) > maxFields {
+		panic(fmt.Sprintf("%s: %d fields; the u8 field index tables hold at most %d (255 is the TAG_LUT sentinel)", m.name, len(m.fields), maxFields))
+	}
 	tags := map[int]string{}
 	for _, f := range m.fields {
 		if f.tag == 0 {
@@ -117,12 +132,16 @@ func checkMessage(m *gmsg, index map[reflect.Type]*gmsg) {
 		tags[f.tag] = f.goName
 	}
 	seen := map[string]bool{}
-	var walk func(g *gmsg)
-	walk = func(g *gmsg) {
+	// depth = number of field indexes on the lookup path to a leaf (inline hops + the leaf).
+	var walk func(g *gmsg, depth int)
+	walk = func(g *gmsg, depth int) {
 		for _, f := range g.fields {
 			if f.inline {
-				walk(index[f.elem])
+				walk(index[f.elem], depth+1)
 				continue
+			}
+			if depth > maxInlineDepth {
+				panic(fmt.Sprintf("%s: JSON field %q is nested %d levels deep through inline structs (max %d)", m.name, f.json, depth, maxInlineDepth))
 			}
 			if seen[f.json] {
 				panic(fmt.Sprintf("%s: duplicate JSON name %q after inlining", m.name, f.json))
@@ -130,9 +149,9 @@ func checkMessage(m *gmsg, index map[reflect.Type]*gmsg) {
 			seen[f.json] = true
 		}
 	}
-	walk(m)
-	if len(seen) > 256 {
-		panic(m.name + ": more than 256 flattened JSON fields")
+	walk(m, 1)
+	if len(seen) > maxFields {
+		panic(fmt.Sprintf("%s: %d flattened JSON fields; at most %d fit the u8 slot/index tables", m.name, len(seen), maxFields))
 	}
 }
 

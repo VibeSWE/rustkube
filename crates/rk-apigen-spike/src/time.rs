@@ -78,57 +78,87 @@ pub fn format_rfc3339(t: &Time, out: &mut Vec<u8>) {
     out.push(b'Z');
 }
 
-fn num(s: &[u8], lo: u32, hi: u32) -> Option<u32> {
+/// Consumes exactly `n` ASCII digits.
+fn digits(s: &mut &[u8], n: usize) -> Option<u32> {
+    let (d, rest) = (s.get(..n)?, s.get(n..)?);
     let mut v = 0u32;
-    for &c in s {
+    for &c in d {
         if !c.is_ascii_digit() {
             return None;
         }
         v = v * 10 + (c - b'0') as u32;
     }
-    (lo..=hi).contains(&v).then_some(v)
+    *s = rest;
+    Some(v)
 }
 
-/// `time.Parse(time.RFC3339, s)` (Go's fast path: `YYYY-MM-DDTHH:MM:SS[.frac](Z|±hh:mm)`,
-/// fractional digits beyond 9 truncated).
+/// Go `getnum(s, false)`: one or two digits.
+fn one_or_two_digits(s: &mut &[u8]) -> Option<u32> {
+    let n = match s {
+        [a, b, ..] if a.is_ascii_digit() && b.is_ascii_digit() => 2,
+        [a, ..] if a.is_ascii_digit() => 1,
+        _ => return None,
+    };
+    digits(s, n)
+}
+
+fn literal(s: &mut &[u8], c: u8) -> Option<()> {
+    let (&first, rest) = s.split_first()?;
+    (first == c).then(|| *s = rest)
+}
+
+/// `time.Parse(time.RFC3339, s)`.
+///
+/// Go tries the strict `parseRFC3339` fast path first and falls back to the generic layout
+/// parser, so the accepted language is the generic one for layout
+/// `2006-01-02T15:04:05Z07:00`:
+///
+/// * 4-digit year, 2-digit month (1-12) and day (valid for the month), `T`;
+/// * a **1- or 2-digit** hour (0-23), 2-digit minute and second (0-59);
+/// * an optional fraction introduced by `.` **or `,`** with at least one digit (digits after
+///   the 9th are truncated);
+/// * `Z`, or `±hh:mm` with offset hour 0-24 and minute 0-60 (Go's range test uses `>`).
 pub fn parse_rfc3339(s: &[u8]) -> Option<Time> {
-    if s.len() < 20
-        || s[4] != b'-'
-        || s[7] != b'-'
-        || s[10] != b'T'
-        || s[13] != b':'
-        || s[16] != b':'
-    {
+    let mut p = s;
+    let year = digits(&mut p, 4)? as i64;
+    literal(&mut p, b'-')?;
+    let month = digits(&mut p, 2)?;
+    literal(&mut p, b'-')?;
+    let day = digits(&mut p, 2)?;
+    literal(&mut p, b'T')?;
+    let hour = one_or_two_digits(&mut p)? as i64;
+    literal(&mut p, b':')?;
+    let min = digits(&mut p, 2)? as i64;
+    literal(&mut p, b':')?;
+    let sec = digits(&mut p, 2)? as i64;
+    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
         return None;
     }
-    let year = num(&s[0..4], 0, 9999)? as i64;
-    let month = num(&s[5..7], 1, 12)?;
-    let day = num(&s[8..10], 1, days_in(month, year))?;
-    let hour = num(&s[11..13], 0, 23)? as i64;
-    let min = num(&s[14..16], 0, 59)? as i64;
-    let sec = num(&s[17..19], 0, 59)? as i64;
-    let mut rest = &s[19..];
+    if day < 1 || day > days_in(month, year) {
+        return None;
+    }
     let mut nanos = 0i32;
-    if rest.len() >= 2 && rest[0] == b'.' && rest[1].is_ascii_digit() {
-        let mut n = 1;
-        while n < rest.len() && rest[n].is_ascii_digit() {
-            n += 1;
-        }
-        let digits = &rest[1..n];
+    if p.len() >= 2 && (p[0] == b'.' || p[0] == b',') && p[1].is_ascii_digit() {
+        let n = 1 + p[1..].iter().take_while(|c| c.is_ascii_digit()).count();
         let mut scale = 100_000_000i32;
-        for &c in digits.iter().take(9) {
+        for &c in p[1..n].iter().take(9) {
             nanos += (c - b'0') as i32 * scale;
             scale /= 10;
         }
-        rest = &rest[n..];
+        p = &p[n..];
     }
     let mut secs = days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec;
-    if rest != b"Z" {
-        if rest.len() != 6 || rest[3] != b':' || !(rest[0] == b'+' || rest[0] == b'-') {
+    if p != b"Z" {
+        let [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] = *p else {
+            return None;
+        };
+        let oh = digits(&mut &[h1, h2][..], 2)? as i64;
+        let om = digits(&mut &[m1, m2][..], 2)? as i64;
+        if oh > 24 || om > 60 {
             return None;
         }
-        let off = (num(&rest[1..3], 0, 23)? as i64 * 60 + num(&rest[4..6], 0, 59)? as i64) * 60;
-        secs -= if rest[0] == b'-' { -off } else { off };
+        let off = (oh * 60 + om) * 60;
+        secs -= if sign == b'-' { -off } else { off };
     }
     Some(Time { secs, nanos })
 }
@@ -141,6 +171,50 @@ mod tests {
         let mut v = Vec::new();
         format_rfc3339(&t, &mut v);
         String::from_utf8(v).unwrap()
+    }
+
+    /// Regression (finding 9): Go's `time.Parse` accepts `,` as the fractional separator
+    /// (and, via its generic fallback, 1-digit hours and offsets up to `24:00` / `xx:60`).
+    /// Expected instants were printed by Go 1.27 `time.Parse(time.RFC3339, s)`.
+    #[test]
+    fn go_parse_fallback_grammar() {
+        let t = |s: &str| parse_rfc3339(s.as_bytes());
+        let jan1 = 1_704_067_200;
+        assert_eq!(
+            t("2024-01-01T00:00:00,5Z"),
+            Some(Time {
+                secs: jan1,
+                nanos: 500_000_000
+            })
+        );
+        assert_eq!(
+            t("2024-01-01T00:00:00,123456789123+01:00"),
+            Some(Time {
+                secs: jan1 - 3600,
+                nanos: 123_456_789
+            })
+        );
+        assert_eq!(
+            t("2024-01-01T1:00:00Z"),
+            Some(Time {
+                secs: jan1 + 3600,
+                nanos: 0
+            })
+        );
+        assert_eq!(
+            t("2024-01-01T00:00:00+24:00"),
+            Some(Time {
+                secs: jan1 - 86_400,
+                nanos: 0
+            })
+        );
+        assert_eq!(
+            t("2024-01-01T00:00:00+01:60"),
+            Some(Time {
+                secs: jan1 - 7200,
+                nanos: 0
+            })
+        );
     }
 
     #[test]
@@ -172,6 +246,14 @@ mod tests {
         );
         assert_eq!(parse_rfc3339(b"2023-02-29T00:00:00Z"), None);
         assert_eq!(parse_rfc3339(b"2024-01-01T00:00:00"), None);
+        assert_eq!(parse_rfc3339(b"2024-01-01T00:00:00.Z"), None);
+        assert_eq!(parse_rfc3339(b"2024-01-01T00:00:00,Z"), None);
+        assert_eq!(parse_rfc3339(b"2024-01-01T00:00:00.5,5Z"), None);
+        assert_eq!(parse_rfc3339(b"2024-01-01T00:00:00+0100"), None);
+        assert_eq!(parse_rfc3339(b"2024-01-01T00:00:00+25:00"), None);
+        assert_eq!(parse_rfc3339(b"2024-01-01T24:00:00Z"), None);
+        assert_eq!(parse_rfc3339(b"2024-01-01t00:00:00Z"), None);
+        assert_eq!(parse_rfc3339(b"2024-01-01T00:00:00z"), None);
         for secs in [
             -62_135_596_800i64,
             -86_401,
