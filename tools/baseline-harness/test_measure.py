@@ -1506,6 +1506,512 @@ go_memstats_alloc_bytes_total 10000
             self.assertEqual(bpf_res["map_count"], 1)
             self.assertIsNone(bpf_res["maps"][0]["bytes_memlock"])
             self.assertEqual(bpf_res["maps"][0]["estimated_bytes"], 0)
+            self.assertFalse(bpf_res["memlock_complete"])
+            self.assertEqual(bpf_res["memlock_missing_maps"], 1)
+
+
+class TestAstra62PolishFixes(unittest.TestCase):
+    """Regression tests for all 8 Astra 6.2 re-verification polish findings."""
+
+    def _make_valid_rk_report(
+        self,
+        hostname: str = "rk-node-1",
+        ebpf_bytes: int = 512 * measure.KIB,
+    ) -> dict:
+        return TestReviewRegressionFixes()._make_valid_rk_report(
+            hostname=hostname, ebpf_bytes=ebpf_bytes
+        )
+
+    def test_1_ha_merge_propagates_missing_wakeups_and_sched_yield(self) -> None:
+        # Node 2 lacks wakeups and sched_yield -> merged report MUST mark both hard gates SKIP
+        # and fail `--merge --fail-on-budget` unless `--allow-skips` is passed.
+        n1 = self._make_valid_rk_report("ha-node-1")
+        n2 = self._make_valid_rk_report("ha-node-2")
+        n3 = self._make_valid_rk_report("ha-node-3")
+        n2["summary"]["cpu_and_scheduling"]["wakeups_per_sec"] = None
+        n2["summary"]["cpu_and_scheduling"]["wakeups_source"] = None
+        n2["summary"]["cpu_and_scheduling"]["sched_yield_count"] = None
+        n2["summary"]["cpu_and_scheduling"]["sched_yield_rate_per_sec"] = None
+        n2["summary"]["cpu_and_scheduling"]["sched_yield_source"] = None
+        n2["summary"]["cpu_and_scheduling"]["sched_yield_reason"] = "nr_yield unavailable"
+
+        merged = measure.merge_node_reports([n1, n2, n3], allow_skips=False)
+        cpu = merged["summary"]["cpu_and_scheduling"]
+        self.assertFalse(cpu["wakeups_all_nodes_measured"])
+        self.assertEqual(cpu["wakeups_missing_nodes"], ["ha-node-2"])
+        self.assertFalse(cpu["sched_yield_all_nodes_measured"])
+        self.assertEqual(cpu["sched_yield_missing_nodes"], ["ha-node-2"])
+
+        bc = merged["budget_checks"]
+        self.assertFalse(bc["passed"])
+        self.assertGreaterEqual(bc["skipped_hard_gates"], 2)
+        wk_chk = [c for c in bc["checks"] if c["id"] == "adr024_idle_wakeups_rate"][0]
+        sy_chk = [c for c in bc["checks"] if c["id"] == "adr024_sched_yield_zero"][0]
+        self.assertEqual(wk_chk["status"], "SKIP")
+        self.assertIn("ha-node-2", wk_chk["detail"])
+        self.assertEqual(sy_chk["status"], "SKIP")
+        self.assertIn("ha-node-2", sy_chk["detail"])
+
+        # CLI `--merge --fail-on-budget` exits 2 without `--allow-skips`, exits 0 with `--allow-skips`
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            paths = []
+            for idx, doc in enumerate((n1, n2, n3), start=1):
+                p = root / f"node-{idx}.json"
+                p.write_text(json.dumps(doc), encoding="utf-8")
+                paths.append(str(p))
+            out_strict = root / "merged-strict.json"
+            rc_strict = measure.main(["--merge", *paths, "--fail-on-budget", "-o", str(out_strict)])
+            self.assertEqual(rc_strict, 2)
+            out_allow = root / "merged-allow.json"
+            rc_allow = measure.main(
+                ["--merge", *paths, "--fail-on-budget", "--allow-skips", "-o", str(out_allow)]
+            )
+            self.assertEqual(rc_allow, 0)
+
+        # Positive sched_yield on another node must STILL FAIL even when node-2 is missing
+        n1_fail = self._make_valid_rk_report("ha-node-1")
+        n1_fail["summary"]["cpu_and_scheduling"]["sched_yield_count"] = 4
+        merged_fail = measure.merge_node_reports([n1_fail, n2, n3], allow_skips=True)
+        sy_fail = [c for c in merged_fail["budget_checks"]["checks"] if c["id"] == "adr024_sched_yield_zero"][0]
+        self.assertEqual(sy_fail["status"], "FAIL")
+        self.assertFalse(merged_fail["budget_checks"]["passed"])
+
+    def test_2_legacy_reports_checked_via_process_memory_source_and_affirmative_wakeups_source(self) -> None:
+        # 2a) Legacy report missing pss_approximate/smaps_rollup_processes in summary,
+        #     but with a stored core process using status_fallback -> MUST FAIL ADR-019!
+        legacy_fallback = self._make_valid_rk_report("legacy-1")
+        for key in ("pss_approximate", "pss_approximate_processes", "pss_missing_processes", "smaps_rollup_processes"):
+            legacy_fallback["summary"]["memory_process"].pop(key, None)
+        legacy_fallback["processes"] = [
+            {
+                "pid": 100,
+                "ppid": 1,
+                "comm": "rustkube",
+                "role": "control_plane",
+                "memory_source": "status_fallback",
+                "memory": {"pss_bytes": 22 * measure.MIB, "rss_bytes": 24 * measure.MIB},
+            },
+            {
+                "pid": 101,
+                "ppid": 1,
+                "comm": "rustkube-rt",
+                "role": "runtime_daemon",
+                "memory_source": "smaps_rollup",
+                "memory": {"pss_bytes": 2 * measure.MIB, "rss_bytes": 2 * measure.MIB},
+            },
+        ]
+        bc_fb = measure.evaluate_budgets(legacy_fallback, allow_skips=True)
+        self.assertFalse(bc_fb["passed"])
+        pss_chk = [c for c in bc_fb["checks"] if c["id"] == "adr019_plumbing_pss_hard_ceiling"][0]
+        self.assertEqual(pss_chk["status"], "FAIL")
+
+        # 2b) Legacy report missing summary PSS provenance AND no stored processes -> MUST FAIL!
+        legacy_empty_procs = self._make_valid_rk_report("legacy-2")
+        for key in ("pss_approximate", "pss_approximate_processes", "pss_missing_processes", "smaps_rollup_processes"):
+            legacy_empty_procs["summary"]["memory_process"].pop(key, None)
+        legacy_empty_procs["processes"] = []
+        bc_unk = measure.evaluate_budgets(legacy_empty_procs, allow_skips=True)
+        pss_unk = [c for c in bc_unk["checks"] if c["id"] == "adr019_plumbing_pss_hard_ceiling"][0]
+        self.assertEqual(pss_unk["status"], "FAIL")
+
+        # 2c) Legacy report missing summary PSS provenance, but all core stored processes have smaps_rollup -> PASS!
+        legacy_valid = self._make_valid_rk_report("legacy-3")
+        for key in ("pss_approximate", "pss_approximate_processes", "pss_missing_processes", "smaps_rollup_processes"):
+            legacy_valid["summary"]["memory_process"].pop(key, None)
+        legacy_valid["processes"] = [
+            {
+                "pid": 100,
+                "ppid": 1,
+                "comm": "rustkube",
+                "role": "control_plane",
+                "memory_source": "smaps_rollup",
+                "memory": {"pss_bytes": 22 * measure.MIB, "rss_bytes": 24 * measure.MIB},
+            },
+        ]
+        bc_ok = measure.evaluate_budgets(legacy_valid, allow_skips=False)
+        pss_ok = [c for c in bc_ok["checks"] if c["id"] == "adr019_plumbing_pss_hard_ceiling"][0]
+        self.assertEqual(pss_ok["status"], "PASS")
+
+        # 2d) Legacy report with wakeups_per_sec present but wakeups_source absent/None -> MUST SKIP (never PASS)!
+        legacy_wk = self._make_valid_rk_report("legacy-4")
+        legacy_wk["summary"]["cpu_and_scheduling"].pop("wakeups_source", None)
+        legacy_wk["summary"]["cpu_and_scheduling"]["wakeups_per_sec"] = 1.2
+        bc_wk = measure.evaluate_budgets(legacy_wk, allow_skips=False)
+        self.assertFalse(bc_wk["passed"])
+        wk_chk = [c for c in bc_wk["checks"] if c["id"] == "adr024_idle_wakeups_rate"][0]
+        self.assertEqual(wk_chk["status"], "SKIP")
+
+    def test_3_partial_cgroup_coverage_fails_adr024(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cg_root = pathlib.Path(tmp) / "cg"
+            cg_root.mkdir()
+            # Sibling A: readable with all 6 required fields
+            _write_fake_cgroup(
+                cg_root, "/system.slice/rustkube.service",
+                current=22 * measure.MIB, anon=15 * measure.MIB, file_b=6 * measure.MIB,
+                shmem=0, slab_unreclaimable=512 * measure.KIB, sock=64 * measure.KIB,
+                pagetables=128 * measure.KIB,
+            )
+            # Case A: Sibling B has unreadable/missing memory.stat -> cgroup_coverage_complete=False -> FAIL
+            cg_sum, _ = measure.read_cgroup_v2_metrics(
+                ["/system.slice/rustkube.service", "/system.slice/rustkube-rt.service"],
+                cgroup_root=str(cg_root),
+            )
+            self.assertTrue(cg_sum["available"])
+            self.assertFalse(cg_sum["cgroup_coverage_complete"])
+            self.assertEqual(cg_sum["incomplete_cgroups"], ["/system.slice/rustkube-rt.service"])
+
+            rep = self._make_valid_rk_report()
+            rep["summary"]["memory_cgroup_v2"] = cg_sum
+            bc = measure.evaluate_budgets(rep, allow_skips=True)
+            self.assertFalse(bc["passed"])
+            cg_chk = [c for c in bc["checks"] if c["id"] == "adr024_cgroup_v2_coverage"][0]
+            self.assertEqual(cg_chk["status"], "FAIL")
+            self.assertIn("rustkube-rt.service", cg_chk["detail"])
+
+            # Case B: Sibling B has readable memory.stat but is missing pagetables -> MUST NOT silently sum only Sibling A!
+            sib_b = cg_root / "system.slice" / "rustkube-rt.service"
+            sib_b.mkdir(parents=True, exist_ok=True)
+            (sib_b / "memory.current").write_text(f"{4 * measure.MIB}\n", encoding="utf-8")
+            (sib_b / "memory.stat").write_text(
+                f"anon {2 * measure.MIB}\n"
+                f"file {1 * measure.MIB}\n"
+                "shmem 0\n"
+                f"slab_unreclaimable {128 * measure.KIB}\n"
+                f"sock {16 * measure.KIB}\n",
+                encoding="utf-8",
+            )
+            cg_sum_b, _ = measure.read_cgroup_v2_metrics(
+                ["/system.slice/rustkube.service", "/system.slice/rustkube-rt.service"],
+                cgroup_root=str(cg_root),
+            )
+            self.assertFalse(cg_sum_b["cgroup_coverage_complete"])
+            self.assertEqual(cg_sum_b["incomplete_cgroups"], ["/system.slice/rustkube-rt.service"])
+            rep["summary"]["memory_cgroup_v2"] = cg_sum_b
+            bc_b = measure.evaluate_budgets(rep, allow_skips=True)
+            cg_chk_b = [c for c in bc_b["checks"] if c["id"] == "adr024_cgroup_v2_coverage"][0]
+            self.assertEqual(cg_chk_b["status"], "FAIL")
+
+            # Case C: Descendant under a complete ancestor is deduplicated away -> PASS
+            cg_sum_c, _ = measure.read_cgroup_v2_metrics(
+                ["/system.slice/rustkube.service", "/system.slice/rustkube.service/unreadable-child"],
+                cgroup_root=str(cg_root),
+            )
+            self.assertTrue(cg_sum_c["cgroup_coverage_complete"])
+            self.assertEqual(cg_sum_c["incomplete_cgroups"], [])
+
+    def test_4_partial_ebpf_memlock_accounting_never_passes_2mib_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # 4 KiB exact memlock map + 4 MiB estimated-only map (missing bytes_memlock)
+            mixed_bpf = root / "mixed-bpftool"
+            mixed_bpf.write_text(
+                "#!/bin/sh\n"
+                'echo \'[{"id":1,"type":"hash","name":"small_map","bytes_key":4,"bytes_value":4,"max_entries":64,"bytes_memlock":4096},'
+                '{"id":2,"type":"hash","name":"big_est_only","bytes_key":64,"bytes_value":64,"max_entries":32768}]\'\n',
+                encoding="utf-8",
+            )
+            os.chmod(mixed_bpf, 0o755)
+            res = measure.probe_bpftool(str(mixed_bpf))
+            self.assertTrue(res["available"])
+            self.assertFalse(res["memlock_complete"])
+            self.assertEqual(res["memlock_missing_maps"], 1)
+            self.assertEqual(res["exact_memlock_bytes"], 4096)
+            self.assertEqual(res["total_memlock_bytes"], 4096 + 4 * measure.MIB)
+
+            rep = self._make_valid_rk_report()
+            rep["summary"]["ebpf_networking"] = res
+            bc = measure.evaluate_budgets(rep, allow_skips=True)
+            self.assertFalse(bc["passed"])
+            eb_chk = [c for c in bc["checks"] if c["id"] == "adr024_ebpf_kernel_net_ram"][0]
+            self.assertEqual(eb_chk["status"], "FAIL")
+
+            # Even if estimated bytes are small (<= 2 MiB), missing bytes_memlock MUST SKIP (never PASS)
+            small_incomplete_bpf = root / "small-incomplete-bpftool"
+            small_incomplete_bpf.write_text(
+                "#!/bin/sh\n"
+                'echo \'[{"id":1,"type":"hash","name":"small_map","bytes_key":4,"bytes_value":4,"max_entries":64,"bytes_memlock":4096},'
+                '{"id":2,"type":"hash","name":"unknown_size_map","bytes_key":4,"bytes_value":4,"max_entries":16}]\'\n',
+                encoding="utf-8",
+            )
+            os.chmod(small_incomplete_bpf, 0o755)
+            res_small = measure.probe_bpftool(str(small_incomplete_bpf))
+            self.assertFalse(res_small["memlock_complete"])
+            rep["summary"]["ebpf_networking"] = res_small
+            bc_small = measure.evaluate_budgets(rep, allow_skips=False)
+            self.assertFalse(bc_small["passed"])
+            eb_small_chk = [c for c in bc_small["checks"] if c["id"] == "adr024_ebpf_kernel_net_ram"][0]
+            self.assertEqual(eb_small_chk["status"], "SKIP")
+
+    def test_5_shim_denominator_excludes_remote_node_pod_gauges(self) -> None:
+        # Multi-node metrics returning remote pods MUST ONLY accept the local node's gauge
+        multi_node_prom = """
+kubelet_running_pods{node="node-1"} 26
+kubelet_running_pods{node="node-2"} 30
+kubelet_running_pods{node="node-3"} 22
+"""
+        parsed_multi = measure.parse_prometheus_text(multi_node_prom, source="http://127.0.0.1:9090/metrics")
+        rm_local = measure.extract_raw_metrics(parsed_multi, local_node_names=["node-1"])
+        self.assertEqual(rm_local["running_pods_metric"], 26)
+        self.assertIsNone(rm_local["running_pods_metric_rejected_reason"])
+
+        # Non-matching local node -> reject completely (never sum 78!)
+        rm_nomatch = measure.extract_raw_metrics(parsed_multi, local_node_names=["node-9"])
+        self.assertIsNone(rm_nomatch["running_pods_metric"])
+        self.assertEqual(rm_nomatch["running_pods_metric_rejected_reason"], "remote_node_label_mismatch")
+
+        # Ambiguous multi-node without explicit local_node_names -> reject (never sum 78!)
+        rm_ambig = measure.extract_raw_metrics(parsed_multi)
+        self.assertIsNone(rm_ambig["running_pods_metric"])
+        self.assertEqual(rm_ambig["running_pods_metric_rejected_reason"], "multi_node_ambiguous")
+
+        # Unlabeled gauges from a local endpoint + a remote endpoint -> accept ONLY local endpoint
+        p_local = measure.parse_prometheus_text("kubelet_running_pods 18\n", source="http://127.0.0.1:10250/metrics")
+        p_remote = measure.parse_prometheus_text("kubelet_running_pods 55\n", source="http://10.0.0.9:10250/metrics")
+        combined = {"kubelet_running_pods": p_local["kubelet_running_pods"] + p_remote["kubelet_running_pods"]}
+        rm_comb = measure.extract_raw_metrics(combined, local_node_names=["node-1"])
+        self.assertEqual(rm_comb["running_pods_metric"], 18)
+
+        # Remote-only unlabeled endpoint -> rejected
+        rm_rem_only = measure.extract_raw_metrics(p_remote, local_node_names=["node-1"])
+        self.assertIsNone(rm_rem_only["running_pods_metric"])
+        self.assertEqual(rm_rem_only["running_pods_metric_rejected_reason"], "remote_metrics_endpoint")
+
+        # When node-scoped kubectl confirmed local pods, prefer it over a different metrics pod count
+        mem_k3s = {
+            "by_role": {
+                "pod_shim": {"count": 20, "pss_bytes": 20 * 18 * measure.MIB, "rss_bytes": 20 * 19 * measure.MIB, "private_dirty_bytes": 0},
+                "runtime_daemon": {"count": 1, "pss_bytes": 130 * measure.MIB, "rss_bytes": 135 * measure.MIB},
+            }
+        }
+        sh = measure.compute_shim_accounting("k3s", mem_k3s, None, 20, 78, kubectl_node_scoped=True)
+        self.assertEqual(sh["pod_count"], 20)
+        self.assertEqual(sh["pod_count_source"], "kubectl_node_scoped")
+
+    def test_6_sanitize_url_redacts_query_credentials(self) -> None:
+        raw = (
+            "https://alice:hunter2@127.0.0.1:6443/healthz?"
+            "access_token=tok_a&token=tok_b&key=k_c&secret=s_d&password=p_e&"
+            "apikey=ak_f&api_key=ak_g&auth=au_h&sig=sig_i&signature=sig_j&"
+            "API_KEY=upper_k&verbose=1&timeout=5s"
+        )
+        clean = measure.sanitize_url(raw)
+        assert clean is not None
+        for secret in (
+            "alice", "hunter2", "tok_a", "tok_b", "k_c", "s_d", "p_e",
+            "ak_f", "ak_g", "au_h", "sig_i", "sig_j", "upper_k",
+        ):
+            self.assertNotIn(secret, clean)
+        self.assertIn("access_token=REDACTED", clean)
+        self.assertIn("token=REDACTED", clean)
+        self.assertIn("key=REDACTED", clean)
+        self.assertIn("secret=REDACTED", clean)
+        self.assertIn("password=REDACTED", clean)
+        self.assertIn("apikey=REDACTED", clean)
+        self.assertIn("api_key=REDACTED", clean)
+        self.assertIn("auth=REDACTED", clean)
+        self.assertIn("sig=REDACTED", clean)
+        self.assertIn("signature=REDACTED", clean)
+        self.assertIn("API_KEY=REDACTED", clean)
+        self.assertIn("verbose=1", clean)
+        self.assertIn("timeout=5s", clean)
+
+        # Error text redaction also strips query secrets
+        err_clean = measure.sanitize_error_text(f"HTTP Error 401 for {raw}", raw_url=raw)
+        self.assertNotIn("tok_a", err_clean)
+        self.assertNotIn("hunter2", err_clean)
+        self.assertIn("token=REDACTED", err_clean)
+
+        # End-to-end synthetic probe & metrics scrape never serialize query credentials
+        syn = measure.run_synthetic_probe(
+            "http://127.0.0.1:1/healthz?token=probe_secret_999&api_key=key_888&verbose=1",
+            count=1,
+            timeout=0.2,
+        )
+        self.assertNotIn("probe_secret_999", syn["url"] or "")
+        self.assertNotIn("key_888", syn["url"] or "")
+        self.assertIn("token=REDACTED", syn["url"] or "")
+        self.assertIn("api_key=REDACTED", syn["url"] or "")
+        self.assertIn("verbose=1", syn["url"] or "")
+
+    def test_7_continuous_perf_sampling_coverage_and_incomplete_skip(self) -> None:
+        # 7a) Incomplete continuous perf sampling (e.g. perf fails on 1 of 2 intervals) MUST record
+        #     coverage_fraction < 1.0, coverage_complete=False, and mark adr024_sched_yield_zero SKIP!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            proc_rk = root / "proc_rk"
+            cg_rk = root / "cg_rk"
+            proc_rk.mkdir()
+            cg_rk.mkdir()
+            _write_fake_proc_entry(
+                proc_rk, 400, "rustkube", ["/usr/bin/rustkube", "server"],
+                pss_kib=20_000, pss_anon_kib=14_000, pss_file_kib=6_000,
+                rss_kib=21_000, priv_dirty_kib=13_500, cgroup_rel="/system.slice/rustkube.service",
+                nr_yield=None, nr_wakeups=0,
+            )
+            _write_fake_cgroup(
+                cg_rk, "/system.slice/rustkube.service",
+                current=22 * measure.MIB, anon=15 * measure.MIB, file_b=6 * measure.MIB,
+                shmem=0, slab_unreclaimable=512 * measure.KIB, sock=0, pagetables=128 * measure.KIB,
+            )
+
+            out_json = root / "partial-perf.json"
+            perf_durations = []
+            call_idx = {"n": 0}
+            orig_perf = measure.probe_sched_yield_perf
+
+            def _flaky_perf(pids, duration_sec=1.0):
+                call_idx["n"] += 1
+                perf_durations.append(duration_sec)
+                time.sleep(min(0.15, duration_sec))
+                if call_idx["n"] == 1:
+                    return (0, None)
+                return (None, "perf_error:busy")
+
+            measure.probe_sched_yield_perf = _flaky_perf
+            try:
+                rc = measure.main([
+                    "--target", "rustkube",
+                    "--proc-root", str(proc_rk),
+                    "--cgroup-root", str(cg_rk),
+                    "--duration", "0.45s",
+                    "--interval", "0.2s",
+                    "--probe-sched-yield",
+                    "--no-samples-file",
+                    "--no-kubectl",
+                    "--bpftool-bin", "nonexistent-bpftool",
+                    "-o", str(out_json),
+                ])
+            finally:
+                measure.probe_sched_yield_perf = orig_perf
+
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            cpu = rep["summary"]["cpu_and_scheduling"]
+            self.assertEqual(cpu["sched_yield_count"], 0)
+            self.assertFalse(cpu["sched_yield_coverage_complete"])
+            self.assertLess(cpu["sched_yield_coverage_fraction"], 1.0)
+            sy_chk = [c for c in rep["budget_checks"]["checks"] if c["id"] == "adr024_sched_yield_zero"][0]
+            self.assertEqual(sy_chk["status"], "SKIP")
+            self.assertIn("coverage", sy_chk["detail"].lower())
+
+            # 7b) Verify continuous perf covers full interval (> 5s interval is NOT capped at 5.0s!)
+            full_durations = []
+
+            def _fast_full_interval_perf(pids, duration_sec=1.0):
+                full_durations.append(duration_sec)
+                # Terminate immediately after first full-interval call by requesting stop
+                return (0, None)
+
+            out_full = root / "full-interval.json"
+            args = measure.build_arg_parser().parse_args([
+                "--target", "rustkube",
+                "--proc-root", str(proc_rk),
+                "--cgroup-root", str(cg_rk),
+                "--duration", "12s",
+                "--interval", "12s",
+                "--probe-sched-yield",
+                "--no-samples-file",
+                "--no-kubectl",
+                "--bpftool-bin", "nonexistent-bpftool",
+                "-o", str(out_full),
+            ])
+            args.pretty = True
+            runner = measure.HarnessRunner(args)
+
+            def _capture_and_stop(pids, duration_sec=1.0):
+                full_durations.append(duration_sec)
+                runner.stop_requested = True
+                return (0, None)
+
+            measure.probe_sched_yield_perf = _capture_and_stop
+            try:
+                runner.run()
+            finally:
+                measure.probe_sched_yield_perf = orig_perf
+
+            self.assertEqual(len(full_durations), 1)
+            self.assertGreater(full_durations[0], 10.0)
+
+        # 7c) Direct budget check: coverage_fraction < 1.0 with 0 yields -> SKIP; with >0 yields -> FAIL
+        rep_inc = self._make_valid_rk_report()
+        rep_inc["summary"]["cpu_and_scheduling"]["sched_yield_source"] = "perf_stat"
+        rep_inc["summary"]["cpu_and_scheduling"]["sched_yield_count"] = 0
+        rep_inc["summary"]["cpu_and_scheduling"]["sched_yield_coverage_fraction"] = 0.25
+        rep_inc["summary"]["cpu_and_scheduling"]["sched_yield_coverage_complete"] = False
+        bc_inc = measure.evaluate_budgets(rep_inc, allow_skips=False)
+        self.assertFalse(bc_inc["passed"])
+        sy_inc = [c for c in bc_inc["checks"] if c["id"] == "adr024_sched_yield_zero"][0]
+        self.assertEqual(sy_inc["status"], "SKIP")
+
+        rep_inc["summary"]["cpu_and_scheduling"]["sched_yield_count"] = 2
+        bc_inc_fail = measure.evaluate_budgets(rep_inc, allow_skips=True)
+        sy_inc_fail = [c for c in bc_inc_fail["checks"] if c["id"] == "adr024_sched_yield_zero"][0]
+        self.assertEqual(sy_inc_fail["status"], "FAIL")
+
+    def test_8_excluded_coredns_unreadable_smaps_never_fails_core_pss_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            proc_rk = root / "proc_rk"
+            cg_rk = root / "cg_rk"
+            proc_rk.mkdir()
+            cg_rk.mkdir()
+            # Core RustKube processes have exact smaps_rollup
+            _write_fake_proc_entry(
+                proc_rk, 300, "rustkube", ["/usr/bin/rustkube", "server"],
+                pss_kib=22_000, pss_anon_kib=16_000, pss_file_kib=6_000,
+                rss_kib=23_000, priv_dirty_kib=15_500, cgroup_rel="/system.slice/rustkube.service",
+            )
+            _write_fake_proc_entry(
+                proc_rk, 301, "rustkube-rt", ["/usr/bin/rustkube-rt"],
+                pss_kib=2_000, pss_anon_kib=1_200, pss_file_kib=800,
+                rss_kib=2_200, priv_dirty_kib=1_100, cgroup_rel="/system.slice/rustkube.service",
+            )
+            # External stock CoreDNS & aux_system have UNREADABLE smaps_rollup AND unreadable pod cgroups
+            _write_fake_proc_entry(
+                proc_rk, 302, "coredns", ["/usr/bin/coredns", "-conf", "/etc/coredns/Corefile"],
+                pss_kib=73 * 1024, pss_anon_kib=60 * 1024, pss_file_kib=13 * 1024,
+                rss_kib=75 * 1024, priv_dirty_kib=58 * 1024, cgroup_rel="/kubepods.slice/coredns",
+                omit_smaps=True,
+            )
+            _write_fake_proc_entry(
+                proc_rk, 303, "metrics-server", ["/metrics-server"],
+                pss_kib=30 * 1024, pss_anon_kib=25 * 1024, pss_file_kib=5 * 1024,
+                rss_kib=32 * 1024, priv_dirty_kib=24 * 1024, cgroup_rel="/kubepods.slice/metrics",
+                omit_smaps=True,
+            )
+            _write_fake_cgroup(
+                cg_rk, "/system.slice/rustkube.service",
+                current=26 * measure.MIB, anon=18 * measure.MIB, file_b=7 * measure.MIB,
+                shmem=0, slab_unreclaimable=512 * measure.KIB, sock=64 * measure.KIB,
+                pagetables=128 * measure.KIB,
+            )
+
+            out_json = root / "rk-with-coredns.json"
+            rc = measure.main([
+                "--target", "rustkube",
+                "--proc-root", str(proc_rk),
+                "--cgroup-root", str(cg_rk),
+                "--rate-window", "0",
+                "--no-kubectl",
+                "--bpftool-bin", "nonexistent-bpftool",
+                "--fail-on-budget",
+                "--allow-skips",
+                "-o", str(out_json),
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            mp = rep["summary"]["memory_process"]
+            self.assertFalse(mp["pss_approximate"])
+            self.assertEqual(mp["pss_approximate_processes"], 0)
+            self.assertEqual(mp["pss_missing_processes"], 0)
+            self.assertEqual(mp["smaps_rollup_processes"], 2)
+            self.assertEqual(mp["excluded_pss_approximate_processes"], 2)
+            pss_chk = [c for c in rep["budget_checks"]["checks"] if c["id"] == "adr019_plumbing_pss_hard_ceiling"][0]
+            self.assertEqual(pss_chk["status"], "PASS")
+            cg_chk = [c for c in rep["budget_checks"]["checks"] if c["id"] == "adr024_cgroup_v2_coverage"][0]
+            self.assertEqual(cg_chk["status"], "PASS")
 
 
 if __name__ == "__main__":
