@@ -991,7 +991,7 @@
   title: Unified MVCC store and watch cache (ADR-013)
   phase: 1
   track: '02'
-  status: in-progress
+  status: done
   depends_on:
   - rk-store-api
   - rk-meta-soa
@@ -1010,7 +1010,10 @@
   - neon
   - astra
   notes: rk-mvcc and rk-cacher merged per ADR-013. Needs no WAL to be useful, which is what takes durable storage off the first-pod path.
-  owner: opus-5.5 (wave-1)
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 878e92a (rk-mvcc-cacher + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: DST_ITERS=64 cargo test --locked -p rk-mvcc-cacher 44/44 pass (35 unit + 5 compat_golden_swapped + 2 concurrency_stress + dst_mvcc_cas_swapped + dst_watch_conformance_swapped), unpaginated head lists bypass PinTable mutex, cargo +1.85 check OK, clippy --locked -D warnings clean, fmt clean, dep-lint OK'
 - id: rk-wal
   kind: crate
   title: Group-commit NOCOW WAL
@@ -1060,7 +1063,7 @@
   title: Thin etcd v3 gRPC shim over KvStore (test oracle and migration tool)
   phase: 1
   track: '01'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-store-api
   - rk-mvcc-cacher
@@ -1080,6 +1083,7 @@
   notes: Already planned in 01-storage-and-consensus.md §2 as a differential conformance oracle and backup/migration tool; this gives it a place
     in the order. etcd Lease, Maintenance and Cluster RPCs (absent from rk-store-api) and any etcd flags the robustness harness expects are synthesised
     inside the shim.
+  owner: neon-4 (wave-2)
 - id: test-k8s-storage-correctness
   kind: test-gate
   title: Upstream k8s storage correctness suite (Porcupine) against RustKube storage
