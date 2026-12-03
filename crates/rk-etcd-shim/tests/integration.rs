@@ -4,6 +4,8 @@
 //! over real loopback HTTP/2 gRPC and HTTP/1.1 `/health`/`/version` connections,
 //! plus generic `KvStore` interoperability using `rk_dst::SimKvStore`.
 
+#![allow(clippy::too_many_lines)]
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1664,5 +1666,585 @@ async fn lease_revoke_preserves_lease_on_transient_store_failure() {
         0
     );
 
+    handle.shutdown().await;
+}
+
+// =========================================================================
+// Astra 6.2 R2 Polish Regression Tests (Findings 1, 3, 4, 5, 6, 7)
+// =========================================================================
+
+#[tokio::test]
+async fn watch_65_put_single_revision_txn_delivers_atomically_in_one_response() {
+    let (mut client, handle) = start_default_server().await;
+
+    let (wtx, wrx) = mpsc::channel(8);
+    let mut wstream = client.watch(mpsc_stream(wrx)).await.unwrap();
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/atomic65/".to_vec(),
+            range_end: b"/atomic650".to_vec(),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let created = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created.created && !created.canceled);
+
+    // 65-put single-revision Txn (> EVENT_BATCH_SIZE=64).
+    let success: Vec<RequestOp> = (0..65)
+        .map(|i| RequestOp {
+            request: Some(OpReq::RequestPut(PutRequest {
+                key: format!("/atomic65/k{i:03}").into_bytes(),
+                value: format!("v{i}").into_bytes(),
+                ..Default::default()
+            })),
+        })
+        .collect();
+    let txn_resp = client
+        .txn(TxnRequest {
+            compare: Vec::new(),
+            success,
+            failure: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(txn_resp.succeeded);
+    let txn_rev = txn_resp.header.unwrap().revision;
+
+    // ALL 65 events MUST arrive in ONE WatchResponse with fragment == false!
+    let msg = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        !msg.fragment,
+        "single-revision 65-put txn must not fragment"
+    );
+    assert_eq!(msg.events.len(), 65);
+    assert!(
+        msg.events
+            .iter()
+            .all(|ev| ev.kv.as_ref().unwrap().mod_revision == txn_rev)
+    );
+
+    drop(wtx);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn compact_before_watcher_drains_preserves_kv_and_prev_kv_leases() {
+    let store = Arc::new(MvccCacher::new());
+    let (backend, handle) = EtcdShim::new(Arc::clone(&store), ShimConfig::default())
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .unwrap();
+    let mut client = EtcdClient::connect(handle.endpoint_url()).await.unwrap();
+
+    let lease_id = client
+        .lease_grant(LeaseGrantRequest { id: 77, ttl: 60 })
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(lease_id, 77);
+
+    // Register a live watcher BEFORE writing the leased key so both the put
+    // and update are buffered in the watcher's live queue while we compact.
+    let (wtx, wrx) = mpsc::channel(8);
+    let mut wstream = client.watch(mpsc_stream(wrx)).await.unwrap();
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/pin/".to_vec(),
+            range_end: b"/pin0".to_vec(),
+            prev_kv: true,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    // Wait until the watcher is registered (created frame received).
+    let created = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created.created && !created.canceled);
+
+    // Put leased key at r1, update key (unleased) at r2, write another key at r3,
+    // and compact to r3 BEFORE the client drains its watch responses!
+    let r1 = client
+        .put(PutRequest {
+            key: b"/pin/k".to_vec(),
+            value: b"v1".to_vec(),
+            lease: 77,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let r2 = client
+        .put(PutRequest {
+            key: b"/pin/k".to_vec(),
+            value: b"v2".to_vec(),
+            lease: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let r3 = client
+        .put(PutRequest {
+            key: b"/other/z".to_vec(),
+            value: b"z".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    client
+        .compact(CompactionRequest {
+            revision: r3,
+            physical: true,
+        })
+        .await
+        .unwrap();
+
+    // Now drain watcher events and collect events for `/pin/k` at r1 and r2.
+    let mut events = Vec::new();
+    while events.len() < 2 {
+        let msg = timeout(Duration::from_secs(2), wstream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!msg.canceled);
+        events.extend(msg.events);
+    }
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kv.as_ref().unwrap().mod_revision, r1);
+    assert_eq!(
+        events[0].kv.as_ref().unwrap().lease,
+        77,
+        "compaction before drain must preserve kv.lease == 77"
+    );
+    assert_eq!(events[1].kv.as_ref().unwrap().mod_revision, r2);
+    assert_eq!(events[1].kv.as_ref().unwrap().lease, 0);
+    assert_eq!(
+        events[1].prev_kv.as_ref().unwrap().lease,
+        77,
+        "compaction before drain must preserve prev_kv.lease == 77"
+    );
+
+    // Dropping the watcher releases its pin and triggers deferred pruning.
+    drop(wtx);
+    drop(wstream);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && backend.leases().history_key_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(backend.leases().history_key_count(), 0);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn uncertain_write_committed_then_error_reconciles_lease_metadata() {
+    let sim = Arc::new(SimKvStore::new(
+        DstRng::new(7),
+        Trace::new(),
+        FaultPlan::none(),
+    ));
+    sim.set_max_latency(0);
+
+    let (_backend, handle) = EtcdShim::new(Arc::clone(&sim), ShimConfig::default())
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .unwrap();
+    let mut client = EtcdClient::connect(handle.endpoint_url()).await.unwrap();
+
+    let lease_id = client
+        .lease_grant(LeaseGrantRequest { id: 88, ttl: 60 })
+        .await
+        .unwrap()
+        .id;
+
+    // Arm CommittedThenError on Put of `/uncertain/k`.
+    sim.set_faults(FaultPlan::none().once_on(Fault::CommittedThenError, 0, "/uncertain/k"));
+    let err = client
+        .put(PutRequest {
+            key: b"/uncertain/k".to_vec(),
+            value: b"v1".to_vec(),
+            lease: lease_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::DeadlineExceeded);
+
+    // 1. Range must return the key WITH its real lease 88!
+    let range = client
+        .range(RangeRequest {
+            key: b"/uncertain/k".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(range.kvs.len(), 1);
+    assert_eq!(range.kvs[0].value, b"v1");
+    assert_eq!(range.kvs[0].lease, lease_id);
+
+    // 2. LeaseTimeToLive must list `/uncertain/k`!
+    let ttl = client
+        .lease_time_to_live(LeaseTimeToLiveRequest {
+            id: lease_id,
+            keys: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ttl.keys, vec![b"/uncertain/k".to_vec()]);
+
+    // 3. LeaseRevoke must delete `/uncertain/k`!
+    client
+        .lease_revoke(LeaseRevokeRequest { id: lease_id })
+        .await
+        .unwrap();
+    let after = client
+        .range(RangeRequest {
+            key: b"/uncertain/k".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(after.count, 0);
+
+    // Also verify Txn with CommittedThenError reconciles lease attachments.
+    let lease2 = client
+        .lease_grant(LeaseGrantRequest { id: 89, ttl: 60 })
+        .await
+        .unwrap()
+        .id;
+    sim.set_faults(FaultPlan::none().once_on(Fault::CommittedThenError, 0, "/uncertain/txn"));
+    let txn_err = client
+        .txn(TxnRequest {
+            compare: Vec::new(),
+            success: vec![RequestOp {
+                request: Some(OpReq::RequestPut(PutRequest {
+                    key: b"/uncertain/txn".to_vec(),
+                    value: b"v2".to_vec(),
+                    lease: lease2,
+                    ..Default::default()
+                })),
+            }],
+            failure: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(txn_err.code(), Code::DeadlineExceeded);
+    let r_txn = client
+        .range(RangeRequest {
+            key: b"/uncertain/txn".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_txn.kvs.len(), 1);
+    assert_eq!(r_txn.kvs[0].lease, lease2);
+    client
+        .lease_revoke(LeaseRevokeRequest { id: lease2 })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .range(RangeRequest {
+                key: b"/uncertain/txn".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn txn_static_validation_both_branches_and_sibling_nested_max_ops() {
+    let (mut client, handle) = start_default_server().await;
+
+    // 1. Duplicate puts in UNSELECTED failure branch rejected with InvalidArgument & 0 writes!
+    let err = client
+        .txn(TxnRequest {
+            compare: Vec::new(), // succeeds -> selects `success` branch
+            success: vec![RequestOp {
+                request: Some(OpReq::RequestPut(PutRequest {
+                    key: b"/static/ok".to_vec(),
+                    value: b"should-not-write".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/static/dup".to_vec(),
+                        value: b"a".to_vec(),
+                        ..Default::default()
+                    })),
+                },
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/static/dup".to_vec(),
+                        value: b"b".to_vec(),
+                        ..Default::default()
+                    })),
+                },
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), MSG_DUPLICATE_KEY);
+    // Zero writes must have occurred.
+    assert_eq!(
+        client
+            .range(RangeRequest {
+                key: b"/static/ok".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+
+    // 2. Two sibling nested 64-read txns SUCCEED (matching stock etcd v3.7.3).
+    let make_64_reads = || -> RequestOp {
+        let reads = (0..64)
+            .map(|i| RequestOp {
+                request: Some(OpReq::RequestRange(RangeRequest {
+                    key: format!("/read/{i}").into_bytes(),
+                    ..Default::default()
+                })),
+            })
+            .collect();
+        RequestOp {
+            request: Some(OpReq::RequestTxn(Box::new(TxnRequest {
+                compare: Vec::new(),
+                success: reads,
+                failure: Vec::new(),
+            }))),
+        }
+    };
+    let nested_ok = client
+        .txn(TxnRequest {
+            compare: Vec::new(),
+            success: vec![make_64_reads(), make_64_reads()],
+            failure: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(nested_ok.succeeded);
+    assert_eq!(nested_ok.responses.len(), 2);
+
+    // 3. Flat 129-op txn is REJECTED with MSG_TOO_MANY_OPS.
+    let ops_129: Vec<RequestOp> = (0..129)
+        .map(|i| RequestOp {
+            request: Some(OpReq::RequestRange(RangeRequest {
+                key: format!("/flat/{i}").into_bytes(),
+                ..Default::default()
+            })),
+        })
+        .collect();
+    let too_many = client
+        .txn(TxnRequest {
+            compare: Vec::new(),
+            success: ops_129,
+            failure: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(too_many.code(), Code::InvalidArgument);
+    assert_eq!(too_many.message(), MSG_TOO_MANY_OPS);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn range_filtered_pagination_with_limit_filters_before_truncating() {
+    let (mut client, handle) = start_default_server().await;
+
+    let _r1 = client
+        .put(PutRequest {
+            key: b"/flt/a".to_vec(),
+            value: b"v1".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let r2 = client
+        .put(PutRequest {
+            key: b"/flt/b".to_vec(),
+            value: b"v2".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+
+    // 2 keys, limit = 1, only 2nd key matches min_mod_revision = r2:
+    // MUST return `/flt/b` with count == 2, kvs.len() == 1, more == false!
+    let resp = client
+        .range(RangeRequest {
+            key: b"/flt/".to_vec(),
+            range_end: b"/flt0".to_vec(),
+            limit: 1,
+            min_mod_revision: r2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.count, 2);
+    assert_eq!(resp.kvs.len(), 1);
+    assert_eq!(resp.kvs[0].key, b"/flt/b");
+    assert!(!resp.more);
+
+    // Add a 3rd key at r3: now 2 keys match min_mod_revision = r2, so limit = 1 -> more == true!
+    let _r3 = client
+        .put(PutRequest {
+            key: b"/flt/c".to_vec(),
+            value: b"v3".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let resp2 = client
+        .range(RangeRequest {
+            key: b"/flt/".to_vec(),
+            range_end: b"/flt0".to_vec(),
+            limit: 1,
+            min_mod_revision: r2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp2.count, 3);
+    assert_eq!(resp2.kvs.len(), 1);
+    assert_eq!(resp2.kvs[0].key, b"/flt/b");
+    assert!(resp2.more);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn watch_at_effective_implicit_floor_is_served_and_below_reports_exact_floor() {
+    let store = Arc::new(MvccCacher::with_config(MvccConfig {
+        ring_max_events: 2,
+        ..MvccConfig::default()
+    }));
+    let (backend, handle) = EtcdShim::new(Arc::clone(&store), ShimConfig::default())
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .unwrap();
+    let mut client = EtcdClient::connect(handle.endpoint_url()).await.unwrap();
+
+    // 4 writes with ring_max_events = 2 -> revs 1 & 2 evicted; revs 3 & 4 retained.
+    let mut revs = Vec::new();
+    for i in 0..4 {
+        let r = client
+            .put(PutRequest {
+                key: format!("/imp/{i}").into_bytes(),
+                value: format!("v{i}").into_bytes(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision;
+        revs.push(r);
+    }
+
+    let floor = backend.effective_compact_rev() as i64;
+    assert_eq!(floor, revs[2], "earliest retained revision is revs[2]");
+
+    // 1. Watch starting at the effective implicit floor MUST be served!
+    let (wtx, wrx) = mpsc::channel(8);
+    let mut wstream = client.watch(mpsc_stream(wrx)).await.unwrap();
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/imp/".to_vec(),
+            range_end: b"/imp0".to_vec(),
+            start_revision: floor,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let created = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created.created && !created.canceled);
+
+    let mut received_revs = Vec::new();
+    while received_revs.len() < 2 {
+        let msg = timeout(Duration::from_secs(2), wstream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!msg.canceled);
+        for ev in msg.events {
+            received_revs.push(ev.kv.unwrap().mod_revision);
+        }
+    }
+    assert_eq!(received_revs, vec![revs[2], revs[3]]);
+
+    // 2. Watch strictly below the implicit floor reports the EXACT replayable floor (never floor + 1)!
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/imp/".to_vec(),
+            range_end: b"/imp0".to_vec(),
+            start_revision: floor - 1,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let created2 = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created2.created && !created2.canceled);
+    let compacted = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(compacted.canceled);
+    assert_eq!(compacted.compact_revision, floor);
+
+    drop(wtx);
     handle.shutdown().await;
 }

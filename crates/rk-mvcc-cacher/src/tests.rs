@@ -1680,3 +1680,89 @@ fn batch_txn_commits_atomically_at_one_revision_with_catchup_and_rollback() {
     assert_eq!(catchup_evs.len(), 70);
     assert!(catchup_evs.iter().all(|e| e.rev() == r1));
 }
+
+#[test]
+fn watch_position_does_not_advance_mid_revision_live_and_catchup() {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+
+    let s = MvccCacher::new();
+    let r0 = s.current_revision();
+    let mut live = s.subscribe(b"/b/", r0).unwrap();
+
+    let res = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/1", "v1"),
+            BatchOp::put("/b/2", "v2"),
+        ]))
+        .unwrap();
+    let r1 = res.rev;
+    assert_eq!(r1.get(), r0.get() + 1);
+
+    // Live cursor: consuming 1 of 2 same-revision events keeps position() < r1.
+    let ev1 = live.try_next().unwrap().unwrap();
+    assert_eq!(ev1.rev(), r1);
+    assert!(
+        live.position() < r1,
+        "live cursor position must stay < r1 mid-revision"
+    );
+    let mut resumed_live = s.subscribe(b"/b/", live.position()).unwrap();
+    let mut resumed_live_evs = Vec::new();
+    while let Some(ev) = resumed_live.try_next().unwrap() {
+        resumed_live_evs.push(ev);
+    }
+    assert_eq!(resumed_live_evs.len(), 2);
+    assert!(resumed_live_evs.iter().all(|e| e.rev() == r1));
+
+    // Consuming the 2nd (last) event advances live position() to r1.
+    let ev2 = live.try_next().unwrap().unwrap();
+    assert_eq!(ev2.rev(), r1);
+    assert_eq!(live.position(), r1);
+    assert_eq!(live.try_next().unwrap(), None);
+
+    // Catch-up cursor: consuming 1 of 2 same-revision events keeps position() < r1.
+    let mut catchup = s.subscribe(b"/b/", r0).unwrap();
+    let cev1 = catchup.try_next().unwrap().unwrap();
+    assert_eq!(cev1.rev(), r1);
+    assert!(
+        catchup.position() < r1,
+        "catch-up cursor position must stay < r1 mid-revision"
+    );
+    let mut resumed_cu = s.subscribe(b"/b/", catchup.position()).unwrap();
+    let mut resumed_cu_evs = Vec::new();
+    while let Some(ev) = resumed_cu.try_next().unwrap() {
+        resumed_cu_evs.push(ev);
+    }
+    assert_eq!(resumed_cu_evs.len(), 2);
+    assert!(resumed_cu_evs.iter().all(|e| e.rev() == r1));
+
+    let cev2 = catchup.try_next().unwrap().unwrap();
+    assert_eq!(cev2.rev(), r1);
+    assert_eq!(catchup.position(), r1);
+    assert_eq!(catchup.try_next().unwrap(), None);
+}
+
+#[test]
+fn ring_max_events_counts_individual_batch_events_and_evicts_cleanly() {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+
+    let s = MvccCacher::with_config(MvccConfig {
+        ring_max_events: 1,
+        ..MvccConfig::default()
+    });
+    let r0 = s.current_revision();
+    let res = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/e/1", "v1"),
+            BatchOp::put("/e/2", "v2"),
+        ]))
+        .unwrap();
+    let r1 = res.rev;
+    assert_eq!(r1.get(), r0.get() + 1);
+    let st = s.stats();
+    assert_eq!(st.ring_events, 0, "2-event batch evicted when max_events=1");
+    assert_eq!(st.compacted, r1, "floor advanced cleanly to r1");
+    assert!(matches!(
+        s.subscribe(b"/e/", r0),
+        Err(StoreError::Compacted { compacted, .. }) if compacted == r1
+    ));
+}

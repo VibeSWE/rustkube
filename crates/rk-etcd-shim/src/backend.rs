@@ -1,16 +1,17 @@
 //! Core etcd v3 state machine over any [`KvStore`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use prost::Message;
 use rk_store_api::{
-    BatchOp, BatchTxnRequest, INITIAL_REVISION, KvEntry, KvStore, Revision, TxnReturnFlags,
+    BatchOp, BatchTxnRequest, INITIAL_REVISION, KvEntry, KvStore, Revision, StoreError,
+    TxnReturnFlags,
 };
 use tokio::sync::RwLock;
 use tokio::time::Instant;
@@ -84,6 +85,83 @@ impl Default for ShimConfig {
     }
 }
 
+/// Tracks the minimum undelivered revision across active watchers so
+/// lease-history pruning never erases `kv.lease` or `prev_kv.lease` metadata
+/// needed by a registered watcher that has not yet drained its queue.
+#[derive(Debug, Default)]
+struct WatcherPinTable {
+    next_id: u64,
+    by_id: HashMap<u64, u64>,
+    by_rev: BTreeMap<u64, usize>,
+}
+
+impl WatcherPinTable {
+    fn insert(&mut self, rev: u64) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.by_id.insert(id, rev);
+        *self.by_rev.entry(rev).or_insert(0) += 1;
+        id
+    }
+
+    fn update(&mut self, id: u64, new_rev: u64) {
+        let Some(old_rev) = self.by_id.get_mut(&id) else {
+            return;
+        };
+        if new_rev <= *old_rev {
+            return;
+        }
+        let prev = *old_rev;
+        *old_rev = new_rev;
+        self.decrement_rev(prev);
+        *self.by_rev.entry(new_rev).or_insert(0) += 1;
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(rev) = self.by_id.remove(&id) {
+            self.decrement_rev(rev);
+        }
+    }
+
+    fn decrement_rev(&mut self, rev: u64) {
+        if let Some(cnt) = self.by_rev.get_mut(&rev) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.by_rev.remove(&rev);
+            }
+        }
+    }
+
+    fn min_rev(&self) -> Option<u64> {
+        self.by_rev.keys().next().copied()
+    }
+}
+
+/// RAII lease-history revision pin held by an active watcher cursor.
+#[derive(Debug)]
+pub(crate) struct WatcherPin {
+    id: u64,
+    rev: u64,
+    table: Arc<Mutex<WatcherPinTable>>,
+}
+
+impl WatcherPin {
+    pub(crate) fn advance(&mut self, new_rev: u64) {
+        if new_rev > self.rev {
+            self.rev = new_rev;
+            let mut tbl = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            tbl.update(self.id, new_rev);
+        }
+    }
+}
+
+impl Drop for WatcherPin {
+    fn drop(&mut self) {
+        let mut tbl = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        tbl.remove(self.id);
+    }
+}
+
 /// Generic etcd v3 backend over any [`KvStore`].
 #[derive(Debug)]
 pub struct EtcdBackend<S: KvStore> {
@@ -96,12 +174,13 @@ pub struct EtcdBackend<S: KvStore> {
     rw_lock: RwLock<()>,
     /// Highest revision explicitly requested via `KV.Compact`.
     explicit_compact_rev: AtomicU64,
+    /// Active watcher revision pins preventing premature lease-history pruning.
+    watcher_pins: Arc<Mutex<WatcherPinTable>>,
 }
 
 /// Mutable state accumulated during Phase 1 (read-only pre-validation) of a `Txn`.
 struct TxnPlan {
     snapshot_rev: u64,
-    total_ops: usize,
     put_keys: HashSet<Bytes>,
     del_ranges: Vec<KeyRange>,
     deleted_keys: HashSet<Bytes>,
@@ -110,6 +189,28 @@ struct TxnPlan {
     /// Staged key overlay for any `Range(rev == 0)` occurring after writes in the
     /// same transaction (`Some(kv)` for staged puts, `None` for staged deletes).
     overlay: BTreeMap<Bytes, Option<KeyValue>>,
+}
+
+#[derive(Clone, Default)]
+struct BranchWrites {
+    put_keys: HashSet<Bytes>,
+    del_ranges: Vec<KeyRange>,
+}
+
+#[derive(Copy, Clone)]
+struct RangeScanOpts {
+    count_only: bool,
+    materialize_keys_only: bool,
+    truncate_early: bool,
+    limit: usize,
+}
+
+enum DeleteLeaseKeysOutcome {
+    Committed(Option<u64>),
+    Failed {
+        err: Box<Status>,
+        reconciled_del_rev: Option<u64>,
+    },
 }
 
 impl<S: KvStore> EtcdBackend<S> {
@@ -122,6 +223,7 @@ impl<S: KvStore> EtcdBackend<S> {
             config,
             rw_lock: RwLock::new(()),
             explicit_compact_rev: AtomicU64::new(0),
+            watcher_pins: Arc::new(Mutex::new(WatcherPinTable::default())),
         }
     }
 
@@ -147,18 +249,60 @@ impl<S: KvStore> EtcdBackend<S> {
 
     /// Effective etcd compaction floor across explicit `Compact` and implicit
     /// store compaction (e.g. `DeltaRing` budget eviction).
+    ///
+    /// Because `KvStore` retains watch deltas strictly after `store_floor`
+    /// (`(store_floor, head]`), whenever implicit eviction advances `store_floor`
+    /// above `INITIAL_REVISION`, the earliest replayable revision is
+    /// `(store_floor + 1).min(head)`. For explicit `Compact(target)`, the store
+    /// is compacted to `target - 1`, so `store_floor + 1 == target == explicit`.
     pub fn effective_compact_rev(&self) -> u64 {
-        self.store
-            .compacted_revision()
-            .get()
-            .max(self.explicit_compact_rev.load(Ordering::Acquire))
+        let store_floor = self.store.compacted_revision().get();
+        let explicit = self.explicit_compact_rev.load(Ordering::Acquire);
+        let head = self.store.current_revision().get();
+        let implicit = if store_floor > INITIAL_REVISION {
+            store_floor.saturating_add(1).min(head)
+        } else {
+            INITIAL_REVISION
+        };
+        implicit.max(explicit)
     }
 
-    /// Prune historical lease metadata superseded below the underlying store's
-    /// compaction floor. Safe to call periodically.
+    /// Register a lease-history revision pin for an active watcher starting at
+    /// `from_rev` (call before `store.subscribe` so concurrent `Compact` never
+    /// prunes lease history needed by the watcher).
+    pub(crate) fn register_watcher_pin(&self, from_rev: u64) -> WatcherPin {
+        let id = {
+            let mut tbl = self
+                .watcher_pins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tbl.insert(from_rev)
+        };
+        WatcherPin {
+            id,
+            rev: from_rev,
+            table: Arc::clone(&self.watcher_pins),
+        }
+    }
+
+    fn lease_prune_floor(&self) -> u64 {
+        let store_floor = self.store.compacted_revision().get();
+        let min_watcher = self
+            .watcher_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .min_rev();
+        match min_watcher {
+            Some(min_w) => store_floor.min(min_w),
+            None => store_floor,
+        }
+    }
+
+    /// Prune historical lease metadata superseded below both the underlying
+    /// store's compaction floor and every active watcher's undelivered revision.
+    /// Safe to call periodically.
     pub fn prune_lease_history(&self) {
-        self.leases
-            .prune_below(self.store.compacted_revision().get());
+        self.leases.prune_below(self.lease_prune_floor());
     }
 
     /// Sample the current revision under the backend read barrier, guaranteeing
@@ -256,6 +400,10 @@ impl<S: KvStore> EtcdBackend<S> {
             None
         };
 
+        let has_rev_filter = req.min_mod_revision > 0
+            || req.max_mod_revision != 0
+            || req.min_create_revision > 0
+            || req.max_create_revision != 0;
         let needs_sort = !(sort_target == etcdserverpb::range_request::SortTarget::Key
             && sort_order != etcdserverpb::range_request::SortOrder::Descend);
         // When sorting by VALUE, we must keep values until after sorting.
@@ -266,6 +414,12 @@ impl<S: KvStore> EtcdBackend<S> {
         } else {
             usize::MAX
         };
+        let scan_opts = RangeScanOpts {
+            count_only: req.count_only,
+            materialize_keys_only,
+            truncate_early: !needs_sort && !has_rev_filter,
+            limit,
+        };
 
         let active_overlay = if at.is_none() {
             staged_overlay.filter(|ov| !ov.is_empty())
@@ -274,126 +428,11 @@ impl<S: KvStore> EtcdBackend<S> {
         };
 
         let (mut kvs, total_count, read_rev) = if let Some(ov) = active_overlay {
-            let (base_kvs, r) = match &range {
-                KeyRange::Empty => (Vec::new(), current_rev),
-                KeyRange::Single(key) => {
-                    let (entry, r) = self
-                        .store
-                        .get(key, None)
-                        .await
-                        .map_err(error::map_store_error)?;
-                    let v = entry
-                        .map(|e| self.entry_to_kv_opts(&e, materialize_keys_only))
-                        .into_iter()
-                        .collect();
-                    (v, r.get())
-                }
-                _ => {
-                    let page = self
-                        .store
-                        .list_page(range.scan_prefix(), None, 0, None)
-                        .await
-                        .map_err(error::map_store_error)?;
-                    let mut v = Vec::new();
-                    for e in &page.entries {
-                        if range.matches(&e.key) {
-                            v.push(self.entry_to_kv_opts(e, materialize_keys_only));
-                        }
-                    }
-                    (v, page.rev.get())
-                }
-            };
-            let mut merged: BTreeMap<Vec<u8>, KeyValue> = base_kvs
-                .into_iter()
-                .map(|kv| (kv.key.clone(), kv))
-                .collect();
-            for (k, staged) in ov {
-                if !range.matches(k) {
-                    continue;
-                }
-                match staged {
-                    Some(kv) => {
-                        let mut kv = kv.clone();
-                        if materialize_keys_only {
-                            kv.value.clear();
-                        }
-                        merged.insert(k.to_vec(), kv);
-                    }
-                    None => {
-                        merged.remove(k.as_ref());
-                    }
-                }
-            }
-            let total = merged.len() as i64;
-            if req.count_only {
-                (Vec::new(), total, r)
-            } else {
-                let mut v: Vec<KeyValue> = merged.into_values().collect();
-                if !needs_sort && v.len() > limit {
-                    v.truncate(limit);
-                }
-                (v, total, r)
-            }
+            self.fetch_range_with_overlay(&range, current_rev, ov, scan_opts)
+                .await?
         } else {
-            match &range {
-                KeyRange::Empty => (Vec::new(), 0i64, at.map_or(current_rev, Revision::get)),
-                KeyRange::Single(key) => {
-                    let (entry, r) = self
-                        .store
-                        .get(key, at)
-                        .await
-                        .map_err(error::map_store_error)?;
-                    match entry {
-                        Some(e) => {
-                            let v = if req.count_only {
-                                Vec::new()
-                            } else {
-                                vec![self.entry_to_kv_opts(&e, materialize_keys_only)]
-                            };
-                            (v, 1i64, r.get())
-                        }
-                        None => (Vec::new(), 0i64, r.get()),
-                    }
-                }
-                _ => {
-                    let page = self
-                        .store
-                        .list_page(range.scan_prefix(), None, 0, at)
-                        .await
-                        .map_err(error::map_store_error)?;
-                    if req.count_only {
-                        let total = page
-                            .entries
-                            .iter()
-                            .filter(|e| range.matches(&e.key))
-                            .count() as i64;
-                        (Vec::new(), total, page.rev.get())
-                    } else if !needs_sort && limit < usize::MAX {
-                        // Common paginated / keys_only scan in ascending key order:
-                        // avoid cloning value bytes for rows past `limit`.
-                        let mut total = 0i64;
-                        let mut v = Vec::with_capacity(limit.min(page.entries.len()));
-                        for e in &page.entries {
-                            if range.matches(&e.key) {
-                                total += 1;
-                                if v.len() < limit {
-                                    v.push(self.entry_to_kv_opts(e, materialize_keys_only));
-                                }
-                            }
-                        }
-                        (v, total, page.rev.get())
-                    } else {
-                        let mut v = Vec::new();
-                        for e in &page.entries {
-                            if range.matches(&e.key) {
-                                v.push(self.entry_to_kv_opts(e, materialize_keys_only));
-                            }
-                        }
-                        let total = v.len() as i64;
-                        (v, total, page.rev.get())
-                    }
-                }
-            }
+            self.fetch_range_direct(&range, at, current_rev, scan_opts)
+                .await?
         };
 
         // For historical reads, etcd reports the current store revision in header;
@@ -416,32 +455,15 @@ impl<S: KvStore> EtcdBackend<S> {
             });
         }
 
-        if needs_sort {
-            sort_kvs(&mut kvs, req.sort_order, req.sort_target)?;
-        }
-
-        let more = if req.limit > 0 && count > req.limit {
-            if kvs.len() > limit {
-                kvs.truncate(limit);
-            }
-            true
-        } else {
-            false
-        };
-
-        filter_by_revisions(
+        let more = finalize_range_kvs(
             &mut kvs,
-            req.min_mod_revision,
-            req.max_mod_revision,
-            req.min_create_revision,
-            req.max_create_revision,
-        );
-
-        if req.keys_only && !materialize_keys_only {
-            for kv in &mut kvs {
-                kv.value.clear();
-            }
-        }
+            req,
+            count,
+            limit,
+            has_rev_filter,
+            needs_sort,
+            materialize_keys_only,
+        )?;
 
         Ok(RangeResponse {
             header: Some(self.header(header_rev)),
@@ -449,6 +471,140 @@ impl<S: KvStore> EtcdBackend<S> {
             more,
             count,
         })
+    }
+
+    async fn fetch_range_with_overlay(
+        &self,
+        range: &KeyRange,
+        current_rev: u64,
+        ov: &BTreeMap<Bytes, Option<KeyValue>>,
+        opts: RangeScanOpts,
+    ) -> ShimResult<(Vec<KeyValue>, i64, u64)> {
+        let (base_kvs, r) = match range {
+            KeyRange::Empty => (Vec::new(), current_rev),
+            KeyRange::Single(key) => {
+                let (entry, r) = self
+                    .store
+                    .get(key, None)
+                    .await
+                    .map_err(error::map_store_error)?;
+                let v = entry
+                    .map(|e| self.entry_to_kv_opts(&e, opts.materialize_keys_only))
+                    .into_iter()
+                    .collect();
+                (v, r.get())
+            }
+            _ => {
+                let page = self
+                    .store
+                    .list_page(range.scan_prefix(), None, 0, None)
+                    .await
+                    .map_err(error::map_store_error)?;
+                let mut v = Vec::new();
+                for e in &page.entries {
+                    if range.matches(&e.key) {
+                        v.push(self.entry_to_kv_opts(e, opts.materialize_keys_only));
+                    }
+                }
+                (v, page.rev.get())
+            }
+        };
+        let mut merged: BTreeMap<Vec<u8>, KeyValue> = base_kvs
+            .into_iter()
+            .map(|kv| (kv.key.clone(), kv))
+            .collect();
+        for (k, staged) in ov {
+            if !range.matches(k) {
+                continue;
+            }
+            match staged {
+                Some(kv) => {
+                    let mut kv = kv.clone();
+                    if opts.materialize_keys_only {
+                        kv.value.clear();
+                    }
+                    merged.insert(k.to_vec(), kv);
+                }
+                None => {
+                    merged.remove(k.as_ref());
+                }
+            }
+        }
+        let total = merged.len() as i64;
+        if opts.count_only {
+            return Ok((Vec::new(), total, r));
+        }
+        let mut v: Vec<KeyValue> = merged.into_values().collect();
+        if opts.truncate_early && v.len() > opts.limit {
+            v.truncate(opts.limit);
+        }
+        Ok((v, total, r))
+    }
+
+    async fn fetch_range_direct(
+        &self,
+        range: &KeyRange,
+        at: Option<Revision>,
+        current_rev: u64,
+        opts: RangeScanOpts,
+    ) -> ShimResult<(Vec<KeyValue>, i64, u64)> {
+        match range {
+            KeyRange::Empty => Ok((Vec::new(), 0i64, at.map_or(current_rev, Revision::get))),
+            KeyRange::Single(key) => {
+                let (entry, r) = self
+                    .store
+                    .get(key, at)
+                    .await
+                    .map_err(error::map_store_error)?;
+                match entry {
+                    Some(e) => {
+                        let v = if opts.count_only {
+                            Vec::new()
+                        } else {
+                            vec![self.entry_to_kv_opts(&e, opts.materialize_keys_only)]
+                        };
+                        Ok((v, 1i64, r.get()))
+                    }
+                    None => Ok((Vec::new(), 0i64, r.get())),
+                }
+            }
+            _ => {
+                let page = self
+                    .store
+                    .list_page(range.scan_prefix(), None, 0, at)
+                    .await
+                    .map_err(error::map_store_error)?;
+                if opts.count_only {
+                    let total = page
+                        .entries
+                        .iter()
+                        .filter(|e| range.matches(&e.key))
+                        .count() as i64;
+                    Ok((Vec::new(), total, page.rev.get()))
+                } else if opts.truncate_early && opts.limit < usize::MAX {
+                    let mut total = 0i64;
+                    let mut v = Vec::with_capacity(opts.limit.min(page.entries.len()));
+                    for e in &page.entries {
+                        if range.matches(&e.key) {
+                            total += 1;
+                            if v.len() < opts.limit {
+                                v.push(self.entry_to_kv_opts(e, opts.materialize_keys_only));
+                            }
+                        }
+                    }
+                    Ok((v, total, page.rev.get()))
+                } else {
+                    let mut v = Vec::new();
+                    for e in &page.entries {
+                        if range.matches(&e.key) {
+                            v.push(self.entry_to_kv_opts(e, opts.materialize_keys_only));
+                        }
+                    }
+                    let total = v.len() as i64;
+                    Ok((v, total, page.rev.get()))
+                }
+            }
+        }
     }
 
     /// Handle `/etcdserverpb.KV/Put`.
@@ -496,7 +652,8 @@ impl<S: KvStore> EtcdBackend<S> {
         };
 
         let key_bytes = Bytes::copy_from_slice(&req.key);
-        let expected_rev = self.store.current_revision().get().saturating_add(1);
+        let pre_rev = self.store.current_revision().get();
+        let expected_rev = pre_rev.saturating_add(1);
         let staged = [StagedLeaseOp::Put {
             key: key_bytes.clone(),
             lease_id,
@@ -514,7 +671,12 @@ impl<S: KvStore> EtcdBackend<S> {
         let resp = match self.store.batch_txn(batch_req).await {
             Ok(r) => r,
             Err(e) => {
-                self.leases.rollback_batch_history(expected_rev, &staged);
+                if matches!(e, StoreError::UncertainWrite) {
+                    self.reconcile_uncertain_batch(pre_rev, expected_rev, &staged)
+                        .await;
+                } else {
+                    self.leases.rollback_batch_history(expected_rev, &staged);
+                }
                 return Err(error::map_store_error(e));
             }
         };
@@ -576,8 +738,9 @@ impl<S: KvStore> EtcdBackend<S> {
         };
         let keys: Vec<Bytes> = targets.iter().map(|e| e.key.clone()).collect();
         let ops: Vec<BatchOp> = keys.iter().cloned().map(BatchOp::delete).collect();
+        let pre_rev = self.store.current_revision().get();
 
-        let resp = self
+        let resp = match self
             .store
             .batch_txn(BatchTxnRequest {
                 ops,
@@ -587,7 +750,17 @@ impl<S: KvStore> EtcdBackend<S> {
                 },
             })
             .await
-            .map_err(error::map_store_error)?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if matches!(e, StoreError::UncertainWrite) {
+                    if let Some(post_rev) = self.reconcile_uncertain_deletes(pre_rev, &keys).await {
+                        self.leases.record_deletes(&keys, post_rev);
+                    }
+                }
+                return Err(error::map_store_error(e));
+            }
+        };
 
         let rev = resp.rev.get();
         let deleted = resp.results.iter().filter(|r| r.mutated).count() as i64;
@@ -605,20 +778,22 @@ impl<S: KvStore> EtcdBackend<S> {
     /// Handle `/etcdserverpb.KV/Txn`.
     ///
     /// Executes in two atomic phases under the write lock:
-    /// 1. Recursively pre-validate the entire TAKEN branch (evaluating all
-    ///    nested compares against the pre-write snapshot, checking `maxTxnOps`,
-    ///    lease existence, `ignore_value`/`ignore_lease`, empty `RequestOp`,
-    ///    range revisions, and cross-branch duplicate keys).
+    /// 1. Statically validate BOTH `success` and `failure` branches up front
+    ///    (empty keys, duplicate keys within a branch, `ignore_value`/`ignore_lease`
+    ///    conflicts, empty `RequestOp`, and stock etcd `maxTxnOps`), then
+    ///    recursively evaluate & plan the TAKEN branch against the pre-write
+    ///    snapshot (dynamic lease existence, `ignore_*` key existence, range
+    ///    revision bounds, and cross-nested duplicate keys).
     /// 2. Commit all staged mutations in ONE single `store.batch_txn` revision
     ///    with pre-staged lease history so watchers never observe `lease: 0`.
     pub async fn txn(&self, req: EtcdTxnRequest) -> ShimResult<TxnResponse> {
         self.check_request_bytes(&req)?;
+        validate_txn_static(&req, self.config.max_txn_ops, &BranchWrites::default())?;
         let _guard = self.rw_lock.write().await;
 
         let snapshot_rev = self.store.current_revision().get();
         let mut plan = TxnPlan {
             snapshot_rev,
-            total_ops: 0,
             put_keys: HashSet::new(),
             del_ranges: Vec::new(),
             deleted_keys: HashSet::new(),
@@ -646,8 +821,13 @@ impl<S: KvStore> EtcdBackend<S> {
             let commit_resp = match self.store.batch_txn(batch_req).await {
                 Ok(r) => r,
                 Err(e) => {
-                    self.leases
-                        .rollback_batch_history(expected_rev, &plan.lease_ops);
+                    if matches!(e, StoreError::UncertainWrite) {
+                        self.reconcile_uncertain_batch(snapshot_rev, expected_rev, &plan.lease_ops)
+                            .await;
+                    } else {
+                        self.leases
+                            .rollback_batch_history(expected_rev, &plan.lease_ops);
+                    }
                     return Err(error::map_store_error(e));
                 }
             };
@@ -672,32 +852,6 @@ impl<S: KvStore> EtcdBackend<S> {
         plan: &'a mut TxnPlan,
     ) -> Pin<Box<dyn Future<Output = ShimResult<TxnResponse>> + Send + 'a>> {
         Box::pin(async move {
-            let max_ops = self.config.max_txn_ops;
-            if req.compare.len() > max_ops
-                || req.success.len() > max_ops
-                || req.failure.len() > max_ops
-            {
-                return Err(error::too_many_ops());
-            }
-
-            // Validate syntax of all compares in this Txn first, then evaluate
-            // against the pre-write snapshot.
-            for cmp in &req.compare {
-                let _ = KeyRange::classify(&cmp.key, &cmp.range_end)?;
-                let _ =
-                    etcdserverpb::compare::CompareResult::try_from(cmp.result).map_err(|_| {
-                        Box::new(Status::invalid_argument(
-                            "etcdserver: invalid compare result",
-                        ))
-                    })?;
-                let _ =
-                    etcdserverpb::compare::CompareTarget::try_from(cmp.target).map_err(|_| {
-                        Box::new(Status::invalid_argument(
-                            "etcdserver: invalid compare target",
-                        ))
-                    })?;
-            }
-
             let mut succeeded = true;
             for cmp in &req.compare {
                 if !self.eval_compare_locked(cmp).await? {
@@ -706,17 +860,11 @@ impl<S: KvStore> EtcdBackend<S> {
                 }
             }
 
-            // Only validate & plan the TAKEN branch (matching upstream etcd).
             let ops = if succeeded {
                 &req.success
             } else {
                 &req.failure
             };
-
-            plan.total_ops = plan.total_ops.saturating_add(ops.len());
-            if plan.total_ops > max_ops {
-                return Err(error::too_many_ops());
-            }
 
             let next_rev = plan.snapshot_rev.saturating_add(1);
             let mut responses = Vec::with_capacity(ops.len());
@@ -732,132 +880,10 @@ impl<S: KvStore> EtcdBackend<S> {
                         }
                     }
                     Some(etcdserverpb::request_op::Request::RequestPut(p)) => {
-                        validate_put_request(p)?;
-                        let key_bytes = Bytes::copy_from_slice(&p.key);
-                        if !plan.put_keys.insert(key_bytes.clone()) {
-                            return Err(error::duplicate_key());
-                        }
-                        if plan.del_ranges.iter().any(|r| r.matches(&key_bytes)) {
-                            return Err(error::duplicate_key());
-                        }
-
-                        let (existing, _) = self
-                            .store
-                            .get(&p.key, None)
-                            .await
-                            .map_err(error::map_store_error)?;
-
-                        let value: Bytes = if p.ignore_value {
-                            let Some(prev) = &existing else {
-                                return Err(error::key_not_found());
-                            };
-                            prev.value.clone()
-                        } else {
-                            Bytes::copy_from_slice(&p.value)
-                        };
-
-                        let lease_id = if p.ignore_lease {
-                            if existing.is_none() {
-                                return Err(error::key_not_found());
-                            }
-                            self.leases.lease_for_key(&p.key)
-                        } else {
-                            if p.lease != 0 && !self.leases.exists(p.lease) {
-                                return Err(error::lease_not_found());
-                            }
-                            p.lease
-                        };
-
-                        let prev_kv = if p.prev_kv {
-                            existing.as_ref().map(|e| self.entry_to_kv(e))
-                        } else {
-                            None
-                        };
-
-                        let predicted_kv = KeyValue {
-                            key: p.key.clone(),
-                            create_revision: existing
-                                .as_ref()
-                                .map_or(next_rev as i64, |e| e.create_rev.get() as i64),
-                            mod_revision: next_rev as i64,
-                            version: existing.as_ref().map_or(1, |e| e.version as i64 + 1),
-                            value: value.to_vec(),
-                            lease: lease_id,
-                        };
-                        plan.overlay.insert(key_bytes.clone(), Some(predicted_kv));
-                        plan.batch_ops.push(BatchOp::put(key_bytes.clone(), value));
-                        plan.lease_ops.push(StagedLeaseOp::Put {
-                            key: key_bytes,
-                            lease_id,
-                        });
-
-                        ResponseOp {
-                            response: Some(etcdserverpb::response_op::Response::ResponsePut(
-                                PutResponse {
-                                    header: None,
-                                    prev_kv,
-                                },
-                            )),
-                        }
+                        self.plan_put_op_locked(p, plan, next_rev).await?
                     }
                     Some(etcdserverpb::request_op::Request::RequestDeleteRange(d)) => {
-                        let range = KeyRange::classify(&d.key, &d.range_end)?;
-                        if plan.put_keys.iter().any(|k| range.matches(k)) {
-                            return Err(error::duplicate_key());
-                        }
-
-                        let live_targets: Vec<KvEntry> = match &range {
-                            KeyRange::Empty => Vec::new(),
-                            KeyRange::Single(key) => {
-                                let (entry, _) = self
-                                    .store
-                                    .get(key, None)
-                                    .await
-                                    .map_err(error::map_store_error)?;
-                                entry.into_iter().collect()
-                            }
-                            _ => {
-                                let page = self
-                                    .store
-                                    .list_page(range.scan_prefix(), None, 0, None)
-                                    .await
-                                    .map_err(error::map_store_error)?;
-                                page.entries
-                                    .into_iter()
-                                    .filter(|e| range.matches(&e.key))
-                                    .collect()
-                            }
-                        };
-
-                        let mut deleted = 0i64;
-                        let mut prev_kvs = Vec::new();
-                        for entry in live_targets {
-                            if !plan.deleted_keys.insert(entry.key.clone()) {
-                                // Already deleted by an earlier DeleteRange in this Txn.
-                                continue;
-                            }
-                            deleted += 1;
-                            if d.prev_kv {
-                                prev_kvs.push(self.entry_to_kv(&entry));
-                            }
-                            plan.overlay.insert(entry.key.clone(), None);
-                            plan.batch_ops.push(BatchOp::delete(entry.key.clone()));
-                            plan.lease_ops
-                                .push(StagedLeaseOp::Delete { key: entry.key });
-                        }
-                        plan.del_ranges.push(range);
-
-                        ResponseOp {
-                            response: Some(
-                                etcdserverpb::response_op::Response::ResponseDeleteRange(
-                                    DeleteRangeResponse {
-                                        header: None,
-                                        deleted,
-                                        prev_kvs,
-                                    },
-                                ),
-                            ),
-                        }
+                        self.plan_delete_range_op_locked(d, plan).await?
                     }
                     Some(etcdserverpb::request_op::Request::RequestTxn(nested)) => {
                         let nested_resp = self.plan_txn_locked(nested, plan).await?;
@@ -879,6 +905,143 @@ impl<S: KvStore> EtcdBackend<S> {
                 succeeded,
                 responses,
             })
+        })
+    }
+
+    async fn plan_put_op_locked(
+        &self,
+        p: &PutRequest,
+        plan: &mut TxnPlan,
+        next_rev: u64,
+    ) -> ShimResult<ResponseOp> {
+        validate_put_request(p)?;
+        let key_bytes = Bytes::copy_from_slice(&p.key);
+        if !plan.put_keys.insert(key_bytes.clone()) {
+            return Err(error::duplicate_key());
+        }
+        if plan.del_ranges.iter().any(|r| r.matches(&key_bytes)) {
+            return Err(error::duplicate_key());
+        }
+
+        let (existing, _) = self
+            .store
+            .get(&p.key, None)
+            .await
+            .map_err(error::map_store_error)?;
+
+        let value: Bytes = if p.ignore_value {
+            let Some(prev) = &existing else {
+                return Err(error::key_not_found());
+            };
+            prev.value.clone()
+        } else {
+            Bytes::copy_from_slice(&p.value)
+        };
+
+        let lease_id = if p.ignore_lease {
+            if existing.is_none() {
+                return Err(error::key_not_found());
+            }
+            self.leases.lease_for_key(&p.key)
+        } else {
+            if p.lease != 0 && !self.leases.exists(p.lease) {
+                return Err(error::lease_not_found());
+            }
+            p.lease
+        };
+
+        let prev_kv = if p.prev_kv {
+            existing.as_ref().map(|e| self.entry_to_kv(e))
+        } else {
+            None
+        };
+
+        let predicted_kv = KeyValue {
+            key: p.key.clone(),
+            create_revision: existing
+                .as_ref()
+                .map_or(next_rev as i64, |e| e.create_rev.get() as i64),
+            mod_revision: next_rev as i64,
+            version: existing.as_ref().map_or(1, |e| e.version as i64 + 1),
+            value: value.to_vec(),
+            lease: lease_id,
+        };
+        plan.overlay.insert(key_bytes.clone(), Some(predicted_kv));
+        plan.batch_ops.push(BatchOp::put(key_bytes.clone(), value));
+        plan.lease_ops.push(StagedLeaseOp::Put {
+            key: key_bytes,
+            lease_id,
+        });
+
+        Ok(ResponseOp {
+            response: Some(etcdserverpb::response_op::Response::ResponsePut(
+                PutResponse {
+                    header: None,
+                    prev_kv,
+                },
+            )),
+        })
+    }
+
+    async fn plan_delete_range_op_locked(
+        &self,
+        d: &DeleteRangeRequest,
+        plan: &mut TxnPlan,
+    ) -> ShimResult<ResponseOp> {
+        let range = KeyRange::classify(&d.key, &d.range_end)?;
+        if plan.put_keys.iter().any(|k| range.matches(k)) {
+            return Err(error::duplicate_key());
+        }
+
+        let live_targets: Vec<KvEntry> = match &range {
+            KeyRange::Empty => Vec::new(),
+            KeyRange::Single(key) => {
+                let (entry, _) = self
+                    .store
+                    .get(key, None)
+                    .await
+                    .map_err(error::map_store_error)?;
+                entry.into_iter().collect()
+            }
+            _ => {
+                let page = self
+                    .store
+                    .list_page(range.scan_prefix(), None, 0, None)
+                    .await
+                    .map_err(error::map_store_error)?;
+                page.entries
+                    .into_iter()
+                    .filter(|e| range.matches(&e.key))
+                    .collect()
+            }
+        };
+
+        let mut deleted = 0i64;
+        let mut prev_kvs = Vec::new();
+        for entry in live_targets {
+            if !plan.deleted_keys.insert(entry.key.clone()) {
+                // Already deleted by an earlier DeleteRange in this Txn.
+                continue;
+            }
+            deleted += 1;
+            if d.prev_kv {
+                prev_kvs.push(self.entry_to_kv(&entry));
+            }
+            plan.overlay.insert(entry.key.clone(), None);
+            plan.batch_ops.push(BatchOp::delete(entry.key.clone()));
+            plan.lease_ops
+                .push(StagedLeaseOp::Delete { key: entry.key });
+        }
+        plan.del_ranges.push(range);
+
+        Ok(ResponseOp {
+            response: Some(etcdserverpb::response_op::Response::ResponseDeleteRange(
+                DeleteRangeResponse {
+                    header: None,
+                    deleted,
+                    prev_kvs,
+                },
+            )),
         })
     }
 
@@ -989,8 +1152,7 @@ impl<S: KvStore> EtcdBackend<S> {
             .await
             .map_err(error::map_store_error)?;
         self.explicit_compact_rev.store(target, Ordering::Release);
-        self.leases
-            .prune_below(self.store.compacted_revision().get());
+        self.prune_lease_history();
 
         Ok(CompactionResponse {
             header: Some(self.current_header()),
@@ -1020,11 +1182,23 @@ impl<S: KvStore> EtcdBackend<S> {
         let Some(keys) = self.leases.peek_lease_keys(req.id) else {
             return Err(error::lease_not_found());
         };
-        let del_rev = self.delete_lease_keys_locked(&keys).await?;
-        self.leases.remove_lease(req.id, del_rev);
-        Ok(LeaseRevokeResponse {
-            header: Some(self.current_header()),
-        })
+        match self.delete_lease_keys_locked(&keys).await {
+            DeleteLeaseKeysOutcome::Committed(del_rev) => {
+                self.leases.remove_lease(req.id, del_rev);
+                Ok(LeaseRevokeResponse {
+                    header: Some(self.current_header()),
+                })
+            }
+            DeleteLeaseKeysOutcome::Failed {
+                err,
+                reconciled_del_rev,
+            } => {
+                if let Some(del_rev) = reconciled_del_rev {
+                    self.leases.remove_lease(req.id, Some(del_rev));
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Handle `/etcdserverpb.Lease/LeaseTimeToLive`.
@@ -1072,8 +1246,7 @@ impl<S: KvStore> EtcdBackend<S> {
     /// affected lease and its attachments remain intact for retry.
     pub async fn expire_due_leases(&self, now: Instant) -> (usize, bool) {
         let _guard = self.rw_lock.write().await;
-        self.leases
-            .prune_below(self.store.compacted_revision().get());
+        self.prune_lease_history();
 
         let due = self.leases.peek_expired(now);
         if due.is_empty() {
@@ -1083,24 +1256,32 @@ impl<S: KvStore> EtcdBackend<S> {
         let mut had_error = false;
         for (id, keys) in due {
             match self.delete_lease_keys_locked(&keys).await {
-                Ok(del_rev) => {
+                DeleteLeaseKeysOutcome::Committed(del_rev) => {
                     self.leases.remove_lease(id, del_rev);
                     expired_count += 1;
                 }
-                Err(_) => {
-                    had_error = true;
+                DeleteLeaseKeysOutcome::Failed {
+                    reconciled_del_rev, ..
+                } => {
+                    if let Some(del_rev) = reconciled_del_rev {
+                        self.leases.remove_lease(id, Some(del_rev));
+                        expired_count += 1;
+                    } else {
+                        had_error = true;
+                    }
                 }
             }
         }
         (expired_count, had_error)
     }
 
-    async fn delete_lease_keys_locked(&self, keys: &[Bytes]) -> ShimResult<Option<u64>> {
+    async fn delete_lease_keys_locked(&self, keys: &[Bytes]) -> DeleteLeaseKeysOutcome {
         if keys.is_empty() {
-            return Ok(None);
+            return DeleteLeaseKeysOutcome::Committed(None);
         }
         let ops: Vec<BatchOp> = keys.iter().cloned().map(BatchOp::delete).collect();
-        let resp = self
+        let pre_rev = self.store.current_revision().get();
+        match self
             .store
             .batch_txn(BatchTxnRequest {
                 ops,
@@ -1110,8 +1291,70 @@ impl<S: KvStore> EtcdBackend<S> {
                 },
             })
             .await
-            .map_err(error::map_store_error)?;
-        Ok(resp.mutated.then_some(resp.rev.get()))
+        {
+            Ok(resp) => DeleteLeaseKeysOutcome::Committed(resp.mutated.then_some(resp.rev.get())),
+            Err(e) => {
+                let reconciled_del_rev = if matches!(e, StoreError::UncertainWrite) {
+                    self.reconcile_uncertain_deletes(pre_rev, keys).await
+                } else {
+                    None
+                };
+                DeleteLeaseKeysOutcome::Failed {
+                    err: error::map_store_error(e),
+                    reconciled_del_rev,
+                }
+            }
+        }
+    }
+
+    /// Inspect store state under the exclusive write lock after
+    /// `StoreError::UncertainWrite` (`CommittedThenError`): finalize staged
+    /// lease metadata if the batch actually committed, else roll it back.
+    async fn reconcile_uncertain_batch(
+        &self,
+        pre_rev: u64,
+        expected_rev: u64,
+        staged: &[StagedLeaseOp],
+    ) {
+        let post_rev = self.store.current_revision().get();
+        if post_rev <= pre_rev {
+            self.leases.rollback_batch_history(expected_rev, staged);
+            return;
+        }
+        let committed = match staged.first() {
+            Some(StagedLeaseOp::Put { key, .. }) => match self.store.get(key, None).await {
+                Ok((Some(e), _)) => e.mod_rev.get() == post_rev,
+                Ok((None, _)) => false,
+                Err(_) => true,
+            },
+            Some(StagedLeaseOp::Delete { key }) => match self.store.get(key, None).await {
+                Ok((Some(_), _)) => false,
+                Ok((None, _)) | Err(_) => true,
+            },
+            None => false,
+        };
+        if committed {
+            self.leases.commit_batch(expected_rev, post_rev, staged);
+        } else {
+            self.leases.rollback_batch_history(expected_rev, staged);
+        }
+    }
+
+    /// Check whether a delete-only batch actually committed after
+    /// `StoreError::UncertainWrite`, returning the committed revision if so.
+    async fn reconcile_uncertain_deletes(&self, pre_rev: u64, keys: &[Bytes]) -> Option<u64> {
+        let post_rev = self.store.current_revision().get();
+        if post_rev <= pre_rev {
+            return None;
+        }
+        let committed = match keys.first() {
+            Some(key) => match self.store.get(key, None).await {
+                Ok((Some(_), _)) => false,
+                Ok((None, _)) | Err(_) => true,
+            },
+            None => false,
+        };
+        committed.then_some(post_rev)
     }
 
     // --------------------------------------------------------- Maintenance RPC
@@ -1235,6 +1478,138 @@ impl<S: KvStore> EtcdBackend<S> {
     }
 }
 
+fn finalize_range_kvs(
+    kvs: &mut Vec<KeyValue>,
+    req: &RangeRequest,
+    count: i64,
+    limit: usize,
+    has_rev_filter: bool,
+    needs_sort: bool,
+    materialize_keys_only: bool,
+) -> ShimResult<bool> {
+    filter_by_revisions(
+        kvs,
+        req.min_mod_revision,
+        req.max_mod_revision,
+        req.min_create_revision,
+        req.max_create_revision,
+    );
+
+    if needs_sort {
+        sort_kvs(kvs, req.sort_order, req.sort_target)?;
+    }
+
+    let more = if req.limit > 0 {
+        if has_rev_filter {
+            if kvs.len() > limit {
+                kvs.truncate(limit);
+                true
+            } else {
+                false
+            }
+        } else if count > req.limit {
+            if kvs.len() > limit {
+                kvs.truncate(limit);
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if req.keys_only && !materialize_keys_only {
+        for kv in kvs {
+            kv.value.clear();
+        }
+    }
+    Ok(more)
+}
+
+fn validate_txn_static(
+    req: &EtcdTxnRequest,
+    max_ops: usize,
+    inherited: &BranchWrites,
+) -> ShimResult<()> {
+    let opc = req
+        .compare
+        .len()
+        .max(req.success.len())
+        .max(req.failure.len());
+    if opc > max_ops {
+        return Err(error::too_many_ops());
+    }
+    let child_budget = max_ops - opc;
+
+    for cmp in &req.compare {
+        let _ = KeyRange::classify(&cmp.key, &cmp.range_end)?;
+        let _ = etcdserverpb::compare::CompareResult::try_from(cmp.result).map_err(|_| {
+            Box::new(Status::invalid_argument(
+                "etcdserver: invalid compare result",
+            ))
+        })?;
+        let _ = etcdserverpb::compare::CompareTarget::try_from(cmp.target).map_err(|_| {
+            Box::new(Status::invalid_argument(
+                "etcdserver: invalid compare target",
+            ))
+        })?;
+    }
+
+    validate_branch_static(&req.success, child_budget, inherited.clone())?;
+    validate_branch_static(&req.failure, child_budget, inherited.clone())?;
+    Ok(())
+}
+
+fn validate_branch_static(
+    ops: &[etcdserverpb::RequestOp],
+    child_budget: usize,
+    mut writes: BranchWrites,
+) -> ShimResult<()> {
+    // First pass: validate all direct ops in this branch and collect all direct writes.
+    for op in ops {
+        match &op.request {
+            Some(etcdserverpb::request_op::Request::RequestRange(r)) => {
+                let _ = KeyRange::classify(&r.key, &r.range_end)?;
+                let _ = etcdserverpb::range_request::SortOrder::try_from(r.sort_order)
+                    .map_err(|_| error::invalid_sort_option())?;
+                let _ = etcdserverpb::range_request::SortTarget::try_from(r.sort_target)
+                    .map_err(|_| error::invalid_sort_option())?;
+            }
+            Some(etcdserverpb::request_op::Request::RequestPut(p)) => {
+                validate_put_request(p)?;
+                let key = Bytes::copy_from_slice(&p.key);
+                if !writes.put_keys.insert(key.clone()) {
+                    return Err(error::duplicate_key());
+                }
+                if writes.del_ranges.iter().any(|r| r.matches(&key)) {
+                    return Err(error::duplicate_key());
+                }
+            }
+            Some(etcdserverpb::request_op::Request::RequestDeleteRange(d)) => {
+                let range = KeyRange::classify(&d.key, &d.range_end)?;
+                if writes.put_keys.iter().any(|k| range.matches(k)) {
+                    return Err(error::duplicate_key());
+                }
+                writes.del_ranges.push(range);
+            }
+            Some(etcdserverpb::request_op::Request::RequestTxn(_)) => {}
+            None => {
+                return Err(error::key_not_found());
+            }
+        }
+    }
+    // Second pass: recursively validate nested TxnRequests independently against
+    // `child_budget = max_ops - opc` (matching stock etcd `checkRequestTxn`) and
+    // against this branch's direct writes.
+    for op in ops {
+        if let Some(etcdserverpb::request_op::Request::RequestTxn(nested)) = &op.request {
+            validate_txn_static(nested, child_budget, &writes)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_put_request(req: &PutRequest) -> ShimResult<()> {
     if req.key.is_empty() {
         return Err(error::empty_key());
@@ -1251,10 +1626,10 @@ fn validate_put_request(req: &PutRequest) -> ShimResult<()> {
 fn compare_target_i64(cmp: &Compare, target_kind: etcdserverpb::compare::CompareTarget) -> i64 {
     use etcdserverpb::compare::{CompareTarget, TargetUnion};
     match (&cmp.target_union, target_kind) {
-        (Some(TargetUnion::Version(v)), CompareTarget::Version) => *v,
-        (Some(TargetUnion::CreateRevision(v)), CompareTarget::Create) => *v,
-        (Some(TargetUnion::ModRevision(v)), CompareTarget::Mod) => *v,
-        (Some(TargetUnion::Lease(v)), CompareTarget::Lease) => *v,
+        (Some(TargetUnion::Version(v)), CompareTarget::Version)
+        | (Some(TargetUnion::CreateRevision(v)), CompareTarget::Create)
+        | (Some(TargetUnion::ModRevision(v)), CompareTarget::Mod)
+        | (Some(TargetUnion::Lease(v)), CompareTarget::Lease) => *v,
         _ => 0,
     }
 }

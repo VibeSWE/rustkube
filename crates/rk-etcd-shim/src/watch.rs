@@ -19,7 +19,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::{Status, Streaming};
 
-use crate::backend::EtcdBackend;
+use crate::backend::{EtcdBackend, WatcherPin};
 use crate::error;
 use crate::proto::etcdserverpb::{
     WatchCreateRequest, WatchRequest, WatchResponse, watch_create_request::FilterType,
@@ -266,6 +266,48 @@ async fn handle_stream_progress<S: KvStore>(
     .await
 }
 
+async fn send_create_rejected<S: KvStore>(
+    backend: &EtcdBackend<S>,
+    sink: &OutboundSink,
+    reason: &str,
+) -> bool {
+    sink.send(WatchResponse {
+        header: Some(backend.current_header()),
+        watch_id: -1,
+        created: true,
+        canceled: true,
+        compact_revision: 0,
+        cancel_reason: reason.to_owned(),
+        fragment: false,
+        events: Vec::new(),
+    })
+    .await
+}
+
+fn plan_watch_subscription(
+    start_revision: i64,
+    head: u64,
+    floor: u64,
+    explicit_compact: u64,
+) -> Result<(Revision, u64), u64> {
+    // Matching stock etcd v3.7.3 (`watcher_group.go:255`), `start_revision == floor`
+    // is ALLOWED and replays events committed AT `floor` (only `< floor` is compacted).
+    if start_revision <= 0 {
+        return Ok((Revision(head), head.saturating_add(1)));
+    }
+    let sr = start_revision as u64;
+    if sr < floor {
+        Err(floor)
+    } else if sr == INITIAL_REVISION && explicit_compact == 0 {
+        Ok((Revision(INITIAL_REVISION), INITIAL_REVISION))
+    } else if sr > head.saturating_add(1) {
+        // Future watch: subscribe at `head` and suppress events `< sr`.
+        Ok((Revision(head), sr))
+    } else {
+        Ok((Revision(sr.saturating_sub(1)), sr))
+    }
+}
+
 async fn handle_create<S: KvStore>(
     backend: &Arc<EtcdBackend<S>>,
     sink: &OutboundSink,
@@ -286,33 +328,11 @@ async fn handle_create<S: KvStore>(
 
     let range = match KeyRange::classify(norm_key, &creq.range_end) {
         Ok(KeyRange::Empty) => {
-            return sink
-                .send(WatchResponse {
-                    header: Some(backend.current_header()),
-                    watch_id: -1,
-                    created: true,
-                    canceled: true,
-                    compact_revision: 0,
-                    cancel_reason: error::MSG_EMPTY_WATCHER_RANGE.to_owned(),
-                    fragment: false,
-                    events: Vec::new(),
-                })
-                .await;
+            return send_create_rejected(backend, sink, error::MSG_EMPTY_WATCHER_RANGE).await;
         }
         Ok(r) => r,
         Err(_) => {
-            return sink
-                .send(WatchResponse {
-                    header: Some(backend.current_header()),
-                    watch_id: -1,
-                    created: true,
-                    canceled: true,
-                    compact_revision: 0,
-                    cancel_reason: error::MSG_EMPTY_KEY.to_owned(),
-                    fragment: false,
-                    events: Vec::new(),
-                })
-                .await;
+            return send_create_rejected(backend, sink, error::MSG_EMPTY_KEY).await;
         }
     };
 
@@ -325,18 +345,7 @@ async fn handle_create<S: KvStore>(
         id
     } else {
         if watchers.contains_key(&creq.watch_id) {
-            return sink
-                .send(WatchResponse {
-                    header: Some(backend.current_header()),
-                    watch_id: -1,
-                    created: true,
-                    canceled: true,
-                    compact_revision: 0,
-                    cancel_reason: error::MSG_DUPLICATE_WATCH_ID.to_owned(),
-                    fragment: false,
-                    events: Vec::new(),
-                })
-                .await;
+            return send_create_rejected(backend, sink, error::MSG_DUPLICATE_WATCH_ID).await;
         }
         creq.watch_id
     };
@@ -344,27 +353,8 @@ async fn handle_create<S: KvStore>(
     let head = backend.read_barrier_revision().await;
     let floor = backend.effective_compact_rev();
     let explicit_compact = backend.explicit_compact_rev();
-
-    // Determine inclusive `min_event_rev` (etcd `start_revision`) and exclusive
-    // `from_rev` for `KvStore::subscribe` (which replays events `> from_rev`).
-    //
-    // Matching stock etcd v3.7.3 (`watcher_group.go:255`), `start_revision == floor`
-    // is ALLOWED and replays events committed AT `floor` (only `< floor` is compacted).
-    let subscribe_plan: Result<(Revision, u64), u64> = if creq.start_revision <= 0 {
-        Ok((Revision(head), head.saturating_add(1)))
-    } else {
-        let sr = creq.start_revision as u64;
-        if sr < floor {
-            Err(floor)
-        } else if sr == INITIAL_REVISION && explicit_compact == 0 {
-            Ok((Revision(INITIAL_REVISION), INITIAL_REVISION))
-        } else if sr > head.saturating_add(1) {
-            // Future watch: subscribe at `head` and suppress events `< sr`.
-            Ok((Revision(head), sr))
-        } else {
-            Ok((Revision(sr.saturating_sub(1)), sr))
-        }
-    };
+    let subscribe_plan =
+        plan_watch_subscription(creq.start_revision, head, floor, explicit_compact);
 
     // Real etcd ALWAYS emits `created: true` before any compaction cancellation
     // so `clientv3` registers the watch substream and delivers the error.
@@ -389,19 +379,24 @@ async fn handle_create<S: KvStore>(
         }
     };
 
+    // Register the active watcher pin BEFORE `store.subscribe` so a concurrent
+    // `Compact` cannot prune lease metadata required by this watcher's events.
+    let watcher_pin = backend.register_watcher_pin(from_rev.get());
+
     let cursor = match backend.store().subscribe(range.scan_prefix(), from_rev) {
         Ok(c) => c,
         Err(StoreError::Compacted { compacted, .. }) => {
-            // If implicit ring compaction evicted `compacted`, the earliest
-            // replayable event in `DeltaRing` is `compacted + 1`.
-            let report_rev = if min_event_rev == compacted.get() {
+            drop(watcher_pin);
+            let replayable = if compacted.get() > INITIAL_REVISION {
                 compacted.get().saturating_add(1)
             } else {
-                compacted.get().max(floor)
+                INITIAL_REVISION
             };
+            let report_rev = replayable.max(backend.effective_compact_rev());
             return send_compacted(backend, sink, watch_id, report_rev).await;
         }
         Err(err) => {
+            drop(watcher_pin);
             return sink
                 .send(WatchResponse {
                     header: Some(backend.current_header()),
@@ -417,15 +412,9 @@ async fn handle_create<S: KvStore>(
         }
     };
 
-    let no_put = creq.filters.contains(&(FilterType::Noput as i32));
-    let no_delete = creq.filters.contains(&(FilterType::Nodelete as i32));
-    let prev_kv = creq.prev_kv;
-    let progress_notify = creq.progress_notify;
-    let progress_interval = backend.config().watch_progress_interval;
-
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let (progress_tx, progress_rx) = mpsc::channel(16);
-
+    let lease_pin = WatcherLeasePin::new(Arc::clone(backend), watcher_pin);
     let handle = tokio::spawn(run_watcher(
         WatcherCtx {
             backend: Arc::clone(backend),
@@ -433,14 +422,19 @@ async fn handle_create<S: KvStore>(
             watch_id,
             range,
             min_event_rev,
-            prev_kv,
-            no_put,
-            no_delete,
+            prev_kv: creq.prev_kv,
+            no_put: creq.filters.contains(&(FilterType::Noput as i32)),
+            no_delete: creq.filters.contains(&(FilterType::Nodelete as i32)),
         },
-        cursor,
-        head,
-        progress_notify,
-        progress_interval,
+        WatcherState {
+            cursor,
+            batch: Vec::with_capacity(EVENT_BATCH_SIZE),
+            peeked: None,
+            last_notified_rev: head,
+            lease_pin,
+        },
+        creq.progress_notify,
+        backend.config().watch_progress_interval,
         progress_rx,
         cancel_rx,
     ));
@@ -456,6 +450,41 @@ async fn handle_create<S: KvStore>(
     true
 }
 
+struct WatcherLeasePin<S: KvStore> {
+    pin: Option<WatcherPin>,
+    backend: Arc<EtcdBackend<S>>,
+}
+
+impl<S: KvStore> WatcherLeasePin<S> {
+    fn new(backend: Arc<EtcdBackend<S>>, pin: WatcherPin) -> Self {
+        Self {
+            pin: Some(pin),
+            backend,
+        }
+    }
+
+    fn advance(&mut self, rev: u64) {
+        if let Some(pin) = &mut self.pin {
+            pin.advance(rev);
+        }
+    }
+}
+
+impl<S: KvStore> Drop for WatcherLeasePin<S> {
+    fn drop(&mut self) {
+        self.pin.take();
+        self.backend.prune_lease_history();
+    }
+}
+
+struct WatcherState<S: KvStore> {
+    cursor: S::Watch,
+    batch: Vec<WatchEvent>,
+    peeked: Option<WatchEvent>,
+    last_notified_rev: u64,
+    lease_pin: WatcherLeasePin<S>,
+}
+
 struct WatcherCtx<S: KvStore> {
     backend: Arc<EtcdBackend<S>>,
     sink: OutboundSink,
@@ -467,17 +496,50 @@ struct WatcherCtx<S: KvStore> {
     no_delete: bool,
 }
 
+async fn next_cursor_event<C: WatchCursor>(
+    cursor: &mut C,
+    peeked: &mut Option<WatchEvent>,
+) -> Result<WatchEvent, StoreError> {
+    if let Some(ev) = peeked.take() {
+        return Ok(ev);
+    }
+    cursor.next_event().await
+}
+
+/// Drain immediately ready events into `batch` without ever splitting a single
+/// revision across batches. Once `batch.len() >= EVENT_BATCH_SIZE`, stops at the
+/// first event of a NEW revision, stashing it in `peeked`.
+fn drain_complete_revisions<C: WatchCursor>(
+    cursor: &mut C,
+    batch: &mut Vec<WatchEvent>,
+    peeked: &mut Option<WatchEvent>,
+) -> Option<StoreError> {
+    let mut last_rev = batch.last()?.rev();
+    loop {
+        match cursor.try_next() {
+            Ok(Some(ev)) => {
+                let rev = ev.rev();
+                if batch.len() >= EVENT_BATCH_SIZE && rev != last_rev {
+                    *peeked = Some(ev);
+                    return None;
+                }
+                last_rev = rev;
+                batch.push(ev);
+            }
+            Ok(None) => return None,
+            Err(err) => return Some(err),
+        }
+    }
+}
+
 async fn run_watcher<S: KvStore>(
     ctx: WatcherCtx<S>,
-    mut cursor: S::Watch,
-    initial_rev: u64,
+    mut state: WatcherState<S>,
     progress_notify: bool,
     progress_interval: Duration,
     mut progress_rx: mpsc::Receiver<ProgressBarrier>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
-    let mut last_notified_rev = initial_rev;
-    let mut batch: Vec<WatchEvent> = Vec::with_capacity(EVENT_BATCH_SIZE);
     let mut interval = tokio::time::interval(progress_interval.max(Duration::from_millis(50)));
     // Consume the immediate first tick so periodic progress fires after one full interval.
     interval.tick().await;
@@ -498,9 +560,7 @@ async fn run_watcher<S: KvStore>(
             Some(barrier) = progress_rx.recv() => {
                 match flush_to_barrier(
                     &ctx,
-                    &mut cursor,
-                    &mut batch,
-                    &mut last_notified_rev,
+                    &mut state,
                     barrier.barrier_rev,
                     None,
                     &mut cancel_rx,
@@ -520,16 +580,23 @@ async fn run_watcher<S: KvStore>(
                 }
             }
 
-            ev_res = cursor.next_event() => {
+            ev_res = next_cursor_event(&mut state.cursor, &mut state.peeked) => {
                 match ev_res {
                     Ok(ev) => {
-                        batch.clear();
-                        batch.push(ev);
-                        let mut overflow_err = None;
-                        if let Err(err) = cursor.try_next_batch(&mut batch, EVENT_BATCH_SIZE - 1) {
-                            overflow_err = Some(err);
-                        }
-                        match emit_batch(&ctx, &batch, &mut last_notified_rev, &mut cancel_rx).await {
+                        state.batch.clear();
+                        state.batch.push(ev);
+                        let overflow_err = drain_complete_revisions(
+                            &mut state.cursor,
+                            &mut state.batch,
+                            &mut state.peeked,
+                        );
+                        match emit_batch(
+                            &ctx,
+                            &state.batch,
+                            &mut state.last_notified_rev,
+                            &mut state.lease_pin,
+                            &mut cancel_rx,
+                        ).await {
                             SendOutcome::Sent => {
                                 if progress_notify {
                                     interval.reset();
@@ -559,16 +626,14 @@ async fn run_watcher<S: KvStore>(
                 let barrier_rev = ctx.backend.read_barrier_revision().await;
                 match flush_to_barrier(
                     &ctx,
-                    &mut cursor,
-                    &mut batch,
-                    &mut last_notified_rev,
+                    &mut state,
                     barrier_rev,
                     Some(MAX_PERIODIC_FLUSH_CHUNKS),
                     &mut cancel_rx,
                 ).await {
                     FlushOutcome::CaughtUp => {
-                        let rev = last_notified_rev.max(barrier_rev);
-                        last_notified_rev = rev;
+                        let rev = state.last_notified_rev.max(barrier_rev);
+                        state.last_notified_rev = rev;
                         let resp = WatchResponse {
                             header: Some(ctx.backend.header(rev)),
                             watch_id: ctx.watch_id,
@@ -613,15 +678,21 @@ enum FlushOutcome {
 
 async fn flush_to_barrier<S: KvStore>(
     ctx: &WatcherCtx<S>,
-    cursor: &mut S::Watch,
-    batch: &mut Vec<WatchEvent>,
-    last_notified_rev: &mut u64,
+    state: &mut WatcherState<S>,
     barrier_rev: u64,
     max_chunks: Option<usize>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> FlushOutcome {
     let mut chunks = 0usize;
     loop {
+        if state
+            .peeked
+            .as_ref()
+            .is_some_and(|ev| ev.rev().get() > barrier_rev)
+        {
+            state.lease_pin.advance(barrier_rev);
+            return FlushOutcome::CaughtUp;
+        }
         if let Some(limit) = max_chunks {
             if chunks >= limit {
                 return FlushOutcome::ChunkLimit;
@@ -629,133 +700,139 @@ async fn flush_to_barrier<S: KvStore>(
         }
         chunks += 1;
 
-        batch.clear();
-        match cursor.try_next_batch(batch, EVENT_BATCH_SIZE) {
-            Ok(0) => return FlushOutcome::CaughtUp,
-            Ok(_) => {
-                let past_barrier = batch.last().is_some_and(|e| e.rev().get() > barrier_rev);
-                match emit_batch(ctx, batch, last_notified_rev, cancel_rx).await {
-                    SendOutcome::Sent => {}
-                    SendOutcome::Canceled => return FlushOutcome::Canceled,
-                    SendOutcome::Closed => return FlushOutcome::Terminated,
-                }
-                if past_barrier {
+        let first = match state.peeked.take() {
+            Some(ev) => ev,
+            None => match state.cursor.try_next() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => {
+                    state.lease_pin.advance(barrier_rev);
                     return FlushOutcome::CaughtUp;
                 }
-            }
-            Err(err) => {
-                if !batch.is_empty() {
-                    match emit_batch(ctx, batch, last_notified_rev, cancel_rx).await {
-                        SendOutcome::Sent => {}
-                        SendOutcome::Canceled => return FlushOutcome::Canceled,
-                        SendOutcome::Closed => return FlushOutcome::Terminated,
-                    }
+                Err(err) => {
+                    emit_cursor_error(ctx, err).await;
+                    return FlushOutcome::Terminated;
                 }
-                emit_cursor_error(ctx, err).await;
-                return FlushOutcome::Terminated;
-            }
+            },
+        };
+
+        state.batch.clear();
+        state.batch.push(first);
+        let overflow_err =
+            drain_complete_revisions(&mut state.cursor, &mut state.batch, &mut state.peeked);
+        let past_barrier = state
+            .batch
+            .last()
+            .is_some_and(|e| e.rev().get() > barrier_rev);
+
+        match emit_batch(
+            ctx,
+            &state.batch,
+            &mut state.last_notified_rev,
+            &mut state.lease_pin,
+            cancel_rx,
+        )
+        .await
+        {
+            SendOutcome::Sent => {}
+            SendOutcome::Canceled => return FlushOutcome::Canceled,
+            SendOutcome::Closed => return FlushOutcome::Terminated,
+        }
+
+        if let Some(err) = overflow_err {
+            emit_cursor_error(ctx, err).await;
+            return FlushOutcome::Terminated;
+        }
+        if past_barrier {
+            state.lease_pin.advance(barrier_rev);
+            return FlushOutcome::CaughtUp;
         }
     }
 }
 
-async fn emit_batch<S: KvStore>(
+fn convert_watch_event<S: KvStore>(
     ctx: &WatcherCtx<S>,
-    batch: &[WatchEvent],
+    ev: &WatchEvent,
     last_notified_rev: &mut u64,
+) -> Option<mvccpb::Event> {
+    if ev.rev().get() < ctx.min_event_rev {
+        return None;
+    }
+    match ev {
+        WatchEvent::Added { entry } => {
+            if ctx.no_put || !ctx.range.matches(&entry.key) {
+                return None;
+            }
+            Some(mvccpb::Event {
+                r#type: EventType::Put as i32,
+                kv: Some(ctx.backend.entry_to_kv(entry)),
+                prev_kv: None,
+            })
+        }
+        WatchEvent::Modified { entry, prev } => {
+            if ctx.no_put || !ctx.range.matches(&entry.key) {
+                return None;
+            }
+            Some(mvccpb::Event {
+                r#type: EventType::Put as i32,
+                kv: Some(ctx.backend.entry_to_kv(entry)),
+                prev_kv: ctx.prev_kv.then(|| ctx.backend.entry_to_kv(prev)),
+            })
+        }
+        WatchEvent::Deleted { prev, rev: del_rev } => {
+            if ctx.no_delete || !ctx.range.matches(&prev.key) {
+                return None;
+            }
+            Some(mvccpb::Event {
+                r#type: EventType::Delete as i32,
+                kv: Some(KeyValue {
+                    key: prev.key.to_vec(),
+                    create_revision: 0,
+                    mod_revision: del_rev.get() as i64,
+                    version: 0,
+                    value: Vec::new(),
+                    lease: 0,
+                }),
+                prev_kv: ctx.prev_kv.then(|| ctx.backend.entry_to_kv(prev)),
+            })
+        }
+        WatchEvent::Bookmark { rev: bm_rev, .. } => {
+            *last_notified_rev = (*last_notified_rev).max(bm_rev.get());
+            None
+        }
+    }
+}
+
+/// Split an oversized single-revision event list into chunks that each fit
+/// within `max_bytes` (taking at least one event per chunk).
+fn split_single_revision_chunks(
+    events: Vec<mvccpb::Event>,
+    max_bytes: usize,
+) -> Vec<Vec<mvccpb::Event>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+    for ev in events {
+        let ev_bytes = ev.encoded_len();
+        if !current.is_empty() && current_bytes.saturating_add(ev_bytes) > max_bytes {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(ev_bytes);
+        current.push(ev);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+async fn send_events_response<S: KvStore>(
+    ctx: &WatcherCtx<S>,
+    header_rev: u64,
+    fragment: bool,
+    events: Vec<mvccpb::Event>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> SendOutcome {
-    let mut events = Vec::new();
-    let mut chunk_bytes = 0usize;
-    let mut max_rev = 0u64;
-
-    for ev in batch {
-        let rev = ev.rev().get();
-        if rev < ctx.min_event_rev {
-            continue;
-        }
-        let converted = match ev {
-            WatchEvent::Added { entry } => {
-                if ctx.no_put || !ctx.range.matches(&entry.key) {
-                    continue;
-                }
-                Some(mvccpb::Event {
-                    r#type: EventType::Put as i32,
-                    kv: Some(ctx.backend.entry_to_kv(entry)),
-                    prev_kv: None,
-                })
-            }
-            WatchEvent::Modified { entry, prev } => {
-                if ctx.no_put || !ctx.range.matches(&entry.key) {
-                    continue;
-                }
-                Some(mvccpb::Event {
-                    r#type: EventType::Put as i32,
-                    kv: Some(ctx.backend.entry_to_kv(entry)),
-                    prev_kv: ctx.prev_kv.then(|| ctx.backend.entry_to_kv(prev)),
-                })
-            }
-            WatchEvent::Deleted { prev, rev: del_rev } => {
-                if ctx.no_delete || !ctx.range.matches(&prev.key) {
-                    continue;
-                }
-                Some(mvccpb::Event {
-                    r#type: EventType::Delete as i32,
-                    kv: Some(KeyValue {
-                        key: prev.key.to_vec(),
-                        create_revision: 0,
-                        mod_revision: del_rev.get() as i64,
-                        version: 0,
-                        value: Vec::new(),
-                        lease: 0,
-                    }),
-                    prev_kv: ctx.prev_kv.then(|| ctx.backend.entry_to_kv(prev)),
-                })
-            }
-            WatchEvent::Bookmark { rev: bm_rev, .. } => {
-                *last_notified_rev = (*last_notified_rev).max(bm_rev.get());
-                None
-            }
-        };
-
-        if let Some(proto_ev) = converted {
-            let ev_bytes = proto_ev.encoded_len();
-            // Flush current chunk before exceeding `MAX_WATCH_RESPONSE_BYTES`
-            // (never splitting an empty chunk).
-            if !events.is_empty() && chunk_bytes.saturating_add(ev_bytes) > MAX_WATCH_RESPONSE_BYTES
-            {
-                let header_rev = max_rev.max(*last_notified_rev);
-                *last_notified_rev = header_rev;
-                let resp = WatchResponse {
-                    header: Some(ctx.backend.header(header_rev)),
-                    watch_id: ctx.watch_id,
-                    created: false,
-                    canceled: false,
-                    compact_revision: 0,
-                    cancel_reason: String::new(),
-                    fragment: false,
-                    events: std::mem::take(&mut events),
-                };
-                match ctx.sink.send_cancellable(resp, cancel_rx).await {
-                    SendOutcome::Sent => {
-                        chunk_bytes = 0;
-                    }
-                    other => return other,
-                }
-            }
-            max_rev = max_rev.max(rev);
-            chunk_bytes = chunk_bytes.saturating_add(ev_bytes);
-            events.push(proto_ev);
-        }
-    }
-
-    if events.is_empty() {
-        return SendOutcome::Sent;
-    }
-
-    // Use `max_rev` (never sampling a newer store head ahead of queued events).
-    let header_rev = max_rev.max(*last_notified_rev);
-    *last_notified_rev = header_rev;
-
     let resp = WatchResponse {
         header: Some(ctx.backend.header(header_rev)),
         watch_id: ctx.watch_id,
@@ -763,10 +840,116 @@ async fn emit_batch<S: KvStore>(
         canceled: false,
         compact_revision: 0,
         cancel_reason: String::new(),
-        fragment: false,
+        fragment,
         events,
     };
     ctx.sink.send_cancellable(resp, cancel_rx).await
+}
+
+async fn emit_batch<S: KvStore>(
+    ctx: &WatcherCtx<S>,
+    batch: &[WatchEvent],
+    last_notified_rev: &mut u64,
+    lease_pin: &mut WatcherLeasePin<S>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> SendOutcome {
+    emit_batch_with_limit(
+        ctx,
+        batch,
+        last_notified_rev,
+        lease_pin,
+        MAX_WATCH_RESPONSE_BYTES,
+        cancel_rx,
+    )
+    .await
+}
+
+async fn emit_batch_with_limit<S: KvStore>(
+    ctx: &WatcherCtx<S>,
+    batch: &[WatchEvent],
+    last_notified_rev: &mut u64,
+    lease_pin: &mut WatcherLeasePin<S>,
+    max_response_bytes: usize,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> SendOutcome {
+    let batch_max_rev = batch.iter().map(|e| e.rev().get()).max().unwrap_or(0);
+    let mut out_events: Vec<mvccpb::Event> = Vec::new();
+    let mut out_bytes = 0usize;
+    let mut out_max_rev = 0u64;
+
+    let mut i = 0usize;
+    while i < batch.len() {
+        let rev = batch[i].rev().get();
+        let mut rev_events = Vec::new();
+        let mut rev_bytes = 0usize;
+        while i < batch.len() && batch[i].rev().get() == rev {
+            if let Some(proto_ev) = convert_watch_event(ctx, &batch[i], last_notified_rev) {
+                rev_bytes = rev_bytes.saturating_add(proto_ev.encoded_len());
+                rev_events.push(proto_ev);
+            }
+            i += 1;
+        }
+        if rev_events.is_empty() {
+            continue;
+        }
+
+        // Flush accumulated earlier revisions cleanly BEFORE adding `rev` if
+        // combining them would exceed the frame byte limit (`fragment: false`
+        // because the split is BETWEEN distinct revisions).
+        if !out_events.is_empty() && out_bytes.saturating_add(rev_bytes) > max_response_bytes {
+            let header_rev = out_max_rev.max(*last_notified_rev);
+            *last_notified_rev = header_rev;
+            let outcome = send_events_response(
+                ctx,
+                header_rev,
+                false,
+                std::mem::take(&mut out_events),
+                cancel_rx,
+            )
+            .await;
+            if outcome != SendOutcome::Sent {
+                return outcome;
+            }
+            out_bytes = 0;
+        }
+
+        if rev_bytes <= max_response_bytes {
+            out_events.extend(rev_events);
+            out_bytes = out_bytes.saturating_add(rev_bytes);
+            out_max_rev = out_max_rev.max(rev);
+        } else {
+            // Single revision alone exceeds `max_response_bytes`: emit non-final
+            // chunks with `fragment: true` and the final chunk with `fragment: false`.
+            let chunks = split_single_revision_chunks(rev_events, max_response_bytes);
+            let total_chunks = chunks.len();
+            let header_rev = rev.max(*last_notified_rev);
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let is_final = idx + 1 == total_chunks;
+                if is_final {
+                    *last_notified_rev = header_rev;
+                }
+                let outcome =
+                    send_events_response(ctx, header_rev, !is_final, chunk, cancel_rx).await;
+                if outcome != SendOutcome::Sent {
+                    return outcome;
+                }
+            }
+        }
+    }
+
+    if !out_events.is_empty() {
+        let header_rev = out_max_rev.max(*last_notified_rev);
+        *last_notified_rev = header_rev;
+        let outcome = send_events_response(ctx, header_rev, false, out_events, cancel_rx).await;
+        if outcome != SendOutcome::Sent {
+            return outcome;
+        }
+    }
+
+    if batch_max_rev > 0 {
+        lease_pin.advance(batch_max_rev);
+    }
+    SendOutcome::Sent
 }
 
 async fn emit_canceled<S: KvStore>(ctx: &WatcherCtx<S>) {
@@ -826,4 +1009,188 @@ async fn send_compacted<S: KvStore>(
         events: Vec::new(),
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ShimConfig;
+    use bytes::Bytes;
+    use rk_mvcc_cacher::MvccCacher;
+    use rk_store_api::KvEntry;
+
+    fn make_added(key: &[u8], val_len: usize, rev: u64) -> WatchEvent {
+        WatchEvent::Added {
+            entry: KvEntry {
+                key: Bytes::copy_from_slice(key),
+                value: Bytes::from(vec![b'x'; val_len]),
+                create_rev: Revision(rev),
+                mod_rev: Revision(rev),
+                version: 1,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn emit_batch_flushes_cleanly_between_revs_and_fragments_oversized_single_rev() {
+        let store = Arc::new(MvccCacher::new());
+        let backend = Arc::new(EtcdBackend::new(store, ShimConfig::default()));
+        let (tx, mut rx) = mpsc::channel(16);
+        let sink = OutboundSink::new(tx);
+        let ctx = WatcherCtx {
+            backend: Arc::clone(&backend),
+            sink,
+            watch_id: 1,
+            range: KeyRange::All,
+            min_event_rev: 1,
+            prev_kv: false,
+            no_put: false,
+            no_delete: false,
+        };
+        let pin = backend.register_watcher_pin(1);
+        let mut lease_pin = WatcherLeasePin::new(Arc::clone(&backend), pin);
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut last_rev = 1u64;
+
+        // Two distinct revisions each ~70 bytes, with limit 100 bytes -> flushed between revisions with fragment=false.
+        let batch_two_revs = vec![make_added(b"/a", 40, 2), make_added(b"/b", 40, 3)];
+        let out = emit_batch_with_limit(
+            &ctx,
+            &batch_two_revs,
+            &mut last_rev,
+            &mut lease_pin,
+            100,
+            &mut cancel_rx,
+        )
+        .await;
+        assert_eq!(out, SendOutcome::Sent);
+        let r1 = rx.try_recv().unwrap().0.unwrap();
+        let r2 = rx.try_recv().unwrap().0.unwrap();
+        assert!(!r1.fragment && r1.events.len() == 1);
+        assert!(!r2.fragment && r2.events.len() == 1);
+
+        // Single revision with 3 events (~70 bytes each) under 100 byte limit -> fragment=true, true, false.
+        let batch_one_rev = vec![
+            make_added(b"/c1", 40, 4),
+            make_added(b"/c2", 40, 4),
+            make_added(b"/c3", 40, 4),
+        ];
+        let out = emit_batch_with_limit(
+            &ctx,
+            &batch_one_rev,
+            &mut last_rev,
+            &mut lease_pin,
+            100,
+            &mut cancel_rx,
+        )
+        .await;
+        assert_eq!(out, SendOutcome::Sent);
+        let f1 = rx.try_recv().unwrap().0.unwrap();
+        let f2 = rx.try_recv().unwrap().0.unwrap();
+        let f3 = rx.try_recv().unwrap().0.unwrap();
+        assert!(f1.fragment && f1.events.len() == 1);
+        assert!(f2.fragment && f2.events.len() == 1);
+        assert!(!f3.fragment && f3.events.len() == 1);
+    }
+
+    #[tokio::test]
+    async fn watcher_pin_preserves_leases_when_compacted_before_cursor_drains() {
+        use crate::proto::etcdserverpb::{CompactionRequest, LeaseGrantRequest, PutRequest};
+
+        let store = Arc::new(MvccCacher::new());
+        let backend = Arc::new(EtcdBackend::new(Arc::clone(&store), ShimConfig::default()));
+        backend
+            .lease_grant(LeaseGrantRequest { id: 77, ttl: 60 })
+            .await
+            .unwrap();
+
+        // Register a live watcher pin + cursor BEFORE any writes and do NOT poll
+        // the cursor until AFTER put(lease=77), update(lease=0), and Compact!
+        let start_rev = store.current_revision();
+        let pin = backend.register_watcher_pin(start_rev.get());
+        let mut cursor = store.subscribe(b"/k", start_rev).unwrap();
+
+        let r1 = backend
+            .put(PutRequest {
+                key: b"/k".to_vec(),
+                value: b"v1".to_vec(),
+                lease: 77,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+        let r2 = backend
+            .put(PutRequest {
+                key: b"/k".to_vec(),
+                value: b"v2".to_vec(),
+                lease: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+        let r3 = backend
+            .put(PutRequest {
+                key: b"/other".to_vec(),
+                value: b"z".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+
+        // Compact to r3 BEFORE draining the watcher cursor!
+        backend
+            .compact(CompactionRequest {
+                revision: r3 as i64,
+                physical: true,
+            })
+            .await
+            .unwrap();
+
+        // Now drain the cursor and emit via `emit_batch`: lease 77 MUST survive
+        // on BOTH `kv.lease` of r1 AND `prev_kv.lease` of r2!
+        let mut batch = Vec::new();
+        while let Some(ev) = cursor.try_next().unwrap() {
+            batch.push(ev);
+        }
+        assert_eq!(batch.len(), 2);
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let ctx = WatcherCtx {
+            backend: Arc::clone(&backend),
+            sink: OutboundSink::new(tx),
+            watch_id: 1,
+            range: KeyRange::Single(b"/k".to_vec()),
+            min_event_rev: r1,
+            prev_kv: true,
+            no_put: false,
+            no_delete: false,
+        };
+        let mut lease_pin = WatcherLeasePin::new(Arc::clone(&backend), pin);
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut last_rev = start_rev.get();
+
+        let out = emit_batch(&ctx, &batch, &mut last_rev, &mut lease_pin, &mut cancel_rx).await;
+        assert_eq!(out, SendOutcome::Sent);
+
+        let resp = rx.try_recv().unwrap().0.unwrap();
+        assert_eq!(resp.events.len(), 2);
+        assert_eq!(resp.events[0].kv.as_ref().unwrap().mod_revision, r1 as i64);
+        assert_eq!(resp.events[0].kv.as_ref().unwrap().lease, 77);
+        assert_eq!(resp.events[1].kv.as_ref().unwrap().mod_revision, r2 as i64);
+        assert_eq!(resp.events[1].kv.as_ref().unwrap().lease, 0);
+        assert_eq!(resp.events[1].prev_kv.as_ref().unwrap().lease, 77);
+
+        // Once the watcher drops its pin, deferred lease-history pruning reclaims `/k`.
+        drop(lease_pin);
+        assert_eq!(backend.leases().history_key_count(), 0);
+    }
 }

@@ -98,6 +98,13 @@ impl RingEntry {
             RingEntry::Batch(ds) => ds.as_slice(),
         }
     }
+
+    fn len(&self) -> usize {
+        match self {
+            RingEntry::Single(_) => 1,
+            RingEntry::Batch(ds) => ds.len(),
+        }
+    }
 }
 
 /// Bounded, dense, revision-indexed delta history.
@@ -105,6 +112,7 @@ impl RingEntry {
 pub struct DeltaRing {
     deltas: VecDeque<RingEntry>,
     floor: u64,
+    events: usize,
     charged: usize,
     max_events: usize,
     max_bytes: usize,
@@ -119,6 +127,7 @@ impl DeltaRing {
         DeltaRing {
             deltas: VecDeque::new(),
             floor,
+            events: 0,
             charged: 0,
             max_events: max_events.max(1),
             max_bytes,
@@ -135,9 +144,9 @@ impl DeltaRing {
         self.floor + self.deltas.len() as u64
     }
 
-    /// Retained deltas.
+    /// Retained deltas (counting each individual key mutation across batches).
     pub fn len(&self) -> usize {
-        self.deltas.len()
+        self.events
     }
 
     /// `true` when no history is retained.
@@ -178,10 +187,11 @@ impl DeltaRing {
             "all deltas in a batch must share the same revision"
         );
         self.charged += entry.charge();
+        self.events += entry.len();
         self.deltas.push_back(entry);
-        // Strict budgets: even the just-pushed delta is evicted when it alone exceeds
-        // the byte budget (its history is then compacted away, floor == head).
-        while self.deltas.len() > self.max_events || self.charged > self.max_bytes {
+        // Strict budgets: even the just-pushed delta/batch is evicted when it alone
+        // exceeds the event or byte budget (its history is compacted away, floor == head).
+        while self.events > self.max_events || self.charged > self.max_bytes {
             self.evict_front();
         }
         self.floor
@@ -190,6 +200,7 @@ impl DeltaRing {
     fn evict_front(&mut self) {
         if let Some(entry) = self.deltas.pop_front() {
             self.charged -= entry.charge();
+            self.events -= entry.len();
             self.floor = entry.rev();
         }
     }
@@ -349,5 +360,32 @@ mod tests {
         assert_eq!(r.range(11, 11).count(), 0, "empty interval");
         assert_eq!(r.range(11, 9).count(), 0, "inverted interval");
         assert_eq!(r.range(0, 11).map(|d| d.rev).collect::<Vec<_>>(), [10, 11]);
+    }
+
+    #[test]
+    fn batch_counts_individual_events_against_max_events_budget() {
+        let mut r = DeltaRing::new(100, 1, usize::MAX);
+        // A 2-event batch exceeds `max_events = 1` and must be evicted immediately.
+        let floor = r.push_batch(vec![d(101, 0), d(101, 0)]);
+        assert_eq!(floor, 101);
+        assert!(r.is_empty());
+        assert_eq!(
+            (r.len(), r.floor(), r.head(), r.charged_bytes()),
+            (0, 101, 101, 0)
+        );
+        assert!(matches!(r.check(100), Err(StoreError::Compacted { .. })));
+        assert!(r.check(101).is_ok());
+
+        // Subsequent single delta still indexes densely at 102.
+        assert_eq!(r.push(d(102, 0)), 101);
+        assert_eq!((r.len(), r.floor(), r.head()), (1, 101, 102));
+
+        // With `max_events = 3`, a 2-event batch counts as 2 events; pushing a second
+        // 2-event batch evicts the first (4 > 3 -> 2 retained).
+        let mut r2 = DeltaRing::new(100, 3, usize::MAX);
+        assert_eq!(r2.push_batch(vec![d(101, 0), d(101, 0)]), 100);
+        assert_eq!((r2.len(), r2.head()), (2, 101));
+        assert_eq!(r2.push_batch(vec![d(102, 0), d(102, 0)]), 101);
+        assert_eq!((r2.len(), r2.floor(), r2.head()), (2, 101, 102));
     }
 }

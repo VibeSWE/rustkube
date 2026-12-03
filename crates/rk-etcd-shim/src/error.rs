@@ -111,6 +111,7 @@ pub fn empty_watcher_range() -> Box<Status> {
 }
 
 /// Map a [`StoreError`] into the closest canonical etcd gRPC [`Status`].
+#[allow(clippy::needless_pass_by_value)]
 pub fn map_store_error(err: StoreError) -> Box<Status> {
     match err {
         StoreError::Compacted { .. } => compacted(),

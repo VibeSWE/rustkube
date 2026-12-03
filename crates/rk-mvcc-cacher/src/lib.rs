@@ -648,88 +648,11 @@ impl MvccCacher {
             return Err(StoreError::Transient("revision space exhausted"));
         }
         let rev = Revision(snap.rev + 1);
-        let flags = req.return_flags;
-
-        let mut tree = snap.tree.clone();
-        let mut deltas: Vec<Arc<Delta>> = Vec::with_capacity(req.ops.len());
-        let mut results: Vec<BatchOpResult> = Vec::with_capacity(req.ops.len());
-
-        // Stage all ops into the CoW tree copy first; any error (e.g. bad rv_offset)
-        // aborts before mutating shared state.
-        for op in req.ops {
-            let prev = tree.get(&op.key).cloned();
-            match op.op {
-                WriteOp::Put {
-                    value, rv_offset, ..
-                } => {
-                    let value = match rv_offset {
-                        Some(off) => {
-                            let mut buf = value.to_vec();
-                            rev.patch_fixed_ascii(&mut buf, off as usize)
-                                .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
-                            Bytes::from(buf)
-                        }
-                        None => value,
-                    };
-                    let cur = Arc::new(KvEntry {
-                        key: op.key.clone(),
-                        value,
-                        create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
-                        mod_rev: rev,
-                        version: prev.as_ref().map_or(1, |p| p.version + 1),
-                    });
-                    tree.upsert(cur.clone());
-                    let prev_ret = if flags.return_prev {
-                        prev.as_deref().cloned()
-                    } else {
-                        None
-                    };
-                    let cur_ret = if flags.return_current {
-                        Some(KvEntry::clone(&cur))
-                    } else {
-                        None
-                    };
-                    deltas.push(Arc::new(Delta {
-                        rev: rev.get(),
-                        key: op.key,
-                        prev,
-                        cur: Some(cur),
-                    }));
-                    results.push(BatchOpResult {
-                        mutated: true,
-                        prev: prev_ret,
-                        current: cur_ret,
-                    });
-                }
-                WriteOp::Delete => {
-                    if prev.is_some() {
-                        tree.remove(&op.key);
-                        let prev_ret = if flags.return_prev {
-                            prev.as_deref().cloned()
-                        } else {
-                            None
-                        };
-                        deltas.push(Arc::new(Delta {
-                            rev: rev.get(),
-                            key: op.key,
-                            prev,
-                            cur: None,
-                        }));
-                        results.push(BatchOpResult {
-                            mutated: true,
-                            prev: prev_ret,
-                            current: None,
-                        });
-                    } else {
-                        results.push(BatchOpResult {
-                            mutated: false,
-                            prev: None,
-                            current: None,
-                        });
-                    }
-                }
-            }
-        }
+        let StagedBatch {
+            tree,
+            deltas,
+            results,
+        } = stage_batch_ops(&snap.tree, req, rev)?;
 
         // Run label extractors *before* mutating shared state for panic safety.
         let prepared: Vec<_> = match &core.index {
@@ -770,13 +693,7 @@ impl MvccCacher {
 
         // 3. Fan out all deltas of this atomic revision to scoped watchers.
         let mut wakers = std::mem::take(&mut w.wakers);
-        let mut overflowed = 0u64;
-        {
-            let mut hub = lock(&core.hub);
-            for delta in &deltas {
-                overflowed += hub.fanout(delta, &mut wakers);
-            }
-        }
+        let overflowed = lock(&core.hub).fanout_batch(&deltas, &mut wakers);
         if overflowed > 0 {
             core.overflows.fetch_add(overflowed, Ordering::Relaxed);
         }
@@ -1109,6 +1026,99 @@ impl MvccCacher {
             bookmarks: false,
         }
     }
+}
+
+struct StagedBatch {
+    tree: Tree,
+    deltas: Vec<Arc<Delta>>,
+    results: Vec<BatchOpResult>,
+}
+
+/// Stage all operations of a [`BatchTxnRequest`] onto a CoW copy of `base`,
+/// returning the mutated tree, revision deltas, and per-op results.
+fn stage_batch_ops(
+    base: &Tree,
+    req: BatchTxnRequest,
+    rev: Revision,
+) -> Result<StagedBatch, StoreError> {
+    let flags = req.return_flags;
+    let mut tree = base.clone();
+    let mut deltas = Vec::with_capacity(req.ops.len());
+    let mut results = Vec::with_capacity(req.ops.len());
+
+    for op in req.ops {
+        let prev = tree.get(&op.key).cloned();
+        match op.op {
+            WriteOp::Put {
+                value, rv_offset, ..
+            } => {
+                let value = match rv_offset {
+                    Some(off) => {
+                        let mut buf = value.to_vec();
+                        rev.patch_fixed_ascii(&mut buf, off as usize)
+                            .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+                        Bytes::from(buf)
+                    }
+                    None => value,
+                };
+                let cur = Arc::new(KvEntry {
+                    key: op.key.clone(),
+                    value,
+                    create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
+                    mod_rev: rev,
+                    version: prev.as_ref().map_or(1, |p| p.version + 1),
+                });
+                tree.upsert(cur.clone());
+                let prev_ret = flags
+                    .return_prev
+                    .then(|| prev.as_deref().cloned())
+                    .flatten();
+                let cur_ret = flags.return_current.then(|| KvEntry::clone(&cur));
+                deltas.push(Arc::new(Delta {
+                    rev: rev.get(),
+                    key: op.key,
+                    prev,
+                    cur: Some(cur),
+                }));
+                results.push(BatchOpResult {
+                    mutated: true,
+                    prev: prev_ret,
+                    current: cur_ret,
+                });
+            }
+            WriteOp::Delete => {
+                if prev.is_some() {
+                    tree.remove(&op.key);
+                    let prev_ret = flags
+                        .return_prev
+                        .then(|| prev.as_deref().cloned())
+                        .flatten();
+                    deltas.push(Arc::new(Delta {
+                        rev: rev.get(),
+                        key: op.key,
+                        prev,
+                        cur: None,
+                    }));
+                    results.push(BatchOpResult {
+                        mutated: true,
+                        prev: prev_ret,
+                        current: None,
+                    });
+                } else {
+                    results.push(BatchOpResult {
+                        mutated: false,
+                        prev: None,
+                        current: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(StagedBatch {
+        tree,
+        deltas,
+        results,
+    })
 }
 
 /// Collect up to `limit` live entries of `prefix` from `lo`, merging the reverse

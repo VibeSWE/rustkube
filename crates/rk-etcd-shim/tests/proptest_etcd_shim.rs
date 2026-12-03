@@ -239,7 +239,7 @@ impl RefModel {
     }
 
     fn delete_range(&mut self, key: &[u8], range_end: &[u8]) -> (i64, i64) {
-        let kr = KeyRange::classify(key, range_end).unwrap();
+        let kr = KeyRange::classify(key, range_end).expect("valid key range");
         let to_del: Vec<Vec<u8>> = self
             .head_map()
             .keys()
@@ -312,15 +312,17 @@ impl RefModel {
     ) -> Result<(bool, i64), &'static str> {
         let (k1, v1, l1) = first;
         let (k2, v2, l2) = second;
+        // Static structural validation runs across BOTH branches before compare
+        // evaluation (matching stock etcd `checkRequestTxn`).
+        if k1 == k2 {
+            return Err("duplicate_key");
+        }
         let exists = self.head_map().contains_key(cmp_key);
         let succeeded = if expect_absent { !exists } else { exists };
         if !succeeded {
             return Ok((false, self.rev));
         }
-        // Pre-validate taken branch atomically: duplicate key or missing lease fails with 0 writes.
-        if k1 == k2 {
-            return Err("duplicate_key");
-        }
+        // Dynamic state validation runs on the taken branch: missing lease fails with 0 writes.
         if (l1 != 0 && !self.leases.contains_key(&l1))
             || (l2 != 0 && !self.leases.contains_key(&l2))
         {

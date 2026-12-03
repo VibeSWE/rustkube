@@ -6,6 +6,7 @@
 //! harnesses can launch it directly as an `etcd` drop-in.
 
 #![warn(missing_docs)]
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -62,6 +63,44 @@ fn split_csv(val: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_flag_value<T: std::str::FromStr>(flag: &str, raw: &str) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    raw.parse()
+        .map_err(|e| format!("invalid {flag} `{raw}`: {e}"))
+}
+
+fn is_ignored_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--data-dir"
+            | "-data-dir"
+            | "--wal-dir"
+            | "--listen-peer-urls"
+            | "-listen-peer-urls"
+            | "--initial-advertise-peer-urls"
+            | "-initial-advertise-peer-urls"
+            | "--listen-metrics-urls"
+            | "--initial-cluster"
+            | "-initial-cluster"
+            | "--initial-cluster-token"
+            | "--initial-cluster-state"
+            | "--logger"
+            | "--log-outputs"
+            | "--auto-compaction-retention"
+            | "--auto-compaction-mode"
+            | "--quota-backend-bytes"
+            | "--snapshot-count"
+            | "--heartbeat-interval"
+            | "--election-timeout"
+            | "--grpc-keepalive-min-time"
+            | "--grpc-keepalive-interval"
+            | "--grpc-keepalive-timeout"
+            | "--experimental-watch-progress-notify-interval"
+    )
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
     let mut iter = args.into_iter().skip(1).peekable();
@@ -101,41 +140,25 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
                 opts.name = next_val(&flag)?;
             }
             "--log-level" | "-log-level" => {
-                let lvl = next_val(&flag)?;
-                if matches!(lvl.as_str(), "error" | "fatal" | "panic") {
+                if matches!(next_val(&flag)?.as_str(), "error" | "fatal" | "panic") {
                     opts.quiet = true;
                 }
             }
             "--ring-max-bytes" => {
-                let raw = next_val(&flag)?;
-                opts.ring_max_bytes = raw
-                    .parse()
-                    .map_err(|e| format!("invalid --ring-max-bytes `{raw}`: {e}"))?;
+                opts.ring_max_bytes = parse_flag_value(&flag, &next_val(&flag)?)?;
             }
             "--ring-max-events" => {
-                let raw = next_val(&flag)?;
-                opts.ring_max_events = raw
-                    .parse()
-                    .map_err(|e| format!("invalid --ring-max-events `{raw}`: {e}"))?;
+                opts.ring_max_events = parse_flag_value(&flag, &next_val(&flag)?)?;
             }
             "--watch-queue-capacity" => {
-                let raw = next_val(&flag)?;
-                opts.watch_queue_capacity = raw
-                    .parse()
-                    .map_err(|e| format!("invalid --watch-queue-capacity `{raw}`: {e}"))?;
+                opts.watch_queue_capacity = parse_flag_value(&flag, &next_val(&flag)?)?;
             }
             "--watch-progress-interval-ms" => {
-                let raw = next_val(&flag)?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|e| format!("invalid --watch-progress-interval-ms `{raw}`: {e}"))?;
+                let ms: u64 = parse_flag_value(&flag, &next_val(&flag)?)?;
                 opts.watch_progress_interval = Duration::from_millis(ms);
             }
             "--min-lease-ttl" => {
-                let raw = next_val(&flag)?;
-                let secs: i64 = raw
-                    .parse()
-                    .map_err(|e| format!("invalid --min-lease-ttl `{raw}`: {e}"))?;
+                let secs: i64 = parse_flag_value(&flag, &next_val(&flag)?)?;
                 if !(1..=MAX_LEASE_TTL).contains(&secs) {
                     return Err(format!(
                         "--min-lease-ttl must be in 1..={MAX_LEASE_TTL}, got {secs}"
@@ -144,28 +167,20 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
                 opts.min_lease_ttl_secs = secs;
             }
             "--max-request-bytes" | "-max-request-bytes" => {
-                let raw = next_val(&flag)?;
-                let bytes: usize = raw
-                    .parse()
-                    .map_err(|e| format!("invalid --max-request-bytes `{raw}`: {e}"))?;
+                let bytes: usize = parse_flag_value(&flag, &next_val(&flag)?)?;
                 if bytes == 0 {
                     return Err("--max-request-bytes must be > 0".to_owned());
                 }
                 opts.max_request_bytes = bytes;
             }
             "--max-txn-ops" | "-max-txn-ops" => {
-                let raw = next_val(&flag)?;
-                let ops: usize = raw
-                    .parse()
-                    .map_err(|e| format!("invalid --max-txn-ops `{raw}`: {e}"))?;
+                let ops: usize = parse_flag_value(&flag, &next_val(&flag)?)?;
                 if ops == 0 {
                     return Err("--max-txn-ops must be > 0".to_owned());
                 }
                 opts.max_txn_ops = ops;
             }
-            // Standard boolean-only etcd compat flags (never consume the next `--flag`).
             "--unsafe-no-fsync" | "--enable-v2" | "--experimental-initial-corrupt-check" => {
-                // Allow optional explicit `true`/`false` value when not starting with `-`.
                 if inline_val.is_none()
                     && iter
                         .peek()
@@ -174,39 +189,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
                     let _ = iter.next();
                 }
             }
-            // Standard value-bearing etcd flags accepted for drop-in harness compatibility.
-            // Never swallow a subsequent `--flag` if a value was omitted.
-            "--data-dir"
-            | "-data-dir"
-            | "--wal-dir"
-            | "--listen-peer-urls"
-            | "-listen-peer-urls"
-            | "--initial-advertise-peer-urls"
-            | "-initial-advertise-peer-urls"
-            | "--listen-metrics-urls"
-            | "--initial-cluster"
-            | "-initial-cluster"
-            | "--initial-cluster-token"
-            | "--initial-cluster-state"
-            | "--logger"
-            | "--log-outputs"
-            | "--auto-compaction-retention"
-            | "--auto-compaction-mode"
-            | "--quota-backend-bytes"
-            | "--snapshot-count"
-            | "--heartbeat-interval"
-            | "--election-timeout"
-            | "--grpc-keepalive-min-time"
-            | "--grpc-keepalive-interval"
-            | "--grpc-keepalive-timeout"
-            | "--experimental-watch-progress-notify-interval" => {
-                if inline_val.is_none() && iter.peek().is_some_and(|next| !next.starts_with('-')) {
-                    let _ = iter.next();
-                }
-            }
-            // Unknown flags: never swallow a subsequent `--flag` token.
             other
-                if other.starts_with('-')
+                if (is_ignored_value_flag(other) || other.starts_with('-'))
                     && inline_val.is_none()
                     && iter.peek().is_some_and(|next| !next.starts_with('-')) =>
             {
