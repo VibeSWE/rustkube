@@ -39,8 +39,9 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 SCHEMA_VERSION = 1
 HARNESS_VERSION = "1.0.0"
@@ -103,6 +104,23 @@ def parse_duration(spec: str) -> float:
     return total
 
 
+def _fsync_dir(dir_path: pathlib.Path) -> None:
+    """Best-effort fsync of a directory to make renames/creations durable."""
+    try:
+        dir_fd = os.open(str(dir_path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
 def atomic_write_json(path: pathlib.Path, data: Dict[str, Any], pretty: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     indent = 2 if pretty else None
@@ -114,12 +132,56 @@ def atomic_write_json(path: pathlib.Path, data: Dict[str, Any], pretty: bool = T
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, str(path))
+        _fsync_dir(path.parent)
     except Exception:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
         raise
+
+
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
+
+
+def sanitize_url(url: Optional[str]) -> Optional[str]:
+    """Strip any user:pass@ userinfo from a URL before logging or serializing."""
+    if url is None:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return _URL_USERINFO_RE.sub(r"\1", url)
+    if parts.username is None and parts.password is None and "@" not in parts.netloc:
+        return url
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def sanitize_error_text(text: str, raw_url: Optional[str] = None) -> str:
+    """Redact any URL credentials from exception messages or warning text."""
+    out = str(text)
+    if raw_url:
+        clean = sanitize_url(raw_url) or ""
+        if clean != raw_url:
+            out = out.replace(raw_url, clean)
+    return _URL_USERINFO_RE.sub(r"\1", out)
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def safe_float(val: Any) -> Optional[float]:
@@ -149,36 +211,74 @@ class StreamingStats:
     """Bounded-memory summary statistics (exact up to max_exact, then log-linear sketch).
 
     For standard 24h / 60s captures (1,440 samples), stays 100% exact. For ultra-high
-    frequency captures (> 4,096 samples), compacts into a fixed-size log-linear
-    histogram (~2,048 buckets, constant memory O(1)) with <0.5% relative quantile error.
+    frequency captures (> 4,096 samples), compacts into a strictly bounded log-linear
+    histogram (<= max_buckets occupied bins via power-of-2 rebinning, constant O(1) memory).
     """
 
     MAX_EXACT = 4096
-    LOG_BASE = 1.005  # ~0.5% relative bucket width
+    MAX_BUCKETS = 2048
+    LOG_BASE = 1.005  # ~0.5% relative bucket width before coalescing
     MIN_POS = 1e-6
 
-    def __init__(self, max_exact: int = MAX_EXACT) -> None:
+    def __init__(self, max_exact: int = MAX_EXACT, max_buckets: int = MAX_BUCKETS) -> None:
         self.max_exact = max_exact
+        self.max_buckets = max(4, int(max_buckets))
         self.count: int = 0
         self.min_val: Optional[float] = None
         self.max_val: Optional[float] = None
         self._mean: float = 0.0
         self._exact: Optional[List[float]] = []
+        self._bin_scale: int = 1
         self._neg_bins: Dict[int, int] = {}
         self._zero_count: int = 0
         self._pos_bins: Dict[int, int] = {}
 
+    @property
+    def bucket_count(self) -> int:
+        return len(self._pos_bins) + len(self._neg_bins)
+
     def _bin_index(self, abs_val: float) -> int:
         if abs_val < self.MIN_POS:
             return 0
-        return int(math.floor(math.log(abs_val / self.MIN_POS) / math.log(self.LOG_BASE))) + 1
+        raw_idx = int(math.floor(math.log(abs_val / self.MIN_POS) / math.log(self.LOG_BASE)))
+        return (raw_idx // self._bin_scale) + 1
 
     def _bin_bounds(self, idx: int) -> Tuple[float, float]:
         if idx <= 0:
             return (0.0, self.MIN_POS)
-        lo = self.MIN_POS * (self.LOG_BASE ** (idx - 1))
-        hi = self.MIN_POS * (self.LOG_BASE ** idx)
+        exp_lo = (idx - 1) * self._bin_scale
+        exp_hi = idx * self._bin_scale
+        try:
+            lo = self.MIN_POS * (self.LOG_BASE ** exp_lo)
+        except OverflowError:
+            lo = sys.float_info.max
+        try:
+            hi = self.MIN_POS * (self.LOG_BASE ** exp_hi)
+        except OverflowError:
+            hi = sys.float_info.max
         return (lo, hi)
+
+    def _coalesce_bins(self) -> None:
+        """Double bin width (merge adjacent pairs) to keep total occupied bins <= max_buckets."""
+        self._bin_scale *= 2
+        new_pos: Dict[int, int] = {}
+        for idx, c in self._pos_bins.items():
+            nidx = 0 if idx <= 0 else ((idx - 1) // 2) + 1
+            new_pos[nidx] = new_pos.get(nidx, 0) + c
+        new_neg: Dict[int, int] = {}
+        for idx, c in self._neg_bins.items():
+            nidx = 0 if idx <= 0 else ((idx - 1) // 2) + 1
+            new_neg[nidx] = new_neg.get(nidx, 0) + c
+        self._pos_bins = new_pos
+        self._neg_bins = new_neg
+
+    def _enforce_bucket_cap(self) -> None:
+        while self.bucket_count > self.max_buckets:
+            prev_count = self.bucket_count
+            self._coalesce_bins()
+            # Safety guard in case of degenerate configuration
+            if self._bin_scale > (1 << 30) and self.bucket_count >= prev_count:
+                break
 
     def _add_to_bins(self, v: float) -> None:
         if v == 0.0:
@@ -189,6 +289,8 @@ class StreamingStats:
         else:
             idx = self._bin_index(-v)
             self._neg_bins[idx] = self._neg_bins.get(idx, 0) + 1
+        if self.bucket_count > self.max_buckets:
+            self._enforce_bucket_cap()
 
     def _compact(self) -> None:
         if self._exact is None:
@@ -196,6 +298,7 @@ class StreamingStats:
         for v in self._exact:
             self._add_to_bins(v)
         self._exact = None
+        self._enforce_bucket_cap()
 
     def add(self, value: Optional[float]) -> None:
         v = safe_float(value)
@@ -294,13 +397,17 @@ class PromSample:
     name: str
     labels: Dict[str, str]
     value: float
+    source: str = ""
+
+
+SeriesKey = Tuple[str, str, Tuple[Tuple[str, str], ...]]
 
 
 def _unescape_prom_label(val: str) -> str:
     return val.replace(r"\\", "\\").replace(r"\"", '"').replace(r"\n", "\n")
 
 
-def parse_prometheus_text(text: str) -> Dict[str, List[PromSample]]:
+def parse_prometheus_text(text: str, source: str = "") -> Dict[str, List[PromSample]]:
     """Parse Prometheus text exposition format into {metric_name: [PromSample, ...]}."""
     metrics: Dict[str, List[PromSample]] = {}
     for raw_line in text.splitlines():
@@ -322,8 +429,45 @@ def parse_prometheus_text(text: str) -> Dict[str, List[PromSample]]:
         if label_str:
             for lm in _PROM_LABEL_RE.finditer(label_str):
                 labels[lm.group(1)] = _unescape_prom_label(lm.group(2))
-        metrics.setdefault(name, []).append(PromSample(name=name, labels=labels, value=val))
+        metrics.setdefault(name, []).append(
+            PromSample(name=name, labels=labels, value=val, source=source)
+        )
     return metrics
+
+
+def _histogram_total(buckets: Dict[float, float]) -> float:
+    """Return total observation count, falling back to max finite bucket if +Inf is missing or 0."""
+    if not buckets:
+        return 0.0
+    finite_vals = [v for b, v in buckets.items() if not math.isinf(b) and v > 0.0]
+    max_finite = max(finite_vals) if finite_vals else 0.0
+    inf_val = buckets.get(math.inf)
+    if inf_val is not None and inf_val > 0.0:
+        return max(inf_val, max_finite)
+    return max_finite
+
+
+def extract_histogram_series(
+    samples: Sequence[PromSample],
+    predicate: Any = None,
+) -> Dict[SeriesKey, Dict[float, float]]:
+    """Group cumulative histogram _bucket samples by individual series (source, name, sorted labels excl. le)."""
+    series: Dict[SeriesKey, Dict[float, float]] = {}
+    for s in samples:
+        if predicate is not None and not predicate(s.labels):
+            continue
+        le_str = s.labels.get("le")
+        if le_str is None:
+            continue
+        try:
+            bound = math.inf if le_str in ("+Inf", "Inf", "+inf", "inf") else float(le_str)
+        except ValueError:
+            continue
+        lbl_key = tuple(sorted((k, v) for k, v in s.labels.items() if k != "le"))
+        skey: SeriesKey = (s.source, s.name, lbl_key)
+        bmap = series.setdefault(skey, {})
+        bmap[bound] = bmap.get(bound, 0.0) + s.value
+    return series
 
 
 def aggregate_histogram_buckets(
@@ -349,20 +493,105 @@ def aggregate_histogram_buckets(
 def diff_histogram_buckets(
     prev: Dict[float, float], curr: Dict[float, float]
 ) -> Dict[float, float]:
-    """Compute non-negative bucket delta between two cumulative snapshots (reset-safe)."""
+    """Compute non-negative bucket delta between two single-series cumulative snapshots (reset-safe)."""
     if not curr:
         return {}
     if not prev:
         return dict(curr)
-    prev_inf = prev.get(math.inf, 0.0)
-    curr_inf = curr.get(math.inf, 0.0)
-    if curr_inf < prev_inf:
+    prev_tot = _histogram_total(prev)
+    curr_tot = _histogram_total(curr)
+    if curr_tot < prev_tot or any(
+        curr.get(b, 0.0) < prev.get(b, 0.0) for b in prev.keys() if b in curr
+    ):
         # Process restarted / counter reset: treat curr as the delta since reset.
         return dict(curr)
     delta: Dict[float, float] = {}
     for b in set(prev.keys()) | set(curr.keys()):
         delta[b] = max(0.0, curr.get(b, 0.0) - prev.get(b, 0.0))
     return delta
+
+
+def diff_histogram_series(
+    prev_series: Dict[SeriesKey, Dict[float, float]],
+    curr_series: Dict[SeriesKey, Dict[float, float]],
+    prev_ok_endpoints: Optional[Set[str]] = None,
+    curr_ok_endpoints: Optional[Set[str]] = None,
+) -> Dict[float, float]:
+    """Diff histograms per individual series BEFORE summing across series/endpoints.
+
+    - If a single series resets (curr < prev), only that series uses `curr` as its delta.
+    - If an endpoint failed at T0 (absent from prev_ok_endpoints) and recovered at T1,
+      its lifetime cumulative counts are NOT replayed into the T0->T1 interval delta.
+    """
+    if not curr_series:
+        return {}
+    total_delta: Dict[float, float] = {}
+    check_endpoints = prev_ok_endpoints is not None and curr_ok_endpoints is not None
+    for skey, curr_b in curr_series.items():
+        src = skey[0]
+        if check_endpoints:
+            assert prev_ok_endpoints is not None and curr_ok_endpoints is not None
+            if src not in prev_ok_endpoints or src not in curr_ok_endpoints:
+                continue
+        prev_b = prev_series.get(skey)
+        if prev_b is None:
+            # New label series on an endpoint that was healthy at both T0 and T1
+            series_delta = dict(curr_b)
+        else:
+            series_delta = diff_histogram_buckets(prev_b, curr_b)
+        for b, c in series_delta.items():
+            total_delta[b] = total_delta.get(b, 0.0) + c
+    return total_delta
+
+
+def extract_counter_series(
+    parsed: Dict[str, List[PromSample]],
+    names: Sequence[str],
+    predicate: Any = None,
+) -> Tuple[Dict[SeriesKey, float], Optional[str]]:
+    """Extract individual counter series (source, name, sorted_labels) -> value."""
+    for name in names:
+        samples = parsed.get(name)
+        if not samples:
+            continue
+        out: Dict[SeriesKey, float] = {}
+        for s in samples:
+            if predicate is not None and not predicate(s.labels):
+                continue
+            skey: SeriesKey = (s.source, s.name, tuple(sorted(s.labels.items())))
+            out[skey] = out.get(skey, 0.0) + s.value
+        if out:
+            return out, name
+    return {}, None
+
+
+def diff_counter_series(
+    prev_series: Dict[SeriesKey, float],
+    curr_series: Dict[SeriesKey, float],
+    prev_ok_endpoints: Optional[Set[str]] = None,
+    curr_ok_endpoints: Optional[Set[str]] = None,
+) -> Optional[float]:
+    """Diff counters per individual series BEFORE summing across series/endpoints."""
+    if not curr_series:
+        return None
+    check_endpoints = prev_ok_endpoints is not None and curr_ok_endpoints is not None
+    total = 0.0
+    matched_any = False
+    for skey, curr_val in curr_series.items():
+        src = skey[0]
+        if check_endpoints:
+            assert prev_ok_endpoints is not None and curr_ok_endpoints is not None
+            if src not in prev_ok_endpoints or src not in curr_ok_endpoints:
+                continue
+        matched_any = True
+        prev_val = prev_series.get(skey)
+        if prev_val is None:
+            total += max(0.0, curr_val)
+        elif curr_val < prev_val:
+            total += max(0.0, curr_val)
+        else:
+            total += curr_val - prev_val
+    return total if matched_any else None
 
 
 def add_histogram_buckets(
@@ -379,11 +608,7 @@ def histogram_quantile_seconds(buckets: Dict[float, float], q: float) -> Optiona
     if not buckets:
         return None
     finite_bounds = sorted(b for b in buckets.keys() if not math.isinf(b))
-    total = buckets.get(math.inf)
-    if total is None:
-        if not finite_bounds:
-            return None
-        total = buckets[finite_bounds[-1]]
+    total = _histogram_total(buckets)
     if total <= 0.0:
         return None
 
@@ -413,7 +638,7 @@ def histogram_quantile_seconds(buckets: Dict[float, float], q: float) -> Optiona
 def summarize_histogram_ms(
     buckets: Dict[float, float], dt_sec: Optional[float] = None
 ) -> Dict[str, Any]:
-    total = buckets.get(math.inf, 0.0) if buckets else 0.0
+    total = _histogram_total(buckets)
     if total <= 0.0:
         return {
             "p50_ms": None,
@@ -703,6 +928,13 @@ def classify_process(
     exe = os.path.basename(argv[0]) if argv else comm
     cmdline_str = " ".join(argv) if argv else comm
 
+    # Shared external add-ons (stock CoreDNS, metrics-server, local-path-provisioner)
+    shared_role: Optional[str] = None
+    if exe == "coredns" or comm == "coredns":
+        shared_role = "dns"
+    elif exe in AUX_SYSTEM_NAMES or comm in AUX_SYSTEM_NAMES:
+        shared_role = "aux_system"
+
     # Identify K3s processes
     k3s_role: Optional[str] = None
     if exe in K3S_CONTROL_NAMES or comm in K3S_CONTROL_NAMES:
@@ -711,10 +943,6 @@ def classify_process(
         k3s_role = "runtime_daemon"
     elif exe.startswith("containerd-shim") or comm.startswith("containerd-shim"):
         k3s_role = "pod_shim"
-    elif exe == "coredns" or comm == "coredns":
-        k3s_role = "dns"
-    elif exe in AUX_SYSTEM_NAMES or comm in AUX_SYSTEM_NAMES:
-        k3s_role = "aux_system"
 
     # Identify RustKube processes
     rk_role: Optional[str] = None
@@ -731,16 +959,20 @@ def classify_process(
     if target == "k3s":
         if k3s_role is not None:
             return ("k3s", k3s_role)
+        if shared_role is not None:
+            return ("k3s", shared_role)
     elif target == "rustkube":
         if rk_role is not None:
             return ("rustkube", rk_role)
-        if exe == "coredns" or comm == "coredns":
-            return ("rustkube", "dns")
+        if shared_role is not None:
+            return ("rustkube", shared_role)
     else:  # auto
         if rk_role is not None and rk_role != "pod_shim":
             return ("rustkube", rk_role)
         if k3s_role is not None:
             return ("k3s", k3s_role)
+        if shared_role is not None:
+            return ("shared", shared_role)
 
     if custom_regex is not None and custom_regex.search(cmdline_str):
         inferred = target if target in ("k3s", "rustkube") else "unknown"
@@ -773,7 +1005,7 @@ def discover_processes(
     except OSError:
         return (target if target != "auto" else "unknown", [])
 
-    candidates: List[Tuple[str, str, int, Dict[str, Any], List[str]]] = []
+    candidates: List[Tuple[str, str, int, Dict[str, Any], str]] = []
     has_k3s = False
     has_rk = False
 
@@ -788,6 +1020,7 @@ def discover_processes(
         if not stat:
             continue
         argv = read_cmdline(pid, proc_root)
+        exe = os.path.basename(argv[0]) if argv else stat["comm"]
         match = classify_process(stat["comm"], argv, target, compiled_re)
         if match is None and pid in explicit_set:
             inferred = target if target in ("k3s", "rustkube") else "unknown"
@@ -799,7 +1032,7 @@ def discover_processes(
             has_k3s = True
         elif inferred_target == "rustkube" and role in ("control_plane", "runtime_daemon"):
             has_rk = True
-        candidates.append((inferred_target, role, pid, stat, argv))
+        candidates.append((inferred_target, role, pid, stat, exe))
 
     if target in ("k3s", "rustkube"):
         detected = target
@@ -811,17 +1044,18 @@ def discover_processes(
         elif has_rk and has_k3s:
             detected = "rustkube"
         else:
-            # Check weaker signals (shims / dns)
+            # Check weaker signals (shims / rk-dns), ignoring shared external add-ons alone
             inferred_set = {c[0] for c in candidates if c[0] in ("k3s", "rustkube")}
             detected = next(iter(inferred_set)) if len(inferred_set) == 1 else "unknown"
 
-    # When auto-detected, keep processes matching detected target (plus explicit pids/regex)
+    # When auto-detected, keep processes matching detected target + shared external add-ons
+    # identically to explicit --target k3s / --target rustkube.
     records: List[Dict[str, Any]] = []
-    for inferred_target, role, pid, stat, argv in candidates:
+    for inferred_target, role, pid, stat, exe in candidates:
         if (
             target == "auto"
             and detected in ("k3s", "rustkube")
-            and inferred_target not in (detected, "unknown")
+            and inferred_target not in (detected, "shared", "unknown")
             and pid not in explicit_set
         ):
             # Keep pod_shim check for rustkube too so accidental shims show up
@@ -833,14 +1067,18 @@ def discover_processes(
         cg_path = read_proc_cgroup_v2_path(pid, proc_root)
         open_fds = read_open_fds(pid, proc_root)
 
+        dns_kind: Optional[str] = None
+        if role == "dns":
+            dns_kind = "rk_dns" if (exe == "rk-dns" or stat["comm"] == "rk-dns") else "external_dns"
+
         records.append(
             {
                 "pid": pid,
                 "ppid": stat["ppid"],
                 "starttime_ticks": stat["starttime_ticks"],
                 "comm": stat["comm"],
-                "cmdline": " ".join(argv) if argv else stat["comm"],
                 "role": role,
+                "dns_kind": dns_kind,
                 "threads": stat["threads"],
                 "open_fds": open_fds,
                 "cgroup_v2_path": cg_path,
@@ -1134,13 +1372,19 @@ def probe_bpftool(bpftool_bin: str = "bpftool", timeout: float = 5.0) -> Dict[st
     for m in raw_maps:
         if not isinstance(m, dict):
             continue
-        ml = m.get("bytes_memlock")
-        if isinstance(ml, int):
-            total_memlock += ml
+        ml_raw = m.get("bytes_memlock")
+        ml_val: Optional[int] = None
+        if ml_raw is not None and not isinstance(ml_raw, bool):
+            try:
+                ml_val = int(ml_raw)
+            except (TypeError, ValueError):
+                ml_val = None
+        if ml_val is not None:
+            total_memlock += max(0, ml_val)
             have_memlock = True
-        k_sz = int(m.get("bytes_key", 0) or 0)
-        v_sz = int(m.get("bytes_value", 0) or 0)
-        max_e = int(m.get("max_entries", 0) or 0)
+        k_sz = max(0, safe_int(m.get("bytes_key"), 0))
+        v_sz = max(0, safe_int(m.get("bytes_value"), 0))
+        max_e = max(0, safe_int(m.get("max_entries"), 0))
         est = (k_sz + v_sz) * max_e
         total_est += est
         summaries.append(
@@ -1148,7 +1392,7 @@ def probe_bpftool(bpftool_bin: str = "bpftool", timeout: float = 5.0) -> Dict[st
                 "id": m.get("id"),
                 "name": m.get("name"),
                 "type": m.get("type"),
-                "bytes_memlock": ml if isinstance(ml, int) else None,
+                "bytes_memlock": ml_val,
                 "estimated_bytes": est,
                 "max_entries": max_e,
             }
@@ -1178,6 +1422,8 @@ def probe_kubectl_metadata(
             "reason": "disabled_by_flag",
             "server_version": None,
             "running_pods": None,
+            "running_pods_scope": None,
+            "node_scoped": bool(node_name),
         }
     exe = shutil.which("kubectl")
     if not exe:
@@ -1186,6 +1432,8 @@ def probe_kubectl_metadata(
             "reason": "kubectl not found in PATH",
             "server_version": None,
             "running_pods": None,
+            "running_pods_scope": None,
+            "node_scoped": bool(node_name),
         }
     base_cmd = [exe]
     if kubeconfig:
@@ -1234,11 +1482,18 @@ def probe_kubectl_metadata(
         reasons.append(f"kubectl_pods_error:{type(exc).__name__}")
 
     avail = server_version is not None or running_pods is not None
+    scope = (
+        ("node" if node_name else "cluster")
+        if running_pods is not None
+        else None
+    )
     return {
         "available": avail,
         "reason": None if avail else ("; ".join(reasons) or "kubectl_unavailable"),
         "server_version": server_version,
         "running_pods": running_pods,
+        "running_pods_scope": scope,
+        "node_scoped": bool(node_name),
     }
 
 
@@ -1306,24 +1561,46 @@ def scrape_metrics_endpoints(
     if not urls:
         return merged, statuses
 
-    ssl_ctx = _build_ssl_context(cacert, cert, key, insecure)
+    try:
+        ssl_ctx = _build_ssl_context(cacert, cert, key, insecure)
+    except Exception as exc:
+        err_msg = sanitize_error_text(f"ssl_context_error:{exc}")
+        for url in urls:
+            statuses.append(
+                {
+                    "url": sanitize_url(url),
+                    "ok": False,
+                    "status": None,
+                    "scrape_ms": 0.0,
+                    "metric_families": 0,
+                    "error": err_msg,
+                }
+            )
+        return merged, statuses
+
     headers = {"Accept": "text/plain; version=0.0.4; charset=utf-8"}
     if token:
         headers["Authorization"] = f"Bearer {token.strip()}"
 
+    seen_clean_counts: Dict[str, int] = {}
     for url in urls:
-        req = urllib.request.Request(url, headers=headers, method="GET")
+        clean_url = sanitize_url(url) or ""
+        occ = seen_clean_counts.get(clean_url, 0)
+        seen_clean_counts[clean_url] = occ + 1
+        source_key = clean_url if occ == 0 else f"{clean_url}#{occ}"
         t0 = time.monotonic()
         try:
+            req = urllib.request.Request(url, headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
-                parsed = parse_prometheus_text(body)
+                parsed = parse_prometheus_text(body, source=source_key)
                 for k, v in parsed.items():
                     merged.setdefault(k, []).extend(v)
                 statuses.append(
                     {
-                        "url": url,
+                        "url": clean_url,
+                        "source_key": source_key,
                         "ok": True,
                         "status": getattr(resp, "status", 200),
                         "scrape_ms": round(elapsed_ms, 2),
@@ -1335,12 +1612,13 @@ def scrape_metrics_endpoints(
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             statuses.append(
                 {
-                    "url": url,
+                    "url": clean_url,
+                    "source_key": source_key,
                     "ok": False,
                     "status": getattr(exc, "code", None),
                     "scrape_ms": round(elapsed_ms, 2),
                     "metric_families": 0,
-                    "error": str(exc),
+                    "error": sanitize_error_text(str(exc), raw_url=url),
                 }
             )
     return merged, statuses
@@ -1368,7 +1646,20 @@ def run_synthetic_probe(
             "samples": 0,
             "errors": 0,
         }
-    ssl_ctx = _build_ssl_context(cacert, cert, key, insecure)
+    clean_url = sanitize_url(url)
+    try:
+        ssl_ctx = _build_ssl_context(cacert, cert, key, insecure)
+    except Exception as exc:
+        return {
+            "available": False,
+            "reason": sanitize_error_text(f"ssl_context_error:{exc}", raw_url=url),
+            "url": clean_url,
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+            "samples": 0,
+            "errors": max(1, count),
+        }
     headers: Dict[str, str] = {}
     if token:
         headers["Authorization"] = f"Bearer {token.strip()}"
@@ -1376,9 +1667,9 @@ def run_synthetic_probe(
     latencies_ms: List[float] = []
     errors = 0
     for _ in range(max(1, count)):
-        req = urllib.request.Request(url, headers=headers, method="GET")
         t0 = time.perf_counter()
         try:
+            req = urllib.request.Request(url, headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
                 resp.read()
                 dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -1393,7 +1684,7 @@ def run_synthetic_probe(
         return {
             "available": False,
             "reason": f"all_{count}_probes_failed",
-            "url": url,
+            "url": clean_url,
             "p50_ms": None,
             "p95_ms": None,
             "p99_ms": None,
@@ -1406,7 +1697,7 @@ def run_synthetic_probe(
     return {
         "available": True,
         "reason": None,
-        "url": url,
+        "url": clean_url,
         "p50_ms": round_opt(st.quantile(0.50), 3),
         "p95_ms": round_opt(st.quantile(0.95), 3),
         "p99_ms": round_opt(st.quantile(0.99), 3),
@@ -1475,29 +1766,48 @@ def _sum_metric(parsed: Dict[str, List[PromSample]], names: Sequence[str], predi
     return None, None
 
 
-def extract_raw_metrics(parsed: Dict[str, List[PromSample]]) -> Dict[str, Any]:
-    """Extract raw cumulative counters/histograms/gauges from parsed Prometheus text."""
+CRI_INVENTORY_OPS = frozenset(
+    {
+        "list_podsandbox",
+        "list_containers",
+        "podsandbox_status",
+        "container_status",
+        "list_sandbox",
+        "list_container",
+    }
+)
+
+
+def extract_raw_metrics(
+    parsed: Dict[str, List[PromSample]],
+    ok_endpoints: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """Extract raw cumulative counters/histograms/gauges and per-series maps from parsed Prometheus text."""
     # API request duration histograms (excluding long-lived WATCH streams per K8s SLOs)
     api_samples = parsed.get("apiserver_request_duration_seconds_bucket", [])
-    api_all = aggregate_histogram_buckets(
-        api_samples, lambda lbl: lbl.get("verb", "").upper() != "WATCH"
-    )
-    api_writes = aggregate_histogram_buckets(
-        api_samples, lambda lbl: lbl.get("verb", "").upper() in WRITE_VERBS
-    )
-    api_reads = aggregate_histogram_buckets(
-        api_samples, lambda lbl: lbl.get("verb", "").upper() in READ_VERBS
-    )
+    api_all_pred = lambda lbl: lbl.get("verb", "").upper() != "WATCH"
+    api_write_pred = lambda lbl: lbl.get("verb", "").upper() in WRITE_VERBS
+    api_read_pred = lambda lbl: lbl.get("verb", "").upper() in READ_VERBS
 
-    api_5xx, _ = _sum_metric(
+    api_all = aggregate_histogram_buckets(api_samples, api_all_pred)
+    api_writes = aggregate_histogram_buckets(api_samples, api_write_pred)
+    api_reads = aggregate_histogram_buckets(api_samples, api_read_pred)
+
+    api_all_series = extract_histogram_series(api_samples, api_all_pred)
+    api_writes_series = extract_histogram_series(api_samples, api_write_pred)
+    api_reads_series = extract_histogram_series(api_samples, api_read_pred)
+
+    api_5xx_series, _ = extract_counter_series(
         parsed,
         ("apiserver_request_total",),
         lambda lbl: str(lbl.get("code", "")).startswith("5"),
     )
+    api_5xx = sum(api_5xx_series.values()) if api_5xx_series else None
 
     # etcd / storage request duration (canonical etcd_request_duration_seconds first, then rk_store)
     etcd_metric_name: Optional[str] = None
     etcd_buckets: Dict[float, float] = {}
+    etcd_series: Dict[SeriesKey, Dict[float, float]] = {}
     for cand in (
         "etcd_request_duration_seconds_bucket",
         "rk_store_request_duration_seconds_bucket",
@@ -1505,26 +1815,32 @@ def extract_raw_metrics(parsed: Dict[str, List[PromSample]]) -> Dict[str, Any]:
         if cand in parsed:
             etcd_metric_name = cand[: -len("_bucket")]
             etcd_buckets = aggregate_histogram_buckets(parsed[cand])
+            etcd_series = extract_histogram_series(parsed[cand])
             break
 
     wal_buckets: Dict[float, float] = {}
+    wal_series: Dict[SeriesKey, Dict[float, float]] = {}
     for cand in (
         "etcd_disk_wal_fsync_duration_seconds_bucket",
         "rk_store_wal_fsync_duration_seconds_bucket",
     ):
         if cand in parsed:
             wal_buckets = aggregate_histogram_buckets(parsed[cand])
+            wal_series = extract_histogram_series(parsed[cand])
             break
 
-    # PLEG relist metrics
+    # PLEG relist metrics & CRI inventory RPC counters
     pleg_buckets: Dict[float, float] = {}
-    pleg_count: Optional[float] = None
-    pleg_metric_name: Optional[str] = None
+    pleg_series: Dict[SeriesKey, Dict[float, float]] = {}
     if "kubelet_pleg_relist_duration_seconds_bucket" in parsed:
         pleg_buckets = aggregate_histogram_buckets(
             parsed["kubelet_pleg_relist_duration_seconds_bucket"]
         )
-    pleg_count, pleg_metric_name = _sum_metric(
+        pleg_series = extract_histogram_series(
+            parsed["kubelet_pleg_relist_duration_seconds_bucket"]
+        )
+
+    pleg_count_series, pleg_metric_name = extract_counter_series(
         parsed,
         (
             "kubelet_pleg_relist_duration_seconds_count",
@@ -1533,15 +1849,26 @@ def extract_raw_metrics(parsed: Dict[str, List[PromSample]]) -> Dict[str, Any]:
             "rk_kubelet_pleg_events_total",
         ),
     )
+    pleg_count = sum(pleg_count_series.values()) if pleg_count_series else None
+
+    cri_inventory_series, cri_inventory_metric_name = extract_counter_series(
+        parsed,
+        ("kubelet_runtime_operations_total", "rk_runtime_operations_total"),
+        lambda lbl: (lbl.get("operation_type") or lbl.get("operation") or "").lower()
+        in CRI_INVENTORY_OPS,
+    )
+    cri_inventory_count = sum(cri_inventory_series.values()) if cri_inventory_series else None
 
     # Allocation churn: Go runtime OR RustKube allocator metrics
-    go_alloc_total, _ = _sum_metric(parsed, ("go_memstats_alloc_bytes_total",))
+    go_alloc_series, _ = extract_counter_series(parsed, ("go_memstats_alloc_bytes_total",))
+    go_alloc_total = sum(go_alloc_series.values()) if go_alloc_series else None
     go_heap_inuse, _ = _sum_metric(parsed, ("go_memstats_heap_inuse_bytes",))
     go_heap_alloc, _ = _sum_metric(parsed, ("go_memstats_heap_alloc_bytes",))
     go_goroutines, _ = _sum_metric(parsed, ("go_goroutines",))
-    go_gc_count, _ = _sum_metric(parsed, ("go_gc_duration_seconds_count",))
+    go_gc_series, _ = extract_counter_series(parsed, ("go_gc_duration_seconds_count",))
+    go_gc_count = sum(go_gc_series.values()) if go_gc_series else None
 
-    rk_alloc_total, rk_alloc_name = _sum_metric(
+    rk_alloc_series, rk_alloc_name = extract_counter_series(
         parsed,
         (
             "rustkube_alloc_bytes_total",
@@ -1551,6 +1878,7 @@ def extract_raw_metrics(parsed: Dict[str, List[PromSample]]) -> Dict[str, Any]:
             "mimalloc_allocated_bytes_total",
         ),
     )
+    rk_alloc_total = sum(rk_alloc_series.values()) if rk_alloc_series else None
     rk_alloc_live, _ = _sum_metric(
         parsed,
         (
@@ -1561,15 +1889,33 @@ def extract_raw_metrics(parsed: Dict[str, List[PromSample]]) -> Dict[str, Any]:
         ),
     )
 
-    # Pod count from kubelet metrics if present
+    # Self-reported RustKube subsystem memory (rk-metrics: rustkube_memory_bytes{subsystem=...})
+    rk_mem_samples = parsed.get("rustkube_memory_bytes", [])
+    rk_memory_by_subsystem: Dict[str, int] = {}
+    rk_memory_bytes_total: Optional[int] = None
+    if rk_mem_samples:
+        rk_memory_bytes_total = 0
+        for s in rk_mem_samples:
+            val_i = int(round(s.value))
+            rk_memory_bytes_total += val_i
+            subsys = (
+                s.labels.get("subsystem")
+                or s.labels.get("account")
+                or s.labels.get("component")
+                or "total"
+            )
+            rk_memory_by_subsystem[subsys] = rk_memory_by_subsystem.get(subsys, 0) + val_i
+
+    # Pod count from kubelet metrics if present (inherently node-local)
     running_pods_metric, _ = _sum_metric(
         parsed, ("kubelet_running_pods", "rk_kubelet_running_pods")
     )
 
     # Optional sched_yield metric if exposed by RustKube
-    sched_yield_metric, _ = _sum_metric(
+    sched_yield_series, _ = extract_counter_series(
         parsed, ("rk_sched_yield_total", "process_sched_yield_total")
     )
+    sched_yield_metric = sum(sched_yield_series.values()) if sched_yield_series else None
 
     # Build info version from metrics if available
     metrics_version: Optional[str] = None
@@ -1581,26 +1927,44 @@ def extract_raw_metrics(parsed: Dict[str, List[PromSample]]) -> Dict[str, Any]:
                 break
 
     return {
+        "ok_endpoints": set(ok_endpoints) if ok_endpoints is not None else None,
         "api_all_buckets": api_all,
         "api_writes_buckets": api_writes,
         "api_reads_buckets": api_reads,
+        "api_all_series": api_all_series,
+        "api_writes_series": api_writes_series,
+        "api_reads_series": api_reads_series,
         "api_5xx_total": api_5xx,
+        "api_5xx_series": api_5xx_series,
         "etcd_metric_name": etcd_metric_name,
         "etcd_buckets": etcd_buckets,
+        "etcd_series": etcd_series,
         "wal_fsync_buckets": wal_buckets,
+        "wal_fsync_series": wal_series,
         "pleg_metric_name": pleg_metric_name,
         "pleg_count": pleg_count,
+        "pleg_count_series": pleg_count_series,
         "pleg_buckets": pleg_buckets,
+        "pleg_series": pleg_series,
+        "cri_inventory_metric_name": cri_inventory_metric_name,
+        "cri_inventory_count": cri_inventory_count,
+        "cri_inventory_series": cri_inventory_series,
         "go_alloc_total": go_alloc_total,
+        "go_alloc_series": go_alloc_series,
         "go_heap_inuse": go_heap_inuse,
         "go_heap_alloc": go_heap_alloc,
         "go_goroutines": go_goroutines,
         "go_gc_count": go_gc_count,
+        "go_gc_series": go_gc_series,
         "rk_alloc_total": rk_alloc_total,
+        "rk_alloc_series": rk_alloc_series,
         "rk_alloc_name": rk_alloc_name,
         "rk_alloc_live": rk_alloc_live,
+        "rk_memory_bytes_total": rk_memory_bytes_total,
+        "rk_memory_by_subsystem": rk_memory_by_subsystem,
         "running_pods_metric": int(round(running_pods_metric)) if running_pods_metric is not None else None,
         "sched_yield_metric": int(round(sched_yield_metric)) if sched_yield_metric is not None else None,
+        "sched_yield_series": sched_yield_series,
         "metrics_version": metrics_version,
     }
 
@@ -1642,11 +2006,46 @@ def summarize_process_memory(processes: Sequence[Dict[str, Any]]) -> Dict[str, A
     total_file = sum(v["pss_file_bytes"] for v in by_role.values())
     total_priv_dirty = sum(v["private_dirty_bytes"] for v in by_role.values())
 
-    excl_dns_pss = total_pss - by_role["dns"]["pss_bytes"]
-    excl_dns_rss = total_rss - by_role["dns"]["rss_bytes"]
+    # ADR-019 core plumbing excludes external stock DNS (coredns) and aux_system add-ons.
+    # Integrated rk-dns is tracked separately (~76 MiB core / ~80.5 MiB with rk-dns).
+    excl_dns_pss = total_pss - by_role["dns"]["pss_bytes"] - by_role["aux_system"]["pss_bytes"]
+    excl_dns_rss = total_rss - by_role["dns"]["rss_bytes"] - by_role["aux_system"]["rss_bytes"]
+
+    rk_dns_pss = sum(
+        (p["memory"].get("pss_bytes") or 0)
+        for p in processes
+        if p["role"] == "dns"
+        and (p.get("dns_kind") == "rk_dns" or p.get("comm") == "rk-dns")
+    )
+    external_dns_pss = max(0, by_role["dns"]["pss_bytes"] - rk_dns_pss)
+    with_rk_dns_pss = excl_dns_pss + rk_dns_pss
+
+    core_process_count = sum(
+        by_role[r]["count"] for r in ("control_plane", "runtime_daemon", "pod_shim", "other")
+    )
+    smaps_rollup_processes = sum(
+        1
+        for p in processes
+        if p.get("memory_source") == "smaps_rollup"
+        and p["memory"].get("pss_bytes") is not None
+    )
+    pss_approximate_processes = sum(
+        1 for p in processes if p.get("memory_source") == "status_fallback"
+    )
+    pss_missing_processes = sum(
+        1
+        for p in processes
+        if p.get("memory_source") == "unavailable"
+        or p["memory"].get("pss_bytes") is None
+    )
 
     return {
         "process_count": len(processes),
+        "core_process_count": core_process_count,
+        "smaps_rollup_processes": smaps_rollup_processes,
+        "pss_approximate": pss_approximate_processes > 0,
+        "pss_approximate_processes": pss_approximate_processes,
+        "pss_missing_processes": pss_missing_processes,
         "total_plumbing_pss_bytes": total_pss,
         "total_plumbing_rss_bytes": total_rss,
         "total_plumbing_pss_anon_bytes": total_anon,
@@ -1654,6 +2053,11 @@ def summarize_process_memory(processes: Sequence[Dict[str, Any]]) -> Dict[str, A
         "total_plumbing_private_dirty_bytes": total_priv_dirty,
         "total_plumbing_excl_dns_pss_bytes": excl_dns_pss,
         "total_plumbing_excl_dns_rss_bytes": excl_dns_rss,
+        "rk_dns_pss_bytes": rk_dns_pss,
+        "external_dns_pss_bytes": external_dns_pss,
+        "total_plumbing_with_rk_dns_pss_bytes": with_rk_dns_pss,
+        "rustkube_memory_bytes": None,
+        "rustkube_memory_by_subsystem": {},
         "by_role": by_role,
     }
 
@@ -1664,22 +2068,29 @@ def compute_shim_accounting(
     cli_pod_count: Optional[int],
     kubectl_pod_count: Optional[int],
     metrics_pod_count: Optional[int],
+    kubectl_node_scoped: bool = False,
 ) -> Dict[str, Any]:
     shim = mem_summary["by_role"]["pod_shim"]
     rt = mem_summary["by_role"]["runtime_daemon"]
     shim_count = shim["count"]
 
+    # Always prefer node-local pod counts for node-local shim PSS denominator;
+    # NEVER divide node-local shim PSS by cluster-wide kubectl pod count.
     pod_count: Optional[int] = None
     pod_source: Optional[str] = None
+    ignored_cluster_pods: Optional[int] = None
+    if kubectl_pod_count is not None and not kubectl_node_scoped:
+        ignored_cluster_pods = kubectl_pod_count
+
     if cli_pod_count is not None:
         pod_count = cli_pod_count
         pod_source = "cli_override"
-    elif kubectl_pod_count is not None:
-        pod_count = kubectl_pod_count
-        pod_source = "kubectl"
     elif metrics_pod_count is not None:
         pod_count = metrics_pod_count
-        pod_source = "metrics"
+        pod_source = "metrics_kubelet_running_pods"
+    elif kubectl_pod_count is not None and kubectl_node_scoped:
+        pod_count = kubectl_pod_count
+        pod_source = "kubectl_node_scoped"
     elif shim_count > 0:
         pod_count = shim_count
         pod_source = "shim_process_count"
@@ -1709,6 +2120,7 @@ def compute_shim_accounting(
         "model": model,
         "pod_count": pod_count,
         "pod_count_source": pod_source,
+        "ignored_cluster_pod_count": ignored_cluster_pods,
         "shim_process_count": shim_count,
         "shim_total_pss_bytes": shim["pss_bytes"],
         "shim_total_rss_bytes": shim["rss_bytes"],
@@ -1739,13 +2151,16 @@ def compute_cpu_and_scheduling(
     vol_rate: Optional[float] = None
     nonvol_rate: Optional[float] = None
     wakeups_rate: Optional[float] = None
+    wakeups_source: Optional[str] = None
 
     if prev_procs is not None and dt_sec and dt_sec > 0:
         prev_by_key = {(p["pid"], p["starttime_ticks"]): p for p in prev_procs}
         cpu_ticks_delta = 0
         vol_delta = 0
         nonvol_delta = 0
+        wakeups_delta = 0
         have_switches = False
+        have_nr_wakeups = False
         matched_any = False
 
         for p in curr_procs:
@@ -1761,19 +2176,29 @@ def compute_cpu_and_scheduling(
             p_vol = prev["scheduling"].get("voluntary_ctxt_switches")
             c_nv = p["scheduling"].get("nonvoluntary_ctxt_switches")
             p_nv = prev["scheduling"].get("nonvoluntary_ctxt_switches")
+            c_wk = p["scheduling"].get("nr_wakeups")
+            p_wk = prev["scheduling"].get("nr_wakeups")
             if c_vol is not None and p_vol is not None:
                 have_switches = True
                 vol_delta += max(0, c_vol - p_vol)
             if c_nv is not None and p_nv is not None:
                 have_switches = True
                 nonvol_delta += max(0, c_nv - p_nv)
+            if c_wk is not None and p_wk is not None:
+                have_nr_wakeups = True
+                wakeups_delta += max(0, c_wk - p_wk)
 
         if matched_any:
             cpu_pct = round(((cpu_ticks_delta / clk_tck) / dt_sec) * 100.0, 4)
         if have_switches:
             vol_rate = round(vol_delta / dt_sec, 4)
             nonvol_rate = round(nonvol_delta / dt_sec, 4)
+        if have_nr_wakeups:
+            wakeups_rate = round(wakeups_delta / dt_sec, 4)
+            wakeups_source = "proc_sched_nr_wakeups"
+        elif have_switches:
             wakeups_rate = vol_rate
+            wakeups_source = "voluntary_switches_proxy"
 
     # sched_yield resolution priority:
     # 1) /proc/<pid>/task/*/sched nr_yield
@@ -1807,11 +2232,21 @@ def compute_cpu_and_scheduling(
     elif curr_metrics.get("sched_yield_metric") is not None:
         sched_yield_source = "prometheus_metrics"
         cy = curr_metrics["sched_yield_metric"]
-        py = prev_metrics.get("sched_yield_metric") if prev_metrics else None
-        if py is not None and dt_sec and dt_sec > 0:
-            dy = int(round(_counter_delta(float(py), float(cy)) or 0.0))
-            sched_yield_count = dy
-            sched_yield_rate = round(dy / dt_sec, 4)
+        if prev_metrics is not None and dt_sec and dt_sec > 0:
+            if curr_metrics.get("sched_yield_series") is not None and prev_metrics.get("sched_yield_series") is not None:
+                dy_f = diff_counter_series(
+                    prev_metrics["sched_yield_series"],
+                    curr_metrics["sched_yield_series"],
+                    prev_metrics.get("ok_endpoints"),
+                    curr_metrics.get("ok_endpoints"),
+                )
+            else:
+                py = prev_metrics.get("sched_yield_metric")
+                dy_f = _counter_delta(float(py), float(cy)) if py is not None else None
+            if dy_f is not None:
+                dy = int(round(dy_f))
+                sched_yield_count = dy
+                sched_yield_rate = round(dy / dt_sec, 4)
         else:
             sched_yield_count = cy
     elif perf_yield[0] is not None:
@@ -1828,6 +2263,7 @@ def compute_cpu_and_scheduling(
     return {
         "idle_cpu_percent_of_one_core": cpu_pct,
         "wakeups_per_sec": wakeups_rate,
+        "wakeups_source": wakeups_source,
         "voluntary_ctxt_switches_per_sec": vol_rate,
         "nonvoluntary_ctxt_switches_per_sec": nonvol_rate,
         "sched_yield_count": sched_yield_count,
@@ -1857,29 +2293,54 @@ def compute_latency_alloc_pleg(
         else ("no --metrics-url configured" if not metrics_configured else "metric_not_present_in_scrape")
     )
 
+    prev_ok = prev_raw.get("ok_endpoints") if prev_raw is not None else None
+    curr_ok = curr_raw.get("ok_endpoints")
+    # Detect endpoints that were unhealthy at T0 and recovered at T1 so we never replay
+    # lifetime cumulative counters into an interval delta.
+    recovered_endpoints = (
+        bool(curr_ok - prev_ok)
+        if (use_delta and prev_ok is not None and curr_ok is not None)
+        else False
+    )
+
+    def _diff_hist(series_key: str, buckets_key: str) -> Dict[float, float]:
+        if not use_delta:
+            return curr_raw[buckets_key]
+        assert prev_raw is not None
+        if series_key in curr_raw and series_key in prev_raw:
+            return diff_histogram_series(
+                prev_raw[series_key],
+                curr_raw[series_key],
+                prev_ok,
+                curr_ok,
+            )
+        return diff_histogram_buckets(prev_raw[buckets_key], curr_raw[buckets_key])
+
+    def _diff_cnt(series_key: str, total_key: str) -> Optional[float]:
+        if not use_delta:
+            return curr_raw.get(total_key)
+        assert prev_raw is not None
+        if series_key in curr_raw and series_key in prev_raw:
+            return diff_counter_series(
+                prev_raw[series_key],
+                curr_raw[series_key],
+                prev_ok,
+                curr_ok,
+            )
+        return _counter_delta(prev_raw.get(total_key), curr_raw.get(total_key))
+
     # --- API latency ---
     if curr_raw["api_all_buckets"]:
-        b_all = (
-            diff_histogram_buckets(prev_raw["api_all_buckets"], curr_raw["api_all_buckets"])
-            if use_delta
-            else curr_raw["api_all_buckets"]
-        )
-        b_writes = (
-            diff_histogram_buckets(prev_raw["api_writes_buckets"], curr_raw["api_writes_buckets"])
-            if use_delta
-            else curr_raw["api_writes_buckets"]
-        )
-        b_reads = (
-            diff_histogram_buckets(prev_raw["api_reads_buckets"], curr_raw["api_reads_buckets"])
-            if use_delta
-            else curr_raw["api_reads_buckets"]
-        )
+        b_all = _diff_hist("api_all_series", "api_all_buckets")
+        b_writes = _diff_hist("api_writes_series", "api_writes_buckets")
+        b_reads = _diff_hist("api_reads_series", "api_reads_buckets")
         api_window = window_label
         api_dt = dt_sec if use_delta else None
         if (
             use_delta
-            and b_all.get(math.inf, 0.0) <= 0.0
-            and curr_raw["api_all_buckets"].get(math.inf, 0.0) > 0.0
+            and not recovered_endpoints
+            and _histogram_total(b_all) <= 0.0
+            and _histogram_total(curr_raw["api_all_buckets"]) > 0.0
         ):
             # No requests observed during short window: fall back to cumulative quantiles
             b_all = curr_raw["api_all_buckets"]
@@ -1888,11 +2349,7 @@ def compute_latency_alloc_pleg(
             api_window = "cumulative_fallback"
             api_dt = None
 
-        err_5xx = (
-            _counter_delta(prev_raw["api_5xx_total"], curr_raw["api_5xx_total"])
-            if use_delta
-            else curr_raw["api_5xx_total"]
-        )
+        err_5xx = _diff_cnt("api_5xx_series", "api_5xx_total")
         all_sum = summarize_histogram_ms(b_all, api_dt)
         writes_sum = summarize_histogram_ms(b_writes, api_dt)
         reads_sum = summarize_histogram_ms(b_reads, api_dt)
@@ -1926,22 +2383,15 @@ def compute_latency_alloc_pleg(
 
     # --- etcd / store latency ---
     if curr_raw["etcd_buckets"]:
-        b_etcd = (
-            diff_histogram_buckets(prev_raw["etcd_buckets"], curr_raw["etcd_buckets"])
-            if use_delta
-            else curr_raw["etcd_buckets"]
-        )
-        b_wal = (
-            diff_histogram_buckets(prev_raw["wal_fsync_buckets"], curr_raw["wal_fsync_buckets"])
-            if use_delta
-            else curr_raw["wal_fsync_buckets"]
-        )
+        b_etcd = _diff_hist("etcd_series", "etcd_buckets")
+        b_wal = _diff_hist("wal_fsync_series", "wal_fsync_buckets")
         etcd_window = window_label
         etcd_dt = dt_sec if use_delta else None
         if (
             use_delta
-            and b_etcd.get(math.inf, 0.0) <= 0.0
-            and curr_raw["etcd_buckets"].get(math.inf, 0.0) > 0.0
+            and not recovered_endpoints
+            and _histogram_total(b_etcd) <= 0.0
+            and _histogram_total(curr_raw["etcd_buckets"]) > 0.0
         ):
             b_etcd = curr_raw["etcd_buckets"]
             b_wal = curr_raw["wal_fsync_buckets"]
@@ -1997,14 +2447,17 @@ def compute_latency_alloc_pleg(
             2,
         )
 
+    rk_mem_total = curr_raw.get("rk_memory_bytes_total")
+    rk_mem_subsys = dict(curr_raw.get("rk_memory_by_subsystem") or {})
+
     if curr_raw["go_alloc_total"] is not None:
         alloc_rate = None
         gc_rate = None
         if use_delta and dt_sec:
-            da = _counter_delta(prev_raw["go_alloc_total"], curr_raw["go_alloc_total"])
+            da = _diff_cnt("go_alloc_series", "go_alloc_total")
             if da is not None:
                 alloc_rate = round(da / dt_sec, 2)
-            dg = _counter_delta(prev_raw["go_gc_count"], curr_raw["go_gc_count"])
+            dg = _diff_cnt("go_gc_series", "go_gc_count")
             if dg is not None:
                 gc_rate = round(dg / dt_sec, 4)
         alloc_obj = {
@@ -2025,11 +2478,13 @@ def compute_latency_alloc_pleg(
             "gc_cycles_per_sec": gc_rate,
             "rss_delta_bytes_per_sec": rss_delta_rate,
             "pss_delta_bytes_per_sec": pss_delta_rate,
+            "rustkube_memory_bytes": rk_mem_total,
+            "rustkube_memory_by_subsystem": rk_mem_subsys,
         }
     elif curr_raw["rk_alloc_total"] is not None:
         alloc_rate = None
         if use_delta and dt_sec:
-            da = _counter_delta(prev_raw["rk_alloc_total"], curr_raw["rk_alloc_total"])
+            da = _diff_cnt("rk_alloc_series", "rk_alloc_total")
             if da is not None:
                 alloc_rate = round(da / dt_sec, 2)
         alloc_obj = {
@@ -2040,75 +2495,100 @@ def compute_latency_alloc_pleg(
             "alloc_bytes_total": int(round(curr_raw["rk_alloc_total"])),
             "heap_inuse_bytes": int(round(curr_raw["rk_alloc_live"]))
             if curr_raw["rk_alloc_live"] is not None
-            else None,
+            else rk_mem_total,
             "heap_alloc_bytes": None,
             "goroutines": None,
             "gc_cycles_per_sec": 0.0,
             "rss_delta_bytes_per_sec": rss_delta_rate,
             "pss_delta_bytes_per_sec": pss_delta_rate,
+            "rustkube_memory_bytes": rk_mem_total,
+            "rustkube_memory_by_subsystem": rk_mem_subsys,
         }
-    elif rss_delta_rate is not None:
+    else:
+        # Never report positive /proc RSS delta as allocation churn: RSS delta is resident
+        # growth, not allocation rate, so keep alloc_bytes_per_sec=None and expose RSS/PSS
+        # deltas strictly in their own diagnostic fields.
         alloc_obj = {
-            "available": True,
-            "reason": "allocator_counter_absent_using_proc_rss_delta",
-            "source": "proc_rss_delta",
-            "alloc_bytes_per_sec": round(max(0.0, rss_delta_rate), 2),
+            "available": False,
+            "reason": (
+                "allocator_counter_absent_rss_delta_is_not_alloc_churn"
+                if rss_delta_rate is not None
+                else no_metrics_reason
+            ),
+            "source": "proc_rss_delta_only" if rss_delta_rate is not None else None,
+            "alloc_bytes_per_sec": None,
             "alloc_bytes_total": None,
-            "heap_inuse_bytes": curr_mem["total_plumbing_pss_anon_bytes"],
+            "heap_inuse_bytes": rk_mem_total,
             "heap_alloc_bytes": None,
             "goroutines": None,
             "gc_cycles_per_sec": None,
             "rss_delta_bytes_per_sec": rss_delta_rate,
             "pss_delta_bytes_per_sec": pss_delta_rate,
-        }
-    else:
-        alloc_obj = {
-            "available": False,
-            "reason": no_metrics_reason,
-            "source": None,
-            "alloc_bytes_per_sec": None,
-            "alloc_bytes_total": None,
-            "heap_inuse_bytes": None,
-            "heap_alloc_bytes": None,
-            "goroutines": None,
-            "gc_cycles_per_sec": None,
-            "rss_delta_bytes_per_sec": None,
-            "pss_delta_bytes_per_sec": None,
+            "rustkube_memory_bytes": rk_mem_total,
+            "rustkube_memory_by_subsystem": rk_mem_subsys,
         }
 
-    # --- PLEG RPC rate ---
+    # --- PLEG RPC rate (clearly labeled: relist vs CRI inventory RPC) ---
+    cri_rate: Optional[float] = None
+    if curr_raw.get("cri_inventory_count") is not None and use_delta and dt_sec:
+        dc = _diff_cnt("cri_inventory_series", "cri_inventory_count")
+        if dc is not None:
+            cri_rate = round(dc / dt_sec, 4)
+
     if curr_raw["pleg_count"] is not None:
         pleg_rate = None
         if use_delta and dt_sec:
-            dp = _counter_delta(prev_raw["pleg_count"], curr_raw["pleg_count"])
+            dp = _diff_cnt("pleg_count_series", "pleg_count")
             if dp is not None:
                 pleg_rate = round(dp / dt_sec, 4)
-        b_pleg = (
-            diff_histogram_buckets(prev_raw["pleg_buckets"], curr_raw["pleg_buckets"])
-            if (use_delta and curr_raw["pleg_buckets"])
-            else curr_raw["pleg_buckets"]
-        )
+        b_pleg = _diff_hist("pleg_series", "pleg_buckets") if curr_raw["pleg_buckets"] else {}
         ps = summarize_histogram_ms(b_pleg, dt_sec if use_delta else None) if b_pleg else {}
+        pleg_mname = curr_raw["pleg_metric_name"]
+        pleg_source = (
+            "rustkube_event_pleg"
+            if pleg_mname == "rk_kubelet_pleg_events_total"
+            else "kubelet_pleg_relist"
+        )
         pleg_obj = {
             "available": True,
             "reason": None if pleg_rate is not None else "single_instant_snapshot_no_rate_window",
-            "metric_name": curr_raw["pleg_metric_name"],
+            "source": pleg_source,
+            "source_kind": "relist",
+            "metric_name": pleg_mname,
             "relist_total": int(round(curr_raw["pleg_count"])),
             "relist_rate_per_sec": pleg_rate,
             "relist_p50_ms": ps.get("p50_ms"),
             "relist_p95_ms": ps.get("p95_ms"),
             "relist_p99_ms": ps.get("p99_ms"),
+            "cri_inventory_rpc_rate_per_sec": cri_rate,
+        }
+    elif curr_raw.get("cri_inventory_count") is not None:
+        pleg_obj = {
+            "available": True,
+            "reason": None if cri_rate is not None else "single_instant_snapshot_no_rate_window",
+            "source": "cri_inventory_rpc",
+            "source_kind": "cri_inventory_rpc",
+            "metric_name": curr_raw.get("cri_inventory_metric_name"),
+            "relist_total": int(round(curr_raw["cri_inventory_count"])),
+            "relist_rate_per_sec": cri_rate,
+            "relist_p50_ms": None,
+            "relist_p95_ms": None,
+            "relist_p99_ms": None,
+            "cri_inventory_rpc_rate_per_sec": cri_rate,
         }
     else:
         pleg_obj = {
             "available": False,
             "reason": no_metrics_reason,
+            "source": None,
+            "source_kind": None,
             "metric_name": None,
             "relist_total": None,
             "relist_rate_per_sec": None,
             "relist_p50_ms": None,
             "relist_p95_ms": None,
             "relist_p99_ms": None,
+            "cri_inventory_rpc_rate_per_sec": None,
         }
 
     return latency_obj, alloc_obj, pleg_obj
@@ -2118,14 +2598,25 @@ def compute_latency_alloc_pleg(
 # ADR-019 / ADR-024 Budget Gate Evaluator
 # ---------------------------------------------------------------------------
 
+REQUIRED_CGROUP_V2_FIELDS = (
+    "anon_bytes",
+    "file_bytes",
+    "shmem_bytes",
+    "slab_unreclaimable_bytes",
+    "sock_bytes",
+    "pagetables_bytes",
+)
 
-def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
+
+def evaluate_budgets(report: Dict[str, Any], allow_skips: bool = False) -> Dict[str, Any]:
     """Evaluate ADR-019, ADR-024, overview.md & Track 10 efficiency budgets."""
     target = report.get("target") or {}
+    detected = target.get("detected") or "unknown"
     node_count = max(1, int(target.get("node_count") or 1))
     node_role = target.get("node_role") or "single"
     s = report.get("summary") or {}
     mem = s.get("memory_process") or {}
+    cg = s.get("memory_cgroup_v2") or {}
     shim = s.get("shim_accounting") or {}
     lat = s.get("latency") or {}
     alloc = s.get("alloc_churn") or {}
@@ -2134,18 +2625,24 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
     cpu = s.get("cpu_and_scheduling") or {}
 
     # Scale ADR-019 ceilings cleanly: 96 MiB for 3 nodes (32 MiB/node avg)
+    # ADR-019 targets: ~76 MiB core (29.0 leader + 2 * 23.5 followers) / ~80.5 MiB with rk-dns
+    # (30.5 leader + 2 * 25.0 followers).
     plumbing_hard_mib = 32.0 * node_count
     if node_count >= 3 or node_role == "cluster":
-        plumbing_target_mib = 80.5 * (node_count / 3.0)
+        plumbing_core_target_mib = 76.0 * (node_count / 3.0)
+        plumbing_with_rk_dns_target_mib = 80.5 * (node_count / 3.0)
         profile = "adr019_adr024_3node_ha"
     elif node_role == "leader":
-        plumbing_target_mib = 30.5
+        plumbing_core_target_mib = 29.0
+        plumbing_with_rk_dns_target_mib = 30.5
         profile = "adr019_adr024_leader_node"
     elif node_role == "follower":
-        plumbing_target_mib = 25.0
+        plumbing_core_target_mib = 23.5
+        plumbing_with_rk_dns_target_mib = 25.0
         profile = "adr019_adr024_follower_node"
     else:
-        plumbing_target_mib = 30.5
+        plumbing_core_target_mib = 29.0
+        plumbing_with_rk_dns_target_mib = 30.5
         profile = "adr019_adr024_single_node"
 
     checks: List[Dict[str, Any]] = []
@@ -2160,7 +2657,25 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
         unit: str,
         op: str = "<=",
         skip_reason: Optional[str] = None,
+        force_status: Optional[str] = None,
+        force_detail: Optional[str] = None,
     ) -> None:
+        if force_status is not None:
+            checks.append(
+                {
+                    "id": cid,
+                    "adr": adr,
+                    "severity": severity,
+                    "metric": metric,
+                    "actual": round(actual, 4) if actual is not None else None,
+                    "limit": round(limit, 4),
+                    "op": op,
+                    "unit": unit,
+                    "status": force_status,
+                    "detail": force_detail or skip_reason or "",
+                }
+            )
+            return
         if actual is None:
             checks.append(
                 {
@@ -2183,6 +2698,8 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
             ok = actual < limit
         elif op == "==":
             ok = actual == limit
+        elif op == ">=":
+            ok = actual >= limit
         else:
             ok = actual <= limit
         checks.append(
@@ -2196,32 +2713,206 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
                 "op": op,
                 "unit": unit,
                 "status": "PASS" if ok else "FAIL",
-                "detail": f"{actual:.3f} {unit} {op} {limit:.3f} {unit}",
+                "detail": force_detail or f"{actual:.3f} {unit} {op} {limit:.3f} {unit}",
             }
         )
 
-    total_pss = safe_float(mem.get("total_plumbing_pss_bytes"))
-    total_pss_mib = (total_pss / MIB) if total_pss is not None else None
+    # 0) Capture integrity: empty capture (process_count == 0 or core_process_count == 0)
+    #    or unknown target is ALWAYS invalid and can never pass.
+    process_count = safe_int(mem.get("process_count"), 0)
+    core_process_count = (
+        safe_int(mem.get("core_process_count"), 0)
+        if mem.get("core_process_count") is not None
+        else process_count
+    )
+    invalid_nodes = report.get("invalid_merged_nodes") or []
+    invalid_reasons: List[str] = []
+    if detected not in ("k3s", "rustkube"):
+        invalid_reasons.append(f"detected target is {detected!r}")
+    if process_count <= 0:
+        invalid_reasons.append("process_count == 0 (no target processes matched)")
+    elif core_process_count <= 0:
+        invalid_reasons.append("core_process_count == 0 (only external dns/aux processes matched)")
+    if invalid_nodes:
+        invalid_reasons.append(f"invalid merged node reports: {', '.join(str(x) for x in invalid_nodes)}")
+    capture_valid = len(invalid_reasons) == 0
+
     add_check(
-        "adr019_plumbing_pss_hard_ceiling",
+        "capture_target_valid",
         "ADR-019 / ADR-024",
         "hard",
-        "summary.memory_process.total_plumbing_pss_bytes",
-        total_pss_mib,
-        plumbing_hard_mib,
-        "MiB",
-        "<=",
+        "summary.memory_process.process_count",
+        float(process_count),
+        1.0,
+        "procs",
+        ">=",
+        force_status="PASS" if capture_valid else "FAIL",
+        force_detail=(
+            f"detected={detected}, processes={process_count}"
+            if capture_valid
+            else f"invalid capture: {'; '.join(invalid_reasons)}"
+        ),
     )
-    add_check(
-        "adr019_plumbing_pss_target",
-        "ADR-019",
-        "target",
-        "summary.memory_process.total_plumbing_pss_bytes",
-        total_pss_mib,
-        plumbing_target_mib,
-        "MiB",
-        "<=",
+
+    # 1) ADR-019 core plumbing PSS (excludes external stock CoreDNS & aux_system consistently)
+    core_pss = safe_float(mem.get("total_plumbing_excl_dns_pss_bytes"))
+    if core_pss is None:
+        core_pss = safe_float(mem.get("total_plumbing_pss_bytes"))
+    core_pss_mib = (core_pss / MIB) if core_pss is not None else None
+
+    pss_approx = bool(mem.get("pss_approximate"))
+    pss_missing = safe_int(mem.get("pss_missing_processes"), 0)
+    smaps_procs = mem.get("smaps_rollup_processes")
+    pss_unreliable = pss_approx or pss_missing > 0 or (
+        smaps_procs is not None and safe_int(smaps_procs, 0) == 0
     )
+
+    if not capture_valid:
+        add_check(
+            "adr019_plumbing_pss_hard_ceiling",
+            "ADR-019 / ADR-024",
+            "hard",
+            "summary.memory_process.total_plumbing_excl_dns_pss_bytes",
+            None,
+            plumbing_hard_mib,
+            "MiB",
+            "<=",
+            force_status="FAIL",
+            force_detail=f"invalid capture ({'; '.join(invalid_reasons)}); 0-byte PSS cannot pass",
+        )
+        add_check(
+            "adr019_plumbing_pss_target",
+            "ADR-019",
+            "target",
+            "summary.memory_process.total_plumbing_excl_dns_pss_bytes",
+            None,
+            plumbing_core_target_mib,
+            "MiB",
+            "<=",
+            force_status="FAIL",
+            force_detail=f"invalid capture ({'; '.join(invalid_reasons)})",
+        )
+    elif pss_unreliable:
+        add_check(
+            "adr019_plumbing_pss_hard_ceiling",
+            "ADR-019 / ADR-024",
+            "hard",
+            "summary.memory_process.total_plumbing_excl_dns_pss_bytes",
+            core_pss_mib,
+            plumbing_hard_mib,
+            "MiB",
+            "<=",
+            force_status="FAIL",
+            force_detail=(
+                f"smaps_rollup incomplete (approximate={pss_approx}, missing_processes={pss_missing}, "
+                f"smaps_rollup_processes={smaps_procs}); ADR-019 hard PSS gate requires exact smaps_rollup reads"
+            ),
+        )
+        add_check(
+            "adr019_plumbing_pss_target",
+            "ADR-019",
+            "target",
+            "summary.memory_process.total_plumbing_excl_dns_pss_bytes",
+            core_pss_mib,
+            plumbing_core_target_mib,
+            "MiB",
+            "<=",
+            force_status="FAIL",
+            force_detail="smaps_rollup incomplete; approximate/missing PSS cannot pass target",
+        )
+    else:
+        add_check(
+            "adr019_plumbing_pss_hard_ceiling",
+            "ADR-019 / ADR-024",
+            "hard",
+            "summary.memory_process.total_plumbing_excl_dns_pss_bytes",
+            core_pss_mib,
+            plumbing_hard_mib,
+            "MiB",
+            "<=",
+        )
+        add_check(
+            "adr019_plumbing_pss_target",
+            "ADR-019",
+            "target",
+            "summary.memory_process.total_plumbing_excl_dns_pss_bytes",
+            core_pss_mib,
+            plumbing_core_target_mib,
+            "MiB",
+            "<=",
+        )
+
+    rk_dns_pss = safe_float(mem.get("rk_dns_pss_bytes"))
+    if capture_valid and not pss_unreliable and rk_dns_pss is not None and rk_dns_pss > 0.0:
+        with_rk_dns = safe_float(mem.get("total_plumbing_with_rk_dns_pss_bytes"))
+        if with_rk_dns is None and core_pss is not None:
+            with_rk_dns = core_pss + rk_dns_pss
+        add_check(
+            "adr019_plumbing_with_rk_dns_pss_target",
+            "ADR-019",
+            "target",
+            "summary.memory_process.total_plumbing_with_rk_dns_pss_bytes",
+            (with_rk_dns / MIB) if with_rk_dns is not None else None,
+            plumbing_with_rk_dns_target_mib,
+            "MiB",
+            "<=",
+        )
+
+    # 2) ADR-024 dual-layer cgroup v2 coverage check
+    cg_missing_nodes = cg.get("missing_nodes") or []
+    if not cg.get("available"):
+        add_check(
+            "adr024_cgroup_v2_coverage",
+            "ADR-024",
+            "hard",
+            "summary.memory_cgroup_v2",
+            None,
+            float(len(REQUIRED_CGROUP_V2_FIELDS)),
+            "fields",
+            "==",
+            skip_reason=cg.get("reason") or "cgroup v2 memory.stat unavailable",
+        )
+    elif cg_missing_nodes:
+        add_check(
+            "adr024_cgroup_v2_coverage",
+            "ADR-024",
+            "hard",
+            "summary.memory_cgroup_v2",
+            None,
+            float(len(REQUIRED_CGROUP_V2_FIELDS)),
+            "fields",
+            "==",
+            skip_reason=f"cgroup v2 memory.stat incomplete/unavailable on node(s): {', '.join(str(n) for n in cg_missing_nodes)}",
+        )
+    else:
+        missing_cg_fields = [f for f in REQUIRED_CGROUP_V2_FIELDS if cg.get(f) is None]
+        present_cg_fields = len(REQUIRED_CGROUP_V2_FIELDS) - len(missing_cg_fields)
+        if missing_cg_fields:
+            add_check(
+                "adr024_cgroup_v2_coverage",
+                "ADR-024",
+                "hard",
+                "summary.memory_cgroup_v2",
+                float(present_cg_fields),
+                float(len(REQUIRED_CGROUP_V2_FIELDS)),
+                "fields",
+                "==",
+                force_status="FAIL",
+                force_detail=f"missing required cgroup v2 memory.stat fields: {', '.join(missing_cg_fields)}",
+            )
+        else:
+            add_check(
+                "adr024_cgroup_v2_coverage",
+                "ADR-024",
+                "hard",
+                "summary.memory_cgroup_v2",
+                float(present_cg_fields),
+                float(len(REQUIRED_CGROUP_V2_FIELDS)),
+                "fields",
+                "==",
+                force_status="PASS",
+                force_detail=f"all {present_cg_fields}/{len(REQUIRED_CGROUP_V2_FIELDS)} required memory.stat fields captured",
+            )
 
     cp_file = safe_float((mem.get("by_role") or {}).get("control_plane", {}).get("pss_file_bytes"))
     add_check(
@@ -2229,10 +2920,11 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
         "ADR-016 / ADR-024",
         "target",
         "summary.memory_process.by_role.control_plane.pss_file_bytes",
-        (cp_file / MIB) if cp_file is not None else None,
+        (cp_file / MIB) if (cp_file is not None and capture_valid) else None,
         8.0 * node_count,
         "MiB",
         "<=",
+        skip_reason="control_plane Pss_File unavailable",
     )
 
     per_pod_shim = safe_float(shim.get("per_pod_shim_pss_bytes"))
@@ -2241,25 +2933,81 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
         "ADR-007 / Overview §1",
         "hard",
         "summary.shim_accounting.per_pod_shim_pss_bytes",
-        (per_pod_shim / KIB) if per_pod_shim is not None else None,
+        (per_pod_shim / KIB) if (per_pod_shim is not None and capture_valid) else None,
         64.0,
         "KiB",
         "<=",
         skip_reason="no pods or shims measured",
     )
 
-    ebpf_mem = safe_float(ebpf.get("total_memlock_bytes"))
-    add_check(
-        "adr024_ebpf_kernel_net_ram",
-        "ADR-023 / ADR-024",
-        "hard",
-        "summary.ebpf_networking.total_memlock_bytes",
-        (ebpf_mem / MIB) if ebpf_mem is not None else None,
-        2.0 * node_count,
-        "MiB",
-        "<=",
-        skip_reason=ebpf.get("reason") or "bpftool unavailable",
-    )
+    # 3) ADR-024 eBPF kernel networking RAM: <= 2.0 MiB PER INDIVIDUAL NODE (never pooled!)
+    per_node_ebpf = ebpf.get("per_node_memlock_bytes")
+    if isinstance(per_node_ebpf, list) and per_node_ebpf:
+        violators: List[str] = []
+        missing_ebpf_nodes: List[str] = []
+        measured_vals: List[float] = []
+        for entry in per_node_ebpf:
+            if not isinstance(entry, dict):
+                continue
+            hname = str(entry.get("hostname") or "?")
+            val = safe_float(entry.get("total_memlock_bytes"))
+            if not entry.get("available") or val is None:
+                missing_ebpf_nodes.append(hname)
+            else:
+                mib_val = val / MIB
+                measured_vals.append(mib_val)
+                if mib_val > 2.0:
+                    violators.append(f"{hname}={mib_val:.3f} MiB")
+        max_mib = max(measured_vals) if measured_vals else None
+        if violators:
+            add_check(
+                "adr024_ebpf_kernel_net_ram",
+                "ADR-023 / ADR-024",
+                "hard",
+                "summary.ebpf_networking.max_node_memlock_bytes",
+                max_mib,
+                2.0,
+                "MiB/node",
+                "<=",
+                force_status="FAIL",
+                force_detail=f"per-node eBPF limit exceeded (> 2.0 MiB/node): {', '.join(violators)}",
+            )
+        elif missing_ebpf_nodes:
+            add_check(
+                "adr024_ebpf_kernel_net_ram",
+                "ADR-023 / ADR-024",
+                "hard",
+                "summary.ebpf_networking.max_node_memlock_bytes",
+                None,
+                2.0,
+                "MiB/node",
+                "<=",
+                skip_reason=f"bpftool unavailable on node(s): {', '.join(missing_ebpf_nodes)}",
+            )
+        else:
+            add_check(
+                "adr024_ebpf_kernel_net_ram",
+                "ADR-023 / ADR-024",
+                "hard",
+                "summary.ebpf_networking.max_node_memlock_bytes",
+                max_mib,
+                2.0,
+                "MiB/node",
+                "<=",
+            )
+    else:
+        ebpf_mem = safe_float(ebpf.get("total_memlock_bytes"))
+        add_check(
+            "adr024_ebpf_kernel_net_ram",
+            "ADR-023 / ADR-024",
+            "hard",
+            "summary.ebpf_networking.total_memlock_bytes",
+            (ebpf_mem / MIB) if ebpf_mem is not None else None,
+            2.0,
+            "MiB/node",
+            "<=",
+            skip_reason=ebpf.get("reason") or "bpftool unavailable",
+        )
 
     sy = safe_float(cpu.get("sched_yield_count"))
     add_check(
@@ -2267,7 +3015,7 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
         "ADR-024",
         "hard",
         "summary.cpu_and_scheduling.sched_yield_count",
-        sy,
+        sy if capture_valid else None,
         0.0,
         "count",
         "==",
@@ -2275,17 +3023,31 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     wakeups = safe_float(cpu.get("wakeups_per_sec"))
-    add_check(
-        "adr024_idle_wakeups_rate",
-        "ADR-022 / ADR-024",
-        "hard",
-        "summary.cpu_and_scheduling.wakeups_per_sec",
-        wakeups,
-        6.0 * node_count,
-        "wakeups/s",
-        "<",
-        skip_reason="requires rate window (>0s)",
-    )
+    wakeups_src = cpu.get("wakeups_source")
+    if wakeups_src in ("voluntary_switches_proxy", "partial_proxy"):
+        add_check(
+            "adr024_idle_wakeups_rate",
+            "ADR-022 / ADR-024",
+            "hard",
+            "summary.cpu_and_scheduling.wakeups_per_sec",
+            None,
+            6.0 * node_count,
+            "wakeups/s",
+            "<",
+            skip_reason="se.statistics.nr_wakeups unavailable; voluntary_switches_proxy is not gated as hard wakeups",
+        )
+    else:
+        add_check(
+            "adr024_idle_wakeups_rate",
+            "ADR-022 / ADR-024",
+            "hard",
+            "summary.cpu_and_scheduling.wakeups_per_sec",
+            wakeups if capture_valid else None,
+            6.0 * node_count,
+            "wakeups/s",
+            "<",
+            skip_reason="requires rate window (>0s) and /proc/<pid>/task/*/sched nr_wakeups",
+        )
 
     idle_cpu = safe_float(cpu.get("idle_cpu_percent_of_one_core"))
     add_check(
@@ -2293,14 +3055,17 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
         "Track 10 §4",
         "hard",
         "summary.cpu_and_scheduling.idle_cpu_percent_of_one_core",
-        idle_cpu,
-        3.0 if node_count >= 3 else 3.0,
+        idle_cpu if capture_valid else None,
+        3.0,
         "% of 1 core",
         "<",
         skip_reason="requires rate window (>0s)",
     )
 
+    alloc_src = alloc.get("source")
     alloc_bps = safe_float(alloc.get("alloc_bytes_per_sec"))
+    if alloc_src in ("proc_rss_delta", "proc_rss_delta_only"):
+        alloc_bps = None
     add_check(
         "overview_alloc_churn_v2_target",
         "Overview §1",
@@ -2310,7 +3075,7 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
         100.0,
         "KiB/s",
         "<=",
-        skip_reason=alloc.get("reason") or "alloc churn unavailable",
+        skip_reason=alloc.get("reason") or "real allocator counter unavailable",
     )
 
     pleg_rate = safe_float(pleg.get("relist_rate_per_sec"))
@@ -2326,10 +3091,11 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
         skip_reason=pleg.get("reason") or "PLEG metric unavailable",
     )
 
+    # Strictly require write observations for API write p95 gate; NEVER substitute all-request p95!
     api_obj = lat.get("api") or {}
-    api_write_p95 = safe_float((api_obj.get("writes") or {}).get("p95_ms"))
-    if api_write_p95 is None:
-        api_write_p95 = safe_float((api_obj.get("all") or {}).get("p95_ms"))
+    writes_obj = api_obj.get("writes") or {}
+    writes_count = safe_int(writes_obj.get("count"), 0)
+    api_write_p95 = safe_float(writes_obj.get("p95_ms")) if writes_count > 0 else None
     add_check(
         "overview_api_write_p95_normal",
         "Overview §1",
@@ -2339,7 +3105,11 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
         50.0,
         "ms",
         "<=",
-        skip_reason=api_obj.get("reason") or "API latency histogram unavailable",
+        skip_reason=(
+            "no API write observations captured"
+            if api_obj.get("available")
+            else (api_obj.get("reason") or "API latency histogram unavailable")
+        ),
     )
 
     etcd_obj = lat.get("etcd") or {}
@@ -2358,15 +3128,23 @@ def evaluate_budgets(report: Dict[str, Any]) -> Dict[str, Any]:
 
     failed_hard = sum(1 for c in checks if c["severity"] == "hard" and c["status"] == "FAIL")
     failed_target = sum(1 for c in checks if c["severity"] == "target" and c["status"] == "FAIL")
-    skipped = sum(1 for c in checks if c["status"] == "SKIP")
+    hard_skipped = sum(1 for c in checks if c["severity"] == "hard" and c["status"] == "SKIP")
+    target_skipped = sum(1 for c in checks if c["severity"] == "target" and c["status"] == "SKIP")
+    skipped = hard_skipped + target_skipped
     passed_count = sum(1 for c in checks if c["status"] == "PASS")
+
+    passed = (failed_hard == 0) and (allow_skips or hard_skipped == 0)
 
     return {
         "profile": profile,
-        "passed": failed_hard == 0,
+        "passed": passed,
+        "capture_valid": capture_valid,
+        "allow_skips": allow_skips,
         "passed_gates": passed_count,
         "failed_hard_gates": failed_hard,
         "failed_target_gates": failed_target,
+        "skipped_hard_gates": hard_skipped,
+        "skipped_target_gates": target_skipped,
         "skipped_gates": skipped,
         "checks": checks,
     }
@@ -2419,12 +3197,26 @@ class HarnessRunner:
                 return text.strip()
         return None
 
-    def _install_signal_handlers(self) -> None:
+    def _install_signal_handlers(self) -> Tuple[Any, Any]:
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+
         def _handle(signum: int, _frame: Any) -> None:
             self.stop_requested = True
+            if signum == signal.SIGINT:
+                # Restore SIG_DFL so a second Ctrl+C immediately terminates.
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
 
         signal.signal(signal.SIGINT, _handle)
         signal.signal(signal.SIGTERM, _handle)
+        return prev_int, prev_term
+
+    def _restore_signal_handlers(self, prev_int: Any, prev_term: Any) -> None:
+        try:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+        except Exception:
+            pass
 
     def _sleep_interruptible(self, seconds: float) -> None:
         deadline = time.monotonic() + max(0.0, seconds)
@@ -2451,7 +3243,7 @@ class HarnessRunner:
             explicit_paths=self.args.cgroup_path or [],
             cgroup_root=self.args.cgroup_root,
         )
-        parsed_metrics, scrape_statuses = scrape_metrics_endpoints(
+        parsed_metrics, raw_scrape_statuses = scrape_metrics_endpoints(
             self.args.metrics_url or [],
             token=self._metrics_token,
             cacert=self.args.metrics_cacert,
@@ -2460,7 +3252,28 @@ class HarnessRunner:
             insecure=self.args.insecure_skip_verify,
             timeout=self.args.probe_timeout,
         )
-        raw_metrics = extract_raw_metrics(parsed_metrics)
+        ok_endpoints = {
+            s.get("source_key", s["url"]) for s in raw_scrape_statuses if s.get("ok")
+        }
+        scrape_statuses = [
+            {
+                "url": s["url"],
+                "ok": s["ok"],
+                "status": s["status"],
+                "scrape_ms": s["scrape_ms"],
+                "metric_families": s["metric_families"],
+                "error": s["error"],
+            }
+            for s in raw_scrape_statuses
+        ]
+        raw_metrics = extract_raw_metrics(
+            parsed_metrics,
+            ok_endpoints=ok_endpoints if self.args.metrics_url else None,
+        )
+        mem_summary["rustkube_memory_bytes"] = raw_metrics.get("rk_memory_bytes_total")
+        mem_summary["rustkube_memory_by_subsystem"] = dict(
+            raw_metrics.get("rk_memory_by_subsystem") or {}
+        )
         ebpf = probe_bpftool(self.args.bpftool_bin, timeout=self.args.probe_timeout)
         syn = run_synthetic_probe(
             self.args.probe_url,
@@ -2504,6 +3317,7 @@ class HarnessRunner:
             cli_pod_count=self.args.pod_count,
             kubectl_pod_count=kubectl_meta.get("running_pods"),
             metrics_pod_count=curr_snap["raw_metrics"].get("running_pods_metric"),
+            kubectl_node_scoped=bool(kubectl_meta.get("node_scoped")),
         )
         cpu = compute_cpu_and_scheduling(
             prev_snap["processes"] if prev_snap else None,
@@ -2514,7 +3328,9 @@ class HarnessRunner:
             perf_yield=perf_yield,
         )
         metrics_errors = [
-            f"{s['url']}: {s['error']}" for s in curr_snap["scrape_statuses"] if not s["ok"]
+            f"{sanitize_url(s['url'])}: {sanitize_error_text(str(s['error']), s['url'])}"
+            for s in curr_snap["scrape_statuses"]
+            if not s["ok"]
         ]
         latency, alloc, pleg = compute_latency_alloc_pleg(
             prev_snap["raw_metrics"] if prev_snap else None,
@@ -2542,29 +3358,32 @@ class HarnessRunner:
         }
 
     def run(self) -> Dict[str, Any]:
-        self._install_signal_handlers()
-        duration_sec = parse_duration(self.args.duration) if self.args.duration else 0.0
-        interval_sec = parse_duration(self.args.interval) if self.args.interval else 60.0
-        rate_window_sec = parse_duration(self.args.rate_window) if self.args.rate_window else 2.0
+        prev_int, prev_term = self._install_signal_handlers()
+        try:
+            duration_sec = parse_duration(self.args.duration) if self.args.duration else 0.0
+            interval_sec = parse_duration(self.args.interval) if self.args.interval else 60.0
+            rate_window_sec = parse_duration(self.args.rate_window) if self.args.rate_window else 2.0
 
-        host_info = collect_host_info(self.args.proc_root, self.args.cgroup_root)
-        kubectl_meta = probe_kubectl_metadata(
-            kubeconfig=self.args.kubeconfig,
-            node_name=self.args.node_name,
-            enabled=not self.args.no_kubectl,
-            timeout=self.args.probe_timeout,
-        )
-
-        started_wall = utc_now_iso()
-        started_mono = time.monotonic()
-
-        if duration_sec <= 0.0:
-            return self._run_single_shot(
-                started_wall, started_mono, rate_window_sec, host_info, kubectl_meta
+            host_info = collect_host_info(self.args.proc_root, self.args.cgroup_root)
+            kubectl_meta = probe_kubectl_metadata(
+                kubeconfig=self.args.kubeconfig,
+                node_name=self.args.node_name,
+                enabled=not self.args.no_kubectl,
+                timeout=self.args.probe_timeout,
             )
-        return self._run_continuous(
-            started_wall, started_mono, duration_sec, interval_sec, host_info, kubectl_meta
-        )
+
+            started_wall = utc_now_iso()
+            started_mono = time.monotonic()
+
+            if duration_sec <= 0.0:
+                return self._run_single_shot(
+                    started_wall, started_mono, rate_window_sec, host_info, kubectl_meta
+                )
+            return self._run_continuous(
+                started_wall, started_mono, duration_sec, interval_sec, host_info, kubectl_meta
+            )
+        finally:
+            self._restore_signal_handlers(prev_int, prev_term)
 
     def _resolve_version(
         self,
@@ -2662,6 +3481,7 @@ class HarnessRunner:
             samples_path.parent.mkdir(parents=True, exist_ok=True)
 
         ts_trackers = _create_ts_trackers()
+        role_trackers = _create_role_trackers()
         # O(1) cumulative histogram delta accumulators across the full capture window
         acc_api_all: Dict[float, float] = {}
         acc_api_writes: Dict[float, float] = {}
@@ -2675,6 +3495,10 @@ class HarnessRunner:
         acc_has_sched_yield = False
         acc_sched_yield_src: Optional[str] = None
         acc_window_dt: float = 0.0
+        any_pss_approx = False
+        max_pss_missing = 0
+        min_smaps_procs: Optional[int] = None
+        any_proxy_wakeups = False
 
         # Baseline snapshot t=0 so every emitted sample has an exact interval delta
         prev_snap = self._take_raw_snapshot()
@@ -2684,65 +3508,89 @@ class HarnessRunner:
         deadline = started_mono + duration_sec
         tick = 1
 
+        # Always truncate per run ("w") so reused --samples-out paths never concatenate old runs.
         jsonl_fh = (
-            open(samples_path, "a", encoding="utf-8") if samples_path is not None else None
+            open(samples_path, "w", encoding="utf-8") if samples_path is not None else None
         )
         try:
             while not self.stop_requested:
                 next_tick = started_mono + tick * interval_sec
                 target_wake = min(next_tick, deadline)
                 wait_for = target_wake - time.monotonic()
-                if wait_for > 0:
-                    self._sleep_interruptible(wait_for)
-                if self.stop_requested and sample_count > 0:
-                    break
+
+                perf_yield: Tuple[Optional[int], Optional[str]] = (None, None)
+                need_perf_yield = (
+                    bool(self.args.probe_sched_yield)
+                    and bool(prev_snap["processes"])
+                    and not any(
+                        p["scheduling"].get("nr_yield") is not None
+                        for p in prev_snap["processes"]
+                    )
+                )
+
+                if need_perf_yield:
+                    probe_dur = min(max(0.2, wait_for), 5.0) if wait_for > 0 else 0.2
+                    pre_sleep = max(0.0, wait_for - probe_dur)
+                    if pre_sleep > 0:
+                        self._sleep_interruptible(pre_sleep)
+                    if self.stop_requested and sample_count > 0:
+                        break
+                    if not self.stop_requested:
+                        pids = [p["pid"] for p in prev_snap["processes"]]
+                        perf_yield = probe_sched_yield_perf(pids, duration_sec=probe_dur)
+                else:
+                    if wait_for > 0:
+                        self._sleep_interruptible(wait_for)
+                    if self.stop_requested and sample_count > 0:
+                        break
 
                 curr_snap = self._take_raw_snapshot()
-                sample = self._build_interval_sample(prev_snap, curr_snap, kubectl_meta)
+                sample = self._build_interval_sample(
+                    prev_snap, curr_snap, kubectl_meta, perf_yield=perf_yield
+                )
                 dt = sample["dt_sec"] or 0.0
                 acc_window_dt += dt
 
-                # Accumulate delta histograms across window (reset-safe, O(1) memory)
+                prev_rm = prev_snap["raw_metrics"]
+                curr_rm = curr_snap["raw_metrics"]
+                prev_ok = prev_rm.get("ok_endpoints")
+                curr_ok = curr_rm.get("ok_endpoints")
+
+                # Accumulate per-series delta histograms across window (reset- & recovery-safe, O(1))
                 acc_api_all = add_histogram_buckets(
                     acc_api_all,
-                    diff_histogram_buckets(
-                        prev_snap["raw_metrics"]["api_all_buckets"],
-                        curr_snap["raw_metrics"]["api_all_buckets"],
+                    diff_histogram_series(
+                        prev_rm["api_all_series"], curr_rm["api_all_series"], prev_ok, curr_ok
                     ),
                 )
                 acc_api_writes = add_histogram_buckets(
                     acc_api_writes,
-                    diff_histogram_buckets(
-                        prev_snap["raw_metrics"]["api_writes_buckets"],
-                        curr_snap["raw_metrics"]["api_writes_buckets"],
+                    diff_histogram_series(
+                        prev_rm["api_writes_series"], curr_rm["api_writes_series"], prev_ok, curr_ok
                     ),
                 )
                 acc_api_reads = add_histogram_buckets(
                     acc_api_reads,
-                    diff_histogram_buckets(
-                        prev_snap["raw_metrics"]["api_reads_buckets"],
-                        curr_snap["raw_metrics"]["api_reads_buckets"],
+                    diff_histogram_series(
+                        prev_rm["api_reads_series"], curr_rm["api_reads_series"], prev_ok, curr_ok
                     ),
                 )
                 acc_etcd = add_histogram_buckets(
                     acc_etcd,
-                    diff_histogram_buckets(
-                        prev_snap["raw_metrics"]["etcd_buckets"],
-                        curr_snap["raw_metrics"]["etcd_buckets"],
+                    diff_histogram_series(
+                        prev_rm["etcd_series"], curr_rm["etcd_series"], prev_ok, curr_ok
                     ),
                 )
                 acc_wal = add_histogram_buckets(
                     acc_wal,
-                    diff_histogram_buckets(
-                        prev_snap["raw_metrics"]["wal_fsync_buckets"],
-                        curr_snap["raw_metrics"]["wal_fsync_buckets"],
+                    diff_histogram_series(
+                        prev_rm["wal_fsync_series"], curr_rm["wal_fsync_series"], prev_ok, curr_ok
                     ),
                 )
                 acc_pleg = add_histogram_buckets(
                     acc_pleg,
-                    diff_histogram_buckets(
-                        prev_snap["raw_metrics"]["pleg_buckets"],
-                        curr_snap["raw_metrics"]["pleg_buckets"],
+                    diff_histogram_series(
+                        prev_rm["pleg_series"], curr_rm["pleg_series"], prev_ok, curr_ok
                     ),
                 )
                 if sample["latency"]["api"]["error_5xx_count"] is not None:
@@ -2753,7 +3601,22 @@ class HarnessRunner:
                     acc_has_sched_yield = True
                     acc_sched_yield_src = sample["cpu_and_scheduling"]["sched_yield_source"]
 
+                mp = sample["memory_process"]
+                if mp.get("pss_approximate"):
+                    any_pss_approx = True
+                max_pss_missing = max(max_pss_missing, safe_int(mp.get("pss_missing_processes"), 0))
+                sm_cnt = mp.get("smaps_rollup_processes")
+                if sm_cnt is not None:
+                    min_smaps_procs = (
+                        safe_int(sm_cnt, 0)
+                        if min_smaps_procs is None
+                        else min(min_smaps_procs, safe_int(sm_cnt, 0))
+                    )
+                if sample["cpu_and_scheduling"].get("wakeups_source") == "voluntary_switches_proxy":
+                    any_proxy_wakeups = True
+
                 _record_ts_sample(ts_trackers, sample)
+                _record_role_sample(role_trackers, sample)
                 sample_count += 1
                 last_sample = sample
                 last_snap = curr_snap
@@ -2763,6 +3626,7 @@ class HarnessRunner:
                 if jsonl_fh is not None:
                     jsonl_fh.write(json.dumps(sample, separators=(",", ":")) + "\n")
                     jsonl_fh.flush()
+                    os.fsync(jsonl_fh.fileno())
 
                 # Periodic checkpoint
                 if (
@@ -2781,6 +3645,7 @@ class HarnessRunner:
                         last_sample,
                         sample_count,
                         ts_trackers,
+                        role_trackers,
                         samples_path,
                         acc_api_all,
                         acc_api_writes,
@@ -2792,22 +3657,47 @@ class HarnessRunner:
                         acc_sched_yield if acc_has_sched_yield else None,
                         acc_sched_yield_src,
                         acc_window_dt,
+                        any_pss_approx=any_pss_approx,
+                        max_pss_missing=max_pss_missing,
+                        min_smaps_procs=min_smaps_procs,
+                        any_proxy_wakeups=any_proxy_wakeups,
                         interrupted=False,
                     )
                     atomic_write_json(output_path, ckpt, pretty=self.args.pretty)
 
                 if time.monotonic() >= deadline:
                     break
+
+            # If interrupted before first interval elapsed, emit a 1-sample checkpoint
+            # and persist it to JSONL BEFORE closing the stream.
+            if last_sample is None:
+                last_sample = self._build_interval_sample(None, prev_snap, kubectl_meta)
+                mp = last_sample["memory_process"]
+                if mp.get("pss_approximate"):
+                    any_pss_approx = True
+                max_pss_missing = max(max_pss_missing, safe_int(mp.get("pss_missing_processes"), 0))
+                sm_cnt = mp.get("smaps_rollup_processes")
+                if sm_cnt is not None:
+                    min_smaps_procs = safe_int(sm_cnt, 0)
+                if last_sample["cpu_and_scheduling"].get("wakeups_source") == "voluntary_switches_proxy":
+                    any_proxy_wakeups = True
+                _record_ts_sample(ts_trackers, last_sample)
+                _record_role_sample(role_trackers, last_sample)
+                sample_count = 1
+                if jsonl_fh is not None:
+                    jsonl_fh.write(json.dumps(last_sample, separators=(",", ":")) + "\n")
+                    jsonl_fh.flush()
+                    os.fsync(jsonl_fh.fileno())
         finally:
             if jsonl_fh is not None:
-                jsonl_fh.flush()
+                try:
+                    jsonl_fh.flush()
+                    os.fsync(jsonl_fh.fileno())
+                except OSError:
+                    pass
                 jsonl_fh.close()
-
-        # If interrupted before first interval elapsed, emit a 1-sample checkpoint
-        if last_sample is None:
-            last_sample = self._build_interval_sample(None, prev_snap, kubectl_meta)
-            _record_ts_sample(ts_trackers, last_sample)
-            sample_count = 1
+                if samples_path is not None:
+                    _fsync_dir(samples_path.parent)
 
         report = self._build_continuous_report(
             started_wall,
@@ -2820,6 +3710,7 @@ class HarnessRunner:
             last_sample,
             sample_count,
             ts_trackers,
+            role_trackers,
             samples_path,
             acc_api_all,
             acc_api_writes,
@@ -2831,6 +3722,10 @@ class HarnessRunner:
             acc_sched_yield if acc_has_sched_yield else None,
             acc_sched_yield_src,
             acc_window_dt,
+            any_pss_approx=any_pss_approx,
+            max_pss_missing=max_pss_missing,
+            min_smaps_procs=min_smaps_procs,
+            any_proxy_wakeups=any_proxy_wakeups,
             interrupted=self.stop_requested,
         )
         return report
@@ -2847,6 +3742,7 @@ class HarnessRunner:
         last_sample: Dict[str, Any],
         sample_count: int,
         ts_trackers: Dict[str, StreamingStats],
+        role_trackers: Dict[str, Dict[str, StreamingStats]],
         samples_path: Optional[pathlib.Path],
         acc_api_all: Dict[float, float],
         acc_api_writes: Dict[float, float],
@@ -2858,6 +3754,11 @@ class HarnessRunner:
         acc_sched_yield: Optional[int],
         acc_sched_yield_src: Optional[str],
         acc_window_dt: float,
+        *,
+        any_pss_approx: bool,
+        max_pss_missing: int,
+        min_smaps_procs: Optional[int],
+        any_proxy_wakeups: bool,
         interrupted: bool,
     ) -> Dict[str, Any]:
         version, version_src = self._resolve_version(
@@ -2865,22 +3766,98 @@ class HarnessRunner:
         )
         summary = _sample_to_summary(last_sample)
 
-        # Replace steady-state summary gauges with median (p50) across the capture window
+        # Replace steady-state summary gauges with medians (p50) consistently across
+        # by_role and summary totals so by_role always sums cleanly to summary totals.
         def med(key: str) -> Optional[float]:
             return ts_trackers[key].quantile(0.50)
 
-        if med("total_plumbing_pss_bytes") is not None:
-            summary["memory_process"]["total_plumbing_pss_bytes"] = int(
-                round(med("total_plumbing_pss_bytes"))  # type: ignore[arg-type]
+        mp = summary["memory_process"]
+        by_role = mp["by_role"]
+        role_mem_fields = (
+            "pss_bytes",
+            "pss_anon_bytes",
+            "pss_file_bytes",
+            "rss_bytes",
+            "private_dirty_bytes",
+        )
+        for role, field_map in role_trackers.items():
+            if role not in by_role:
+                continue
+            for field in role_mem_fields:
+                mval = field_map[field].quantile(0.50)
+                if mval is not None:
+                    by_role[role][field] = int(round(mval))
+
+        mp["total_plumbing_pss_bytes"] = sum(v["pss_bytes"] for v in by_role.values())
+        mp["total_plumbing_rss_bytes"] = sum(v["rss_bytes"] for v in by_role.values())
+        mp["total_plumbing_pss_anon_bytes"] = sum(v["pss_anon_bytes"] for v in by_role.values())
+        mp["total_plumbing_pss_file_bytes"] = sum(v["pss_file_bytes"] for v in by_role.values())
+        mp["total_plumbing_private_dirty_bytes"] = sum(
+            v["private_dirty_bytes"] for v in by_role.values()
+        )
+        mp["total_plumbing_excl_dns_pss_bytes"] = (
+            mp["total_plumbing_pss_bytes"]
+            - by_role["dns"]["pss_bytes"]
+            - by_role["aux_system"]["pss_bytes"]
+        )
+        mp["total_plumbing_excl_dns_rss_bytes"] = (
+            mp["total_plumbing_rss_bytes"]
+            - by_role["dns"]["rss_bytes"]
+            - by_role["aux_system"]["rss_bytes"]
+        )
+        if med("rk_dns_pss_bytes") is not None:
+            rk_dns_med = int(round(med("rk_dns_pss_bytes")))  # type: ignore[arg-type]
+            mp["rk_dns_pss_bytes"] = min(rk_dns_med, by_role["dns"]["pss_bytes"])
+            mp["external_dns_pss_bytes"] = max(0, by_role["dns"]["pss_bytes"] - mp["rk_dns_pss_bytes"])
+            mp["total_plumbing_with_rk_dns_pss_bytes"] = (
+                mp["total_plumbing_excl_dns_pss_bytes"] + mp["rk_dns_pss_bytes"]
             )
-        if med("total_plumbing_rss_bytes") is not None:
-            summary["memory_process"]["total_plumbing_rss_bytes"] = int(
-                round(med("total_plumbing_rss_bytes"))  # type: ignore[arg-type]
+        if any_pss_approx:
+            mp["pss_approximate"] = True
+        mp["pss_missing_processes"] = max(
+            safe_int(mp.get("pss_missing_processes"), 0), max_pss_missing
+        )
+        if min_smaps_procs is not None:
+            mp["smaps_rollup_processes"] = min(
+                safe_int(mp.get("smaps_rollup_processes"), min_smaps_procs), min_smaps_procs
             )
+
+        # Keep shim_accounting consistent with median by_role values
+        summary["shim_accounting"]["shim_total_pss_bytes"] = by_role["pod_shim"]["pss_bytes"]
+        summary["shim_accounting"]["shim_total_rss_bytes"] = by_role["pod_shim"]["rss_bytes"]
+        summary["shim_accounting"]["shim_total_private_dirty_bytes"] = by_role["pod_shim"][
+            "private_dirty_bytes"
+        ]
+        summary["shim_accounting"]["runtime_daemon_pss_bytes"] = by_role["runtime_daemon"][
+            "pss_bytes"
+        ]
+        summary["shim_accounting"]["runtime_daemon_rss_bytes"] = by_role["runtime_daemon"][
+            "rss_bytes"
+        ]
         if med("per_pod_shim_pss_bytes") is not None:
             summary["shim_accounting"]["per_pod_shim_pss_bytes"] = round_opt(
                 med("per_pod_shim_pss_bytes"), 2
             )
+
+        # Keep cgroup v2 & eBPF steady-state gauges aligned with medians
+        cg = summary["memory_cgroup_v2"]
+        if cg.get("available"):
+            for ts_key, cg_field in (
+                ("cgroup_anon_bytes", "anon_bytes"),
+                ("cgroup_file_bytes", "file_bytes"),
+                ("cgroup_shmem_bytes", "shmem_bytes"),
+                ("cgroup_slab_unreclaimable_bytes", "slab_unreclaimable_bytes"),
+                ("cgroup_sock_bytes", "sock_bytes"),
+                ("cgroup_pagetables_bytes", "pagetables_bytes"),
+            ):
+                mval = med(ts_key)
+                if mval is not None:
+                    cg[cg_field] = int(round(mval))
+        if summary["ebpf_networking"].get("available") and med("ebpf_memlock_bytes") is not None:
+            summary["ebpf_networking"]["total_memlock_bytes"] = int(
+                round(med("ebpf_memlock_bytes"))  # type: ignore[arg-type]
+            )
+
         if med("alloc_bytes_per_sec") is not None:
             summary["alloc_churn"]["alloc_bytes_per_sec"] = round_opt(
                 med("alloc_bytes_per_sec"), 2
@@ -2897,6 +3874,11 @@ class HarnessRunner:
             summary["cpu_and_scheduling"]["wakeups_per_sec"] = round_opt(
                 med("wakeups_per_sec"), 4
             )
+        if any_proxy_wakeups and summary["cpu_and_scheduling"].get("wakeups_source") is None:
+            summary["cpu_and_scheduling"]["wakeups_source"] = "voluntary_switches_proxy"
+        elif any_proxy_wakeups:
+            summary["cpu_and_scheduling"]["wakeups_source"] = "voluntary_switches_proxy"
+
         if acc_sched_yield is not None:
             summary["cpu_and_scheduling"]["sched_yield_count"] = acc_sched_yield
             summary["cpu_and_scheduling"]["sched_yield_source"] = acc_sched_yield_src
@@ -2959,7 +3941,9 @@ class HarnessRunner:
             timeseries_stats={k: v.to_dict() for k, v in ts_trackers.items()},
             processes=last_snap["processes"],
             cgroups=last_snap["cgroup_entries"],
-            warnings=_collect_warnings(last_sample, kubectl_meta),
+            warnings=_collect_warnings(
+                {**last_sample, "memory_process": mp}, kubectl_meta
+            ),
         )
 
     def _assemble_report(
@@ -2984,13 +3968,13 @@ class HarnessRunner:
         cgroups: Sequence[Dict[str, Any]],
         warnings: List[str],
     ) -> Dict[str, Any]:
-        # Strip internal tick counters from serialized processes list for clean JSON
+        # Strip internal tick counters and NEVER serialize raw cmdline arguments
+        # so K3s tokens, datastore passwords, or secret flags never leak into artifacts.
         clean_procs = [
             {
                 "pid": p["pid"],
                 "ppid": p["ppid"],
                 "comm": p["comm"],
-                "cmdline": p["cmdline"],
                 "role": p["role"],
                 "threads": p["threads"],
                 "open_fds": p["open_fds"],
@@ -3031,7 +4015,8 @@ class HarnessRunner:
             "cgroups": list(cgroups),
             "warnings": warnings,
         }
-        report["budget_checks"] = evaluate_budgets(report)
+        allow_skips = bool(getattr(self.args, "allow_skips", False))
+        report["budget_checks"] = evaluate_budgets(report, allow_skips=allow_skips)
         return report
 
 
@@ -3042,6 +4027,9 @@ def _create_ts_trackers() -> Dict[str, StreamingStats]:
         "total_plumbing_pss_anon_bytes",
         "total_plumbing_pss_file_bytes",
         "total_plumbing_private_dirty_bytes",
+        "total_plumbing_excl_dns_pss_bytes",
+        "total_plumbing_excl_dns_rss_bytes",
+        "rk_dns_pss_bytes",
         "per_pod_shim_pss_bytes",
         "api_p50_ms",
         "api_p95_ms",
@@ -3065,6 +4053,22 @@ def _create_ts_trackers() -> Dict[str, StreamingStats]:
     return {k: StreamingStats() for k in keys}
 
 
+def _create_role_trackers() -> Dict[str, Dict[str, StreamingStats]]:
+    roles = ("control_plane", "runtime_daemon", "pod_shim", "dns", "aux_system", "other")
+    fields = ("pss_bytes", "pss_anon_bytes", "pss_file_bytes", "rss_bytes", "private_dirty_bytes")
+    return {r: {f: StreamingStats() for f in fields} for r in roles}
+
+
+def _record_role_sample(
+    role_trackers: Dict[str, Dict[str, StreamingStats]], sample: Dict[str, Any]
+) -> None:
+    by_role = (sample.get("memory_process") or {}).get("by_role") or {}
+    for role, field_map in role_trackers.items():
+        rdata = by_role.get(role) or {}
+        for field, st in field_map.items():
+            st.add(rdata.get(field))
+
+
 def _record_ts_sample(trackers: Dict[str, StreamingStats], sample: Dict[str, Any]) -> None:
     mp = sample["memory_process"]
     cg = sample["memory_cgroup_v2"]
@@ -3080,6 +4084,9 @@ def _record_ts_sample(trackers: Dict[str, StreamingStats], sample: Dict[str, Any
     trackers["total_plumbing_pss_anon_bytes"].add(mp.get("total_plumbing_pss_anon_bytes"))
     trackers["total_plumbing_pss_file_bytes"].add(mp.get("total_plumbing_pss_file_bytes"))
     trackers["total_plumbing_private_dirty_bytes"].add(mp.get("total_plumbing_private_dirty_bytes"))
+    trackers["total_plumbing_excl_dns_pss_bytes"].add(mp.get("total_plumbing_excl_dns_pss_bytes"))
+    trackers["total_plumbing_excl_dns_rss_bytes"].add(mp.get("total_plumbing_excl_dns_rss_bytes"))
+    trackers["rk_dns_pss_bytes"].add(mp.get("rk_dns_pss_bytes"))
     trackers["per_pod_shim_pss_bytes"].add(sh.get("per_pod_shim_pss_bytes"))
 
     api_all = (lat.get("api") or {}).get("all") or {}
@@ -3121,17 +4128,35 @@ def _sample_to_summary(sample: Dict[str, Any]) -> Dict[str, Any]:
 
 def _collect_warnings(sample: Dict[str, Any], kubectl_meta: Dict[str, Any]) -> List[str]:
     warnings: List[str] = []
-    if sample["memory_process"]["process_count"] == 0:
+    mp = sample["memory_process"]
+    if mp["process_count"] == 0:
         warnings.append("no target processes matched in /proc")
+    elif mp.get("core_process_count") == 0:
+        warnings.append("no core control_plane/runtime_daemon/pod_shim processes matched in /proc")
+    if mp.get("pss_approximate"):
+        n_approx = safe_int(mp.get("pss_approximate_processes"), 0)
+        warnings.append(
+            f"PSS is approximate: {n_approx} process(es) fell back to /proc/<pid>/status (smaps_rollup unavailable)"
+        )
+    if safe_int(mp.get("pss_missing_processes"), 0) > 0:
+        warnings.append(
+            f"PSS missing for {mp['pss_missing_processes']} process(es) (unreadable /proc/<pid>/smaps_rollup and status)"
+        )
     if not sample["memory_cgroup_v2"]["available"]:
         warnings.append(f"cgroup_v2 unavailable: {sample['memory_cgroup_v2']['reason']}")
     if not sample["ebpf_networking"]["available"]:
         warnings.append(f"ebpf_networking unavailable: {sample['ebpf_networking']['reason']}")
+    if sample["cpu_and_scheduling"].get("wakeups_source") == "voluntary_switches_proxy":
+        warnings.append(
+            "wakeups_per_sec fell back to voluntary_ctxt_switches proxy (se.statistics.nr_wakeups unavailable)"
+        )
     if not kubectl_meta["available"] and kubectl_meta["reason"] != "disabled_by_flag":
         warnings.append(f"kubectl metadata unavailable: {kubectl_meta['reason']}")
     for sc in sample.get("metrics_scrapes") or []:
         if not sc["ok"]:
-            warnings.append(f"metrics scrape failed ({sc['url']}): {sc['error']}")
+            clean_u = sanitize_url(sc.get("url"))
+            clean_e = sanitize_error_text(str(sc.get("error")), sc.get("url"))
+            warnings.append(f"metrics scrape failed ({clean_u}): {clean_e}")
     return warnings
 
 
@@ -3140,7 +4165,11 @@ def _collect_warnings(sample: Dict[str, Any], kubectl_meta: Dict[str, Any]) -> L
 # ---------------------------------------------------------------------------
 
 
-def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+def merge_node_reports(
+    reports: Sequence[Dict[str, Any]],
+    allow_duplicate_nodes: bool = False,
+    allow_skips: bool = False,
+) -> Dict[str, Any]:
     """Merge per-node schema_version=1 reports into one cluster-wide report (e.g. 3-node HA)."""
     if not reports:
         raise ValueError("No reports provided to merge")
@@ -3148,6 +4177,29 @@ def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         if r.get("schema_version") != SCHEMA_VERSION:
             raise ValueError(
                 f"Report #{idx} has unsupported schema_version={r.get('schema_version')!r}"
+            )
+        if r.get("mode") == "merged_cluster":
+            raise ValueError(
+                f"Report #{idx} is already a merged_cluster report; pass individual per-node reports to --merge"
+            )
+
+    hostnames = [str((r.get("host") or {}).get("hostname") or "").strip() for r in reports]
+    if not allow_duplicate_nodes:
+        seen_hosts: Set[str] = set()
+        dups: List[str] = []
+        for idx, h in enumerate(hostnames):
+            if not h:
+                raise ValueError(
+                    f"Report #{idx} is missing host.hostname; cannot verify unique node identities "
+                    "(pass --allow-duplicate-nodes to override)"
+                )
+            if h in seen_hosts and h not in dups:
+                dups.append(h)
+            seen_hosts.add(h)
+        if dups:
+            raise ValueError(
+                f"Duplicate node identities in --merge: {', '.join(dups)} "
+                "(pass --allow-duplicate-nodes to override)"
             )
 
     def _sum_opt(vals: Iterable[Optional[float]]) -> Optional[float]:
@@ -3192,19 +4244,96 @@ def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             ),
         }
 
+    total_pss = sum(r["summary"]["memory_process"]["total_plumbing_pss_bytes"] for r in reports)
+    total_rss = sum(r["summary"]["memory_process"]["total_plumbing_rss_bytes"] for r in reports)
+    excl_dns_pss = sum(
+        r["summary"]["memory_process"].get(
+            "total_plumbing_excl_dns_pss_bytes",
+            r["summary"]["memory_process"]["total_plumbing_pss_bytes"],
+        )
+        for r in reports
+    )
+    excl_dns_rss = sum(
+        r["summary"]["memory_process"].get(
+            "total_plumbing_excl_dns_rss_bytes",
+            r["summary"]["memory_process"]["total_plumbing_rss_bytes"],
+        )
+        for r in reports
+    )
+    rk_dns_pss = sum(
+        safe_int(r["summary"]["memory_process"].get("rk_dns_pss_bytes"), 0) for r in reports
+    )
+    ext_dns_pss = sum(
+        safe_int(r["summary"]["memory_process"].get("external_dns_pss_bytes"), 0) for r in reports
+    )
+    with_rk_dns_pss = sum(
+        safe_int(
+            r["summary"]["memory_process"].get("total_plumbing_with_rk_dns_pss_bytes"),
+            r["summary"]["memory_process"].get("total_plumbing_excl_dns_pss_bytes", 0),
+        )
+        for r in reports
+    )
+    merged_rk_mem_subsys: Dict[str, int] = {}
+    for r in reports:
+        for k, v in (r["summary"]["memory_process"].get("rustkube_memory_by_subsystem") or {}).items():
+            merged_rk_mem_subsys[k] = merged_rk_mem_subsys.get(k, 0) + safe_int(v, 0)
+
+    smaps_vals = [
+        r["summary"]["memory_process"].get("smaps_rollup_processes")
+        for r in reports
+        if r["summary"]["memory_process"].get("smaps_rollup_processes") is not None
+    ]
+    any_node_zero_smaps = any(
+        r["summary"]["memory_process"].get("smaps_rollup_processes") == 0 for r in reports
+    )
+
     mem_proc = {
         "process_count": sum(r["summary"]["memory_process"]["process_count"] for r in reports),
-        "total_plumbing_pss_bytes": sum(r["summary"]["memory_process"]["total_plumbing_pss_bytes"] for r in reports),
-        "total_plumbing_rss_bytes": sum(r["summary"]["memory_process"]["total_plumbing_rss_bytes"] for r in reports),
+        "core_process_count": sum(
+            safe_int(
+                r["summary"]["memory_process"].get("core_process_count"),
+                r["summary"]["memory_process"]["process_count"],
+            )
+            for r in reports
+        ),
+        "smaps_rollup_processes": (
+            0 if any_node_zero_smaps else (sum(safe_int(x, 0) for x in smaps_vals) if smaps_vals else None)
+        ),
+        "pss_approximate": any(
+            bool(r["summary"]["memory_process"].get("pss_approximate")) for r in reports
+        ),
+        "pss_approximate_processes": sum(
+            safe_int(r["summary"]["memory_process"].get("pss_approximate_processes"), 0)
+            for r in reports
+        ),
+        "pss_missing_processes": sum(
+            safe_int(r["summary"]["memory_process"].get("pss_missing_processes"), 0)
+            for r in reports
+        ),
+        "total_plumbing_pss_bytes": total_pss,
+        "total_plumbing_rss_bytes": total_rss,
         "total_plumbing_pss_anon_bytes": sum(r["summary"]["memory_process"]["total_plumbing_pss_anon_bytes"] for r in reports),
         "total_plumbing_pss_file_bytes": sum(r["summary"]["memory_process"]["total_plumbing_pss_file_bytes"] for r in reports),
         "total_plumbing_private_dirty_bytes": sum(r["summary"]["memory_process"]["total_plumbing_private_dirty_bytes"] for r in reports),
-        "total_plumbing_excl_dns_pss_bytes": sum(r["summary"]["memory_process"]["total_plumbing_excl_dns_pss_bytes"] for r in reports),
-        "total_plumbing_excl_dns_rss_bytes": sum(r["summary"]["memory_process"]["total_plumbing_excl_dns_rss_bytes"] for r in reports),
+        "total_plumbing_excl_dns_pss_bytes": excl_dns_pss,
+        "total_plumbing_excl_dns_rss_bytes": excl_dns_rss,
+        "rk_dns_pss_bytes": rk_dns_pss,
+        "external_dns_pss_bytes": ext_dns_pss,
+        "total_plumbing_with_rk_dns_pss_bytes": with_rk_dns_pss,
+        "rustkube_memory_bytes": _int_sum(
+            r["summary"]["memory_process"].get("rustkube_memory_bytes") for r in reports
+        ),
+        "rustkube_memory_by_subsystem": merged_rk_mem_subsys,
         "by_role": by_role,
     }
 
     cg_avail = any(r["summary"]["memory_cgroup_v2"]["available"] for r in reports)
+    cg_missing_nodes: List[str] = []
+    for idx, r in enumerate(reports):
+        rcg = r["summary"]["memory_cgroup_v2"]
+        hname = hostnames[idx] or f"node-{idx}"
+        if not rcg.get("available") or any(rcg.get(f) is None for f in REQUIRED_CGROUP_V2_FIELDS):
+            cg_missing_nodes.append(hname)
     cg_fields = (
         "memory_current_bytes",
         "working_set_bytes",
@@ -3220,6 +4349,8 @@ def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     )
     mem_cg: Dict[str, Any] = {
         "available": cg_avail,
+        "all_nodes_available": len(cg_missing_nodes) == 0,
+        "missing_nodes": cg_missing_nodes,
         "reason": None if cg_avail else "cgroup_v2_unavailable_on_all_nodes",
         "cgroup_count": sum(r["summary"]["memory_cgroup_v2"].get("cgroup_count") or 0 for r in reports),
     }
@@ -3314,11 +4445,23 @@ def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         },
     }
 
+    real_alloc_avail = any(
+        r["summary"]["alloc_churn"].get("available")
+        and r["summary"]["alloc_churn"].get("source") not in ("proc_rss_delta", "proc_rss_delta_only")
+        for r in reports
+    )
     alloc = {
-        "available": any(r["summary"]["alloc_churn"]["available"] for r in reports),
-        "reason": None,
-        "source": "merged_nodes",
-        "alloc_bytes_per_sec": round_opt(_sum_opt(r["summary"]["alloc_churn"].get("alloc_bytes_per_sec") for r in reports), 2),
+        "available": real_alloc_avail,
+        "reason": None if real_alloc_avail else "allocator_counter_unavailable_on_all_nodes",
+        "source": "merged_nodes" if real_alloc_avail else "proc_rss_delta_only",
+        "alloc_bytes_per_sec": round_opt(
+            _sum_opt(
+                r["summary"]["alloc_churn"].get("alloc_bytes_per_sec")
+                for r in reports
+                if r["summary"]["alloc_churn"].get("source") not in ("proc_rss_delta", "proc_rss_delta_only")
+            ),
+            2,
+        ),
         "alloc_bytes_total": _int_sum(r["summary"]["alloc_churn"].get("alloc_bytes_total") for r in reports),
         "heap_inuse_bytes": _int_sum(r["summary"]["alloc_churn"].get("heap_inuse_bytes") for r in reports),
         "heap_alloc_bytes": _int_sum(r["summary"]["alloc_churn"].get("heap_alloc_bytes") for r in reports),
@@ -3326,32 +4469,70 @@ def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "gc_cycles_per_sec": round_opt(_sum_opt(r["summary"]["alloc_churn"].get("gc_cycles_per_sec") for r in reports), 4),
         "rss_delta_bytes_per_sec": round_opt(_sum_opt(r["summary"]["alloc_churn"].get("rss_delta_bytes_per_sec") for r in reports), 2),
         "pss_delta_bytes_per_sec": round_opt(_sum_opt(r["summary"]["alloc_churn"].get("pss_delta_bytes_per_sec") for r in reports), 2),
+        "rustkube_memory_bytes": _int_sum(
+            r["summary"]["alloc_churn"].get("rustkube_memory_bytes") for r in reports
+        ),
+        "rustkube_memory_by_subsystem": merged_rk_mem_subsys,
     }
 
     pleg = {
         "available": any(r["summary"]["pleg"]["available"] for r in reports),
         "reason": None,
+        "source": next((r["summary"]["pleg"].get("source") for r in reports if r["summary"]["pleg"].get("source")), None),
+        "source_kind": next((r["summary"]["pleg"].get("source_kind") for r in reports if r["summary"]["pleg"].get("source_kind")), None),
         "metric_name": next((r["summary"]["pleg"].get("metric_name") for r in reports if r["summary"]["pleg"].get("metric_name")), None),
         "relist_total": _int_sum(r["summary"]["pleg"].get("relist_total") for r in reports),
         "relist_rate_per_sec": round_opt(_sum_opt(r["summary"]["pleg"].get("relist_rate_per_sec") for r in reports), 4),
         "relist_p50_ms": round_opt(_max_opt(r["summary"]["pleg"].get("relist_p50_ms") for r in reports), 3),
         "relist_p95_ms": round_opt(_max_opt(r["summary"]["pleg"].get("relist_p95_ms") for r in reports), 3),
         "relist_p99_ms": round_opt(_max_opt(r["summary"]["pleg"].get("relist_p99_ms") for r in reports), 3),
+        "cri_inventory_rpc_rate_per_sec": round_opt(
+            _sum_opt(r["summary"]["pleg"].get("cri_inventory_rpc_rate_per_sec") for r in reports), 4
+        ),
     }
 
-    ebpf_avail = any(r["summary"]["ebpf_networking"]["available"] for r in reports)
+    # Per-node eBPF map accounting so ADR-024 <= 2 MiB/node is enforced on EACH node individually
+    per_node_ebpf: List[Dict[str, Any]] = []
+    for idx, r in enumerate(reports):
+        eb = r["summary"]["ebpf_networking"]
+        per_node_ebpf.append(
+            {
+                "hostname": hostnames[idx] or f"node-{idx}",
+                "available": bool(eb.get("available")),
+                "total_memlock_bytes": eb.get("total_memlock_bytes"),
+                "reason": eb.get("reason"),
+            }
+        )
+    ebpf_avail = any(x["available"] for x in per_node_ebpf)
+    max_node_ebpf = _max_opt(x["total_memlock_bytes"] for x in per_node_ebpf if x["available"])
     ebpf = {
         "available": ebpf_avail,
+        "all_nodes_available": all(x["available"] for x in per_node_ebpf),
         "reason": None if ebpf_avail else "bpftool_unavailable_on_all_nodes",
         "map_count": _int_sum(r["summary"]["ebpf_networking"].get("map_count") for r in reports),
         "total_memlock_bytes": _int_sum(r["summary"]["ebpf_networking"].get("total_memlock_bytes") for r in reports),
+        "max_node_memlock_bytes": int(round(max_node_ebpf)) if max_node_ebpf is not None else None,
+        "per_node_memlock_bytes": per_node_ebpf,
         "estimated_bytes": _int_sum(r["summary"]["ebpf_networking"].get("estimated_bytes") for r in reports),
         "maps": [],
     }
 
+    wk_sources = [
+        r["summary"]["cpu_and_scheduling"].get("wakeups_source")
+        for r in reports
+        if r["summary"]["cpu_and_scheduling"].get("wakeups_source") is not None
+    ]
+    if any(s in ("voluntary_switches_proxy", "partial_proxy") for s in wk_sources):
+        merged_wk_source: Optional[str] = "voluntary_switches_proxy"
+    elif wk_sources and all(s == "proc_sched_nr_wakeups" for s in wk_sources):
+        merged_wk_source = "proc_sched_nr_wakeups"
+    else:
+        merged_wk_source = None
+
     cpu = {
         "idle_cpu_percent_of_one_core": round_opt(_sum_opt(r["summary"]["cpu_and_scheduling"].get("idle_cpu_percent_of_one_core") for r in reports), 4),
         "wakeups_per_sec": round_opt(_sum_opt(r["summary"]["cpu_and_scheduling"].get("wakeups_per_sec") for r in reports), 4),
+        "wakeups_source": merged_wk_source,
         "voluntary_ctxt_switches_per_sec": round_opt(_sum_opt(r["summary"]["cpu_and_scheduling"].get("voluntary_ctxt_switches_per_sec") for r in reports), 4),
         "nonvoluntary_ctxt_switches_per_sec": round_opt(_sum_opt(r["summary"]["cpu_and_scheduling"].get("nonvoluntary_ctxt_switches_per_sec") for r in reports), 4),
         "sched_yield_count": _int_sum(r["summary"]["cpu_and_scheduling"].get("sched_yield_count") for r in reports),
@@ -3362,7 +4543,17 @@ def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "total_open_fds": _int_sum(r["summary"]["cpu_and_scheduling"].get("total_open_fds") for r in reports),
     }
 
-    total_nodes = sum(int(r["target"].get("node_count") or 1) for r in reports)
+    invalid_merged_nodes: List[str] = []
+    for idx, r in enumerate(reports):
+        rmp = r["summary"]["memory_process"]
+        rdet = (r.get("target") or {}).get("detected")
+        rpc = safe_int(rmp.get("process_count"), 0)
+        rcore = safe_int(rmp.get("core_process_count"), rpc)
+        if rdet not in ("k3s", "rustkube") or rpc <= 0 or rcore <= 0:
+            invalid_merged_nodes.append(hostnames[idx] or f"node-{idx}")
+
+    # Always set merged node_count = len(reports) (never sum node_count across reports).
+    total_nodes = len(reports)
     merged: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "harness_version": HARNESS_VERSION,
@@ -3408,9 +4599,10 @@ def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "processes": [],
         "cgroups": [],
         "merged_nodes": [r["host"].get("hostname") for r in reports],
+        "invalid_merged_nodes": invalid_merged_nodes,
         "warnings": [],
     }
-    merged["budget_checks"] = evaluate_budgets(merged)
+    merged["budget_checks"] = evaluate_budgets(merged, allow_skips=allow_skips)
     return merged
 
 
@@ -3420,6 +4612,7 @@ def merge_node_reports(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
 DIFF_METRICS: List[Tuple[str, str, Tuple[str, ...], float, str]] = [
     # (label, metric_id, json_path_under_summary, divisor, unit)
+    ("Core Plumbing PSS (excl. DNS/aux)", "total_plumbing_excl_dns_pss_mib", ("memory_process", "total_plumbing_excl_dns_pss_bytes"), MIB, "MiB"),
     ("Total Plumbing PSS", "total_plumbing_pss_mib", ("memory_process", "total_plumbing_pss_bytes"), MIB, "MiB"),
     ("Total Plumbing RSS", "total_plumbing_rss_mib", ("memory_process", "total_plumbing_rss_bytes"), MIB, "MiB"),
     ("Plumbing PSS_Anon", "total_plumbing_pss_anon_mib", ("memory_process", "total_plumbing_pss_anon_bytes"), MIB, "MiB"),
@@ -3461,7 +4654,11 @@ def _nested_get(obj: Dict[str, Any], path: Sequence[str]) -> Optional[float]:
     return safe_float(cur)
 
 
-def diff_reports(base: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
+def diff_reports(
+    base: Dict[str, Any],
+    candidate: Dict[str, Any],
+    allow_skips: bool = False,
+) -> Dict[str, Any]:
     """Compare two schema_version=1 baseline reports and evaluate ADR-019/ADR-024 gates."""
     for label, r in (("base", base), ("candidate", candidate)):
         if r.get("schema_version") != SCHEMA_VERSION:
@@ -3511,8 +4708,8 @@ def diff_reports(base: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, A
             }
         )
 
-    base_budgets = evaluate_budgets(base)
-    cand_budgets = evaluate_budgets(candidate)
+    base_budgets = evaluate_budgets(base, allow_skips=allow_skips)
+    cand_budgets = evaluate_budgets(candidate, allow_skips=allow_skips)
     base_by_id = {c["id"]: c for c in base_budgets["checks"]}
     budget_rows: List[Dict[str, Any]] = []
     for c in cand_budgets["checks"]:
@@ -3553,7 +4750,9 @@ def diff_reports(base: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, A
             "candidate_passed": cand_budgets["passed"],
             "candidate_failed_hard_gates": cand_budgets["failed_hard_gates"],
             "candidate_failed_target_gates": cand_budgets["failed_target_gates"],
+            "candidate_skipped_hard_gates": cand_budgets["skipped_hard_gates"],
             "candidate_skipped_gates": cand_budgets["skipped_gates"],
+            "allow_skips": allow_skips,
             "profile": cand_budgets["profile"],
             "checks": budget_rows,
         },
@@ -3598,7 +4797,7 @@ def format_diff_markdown(diff_obj: Dict[str, Any]) -> str:
             "",
             f"- **Base Hard Gates:** {'PASS' if bg['base_passed'] else 'FAIL'}",
             f"- **Candidate Hard Gates:** {'PASS' if bg['candidate_passed'] else 'FAIL'} "
-            f"(hard failures: {bg['candidate_failed_hard_gates']}, target failures: {bg['candidate_failed_target_gates']}, skipped: {bg['candidate_skipped_gates']})",
+            f"(hard failures: {bg['candidate_failed_hard_gates']}, hard skipped: {bg.get('candidate_skipped_hard_gates', 0)}, target failures: {bg['candidate_failed_target_gates']}, skipped: {bg['candidate_skipped_gates']})",
             "",
             "| Gate | ADR | Severity | Limit | Base | Candidate | Status |",
             "| :--- | :--- | :--- | :--- | ---: | ---: | :--- |",
@@ -3644,9 +4843,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Merge multiple per-node baseline JSON reports into one cluster-wide report.",
     )
     mode.add_argument(
+        "--allow-duplicate-nodes",
+        action="store_true",
+        help="Allow merging reports with duplicate hostnames in --merge mode.",
+    )
+    mode.add_argument(
         "--fail-on-budget",
         action="store_true",
-        help="Exit with status 2 if any hard ADR-019/ADR-024 budget gate fails.",
+        help="Exit with status 2 if any hard ADR-019/ADR-024 budget gate fails (or is skipped unless --allow-skips).",
+    )
+    mode.add_argument(
+        "--allow-skips",
+        action="store_true",
+        help="Allow skipped hard budget gates without failing the overall verdict (for partial/unprivileged runs).",
     )
 
     tgt = p.add_argument_group("Target & Process Discovery")
@@ -3806,7 +5015,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 base_doc = json.load(fh)
             with open(cand_path, "r", encoding="utf-8") as fh:
                 cand_doc = json.load(fh)
-            diff_obj = diff_reports(base_doc, cand_doc)
+            diff_obj = diff_reports(base_doc, cand_doc, allow_skips=args.allow_skips)
         except Exception as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -3839,7 +5048,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for p in args.merge:
                 with open(p, "r", encoding="utf-8") as fh:
                     docs.append(json.load(fh))
-            merged = merge_node_reports(docs)
+            merged = merge_node_reports(
+                docs,
+                allow_duplicate_nodes=args.allow_duplicate_nodes,
+                allow_skips=args.allow_skips,
+            )
         except Exception as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

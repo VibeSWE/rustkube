@@ -119,6 +119,8 @@ kubelet_pleg_relist_duration_seconds_count {pleg_count}
 kubelet_running_pods 26
 rk_alloc_bytes_total {alloc_total}
 rk_alloc_live_bytes 14680064
+rustkube_memory_bytes{{subsystem="store"}} 6291456
+rustkube_memory_bytes{{subsystem="apiserver_cache"}} 4194304
 rk_sched_yield_total 0
 rustkube_build_info{{git_version="v0.1.0-rk"}} 1
 """
@@ -160,6 +162,7 @@ def _write_fake_proc_entry(
     vol_switches: int = 10,
     nonvol_switches: int = 2,
     nr_yield: int | None = 0,
+    nr_wakeups: int | None = 0,
     omit_smaps: bool = False,
 ) -> None:
     pdir = proc_root / str(pid)
@@ -201,6 +204,8 @@ def _write_fake_proc_entry(
     ]
     if nr_yield is not None:
         sched_lines.append(f"se.statistics.nr_yield : {nr_yield}")
+    if nr_wakeups is not None:
+        sched_lines.append(f"se.statistics.nr_wakeups : {nr_wakeups}")
     (pdir / "task" / str(pid) / "sched").write_text("\n".join(sched_lines) + "\n", encoding="utf-8")
 
     if not omit_smaps:
@@ -523,6 +528,15 @@ class TestEndToEndHarnessAndDiff(unittest.TestCase):
                 diff_json_out = root / "diff.json"
                 diff_md_out = root / "diff.md"
 
+                # Fake bpftool stub (< 2 MiB) so RustKube passes all hard gates without --allow-skips
+                fake_bpftool = root / "fake-bpftool"
+                fake_bpftool.write_text(
+                    "#!/bin/sh\n"
+                    'echo \'[{"id":1,"type":"sk_storage","name":"rk_revnat","bytes_key":4,"bytes_value":32,"max_entries":0,"bytes_memlock":65536}]\'\n',
+                    encoding="utf-8",
+                )
+                os.chmod(fake_bpftool, 0o755)
+
                 # Capture K3s
                 rc = measure.main([
                     "--target", "k3s",
@@ -538,7 +552,7 @@ class TestEndToEndHarnessAndDiff(unittest.TestCase):
                 ])
                 self.assertEqual(rc, 0)
 
-                # Capture RustKube with auto-detect + --fail-on-budget (must pass!)
+                # Capture RustKube with auto-detect + --fail-on-budget (all hard gates measured & pass!)
                 rc = measure.main([
                     "--target", "auto",
                     "--node-role", "leader",
@@ -549,7 +563,7 @@ class TestEndToEndHarnessAndDiff(unittest.TestCase):
                     "--probe-count", "3",
                     "--rate-window", "0.2s",
                     "--no-kubectl",
-                    "--bpftool-bin", "nonexistent-bpftool-bin",
+                    "--bpftool-bin", str(fake_bpftool),
                     "--fail-on-budget",
                     "-o", str(rk_out),
                 ])
@@ -576,6 +590,8 @@ class TestEndToEndHarnessAndDiff(unittest.TestCase):
                 self.assertEqual(rk_rep["summary"]["shim_accounting"]["model"], "zero_shim")
                 self.assertEqual(rk_rep["summary"]["shim_accounting"]["per_pod_shim_pss_bytes"], 0.0)
                 self.assertEqual(rk_rep["summary"]["pleg"]["relist_rate_per_sec"], 0.0)
+                self.assertEqual(rk_rep["summary"]["memory_process"]["rustkube_memory_bytes"], 10485760)
+                self.assertEqual(rk_rep["budget_checks"]["skipped_hard_gates"], 0)
                 self.assertTrue(rk_rep["budget_checks"]["passed"])
 
                 # Run --diff (JSON + Markdown)
@@ -605,10 +621,18 @@ class TestEndToEndHarnessAndDiff(unittest.TestCase):
                 self.assertIn("ADR-019 / ADR-024 Budget Gates", md_text)
                 self.assertIn("FAIL -> PASS", md_text)
 
-                # Test --merge (3-node HA RustKube cluster)
+                # Test --merge (3 distinct HA RustKube nodes)
+                node_paths = []
+                for idx in range(1, 4):
+                    ndoc = json.loads(rk_out.read_text(encoding="utf-8"))
+                    ndoc["host"]["hostname"] = f"rk-node-{idx}"
+                    np = root / f"rk-node-{idx}.json"
+                    np.write_text(json.dumps(ndoc), encoding="utf-8")
+                    node_paths.append(str(np))
+
                 merged_out = root / "cluster_rk.json"
                 rc = measure.main([
-                    "--merge", str(rk_out), str(rk_out), str(rk_out),
+                    "--merge", *node_paths,
                     "--fail-on-budget",
                     "-o", str(merged_out),
                 ])
@@ -750,6 +774,738 @@ class TestEndToEndHarnessAndDiff(unittest.TestCase):
             self.assertFalse(rep["summary"]["ebpf_networking"]["available"])
             self.assertFalse(rep["summary"]["latency"]["api"]["available"])
             self.assertGreater(len(rep["warnings"]), 0)
+            # Empty capture must NEVER pass budget checks
+            self.assertFalse(rep["budget_checks"]["passed"])
+            self.assertFalse(rep["budget_checks"]["capture_valid"])
+
+
+class TestReviewRegressionFixes(unittest.TestCase):
+    """Regression suite covering Astra 6.2 + DeepSeek 1017 review findings."""
+
+    def _make_valid_rk_report(
+        self,
+        hostname: str = "rk-node-1",
+        ebpf_bytes: int = 512 * measure.KIB,
+        node_count: int = 1,
+    ) -> dict:
+        return {
+            "schema_version": 1,
+            "harness_version": measure.HARNESS_VERSION,
+            "captured_at_utc": "2026-12-03T12:00:00Z",
+            "mode": "single_shot",
+            "target": {
+                "requested": "rustkube",
+                "detected": "rustkube",
+                "version": "v0.1.0-rk",
+                "version_source": "metrics",
+                "node_role": "single",
+                "node_count": node_count,
+            },
+            "host": {
+                "hostname": hostname,
+                "kernel": "6.12.0",
+                "arch": "x86_64",
+                "cpu_count": 4,
+                "mem_total_bytes": 16 * 1024 * measure.MIB,
+                "cgroup_version": "v2",
+            },
+            "capture": {
+                "started_at_utc": "2026-12-03T12:00:00Z",
+                "ended_at_utc": "2026-12-03T12:00:02Z",
+                "duration_requested_sec": 0.0,
+                "duration_actual_sec": 2.0,
+                "interval_sec": 2.0,
+                "sample_count": 1,
+                "interrupted": False,
+                "samples_jsonl_path": None,
+            },
+            "summary": {
+                "memory_process": {
+                    "process_count": 2,
+                    "core_process_count": 2,
+                    "smaps_rollup_processes": 2,
+                    "pss_approximate": False,
+                    "pss_approximate_processes": 0,
+                    "pss_missing_processes": 0,
+                    "total_plumbing_pss_bytes": 24 * measure.MIB,
+                    "total_plumbing_rss_bytes": 26 * measure.MIB,
+                    "total_plumbing_pss_anon_bytes": 18 * measure.MIB,
+                    "total_plumbing_pss_file_bytes": 6 * measure.MIB,
+                    "total_plumbing_private_dirty_bytes": 17 * measure.MIB,
+                    "total_plumbing_excl_dns_pss_bytes": 24 * measure.MIB,
+                    "total_plumbing_excl_dns_rss_bytes": 26 * measure.MIB,
+                    "rk_dns_pss_bytes": 0,
+                    "external_dns_pss_bytes": 0,
+                    "total_plumbing_with_rk_dns_pss_bytes": 24 * measure.MIB,
+                    "rustkube_memory_bytes": 10 * measure.MIB,
+                    "rustkube_memory_by_subsystem": {"store": 10 * measure.MIB},
+                    "by_role": {
+                        "control_plane": {
+                            "count": 1,
+                            "pss_bytes": 22 * measure.MIB,
+                            "pss_anon_bytes": 17 * measure.MIB,
+                            "pss_file_bytes": 5 * measure.MIB,
+                            "rss_bytes": 24 * measure.MIB,
+                            "private_dirty_bytes": 16 * measure.MIB,
+                        },
+                        "runtime_daemon": {
+                            "count": 1,
+                            "pss_bytes": 2 * measure.MIB,
+                            "pss_anon_bytes": 1 * measure.MIB,
+                            "pss_file_bytes": 1 * measure.MIB,
+                            "rss_bytes": 2 * measure.MIB,
+                            "private_dirty_bytes": 1 * measure.MIB,
+                        },
+                        "pod_shim": {"count": 0, "pss_bytes": 0, "pss_anon_bytes": 0, "pss_file_bytes": 0, "rss_bytes": 0, "private_dirty_bytes": 0},
+                        "dns": {"count": 0, "pss_bytes": 0, "pss_anon_bytes": 0, "pss_file_bytes": 0, "rss_bytes": 0, "private_dirty_bytes": 0},
+                        "aux_system": {"count": 0, "pss_bytes": 0, "pss_anon_bytes": 0, "pss_file_bytes": 0, "rss_bytes": 0, "private_dirty_bytes": 0},
+                        "other": {"count": 0, "pss_bytes": 0, "pss_anon_bytes": 0, "pss_file_bytes": 0, "rss_bytes": 0, "private_dirty_bytes": 0},
+                    },
+                },
+                "memory_cgroup_v2": {
+                    "available": True,
+                    "reason": None,
+                    "cgroup_count": 1,
+                    "memory_current_bytes": 26 * measure.MIB,
+                    "working_set_bytes": 24 * measure.MIB,
+                    "anon_bytes": 18 * measure.MIB,
+                    "file_bytes": 6 * measure.MIB,
+                    "shmem_bytes": 0,
+                    "slab_unreclaimable_bytes": 1 * measure.MIB,
+                    "slab_reclaimable_bytes": 64 * measure.KIB,
+                    "sock_bytes": 64 * measure.KIB,
+                    "pagetables_bytes": 128 * measure.KIB,
+                    "kernel_bytes": 1200 * measure.KIB,
+                    "kernel_stack_bytes": 128 * measure.KIB,
+                },
+                "shim_accounting": {
+                    "model": "zero_shim",
+                    "pod_count": 26,
+                    "pod_count_source": "metrics_kubelet_running_pods",
+                    "shim_process_count": 0,
+                    "shim_total_pss_bytes": 0,
+                    "shim_total_rss_bytes": 0,
+                    "shim_total_private_dirty_bytes": 0,
+                    "per_pod_shim_pss_bytes": 0.0,
+                    "per_pod_shim_rss_bytes": 0.0,
+                    "runtime_daemon_process_count": 1,
+                    "runtime_daemon_pss_bytes": 2 * measure.MIB,
+                    "runtime_daemon_rss_bytes": 2 * measure.MIB,
+                    "per_pod_runtime_amortized_pss_bytes": round((2 * measure.MIB) / 26, 2),
+                },
+                "latency": {
+                    "api": {
+                        "available": True,
+                        "reason": None,
+                        "window": "delta",
+                        "all": {"p50_ms": 4.0, "p95_ms": 12.0, "p99_ms": 20.0, "count": 50, "rate_per_sec": 25.0},
+                        "writes": {"p50_ms": 5.0, "p95_ms": 14.0, "p99_ms": 22.0, "count": 20, "rate_per_sec": 10.0},
+                        "reads": {"p50_ms": 3.0, "p95_ms": 8.0, "p99_ms": 12.0, "count": 30, "rate_per_sec": 15.0},
+                        "error_5xx_count": 0,
+                        "error_5xx_rate_per_sec": 0.0,
+                    },
+                    "etcd": {
+                        "available": True,
+                        "reason": None,
+                        "window": "delta",
+                        "metric_name": "etcd_request_duration_seconds",
+                        "p50_ms": 3.0,
+                        "p95_ms": 10.0,
+                        "p99_ms": 15.0,
+                        "count": 20,
+                        "rate_per_sec": 10.0,
+                        "wal_fsync": None,
+                    },
+                    "synthetic_probe": {
+                        "available": False,
+                        "reason": "no --probe-url configured",
+                        "url": None,
+                        "p50_ms": None,
+                        "p95_ms": None,
+                        "p99_ms": None,
+                        "samples": 0,
+                        "errors": 0,
+                    },
+                },
+                "alloc_churn": {
+                    "available": True,
+                    "reason": None,
+                    "source": "rustkube_metrics:rk_alloc_bytes_total",
+                    "alloc_bytes_per_sec": 10240.0,
+                    "alloc_bytes_total": 100000,
+                    "heap_inuse_bytes": 14 * measure.MIB,
+                    "heap_alloc_bytes": None,
+                    "goroutines": None,
+                    "gc_cycles_per_sec": 0.0,
+                    "rss_delta_bytes_per_sec": 0.0,
+                    "pss_delta_bytes_per_sec": 0.0,
+                    "rustkube_memory_bytes": 10 * measure.MIB,
+                    "rustkube_memory_by_subsystem": {"store": 10 * measure.MIB},
+                },
+                "pleg": {
+                    "available": True,
+                    "reason": None,
+                    "source": "kubelet_pleg_relist",
+                    "source_kind": "relist",
+                    "metric_name": "kubelet_pleg_relist_duration_seconds_count",
+                    "relist_total": 0,
+                    "relist_rate_per_sec": 0.0,
+                    "relist_p50_ms": None,
+                    "relist_p95_ms": None,
+                    "relist_p99_ms": None,
+                    "cri_inventory_rpc_rate_per_sec": None,
+                },
+                "ebpf_networking": {
+                    "available": True,
+                    "reason": None,
+                    "map_count": 1,
+                    "total_memlock_bytes": ebpf_bytes,
+                    "estimated_bytes": ebpf_bytes,
+                    "maps": [],
+                },
+                "cpu_and_scheduling": {
+                    "idle_cpu_percent_of_one_core": 0.5,
+                    "wakeups_per_sec": 1.0,
+                    "wakeups_source": "proc_sched_nr_wakeups",
+                    "voluntary_ctxt_switches_per_sec": 2.0,
+                    "nonvoluntary_ctxt_switches_per_sec": 0.0,
+                    "sched_yield_count": 0,
+                    "sched_yield_rate_per_sec": 0.0,
+                    "sched_yield_source": "proc_sched",
+                    "sched_yield_reason": None,
+                    "total_threads": 4,
+                    "total_open_fds": 12,
+                },
+            },
+            "timeseries_stats": {},
+            "processes": [],
+            "cgroups": [],
+            "warnings": [],
+        }
+
+    def test_empty_target_fails_under_fail_on_budget_even_with_allow_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_proc = pathlib.Path(tmp) / "empty_proc"
+            empty_proc.mkdir()
+            out_json = pathlib.Path(tmp) / "empty.json"
+            for extra in ([], ["--allow-skips"]):
+                rc = measure.main([
+                    "--target", "auto",
+                    "--proc-root", str(empty_proc),
+                    "--cgroup-root", str(pathlib.Path(tmp) / "no_cgroup"),
+                    "--rate-window", "0",
+                    "--no-kubectl",
+                    "--bpftool-bin", "nonexistent-bpftool",
+                    "--fail-on-budget",
+                    *extra,
+                    "-o", str(out_json),
+                ])
+                self.assertEqual(rc, 2)
+                rep = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertFalse(rep["budget_checks"]["passed"])
+                self.assertFalse(rep["budget_checks"]["capture_valid"])
+                pss_chk = [c for c in rep["budget_checks"]["checks"] if c["id"] == "adr019_plumbing_pss_hard_ceiling"][0]
+                self.assertEqual(pss_chk["status"], "FAIL")
+
+    def test_unreadable_smaps_approximate_pss_and_skip_not_pass_and_cgroup_coverage(self) -> None:
+        # 1) Approximate/missing smaps_rollup must propagate and NEVER silently pass ADR-019 hard PSS
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            proc_rk = root / "proc_rk"
+            cg_rk = root / "cg_rk"
+            proc_rk.mkdir()
+            cg_rk.mkdir()
+            _write_fake_proc_entry(
+                proc_rk, 300, "rustkube", ["/usr/bin/rustkube", "server"],
+                pss_kib=20_000, pss_anon_kib=14_000, pss_file_kib=6_000,
+                rss_kib=21_000, priv_dirty_kib=13_500, cgroup_rel="/system.slice/rustkube.service",
+                omit_smaps=True,
+            )
+            _write_fake_cgroup(
+                cg_rk, "/system.slice/rustkube.service",
+                current=22 * measure.MIB, anon=15 * measure.MIB, file_b=6 * measure.MIB,
+                shmem=0, slab_unreclaimable=512 * measure.KIB, sock=0, pagetables=128 * measure.KIB,
+            )
+            out_json = root / "approx.json"
+            rc = measure.main([
+                "--target", "rustkube",
+                "--proc-root", str(proc_rk),
+                "--cgroup-root", str(cg_rk),
+                "--rate-window", "0",
+                "--no-kubectl",
+                "--bpftool-bin", "nonexistent-bpftool",
+                "--fail-on-budget",
+                "--allow-skips",
+                "-o", str(out_json),
+            ])
+            self.assertEqual(rc, 2)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(rep["summary"]["memory_process"]["pss_approximate"])
+            self.assertEqual(rep["summary"]["memory_process"]["pss_approximate_processes"], 1)
+            self.assertTrue(any("approximate" in w.lower() for w in rep["warnings"]))
+            pss_chk = [c for c in rep["budget_checks"]["checks"] if c["id"] == "adr019_plumbing_pss_hard_ceiling"][0]
+            self.assertEqual(pss_chk["status"], "FAIL")
+
+        # 2) SKIP != PASS on hard gates unless --allow-skips is explicitly passed
+        rep_skip = self._make_valid_rk_report()
+        rep_skip["summary"]["ebpf_networking"] = {
+            "available": False,
+            "reason": "bpftool not found",
+            "map_count": None,
+            "total_memlock_bytes": None,
+            "estimated_bytes": None,
+            "maps": [],
+        }
+        bc_strict = measure.evaluate_budgets(rep_skip, allow_skips=False)
+        self.assertFalse(bc_strict["passed"])
+        self.assertGreater(bc_strict["skipped_hard_gates"], 0)
+        bc_allowed = measure.evaluate_budgets(rep_skip, allow_skips=True)
+        self.assertTrue(bc_allowed["passed"])
+
+        # 3) ADR-024 cgroup v2 required field coverage check
+        rep_cg = self._make_valid_rk_report()
+        rep_cg["summary"]["memory_cgroup_v2"]["pagetables_bytes"] = None
+        bc_cg = measure.evaluate_budgets(rep_cg)
+        self.assertFalse(bc_cg["passed"])
+        cg_chk = [c for c in bc_cg["checks"] if c["id"] == "adr024_cgroup_v2_coverage"][0]
+        self.assertEqual(cg_chk["status"], "FAIL")
+        self.assertIn("pagetables_bytes", cg_chk["detail"])
+
+    def test_ha_merge_per_node_ebpf_3_0_0_fails_duplicate_rejected_and_node_count(self) -> None:
+        # [3, 0, 0] MiB eBPF across 3 nodes MUST FAIL per-node <= 2 MiB/node gate (never pooled to 6 MiB!)
+        r1 = self._make_valid_rk_report("node-1", ebpf_bytes=3 * measure.MIB, node_count=3)
+        r2 = self._make_valid_rk_report("node-2", ebpf_bytes=0, node_count=3)
+        r3 = self._make_valid_rk_report("node-3", ebpf_bytes=0, node_count=3)
+        merged_fail = measure.merge_node_reports([r1, r2, r3])
+        # node_count MUST be len(reports) == 3, NOT 3+3+3 == 9!
+        self.assertEqual(merged_fail["target"]["node_count"], 3)
+        self.assertFalse(merged_fail["budget_checks"]["passed"])
+        ebpf_chk = [c for c in merged_fail["budget_checks"]["checks"] if c["id"] == "adr024_ebpf_kernel_net_ram"][0]
+        self.assertEqual(ebpf_chk["status"], "FAIL")
+        self.assertIn("node-1", ebpf_chk["detail"])
+
+        # [1.5, 1.5, 1.5] MiB PASSES
+        ok1 = self._make_valid_rk_report("node-1", ebpf_bytes=int(1.5 * measure.MIB))
+        ok2 = self._make_valid_rk_report("node-2", ebpf_bytes=int(1.5 * measure.MIB))
+        ok3 = self._make_valid_rk_report("node-3", ebpf_bytes=int(1.5 * measure.MIB))
+        merged_ok = measure.merge_node_reports([ok1, ok2, ok3])
+        self.assertTrue(merged_ok["budget_checks"]["passed"])
+
+        # Duplicate node identities rejected unless allow_duplicate_nodes=True
+        with self.assertRaises(ValueError):
+            measure.merge_node_reports([ok1, ok1, ok2])
+        merged_dup = measure.merge_node_reports([ok1, ok1, ok2], allow_duplicate_nodes=True)
+        self.assertEqual(merged_dup["target"]["node_count"], 3)
+
+    def test_coredns_and_aux_excluded_consistently_in_rustkube_and_auto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_dir = pathlib.Path(tmp) / "proc"
+            proc_dir.mkdir()
+            _write_fake_proc_entry(
+                proc_dir, 300, "rustkube", ["/usr/bin/rustkube", "server"],
+                pss_kib=24_000, pss_anon_kib=17_000, pss_file_kib=7_000,
+                rss_kib=25_000, priv_dirty_kib=16_500, cgroup_rel="/system.slice/rustkube.service",
+            )
+            _write_fake_proc_entry(
+                proc_dir, 301, "rustkube-rt", ["/usr/bin/rustkube-rt"],
+                pss_kib=2_000, pss_anon_kib=1_200, pss_file_kib=800,
+                rss_kib=2_200, priv_dirty_kib=1_100, cgroup_rel="/system.slice/rustkube.service",
+            )
+            # External stock CoreDNS (73 MiB) + metrics-server (30 MiB)
+            _write_fake_proc_entry(
+                proc_dir, 302, "coredns", ["/usr/bin/coredns", "-conf", "/etc/coredns/Corefile"],
+                pss_kib=73 * 1024, pss_anon_kib=60 * 1024, pss_file_kib=13 * 1024,
+                rss_kib=75 * 1024, priv_dirty_kib=58 * 1024, cgroup_rel="/kubepods.slice/coredns",
+            )
+            _write_fake_proc_entry(
+                proc_dir, 303, "metrics-server", ["/metrics-server"],
+                pss_kib=30 * 1024, pss_anon_kib=25 * 1024, pss_file_kib=5 * 1024,
+                rss_kib=32 * 1024, priv_dirty_kib=24 * 1024, cgroup_rel="/kubepods.slice/metrics",
+            )
+
+            det_auto, procs_auto = measure.discover_processes("auto", str(proc_dir))
+            det_rk, procs_rk = measure.discover_processes("rustkube", str(proc_dir))
+            self.assertEqual(det_auto, "rustkube")
+            self.assertEqual(det_rk, "rustkube")
+            self.assertEqual([p["pid"] for p in procs_auto], [p["pid"] for p in procs_rk])
+
+            mem_auto = measure.summarize_process_memory(procs_auto)
+            mem_rk = measure.summarize_process_memory(procs_rk)
+            self.assertEqual(
+                mem_auto["total_plumbing_excl_dns_pss_bytes"],
+                mem_rk["total_plumbing_excl_dns_pss_bytes"],
+            )
+            self.assertEqual(mem_auto["total_plumbing_excl_dns_pss_bytes"], 26_000 * measure.KIB)
+            self.assertEqual(mem_auto["external_dns_pss_bytes"], 73 * measure.MIB)
+
+            rep = self._make_valid_rk_report()
+            rep["summary"]["memory_process"] = mem_auto
+            bc = measure.evaluate_budgets(rep)
+            pss_chk = [c for c in bc["checks"] if c["id"] == "adr019_plumbing_pss_hard_ceiling"][0]
+            self.assertEqual(pss_chk["status"], "PASS")
+
+    def test_nr_wakeups_drives_wakeups_per_sec_and_proxy_never_fires_hard_gate(self) -> None:
+        prev_proc = [{
+            "pid": 100, "starttime_ticks": 1, "utime_ticks": 10, "stime_ticks": 5,
+            "threads": 2, "open_fds": 8,
+            "scheduling": {
+                "voluntary_ctxt_switches": 100,
+                "nonvoluntary_ctxt_switches": 2,
+                "nr_yield": 0,
+                "nr_wakeups": 50,
+            },
+        }]
+        curr_proc = [{
+            "pid": 100, "starttime_ticks": 1, "utime_ticks": 10, "stime_ticks": 5,
+            "threads": 2, "open_fds": 8,
+            "scheduling": {
+                "voluntary_ctxt_switches": 300,  # 100/s voluntary switches
+                "nonvoluntary_ctxt_switches": 2,
+                "nr_yield": 0,
+                "nr_wakeups": 54,  # 2/s actual wakeups
+            },
+        }]
+        res = measure.compute_cpu_and_scheduling(prev_proc, curr_proc, 2.0, None, {})
+        self.assertEqual(res["wakeups_source"], "proc_sched_nr_wakeups")
+        self.assertAlmostEqual(res["wakeups_per_sec"], 2.0, places=3)
+        self.assertAlmostEqual(res["voluntary_ctxt_switches_per_sec"], 100.0, places=3)
+
+        # Without nr_wakeups -> voluntary_switches_proxy, and hard wakeup gate MUST NOT fire on proxy
+        prev_no_wk = [json.loads(json.dumps(prev_proc[0]))]
+        curr_no_wk = [json.loads(json.dumps(curr_proc[0]))]
+        prev_no_wk[0]["scheduling"]["nr_wakeups"] = None
+        curr_no_wk[0]["scheduling"]["nr_wakeups"] = None
+        res_proxy = measure.compute_cpu_and_scheduling(prev_no_wk, curr_no_wk, 2.0, None, {})
+        self.assertEqual(res_proxy["wakeups_source"], "voluntary_switches_proxy")
+        self.assertAlmostEqual(res_proxy["wakeups_per_sec"], 100.0, places=3)
+
+        rep = self._make_valid_rk_report()
+        rep["summary"]["cpu_and_scheduling"].update(res_proxy)
+        bc = measure.evaluate_budgets(rep, allow_skips=True)
+        wk_chk = [c for c in bc["checks"] if c["id"] == "adr024_idle_wakeups_rate"][0]
+        self.assertEqual(wk_chk["status"], "SKIP")
+        self.assertTrue(bc["passed"])
+
+    def test_per_series_diff_independent_reset_205_recovery_and_missing_inf_fallback(self) -> None:
+        # Independent series reset: A: 100->5 (delta 5), B: 100->300 (delta 200) => total delta 205 (NOT 105!)
+        t0_text = """
+apiserver_request_duration_seconds_bucket{verb="POST",instance="a",le="0.05"} 50
+apiserver_request_duration_seconds_bucket{verb="POST",instance="a",le="+Inf"} 100
+apiserver_request_duration_seconds_bucket{verb="POST",instance="b",le="0.05"} 50
+apiserver_request_duration_seconds_bucket{verb="POST",instance="b",le="+Inf"} 100
+go_memstats_alloc_bytes_total{instance="a"} 100
+go_memstats_alloc_bytes_total{instance="b"} 100
+"""
+        t1_text = """
+apiserver_request_duration_seconds_bucket{verb="POST",instance="a",le="0.05"} 2
+apiserver_request_duration_seconds_bucket{verb="POST",instance="a",le="+Inf"} 5
+apiserver_request_duration_seconds_bucket{verb="POST",instance="b",le="0.05"} 150
+apiserver_request_duration_seconds_bucket{verb="POST",instance="b",le="+Inf"} 300
+go_memstats_alloc_bytes_total{instance="a"} 5
+go_memstats_alloc_bytes_total{instance="b"} 300
+"""
+        r0 = measure.extract_raw_metrics(measure.parse_prometheus_text(t0_text, source="ep1"), ok_endpoints={"ep1"})
+        r1 = measure.extract_raw_metrics(measure.parse_prometheus_text(t1_text, source="ep1"), ok_endpoints={"ep1"})
+        h_delta = measure.diff_histogram_series(
+            r0["api_writes_series"], r1["api_writes_series"], r0["ok_endpoints"], r1["ok_endpoints"]
+        )
+        self.assertEqual(h_delta[math.inf], 205.0)
+        self.assertEqual(h_delta[0.05], 102.0)
+
+        c_delta = measure.diff_counter_series(
+            r0["go_alloc_series"], r1["go_alloc_series"], r0["ok_endpoints"], r1["ok_endpoints"]
+        )
+        self.assertEqual(c_delta, 205.0)
+
+        # Endpoint fails at T1 (ok_endpoints=set()), recovers at T2 with lifetime 10000:
+        # Must NOT replay lifetime 10000 into T1->T2 delta!
+        r_failed = measure.extract_raw_metrics({}, ok_endpoints=set())
+        t2_text = """
+apiserver_request_duration_seconds_bucket{verb="POST",le="0.05"} 8000
+apiserver_request_duration_seconds_bucket{verb="POST",le="+Inf"} 10000
+go_memstats_alloc_bytes_total 10000
+"""
+        r_recovered = measure.extract_raw_metrics(
+            measure.parse_prometheus_text(t2_text, source="ep1"), ok_endpoints={"ep1"}
+        )
+        h_rec = measure.diff_histogram_series(
+            r_failed["api_writes_series"],
+            r_recovered["api_writes_series"],
+            r_failed["ok_endpoints"],
+            r_recovered["ok_endpoints"],
+        )
+        self.assertEqual(h_rec, {})
+        c_rec = measure.diff_counter_series(
+            r_failed["go_alloc_series"],
+            r_recovered["go_alloc_series"],
+            r_failed["ok_endpoints"],
+            r_recovered["ok_endpoints"],
+        )
+        self.assertIsNone(c_rec)
+
+        # Missing +Inf or +Inf == 0 fallback to max finite bucket count
+        missing_inf = measure.summarize_histogram_ms({0.01: 50.0, 0.05: 90.0, 0.1: 100.0}, dt_sec=2.0)
+        self.assertEqual(missing_inf["count"], 100)
+        self.assertAlmostEqual(missing_inf["p50_ms"], 10.0, places=2)
+        self.assertAlmostEqual(missing_inf["p95_ms"], 75.0, places=2)
+        self.assertAlmostEqual(missing_inf["rate_per_sec"], 50.0, places=2)
+
+        zero_inf = measure.summarize_histogram_ms({0.01: 50.0, 0.05: 100.0, math.inf: 0.0}, dt_sec=1.0)
+        self.assertEqual(zero_inf["count"], 100)
+        self.assertAlmostEqual(zero_inf["p50_ms"], 10.0, places=2)
+
+    def test_zero_credential_leakage_no_cmdline_and_sanitized_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            proc_dir = root / "proc"
+            proc_dir.mkdir()
+            _write_fake_proc_entry(
+                proc_dir, 100, "k3s-server",
+                [
+                    "/usr/local/bin/k3s", "server",
+                    "--token", "super-secret-k3s-token-xyz",
+                    "--datastore-endpoint", "postgres://dbuser:dbpass@10.0.0.5/k3s",
+                ],
+                pss_kib=500_000, pss_anon_kib=450_000, pss_file_kib=50_000,
+                rss_kib=520_000, priv_dirty_kib=440_000, cgroup_rel="/system.slice/k3s.service",
+            )
+            out_json = root / "report.json"
+            rc = measure.main([
+                "--target", "k3s",
+                "--proc-root", str(proc_dir),
+                "--cgroup-root", str(root / "no_cg"),
+                "--metrics-url", "http://alice:topsecret@127.0.0.1:1/metrics",
+                "--probe-url", "http://bob:hunter2@127.0.0.1:1/healthz",
+                "--probe-count", "1",
+                "--probe-timeout", "0.2",
+                "--rate-window", "0",
+                "--no-kubectl",
+                "--bpftool-bin", "nonexistent-bpftool",
+                "-o", str(out_json),
+            ])
+            self.assertEqual(rc, 0)
+            raw_text = out_json.read_text(encoding="utf-8")
+            rep = json.loads(raw_text)
+            for secret in ("super-secret-k3s-token-xyz", "dbuser:dbpass", "alice:topsecret", "bob:hunter2"):
+                self.assertNotIn(secret, raw_text)
+            self.assertEqual(len(rep["processes"]), 1)
+            self.assertNotIn("cmdline", rep["processes"][0])
+            self.assertEqual(rep["processes"][0]["comm"], "k3s-server")
+            self.assertEqual(rep["summary"]["latency"]["synthetic_probe"]["url"], "http://127.0.0.1:1/healthz")
+
+    def test_streaming_stats_hard_cap_2048_wide_range(self) -> None:
+        st = measure.StreamingStats(max_exact=100, max_buckets=2048)
+        # 6,000 distinct values spanning 20 orders of magnitude (both positive & negative)
+        for i in range(1, 3001):
+            st.add(1e-5 * (1.0155 ** i))
+            st.add(-(1e-5 * (1.0155 ** i)))
+        self.assertIsNone(st._exact)
+        self.assertEqual(st.count, 6000)
+        self.assertLessEqual(st.bucket_count, 2048)
+        d = st.to_dict()
+        self.assertEqual(d["count"], 6000)
+        self.assertIsNotNone(d["p50"])
+        self.assertIsNotNone(d["p95"])
+        self.assertIsNotNone(d["p99"])
+
+    def test_api_write_p95_no_all_fallback_rss_delta_not_alloc_pleg_labels_and_shim_denominator(self) -> None:
+        # 1) API write p95 must NOT fall back to all-request p95 when writes count == 0
+        rep = self._make_valid_rk_report()
+        rep["summary"]["latency"]["api"]["writes"] = {
+            "p50_ms": None, "p95_ms": None, "p99_ms": None, "count": 0, "rate_per_sec": 0.0,
+        }
+        bc = measure.evaluate_budgets(rep, allow_skips=False)
+        w_chk = [c for c in bc["checks"] if c["id"] == "overview_api_write_p95_normal"][0]
+        self.assertEqual(w_chk["status"], "SKIP")
+        self.assertFalse(bc["passed"])
+
+        # 2) Positive RSS delta without real alloc metrics must NOT become alloc_bytes_per_sec
+        prev_mem = {"total_plumbing_rss_bytes": 10 * measure.MIB, "total_plumbing_pss_bytes": 10 * measure.MIB}
+        curr_mem = {"total_plumbing_rss_bytes": 15 * measure.MIB, "total_plumbing_pss_bytes": 15 * measure.MIB}
+        r0 = measure.extract_raw_metrics({})
+        r1 = measure.extract_raw_metrics({})
+        _, alloc_obj, _ = measure.compute_latency_alloc_pleg(
+            r0, r1, prev_mem, curr_mem, 1.0, {"available": False}, False, []
+        )
+        self.assertFalse(alloc_obj["available"])
+        self.assertIsNone(alloc_obj["alloc_bytes_per_sec"])
+        self.assertEqual(alloc_obj["source"], "proc_rss_delta_only")
+        self.assertGreater(alloc_obj["rss_delta_bytes_per_sec"], 0.0)
+
+        # 3) PLEG source labeling: relist vs CRI inventory RPC
+        cri_t0 = 'kubelet_runtime_operations_total{operation_type="list_podsandbox"} 100\n'
+        cri_t1 = 'kubelet_runtime_operations_total{operation_type="list_podsandbox"} 110\n'
+        cr0 = measure.extract_raw_metrics(measure.parse_prometheus_text(cri_t0))
+        cr1 = measure.extract_raw_metrics(measure.parse_prometheus_text(cri_t1))
+        _, _, pleg_cri = measure.compute_latency_alloc_pleg(
+            cr0, cr1, prev_mem, curr_mem, 2.0, {"available": False}, True, []
+        )
+        self.assertEqual(pleg_cri["source"], "cri_inventory_rpc")
+        self.assertEqual(pleg_cri["source_kind"], "cri_inventory_rpc")
+        self.assertAlmostEqual(pleg_cri["relist_rate_per_sec"], 5.0, places=3)
+
+        # 4) Shim denominator: NEVER divide node-local shim PSS by cluster-wide kubectl pod count!
+        mem_k3s = {
+            "by_role": {
+                "pod_shim": {"count": 26, "pss_bytes": 26 * 18 * measure.MIB, "rss_bytes": 26 * 19 * measure.MIB, "private_dirty_bytes": 0},
+                "runtime_daemon": {"count": 1, "pss_bytes": 130 * measure.MIB, "rss_bytes": 135 * measure.MIB},
+            }
+        }
+        # Cluster-wide kubectl=78 (kubectl_node_scoped=False), node-local metrics=26
+        sh_local = measure.compute_shim_accounting("k3s", mem_k3s, None, 78, 26, kubectl_node_scoped=False)
+        self.assertEqual(sh_local["pod_count"], 26)
+        self.assertEqual(sh_local["pod_count_source"], "metrics_kubelet_running_pods")
+        self.assertAlmostEqual(sh_local["per_pod_shim_pss_bytes"], 18 * measure.MIB, places=1)
+        # Cluster-wide kubectl=78, no metrics -> must use local shim_count=26, NOT 78!
+        sh_fallback = measure.compute_shim_accounting("k3s", mem_k3s, None, 78, None, kubectl_node_scoped=False)
+        self.assertEqual(sh_fallback["pod_count"], 26)
+        self.assertEqual(sh_fallback["pod_count_source"], "shim_process_count")
+        self.assertEqual(sh_fallback["ignored_cluster_pod_count"], 78)
+        # Node-scoped kubectl=20 (kubectl_node_scoped=True), no metrics -> uses 20!
+        sh_scoped = measure.compute_shim_accounting("k3s", mem_k3s, None, 20, None, kubectl_node_scoped=True)
+        self.assertEqual(sh_scoped["pod_count"], 20)
+        self.assertEqual(sh_scoped["pod_count_source"], "kubectl_node_scoped")
+
+    def test_samples_out_truncates_continuous_perf_yield_consistent_summary_and_bad_optional_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            proc_rk = root / "proc_rk"
+            cg_rk = root / "cg_rk"
+            proc_rk.mkdir()
+            cg_rk.mkdir()
+            _write_fake_proc_entry(
+                proc_rk, 400, "rustkube", ["/usr/bin/rustkube", "server"],
+                pss_kib=20_000, pss_anon_kib=14_000, pss_file_kib=6_000,
+                rss_kib=21_000, priv_dirty_kib=13_500, cgroup_rel="/system.slice/rustkube.service",
+                nr_yield=None, nr_wakeups=0,
+            )
+            _write_fake_cgroup(
+                cg_rk, "/system.slice/rustkube.service",
+                current=22 * measure.MIB, anon=15 * measure.MIB, file_b=6 * measure.MIB,
+                shmem=0, slab_unreclaimable=512 * measure.KIB, sock=0, pagetables=128 * measure.KIB,
+            )
+
+            out_json = root / "cont.json"
+            out_jsonl = root / "cont.samples.jsonl"
+            # Pre-seed stale lines that MUST be truncated on reuse
+            out_jsonl.write_text('{"stale":1}\n{"stale":2}\n{"stale":3}\n', encoding="utf-8")
+
+            perf_calls = []
+            orig_perf = measure.probe_sched_yield_perf
+
+            def _fake_perf(pids, duration_sec=1.0):
+                perf_calls.append((list(pids), duration_sec))
+                time.sleep(min(0.15, duration_sec))
+                return (0, None)
+
+            measure.probe_sched_yield_perf = _fake_perf
+            try:
+                rc = measure.main([
+                    "--target", "rustkube",
+                    "--proc-root", str(proc_rk),
+                    "--cgroup-root", str(cg_rk),
+                    "--duration", "0.55s",
+                    "--interval", "0.2s",
+                    "--probe-sched-yield",
+                    "--no-kubectl",
+                    "--bpftool-bin", "nonexistent-bpftool",
+                    "-o", str(out_json),
+                    "--samples-out", str(out_jsonl),
+                ])
+            finally:
+                measure.probe_sched_yield_perf = orig_perf
+
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(len(perf_calls), 2)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["summary"]["cpu_and_scheduling"]["sched_yield_source"], "perf_stat")
+            self.assertEqual(rep["summary"]["cpu_and_scheduling"]["sched_yield_count"], 0)
+            # Reused --samples-out MUST be truncated (no stale lines!)
+            jsonl_lines = [json.loads(ln) for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(jsonl_lines), rep["capture"]["sample_count"])
+            self.assertTrue(all("stale" not in ln for ln in jsonl_lines))
+            # Continuous summary by_role consistency
+            mp = rep["summary"]["memory_process"]
+            self.assertEqual(
+                mp["total_plumbing_pss_bytes"],
+                sum(v["pss_bytes"] for v in mp["by_role"].values()),
+            )
+            self.assertEqual(
+                mp["total_plumbing_pss_anon_bytes"],
+                sum(v["pss_anon_bytes"] for v in mp["by_role"].values()),
+            )
+            self.assertEqual(
+                mp["total_plumbing_private_dirty_bytes"],
+                sum(v["private_dirty_bytes"] for v in mp["by_role"].values()),
+            )
+
+            # Interrupted before first tick must still write that 1 sample to JSONL
+            early_json = root / "early.json"
+            early_jsonl = root / "early.samples.jsonl"
+            p = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(HARNESS_DIR / "measure.py"),
+                    "--target", "rustkube",
+                    "--proc-root", str(proc_rk),
+                    "--cgroup-root", str(cg_rk),
+                    "--duration", "60s",
+                    "--interval", "30s",
+                    "--no-kubectl",
+                    "--bpftool-bin", "nonexistent-bpftool",
+                    "-o", str(early_json),
+                    "--samples-out", str(early_jsonl),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            # Wait briefly until JSONL file is opened, then send SIGTERM before first 30s tick
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not early_jsonl.exists():
+                time.sleep(0.05)
+            time.sleep(0.1)
+            p.send_signal(signal.SIGTERM)
+            _, stderr = p.communicate(timeout=5.0)
+            self.assertEqual(p.returncode, 0, msg=f"stderr={stderr}")
+            early_lines = [ln for ln in early_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(early_lines), 1)
+            early_rep = json.loads(early_json.read_text(encoding="utf-8"))
+            self.assertTrue(early_rep["capture"]["interrupted"])
+            self.assertEqual(early_rep["capture"]["sample_count"], 1)
+
+            # Bad SSL cert path degrades gracefully without crashing
+            merged_m, statuses = measure.scrape_metrics_endpoints(
+                ["https://user:pass@127.0.0.1:6443/metrics"],
+                cacert=str(root / "nonexistent-ca.pem"),
+            )
+            self.assertEqual(merged_m, {})
+            self.assertEqual(len(statuses), 1)
+            self.assertFalse(statuses[0]["ok"])
+            self.assertIn("ssl_context_error", statuses[0]["error"])
+            self.assertNotIn("user:pass", statuses[0]["url"])
+
+            syn_bad = measure.run_synthetic_probe(
+                "https://user:pass@127.0.0.1:6443/healthz",
+                cacert=str(root / "nonexistent-ca.pem"),
+            )
+            self.assertFalse(syn_bad["available"])
+            self.assertIn("ssl_context_error", syn_bad["reason"])
+            self.assertNotIn("user:pass", syn_bad["url"])
+
+            # Malformed bpftool integer fields degrade gracefully without crashing
+            bad_bpf = root / "bad-bpftool"
+            bad_bpf.write_text(
+                "#!/bin/sh\n"
+                'echo \'[{"id":1,"name":"weird","type":"hash","bytes_key":"bad","bytes_value":null,"max_entries":"NaN","bytes_memlock":true}]\'\n',
+                encoding="utf-8",
+            )
+            os.chmod(bad_bpf, 0o755)
+            bpf_res = measure.probe_bpftool(str(bad_bpf))
+            self.assertTrue(bpf_res["available"])
+            self.assertEqual(bpf_res["map_count"], 1)
+            self.assertIsNone(bpf_res["maps"][0]["bytes_memlock"])
+            self.assertEqual(bpf_res["maps"][0]["estimated_bytes"], 0)
 
 
 if __name__ == "__main__":
