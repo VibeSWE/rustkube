@@ -1,0 +1,665 @@
+//! CNCF Conformance Ratchet Ledger (`conformance/ledger.toml`) parser & validator.
+//!
+//! Enforces ADR-012 / Track 10 §3:
+//! * Schema integrity (`schema_version == 1`, pinned `kubernetes_version`,
+//!   native Protobuf `wire_content_type`, unique test IDs, valid statuses).
+//! * Monotonic pass-only ratcheting: once a test reaches `status = "pass"`, no
+//!   subsequent PR may regress it to `"pending"` or `"fail"`, or remove it.
+//! * Zero `"fail"` entries allowed in a checked-in ledger.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+/// Supported `schema_version` of `conformance/ledger.toml`.
+pub const EXPECTED_SCHEMA_VERSION: u32 = 1;
+
+/// Required Kubernetes wire content type for conformance runs (Track 10 §3).
+pub const REQUIRED_WIRE_CONTENT_TYPE: &str = "application/vnd.kubernetes.protobuf";
+
+/// Status of an upstream CNCF Conformance test in `conformance/ledger.toml`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum TestStatus {
+    /// Test passes on RustKube; locked by the monotonic pass-only ratchet.
+    Pass,
+    /// Test is not yet implemented/passing.
+    Pending,
+    /// Test failed a run; forbidden in any merged ledger and always a failure.
+    Fail,
+}
+
+impl TestStatus {
+    /// Parses a ledger status string (`"pass"`, `"pending"`, `"fail"`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "pass" => Ok(Self::Pass),
+            "pending" => Ok(Self::Pending),
+            "fail" => Ok(Self::Fail),
+            other => Err(format!(
+                "invalid test status `{other}` (expected \"pass\", \"pending\", or \"fail\")"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for TestStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pass => f.write_str("pass"),
+            Self::Pending => f.write_str("pending"),
+            Self::Fail => f.write_str("fail"),
+        }
+    }
+}
+
+/// Single test entry under `[[tests]]` in `conformance/ledger.toml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TestEntry {
+    /// Upstream CNCF Conformance test name/ID.
+    pub id: String,
+    /// Current conformance status.
+    pub status: TestStatus,
+    /// Optional commit SHA or ISO date when the test first passed.
+    pub since: String,
+    /// Optional short human note.
+    pub notes: String,
+}
+
+/// Parsed representation of `conformance/ledger.toml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConformanceLedger {
+    /// Ledger format schema version (currently `1`).
+    pub schema_version: u32,
+    /// Target upstream Kubernetes version (e.g., `"v1.37.3"`).
+    pub kubernetes_version: String,
+    /// Wire content type enforced for Sonobuoy/e2e runs.
+    pub wire_content_type: String,
+    /// Ordered list of conformance test entries.
+    pub tests: Vec<TestEntry>,
+}
+
+/// A single validation or ratchet regression error.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LedgerViolation {
+    /// Human-readable error message.
+    pub message: String,
+}
+
+impl fmt::Display for LedgerViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Summary statistics from a successful ratchet comparison.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RatchetSummary {
+    /// Total entries in the candidate ledger.
+    pub total: usize,
+    /// Number of passing tests in the candidate ledger.
+    pub passed: usize,
+    /// Number of pending tests in the candidate ledger.
+    pub pending: usize,
+    /// Number of tests newly promoted to `pass` relative to baseline.
+    pub newly_passed: usize,
+}
+
+/// Reads and parses a ledger file from disk.
+pub fn load_ledger(path: &Path) -> Result<ConformanceLedger, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read ledger `{}`: {err}", path.display()))?;
+    parse_ledger(&raw)
+}
+
+/// Loads a baseline ledger from a git ref (`git show <git_ref>:<rel_path>`).
+///
+/// Returns `Ok(None)` if the file did not exist at `<git_ref>` yet (for example
+/// on the PR that first introduces `conformance/ledger.toml`).
+pub fn load_ledger_from_git_ref(
+    git_ref: &str,
+    rel_path: &Path,
+) -> Result<Option<ConformanceLedger>, String> {
+    let spec = format!("{git_ref}:{}", rel_path.display());
+    let output = Command::new("git")
+        .args(["show", &spec])
+        .output()
+        .map_err(|err| format!("failed to invoke `git show {spec}`: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("does not exist")
+            || stderr.contains("exists on disk, but not in")
+            || stderr.contains("Path '")
+            || stderr.contains("Not a valid object name")
+        {
+            return Ok(None);
+        }
+        return Err(format!(
+            "`git show {spec}` failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+
+    let raw = String::from_utf8(output.stdout)
+        .map_err(|err| format!("ledger at `{spec}` is not valid UTF-8: {err}"))?;
+    parse_ledger(&raw).map(Some)
+}
+
+/// Parses a `conformance/ledger.toml` document without external TOML crates.
+///
+/// Supports top-level key/value pairs (`schema_version`, `kubernetes_version`,
+/// `wire_content_type`, optional empty `tests = []`) and `[[tests]]` array-of-
+/// tables entries with `#` comments and standard TOML basic/literal strings.
+pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
+    #[derive(Default)]
+    struct RawTest {
+        id: Option<String>,
+        status: Option<String>,
+        since: Option<String>,
+        notes: Option<String>,
+        line: usize,
+    }
+
+    let mut schema_version: Option<u32> = None;
+    let mut kubernetes_version: Option<String> = None;
+    let mut wire_content_type: Option<String> = None;
+    let mut saw_empty_tests_array = false;
+    let mut saw_tests_table = false;
+    let mut raw_tests: Vec<RawTest> = Vec::new();
+    let mut in_test_table = false;
+
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line == "[[tests]]" {
+            if saw_empty_tests_array {
+                return Err(format!(
+                    "line {line_no}: duplicate key `tests` (cannot combine `tests = []` with `[[tests]]`)"
+                ));
+            }
+            saw_tests_table = true;
+            in_test_table = true;
+            raw_tests.push(RawTest {
+                line: line_no,
+                ..RawTest::default()
+            });
+            continue;
+        }
+
+        if line.starts_with('[') {
+            return Err(format!(
+                "line {line_no}: unsupported TOML section `{line}` (only `[[tests]]` is allowed)"
+            ));
+        }
+
+        let Some((key_raw, val_raw)) = line.split_once('=') else {
+            return Err(format!(
+                "line {line_no}: expected `key = value`, got `{line}`"
+            ));
+        };
+        let key = key_raw.trim();
+        let val = val_raw.trim();
+
+        if !in_test_table {
+            match key {
+                "schema_version" => {
+                    if schema_version.is_some() {
+                        return Err(format!("line {line_no}: duplicate key `schema_version`"));
+                    }
+                    let parsed = val.parse::<u32>().map_err(|_| {
+                        format!("line {line_no}: `schema_version` must be a positive integer")
+                    })?;
+                    schema_version = Some(parsed);
+                }
+                "kubernetes_version" => {
+                    if kubernetes_version.is_some() {
+                        return Err(format!(
+                            "line {line_no}: duplicate key `kubernetes_version`"
+                        ));
+                    }
+                    kubernetes_version = Some(parse_toml_string(val, line_no)?);
+                }
+                "wire_content_type" => {
+                    if wire_content_type.is_some() {
+                        return Err(format!("line {line_no}: duplicate key `wire_content_type`"));
+                    }
+                    wire_content_type = Some(parse_toml_string(val, line_no)?);
+                }
+                "tests" => {
+                    if saw_empty_tests_array || saw_tests_table {
+                        return Err(format!("line {line_no}: duplicate key `tests`"));
+                    }
+                    if val == "[]" {
+                        saw_empty_tests_array = true;
+                    } else {
+                        return Err(format!(
+                            "line {line_no}: inline `tests` only supports empty `[]`; use `[[tests]]` tables for entries"
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "line {line_no}: unknown top-level ledger field `{other}`"
+                    ));
+                }
+            }
+        } else {
+            let current = raw_tests
+                .last_mut()
+                .expect("in_test_table implies non-empty raw_tests");
+            match key {
+                "id" => {
+                    if current.id.is_some() {
+                        return Err(format!("line {line_no}: duplicate `id` in `[[tests]]`"));
+                    }
+                    current.id = Some(parse_toml_string(val, line_no)?);
+                }
+                "status" => {
+                    if current.status.is_some() {
+                        return Err(format!("line {line_no}: duplicate `status` in `[[tests]]`"));
+                    }
+                    current.status = Some(parse_toml_string(val, line_no)?);
+                }
+                "since" => {
+                    if current.since.is_some() {
+                        return Err(format!("line {line_no}: duplicate `since` in `[[tests]]`"));
+                    }
+                    current.since = Some(parse_toml_string(val, line_no)?);
+                }
+                "notes" => {
+                    if current.notes.is_some() {
+                        return Err(format!("line {line_no}: duplicate `notes` in `[[tests]]`"));
+                    }
+                    current.notes = Some(parse_toml_string(val, line_no)?);
+                }
+                other => {
+                    return Err(format!(
+                        "line {line_no}: unknown `[[tests]]` field `{other}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    let schema_version =
+        schema_version.ok_or_else(|| "missing required field `schema_version`".to_owned())?;
+    let kubernetes_version = kubernetes_version
+        .ok_or_else(|| "missing required field `kubernetes_version`".to_owned())?;
+    let wire_content_type =
+        wire_content_type.ok_or_else(|| "missing required field `wire_content_type`".to_owned())?;
+
+    let mut tests = Vec::with_capacity(raw_tests.len());
+    for entry in raw_tests {
+        let id = entry
+            .id
+            .ok_or_else(|| format!("line {}: `[[tests]]` entry missing `id`", entry.line))?;
+        let status_raw = entry
+            .status
+            .ok_or_else(|| format!("line {}: `[[tests]]` entry missing `status`", entry.line))?;
+        let status =
+            TestStatus::parse(&status_raw).map_err(|err| format!("line {}: {err}", entry.line))?;
+        tests.push(TestEntry {
+            id,
+            status,
+            since: entry.since.unwrap_or_default(),
+            notes: entry.notes.unwrap_or_default(),
+        });
+    }
+
+    Ok(ConformanceLedger {
+        schema_version,
+        kubernetes_version,
+        wire_content_type,
+        tests,
+    })
+}
+
+/// Strips a trailing `#` TOML comment outside quoted strings.
+fn strip_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+/// Parses a single-line TOML basic (`"..."`) or literal (`'...'`) string.
+fn parse_toml_string(val: &str, line_no: usize) -> Result<String, String> {
+    if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        if inner.contains('\'') {
+            return Err(format!(
+                "line {line_no}: unexpected single quote inside literal string"
+            ));
+        }
+        return Ok(inner.to_owned());
+    }
+
+    let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Err(format!(
+            "line {line_no}: expected quoted TOML string, got `{val}`"
+        ));
+    };
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            if ch == '"' {
+                return Err(format!(
+                    "line {line_no}: unescaped quote inside string literal"
+                ));
+            }
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            return Err(format!("line {line_no}: trailing backslash in string"));
+        };
+        match esc {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            other => {
+                return Err(format!(
+                    "line {line_no}: unsupported escape sequence `\\{other}`"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validates schema and internal invariants of a single [`ConformanceLedger`].
+pub fn validate_ledger(ledger: &ConformanceLedger) -> Vec<LedgerViolation> {
+    let mut violations = Vec::new();
+
+    if ledger.schema_version != EXPECTED_SCHEMA_VERSION {
+        violations.push(LedgerViolation {
+            message: format!(
+                "unsupported schema_version {} (expected {EXPECTED_SCHEMA_VERSION})",
+                ledger.schema_version
+            ),
+        });
+    }
+
+    if !is_valid_k8s_version(&ledger.kubernetes_version) {
+        violations.push(LedgerViolation {
+            message: format!(
+                "invalid kubernetes_version `{}` (expected semver tag like `v1.37.3`)",
+                ledger.kubernetes_version
+            ),
+        });
+    }
+
+    if ledger.wire_content_type != REQUIRED_WIRE_CONTENT_TYPE {
+        violations.push(LedgerViolation {
+            message: format!(
+                "wire_content_type must be `{REQUIRED_WIRE_CONTENT_TYPE}`, got `{}` (Track 10 §3 forbids forcing JSON)",
+                ledger.wire_content_type
+            ),
+        });
+    }
+
+    let mut seen = BTreeMap::new();
+    for entry in &ledger.tests {
+        if entry.id.trim().is_empty() {
+            violations.push(LedgerViolation {
+                message: "conformance test entry has empty `id`".to_owned(),
+            });
+            continue;
+        }
+        if seen.insert(entry.id.as_str(), entry.status).is_some() {
+            violations.push(LedgerViolation {
+                message: format!("duplicate conformance test id `{}`", entry.id),
+            });
+        }
+        if entry.status == TestStatus::Fail {
+            violations.push(LedgerViolation {
+                message: format!(
+                    "conformance test `{}` has status `fail` (failing entries cannot be checked in)",
+                    entry.id
+                ),
+            });
+        }
+    }
+
+    violations
+}
+
+/// Validates `candidate` against an optional `baseline` ledger to enforce the
+/// monotonic pass-only ratchet (ADR-012 / Track 10 §3).
+///
+/// Any test that was `pass` in `baseline` MUST remain present and `pass` in
+/// `candidate`.
+pub fn check_ratchet(
+    baseline: Option<&ConformanceLedger>,
+    candidate: &ConformanceLedger,
+) -> Result<RatchetSummary, Vec<LedgerViolation>> {
+    let mut violations = validate_ledger(candidate);
+
+    let candidate_map: BTreeMap<&str, TestStatus> = candidate
+        .tests
+        .iter()
+        .map(|t| (t.id.as_str(), t.status))
+        .collect();
+
+    let mut newly_passed = 0usize;
+
+    if let Some(base) = baseline {
+        if candidate.schema_version < base.schema_version {
+            violations.push(LedgerViolation {
+                message: format!(
+                    "schema_version regressed from {} to {}",
+                    base.schema_version, candidate.schema_version
+                ),
+            });
+        }
+
+        let base_map: BTreeMap<&str, TestStatus> = base
+            .tests
+            .iter()
+            .map(|t| (t.id.as_str(), t.status))
+            .collect();
+
+        for (id, base_status) in &base_map {
+            if *base_status == TestStatus::Pass {
+                match candidate_map.get(id) {
+                    Some(TestStatus::Pass) => {}
+                    Some(new_status) => {
+                        violations.push(LedgerViolation {
+                            message: format!(
+                                "conformance ratchet regression: `{id}` regressed from `pass` to `{new_status}`"
+                            ),
+                        });
+                    }
+                    None => {
+                        violations.push(LedgerViolation {
+                            message: format!(
+                                "conformance ratchet regression: passing test `{id}` was removed from ledger"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        for (id, cand_status) in &candidate_map {
+            if *cand_status == TestStatus::Pass && base_map.get(id) != Some(&TestStatus::Pass) {
+                newly_passed += 1;
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(violations);
+    }
+
+    let passed = candidate
+        .tests
+        .iter()
+        .filter(|t| t.status == TestStatus::Pass)
+        .count();
+    let pending = candidate
+        .tests
+        .iter()
+        .filter(|t| t.status == TestStatus::Pending)
+        .count();
+
+    Ok(RatchetSummary {
+        total: candidate.tests.len(),
+        passed,
+        pending,
+        newly_passed,
+    })
+}
+
+/// Checks that a Kubernetes version tag matches `v<major>.<minor>.<patch>`.
+fn is_valid_k8s_version(version: &str) -> bool {
+    let Some(rest) = version.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    [major, minor, patch]
+        .iter()
+        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY_LEDGER: &str = r#"
+# Empty initial ledger
+schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+tests = []
+"#;
+
+    const BASELINE_LEDGER: &str = r#"
+schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+[[tests]]
+id = "[sig-api-machinery] Aggregator Should be able to support the 1.17 Sample API Server"
+status = "pass"
+since = "2026-12-03"
+
+[[tests]]
+id = "[sig-apps] Deployment deployment should support proportional scaling"
+status = "pending"
+"#;
+
+    #[test]
+    fn parses_and_validates_empty_ledger() {
+        let ledger = parse_ledger(EMPTY_LEDGER).expect("parse empty ledger");
+        assert_eq!(ledger.schema_version, 1);
+        assert_eq!(ledger.kubernetes_version, "v1.37.3");
+        assert!(ledger.tests.is_empty());
+
+        let summary = check_ratchet(None, &ledger).expect("valid empty ledger");
+        assert_eq!(summary.total, 0);
+        assert_eq!(summary.passed, 0);
+    }
+
+    #[test]
+    fn allows_ratchet_advance_pending_to_pass() {
+        let base = parse_ledger(BASELINE_LEDGER).expect("parse baseline");
+        let cand_raw = BASELINE_LEDGER.replace("status = \"pending\"", "status = \"pass\"");
+        let cand = parse_ledger(&cand_raw).expect("parse candidate");
+
+        let summary = check_ratchet(Some(&base), &cand).expect("ratchet advance should pass");
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.passed, 2);
+        assert_eq!(summary.newly_passed, 1);
+    }
+
+    #[test]
+    fn rejects_pass_to_pending_regression() {
+        let base = parse_ledger(BASELINE_LEDGER).expect("parse baseline");
+        let cand_raw = BASELINE_LEDGER.replacen("status = \"pass\"", "status = \"pending\"", 1);
+        let cand = parse_ledger(&cand_raw).expect("parse candidate");
+
+        let errs = check_ratchet(Some(&base), &cand).expect_err("must reject pass -> pending");
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("regressed from `pass` to `pending`"))
+        );
+    }
+
+    #[test]
+    fn rejects_pass_to_fail_regression() {
+        let base = parse_ledger(BASELINE_LEDGER).expect("parse baseline");
+        let cand_raw = BASELINE_LEDGER.replacen("status = \"pass\"", "status = \"fail\"", 1);
+        let cand = parse_ledger(&cand_raw).expect("parse candidate");
+
+        let errs = check_ratchet(Some(&base), &cand).expect_err("must reject pass -> fail");
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("regressed from `pass` to `fail`"))
+        );
+    }
+
+    #[test]
+    fn rejects_deleting_passing_test() {
+        let base = parse_ledger(BASELINE_LEDGER).expect("parse baseline");
+        let cand = parse_ledger(EMPTY_LEDGER).expect("parse empty candidate");
+
+        let errs = check_ratchet(Some(&base), &cand).expect_err("must reject removed pass test");
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("was removed from ledger"))
+        );
+    }
+
+    #[test]
+    fn rejects_json_wire_content_type() {
+        let bad = EMPTY_LEDGER.replace("application/vnd.kubernetes.protobuf", "application/json");
+        let ledger = parse_ledger(&bad).expect("parses syntactically");
+        let errs = check_ratchet(None, &ledger).expect_err("must reject JSON wire type");
+        assert!(errs.iter().any(|e| e.message.contains("wire_content_type")));
+    }
+}

@@ -3,6 +3,8 @@
 #   Tier 0 (pure data & contracts, zero async runtime / zero I/O):
 #     crates/rk-store-api   KvStore trait, Revision, TxnRequest, WatchEvent, StoreError, Clock
 #     crates/rk-meta-soa    SymId interner, 64-byte HotMetaRow SoA table, label Bloom + selectors
+#   Tier 3 (binaries & tooling):
+#     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #   Test tooling (dev-only, never linked into shipped binaries):
 #     crates/rk-dst         deterministic simulation + Kubernetes compatibility property harness
 [workspace]
@@ -11,6 +13,7 @@ members = [
     "crates/rk-store-api",
     "crates/rk-meta-soa",
     "crates/rk-dst",
+    "crates/xtask",
 ]
 
 [workspace.package]

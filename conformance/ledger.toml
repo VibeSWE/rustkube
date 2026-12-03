@@ -1,0 +1,26 @@
+# RustKube CNCF Conformance Ratchet Ledger (ADR-012 / Track 10 §3)
+#
+# Monotonic pass-only invariant:
+#   Once a test reaches status = "pass", no subsequent PR may regress it to
+#   "pending" or "fail", or delete its entry. Enforced on every PR by:
+#     cargo xtask ledger-check   (alias: cargo xtask conformance-check)
+#
+# Wire transport:
+#   All conformance runs MUST use native Kubernetes Protobuf
+#   (`application/vnd.kubernetes.protobuf`); forcing JSON is prohibited.
+#
+# Entry schema (populated in Phase 2 by `tool-conformance-ratchet` when
+# `tests = []` is replaced by `[[tests]]` entries):
+#   [[tests]]
+#   id = "[sig-api-machinery] ..."
+#   status = "pending"   # "pass" | "pending" | "fail"
+#   since = ""           # optional commit SHA or ISO date when first passing
+#   notes = ""           # optional context
+
+schema_version = 1
+kubernetes_version = "v1.37.3"
+wire_content_type = "application/vnd.kubernetes.protobuf"
+
+# Initial empty ratchet table — replace with `[[tests]]` blocks once upstream
+# v1.37.3 CNCF Conformance tests are imported.
+tests = []

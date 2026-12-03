@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# RustKube Tier-1 PR Fast Gate (Track 10 §3 — target budget < 90s).
+#
+# Runs:
+#   1. 4-tier DAG & ADR-020 dependency guardrails (`cargo xtask dep-lint`)
+#   2. Conformance ratchet ledger check (`cargo xtask ledger-check`)
+#   3. Strict workspace clippy (`cargo clippy --workspace --all-targets -- -D warnings`)
+#   4. Workspace unit, property, and guardrail integration tests (`cargo test --workspace`)
+#   5. Optional rustfmt check (`CI_CHECK_FMT=1`) and binary size budget check
+#      (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))
+cd "$repo_root"
+
+max_secs=${CI_TIER1_MAX_SECS:-90}
+gate_start=$(date +%s)
+
+run_step() {
+    local label=$1
+    shift
+    local step_start step_end elapsed
+    step_start=$(date +%s)
+    echo "==> [tier1] $label"
+    "$@"
+    step_end=$(date +%s)
+    elapsed=$((step_end - step_start))
+    echo "    [tier1] $label passed (${elapsed}s)"
+}
+
+if [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
+    run_step "rustfmt check" cargo fmt --all -- --check
+fi
+
+run_step "dep-lint (4-tier DAG + ADR-020)" cargo xtask dep-lint
+
+ledger_args=(xtask ledger-check --ledger conformance/ledger.toml)
+if [[ -n "${CI_BASE_REF:-}" ]]; then
+    ledger_args+=(--base-ref "$CI_BASE_REF")
+fi
+run_step "conformance ratchet ledger-check" cargo "${ledger_args[@]}"
+
+run_step "clippy (--all-targets -D warnings)" cargo clippy --workspace --all-targets -- -D warnings
+run_step "workspace tests" cargo test --workspace
+
+# Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
+# binaries are built or CI_CHECK_BINARY_SIZE=1 is passed.
+if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube ]]; then
+    full_bin="${RUSTKUBE_FULL_BIN:-target/release/rustkube}"
+    full_limit=$((16 * 1024 * 1024))
+    if [[ -f "$full_bin" ]]; then
+        actual_size=$(wc -c < "$full_bin")
+        echo "==> [tier1] binary size budget: $full_bin = ${actual_size} bytes (limit ${full_limit})"
+        if (( actual_size > full_limit )); then
+            echo "ERROR: $full_bin exceeds 16 MiB Tier-1 size budget (${actual_size} > ${full_limit})" >&2
+            exit 1
+        fi
+    fi
+
+    agent_bin="${RUSTKUBE_AGENT_BIN:-target/release/rustkube-agent}"
+    agent_limit=$((8 * 1024 * 1024))
+    if [[ -f "$agent_bin" ]]; then
+        actual_size=$(wc -c < "$agent_bin")
+        echo "==> [tier1] binary size budget: $agent_bin = ${actual_size} bytes (limit ${agent_limit})"
+        if (( actual_size > agent_limit )); then
+            echo "ERROR: $agent_bin exceeds 8 MiB Tier-1 agent size budget (${actual_size} > ${agent_limit})" >&2
+            exit 1
+        fi
+    fi
+fi
+
+gate_end=$(date +%s)
+total_elapsed=$((gate_end - gate_start))
+echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s)"
+
+if (( total_elapsed >= max_secs )); then
+    echo "WARNING: Tier-1 PR gate took ${total_elapsed}s (>= ${max_secs}s target budget)" >&2
+    if [[ "${CI_ENFORCE_BUDGET:-0}" == "1" ]]; then
+        exit 1
+    fi
+fi
