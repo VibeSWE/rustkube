@@ -2424,7 +2424,7 @@
   title: Conformance ledger ratchet and sonobuoy/e2e.test runner
   phase: 2
   track: '10'
-  status: todo
+  status: in-progress
   depends_on:
   - workspace-ci-guardrails
   soft_after: []
@@ -2439,6 +2439,7 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-2)
 - id: test-sonobuoy-quick
   kind: test-gate
   title: sonobuoy quick mode passes
