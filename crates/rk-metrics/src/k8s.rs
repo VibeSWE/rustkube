@@ -45,9 +45,11 @@ pub mod names {
     pub const ETCD_REQUEST_DURATION_SECONDS: &str = "etcd_request_duration_seconds";
     /// Stored object counts per resource gauge (`resource`).
     pub const APISERVER_STORAGE_OBJECTS: &str = "apiserver_storage_objects";
-    /// Total WAL + checkpoint storage footprint in bytes gauge.
+    /// Total WAL + checkpoint storage footprint in bytes gauge (legacy pre-1.35 name).
     pub const APISERVER_STORAGE_DB_TOTAL_SIZE_IN_BYTES: &str =
         "apiserver_storage_db_total_size_in_bytes";
+    /// Total storage database size in bytes gauge (`storage_cluster_id`, K8s v1.37+).
+    pub const APISERVER_STORAGE_SIZE_BYTES: &str = "apiserver_storage_size_bytes";
 
     /// Scheduler attempt duration histogram in seconds (`result`, `profile`).
     pub const SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS: &str =
@@ -1400,6 +1402,17 @@ impl EtcdMetrics {
         w.write_gauge_sample(
             names::APISERVER_STORAGE_DB_TOTAL_SIZE_IN_BYTES,
             &[],
+            self.db_total_size_in_bytes.get(),
+        )?;
+
+        w.write_header(
+            names::APISERVER_STORAGE_SIZE_BYTES,
+            "Size of the storage database file physically allocated in bytes.",
+            MetricType::Gauge,
+        )?;
+        w.write_gauge_sample(
+            names::APISERVER_STORAGE_SIZE_BYTES,
+            &[("storage_cluster_id", "rustkube-local")],
             self.db_total_size_in_bytes.get(),
         )
     }

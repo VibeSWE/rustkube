@@ -343,7 +343,9 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
 
     /// Writes a counter sample line (`<name>{...} <value>\n`).
     ///
-    /// In [`Format::OpenMetrics100`], ensures the sample line ends with `_total`.
+    /// In [`Format::OpenMetrics100`], ensures the sample line ends with `_total`
+    /// (and appends `_total` for a bare `"_total"` family name so sample and family
+    /// names never clash).
     pub fn write_counter_sample(
         &mut self,
         name: &str,
@@ -351,7 +353,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         value: u64,
     ) -> Result<(), S::Error> {
         self.push_str(name)?;
-        if self.format == Format::OpenMetrics100 && !name.ends_with("_total") {
+        if self.format == Format::OpenMetrics100 && (name == "_total" || !name.ends_with("_total")) {
             self.push_str("_total")?;
         }
         self.write_labels(labels, None)?;
@@ -466,12 +468,13 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
     }
 
     fn write_escaped_help(&mut self, s: &str) -> Result<(), S::Error> {
+        let escape_quote = self.format == Format::OpenMetrics100;
         let bytes = s.as_bytes();
         let mut start = 0usize;
         for (i, &b) in bytes.iter().enumerate() {
             let esc = match b {
                 b'\\' => "\\\\",
-                b'"' => "\\\"",
+                b'"' if escape_quote => "\\\"",
                 b'\n' => "\\n",
                 _ => continue,
             };
@@ -561,7 +564,8 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
     /// Formats `f64` using canonical Prometheus special tokens (`NaN`, `+Inf`, `-Inf`)
     /// and a 64-byte stack buffer for finite values.
     ///
-    /// * Both `+0.0` and `-0.0` normalize cleanly to `"0"` (never bare `"-0"`).
+    /// * Preserves signed zero (`-0.0` emits `"-0.0"`, `+0.0` emits `"0"`) so bitwise
+    ///   float round-trips stay exact.
     /// * If decimal formatting exceeds 64 bytes (e.g., `1e100`, `1e-100`, `f64::MAX`,
     ///   `f64::MIN_POSITIVE`), falls back to exact round-tripping scientific notation
     ///   (`{v:e}`, always <= 24 bytes) instead of silently truncating.
@@ -576,7 +580,11 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
             return self.push_str("-Inf");
         }
         if v == 0.0 {
-            return self.push_ascii(b'0');
+            return if v.is_sign_negative() {
+                self.push_str("-0.0")
+            } else {
+                self.push_ascii(b'0')
+            };
         }
         let mut sf = StackFmt::new();
         if fmt::Write::write_fmt(&mut sf, format_args!("{v}")).is_ok() {

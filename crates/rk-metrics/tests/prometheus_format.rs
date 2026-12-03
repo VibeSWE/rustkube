@@ -129,7 +129,7 @@ fn parse_exposition(text: &str, format: Format) -> ParsedDoc {
                     );
                     if mtype == "counter" {
                         assert!(
-                            !name.ends_with("_total"),
+                            name == "_total" || !name.ends_with("_total"),
                             "line {lineno}: OpenMetrics counter family name must not end with _total: {name}"
                         );
                     }
@@ -792,19 +792,28 @@ fn label_and_help_escaping_and_extreme_floats() {
                     MetricType::Counter,
                 )?;
                 w.write_counter_sample("custom_bare_counter", &[], 7)?;
+                w.write_header("_total", "Bare _total family", MetricType::Counter)?;
+                w.write_counter_sample("_total", &[], 3)?;
                 Ok(())
             })
             .expect("custom encode");
 
-        assert!(out.contains(
-            "# HELP custom_escape_test Help with \\\"quotes\\\", \\\\backslash and\\nnewline\n"
-        ));
+        if format == Format::OpenMetrics100 {
+            assert!(out.contains(
+                "# HELP custom_escape_test Help with \\\"quotes\\\", \\\\backslash and\\nnewline\n"
+            ));
+            assert!(out.contains("# TYPE _total counter\n_total_total 3\n"));
+        } else {
+            assert!(out.contains(
+                "# HELP custom_escape_test Help with \"quotes\", \\\\backslash and\\nnewline\n"
+            ));
+        }
         assert!(out.contains("path=\"a\\\\b\\\"c\\nd\""));
         assert!(out.contains(&format!(" {}", i64::MIN)));
         assert!(out.contains("custom_floats{kind=\"nan\"} NaN\n"));
         assert!(out.contains("custom_floats{kind=\"pos_inf\"} +Inf\n"));
         assert!(out.contains("custom_floats{kind=\"neg_inf\"} -Inf\n"));
-        assert!(out.contains("custom_floats{kind=\"neg_zero\"} 0\n"));
+        assert!(out.contains("custom_floats{kind=\"neg_zero\"} -0.0\n"));
         assert!(out.contains("custom_floats{kind=\"pos_zero\"} 0\n"));
 
         let doc = parse_exposition(&out, format);
