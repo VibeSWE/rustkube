@@ -7,6 +7,8 @@
 //! 4. Extreme `f64` formatting (`1e100`, `1e-100`, `f64::MAX`, `f64::MIN_POSITIVE`, `-0.0`,
 //!    `NaN`, `+Inf`, `-Inf`).
 
+#![allow(clippy::too_many_lines)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,6 +27,8 @@ struct CountingAlloc;
 static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: Delegates every allocator operation directly to `std::alloc::System`
+// while tracking call and byte counts with lock-free atomic increments.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {

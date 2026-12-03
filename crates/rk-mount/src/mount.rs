@@ -104,7 +104,7 @@ impl MountAttrs {
         self
     }
 
-    fn ms_flags(&self) -> MountFlags {
+    fn ms_flags(self) -> MountFlags {
         let mut flags = MountFlags::empty();
         flags.set(MountFlags::RDONLY, self.read_only);
         flags.set(MountFlags::NOSUID, self.nosuid);
@@ -113,7 +113,7 @@ impl MountAttrs {
         flags
     }
 
-    fn attr_flags(&self) -> MountAttrFlags {
+    fn attr_flags(self) -> MountAttrFlags {
         let mut flags = MountAttrFlags::empty();
         flags.set(MountAttrFlags::MOUNT_ATTR_RDONLY, self.read_only);
         flags.set(MountAttrFlags::MOUNT_ATTR_NOSUID, self.nosuid);

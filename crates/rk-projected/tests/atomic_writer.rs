@@ -3,6 +3,8 @@
 //! orphaned generations are swept, and existing `subPath`-pinned fds /
 //! inodes stay intact.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 #[path = "../../rk-mount/tests/common/mod.rs"]
 mod common;
 

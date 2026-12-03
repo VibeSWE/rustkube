@@ -217,6 +217,10 @@ pub fn decode(buf: &mut BytesMut, max_len: usize) -> Result<Option<Frame>> {
     if version != VERSION {
         return Err(Error::Protocol("unsupported SPDY version"));
     }
+    Ok(Some(decode_control_frame(kind, flags, len, &mut frame)?))
+}
+
+fn decode_control_frame(kind: u16, flags: u8, len: usize, frame: &mut BytesMut) -> Result<Frame> {
     let need = |min: usize| {
         if len < min {
             Err(Error::Protocol("control frame too short"))
@@ -224,7 +228,7 @@ pub fn decode(buf: &mut BytesMut, max_len: usize) -> Result<Option<Frame>> {
             Ok(())
         }
     };
-    let frame = match kind {
+    let decoded = match kind {
         kind::SYN_STREAM => {
             need(10)?;
             let stream_id = frame.get_u32() & MAX_STREAM_ID;
@@ -238,14 +242,14 @@ pub fn decode(buf: &mut BytesMut, max_len: usize) -> Result<Option<Frame>> {
                 associated_to,
                 priority,
                 slot,
-                header_block: frame.freeze(),
+                header_block: frame.split().freeze(),
             }
         }
         kind::SYN_REPLY | kind::HEADERS => {
             need(4)?;
             let stream_id = frame.get_u32() & MAX_STREAM_ID;
             nonzero(stream_id)?;
-            let header_block = frame.freeze();
+            let header_block = frame.split().freeze();
             if kind == kind::SYN_REPLY {
                 Frame::SynReply {
                     flags,
@@ -312,17 +316,16 @@ pub fn decode(buf: &mut BytesMut, max_len: usize) -> Result<Option<Frame>> {
         }
         other => Frame::Unknown { kind: other },
     };
-    Ok(Some(frame))
+    Ok(decoded)
 }
 
 /// Total length (header + payload) of the frame at the front of `buf`, once its header has
 /// arrived.
 fn frame_len(buf: &[u8], max_len: usize) -> Result<Option<usize>> {
-    let Some(header) = buf.get(..FRAME_HEADER_LEN) else {
+    let Some(&[_, _, _, _, _, b5, b6, b7]) = buf.first_chunk::<FRAME_HEADER_LEN>() else {
         return Ok(None);
     };
-    let len =
-        (usize::from(header[5]) << 16) | (usize::from(header[6]) << 8) | usize::from(header[7]);
+    let len = (usize::from(b5) << 16) | (usize::from(b6) << 8) | usize::from(b7);
     if len > max_len {
         return Err(Error::FrameTooLarge { len, max: max_len });
     }
@@ -452,7 +455,7 @@ mod tests {
                 return decoded.unwrap();
             }
         }
-        unreachable!()
+        panic!("frame buffer must not be empty");
     }
 
     #[test]

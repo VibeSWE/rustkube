@@ -353,7 +353,8 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         value: u64,
     ) -> Result<(), S::Error> {
         self.push_str(name)?;
-        if self.format == Format::OpenMetrics100 && (name == "_total" || !name.ends_with("_total")) {
+        if self.format == Format::OpenMetrics100 && (name == "_total" || !name.ends_with("_total"))
+        {
             self.push_str("_total")?;
         }
         self.write_labels(labels, None)?;

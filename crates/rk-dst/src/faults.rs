@@ -82,7 +82,9 @@ impl Fault {
             Fault::CompactionJump => matches!(point, FaultPoint::Read | FaultPoint::Write),
             Fault::FsyncStall { .. } => point == FaultPoint::Fsync,
             Fault::TornWrite => point == FaultPoint::Crash,
-            Fault::NetworkPartition { .. } | Fault::PacketDrop | Fault::PacketReorder => point == FaultPoint::Send,
+            Fault::NetworkPartition { .. } | Fault::PacketDrop | Fault::PacketReorder => {
+                point == FaultPoint::Send
+            }
         }
     }
 }
@@ -115,19 +117,40 @@ impl FaultPlan {
 
     /// Fire `fault` once, at the first applicable operation numbered `>= after_ops`.
     pub fn once(mut self, fault: Fault, after_ops: u64) -> Self {
-        self.entries.push(Planned { fault, trigger: Trigger::Once { after_ops, done: false }, key_prefix: None });
+        self.entries.push(Planned {
+            fault,
+            trigger: Trigger::Once {
+                after_ops,
+                done: false,
+            },
+            key_prefix: None,
+        });
         self
     }
 
     /// Like [`once`](Self::once) but only for keys starting with `prefix`.
     pub fn once_on(mut self, fault: Fault, after_ops: u64, prefix: impl Into<Bytes>) -> Self {
-        self.entries.push(Planned { fault, trigger: Trigger::Once { after_ops, done: false }, key_prefix: Some(prefix.into()) });
+        self.entries.push(Planned {
+            fault,
+            trigger: Trigger::Once {
+                after_ops,
+                done: false,
+            },
+            key_prefix: Some(prefix.into()),
+        });
         self
     }
 
     /// Fire `fault` on each applicable operation with probability `numerator/denominator`.
     pub fn rate(mut self, fault: Fault, numerator: u64, denominator: u64) -> Self {
-        self.entries.push(Planned { fault, trigger: Trigger::Rate { numerator, denominator }, key_prefix: None });
+        self.entries.push(Planned {
+            fault,
+            trigger: Trigger::Rate {
+                numerator,
+                denominator,
+            },
+            key_prefix: None,
+        });
         self
     }
 
@@ -137,7 +160,12 @@ impl FaultPlan {
     }
 
     /// Consult the plan at `point` for an operation on `key`. Returns the fault to apply.
-    pub fn take(&mut self, point: FaultPoint, key: Option<&[u8]>, rng: &mut DstRng) -> Option<Fault> {
+    pub fn take(
+        &mut self,
+        point: FaultPoint,
+        key: Option<&[u8]>,
+        rng: &mut DstRng,
+    ) -> Option<Fault> {
         self.ops += 1;
         let ops = self.ops;
         for p in &mut self.entries {
@@ -158,7 +186,10 @@ impl FaultPlan {
                         false
                     }
                 }
-                Trigger::Rate { numerator, denominator } => rng.chance(*numerator, *denominator),
+                Trigger::Rate {
+                    numerator,
+                    denominator,
+                } => rng.chance(*numerator, *denominator),
             };
             if fire {
                 return Some(p.fault.clone());
@@ -175,10 +206,18 @@ mod tests {
     #[test]
     fn once_fires_exactly_once_on_matching_point() {
         let mut rng = DstRng::new(0);
-        let mut plan = FaultPlan::none().once(Fault::CommittedThenError, 3).once_on(Fault::TransientRead, 0, "/a/");
+        let mut plan = FaultPlan::none()
+            .once(Fault::CommittedThenError, 3)
+            .once_on(Fault::TransientRead, 0, "/a/");
         assert_eq!(plan.take(FaultPoint::Read, Some(b"/b/x"), &mut rng), None);
-        assert_eq!(plan.take(FaultPoint::Read, Some(b"/a/x"), &mut rng), Some(Fault::TransientRead));
-        assert_eq!(plan.take(FaultPoint::Write, Some(b"/a/x"), &mut rng), Some(Fault::CommittedThenError));
+        assert_eq!(
+            plan.take(FaultPoint::Read, Some(b"/a/x"), &mut rng),
+            Some(Fault::TransientRead)
+        );
+        assert_eq!(
+            plan.take(FaultPoint::Write, Some(b"/a/x"), &mut rng),
+            Some(Fault::CommittedThenError)
+        );
         assert_eq!(plan.take(FaultPoint::Write, Some(b"/a/x"), &mut rng), None);
         assert_eq!(plan.take(FaultPoint::Read, Some(b"/a/x"), &mut rng), None);
     }

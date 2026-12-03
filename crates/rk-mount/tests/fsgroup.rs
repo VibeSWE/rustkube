@@ -2,6 +2,8 @@
 //! `fchownat(AT_SYMLINK_NOFOLLOW)` walker honoring `fsGroupChangePolicy`,
 //! never following symlinks and never forking `chown -R`.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 mod common;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};

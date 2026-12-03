@@ -437,11 +437,13 @@ impl PortForwardCodec {
 
     /// Server: announce every channel up-front, as kubelet does on connect.
     pub fn encode_initial(&mut self, ws: &mut WsCodec, dst: &mut BytesMut) {
-        for channel in 0..self.prefixed.len() {
-            if !self.prefixed[channel] {
-                self.prefixed[channel] = true;
-                let port = self.ports[channel / 2].to_le_bytes();
-                ws.encode_frame(opcode::BINARY, &[&[channel as u8], &port], dst);
+        for (channel, prefixed) in self.prefixed.iter_mut().enumerate() {
+            if !*prefixed {
+                if let Some(&port_num) = self.ports.get(channel / 2) {
+                    *prefixed = true;
+                    let port = port_num.to_le_bytes();
+                    ws.encode_frame(opcode::BINARY, &[&[channel as u8], &port], dst);
+                }
             }
         }
     }
@@ -480,13 +482,16 @@ impl PortForwardCodec {
         ws: &mut WsCodec,
         dst: &mut BytesMut,
     ) -> Result<()> {
-        if channel >= self.prefixed.len() {
+        let Some(prefixed) = self.prefixed.get_mut(channel) else {
             return Err(Error::InvalidChannel(channel.min(255) as u8));
-        }
+        };
         let id = [channel as u8];
-        if self.role == Role::Server && !self.prefixed[channel] {
-            self.prefixed[channel] = true;
-            let port = self.ports[channel / 2].to_le_bytes();
+        if self.role == Role::Server && !*prefixed {
+            let Some(&port_num) = self.ports.get(channel / 2) else {
+                return Err(Error::InvalidChannel(channel.min(255) as u8));
+            };
+            *prefixed = true;
+            let port = port_num.to_le_bytes();
             ws.encode_frame(opcode::BINARY, &[&id, &port, data], dst);
         } else {
             ws.encode_frame(opcode::BINARY, &[&id, data], dst);
@@ -501,23 +506,23 @@ impl PortForwardCodec {
         };
         payload.advance(1);
         let channel = usize::from(id);
-        if channel >= self.prefixed.len() {
+        let Some(prefixed) = self.prefixed.get_mut(channel) else {
             return Err(Error::InvalidChannel(id));
-        }
-        if self.role == Role::Client && !self.prefixed[channel] {
-            if payload.len() < 2 {
+        };
+        if self.role == Role::Client && !*prefixed {
+            let Some(&[b0, b1]) = payload.first_chunk::<2>() else {
                 return Err(Error::Protocol(
                     "port-forward channel opened without a port prefix",
                 ));
-            }
-            let port = u16::from_le_bytes([payload[0], payload[1]]);
-            if port != self.ports[channel / 2] {
+            };
+            let port = u16::from_le_bytes([b0, b1]);
+            if self.ports.get(channel / 2) != Some(&port) {
                 return Err(Error::Protocol(
                     "port-forward prefix names an unexpected port",
                 ));
             }
             payload.advance(2);
-            self.prefixed[channel] = true;
+            *prefixed = true;
         }
         if self.role == Role::Server && channel % 2 == 1 {
             // Error channels are server → client only.

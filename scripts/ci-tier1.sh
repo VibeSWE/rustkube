@@ -2,13 +2,14 @@
 # RustKube Tier-1 PR Fast Gate (Track 10 §3 — target budget < 90s).
 #
 # Runs:
-#   1. 4-tier DAG & ADR-020 dependency guardrails (`cargo xtask dep-lint`)
-#   2. Conformance ratchet ledger check (`cargo xtask ledger-check`)
-#   3. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   4. Strict workspace clippy (`cargo clippy --workspace --all-targets -- -D warnings`)
-#   5. Workspace unit, property, and guardrail integration tests (`cargo test --workspace`)
-#   6. Optional rustfmt check (`CI_CHECK_FMT=1`) and binary size budget check
-#      (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+#   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
+#   2. 4-tier DAG & ADR-020 dependency guardrails (`cargo --locked xtask dep-lint`)
+#   3. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
+#   4. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
+#   5. Strict workspace clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`)
+#   6. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace`)
+#   7. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
+#   8. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -38,24 +39,30 @@ if [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
     run_step "rustfmt check" cargo fmt --all -- --check
 fi
 
-run_step "dep-lint (4-tier DAG + ADR-020)" cargo xtask dep-lint
+run_step "dep-lint (4-tier DAG + ADR-020)" cargo --locked xtask dep-lint
 
-ledger_args=(xtask ledger-check --ledger conformance/ledger.toml)
+ledger_args=(--locked xtask ledger-check --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ledger_args+=(--base-ref "$CI_BASE_REF")
 fi
 run_step "conformance ratchet ledger-check" cargo "${ledger_args[@]}"
 
 if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
-    ratchet_args=(xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
+    ratchet_args=(--locked xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
     if [[ "${CI_CONFORMANCE_SCOPED:-0}" == "1" ]]; then
         ratchet_args+=(--scoped)
     fi
     run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
 fi
 
-run_step "clippy (--all-targets -D warnings)" cargo clippy --workspace --all-targets -- -D warnings
-run_step "workspace tests" cargo test --workspace
+run_step "clippy (--locked --all-targets -D warnings)" cargo clippy --locked --workspace --all-targets -- -D warnings
+run_step "workspace tests (--locked)" cargo test --locked --workspace
+
+py_cache_dir=$(mktemp -d)
+trap 'rm -rf "$py_cache_dir"' EXIT
+run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
+run_step "record-golden.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile scripts/record-golden.py
+run_step "record-golden.sh syntax check" bash -n scripts/record-golden.sh
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
 # binaries are built or CI_CHECK_BINARY_SIZE=1 is passed.

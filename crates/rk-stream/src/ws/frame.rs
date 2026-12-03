@@ -50,7 +50,7 @@ pub fn floor_char_boundary(bytes: &[u8], max: usize) -> usize {
     }
     let mut i = max;
     // A continuation byte (0b10xx_xxxx) never starts a character.
-    while i > 0 && bytes[i] & 0xC0 == 0x80 {
+    while i > 0 && bytes.get(i).is_some_and(|&b| b & 0xC0 == 0x80) {
         i -= 1;
     }
     i
@@ -186,10 +186,12 @@ impl WsCodec {
             Message::Text(b) => self.encode_frame(opcode::TEXT, &[b], dst),
             Message::Binary(b) => self.encode_frame(opcode::BINARY, &[b], dst),
             Message::Ping(b) => {
-                self.encode_frame(opcode::PING, &[&b[..b.len().min(MAX_CONTROL_PAYLOAD)]], dst)
+                let slice = b.get(..MAX_CONTROL_PAYLOAD).unwrap_or(b);
+                self.encode_frame(opcode::PING, &[slice], dst);
             }
             Message::Pong(b) => {
-                self.encode_frame(opcode::PONG, &[&b[..b.len().min(MAX_CONTROL_PAYLOAD)]], dst)
+                let slice = b.get(..MAX_CONTROL_PAYLOAD).unwrap_or(b);
+                self.encode_frame(opcode::PONG, &[slice], dst);
             }
             Message::Close(None) => self.encode_frame(opcode::CLOSE, &[], dst),
             Message::Close(Some((code, _))) if !is_valid_close_code(*code) => {
@@ -198,7 +200,8 @@ impl WsCodec {
             Message::Close(Some((code, reason))) => {
                 // Truncate on a character boundary: a cut UTF-8 sequence would make the
                 // peer fail the connection (§5.5.1, §8.1).
-                let mut reason = &reason[..floor_char_boundary(reason, MAX_CONTROL_PAYLOAD - 2)];
+                let boundary = floor_char_boundary(reason, MAX_CONTROL_PAYLOAD - 2);
+                let mut reason = reason.get(..boundary).unwrap_or(reason);
                 if core::str::from_utf8(reason).is_err() {
                     reason = &[];
                 }
@@ -230,7 +233,9 @@ impl WsCodec {
             for part in parts {
                 let start = dst.len();
                 dst.put_slice(part);
-                apply_mask(&mut dst[start..], key, offset);
+                if let Some(slice) = dst.get_mut(start..) {
+                    apply_mask(slice, key, offset);
+                }
                 offset += part.len();
             }
         } else {
@@ -247,12 +252,11 @@ impl WsCodec {
             fill_random(&mut self.mask_pool);
             self.mask_pos = 0;
         }
-        let key = [
-            self.mask_pool[self.mask_pos],
-            self.mask_pool[self.mask_pos + 1],
-            self.mask_pool[self.mask_pos + 2],
-            self.mask_pool[self.mask_pos + 3],
-        ];
+        let key = self
+            .mask_pool
+            .get(self.mask_pos..self.mask_pos + 4)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .unwrap_or([0; 4]);
         self.mask_pos += 4;
         key
     }
@@ -306,11 +310,14 @@ fn parse_header(src: &[u8]) -> Result<Option<FrameHeader>> {
     let masked = b1 & 0x80 != 0;
     let mut header_len = 2 + ext;
     let mask = if masked {
-        let Some(key) = src.get(header_len..header_len + 4) else {
+        let Some(&key) = src
+            .get(header_len..header_len + 4)
+            .and_then(|s| s.first_chunk::<4>())
+        else {
             return Ok(None);
         };
         header_len += 4;
-        Some([key[0], key[1], key[2], key[3]])
+        Some(key)
     } else {
         None
     };
@@ -353,7 +360,8 @@ fn decode_close(mut payload: Bytes) -> Result<Message> {
 /// XOR `buf` with the 4-byte masking `key`, where `buf[0]` is payload byte `offset`.
 /// Works a `u64` at a time (safe SWAR; no `unsafe`).
 pub(crate) fn apply_mask(buf: &mut [u8], key: [u8; 4], offset: usize) {
-    let k: [u8; 4] = core::array::from_fn(|i| key[(offset + i) & 3]);
+    let mut k = key;
+    k.rotate_left(offset & 3);
     let wide = u64::from_ne_bytes([k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3]]);
     let mut chunks = buf.chunks_exact_mut(8);
     for chunk in &mut chunks {
@@ -361,8 +369,8 @@ pub(crate) fn apply_mask(buf: &mut [u8], key: [u8; 4], offset: usize) {
         word.copy_from_slice(chunk);
         chunk.copy_from_slice(&(u64::from_ne_bytes(word) ^ wide).to_ne_bytes());
     }
-    for (i, byte) in chunks.into_remainder().iter_mut().enumerate() {
-        *byte ^= k[i & 3];
+    for (&mask_byte, byte) in k.iter().cycle().zip(chunks.into_remainder()) {
+        *byte ^= mask_byte;
     }
 }
 
@@ -388,7 +396,9 @@ pub(crate) fn fill_random(buf: &mut [u8]) {
         let mut hasher = state.build_hasher();
         hasher.write_usize(i);
         let word = hasher.finish().to_le_bytes();
-        chunk.copy_from_slice(&word[..chunk.len()]);
+        for (dst, src) in chunk.iter_mut().zip(word) {
+            *dst = src;
+        }
     }
 }
 

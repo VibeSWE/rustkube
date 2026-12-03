@@ -10,7 +10,7 @@
 //! The oracle commit log ([`DstMvcc::audit_log`]) is reconstructed independently from
 //! acknowledged-or-ambiguous `TxnOutcome`s, never from the store's watch machinery.
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,8 +32,8 @@ struct Ctl {
 
 /// `MvccCacher` + simulator latency/fault injection. Clones share state.
 #[derive(Clone, Debug)]
-pub struct DstMvcc {
-    pub store: MvccCacher,
+pub(crate) struct DstMvcc {
+    pub(crate) store: MvccCacher,
     ctl: Arc<Mutex<Ctl>>,
 }
 
@@ -42,7 +42,7 @@ fn show(key: &[u8]) -> String {
 }
 
 impl DstMvcc {
-    pub fn new(store: MvccCacher, rng: DstRng, trace: Trace, faults: FaultPlan) -> Self {
+    pub(crate) fn new(store: MvccCacher, rng: DstRng, trace: Trace, faults: FaultPlan) -> Self {
         DstMvcc {
             store,
             ctl: Arc::new(Mutex::new(Ctl {
@@ -56,14 +56,16 @@ impl DstMvcc {
     }
 
     fn lock(&self) -> MutexGuard<'_, Ctl> {
-        self.ctl.lock().unwrap_or_else(|p| p.into_inner())
+        self.ctl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub fn set_faults(&self, plan: FaultPlan) {
+    pub(crate) fn set_faults(&self, plan: FaultPlan) {
         self.lock().faults = plan;
     }
 
-    pub fn set_max_latency(&self, ticks: u32) {
+    pub(crate) fn set_max_latency(&self, ticks: u32) {
         self.lock().max_latency = ticks;
     }
 
@@ -93,7 +95,7 @@ impl DstMvcc {
     }
 
     /// Live key/value snapshot straight from `MvccCacher` (head `LIST` of everything).
-    pub fn snapshot_live(&self) -> BTreeMap<Bytes, KvEntry> {
+    pub(crate) fn snapshot_live(&self) -> BTreeMap<Bytes, KvEntry> {
         let page = self
             .store
             .list_page_counted(b"", None, 0, None)
@@ -106,7 +108,7 @@ impl DstMvcc {
     }
 
     /// Every committed event, rebuilt from transaction outcomes (independent oracle).
-    pub fn audit_log(&self) -> Vec<WatchEvent> {
+    pub(crate) fn audit_log(&self) -> Vec<WatchEvent> {
         let mut log = self.lock().audit.clone();
         log.sort_by_key(WatchEvent::rev);
         log

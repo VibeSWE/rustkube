@@ -2,6 +2,7 @@
 //! float formatting edge cases, and upstream Kubernetes v1.37 parity verification.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::panic, clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

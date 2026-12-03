@@ -54,7 +54,13 @@ impl Delta {
                 prev: KvEntry::clone(prev),
                 rev: Revision(self.rev),
             },
-            (None, None) => unreachable!("a delta always has prev or cur"),
+            (None, None) => {
+                debug_assert!(false, "a delta always has prev or cur");
+                WatchEvent::Bookmark {
+                    rev: Revision(self.rev),
+                    initial_events_end: false,
+                }
+            }
         }
     }
 

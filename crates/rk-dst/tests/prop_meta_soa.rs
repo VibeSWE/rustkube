@@ -12,27 +12,51 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use rk_meta_soa::{
-    HotMetaRow, HotMetaTable, LabelSelector, ObjectMeta, Op, Requirement, SymbolTable, bloom_may_match, label_bloom,
+    HotMetaRow, HotMetaTable, LabelSelector, ObjectMeta, Op, Requirement, SymbolTable,
+    bloom_may_match, label_bloom,
 };
 
-const KEYS: &[&str] = &["app", "tier", "env", "team", "release", "app.kubernetes.io/name"];
+const KEYS: &[&str] = &[
+    "app",
+    "tier",
+    "env",
+    "team",
+    "release",
+    "app.kubernetes.io/name",
+];
 const VALUES: &[&str] = &["", "a", "b", "web", "db", "prod", "v1.2"];
 const NAMESPACES: &[&str] = &["default", "kube-system", "monitoring"];
 
 fn labels() -> impl Strategy<Value = BTreeMap<String, String>> {
-    prop::collection::btree_map(prop::sample::select(KEYS).prop_map(str::to_owned), prop::sample::select(VALUES).prop_map(str::to_owned), 0..6)
+    prop::collection::btree_map(
+        prop::sample::select(KEYS).prop_map(str::to_owned),
+        prop::sample::select(VALUES).prop_map(str::to_owned),
+        0..6,
+    )
 }
 
 fn requirement() -> impl Strategy<Value = Requirement> {
-    let ops = prop::sample::select(vec![Op::Eq, Op::NotEq, Op::In, Op::NotIn, Op::Exists, Op::DoesNotExist]);
-    (prop::sample::select(KEYS), ops, prop::collection::vec(prop::sample::select(VALUES), 1..4)).prop_map(|(k, op, vals)| {
-        let vals: Vec<&str> = match op {
-            Op::Eq | Op::NotEq => vec![vals[0]],
-            Op::In | Op::NotIn => vals,
-            Op::Exists | Op::DoesNotExist => vec![],
-        };
-        Requirement::new(k, op, vals)
-    })
+    let ops = prop::sample::select(vec![
+        Op::Eq,
+        Op::NotEq,
+        Op::In,
+        Op::NotIn,
+        Op::Exists,
+        Op::DoesNotExist,
+    ]);
+    (
+        prop::sample::select(KEYS),
+        ops,
+        prop::collection::vec(prop::sample::select(VALUES), 1..4),
+    )
+        .prop_map(|(k, op, vals)| {
+            let vals: Vec<&str> = match op {
+                Op::Eq | Op::NotEq => vec![vals[0]],
+                Op::In | Op::NotIn => vals,
+                Op::Exists | Op::DoesNotExist => vec![],
+            };
+            Requirement::new(k, op, vals)
+        })
 }
 
 fn selector() -> impl Strategy<Value = LabelSelector> {
@@ -41,8 +65,18 @@ fn selector() -> impl Strategy<Value = LabelSelector> {
 
 #[derive(Clone, Debug)]
 enum TableOp {
-    Upsert { gvk: u16, ns: usize, name: usize, labels: BTreeMap<String, String>, rev: u64 },
-    Remove { gvk: u16, ns: usize, name: usize },
+    Upsert {
+        gvk: u16,
+        ns: usize,
+        name: usize,
+        labels: BTreeMap<String, String>,
+        rev: u64,
+    },
+    Remove {
+        gvk: u16,
+        ns: usize,
+        name: usize,
+    },
 }
 
 fn table_op() -> impl Strategy<Value = TableOp> {
@@ -60,7 +94,10 @@ fn hot_meta_row_is_one_cache_line() {
     assert_eq!(core::mem::size_of::<HotMetaRow>(), 64);
     assert_eq!(core::mem::align_of::<HotMetaRow>(), 64);
     let rows = [HotMetaRow::default(), HotMetaRow::default()];
-    let (a, b) = (&rows[0] as *const HotMetaRow as usize, &rows[1] as *const HotMetaRow as usize);
+    let (a, b) = (
+        &rows[0] as *const HotMetaRow as usize,
+        &rows[1] as *const HotMetaRow as usize,
+    );
     assert_eq!(b - a, 64, "rows pack back-to-back on cache-line boundaries");
     assert_eq!(a % 64, 0);
 }
@@ -225,16 +262,29 @@ fn selector_validation_enforces_k8s_label_rules_and_deleted_exclusion() {
     // FLAG_DELETED rows must never appear in select() or select_exhaustive().
     let mut syms = SymbolTable::new();
     let mut table = HotMetaTable::new();
-    table.upsert(&mut syms, &ObjectMeta { gvk: 1, namespace: "default", name: "alive", labels: &[("app", "web")], mod_rev: 1, ..Default::default() });
-    table.upsert(&mut syms, &ObjectMeta {
-        gvk: 1,
-        namespace: "default",
-        name: "dead",
-        labels: &[("app", "web")],
-        flags: rk_meta_soa::FLAG_DELETED,
-        mod_rev: 2,
-        ..Default::default()
-    });
+    table.upsert(
+        &mut syms,
+        &ObjectMeta {
+            gvk: 1,
+            namespace: "default",
+            name: "alive",
+            labels: &[("app", "web")],
+            mod_rev: 1,
+            ..Default::default()
+        },
+    );
+    table.upsert(
+        &mut syms,
+        &ObjectMeta {
+            gvk: 1,
+            namespace: "default",
+            name: "dead",
+            labels: &[("app", "web")],
+            flags: rk_meta_soa::FLAG_DELETED,
+            mod_rev: 2,
+            ..Default::default()
+        },
+    );
     let sel = LabelSelector::parse("app=web").unwrap();
     let (hits, _) = table.select(&syms, Some(1), Some("default"), &sel);
     let exh = table.select_exhaustive(&syms, Some(1), Some("default"), &sel);

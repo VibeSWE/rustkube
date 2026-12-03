@@ -442,19 +442,13 @@ struct Guard<'a>(Option<MutexGuard<'a, Inner>>);
 impl Deref for Guard<'_> {
     type Target = Inner;
     fn deref(&self) -> &Inner {
-        match &self.0 {
-            Some(guard) => guard,
-            None => unreachable!("guard is only emptied in Drop"),
-        }
+        self.0.as_ref().expect("guard is only emptied in Drop")
     }
 }
 
 impl DerefMut for Guard<'_> {
     fn deref_mut(&mut self) -> &mut Inner {
-        match &mut self.0 {
-            Some(guard) => guard,
-            None => unreachable!("guard is only emptied in Drop"),
-        }
+        self.0.as_mut().expect("guard is only emptied in Drop")
     }
 }
 
@@ -900,7 +894,7 @@ impl SpdyStream {
     pub async fn send(&self, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
             let n = poll_fn(|cx| self.poll_send(cx, data)).await?;
-            data = &data[n..];
+            data = data.get(n..).unwrap_or_default();
         }
         Ok(())
     }
@@ -947,7 +941,8 @@ impl SpdyStream {
                 n = n.min(window as usize);
             }
             ensure_replied(inner, &mut slot, self.id);
-            frame::encode_data(&mut inner.out, self.id, 0, &data[..n]);
+            let chunk = data.get(..n).unwrap_or(data);
+            frame::encode_data(&mut inner.out, self.id, 0, chunk);
             slot.send_window -= n as i64;
             inner.session_send_window -= n as i64;
             inner.wake_writer();
@@ -1266,77 +1261,14 @@ fn handle_frame(
             flags,
             stream_id,
             data,
-        } => {
-            let mut guard = shared.lock();
-            let inner = &mut *guard;
-            let len = data.len();
-            let strict = inner.cfg.strict_recv_window;
-            let window = inner.cfg.initial_window_size as usize;
-            inner.session_recv_outstanding += len as u64;
-            if strict && inner.session_recv_outstanding > u64::from(inner.cfg.session_window_size) {
-                return Err(Error::Protocol("peer overran the session receive window"));
-            }
-            let Some(slot) = inner.streams.get_mut(&stream_id) else {
-                let never_opened = if inner.is_peer_id(stream_id) {
-                    stream_id > inner.last_peer_stream_id
-                } else {
-                    stream_id >= inner.next_stream_id
-                };
-                if never_opened {
-                    inner.send_rst(stream_id, rst::INVALID_STREAM);
-                }
-                inner.credit_session(len);
-                return Ok(None);
-            };
-            if slot.reset.is_some() || slot.recv_fin {
-                inner.credit_session(len);
-                return Ok(None);
-            }
-            // SPDY/3.1 §2.6.8: what the peer may have in flight is our window minus the
-            // bytes it sent that we have not granted back yet — buffered *and* consumed
-            // but still unacknowledged. No exemption for an empty buffer.
-            if strict && slot.recv_bytes + slot.recv_unacked as usize + len > window {
-                inner.reset_stream(stream_id, rst::FLOW_CONTROL_ERROR);
-                inner.credit_session(len);
-                return Ok(None);
-            }
-            let mut pending = PendingData {
-                stream_id,
-                data,
-                fin: flags & FLAG_FIN != 0,
-            };
-            if try_buffer(inner, &mut pending) {
-                Ok(None)
-            } else {
-                Ok(Some(pending))
-            }
-        }
+        } => handle_data_frame(shared, flags, stream_id, data),
         Frame::SynStream {
             flags,
             stream_id,
             header_block,
             ..
         } => {
-            // Always inflate: the zlib context spans every header block on the connection.
-            let headers = decoder.decode(&header_block)?;
-            let mut guard = shared.lock();
-            let inner = &mut *guard;
-            if !inner.is_peer_id(stream_id) || stream_id <= inner.last_peer_stream_id {
-                inner.send_rst(stream_id, rst::PROTOCOL_ERROR);
-                return Ok(None);
-            }
-            inner.last_peer_stream_id = stream_id;
-            if inner.goaway_sent || inner.streams.len() >= inner.cfg.max_concurrent_streams {
-                inner.send_rst(stream_id, rst::REFUSED_STREAM);
-                return Ok(None);
-            }
-            let mut slot = Slot::new(Reply::Pending, inner.peer_initial_window);
-            slot.syn_headers = Some(headers);
-            slot.recv_fin = flags & FLAG_FIN != 0;
-            slot.local_fin = flags & FLAG_UNIDIRECTIONAL != 0;
-            inner.streams.insert(stream_id, slot);
-            inner.accept_queue.push_back(stream_id);
-            inner.wakes.extend(inner.accept_waker.take());
+            handle_syn_stream(shared, flags, stream_id, &header_block, decoder)?;
             Ok(None)
         }
         Frame::SynReply {
@@ -1344,20 +1276,7 @@ fn handle_frame(
             stream_id,
             header_block,
         } => {
-            let headers = decoder.decode(&header_block)?;
-            let mut guard = shared.lock();
-            let inner = &mut *guard;
-            let Some(slot) = inner.streams.get_mut(&stream_id) else {
-                return Ok(None);
-            };
-            if let Reply::Awaiting(waker) = &mut slot.reply {
-                inner.wakes.extend(waker.take());
-                slot.reply = Reply::Received(headers);
-                if flags & FLAG_FIN != 0 {
-                    slot.recv_fin = true;
-                    slot.wake_all(&mut inner.wakes);
-                }
-            }
+            handle_syn_reply(shared, flags, stream_id, &header_block, decoder)?;
             Ok(None)
         }
         Frame::Headers {
@@ -1365,31 +1284,7 @@ fn handle_frame(
             stream_id,
             header_block,
         } => {
-            // Inflate before any cap check so the connection's zlib context stays in sync.
-            let headers = decoder.decode(&header_block)?;
-            let mut guard = shared.lock();
-            let inner = &mut *guard;
-            let Some(slot) = inner.streams.get_mut(&stream_id) else {
-                return Ok(None);
-            };
-            if slot.reset.is_some() {
-                return Ok(None);
-            }
-            slot.extra_header_frames = slot.extra_header_frames.saturating_add(1);
-            slot.extra_headers_bytes = slot
-                .extra_headers_bytes
-                .saturating_add(headers.encoded_len());
-            let merged = slot.extra_header_frames <= MAX_TRAILING_HEADER_FRAMES
-                && slot.extra_headers_bytes <= MAX_TRAILING_HEADER_BYTES
-                && slot.extra_headers.merge(headers).is_ok();
-            if !merged {
-                inner.reset_stream(stream_id, rst::FRAME_TOO_LARGE);
-                return Ok(None);
-            }
-            if flags & FLAG_FIN != 0 {
-                slot.recv_fin = true;
-                slot.wake_all(&mut inner.wakes);
-            }
+            handle_headers_frame(shared, flags, stream_id, &header_block, decoder)?;
             Ok(None)
         }
         Frame::RstStream { stream_id, status } => {
@@ -1402,98 +1297,255 @@ fn handle_frame(
             Ok(None)
         }
         Frame::Settings { entries, .. } => {
-            let mut guard = shared.lock();
-            let inner = &mut *guard;
-            inner.peer_flow_control = true;
-            for entry in entries {
-                if entry.id != frame::SETTINGS_INITIAL_WINDOW_SIZE {
-                    continue;
-                }
-                let value = i64::from(entry.value).min(MAX_WINDOW);
-                let delta = value - inner.peer_initial_window;
-                inner.peer_initial_window = value;
-                let mut overflowed = Vec::new();
-                for (&id, slot) in inner.streams.iter_mut() {
-                    let next = slot.send_window + delta;
-                    if next > MAX_WINDOW {
-                        overflowed.push(id);
-                        continue;
-                    }
-                    slot.send_window = next;
-                    if delta > 0 {
-                        inner.wakes.extend(slot.send_waker.take());
-                    }
-                }
-                for id in overflowed {
-                    inner.reset_stream(id, rst::FLOW_CONTROL_ERROR);
-                }
-            }
+            handle_settings(shared, entries);
             Ok(None)
         }
         Frame::WindowUpdate { stream_id, delta } => {
-            let mut guard = shared.lock();
-            let inner = &mut *guard;
-            inner.peer_flow_control = true;
-            let delta = i64::from(delta);
-            if stream_id == 0 {
-                let next = inner.session_send_window + delta;
-                if next > MAX_WINDOW {
-                    return Err(Error::Protocol("session send window overflow"));
-                }
-                inner.session_send_window = next;
-                for slot in inner.streams.values_mut() {
-                    inner.wakes.extend(slot.send_waker.take());
-                }
-            } else if let Some(slot) = inner.streams.get_mut(&stream_id) {
-                if slot.reset.is_some() {
-                    return Ok(None);
-                }
-                let next = slot.send_window + delta;
-                if next > MAX_WINDOW {
-                    inner.reset_stream(stream_id, rst::FLOW_CONTROL_ERROR);
-                } else {
-                    slot.send_window = next;
-                    inner.wakes.extend(slot.send_waker.take());
-                }
-            }
+            handle_window_update(shared, stream_id, delta)?;
             Ok(None)
         }
         Frame::Ping { id } => {
-            let mut guard = shared.lock();
-            let inner = &mut *guard;
-            if id & 1 == inner.role.parity() {
-                if let Some(ping) = inner.pings.get_mut(&id) {
-                    if let Ping::Waiting(waker) = ping {
-                        inner.wakes.extend(waker.take());
-                    }
-                    *ping = Ping::Answered;
-                }
-            } else if inner.can_emit() {
-                frame::encode_ping(&mut inner.out, id);
-                inner.wake_writer();
-            }
+            handle_ping(shared, id);
             Ok(None)
         }
         Frame::GoAway {
             last_good_stream_id,
             ..
         } => {
-            let mut guard = shared.lock();
-            let inner = &mut *guard;
-            inner.goaway_received = true;
-            // Streams we opened above `last_good_stream_id` were never processed by the
-            // peer and never will be: fail them now (pending `open_stream` calls resolve
-            // with `GoneAway`). Streams at or below it keep draining normally.
-            let parity = inner.role.parity();
-            for (&id, slot) in inner.streams.iter_mut() {
-                if id & 1 == parity && id > last_good_stream_id && slot.reset.is_none() {
-                    slot.refused_by_goaway = true;
-                    slot.reset = Some(rst::REFUSED_STREAM);
-                    slot.wake_all(&mut inner.wakes);
-                }
-            }
+            handle_goaway(shared, last_good_stream_id);
             Ok(None)
         }
         Frame::Unknown { .. } => Ok(None),
+    }
+}
+
+fn handle_data_frame(
+    shared: &Shared,
+    flags: u8,
+    stream_id: u32,
+    data: Bytes,
+) -> Result<Option<PendingData>> {
+    let mut guard = shared.lock();
+    let inner = &mut *guard;
+    let len = data.len();
+    let strict = inner.cfg.strict_recv_window;
+    let window = inner.cfg.initial_window_size as usize;
+    inner.session_recv_outstanding += len as u64;
+    if strict && inner.session_recv_outstanding > u64::from(inner.cfg.session_window_size) {
+        return Err(Error::Protocol("peer overran the session receive window"));
+    }
+    let Some(slot) = inner.streams.get_mut(&stream_id) else {
+        let never_opened = if inner.is_peer_id(stream_id) {
+            stream_id > inner.last_peer_stream_id
+        } else {
+            stream_id >= inner.next_stream_id
+        };
+        if never_opened {
+            inner.send_rst(stream_id, rst::INVALID_STREAM);
+        }
+        inner.credit_session(len);
+        return Ok(None);
+    };
+    if slot.reset.is_some() || slot.recv_fin {
+        inner.credit_session(len);
+        return Ok(None);
+    }
+    // SPDY/3.1 §2.6.8: what the peer may have in flight is our window minus the
+    // bytes it sent that we have not granted back yet — buffered *and* consumed
+    // but still unacknowledged. No exemption for an empty buffer.
+    if strict && slot.recv_bytes + slot.recv_unacked as usize + len > window {
+        inner.reset_stream(stream_id, rst::FLOW_CONTROL_ERROR);
+        inner.credit_session(len);
+        return Ok(None);
+    }
+    let mut pending = PendingData {
+        stream_id,
+        data,
+        fin: flags & FLAG_FIN != 0,
+    };
+    if try_buffer(inner, &mut pending) {
+        Ok(None)
+    } else {
+        Ok(Some(pending))
+    }
+}
+
+fn handle_syn_stream(
+    shared: &Shared,
+    flags: u8,
+    stream_id: u32,
+    header_block: &[u8],
+    decoder: &mut HeaderDecoder,
+) -> Result<()> {
+    // Always inflate: the zlib context spans every header block on the connection.
+    let headers = decoder.decode(header_block)?;
+    let mut guard = shared.lock();
+    let inner = &mut *guard;
+    if !inner.is_peer_id(stream_id) || stream_id <= inner.last_peer_stream_id {
+        inner.send_rst(stream_id, rst::PROTOCOL_ERROR);
+        return Ok(());
+    }
+    inner.last_peer_stream_id = stream_id;
+    if inner.goaway_sent || inner.streams.len() >= inner.cfg.max_concurrent_streams {
+        inner.send_rst(stream_id, rst::REFUSED_STREAM);
+        return Ok(());
+    }
+    let mut slot = Slot::new(Reply::Pending, inner.peer_initial_window);
+    slot.syn_headers = Some(headers);
+    slot.recv_fin = flags & FLAG_FIN != 0;
+    slot.local_fin = flags & FLAG_UNIDIRECTIONAL != 0;
+    inner.streams.insert(stream_id, slot);
+    inner.accept_queue.push_back(stream_id);
+    inner.wakes.extend(inner.accept_waker.take());
+    Ok(())
+}
+
+fn handle_syn_reply(
+    shared: &Shared,
+    flags: u8,
+    stream_id: u32,
+    header_block: &[u8],
+    decoder: &mut HeaderDecoder,
+) -> Result<()> {
+    let headers = decoder.decode(header_block)?;
+    let mut guard = shared.lock();
+    let inner = &mut *guard;
+    let Some(slot) = inner.streams.get_mut(&stream_id) else {
+        return Ok(());
+    };
+    if let Reply::Awaiting(waker) = &mut slot.reply {
+        inner.wakes.extend(waker.take());
+        slot.reply = Reply::Received(headers);
+        if flags & FLAG_FIN != 0 {
+            slot.recv_fin = true;
+            slot.wake_all(&mut inner.wakes);
+        }
+    }
+    Ok(())
+}
+
+fn handle_headers_frame(
+    shared: &Shared,
+    flags: u8,
+    stream_id: u32,
+    header_block: &[u8],
+    decoder: &mut HeaderDecoder,
+) -> Result<()> {
+    // Inflate before any cap check so the connection's zlib context stays in sync.
+    let headers = decoder.decode(header_block)?;
+    let mut guard = shared.lock();
+    let inner = &mut *guard;
+    let Some(slot) = inner.streams.get_mut(&stream_id) else {
+        return Ok(());
+    };
+    if slot.reset.is_some() {
+        return Ok(());
+    }
+    slot.extra_header_frames = slot.extra_header_frames.saturating_add(1);
+    slot.extra_headers_bytes = slot
+        .extra_headers_bytes
+        .saturating_add(headers.encoded_len());
+    let merged = slot.extra_header_frames <= MAX_TRAILING_HEADER_FRAMES
+        && slot.extra_headers_bytes <= MAX_TRAILING_HEADER_BYTES
+        && slot.extra_headers.merge(headers).is_ok();
+    if !merged {
+        inner.reset_stream(stream_id, rst::FRAME_TOO_LARGE);
+        return Ok(());
+    }
+    if flags & FLAG_FIN != 0 {
+        slot.recv_fin = true;
+        slot.wake_all(&mut inner.wakes);
+    }
+    Ok(())
+}
+
+fn handle_settings(shared: &Shared, entries: Vec<frame::Setting>) {
+    let mut guard = shared.lock();
+    let inner = &mut *guard;
+    inner.peer_flow_control = true;
+    for entry in entries {
+        if entry.id != frame::SETTINGS_INITIAL_WINDOW_SIZE {
+            continue;
+        }
+        let value = i64::from(entry.value).min(MAX_WINDOW);
+        let delta = value - inner.peer_initial_window;
+        inner.peer_initial_window = value;
+        let mut overflowed = Vec::new();
+        for (&id, slot) in &mut inner.streams {
+            let next = slot.send_window + delta;
+            if next > MAX_WINDOW {
+                overflowed.push(id);
+                continue;
+            }
+            slot.send_window = next;
+            if delta > 0 {
+                inner.wakes.extend(slot.send_waker.take());
+            }
+        }
+        for id in overflowed {
+            inner.reset_stream(id, rst::FLOW_CONTROL_ERROR);
+        }
+    }
+}
+
+fn handle_window_update(shared: &Shared, stream_id: u32, delta: u32) -> Result<()> {
+    let mut guard = shared.lock();
+    let inner = &mut *guard;
+    inner.peer_flow_control = true;
+    let delta = i64::from(delta);
+    if stream_id == 0 {
+        let next = inner.session_send_window + delta;
+        if next > MAX_WINDOW {
+            return Err(Error::Protocol("session send window overflow"));
+        }
+        inner.session_send_window = next;
+        for slot in inner.streams.values_mut() {
+            inner.wakes.extend(slot.send_waker.take());
+        }
+    } else if let Some(slot) = inner.streams.get_mut(&stream_id) {
+        if slot.reset.is_some() {
+            return Ok(());
+        }
+        let next = slot.send_window + delta;
+        if next > MAX_WINDOW {
+            inner.reset_stream(stream_id, rst::FLOW_CONTROL_ERROR);
+        } else {
+            slot.send_window = next;
+            inner.wakes.extend(slot.send_waker.take());
+        }
+    }
+    Ok(())
+}
+
+fn handle_ping(shared: &Shared, id: u32) {
+    let mut guard = shared.lock();
+    let inner = &mut *guard;
+    if id & 1 == inner.role.parity() {
+        if let Some(ping) = inner.pings.get_mut(&id) {
+            if let Ping::Waiting(waker) = ping {
+                inner.wakes.extend(waker.take());
+            }
+            *ping = Ping::Answered;
+        }
+    } else if inner.can_emit() {
+        frame::encode_ping(&mut inner.out, id);
+        inner.wake_writer();
+    }
+}
+
+fn handle_goaway(shared: &Shared, last_good_stream_id: u32) {
+    let mut guard = shared.lock();
+    let inner = &mut *guard;
+    inner.goaway_received = true;
+    // Streams we opened above `last_good_stream_id` were never processed by the
+    // peer and never will be: fail them now (pending `open_stream` calls resolve
+    // with `GoneAway`). Streams at or below it keep draining normally.
+    let parity = inner.role.parity();
+    for (&id, slot) in &mut inner.streams {
+        if id & 1 == parity && id > last_good_stream_id && slot.reset.is_none() {
+            slot.refused_by_goaway = true;
+            slot.reset = Some(rst::REFUSED_STREAM);
+            slot.wake_all(&mut inner.wakes);
+        }
     }
 }

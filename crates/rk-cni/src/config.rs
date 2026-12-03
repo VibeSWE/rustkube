@@ -89,6 +89,90 @@ pub struct NetworkConfigList {
     pub source_path: Option<PathBuf>,
 }
 
+fn parse_config_versions(obj: &Map<String, Value>) -> Result<(String, Vec<String>), CniError> {
+    let explicit_version = obj
+        .get("cniVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut cni_versions = Vec::new();
+    if let Some(vers_val) = obj.get("cniVersions") {
+        let arr = vers_val.as_array().ok_or_else(|| {
+            CniError::invalid_config("CNI config 'cniVersions' must be an array of strings")
+        })?;
+        for item in arr {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CniError::invalid_config(
+                        "CNI config 'cniVersions' entries must be non-empty strings",
+                    )
+                })?;
+            let _: CniVersion = s.parse()?;
+            if !cni_versions.iter().any(|existing| existing == s) {
+                cni_versions.push(s.to_string());
+            }
+        }
+    }
+
+    // Evaluate the union of `cniVersion` and `cniVersions` per the CNI spec so
+    // backwards-compatible configs like `cniVersion: "0.4.0"` + `cniVersions: ["1.1.0"]`
+    // select the highest supported CNI 1.x version instead of being rejected.
+    let mut offered_versions = Vec::new();
+    if let Some(ver_str) = explicit_version {
+        let _: CniVersion = ver_str.parse()?;
+        offered_versions.push(ver_str);
+    }
+    for v in &cni_versions {
+        if !offered_versions.iter().any(|existing| existing == v) {
+            offered_versions.push(v.clone());
+        }
+    }
+
+    if offered_versions.is_empty() {
+        return Err(CniError::invalid_config(
+            "CNI config missing 'cniVersion' or 'cniVersions'",
+        ));
+    }
+
+    // When `cniVersions` was supplied alongside `cniVersion`, retain the full
+    // union in `cni_versions` so negotiation can still pick `cniVersion` if a
+    // plugin only supports it.
+    if !cni_versions.is_empty() {
+        for v in &offered_versions {
+            if !cni_versions.iter().any(|existing| existing == v) {
+                cni_versions.push(v.clone());
+            }
+        }
+    }
+
+    let mut best: Option<(CniVersion, String)> = None;
+    for v_str in &offered_versions {
+        let parsed: CniVersion = v_str.parse()?;
+        if parsed.is_cni_1x() {
+            let replace = match &best {
+                Some((cur, _)) => parsed > *cur,
+                None => true,
+            };
+            if replace {
+                best = Some((parsed, v_str.clone()));
+            }
+        }
+    }
+    let Some((_, cni_version)) = best else {
+        return Err(CniError::new(CniErrorKind::UnsupportedVersion {
+            required: "1.0.0 or 1.1.0".to_string(),
+            found: offered_versions.join(", "),
+        }));
+    };
+
+    Ok((cni_version, cni_versions))
+}
+
 impl NetworkConfigList {
     /// Parse a CNI `.conflist`, `.conf`, or `.json` string.
     ///
@@ -102,90 +186,7 @@ impl NetworkConfigList {
             .as_object()
             .ok_or_else(|| CniError::invalid_config("CNI config root must be a JSON object"))?;
 
-        let explicit_version = obj
-            .get("cniVersion")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let mut cni_versions = Vec::new();
-        if let Some(vers_val) = obj.get("cniVersions") {
-            let arr = vers_val.as_array().ok_or_else(|| {
-                CniError::invalid_config("CNI config 'cniVersions' must be an array of strings")
-            })?;
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CniError::invalid_config(
-                            "CNI config 'cniVersions' entries must be non-empty strings",
-                        )
-                    })?;
-                // Validate semver syntax.
-                let _: CniVersion = s.parse()?;
-                if !cni_versions.iter().any(|existing| existing == s) {
-                    cni_versions.push(s.to_string());
-                }
-            }
-        }
-
-        // Evaluate the union of `cniVersion` and `cniVersions` per the CNI spec so
-        // backwards-compatible configs like `cniVersion: "0.4.0"` + `cniVersions: ["1.1.0"]`
-        // select the highest supported CNI 1.x version instead of being rejected.
-        let mut offered_versions = Vec::new();
-        if let Some(ver_str) = explicit_version {
-            // Validate semver syntax.
-            let _: CniVersion = ver_str.parse()?;
-            offered_versions.push(ver_str);
-        }
-        for v in &cni_versions {
-            if !offered_versions.iter().any(|existing| existing == v) {
-                offered_versions.push(v.clone());
-            }
-        }
-
-        if offered_versions.is_empty() {
-            return Err(CniError::invalid_config(
-                "CNI config missing 'cniVersion' or 'cniVersions'",
-            ));
-        }
-
-        // When `cniVersions` was supplied alongside `cniVersion`, retain the full
-        // union in `cni_versions` so negotiation can still pick `cniVersion` if a
-        // plugin only supports it.
-        if !cni_versions.is_empty() {
-            for v in &offered_versions {
-                if !cni_versions.iter().any(|existing| existing == v) {
-                    cni_versions.push(v.clone());
-                }
-            }
-        }
-
-        let mut best: Option<(CniVersion, String)> = None;
-        for v_str in &offered_versions {
-            let parsed: CniVersion = v_str.parse()?;
-            if parsed.is_cni_1x() {
-                let replace = match &best {
-                    Some((cur, _)) => parsed > *cur,
-                    None => true,
-                };
-                if replace {
-                    best = Some((parsed, v_str.clone()));
-                }
-            }
-        }
-        let cni_version = match best {
-            Some((_, s)) => s,
-            None => {
-                return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-                    required: "1.0.0 or 1.1.0".to_string(),
-                    found: offered_versions.join(", "),
-                }));
-            }
-        };
+        let (cni_version, cni_versions) = parse_config_versions(obj)?;
 
         let name = obj
             .get("name")

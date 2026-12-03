@@ -344,6 +344,7 @@ fn manual_store(cfg: MvccConfig) -> (MvccCacher, Arc<Manual>) {
     )
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn is_410(r: Result<CountedPage, StoreError>) -> bool {
     matches!(r, Err(StoreError::Compacted { .. }))
 }
@@ -641,7 +642,7 @@ fn subscribe_catch_up_then_live_with_scoped_wakeups() {
     );
     match w.try_next().unwrap() {
         Some(WatchEvent::Modified { entry, prev }) => {
-            assert_eq!((entry.mod_rev, prev.mod_rev), (r3, r1))
+            assert_eq!((entry.mod_rev, prev.mod_rev), (r3, r1));
         }
         o => panic!("{o:?}"),
     }
@@ -666,7 +667,7 @@ fn subscribe_catch_up_then_live_with_scoped_wakeups() {
     assert_eq!(counter.0.load(Ordering::SeqCst), 1);
     match w.poll_event(&mut cx) {
         Poll::Ready(Ok(WatchEvent::Deleted { prev, rev })) => {
-            assert_eq!((prev.mod_rev, rev), (r3, rd))
+            assert_eq!((prev.mod_rev, rev), (r3, rd));
         }
         o => panic!("{o:?}"),
     }

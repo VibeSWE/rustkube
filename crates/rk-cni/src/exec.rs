@@ -19,11 +19,11 @@ use crate::error::{CniError, CniErrorKind, CniPluginError, ERR_IO_FAILURE};
 use crate::types::{CniCommand, VersionInfo};
 
 /// Default CNI plugin binary search directory.
-pub const DEFAULT_BIN_DIR: &str = "/opt/cni/bin";
+pub(crate) const DEFAULT_BIN_DIR: &str = "/opt/cni/bin";
 /// Default per-plugin invocation timeout (30 seconds).
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default cap on captured stdout/stderr bytes per plugin invocation (4 MiB).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Environment parameters passed to a CNI plugin subprocess.
 #[derive(Clone, Debug)]
@@ -158,7 +158,100 @@ impl PluginExecutor {
         stdin_bytes: &[u8],
     ) -> Result<ExecOutput, CniError> {
         validate_exec_env(env)?;
+        let mut cmd = self.build_plugin_command(bin_path, env)?;
 
+        // Start the execution deadline BEFORE spawning and writing stdin so a
+        // stalled plugin receiving a >64 KiB config payload can never hang.
+        let deadline = Instant::now() + self.timeout;
+        let mut child = cmd.spawn().map_err(|e| {
+            CniError::io(
+                format!(
+                    "spawn CNI plugin '{}' ({})",
+                    plugin_type,
+                    bin_path.display()
+                ),
+                e,
+            )
+        })?;
+        let child_pid = child.id();
+
+        let (stdout_rx, stderr_rx, stdin_rx) =
+            spawn_plugin_io(&mut child, stdin_bytes.to_vec(), self.max_output_bytes);
+
+        let (status, mut stdin_err) = self.wait_for_child(
+            &mut child,
+            child_pid,
+            plugin_type,
+            env.command,
+            deadline,
+            &stdout_rx,
+            &stderr_rx,
+            &stdin_rx,
+        )?;
+
+        if stdin_err.is_none() {
+            if let Ok(Err(e)) = stdin_rx.recv_timeout(Duration::from_millis(50)) {
+                stdin_err = Some(e);
+            }
+        }
+
+        // Bound pipe draining by the remaining execution deadline (plus a small grace
+        // for fast plugins finishing right near the wire) so leaked descendants
+        // holding stdout/stderr never block forever.
+        let stdout_wait = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
+        let Ok(stdout) = stdout_rx.recv_timeout(stdout_wait) else {
+            kill_process_group_raw(child_pid);
+            let drain_grace = Duration::from_millis(50);
+            let _ = stdout_rx.recv_timeout(drain_grace);
+            let _ = stderr_rx.recv_timeout(drain_grace);
+            return Err(self.timeout_error(plugin_type, env.command));
+        };
+
+        let stderr_wait = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
+        let Ok(stderr_bytes) = stderr_rx.recv_timeout(stderr_wait) else {
+            kill_process_group_raw(child_pid);
+            let _ = stderr_rx.recv_timeout(Duration::from_millis(50));
+            return Err(self.timeout_error(plugin_type, env.command));
+        };
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+        if !status.success() {
+            return Err(decode_plugin_failure(
+                plugin_type,
+                env.command,
+                status,
+                &stdout,
+                stderr,
+            ));
+        }
+
+        if let Some(err) = stdin_err {
+            return Err(CniError::io(
+                format!("write stdin to CNI plugin '{plugin_type}'"),
+                err,
+            ));
+        }
+
+        Ok(ExecOutput { stdout })
+    }
+
+    fn timeout_error(&self, plugin_type: &str, command: CniCommand) -> CniError {
+        CniError::new(CniErrorKind::PluginTimeout {
+            plugin: plugin_type.to_string(),
+            command: command.as_str().to_string(),
+            timeout_ms: self.timeout.as_millis() as u64,
+        })
+    }
+
+    fn build_plugin_command(
+        &self,
+        bin_path: &PathBuf,
+        env: &ExecEnv<'_>,
+    ) -> Result<Command, CniError> {
         let cni_path = self
             .bin_dirs
             .iter()
@@ -181,28 +274,18 @@ impl PluginExecutor {
         cmd.env("CNI_COMMAND", env.command.as_str());
         cmd.env("CNI_PATH", &cni_path);
 
-        match env.container_id {
-            Some(v) => {
-                cmd.env("CNI_CONTAINERID", v);
-            }
-            None => {
-                cmd.env_remove("CNI_CONTAINERID");
-            }
-        }
-        match env.netns {
-            Some(v) => {
-                cmd.env("CNI_NETNS", v);
-            }
-            None => {
-                cmd.env_remove("CNI_NETNS");
-            }
-        }
-        match env.ifname {
-            Some(v) => {
-                cmd.env("CNI_IFNAME", v);
-            }
-            None => {
-                cmd.env_remove("CNI_IFNAME");
+        for (key, val) in [
+            ("CNI_CONTAINERID", env.container_id),
+            ("CNI_NETNS", env.netns),
+            ("CNI_IFNAME", env.ifname),
+        ] {
+            match val {
+                Some(v) => {
+                    cmd.env(key, v);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
             }
         }
         match env.cni_args {
@@ -213,79 +296,39 @@ impl PluginExecutor {
                 cmd.env_remove("CNI_ARGS");
             }
         }
+        Ok(cmd)
+    }
 
-        // Start the execution deadline BEFORE spawning and writing stdin so a
-        // stalled plugin receiving a >64 KiB config payload can never hang.
-        let deadline = Instant::now() + self.timeout;
-
-        let mut child = cmd.spawn().map_err(|e| {
-            CniError::io(
-                format!(
-                    "spawn CNI plugin '{}' ({})",
-                    plugin_type,
-                    bin_path.display()
-                ),
-                e,
-            )
-        })?;
-        let child_pid = child.id();
-
-        let max_bytes = self.max_output_bytes;
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stdin_pipe = child.stdin.take();
-
-        // Drain stdout and stderr concurrently on bounded reader threads and
-        // receive via mpsc channels so daemonized descendants holding inherited
-        // pipe FDs can never cause an unbounded `thread::join()` hang.
-        let (stdout_tx, stdout_rx) = mpsc::channel();
-        let (stderr_tx, stderr_rx) = mpsc::channel();
-        let (stdin_tx, stdin_rx) = mpsc::channel();
-
-        thread::spawn(move || {
-            let _ = stdout_tx.send(read_bounded(stdout_pipe, max_bytes));
-        });
-        thread::spawn(move || {
-            let _ = stderr_tx.send(read_bounded(stderr_pipe, max_bytes));
-        });
-
-        let payload = stdin_bytes.to_vec();
-        thread::spawn(move || {
-            let res = if let Some(mut pipe) = stdin_pipe {
-                match pipe.write_all(&payload) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                    Err(e) => Err(e),
-                }
-            } else {
-                Ok(())
-            };
-            let _ = stdin_tx.send(res);
-        });
-
-        // Wait with strict deadline enforcement.
+    #[allow(clippy::too_many_arguments)]
+    fn wait_for_child(
+        &self,
+        child: &mut Child,
+        child_pid: u32,
+        plugin_type: &str,
+        command: CniCommand,
+        deadline: Instant,
+        stdout_rx: &mpsc::Receiver<Vec<u8>>,
+        stderr_rx: &mpsc::Receiver<Vec<u8>>,
+        stdin_rx: &mpsc::Receiver<Result<(), std::io::Error>>,
+    ) -> Result<(std::process::ExitStatus, Option<std::io::Error>), CniError> {
         let mut sleep_ms = 1u64;
         let mut stdin_err: Option<std::io::Error> = None;
-        let status = loop {
+        loop {
             if stdin_err.is_none() {
                 if let Ok(Err(e)) = stdin_rx.try_recv() {
                     stdin_err = Some(e);
                 }
             }
             match child.try_wait() {
-                Ok(Some(st)) => break st,
+                Ok(Some(st)) => return Ok((st, stdin_err)),
                 Ok(None) => {
                     let now = Instant::now();
                     if now >= deadline {
-                        kill_child_process_group(&mut child, child_pid);
+                        kill_child_process_group(child, child_pid);
                         let drain_grace = Duration::from_millis(50);
                         let _ = stdout_rx.recv_timeout(drain_grace);
                         let _ = stderr_rx.recv_timeout(drain_grace);
-                        return Err(CniError::new(CniErrorKind::PluginTimeout {
-                            plugin: plugin_type.to_string(),
-                            command: env.command.as_str().to_string(),
-                            timeout_ms: self.timeout.as_millis() as u64,
-                        }));
+                        return Err(self.timeout_error(plugin_type, command));
                     }
                     let remaining = deadline.saturating_duration_since(now);
                     let step = Duration::from_millis(sleep_ms).min(remaining);
@@ -295,7 +338,7 @@ impl PluginExecutor {
                     sleep_ms = (sleep_ms * 2).min(20);
                 }
                 Err(err) => {
-                    kill_child_process_group(&mut child, child_pid);
+                    kill_child_process_group(child, child_pid);
                     let drain_grace = Duration::from_millis(50);
                     let _ = stdout_rx.recv_timeout(drain_grace);
                     let _ = stderr_rx.recv_timeout(drain_grace);
@@ -305,92 +348,82 @@ impl PluginExecutor {
                     ));
                 }
             }
-        };
-
-        if stdin_err.is_none() {
-            if let Ok(Err(e)) = stdin_rx.recv_timeout(Duration::from_millis(50)) {
-                stdin_err = Some(e);
-            }
         }
-
-        // Bound pipe draining by the remaining execution deadline (plus a small grace
-        // for fast plugins finishing right near the wire) so leaked descendants
-        // holding stdout/stderr never block forever.
-        let stdout_wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(50));
-        let stdout = match stdout_rx.recv_timeout(stdout_wait) {
-            Ok(buf) => buf,
-            Err(_) => {
-                kill_process_group_raw(child_pid);
-                let drain_grace = Duration::from_millis(50);
-                let _ = stdout_rx.recv_timeout(drain_grace);
-                let _ = stderr_rx.recv_timeout(drain_grace);
-                return Err(CniError::new(CniErrorKind::PluginTimeout {
-                    plugin: plugin_type.to_string(),
-                    command: env.command.as_str().to_string(),
-                    timeout_ms: self.timeout.as_millis() as u64,
-                }));
-            }
-        };
-
-        let stderr_wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(50));
-        let stderr_bytes = match stderr_rx.recv_timeout(stderr_wait) {
-            Ok(buf) => buf,
-            Err(_) => {
-                kill_process_group_raw(child_pid);
-                let _ = stderr_rx.recv_timeout(Duration::from_millis(50));
-                return Err(CniError::new(CniErrorKind::PluginTimeout {
-                    plugin: plugin_type.to_string(),
-                    command: env.command.as_str().to_string(),
-                    timeout_ms: self.timeout.as_millis() as u64,
-                }));
-            }
-        };
-        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-
-        if !status.success() {
-            let mut plugin_err = match serde_json::from_slice::<CniPluginError>(&stdout) {
-                Ok(parsed) => parsed,
-                Err(_) => {
-                    let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
-                    let msg = if !stdout_str.is_empty() {
-                        stdout_str
-                    } else if !stderr.trim().is_empty() {
-                        stderr.trim().to_string()
-                    } else {
-                        format!("plugin exited with status {status}")
-                    };
-                    CniPluginError {
-                        cni_version: None,
-                        code: ERR_IO_FAILURE,
-                        msg,
-                        details: String::new(),
-                        plugin: String::new(),
-                        command: String::new(),
-                        exit_code: None,
-                        stderr: String::new(),
-                    }
-                }
-            };
-            plugin_err.plugin = plugin_type.to_string();
-            plugin_err.command = env.command.as_str().to_string();
-            plugin_err.exit_code = status.code();
-            plugin_err.stderr = stderr;
-            return Err(CniError::new(CniErrorKind::PluginFailed(plugin_err)));
-        }
-
-        if let Some(err) = stdin_err {
-            return Err(CniError::io(
-                format!("write stdin to CNI plugin '{plugin_type}'"),
-                err,
-            ));
-        }
-
-        Ok(ExecOutput { stdout })
     }
+}
+
+type PluginIoChannels = (
+    mpsc::Receiver<Vec<u8>>,
+    mpsc::Receiver<Vec<u8>>,
+    mpsc::Receiver<Result<(), std::io::Error>>,
+);
+
+fn spawn_plugin_io(child: &mut Child, payload: Vec<u8>, max_bytes: usize) -> PluginIoChannels {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let (stdin_tx, stdin_rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let _ = stdout_tx.send(read_bounded(stdout_pipe, max_bytes));
+    });
+    thread::spawn(move || {
+        let _ = stderr_tx.send(read_bounded(stderr_pipe, max_bytes));
+    });
+    thread::spawn(move || {
+        let res = if let Some(mut pipe) = stdin_pipe {
+            match pipe.write_all(&payload) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(())
+        };
+        let _ = stdin_tx.send(res);
+    });
+
+    (stdout_rx, stderr_rx, stdin_rx)
+}
+
+fn decode_plugin_failure(
+    plugin_type: &str,
+    command: CniCommand,
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: String,
+) -> CniError {
+    let mut plugin_err = match serde_json::from_slice::<CniPluginError>(stdout) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let stdout_str = String::from_utf8_lossy(stdout).trim().to_string();
+            let msg = if !stdout_str.is_empty() {
+                stdout_str
+            } else if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                format!("plugin exited with status {status}")
+            };
+            CniPluginError {
+                cni_version: None,
+                code: ERR_IO_FAILURE,
+                msg,
+                details: String::new(),
+                plugin: String::new(),
+                command: String::new(),
+                exit_code: None,
+                stderr: String::new(),
+            }
+        }
+    };
+    plugin_err.plugin = plugin_type.to_string();
+    plugin_err.command = command.as_str().to_string();
+    plugin_err.exit_code = status.code();
+    plugin_err.stderr = stderr;
+    CniError::new(CniErrorKind::PluginFailed(plugin_err))
 }
 
 fn validate_exec_env(env: &ExecEnv<'_>) -> Result<(), CniError> {

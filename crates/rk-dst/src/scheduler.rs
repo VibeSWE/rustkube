@@ -82,14 +82,23 @@ pub struct ActorScheduler<'a> {
 
 impl std::fmt::Debug for ActorScheduler<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ActorScheduler").field("actors", &self.actors.len()).field("max_rounds", &self.max_rounds).finish()
+        f.debug_struct("ActorScheduler")
+            .field("actors", &self.actors.len())
+            .field("max_rounds", &self.max_rounds)
+            .finish()
     }
 }
 
 impl<'a> ActorScheduler<'a> {
     /// New scheduler (default round budget 100 000).
     pub fn new(rng: DstRng) -> Self {
-        ActorScheduler { rng, actors: Vec::new(), hooks: Vec::new(), trace: None, max_rounds: 100_000 }
+        ActorScheduler {
+            rng,
+            actors: Vec::new(),
+            hooks: Vec::new(),
+            trace: None,
+            max_rounds: 100_000,
+        }
     }
 
     /// Record `rounds` / `reordered_rounds` counters and ticks into `trace`.
@@ -121,7 +130,9 @@ impl<'a> ActorScheduler<'a> {
         for h in &mut self.hooks {
             h(round);
         }
-        let live: Vec<usize> = (0..self.actors.len()).filter(|&i| self.actors[i].1.is_some()).collect();
+        let live: Vec<usize> = (0..self.actors.len())
+            .filter(|&i| self.actors[i].1.is_some())
+            .collect();
         let mut order = live.clone();
         self.rng.shuffle(&mut order);
         if order.len() > 1 && order != live {
@@ -155,8 +166,16 @@ impl<'a> ActorScheduler<'a> {
         let mut stats = SchedStats::default();
         while self.actors.iter().any(|a| a.1.is_some()) {
             if stats.rounds >= self.max_rounds {
-                let stuck = self.actors.iter().filter(|a| a.1.is_some()).map(|a| a.0.clone()).collect();
-                return Err(Livelock { stats: self.finish(stats), stuck });
+                let stuck = self
+                    .actors
+                    .iter()
+                    .filter(|a| a.1.is_some())
+                    .map(|a| a.0.clone())
+                    .collect();
+                return Err(Livelock {
+                    stats: self.finish(stats),
+                    stuck,
+                });
             }
             let r = stats.rounds;
             self.round(r, &mut stats);
@@ -178,6 +197,7 @@ impl<'a> ActorScheduler<'a> {
 
 /// Drive a single future to completion with a no-op waker (for simulated
 /// operations outside a scheduler, e.g. golden-transcript replays).
+#[allow(clippy::panic)]
 pub fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = core::pin::pin!(fut);
     let mut cx = Context::from_waker(Waker::noop());
@@ -217,7 +237,10 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(sa, sb);
         assert_eq!(sa.rounds, 5);
-        assert!((0..64).any(|s| run_order(s).0 != a), "different seeds explore different orders");
+        assert!(
+            (0..64).any(|s| run_order(s).0 != a),
+            "different seeds explore different orders"
+        );
         assert!((0..64).any(|s| run_order(s).1.reordered_rounds > 0));
     }
 

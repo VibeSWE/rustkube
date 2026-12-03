@@ -32,7 +32,9 @@ impl Trace {
     }
 
     fn lock(&self) -> MutexGuard<'_, TraceInner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record the current logical tick (set by the scheduler hook).

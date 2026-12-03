@@ -53,9 +53,7 @@ impl Headers {
     #[must_use]
     #[track_caller]
     pub fn with(mut self, name: &str, value: &str) -> Self {
-        if let Err(err) = self.insert(name, value) {
-            panic!("invalid SPDY header {name:?}: {err}");
-        }
+        self.insert(name, value).expect("invalid SPDY header");
         self
     }
 
@@ -347,11 +345,14 @@ impl HeaderDecoder {
                 self.pos,
                 inflate_flags::TINFL_FLAG_HAS_MORE_INPUT,
             );
-            input = &input[used..];
+            input = input.get(used..).unwrap_or_default();
             if out.len() + written > self.max_block {
                 return Err(Error::HeaderBlock("decompressed header block too large"));
             }
-            out.extend_from_slice(&self.window[self.pos..self.pos + written]);
+            let Some(chunk) = self.window.get(self.pos..self.pos + written) else {
+                return Err(Error::HeaderBlock("inflate output out of window bounds"));
+            };
+            out.extend_from_slice(chunk);
             self.pos = (self.pos + written) & WINDOW_MASK;
             match status {
                 TINFLStatus::NeedsMoreInput | TINFLStatus::HasMoreOutput => {}
@@ -374,7 +375,10 @@ impl HeaderDecoder {
                 return Ok(input);
             };
             input = rest;
-            buf[len] = byte;
+            let Some(slot) = buf.get_mut(len) else {
+                return Err(Error::HeaderBlock("bad zlib header"));
+            };
+            *slot = byte;
             len += 1;
             if len < 2 {
                 self.header = ZlibHeader::Pending { buf, len };
@@ -395,7 +399,10 @@ impl HeaderDecoder {
                     return Err(Error::HeaderBlock("unknown zlib preset dictionary"));
                 }
                 // inflateSetDictionary: seed the history window with the dictionary.
-                self.window[..ZLIB_DICTIONARY.len()].copy_from_slice(ZLIB_DICTIONARY);
+                let Some(dst) = self.window.get_mut(..ZLIB_DICTIONARY.len()) else {
+                    return Err(Error::HeaderBlock("zlib dictionary exceeds window"));
+                };
+                dst.copy_from_slice(ZLIB_DICTIONARY);
                 self.pos = ZLIB_DICTIONARY.len();
             }
             self.header = ZlibHeader::Done;
@@ -621,7 +628,7 @@ mod tests {
             0
         );
         let (mut a, mut b) = (1u32, 0u32);
-        for &x in ZLIB_DICTIONARY.iter() {
+        for &x in ZLIB_DICTIONARY {
             a = (a + u32::from(x)) % 65521;
             b = (b + a) % 65521;
         }

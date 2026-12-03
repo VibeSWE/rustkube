@@ -15,9 +15,12 @@ pub mod selector;
 pub mod symbol;
 pub mod table;
 
-pub use selector::{LabelSelector, Op, Requirement, SelectorParseError, bloom_key_bit, bloom_may_match, bloom_pair_bits, label_bloom};
+pub use selector::{
+    LabelSelector, Op, Requirement, SelectorParseError, bloom_key_bit, bloom_may_match,
+    bloom_pair_bits, label_bloom,
+};
 pub use symbol::{SymId, SymbolTable};
 pub use table::{
-    FLAG_COLD_TIER, FLAG_DELETED, FLAG_HAS_FINALIZERS, FLAG_TERMINATING, HotMetaRow, HotMetaTable, ObjectKey, ObjectMeta, SelectStats,
-    pack_ref, unpack_ref,
+    FLAG_COLD_TIER, FLAG_DELETED, FLAG_HAS_FINALIZERS, FLAG_TERMINATING, HotMetaRow, HotMetaTable,
+    ObjectKey, ObjectMeta, SelectStats, pack_ref, unpack_ref,
 };

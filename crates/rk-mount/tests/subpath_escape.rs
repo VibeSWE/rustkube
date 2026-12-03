@@ -2,6 +2,8 @@
 //! `EXDEV` — absolute symlinks, `..` traversal, chained symlinks and TOCTOU
 //! rename races — and real procfs magic links fail closed (`ELOOP`).
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 mod common;
 
 use std::os::unix::fs::symlink;

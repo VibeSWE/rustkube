@@ -5,6 +5,8 @@
 //! Most tests drive an `rk-stream` [`Session`] against a hand-rolled raw SPDY peer so
 //! they can send exactly the hostile frames a real implementation never would.
 
+#![allow(clippy::unwrap_used)]
+
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};

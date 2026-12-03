@@ -3,6 +3,7 @@
 //! writes and scrapes, plus exact totals and duplicate-free concurrent registration.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::too_many_lines)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

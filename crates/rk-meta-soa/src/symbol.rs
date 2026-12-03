@@ -83,7 +83,12 @@ impl SymbolTable {
     pub fn new() -> Self {
         let mut t = SymbolTable {
             arena: Vec::new(),
-            slots: vec![Slot { off: 0, len: 0, epoch: u64::MAX, live: true }],
+            slots: vec![Slot {
+                off: 0,
+                len: 0,
+                epoch: u64::MAX,
+                live: true,
+            }],
             table: vec![BUCKET_EMPTY; 16],
             live_count: 1,
             tombstones: 0,
@@ -197,7 +202,12 @@ impl SymbolTable {
         let off = u32::try_from(self.arena.len()).expect("symbol arena overflow");
         let len = u32::try_from(bytes.len()).expect("symbol string too long");
         self.arena.extend_from_slice(bytes);
-        let new_slot = Slot { off, len, epoch: self.epoch, live: true };
+        let new_slot = Slot {
+            off,
+            len,
+            epoch: self.epoch,
+            live: true,
+        };
         let id = if let Some(idx) = self.free.pop() {
             self.slots[idx as usize] = new_slot;
             SymId(idx)
@@ -339,7 +349,9 @@ impl SymbolTable {
             return;
         }
         let target_table = (self.live_count * 2).next_power_of_two().max(16);
-        if (self.table.len() > target_table * 2 && self.table.len() >= 1024) || self.tombstones * 2 >= self.table.len() {
+        if (self.table.len() > target_table * 2 && self.table.len() >= 1024)
+            || self.tombstones * 2 >= self.table.len()
+        {
             self.rehash(target_table);
         }
     }
@@ -417,6 +429,9 @@ mod tests {
         assert!(t.sweep() >= 2000);
         t.compact();
         assert_eq!(t.resolve(e1), Some("ephemeral-1"));
-        assert!(t.memory_bytes() < peak_bytes / 2, "compaction should reclaim transient arena memory");
+        assert!(
+            t.memory_bytes() < peak_bytes / 2,
+            "compaction should reclaim transient arena memory"
+        );
     }
 }

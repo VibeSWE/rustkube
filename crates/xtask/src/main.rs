@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::env;
 use std::fs;
@@ -310,27 +311,45 @@ fn run_conformance_ratchet(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
-    let mut ledger_path = PathBuf::from("conformance/ledger.toml");
-    let mut from_dry_run: Option<PathBuf> = None;
-    let mut ginkgo_json: Option<PathBuf> = None;
-    let mut junit_xml: Option<PathBuf> = None;
-    let mut e2e_bin: Option<PathBuf> = None;
-    let mut focus = DEFAULT_CONFORMANCE_FOCUS.to_owned();
-    let mut k8s_version: Option<String> = None;
-    let mut tarball_sha256: Option<String> = None;
-    let mut conformance_only = true;
-    let mut check_only = false;
+struct SyncOptions {
+    ledger_path: PathBuf,
+    from_dry_run: Option<PathBuf>,
+    ginkgo_json: Option<PathBuf>,
+    junit_xml: Option<PathBuf>,
+    e2e_bin: Option<PathBuf>,
+    focus: String,
+    k8s_version: Option<String>,
+    tarball_sha256: Option<String>,
+    conformance_only: bool,
+    check_only: bool,
+    help: bool,
+}
+
+fn parse_sync_options(args: &[String]) -> Result<SyncOptions, String> {
+    let mut opts = SyncOptions {
+        ledger_path: PathBuf::from("conformance/ledger.toml"),
+        from_dry_run: None,
+        ginkgo_json: None,
+        junit_xml: None,
+        e2e_bin: None,
+        focus: DEFAULT_CONFORMANCE_FOCUS.to_owned(),
+        k8s_version: None,
+        tarball_sha256: None,
+        conformance_only: true,
+        check_only: false,
+        help: false,
+    };
 
     let mut i = 0;
     while i < args.len() {
         let (flag, inline_val) = split_flag(&args[i]);
         match flag {
             "--ledger" => {
-                ledger_path = PathBuf::from(take_opt_val(args, &mut i, inline_val, "--ledger")?);
+                opts.ledger_path =
+                    PathBuf::from(take_opt_val(args, &mut i, inline_val, "--ledger")?);
             }
             "--from-e2e-dry-run" => {
-                from_dry_run = Some(PathBuf::from(take_opt_val(
+                opts.from_dry_run = Some(PathBuf::from(take_opt_val(
                     args,
                     &mut i,
                     inline_val,
@@ -338,7 +357,7 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
                 )?));
             }
             "--ginkgo-json" => {
-                ginkgo_json = Some(PathBuf::from(take_opt_val(
+                opts.ginkgo_json = Some(PathBuf::from(take_opt_val(
                     args,
                     &mut i,
                     inline_val,
@@ -346,7 +365,7 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
                 )?));
             }
             "--junit-xml" => {
-                junit_xml = Some(PathBuf::from(take_opt_val(
+                opts.junit_xml = Some(PathBuf::from(take_opt_val(
                     args,
                     &mut i,
                     inline_val,
@@ -354,7 +373,7 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
                 )?));
             }
             "--e2e-bin" => {
-                e2e_bin = Some(PathBuf::from(take_opt_val(
+                opts.e2e_bin = Some(PathBuf::from(take_opt_val(
                     args,
                     &mut i,
                     inline_val,
@@ -362,28 +381,28 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
                 )?));
             }
             "--focus" => {
-                focus = take_opt_val(args, &mut i, inline_val, "--focus")?.to_owned();
+                opts.focus = take_opt_val(args, &mut i, inline_val, "--focus")?.to_owned();
             }
             "--kubernetes-version" => {
-                k8s_version = Some(
+                opts.k8s_version = Some(
                     take_opt_val(args, &mut i, inline_val, "--kubernetes-version")?.to_owned(),
                 );
             }
             "--tarball-sha256" => {
-                tarball_sha256 =
+                opts.tarball_sha256 =
                     Some(take_opt_val(args, &mut i, inline_val, "--tarball-sha256")?.to_owned());
             }
             "--all-tests" => {
-                conformance_only = false;
+                opts.conformance_only = false;
                 i += 1;
             }
             "--check" => {
-                check_only = true;
+                opts.check_only = true;
                 i += 1;
             }
             "-h" | "--help" => {
-                print!("{RATCHET_USAGE}");
-                return Ok(());
+                opts.help = true;
+                return Ok(opts);
             }
             other => {
                 return Err(format!(
@@ -392,11 +411,20 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    Ok(opts)
+}
 
-    let source_count = usize::from(from_dry_run.is_some())
-        + usize::from(ginkgo_json.is_some())
-        + usize::from(junit_xml.is_some())
-        + usize::from(e2e_bin.is_some());
+fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
+    let opts = parse_sync_options(args)?;
+    if opts.help {
+        print!("{RATCHET_USAGE}");
+        return Ok(());
+    }
+
+    let source_count = usize::from(opts.from_dry_run.is_some())
+        + usize::from(opts.ginkgo_json.is_some())
+        + usize::from(opts.junit_xml.is_some())
+        + usize::from(opts.e2e_bin.is_some());
     if source_count != 1 {
         return Err(
             "`conformance-ratchet sync` requires exactly one of `--from-e2e-dry-run`, `--ginkgo-json`, `--junit-xml`, or `--e2e-bin`"
@@ -404,32 +432,44 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let parsed = if let Some(path) = from_dry_run {
-        let raw = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
-        conformance_ratchet::parse_report_auto(&raw, Some(&path))?
-    } else if let Some(path) = ginkgo_json {
-        let raw = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
-        conformance_ratchet::parse_ginkgo_json(&raw)?
-    } else if let Some(path) = junit_xml {
-        let raw = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
-        conformance_ratchet::parse_junit_xml(&raw)?
-    } else if let Some(bin) = e2e_bin {
-        let (rep, _raw) = conformance_ratchet::run_e2e_dry_run(&bin, &focus)?;
-        rep
-    } else {
-        unreachable!("source_count == 1 verified above")
+    let parsed = match (
+        opts.from_dry_run,
+        opts.ginkgo_json,
+        opts.junit_xml,
+        opts.e2e_bin,
+    ) {
+        (Some(path), _, _, _) => {
+            let raw = fs::read_to_string(&path)
+                .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+            conformance_ratchet::parse_report_auto(&raw, Some(&path))?
+        }
+        (_, Some(path), _, _) => {
+            let raw = fs::read_to_string(&path)
+                .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+            conformance_ratchet::parse_ginkgo_json(&raw)?
+        }
+        (_, _, Some(path), _) => {
+            let raw = fs::read_to_string(&path)
+                .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+            conformance_ratchet::parse_junit_xml(&raw)?
+        }
+        (_, _, _, Some(bin)) => {
+            let (rep, _raw) = conformance_ratchet::run_e2e_dry_run(&bin, &opts.focus)?;
+            rep
+        }
+        (None, None, None, None) => {
+            return Err("missing sync input source".to_owned());
+        }
     };
 
-    let existing = if ledger_path.exists() {
-        Some(ledger::load_ledger(&ledger_path)?)
+    let existing = if opts.ledger_path.exists() {
+        Some(ledger::load_ledger(&opts.ledger_path)?)
     } else {
         None
     };
 
-    let target_k8s_version = k8s_version
+    let target_k8s_version = opts
+        .k8s_version
         .or_else(|| existing.as_ref().map(|l| l.kubernetes_version.clone()))
         .unwrap_or_else(|| DEFAULT_KUBERNETES_VERSION.to_owned());
 
@@ -437,43 +477,46 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
         existing.as_ref(),
         &parsed,
         &target_k8s_version,
-        conformance_only,
+        opts.conformance_only,
     )?;
 
-    if check_only {
+    if opts.check_only {
         if existing.as_ref() != Some(&sync.ledger) {
             return Err(format!(
                 "ledger `{}` is out of sync (+{} added, -{} removed pending)",
-                ledger_path.display(),
+                opts.ledger_path.display(),
                 sync.added,
                 sync.removed_pending
             ));
         }
         println!(
             "conformance-ratchet sync --check OK ({}, K8s {}): {} tests in sync",
-            ledger_path.display(),
+            opts.ledger_path.display(),
             sync.ledger.kubernetes_version,
             sync.ledger.tests.len()
         );
         return Ok(());
     }
 
-    let header = if tarball_sha256.is_some() {
-        conformance_ratchet::build_ledger_header(&target_k8s_version, tarball_sha256.as_deref())
+    let header = if opts.tarball_sha256.is_some() {
+        conformance_ratchet::build_ledger_header(
+            &target_k8s_version,
+            opts.tarball_sha256.as_deref(),
+        )
     } else if existing
         .as_ref()
         .is_some_and(|e| e.kubernetes_version == target_k8s_version)
     {
-        ledger::read_leading_comments(&ledger_path)
+        ledger::read_leading_comments(&opts.ledger_path)
             .unwrap_or_else(|| conformance_ratchet::build_ledger_header(&target_k8s_version, None))
     } else {
         conformance_ratchet::build_ledger_header(&target_k8s_version, None)
     };
-    ledger::write_ledger(&ledger_path, &sync.ledger, Some(&header))?;
+    ledger::write_ledger(&opts.ledger_path, &sync.ledger, Some(&header))?;
 
     println!(
         "conformance-ratchet sync OK ({}, K8s {}, wire {}): {} total (+{} added, {} pass preserved, {} pending preserved, -{} pending removed)",
-        ledger_path.display(),
+        opts.ledger_path.display(),
         sync.ledger.kubernetes_version,
         sync.ledger.wire_content_type,
         sync.ledger.tests.len(),
@@ -485,22 +528,24 @@ fn run_ratchet_sync(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_ratchet_run(args: &[String]) -> Result<(), String> {
-    let mut runner = ConformanceRunner::E2e;
-    let mut e2e_bin = PathBuf::from("e2e.test");
-    let mut sonobuoy_bin = PathBuf::from("sonobuoy");
-    let mut kubeconfig: Option<PathBuf> = None;
-    let mut wire_content_type = REQUIRED_WIRE_CONTENT_TYPE.to_owned();
-    let mut focus = DEFAULT_CONFORMANCE_FOCUS.to_owned();
-    let mut skip: Option<String> = None;
-    let mut nodes: Option<u32> = None;
-    let mut extra_args: Vec<String> = Vec::new();
-    let mut ledger_path = PathBuf::from("conformance/ledger.toml");
-    let mut archive_dir = PathBuf::from(DEFAULT_ARCHIVE_DIR);
-    let mut promote = false;
-    let mut since: Option<String> = None;
-    let mut run_id: Option<String> = None;
-    let mut scoped = false;
+fn parse_run_config(args: &[String]) -> Result<Option<RunConfig>, String> {
+    let mut config = RunConfig {
+        runner: ConformanceRunner::E2e,
+        e2e_bin: PathBuf::from("e2e.test"),
+        sonobuoy_bin: PathBuf::from("sonobuoy"),
+        kubeconfig: None,
+        wire_content_type: REQUIRED_WIRE_CONTENT_TYPE.to_owned(),
+        focus: DEFAULT_CONFORMANCE_FOCUS.to_owned(),
+        skip: None,
+        nodes: None,
+        extra_args: Vec::new(),
+        ledger_path: PathBuf::from("conformance/ledger.toml"),
+        archive_dir: PathBuf::from(DEFAULT_ARCHIVE_DIR),
+        promote: false,
+        since: None,
+        run_id: None,
+        scoped: false,
+    };
 
     let mut i = 0;
     while i < args.len() {
@@ -508,17 +553,18 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
         match flag {
             "--runner" => {
                 let raw = take_opt_val(args, &mut i, inline_val, "--runner")?;
-                runner = ConformanceRunner::parse(raw)?;
+                config.runner = ConformanceRunner::parse(raw)?;
             }
             "--e2e-bin" => {
-                e2e_bin = PathBuf::from(take_opt_val(args, &mut i, inline_val, "--e2e-bin")?);
+                config.e2e_bin =
+                    PathBuf::from(take_opt_val(args, &mut i, inline_val, "--e2e-bin")?);
             }
             "--sonobuoy-bin" => {
-                sonobuoy_bin =
+                config.sonobuoy_bin =
                     PathBuf::from(take_opt_val(args, &mut i, inline_val, "--sonobuoy-bin")?);
             }
             "--kubeconfig" => {
-                kubeconfig = Some(PathBuf::from(take_opt_val(
+                config.kubeconfig = Some(PathBuf::from(take_opt_val(
                     args,
                     &mut i,
                     inline_val,
@@ -526,14 +572,14 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
                 )?));
             }
             "--kube-api-content-type" => {
-                wire_content_type =
+                config.wire_content_type =
                     take_opt_val(args, &mut i, inline_val, "--kube-api-content-type")?.to_owned();
             }
             "--focus" => {
-                focus = take_opt_val(args, &mut i, inline_val, "--focus")?.to_owned();
+                config.focus = take_opt_val(args, &mut i, inline_val, "--focus")?.to_owned();
             }
             "--skip" => {
-                skip = Some(take_opt_val(args, &mut i, inline_val, "--skip")?.to_owned());
+                config.skip = Some(take_opt_val(args, &mut i, inline_val, "--skip")?.to_owned());
             }
             "--nodes" => {
                 let raw = take_opt_val(args, &mut i, inline_val, "--nodes")?;
@@ -543,36 +589,37 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
                 if parsed == 0 {
                     return Err("--nodes must be >= 1".to_owned());
                 }
-                nodes = Some(parsed);
+                config.nodes = Some(parsed);
             }
             "--extra-arg" => {
-                extra_args.push(take_opt_val(args, &mut i, inline_val, "--extra-arg")?.to_owned());
+                config
+                    .extra_args
+                    .push(take_opt_val(args, &mut i, inline_val, "--extra-arg")?.to_owned());
             }
             "--ledger" => {
-                ledger_path = PathBuf::from(take_opt_val(args, &mut i, inline_val, "--ledger")?);
+                config.ledger_path =
+                    PathBuf::from(take_opt_val(args, &mut i, inline_val, "--ledger")?);
             }
             "--archive-dir" => {
-                archive_dir =
+                config.archive_dir =
                     PathBuf::from(take_opt_val(args, &mut i, inline_val, "--archive-dir")?);
             }
             "--run-id" => {
-                run_id = Some(take_opt_val(args, &mut i, inline_val, "--run-id")?.to_owned());
+                config.run_id =
+                    Some(take_opt_val(args, &mut i, inline_val, "--run-id")?.to_owned());
             }
             "--promote" => {
-                promote = true;
+                config.promote = true;
                 i += 1;
             }
             "--scoped" => {
-                scoped = true;
+                config.scoped = true;
                 i += 1;
             }
             "--since" => {
-                since = Some(take_opt_val(args, &mut i, inline_val, "--since")?.to_owned());
+                config.since = Some(take_opt_val(args, &mut i, inline_val, "--since")?.to_owned());
             }
-            "-h" | "--help" => {
-                print!("{RATCHET_USAGE}");
-                return Ok(());
-            }
+            "-h" | "--help" => return Ok(None),
             other => {
                 return Err(format!(
                     "unknown option `{other}` for `conformance-ratchet run`"
@@ -580,23 +627,13 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    Ok(Some(config))
+}
 
-    let config = RunConfig {
-        runner,
-        e2e_bin,
-        sonobuoy_bin,
-        kubeconfig,
-        wire_content_type,
-        focus,
-        skip,
-        nodes,
-        extra_args,
-        ledger_path,
-        archive_dir,
-        promote,
-        since,
-        run_id,
-        scoped,
+fn run_ratchet_run(args: &[String]) -> Result<(), String> {
+    let Some(config) = parse_run_config(args)? else {
+        print!("{RATCHET_USAGE}");
+        return Ok(());
     };
 
     let (eval, archived) = conformance_ratchet::execute_conformance_run(&config)?;
@@ -641,31 +678,48 @@ fn run_ratchet_run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
-    let mut ledger_path = PathBuf::from("conformance/ledger.toml");
-    let mut report_path: Option<PathBuf> = None;
-    let mut ginkgo_json_path: Option<PathBuf> = None;
-    let mut junit_xml_path: Option<PathBuf> = None;
-    let mut promote = false;
-    let mut scoped = false;
-    let mut since: Option<String> = None;
-    let mut archive_dir: Option<PathBuf> = None;
-    let mut run_id_override: Option<String> = None;
+struct VerifyOptions {
+    ledger_path: PathBuf,
+    report_path: Option<PathBuf>,
+    ginkgo_json_path: Option<PathBuf>,
+    junit_xml_path: Option<PathBuf>,
+    promote: bool,
+    scoped: bool,
+    since: Option<String>,
+    archive_dir: Option<PathBuf>,
+    run_id_override: Option<String>,
+    help: bool,
+}
+
+fn parse_verify_options(args: &[String]) -> Result<VerifyOptions, String> {
+    let mut opts = VerifyOptions {
+        ledger_path: PathBuf::from("conformance/ledger.toml"),
+        report_path: None,
+        ginkgo_json_path: None,
+        junit_xml_path: None,
+        promote: false,
+        scoped: false,
+        since: None,
+        archive_dir: None,
+        run_id_override: None,
+        help: false,
+    };
 
     let mut i = 0;
     while i < args.len() {
         let (flag, inline_val) = split_flag(&args[i]);
         match flag {
             "--ledger" => {
-                ledger_path = PathBuf::from(take_opt_val(args, &mut i, inline_val, "--ledger")?);
+                opts.ledger_path =
+                    PathBuf::from(take_opt_val(args, &mut i, inline_val, "--ledger")?);
             }
             "--report" => {
-                report_path = Some(PathBuf::from(take_opt_val(
+                opts.report_path = Some(PathBuf::from(take_opt_val(
                     args, &mut i, inline_val, "--report",
                 )?));
             }
             "--ginkgo-json" => {
-                ginkgo_json_path = Some(PathBuf::from(take_opt_val(
+                opts.ginkgo_json_path = Some(PathBuf::from(take_opt_val(
                     args,
                     &mut i,
                     inline_val,
@@ -673,7 +727,7 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
                 )?));
             }
             "--junit-xml" => {
-                junit_xml_path = Some(PathBuf::from(take_opt_val(
+                opts.junit_xml_path = Some(PathBuf::from(take_opt_val(
                     args,
                     &mut i,
                     inline_val,
@@ -681,18 +735,18 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
                 )?));
             }
             "--promote" => {
-                promote = true;
+                opts.promote = true;
                 i += 1;
             }
             "--scoped" => {
-                scoped = true;
+                opts.scoped = true;
                 i += 1;
             }
             "--since" => {
-                since = Some(take_opt_val(args, &mut i, inline_val, "--since")?.to_owned());
+                opts.since = Some(take_opt_val(args, &mut i, inline_val, "--since")?.to_owned());
             }
             "--archive-dir" => {
-                archive_dir = Some(PathBuf::from(take_opt_val(
+                opts.archive_dir = Some(PathBuf::from(take_opt_val(
                     args,
                     &mut i,
                     inline_val,
@@ -700,12 +754,12 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
                 )?));
             }
             "--run-id" => {
-                run_id_override =
+                opts.run_id_override =
                     Some(take_opt_val(args, &mut i, inline_val, "--run-id")?.to_owned());
             }
             "-h" | "--help" => {
-                print!("{RATCHET_USAGE}");
-                return Ok(());
+                opts.help = true;
+                return Ok(opts);
             }
             other => {
                 return Err(format!(
@@ -714,15 +768,32 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    Ok(opts)
+}
 
-    if report_path.is_none() && ginkgo_json_path.is_none() && junit_xml_path.is_none() {
+fn load_verify_reports(
+    opts: &VerifyOptions,
+) -> Result<
+    (
+        conformance_ratchet::ParsedReport,
+        Option<String>,
+        Option<String>,
+    ),
+    String,
+> {
+    if opts.report_path.is_none()
+        && opts.ginkgo_json_path.is_none()
+        && opts.junit_xml_path.is_none()
+    {
         return Err(
             "`conformance-ratchet verify` requires `--report <path>`, `--ginkgo-json <path>`, or `--junit-xml <path>`"
                 .to_owned(),
         );
     }
 
-    if report_path.is_some() && (ginkgo_json_path.is_some() || junit_xml_path.is_some()) {
+    if opts.report_path.is_some()
+        && (opts.ginkgo_json_path.is_some() || opts.junit_xml_path.is_some())
+    {
         return Err(
             "`--report` cannot be combined with `--ginkgo-json` or `--junit-xml` \
              (pass either `--report <path>` alone, or `--ginkgo-json` and/or `--junit-xml`)"
@@ -730,21 +801,20 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let mut raw_ginkgo_json: Option<String> = None;
-    let mut raw_junit_xml: Option<String> = None;
-
-    if let Some(ref p) = ginkgo_json_path {
-        raw_ginkgo_json = Some(
-            fs::read_to_string(p)
-                .map_err(|err| format!("failed to read `{}`: {err}", p.display()))?,
-        );
-    }
-    if let Some(ref p) = junit_xml_path {
-        raw_junit_xml = Some(
-            fs::read_to_string(p)
-                .map_err(|err| format!("failed to read `{}`: {err}", p.display()))?,
-        );
-    }
+    let mut raw_ginkgo_json = opts
+        .ginkgo_json_path
+        .as_ref()
+        .map(|p| {
+            fs::read_to_string(p).map_err(|err| format!("failed to read `{}`: {err}", p.display()))
+        })
+        .transpose()?;
+    let mut raw_junit_xml = opts
+        .junit_xml_path
+        .as_ref()
+        .map(|p| {
+            fs::read_to_string(p).map_err(|err| format!("failed to read `{}`: {err}", p.display()))
+        })
+        .transpose()?;
 
     let parsed = match (raw_ginkgo_json.as_deref(), raw_junit_xml.as_deref()) {
         (Some(json), Some(xml)) => {
@@ -755,7 +825,10 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         (Some(json), None) => conformance_ratchet::parse_ginkgo_json(json)?,
         (None, Some(xml)) => conformance_ratchet::parse_junit_xml(xml)?,
         (None, None) => {
-            let p = report_path.as_ref().expect("checked non-empty input above");
+            let p = opts
+                .report_path
+                .as_ref()
+                .expect("checked non-empty input above");
             let raw = fs::read_to_string(p)
                 .map_err(|err| format!("failed to read `{}`: {err}", p.display()))?;
             let rep = conformance_ratchet::parse_report_auto(&raw, Some(p))?;
@@ -768,20 +841,31 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let baseline = ledger::load_ledger(&ledger_path)?;
+    Ok((parsed, raw_ginkgo_json, raw_junit_xml))
+}
+
+fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
+    let opts = parse_verify_options(args)?;
+    if opts.help {
+        print!("{RATCHET_USAGE}");
+        return Ok(());
+    }
+
+    let (parsed, raw_ginkgo_json, raw_junit_xml) = load_verify_reports(&opts)?;
+    let baseline = ledger::load_ledger(&opts.ledger_path)?;
     let unix_secs = conformance_ratchet::current_unix_secs();
     let compact_ts = conformance_ratchet::format_utc_compact(unix_secs);
     let iso_ts = conformance_ratchet::format_utc_iso(unix_secs);
-    let git_sha = conformance_ratchet::detect_git_short_sha(&ledger_path);
+    let git_sha = conformance_ratchet::detect_git_short_sha(&opts.ledger_path);
     let default_run_id = format!("{compact_ts}-{git_sha}");
-    let requested_run_id = run_id_override.as_deref().unwrap_or(&default_run_id);
+    let requested_run_id = opts.run_id_override.as_deref().unwrap_or(&default_run_id);
 
     let since_default = if git_sha != "nogit" {
         git_sha.clone()
     } else {
         conformance_ratchet::format_utc_date(unix_secs)
     };
-    let since_stamp = since.as_deref().unwrap_or(&since_default);
+    let since_stamp = opts.since.as_deref().unwrap_or(&since_default);
 
     // Evaluate BEFORE creating any archive directory so rejected inputs
     // (dry-run reports, empty reports, invalid ledger, zero ledger coverage)
@@ -790,14 +874,14 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         &baseline,
         &parsed,
         &EvaluationContext {
-            promote,
+            promote: opts.promote,
             since_stamp,
             run_id: requested_run_id,
             timestamp_utc: &iso_ts,
             git_sha: &git_sha,
             runner_label: "verify",
             runner_exit_code: None,
-            scoped,
+            scoped: opts.scoped,
         },
     )?;
 
@@ -808,7 +892,7 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         );
     }
 
-    if let Some(ref dir) = archive_dir {
+    if let Some(ref dir) = opts.archive_dir {
         let (final_run_id, run_dir) =
             conformance_ratchet::create_unique_run_dir(dir, requested_run_id)?;
         let mut run_dir_guard = conformance_ratchet::ArchiveDirGuard::new(run_dir.clone());
@@ -843,13 +927,13 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    if promote && eval.summary.promoted {
-        conformance_ratchet::apply_promotions_to_ledger(&ledger_path, &eval.diff.promotions)?;
+    if opts.promote && eval.summary.promoted {
+        conformance_ratchet::apply_promotions_to_ledger(&opts.ledger_path, &eval.diff.promotions)?;
     }
 
     println!(
         "conformance-ratchet verify OK ({}, wire={}): {} ledger tests, {} -> {} pass (+{} newly passing, promoted={})",
-        ledger_path.display(),
+        opts.ledger_path.display(),
         eval.summary.wire_content_type,
         eval.summary.ledger_total,
         eval.summary.ledger_passed_before,

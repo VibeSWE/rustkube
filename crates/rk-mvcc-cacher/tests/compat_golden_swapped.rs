@@ -9,6 +9,8 @@
 //!   reference `K8sModelOracle` and replays them against `MvccCacher`, both bare and
 //!   behind the simulator's seeded latency adapter.
 
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use common::DstMvcc;

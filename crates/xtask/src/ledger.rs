@@ -463,28 +463,115 @@ pub fn load_ledger_from_git_ref(
     parse_ledger(&raw).map(Some)
 }
 
+#[derive(Default)]
+struct RawLedgerHeader {
+    schema_version: Option<u32>,
+    kubernetes_version: Option<String>,
+    wire_content_type: Option<String>,
+    saw_empty_tests_array: bool,
+    saw_tests_table: bool,
+}
+
+#[derive(Default)]
+struct RawTest {
+    id: Option<String>,
+    status: Option<String>,
+    track: Option<String>,
+    owner: Option<String>,
+    since: Option<String>,
+    notes: Option<String>,
+    line: usize,
+}
+
+fn parse_top_level_field(
+    header: &mut RawLedgerHeader,
+    key: &str,
+    val: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    match key {
+        "schema_version" => {
+            if header.schema_version.is_some() {
+                return Err(format!("line {line_no}: duplicate key `schema_version`"));
+            }
+            if val.len() > 1 && val.starts_with('0') {
+                return Err(format!(
+                    "line {line_no}: TOML integers must not have leading zeros (`{val}`)"
+                ));
+            }
+            let parsed = val.parse::<u32>().map_err(|_| {
+                format!("line {line_no}: `schema_version` must be a positive integer")
+            })?;
+            header.schema_version = Some(parsed);
+        }
+        "kubernetes_version" => {
+            if header.kubernetes_version.is_some() {
+                return Err(format!(
+                    "line {line_no}: duplicate key `kubernetes_version`"
+                ));
+            }
+            header.kubernetes_version = Some(parse_toml_string(val, line_no)?);
+        }
+        "wire_content_type" => {
+            if header.wire_content_type.is_some() {
+                return Err(format!("line {line_no}: duplicate key `wire_content_type`"));
+            }
+            header.wire_content_type = Some(parse_toml_string(val, line_no)?);
+        }
+        "tests" => {
+            if header.saw_empty_tests_array || header.saw_tests_table {
+                return Err(format!("line {line_no}: duplicate key `tests`"));
+            }
+            if val == "[]" {
+                header.saw_empty_tests_array = true;
+            } else {
+                return Err(format!(
+                    "line {line_no}: inline `tests` only supports empty `[]`; use `[[tests]]` tables for entries"
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "line {line_no}: unknown top-level ledger field `{other}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_test_table_field(
+    current: &mut RawTest,
+    key: &str,
+    val: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    let slot = match key {
+        "id" => &mut current.id,
+        "status" => &mut current.status,
+        "track" => &mut current.track,
+        "owner" => &mut current.owner,
+        "since" => &mut current.since,
+        "notes" => &mut current.notes,
+        other => {
+            return Err(format!(
+                "line {line_no}: unknown `[[tests]]` field `{other}`"
+            ));
+        }
+    };
+    if slot.is_some() {
+        return Err(format!("line {line_no}: duplicate `{key}` in `[[tests]]`"));
+    }
+    *slot = Some(parse_toml_string(val, line_no)?);
+    Ok(())
+}
+
 /// Parses a `conformance/ledger.toml` document without external TOML crates.
 ///
 /// Supports top-level key/value pairs (`schema_version`, `kubernetes_version`,
 /// `wire_content_type`, optional empty `tests = []`) and `[[tests]]` array-of-
 /// tables entries with `#` comments and standard TOML basic/literal strings.
 pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
-    #[derive(Default)]
-    struct RawTest {
-        id: Option<String>,
-        status: Option<String>,
-        track: Option<String>,
-        owner: Option<String>,
-        since: Option<String>,
-        notes: Option<String>,
-        line: usize,
-    }
-
-    let mut schema_version: Option<u32> = None;
-    let mut kubernetes_version: Option<String> = None;
-    let mut wire_content_type: Option<String> = None;
-    let mut saw_empty_tests_array = false;
-    let mut saw_tests_table = false;
+    let mut header = RawLedgerHeader::default();
     let mut raw_tests: Vec<RawTest> = Vec::new();
     let mut in_test_table = false;
 
@@ -496,12 +583,12 @@ pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
         }
 
         if line == "[[tests]]" {
-            if saw_empty_tests_array {
+            if header.saw_empty_tests_array {
                 return Err(format!(
                     "line {line_no}: duplicate key `tests` (cannot combine `tests = []` with `[[tests]]`)"
                 ));
             }
-            saw_tests_table = true;
+            header.saw_tests_table = true;
             in_test_table = true;
             raw_tests.push(RawTest {
                 line: line_no,
@@ -525,109 +612,24 @@ pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
         let val = val_raw.trim();
 
         if !in_test_table {
-            match key {
-                "schema_version" => {
-                    if schema_version.is_some() {
-                        return Err(format!("line {line_no}: duplicate key `schema_version`"));
-                    }
-                    if val.len() > 1 && val.starts_with('0') {
-                        return Err(format!(
-                            "line {line_no}: TOML integers must not have leading zeros (`{val}`)"
-                        ));
-                    }
-                    let parsed = val.parse::<u32>().map_err(|_| {
-                        format!("line {line_no}: `schema_version` must be a positive integer")
-                    })?;
-                    schema_version = Some(parsed);
-                }
-                "kubernetes_version" => {
-                    if kubernetes_version.is_some() {
-                        return Err(format!(
-                            "line {line_no}: duplicate key `kubernetes_version`"
-                        ));
-                    }
-                    kubernetes_version = Some(parse_toml_string(val, line_no)?);
-                }
-                "wire_content_type" => {
-                    if wire_content_type.is_some() {
-                        return Err(format!("line {line_no}: duplicate key `wire_content_type`"));
-                    }
-                    wire_content_type = Some(parse_toml_string(val, line_no)?);
-                }
-                "tests" => {
-                    if saw_empty_tests_array || saw_tests_table {
-                        return Err(format!("line {line_no}: duplicate key `tests`"));
-                    }
-                    if val == "[]" {
-                        saw_empty_tests_array = true;
-                    } else {
-                        return Err(format!(
-                            "line {line_no}: inline `tests` only supports empty `[]`; use `[[tests]]` tables for entries"
-                        ));
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "line {line_no}: unknown top-level ledger field `{other}`"
-                    ));
-                }
-            }
+            parse_top_level_field(&mut header, key, val, line_no)?;
         } else {
             let current = raw_tests
                 .last_mut()
                 .expect("in_test_table implies non-empty raw_tests");
-            match key {
-                "id" => {
-                    if current.id.is_some() {
-                        return Err(format!("line {line_no}: duplicate `id` in `[[tests]]`"));
-                    }
-                    current.id = Some(parse_toml_string(val, line_no)?);
-                }
-                "status" => {
-                    if current.status.is_some() {
-                        return Err(format!("line {line_no}: duplicate `status` in `[[tests]]`"));
-                    }
-                    current.status = Some(parse_toml_string(val, line_no)?);
-                }
-                "track" => {
-                    if current.track.is_some() {
-                        return Err(format!("line {line_no}: duplicate `track` in `[[tests]]`"));
-                    }
-                    current.track = Some(parse_toml_string(val, line_no)?);
-                }
-                "owner" => {
-                    if current.owner.is_some() {
-                        return Err(format!("line {line_no}: duplicate `owner` in `[[tests]]`"));
-                    }
-                    current.owner = Some(parse_toml_string(val, line_no)?);
-                }
-                "since" => {
-                    if current.since.is_some() {
-                        return Err(format!("line {line_no}: duplicate `since` in `[[tests]]`"));
-                    }
-                    current.since = Some(parse_toml_string(val, line_no)?);
-                }
-                "notes" => {
-                    if current.notes.is_some() {
-                        return Err(format!("line {line_no}: duplicate `notes` in `[[tests]]`"));
-                    }
-                    current.notes = Some(parse_toml_string(val, line_no)?);
-                }
-                other => {
-                    return Err(format!(
-                        "line {line_no}: unknown `[[tests]]` field `{other}`"
-                    ));
-                }
-            }
+            parse_test_table_field(current, key, val, line_no)?;
         }
     }
 
-    let schema_version =
-        schema_version.ok_or_else(|| "missing required field `schema_version`".to_owned())?;
-    let kubernetes_version = kubernetes_version
+    let schema_version = header
+        .schema_version
+        .ok_or_else(|| "missing required field `schema_version`".to_owned())?;
+    let kubernetes_version = header
+        .kubernetes_version
         .ok_or_else(|| "missing required field `kubernetes_version`".to_owned())?;
-    let wire_content_type =
-        wire_content_type.ok_or_else(|| "missing required field `wire_content_type`".to_owned())?;
+    let wire_content_type = header
+        .wire_content_type
+        .ok_or_else(|| "missing required field `wire_content_type`".to_owned())?;
 
     let mut tests = Vec::with_capacity(raw_tests.len());
     for entry in raw_tests {

@@ -117,13 +117,13 @@ impl PortForwardPairer {
         let kind = match headers.get(STREAM_TYPE_HEADER) {
             Some("data") => StreamKind::Data,
             Some("error") => StreamKind::Error,
-            _ => return reject(stream, "port-forward stream with invalid streamtype"),
+            _ => return reject(&stream, "port-forward stream with invalid streamtype"),
         };
         let Some(port) = headers
             .get(PORT_HEADER)
             .and_then(|p| p.trim().parse::<u16>().ok())
         else {
-            return reject(stream, "port-forward stream with invalid port");
+            return reject(&stream, "port-forward stream with invalid port");
         };
         let request_id = match headers.get(REQUEST_ID_HEADER) {
             Some(id) if !id.is_empty() => id.to_owned(),
@@ -147,14 +147,14 @@ impl PortForwardPairer {
                 ..Partial::default()
             });
         if entry.port != port {
-            return reject(stream, "port-forward pair disagrees on port");
+            return reject(&stream, "port-forward pair disagrees on port");
         }
         let slot = match kind {
             StreamKind::Data => &mut entry.data,
             StreamKind::Error => &mut entry.error,
         };
         if slot.is_some() {
-            return reject(stream, "duplicate port-forward stream");
+            return reject(&stream, "duplicate port-forward stream");
         }
         *slot = Some(stream);
         if entry.data.is_some() && entry.error.is_some() {
@@ -177,7 +177,7 @@ impl PortForwardPairer {
     }
 }
 
-fn reject(stream: SpdyStream, why: &'static str) -> Result<Option<PortForwardStreams>> {
+fn reject(stream: &SpdyStream, why: &'static str) -> Result<Option<PortForwardStreams>> {
     stream.reset(rst::PROTOCOL_ERROR);
     Err(Error::Protocol(why))
 }

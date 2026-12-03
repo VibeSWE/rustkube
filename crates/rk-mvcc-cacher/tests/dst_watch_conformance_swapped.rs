@@ -27,6 +27,8 @@
 //! resumes (checked against the store's full commit log), `prev` consistency, exact
 //! selector-transition semantics, and final cache convergence to the store.
 
+#![allow(clippy::panic, clippy::unreachable)]
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 

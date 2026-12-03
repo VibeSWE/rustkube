@@ -2,20 +2,92 @@
 //! plugins in `/opt/cni/bin` (`bridge`, `ptp`, `host-local`, `loopback`,
 //! `portmap`) against real `nsfs`-pinned Linux network namespaces.
 
+#![allow(clippy::unwrap_used, clippy::print_stderr, clippy::too_many_lines)]
+
 use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_cni::{
     Attachment, CniErrorKind, CniRuntime, CniRuntimeConfig, EncapOverhead, FailPoint, MtuClampMode,
-    MtuPolicy, NetworkConfigList, PodArgs, PortMapping, RuntimeConfigInput, ValidAttachment,
-    derive_sandbox_container_id, get_link_info_in_netns, list_routes_in_netns,
+    MtuPolicy, NetnsManager, NetworkConfigList, PodArgs, PortMapping, RuntimeConfigInput,
+    ValidAttachment, derive_sandbox_container_id, get_link_info_in_netns, list_routes_in_netns,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn netns_create_supported() -> &'static Result<(), String> {
+    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let ws = TempWorkspace::new("netns-probe");
+        let mgr = NetnsManager::new(ws.subdir("netns"));
+        match mgr.create("rk-probe") {
+            Ok(ns) => {
+                let _ = mgr.delete(&ns.path);
+                Ok(())
+            }
+            Err(err) => Err(format!(
+                "cannot create/pin Linux netns (requires root / CAP_SYS_ADMIN): {err}"
+            )),
+        }
+    })
+}
+
+/// Gate tests that require privileged Linux netns creation (`unshare(CLONE_NEWNET)` +
+/// bind-mount) and stock CNI plugin binaries under `/opt/cni/bin`.
+///
+/// Mirrors `rk-mount` (`RK_REQUIRE_PRIVILEGED=1`) and `rk-stream`
+/// (`RK_STREAM_REQUIRE_GO=1`):
+/// - When `RK_CNI_REQUIRE_E2E=1` or `RK_REQUIRE_PRIVILEGED=1` is set (Tier-2 /
+///   privileged CI), missing plugins or insufficient privileges FAIL loudly.
+/// - Otherwise (unprivileged Tier-1 runners), prints a clear diagnostic message
+///   and returns `false` so the test skips cleanly while all unprivileged tests
+///   continue to execute.
+fn require_privileged_cni(test_name: &str, required_plugins: &[&str]) -> bool {
+    let required = env_truthy("RK_CNI_REQUIRE_E2E") || env_truthy("RK_REQUIRE_PRIVILEGED");
+    let mut reasons = Vec::new();
+
+    if let Err(reason) = netns_create_supported() {
+        reasons.push(reason.clone());
+    }
+
+    let missing_plugins: Vec<&str> = required_plugins
+        .iter()
+        .copied()
+        .filter(|plugin| {
+            let path = Path::new("/opt/cni/bin").join(plugin);
+            !fs::metadata(&path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        })
+        .collect();
+    if !missing_plugins.is_empty() {
+        reasons.push(format!(
+            "missing executable stock CNI plugin(s) in /opt/cni/bin: {}",
+            missing_plugins.join(", ")
+        ));
+    }
+
+    if reasons.is_empty() {
+        return true;
+    }
+
+    let detail = reasons.join("; ");
+    assert!(
+        !required,
+        "{test_name}: RK_CNI_REQUIRE_E2E / RK_REQUIRE_PRIVILEGED is set, but prerequisites are unavailable: {detail}"
+    );
+    eprintln!(
+        "SKIP {test_name}: {detail} (set RK_CNI_REQUIRE_E2E=1 or RK_REQUIRE_PRIVILEGED=1 to fail instead of skipping)"
+    );
+    false
+}
 
 struct TempWorkspace {
     root: PathBuf,
@@ -71,6 +143,12 @@ fn write_executable(path: &Path, script: &str) {
 
 #[test]
 fn real_cni_1_1_bridge_host_local_portmap_lifecycle() {
+    if !require_privileged_cni(
+        "real_cni_1_1_bridge_host_local_portmap_lifecycle",
+        &["bridge", "host-local", "portmap"],
+    ) {
+        return;
+    }
     let ws = TempWorkspace::new("bridge-portmap");
     let ipam_dir = ws.subdir("ipam");
     let empty_sysfs = ws.subdir("sysfs");
@@ -236,6 +314,12 @@ fn real_cni_1_1_bridge_host_local_portmap_lifecycle() {
 
 #[test]
 fn real_cni_1_0_ptp_and_loopback_lifecycle() {
+    if !require_privileged_cni(
+        "real_cni_1_0_ptp_and_loopback_lifecycle",
+        &["ptp", "host-local", "loopback"],
+    ) {
+        return;
+    }
     let ws = TempWorkspace::new("ptp-loopback");
     let ipam_dir = ws.subdir("ipam");
     let empty_sysfs = ws.subdir("sysfs");
@@ -475,6 +559,12 @@ exit 0
 
 #[test]
 fn crash_between_add_and_journal_commit_reclaims_host_local_ipam_zero_leaks() {
+    if !require_privileged_cni(
+        "crash_between_add_and_journal_commit_reclaims_host_local_ipam_zero_leaks",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
     // Exit Criterion 2:
     // Use a 1-IP host-local IPAM pool so any leak immediately exhausts the pool!
     let ws = TempWorkspace::new("crash-recovery");
@@ -590,6 +680,12 @@ fn crash_between_add_and_journal_commit_reclaims_host_local_ipam_zero_leaks() {
 
 #[test]
 fn tailscale0_auto_mtu_clamp_1280_per_route_rtax_mtu_and_reject_flannel_host_gw() {
+    if !require_privileged_cni(
+        "tailscale0_auto_mtu_clamp_1280_per_route_rtax_mtu_and_reject_flannel_host_gw",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
     // Exit Criterion 3:
     // 1. Detect tailscale0 L3 TUN (ARPHRD_NONE = 65534, mtu = 1280).
     // 2. Reject flannel host-gw over L3 TUN tailscale0.
@@ -738,6 +834,12 @@ fn tailscale0_auto_mtu_clamp_1280_per_route_rtax_mtu_and_reject_flannel_host_gw(
 
 #[test]
 fn gc_empty_after_netns_removal_reclaims_real_host_local_lease() {
+    if !require_privileged_cni(
+        "gc_empty_after_netns_removal_reclaims_real_host_local_lease",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
     let ws = TempWorkspace::new("gc-reclaim");
     let ipam_dir = ws.subdir("ipam");
     let empty_sysfs = ws.subdir("sysfs");
@@ -831,6 +933,12 @@ fn gc_empty_after_netns_removal_reclaims_real_host_local_lease() {
 
 #[test]
 fn network_name_with_dot_tmp_dot_recovers_pending_crash_record_cleanly() {
+    if !require_privileged_cni(
+        "network_name_with_dot_tmp_dot_recovers_pending_crash_record_cleanly",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
     let ws = TempWorkspace::new("review-tmp-net");
     let ipam_dir = ws.subdir("ipam");
     let empty_sysfs = ws.subdir("sysfs");
@@ -903,6 +1011,12 @@ fn network_name_with_dot_tmp_dot_recovers_pending_crash_record_cleanly() {
 
 #[test]
 fn retrying_add_on_committed_attachment_does_not_tear_down_live_lease() {
+    if !require_privileged_cni(
+        "retrying_add_on_committed_attachment_does_not_tear_down_live_lease",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
     let ws = TempWorkspace::new("retry-add-live");
     let ipam_dir = ws.subdir("ipam");
     let empty_sysfs = ws.subdir("sysfs");
@@ -966,6 +1080,12 @@ fn retrying_add_on_committed_attachment_does_not_tear_down_live_lease() {
 
 #[test]
 fn interrupted_del_leaves_durable_deleting_state_and_recover_pending_completes_teardown() {
+    if !require_privileged_cni(
+        "interrupted_del_leaves_durable_deleting_state_and_recover_pending_completes_teardown",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
     let ws = TempWorkspace::new("interrupted-del");
     let ipam_dir = ws.subdir("ipam");
     let empty_sysfs = ws.subdir("sysfs");
@@ -1538,6 +1658,12 @@ exit 0
 
 #[test]
 fn retrying_add_resolves_existing_pending_intent_with_different_ipam_dir_zero_leaks() {
+    if !require_privileged_cni(
+        "retrying_add_resolves_existing_pending_intent_with_different_ipam_dir_zero_leaks",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
     let ws = TempWorkspace::new("retry-pending-ipam-change");
     let ipam_dir_1 = ws.subdir("ipam-old");
     let ipam_dir_2 = ws.subdir("ipam-new");
@@ -1668,6 +1794,12 @@ fn retrying_add_resolves_existing_pending_intent_with_different_ipam_dir_zero_le
 
 #[test]
 fn gc_reclaims_stale_committed_lease_even_when_current_config_has_missing_plugin() {
+    if !require_privileged_cni(
+        "gc_reclaims_stale_committed_lease_even_when_current_config_has_missing_plugin",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
     let ws = TempWorkspace::new("gc-missing-plugin");
     let ipam_dir = ws.subdir("ipam");
     let empty_sysfs = ws.subdir("sysfs");

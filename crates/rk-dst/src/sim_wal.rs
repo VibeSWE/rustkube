@@ -36,7 +36,11 @@ const CRC32C_TABLE: [u32; 256] = {
         let mut c = i as u32;
         let mut k = 0;
         while k < 8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0x82f6_3b78 } else { c >> 1 };
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0x82f6_3b78
+            } else {
+                c >> 1
+            };
             k += 1;
         }
         table[i] = c;
@@ -82,7 +86,11 @@ pub struct WalConfig {
 
 impl Default for WalConfig {
     fn default() -> Self {
-        WalConfig { segment_size: 4096, segments: 8, block_align: 0 }
+        WalConfig {
+            segment_size: 4096,
+            segments: 8,
+            block_align: 0,
+        }
     }
 }
 
@@ -165,7 +173,12 @@ impl SimWalDevice {
     /// New zero-filled device.
     pub fn new(cfg: WalConfig, rng: DstRng, trace: Trace, faults: FaultPlan) -> Self {
         let mut segs: Vec<Segment> = (0..cfg.segments)
-            .map(|_| Segment { data: vec![0; cfg.segment_size], durable: 0, written: 0, gen_id: 0 })
+            .map(|_| Segment {
+                data: vec![0; cfg.segment_size],
+                durable: 0,
+                written: 0,
+                gen_id: 0,
+            })
             .collect();
         if !segs.is_empty() {
             segs[0].gen_id = 1;
@@ -190,7 +203,9 @@ impl SimWalDevice {
     }
 
     fn lock(&self) -> MutexGuard<'_, WalInner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Current WAL epoch.
@@ -236,7 +251,10 @@ impl SimWalDevice {
         seg.data[off + 24..off + need].copy_from_slice(payload);
         seg.written = seg.written.max(off + need);
         g.cur_off += need;
-        g.trace.push(format!("wal append seq={seq} epoch={epoch} len={} seg={si} off={off}", payload.len()));
+        g.trace.push(format!(
+            "wal append seq={seq} epoch={epoch} len={} seg={si} off={off}",
+            payload.len()
+        ));
         Ok(seq)
     }
 
@@ -283,10 +301,12 @@ impl SimWalDevice {
                     let seg = &mut g.segs[si];
                     if pad_to <= g.cfg.segment_size {
                         let pad_payload_len = (pad_to - off - FRAME_HEADER) as u32;
-                        let crc = frame_crc(PAD_LEN_MARKER, u64::from(pad_payload_len), g.epoch, &[]);
+                        let crc =
+                            frame_crc(PAD_LEN_MARKER, u64::from(pad_payload_len), g.epoch, &[]);
                         seg.data[off..off + 4].copy_from_slice(&PAD_LEN_MARKER.to_le_bytes());
                         seg.data[off + 4..off + 8].copy_from_slice(&crc.to_le_bytes());
-                        seg.data[off + 8..off + 16].copy_from_slice(&u64::from(pad_payload_len).to_le_bytes());
+                        seg.data[off + 8..off + 16]
+                            .copy_from_slice(&u64::from(pad_payload_len).to_le_bytes());
                         seg.data[off + 16..off + 24].copy_from_slice(&g.epoch.to_le_bytes());
                         seg.data[off + 24..pad_to].fill(0);
                         seg.written = seg.written.max(pad_to);
@@ -304,7 +324,9 @@ impl SimWalDevice {
             }
             let targets: Vec<usize> = g.segs.iter().map(|s| s.written).collect();
             let mut stall = g.rng.gen_range(0..3) as u32;
-            if let Some(Fault::FsyncStall { ticks }) = g.faults.take(FaultPoint::Fsync, None, &mut g.rng) {
+            if let Some(Fault::FsyncStall { ticks }) =
+                g.faults.take(FaultPoint::Fsync, None, &mut g.rng)
+            {
                 stall += ticks;
                 g.trace.count("fsync_stall");
                 g.trace.push(format!("FAULT fsync_stall ticks={ticks}"));
@@ -321,7 +343,9 @@ impl SimWalDevice {
         }
         g.synced_seq = g.synced_seq.max(target_seq);
         g.trace.count("fsyncs");
-        g.trace.push(format!("wal fdatasync durable_seq={target_seq} stall={stall}"));
+        g.trace.push(format!(
+            "wal fdatasync durable_seq={target_seq} stall={stall}"
+        ));
         Ok(g.synced_seq)
     }
 
@@ -381,7 +405,9 @@ impl SimWalDevice {
         let mut min_epoch = 1u64;
 
         // Replay segments in monotonic `gen_id` order (supports ring recycling).
-        let mut order: Vec<usize> = (0..g.segs.len()).filter(|&i| g.segs[i].gen_id > 0).collect();
+        let mut order: Vec<usize> = (0..g.segs.len())
+            .filter(|&i| g.segs[i].gen_id > 0)
+            .collect();
         order.sort_by_key(|&i| g.segs[i].gen_id);
         let mut end_seg = order.first().copied().unwrap_or(0);
         let mut end_off = 0usize;
@@ -396,7 +422,8 @@ impl SimWalDevice {
                 let len_raw = u32::from_le_bytes(data[off..off + 4].try_into().expect("4 bytes"));
                 let crc = u32::from_le_bytes(data[off + 4..off + 8].try_into().expect("4 bytes"));
                 let seq = u64::from_le_bytes(data[off + 8..off + 16].try_into().expect("8 bytes"));
-                let epoch = u64::from_le_bytes(data[off + 16..off + 24].try_into().expect("8 bytes"));
+                let epoch =
+                    u64::from_le_bytes(data[off + 16..off + 24].try_into().expect("8 bytes"));
 
                 if len_raw == 0 && crc == 0 && seq == 0 && epoch == 0 {
                     if data[off..].iter().all(|&b| b == 0) {
@@ -424,10 +451,8 @@ impl SimWalDevice {
                 }
 
                 let len = len_raw as usize;
-                let valid = seq == expect
-                    && epoch >= min_epoch
-                    && off + FRAME_HEADER + len <= size
-                    && {
+                let valid =
+                    seq == expect && epoch >= min_epoch && off + FRAME_HEADER + len <= size && {
                         let payload = &data[off + FRAME_HEADER..off + FRAME_HEADER + len];
                         frame_crc(len_raw, seq, epoch, payload) == crc
                     };
@@ -513,7 +538,11 @@ mod tests {
     #[test]
     fn synced_frames_survive_unsynced_may_vanish() {
         let dev = SimWalDevice::new(
-            WalConfig { segment_size: 256, segments: 4, block_align: 0 },
+            WalConfig {
+                segment_size: 256,
+                segments: 4,
+                block_align: 0,
+            },
             DstRng::new(3),
             Trace::new(),
             FaultPlan::none(),
@@ -535,7 +564,11 @@ mod tests {
     #[test]
     fn block_aligned_sync_seals_whole_blocks_and_recovers_cleanly() {
         let dev = SimWalDevice::new(
-            WalConfig { segment_size: 4096, segments: 4, block_align: 512 },
+            WalConfig {
+                segment_size: 4096,
+                segments: 4,
+                block_align: 512,
+            },
             DstRng::new(7),
             Trace::new(),
             FaultPlan::none(),
@@ -556,7 +589,11 @@ mod tests {
     #[test]
     fn block_aligned_sync_handles_sub_header_remainder_before_block_boundary() {
         let dev = SimWalDevice::new(
-            WalConfig { segment_size: 2048, segments: 4, block_align: 256 },
+            WalConfig {
+                segment_size: 2048,
+                segments: 4,
+                block_align: 256,
+            },
             DstRng::new(4),
             Trace::new(),
             FaultPlan::none(),
@@ -576,7 +613,11 @@ mod tests {
     #[test]
     fn recycled_segment_epoch_fence_rejects_stale_valid_crc_frames() {
         let dev = SimWalDevice::new(
-            WalConfig { segment_size: 512, segments: 2, block_align: 0 },
+            WalConfig {
+                segment_size: 512,
+                segments: 2,
+                block_align: 0,
+            },
             DstRng::new(11),
             Trace::new(),
             FaultPlan::none(),
@@ -610,7 +651,11 @@ mod tests {
         }
 
         let rec2 = dev.recover();
-        assert_eq!(rec2.frames.len(), 2, "stale epoch=1 ghost frame must never resurrect");
+        assert_eq!(
+            rec2.frames.len(),
+            2,
+            "stale epoch=1 ghost frame must never resurrect"
+        );
         assert!(rec2.torn_tail_truncated);
         assert_eq!(rec2.next_epoch, 3);
 

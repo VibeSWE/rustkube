@@ -1,5 +1,7 @@
 //! Rust ⇄ Rust end-to-end tests over in-memory transports.
 
+#![allow(clippy::unwrap_used)]
+
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};

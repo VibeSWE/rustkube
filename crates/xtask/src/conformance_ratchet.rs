@@ -600,9 +600,8 @@ pub fn classify_test(test_id: &str) -> (String, String) {
         "sig-node" => "07-kubelet-runtime",
         "sig-network" => "08-networking",
         "sig-storage" => "09-storage",
-        "sig-cli" => "10-ops-conformance",
-        "sig-instrumentation" => "10-ops-conformance",
-        "sig-architecture" => "10-ops-conformance",
+        // `sig-cli`, `sig-instrumentation`, `sig-architecture`, and any other SIGs
+        // map to `10-ops-conformance`.
         _ => "10-ops-conformance",
     };
 
@@ -673,55 +672,55 @@ pub fn parse_report_auto(raw: &str, hint_path: Option<&Path>) -> Result<ParsedRe
     parse_e2e_dry_run_text(raw)
 }
 
+#[derive(Deserialize)]
+struct GinkgoFailure {
+    #[serde(rename = "Message", default)]
+    message: String,
+}
+
+#[derive(Deserialize, Default)]
+struct GinkgoSuiteConfig {
+    #[serde(rename = "DryRun", default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+struct GinkgoSpecReport {
+    #[serde(rename = "ContainerHierarchyTexts", default)]
+    container_hierarchy_texts: Option<Vec<String>>,
+    #[serde(rename = "LeafNodeType", default)]
+    leaf_node_type: String,
+    #[serde(rename = "LeafNodeText", default)]
+    leaf_node_text: String,
+    #[serde(rename = "FullText", default)]
+    full_text: String,
+    #[serde(rename = "State", default)]
+    state: Option<String>,
+    #[serde(rename = "RunTime", default)]
+    run_time_ns: u64,
+    #[serde(rename = "Failure", default)]
+    failure: Option<GinkgoFailure>,
+}
+
+#[derive(Deserialize)]
+struct GinkgoSuiteReport {
+    #[serde(rename = "SuiteDescription", default)]
+    suite_description: Option<String>,
+    #[serde(rename = "SuiteSucceeded", default)]
+    suite_succeeded: Option<bool>,
+    #[serde(rename = "SuiteConfig", default)]
+    suite_config: Option<GinkgoSuiteConfig>,
+    #[serde(rename = "DryRun", default)]
+    dry_run: Option<bool>,
+    #[serde(rename = "SpecReports", default)]
+    spec_reports: Option<Vec<GinkgoSpecReport>>,
+}
+
 /// Parses a Ginkgo v2 JSON report (`--ginkgo.json-report`).
 ///
 /// Accepts both the standard top-level array of suite reports (`[Report, ...]`)
 /// produced by Ginkgo v2 and a single suite report object (`Report`).
 pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
-    #[derive(Deserialize)]
-    struct GinkgoFailure {
-        #[serde(rename = "Message", default)]
-        message: String,
-    }
-
-    #[derive(Deserialize, Default)]
-    struct GinkgoSuiteConfig {
-        #[serde(rename = "DryRun", default)]
-        dry_run: bool,
-    }
-
-    #[derive(Deserialize)]
-    struct GinkgoSpecReport {
-        #[serde(rename = "ContainerHierarchyTexts", default)]
-        container_hierarchy_texts: Option<Vec<String>>,
-        #[serde(rename = "LeafNodeType", default)]
-        leaf_node_type: String,
-        #[serde(rename = "LeafNodeText", default)]
-        leaf_node_text: String,
-        #[serde(rename = "FullText", default)]
-        full_text: String,
-        #[serde(rename = "State", default)]
-        state: Option<String>,
-        #[serde(rename = "RunTime", default)]
-        run_time_ns: u64,
-        #[serde(rename = "Failure", default)]
-        failure: Option<GinkgoFailure>,
-    }
-
-    #[derive(Deserialize)]
-    struct GinkgoSuiteReport {
-        #[serde(rename = "SuiteDescription", default)]
-        suite_description: Option<String>,
-        #[serde(rename = "SuiteSucceeded", default)]
-        suite_succeeded: Option<bool>,
-        #[serde(rename = "SuiteConfig", default)]
-        suite_config: Option<GinkgoSuiteConfig>,
-        #[serde(rename = "DryRun", default)]
-        dry_run: Option<bool>,
-        #[serde(rename = "SpecReports", default)]
-        spec_reports: Option<Vec<GinkgoSpecReport>>,
-    }
-
     let trimmed = raw.trim_start();
     let suites: Vec<GinkgoSuiteReport> = if trimmed.starts_with('[') {
         serde_json::from_str(raw)
@@ -776,7 +775,7 @@ pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
             if id.is_empty() || is_hook_name(&id) {
                 continue;
             }
-            let raw_state = spec.state.as_deref().map(str::trim).unwrap_or("");
+            let raw_state = spec.state.as_deref().map_or("", str::trim);
             if raw_state.is_empty() {
                 return Err(format!(
                     "missing or empty Ginkgo spec `State` for test `{id}`"
@@ -903,138 +902,81 @@ fn strip_trailing_ginkgo_labels(s: &str) -> &str {
     s
 }
 
-/// Parses a JUnit XML report (`--ginkgo.junit-report` or Sonobuoy `junit_01.xml`)
-/// without external XML crates.
-pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0usize;
-    let mut suite_name = String::new();
-    let mut dry_run = false;
-    let mut tests = Vec::new();
-    let mut saw_junit_root = false;
+struct ActiveJunitCase {
+    id: String,
+    duration_ms: u64,
+    outcome: ObservedOutcome,
+    failure_message: Option<String>,
+    in_failure_tag: Option<String>,
+    failure_body: String,
+}
 
-    struct ActiveCase {
-        id: String,
-        duration_ms: u64,
-        outcome: ObservedOutcome,
-        failure_message: Option<String>,
-        in_failure_tag: Option<String>,
-        failure_body: String,
+#[derive(Default)]
+struct JunitXmlState {
+    suite_name: String,
+    dry_run: bool,
+    tests: Vec<ObservedTest>,
+    saw_junit_root: bool,
+    active_case: Option<ActiveJunitCase>,
+    open_tags: Vec<String>,
+}
+
+impl JunitXmlState {
+    fn push_text(&mut self, chunk: &str, unescape: bool) {
+        if let Some(ref mut tc) = self.active_case {
+            if tc.in_failure_tag.is_some() && !chunk.is_empty() {
+                if unescape {
+                    tc.failure_body.push_str(&unescape_xml(chunk));
+                } else {
+                    tc.failure_body.push_str(chunk);
+                }
+            }
+        }
     }
 
-    let mut active_case: Option<ActiveCase> = None;
-    let mut open_tags: Vec<String> = Vec::new();
-
-    while pos < len {
-        let Some(lt_rel) = raw[pos..].find('<') else {
-            if let Some(ref mut tc) = active_case {
-                if tc.in_failure_tag.is_some() {
-                    tc.failure_body.push_str(&unescape_xml(&raw[pos..]));
+    fn handle_closing_tag(&mut self, closing_raw: &str) -> Result<(), String> {
+        let closing_name = closing_raw.trim();
+        if closing_name.is_empty() {
+            return Err("empty XML closing tag `</>` in JUnit report".to_owned());
+        }
+        match self.open_tags.pop() {
+            Some(expected) if expected == closing_name => {}
+            Some(expected) => {
+                return Err(format!(
+                    "mismatched closing tag `</{closing_name}>` in JUnit XML (expected `</{expected}>`)"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "unexpected closing tag `</{closing_name}>` with no matching opening tag in JUnit XML"
+                ));
+            }
+        }
+        if closing_name == "testcase" {
+            if let Some(tc) = self.active_case.take() {
+                if !tc.id.is_empty() && !is_hook_name(&tc.id) {
+                    self.tests.push(ObservedTest {
+                        id: tc.id,
+                        outcome: tc.outcome,
+                        duration_ms: tc.duration_ms,
+                        failure_message: tc.failure_message,
+                    });
                 }
             }
-            break;
-        };
-
-        let text_chunk = &raw[pos..pos + lt_rel];
-        if let Some(ref mut tc) = active_case {
-            if tc.in_failure_tag.is_some() && !text_chunk.is_empty() {
-                tc.failure_body.push_str(&unescape_xml(text_chunk));
+        } else if let Some(ref mut tc) = self.active_case {
+            if tc.in_failure_tag.as_deref() == Some(closing_name) {
+                let body = tc.failure_body.trim().to_owned();
+                if tc.failure_message.is_none() && !body.is_empty() {
+                    tc.failure_message = Some(body);
+                }
+                tc.in_failure_tag = None;
+                tc.failure_body.clear();
             }
         }
-        pos += lt_rel;
+        Ok(())
+    }
 
-        // XML comments: <!-- ... -->
-        if raw[pos..].starts_with("<!--") {
-            let Some(end_rel) = raw[pos + 4..].find("-->") else {
-                return Err("unterminated XML comment in JUnit report".to_owned());
-            };
-            pos += 4 + end_rel + 3;
-            continue;
-        }
-
-        // CDATA sections: <![CDATA[ ... ]]>
-        if raw[pos..].starts_with("<![CDATA[") {
-            let Some(end_rel) = raw[pos + 9..].find("]]>") else {
-                return Err("unterminated CDATA section in JUnit report".to_owned());
-            };
-            let cdata = &raw[pos + 9..pos + 9 + end_rel];
-            if let Some(ref mut tc) = active_case {
-                if tc.in_failure_tag.is_some() {
-                    tc.failure_body.push_str(cdata);
-                }
-            }
-            pos += 9 + end_rel + 3;
-            continue;
-        }
-
-        // Processing instructions (<?xml ...?>) and declarations (<!DOCTYPE ...>)
-        if raw[pos..].starts_with("<?") {
-            let Some(end_rel) = raw[pos + 2..].find("?>") else {
-                return Err("unterminated XML processing instruction".to_owned());
-            };
-            pos += 2 + end_rel + 2;
-            continue;
-        }
-        if raw[pos..].starts_with("<!") {
-            let Some(end_rel) = raw[pos + 2..].find('>') else {
-                return Err("unterminated XML declaration".to_owned());
-            };
-            pos += 2 + end_rel + 1;
-            continue;
-        }
-
-        // Parse element tag respecting quoted attributes.
-        let tag_end = find_xml_tag_end(raw, pos + 1)?;
-        let tag_inner = raw[pos + 1..tag_end].trim();
-        pos = tag_end + 1;
-
-        if tag_inner.is_empty() {
-            return Err("empty XML tag `<>` in JUnit report".to_owned());
-        }
-
-        if let Some(closing_raw) = tag_inner.strip_prefix('/') {
-            let closing_name = closing_raw.trim();
-            if closing_name.is_empty() {
-                return Err("empty XML closing tag `</>` in JUnit report".to_owned());
-            }
-            match open_tags.pop() {
-                Some(expected) if expected == closing_name => {}
-                Some(expected) => {
-                    return Err(format!(
-                        "mismatched closing tag `</{closing_name}>` in JUnit XML (expected `</{expected}>`)"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "unexpected closing tag `</{closing_name}>` with no matching opening tag in JUnit XML"
-                    ));
-                }
-            }
-            if closing_name == "testcase" {
-                if let Some(tc) = active_case.take() {
-                    if !tc.id.is_empty() && !is_hook_name(&tc.id) {
-                        tests.push(ObservedTest {
-                            id: tc.id,
-                            outcome: tc.outcome,
-                            duration_ms: tc.duration_ms,
-                            failure_message: tc.failure_message,
-                        });
-                    }
-                }
-            } else if let Some(ref mut tc) = active_case {
-                if tc.in_failure_tag.as_deref() == Some(closing_name) {
-                    let body = tc.failure_body.trim().to_owned();
-                    if tc.failure_message.is_none() && !body.is_empty() {
-                        tc.failure_message = Some(body);
-                    }
-                    tc.in_failure_tag = None;
-                    tc.failure_body.clear();
-                }
-            }
-            continue;
-        }
-
+    fn handle_opening_tag(&mut self, tag_inner: &str) -> Result<(), String> {
         let (self_closing, body) = match tag_inner.strip_suffix('/') {
             Some(stripped) => (true, stripped.trim()),
             None => (false, tag_inner),
@@ -1047,84 +989,31 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
         let attrs = parse_xml_attributes(attr_str)?;
 
         if !self_closing {
-            if tag_name == "testcase" && active_case.is_some() {
+            if tag_name == "testcase" && self.active_case.is_some() {
                 return Err(
                     "nested `<testcase>` element inside unclosed `<testcase>` in JUnit XML"
                         .to_owned(),
                 );
             }
-            open_tags.push(tag_name.to_owned());
+            self.open_tags.push(tag_name.to_owned());
         }
 
         match tag_name {
             "testsuites" => {
-                saw_junit_root = true;
+                self.saw_junit_root = true;
             }
             "testsuite" => {
-                saw_junit_root = true;
-                if suite_name.is_empty() {
+                self.saw_junit_root = true;
+                if self.suite_name.is_empty() {
                     if let Some(name) = attrs.get("name") {
-                        suite_name = name.clone();
+                        self.suite_name = name.clone();
                     }
                 }
             }
-            "testcase" => {
-                saw_junit_root = true;
-                let raw_name = attrs.get("name").cloned().unwrap_or_default();
-                let id = normalize_test_id(&raw_name);
-                let duration_ms = attrs
-                    .get("time")
-                    .and_then(|t| t.trim().parse::<f64>().ok())
-                    .filter(|secs| secs.is_finite() && *secs >= 0.0)
-                    .map(|secs| (secs * 1000.0).round() as u64)
-                    .unwrap_or(0);
-
-                let initial_outcome = match attrs.get("status").map(String::as_str) {
-                    Some("failed") | Some("error") | Some("panicked") | Some("timedout") => {
-                        ObservedOutcome::Failed
-                    }
-                    Some("aborted") | Some("interrupted") => ObservedOutcome::Aborted,
-                    Some("skipped") => ObservedOutcome::Skipped,
-                    Some("pending") => ObservedOutcome::Pending,
-                    _ => ObservedOutcome::Passed,
-                };
-
-                if self_closing {
-                    if !id.is_empty() && !is_hook_name(&id) {
-                        tests.push(ObservedTest {
-                            id,
-                            outcome: initial_outcome,
-                            duration_ms,
-                            failure_message: None,
-                        });
-                    }
-                } else {
-                    active_case = Some(ActiveCase {
-                        id,
-                        duration_ms,
-                        outcome: initial_outcome,
-                        failure_message: None,
-                        in_failure_tag: None,
-                        failure_body: String::new(),
-                    });
-                }
-            }
-            "failure" | "error" => {
-                if let Some(ref mut tc) = active_case {
-                    tc.outcome = ObservedOutcome::Failed;
-                    if let Some(msg) = attrs.get("message") {
-                        if !msg.trim().is_empty() {
-                            tc.failure_message = Some(msg.trim().to_owned());
-                        }
-                    }
-                    if !self_closing {
-                        tc.in_failure_tag = Some(tag_name.to_owned());
-                        tc.failure_body.clear();
-                    }
-                }
-            }
+            "testcase" => self.start_testcase(&attrs, self_closing),
+            "failure" | "error" => self.mark_failure(tag_name, &attrs, self_closing),
             "skipped" => {
-                if let Some(ref mut tc) = active_case {
+                if let Some(ref mut tc) = self.active_case {
                     if !matches!(
                         tc.outcome,
                         ObservedOutcome::Failed | ObservedOutcome::Aborted
@@ -1139,34 +1028,166 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
                         .get("value")
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) =>
             {
-                dry_run = true;
+                self.dry_run = true;
             }
             _ => {}
         }
+        Ok(())
     }
 
-    if let Some(unclosed) = open_tags.last() {
+    fn start_testcase(&mut self, attrs: &BTreeMap<String, String>, self_closing: bool) {
+        self.saw_junit_root = true;
+        let raw_name = attrs.get("name").cloned().unwrap_or_default();
+        let id = normalize_test_id(&raw_name);
+        let duration_ms = attrs
+            .get("time")
+            .and_then(|t| t.trim().parse::<f64>().ok())
+            .filter(|secs| secs.is_finite() && *secs >= 0.0)
+            .map_or(0, |secs| (secs * 1000.0).round() as u64);
+
+        let initial_outcome = match attrs.get("status").map(String::as_str) {
+            Some("failed" | "error" | "panicked" | "timedout") => ObservedOutcome::Failed,
+            Some("aborted" | "interrupted") => ObservedOutcome::Aborted,
+            Some("skipped") => ObservedOutcome::Skipped,
+            Some("pending") => ObservedOutcome::Pending,
+            _ => ObservedOutcome::Passed,
+        };
+
+        if self_closing {
+            if !id.is_empty() && !is_hook_name(&id) {
+                self.tests.push(ObservedTest {
+                    id,
+                    outcome: initial_outcome,
+                    duration_ms,
+                    failure_message: None,
+                });
+            }
+        } else {
+            self.active_case = Some(ActiveJunitCase {
+                id,
+                duration_ms,
+                outcome: initial_outcome,
+                failure_message: None,
+                in_failure_tag: None,
+                failure_body: String::new(),
+            });
+        }
+    }
+
+    fn mark_failure(
+        &mut self,
+        tag_name: &str,
+        attrs: &BTreeMap<String, String>,
+        self_closing: bool,
+    ) {
+        if let Some(ref mut tc) = self.active_case {
+            tc.outcome = ObservedOutcome::Failed;
+            if let Some(msg) = attrs.get("message") {
+                if !msg.trim().is_empty() {
+                    tc.failure_message = Some(msg.trim().to_owned());
+                }
+            }
+            if !self_closing {
+                tc.in_failure_tag = Some(tag_name.to_owned());
+                tc.failure_body.clear();
+            }
+        }
+    }
+}
+
+fn try_consume_special_xml(
+    raw: &str,
+    pos: usize,
+    state: &mut JunitXmlState,
+) -> Result<Option<usize>, String> {
+    let slice = &raw[pos..];
+    if slice.starts_with("<!--") {
+        let Some(end_rel) = raw[pos + 4..].find("-->") else {
+            return Err("unterminated XML comment in JUnit report".to_owned());
+        };
+        return Ok(Some(pos + 4 + end_rel + 3));
+    }
+    if slice.starts_with("<![CDATA[") {
+        let Some(end_rel) = raw[pos + 9..].find("]]>") else {
+            return Err("unterminated CDATA section in JUnit report".to_owned());
+        };
+        let cdata = &raw[pos + 9..pos + 9 + end_rel];
+        state.push_text(cdata, false);
+        return Ok(Some(pos + 9 + end_rel + 3));
+    }
+    if slice.starts_with("<?") {
+        let Some(end_rel) = raw[pos + 2..].find("?>") else {
+            return Err("unterminated XML processing instruction".to_owned());
+        };
+        return Ok(Some(pos + 2 + end_rel + 2));
+    }
+    if slice.starts_with("<!") {
+        let Some(end_rel) = raw[pos + 2..].find('>') else {
+            return Err("unterminated XML declaration".to_owned());
+        };
+        return Ok(Some(pos + 2 + end_rel + 1));
+    }
+    Ok(None)
+}
+
+/// Parses a JUnit XML report (`--ginkgo.junit-report` or Sonobuoy `junit_01.xml`)
+/// without external XML crates.
+pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
+    let len = raw.len();
+    let mut pos = 0usize;
+    let mut state = JunitXmlState::default();
+
+    while pos < len {
+        let Some(lt_rel) = raw[pos..].find('<') else {
+            state.push_text(&raw[pos..], true);
+            break;
+        };
+
+        state.push_text(&raw[pos..pos + lt_rel], true);
+        pos += lt_rel;
+
+        if let Some(next_pos) = try_consume_special_xml(raw, pos, &mut state)? {
+            pos = next_pos;
+            continue;
+        }
+
+        let tag_end = find_xml_tag_end(raw, pos + 1)?;
+        let tag_inner = raw[pos + 1..tag_end].trim();
+        pos = tag_end + 1;
+
+        if tag_inner.is_empty() {
+            return Err("empty XML tag `<>` in JUnit report".to_owned());
+        }
+
+        if let Some(closing_raw) = tag_inner.strip_prefix('/') {
+            state.handle_closing_tag(closing_raw)?;
+        } else {
+            state.handle_opening_tag(tag_inner)?;
+        }
+    }
+
+    if let Some(unclosed) = state.open_tags.last() {
         return Err(format!(
             "truncated JUnit XML report: unclosed `<{unclosed}>` element at end of file"
         ));
     }
 
-    if !saw_junit_root {
+    if !state.saw_junit_root {
         return Err(
             "XML document does not contain a JUnit `<testsuites>`, `<testsuite>`, or `<testcase>` element"
                 .to_owned(),
         );
     }
 
-    if suite_name.is_empty() {
-        suite_name = "Kubernetes e2e suite".to_owned();
+    if state.suite_name.is_empty() {
+        state.suite_name = "Kubernetes e2e suite".to_owned();
     }
 
     Ok(ParsedReport {
         format: ReportFormat::JunitXml,
-        suite_name,
-        dry_run,
-        tests,
+        suite_name: state.suite_name,
+        dry_run: state.dry_run,
+        tests: state.tests,
     })
 }
 
@@ -1320,6 +1341,68 @@ pub fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
+fn collect_dry_run_segments<'a>(slice: &[&'a str]) -> Vec<&'a str> {
+    let mut segs = Vec::new();
+    for line in slice {
+        let l = line.trim();
+        if l.is_empty() || is_ginkgo_source_location(l) || l.starts_with("Begin Captured") {
+            continue;
+        }
+        let seg = l.strip_prefix("[It] ").unwrap_or(l).trim();
+        if !seg.is_empty() {
+            segs.push(seg);
+        }
+    }
+    segs
+}
+
+fn flush_dry_run_block(
+    block: &[&str],
+    tests: &mut Vec<ObservedTest>,
+    seen: &mut BTreeSet<String>,
+    found: &mut bool,
+) {
+    let mut bullet_idx: Option<usize> = None;
+    let mut is_skipped = false;
+    for (idx, line) in block.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with('•') && t.contains('[') && t.contains("seconds]") {
+            bullet_idx = Some(idx);
+            break;
+        }
+        if (t.starts_with("S [") || t.starts_with("P [")) && t.contains("seconds]") {
+            is_skipped = true;
+            break;
+        }
+    }
+    if is_skipped {
+        *found = true;
+        return;
+    }
+    let Some(b_idx) = bullet_idx else {
+        return;
+    };
+    *found = true;
+
+    let mut segments = collect_dry_run_segments(&block[..b_idx]);
+    if segments.is_empty() && b_idx + 1 < block.len() {
+        segments = collect_dry_run_segments(&block[b_idx + 1..]);
+    }
+
+    if !segments.is_empty() {
+        let joined = segments.join(" ").replace(" [It] ", " ");
+        let id = normalize_test_id(&joined);
+        if !id.is_empty() && !is_hook_name(&id) && seen.insert(id.clone()) {
+            tests.push(ObservedTest {
+                id,
+                outcome: ObservedOutcome::Passed,
+                duration_ms: 0,
+                failure_message: None,
+            });
+        }
+    }
+}
+
 /// Parses stdout captured from `e2e.test --ginkgo.dry-run` (supports real
 /// Ginkgo v2 `--ginkgo.dry-run --ginkgo.v` separator-delimited blocks,
 /// bullet-prefixed multi-line blocks, and single-line test name lists).
@@ -1330,78 +1413,15 @@ pub fn parse_e2e_dry_run_text(raw: &str) -> Result<ParsedReport, String> {
     let lines: Vec<&str> = clean.lines().collect();
 
     // Strategy 1: Real Ginkgo v2 `--ginkgo.dry-run --ginkgo.v` blocks separated
-    // by `------------------------------` where spec text + `.go:line` precede
-    // `• [0.000 seconds]` (or bullet precedes spec text in older/custom output).
+    // by `------------------------------`.
     let mut found_separator_blocks = false;
     let mut block_lines: Vec<&str> = Vec::new();
-
-    let flush_block = |block: &[&str],
-                       tests: &mut Vec<ObservedTest>,
-                       seen: &mut BTreeSet<String>,
-                       found: &mut bool| {
-        let mut bullet_idx: Option<usize> = None;
-        let mut is_skipped = false;
-        for (idx, line) in block.iter().enumerate() {
-            let t = line.trim();
-            if t.starts_with('•') && t.contains('[') && t.contains("seconds]") {
-                bullet_idx = Some(idx);
-                break;
-            }
-            if (t.starts_with("S [") || t.starts_with("P [")) && t.contains("seconds]") {
-                is_skipped = true;
-                break;
-            }
-        }
-        if is_skipped {
-            *found = true;
-            return;
-        }
-        let Some(b_idx) = bullet_idx else {
-            return;
-        };
-        *found = true;
-
-        // Prefer lines before the bullet (real Ginkgo v2 `--ginkgo.v` layout);
-        // if empty, inspect lines after the bullet.
-        fn collect_segments<'a>(slice: &[&'a str]) -> Vec<&'a str> {
-            let mut segs = Vec::new();
-            for line in slice {
-                let l = line.trim();
-                if l.is_empty() || is_ginkgo_source_location(l) || l.starts_with("Begin Captured") {
-                    continue;
-                }
-                let seg = l.strip_prefix("[It] ").unwrap_or(l).trim();
-                if !seg.is_empty() {
-                    segs.push(seg);
-                }
-            }
-            segs
-        }
-
-        let mut segments = collect_segments(&block[..b_idx]);
-        if segments.is_empty() && b_idx + 1 < block.len() {
-            segments = collect_segments(&block[b_idx + 1..]);
-        }
-
-        if !segments.is_empty() {
-            let joined = segments.join(" ").replace(" [It] ", " ");
-            let id = normalize_test_id(&joined);
-            if !id.is_empty() && !is_hook_name(&id) && seen.insert(id.clone()) {
-                tests.push(ObservedTest {
-                    id,
-                    outcome: ObservedOutcome::Passed,
-                    duration_ms: 0,
-                    failure_message: None,
-                });
-            }
-        }
-    };
 
     for line in &lines {
         let trimmed = line.trim();
         if trimmed.starts_with("----") && trimmed.chars().all(|c| c == '-') {
             if !block_lines.is_empty() {
-                flush_block(
+                flush_dry_run_block(
                     &block_lines,
                     &mut tests,
                     &mut seen,
@@ -1414,7 +1434,7 @@ pub fn parse_e2e_dry_run_text(raw: &str) -> Result<ParsedReport, String> {
         }
     }
     if !block_lines.is_empty() {
-        flush_block(
+        flush_dry_run_block(
             &block_lines,
             &mut tests,
             &mut seen,
@@ -1490,32 +1510,10 @@ fn is_ginkgo_source_location(line: &str) -> bool {
     false
 }
 
-/// Synchronizes `conformance/ledger.toml` from a parsed upstream dry-run or
-/// test report.
-///
-/// * Filters to tests containing `[Conformance]` (when `conformance_only` is
-///   `true`) and excludes specs skipped/unfocused in a Ginkgo dry-run report.
-/// * Preserves all existing `pass` statuses, `since`, `notes`, and non-empty
-///   custom `track`/`owner` metadata.
-/// * Rejects removing any test that already reached `status = "pass"`.
-/// * Sorts all entries deterministically by `id`.
-pub fn sync_ledger(
-    existing: Option<&ConformanceLedger>,
+fn collect_sync_discovered_ids(
     report: &ParsedReport,
-    kubernetes_version: &str,
     conformance_only: bool,
-) -> Result<SyncResult, String> {
-    if let Some(base) = existing {
-        let base_violations = ledger::validate_ledger(base);
-        if !base_violations.is_empty() {
-            let msgs: Vec<String> = base_violations.into_iter().map(|v| v.message).collect();
-            return Err(format!(
-                "existing ledger failed validation before sync:\n  - {}",
-                msgs.join("\n  - ")
-            ));
-        }
-    }
-
+) -> Result<BTreeSet<String>, String> {
     let mut discovered_ids = BTreeSet::new();
     for test in &report.tests {
         // In Ginkgo v2 `--ginkgo.dry-run --ginkgo.focus='\[Conformance\]'`,
@@ -1546,6 +1544,36 @@ pub fn sync_ledger(
                 .to_owned(),
         );
     }
+    Ok(discovered_ids)
+}
+
+/// Synchronizes `conformance/ledger.toml` from a parsed upstream dry-run or
+/// test report.
+///
+/// * Filters to tests containing `[Conformance]` (when `conformance_only` is
+///   `true`) and excludes specs skipped/unfocused in a Ginkgo dry-run report.
+/// * Preserves all existing `pass` statuses, `since`, `notes`, and non-empty
+///   custom `track`/`owner` metadata.
+/// * Rejects removing any test that already reached `status = "pass"`.
+/// * Sorts all entries deterministically by `id`.
+pub fn sync_ledger(
+    existing: Option<&ConformanceLedger>,
+    report: &ParsedReport,
+    kubernetes_version: &str,
+    conformance_only: bool,
+) -> Result<SyncResult, String> {
+    if let Some(base) = existing {
+        let base_violations = ledger::validate_ledger(base);
+        if !base_violations.is_empty() {
+            let msgs: Vec<String> = base_violations.into_iter().map(|v| v.message).collect();
+            return Err(format!(
+                "existing ledger failed validation before sync:\n  - {}",
+                msgs.join("\n  - ")
+            ));
+        }
+    }
+
+    let discovered_ids = collect_sync_discovered_ids(report, conformance_only)?;
 
     let mut existing_map: BTreeMap<&str, &TestEntry> = BTreeMap::new();
     if let Some(base) = existing {
@@ -1729,20 +1757,22 @@ pub fn merge_parsed_reports(primary: ParsedReport, secondary: ParsedReport) -> P
     }
 }
 
-/// Evaluates an observed conformance report against `baseline`, enforcing the
-/// monotonic pass-only ratchet.
-///
-/// Rejects dry-run reports (`report.dry_run == true` or
-/// [`ReportFormat::DryRunText`]), empty reports (`report.tests.is_empty()`),
-/// and empty baseline ledgers (`baseline.tests.is_empty()`).
-/// Any `pass` entry in `baseline` that is observed as `Failed`, `Aborted`,
-/// `Skipped`, `Pending`, or (in full-suite mode) is **missing** from `report`
-/// is recorded as a regression and sets `summary.ratchet_ok = false`.
-pub fn evaluate_report(
+struct EvaluatedEntries {
+    regressions: Vec<RatchetRegression>,
+    promotions: Vec<LedgerPromotion>,
+    newly_passed: Vec<String>,
+    unchanged_pass: usize,
+    unchanged_pending: usize,
+    ledger_passed_before: usize,
+    observed_ledger_total: usize,
+    untracked_in_report: Vec<String>,
+    updated_entries: Vec<TestEntry>,
+}
+
+fn validate_evaluation_inputs(
     baseline: &ConformanceLedger,
     report: &ParsedReport,
-    ctx: &EvaluationContext<'_>,
-) -> Result<RatchetEvaluation, String> {
+) -> Result<(), String> {
     if report.format == ReportFormat::DryRunText {
         return Err(
             "refusing to evaluate dry-run plaintext report: `run` and `verify`/`apply-report` \
@@ -1764,15 +1794,6 @@ pub fn evaluate_report(
                 .to_owned(),
         );
     }
-
-    let promote = ctx.promote;
-    let since_stamp = ctx.since_stamp;
-    let run_id = ctx.run_id;
-    let timestamp_utc = ctx.timestamp_utc;
-    let git_sha = ctx.git_sha;
-    let runner_label = ctx.runner_label;
-    let runner_exit_code = ctx.runner_exit_code;
-    let scoped = ctx.scoped;
     let base_violations = ledger::validate_ledger(baseline);
     if !base_violations.is_empty() {
         let msgs: Vec<String> = base_violations.into_iter().map(|v| v.message).collect();
@@ -1788,24 +1809,14 @@ pub fn evaluate_report(
                 .to_owned(),
         );
     }
+    Ok(())
+}
 
-    // Aggregate observed outcomes by test ID deterministically regardless of
-    // encounter order (`Failed` > `Aborted` > `Skipped` > `Pending` > `Passed`)
-    // so neither `(passed, skipped)` nor `(skipped, passed)` can hide a regression.
-    let mut observed: BTreeMap<&str, &ObservedTest> = BTreeMap::new();
-    for test in &report.tests {
-        match observed.get(test.id.as_str()) {
-            None => {
-                observed.insert(test.id.as_str(), test);
-            }
-            Some(existing) => {
-                if should_replace_outcome(existing, test) {
-                    observed.insert(test.id.as_str(), test);
-                }
-            }
-        }
-    }
-
+fn evaluate_ledger_entries(
+    baseline: &ConformanceLedger,
+    observed: &BTreeMap<&str, &ObservedTest>,
+    ctx: &EvaluationContext<'_>,
+) -> Result<EvaluatedEntries, String> {
     let mut regressions = Vec::new();
     let mut promotions = Vec::new();
     let mut newly_passed = Vec::new();
@@ -1814,7 +1825,6 @@ pub fn evaluate_report(
     let mut ledger_passed_before = 0usize;
     let mut observed_ledger_total = 0usize;
     let mut tracked_ids = BTreeSet::new();
-
     let mut updated_entries = Vec::with_capacity(baseline.tests.len());
 
     for entry in &baseline.tests {
@@ -1847,7 +1857,7 @@ pub fn evaluate_report(
                             ),
                         });
                     }
-                    None if scoped => {
+                    None if ctx.scoped => {
                         unchanged_pass += 1;
                     }
                     None => {
@@ -1873,13 +1883,13 @@ pub fn evaluate_report(
                         owner: entry.owner.clone(),
                         from_status: "pending".to_owned(),
                         to_status: "pass".to_owned(),
-                        since: since_stamp.to_owned(),
+                        since: ctx.since_stamp.to_owned(),
                     });
                     let mut next = entry.clone();
-                    if promote {
+                    if ctx.promote {
                         next.status = TestStatus::Pass;
                         if next.since.is_empty() {
-                            next.since = since_stamp.to_owned();
+                            next.since = ctx.since_stamp.to_owned();
                         }
                     } else {
                         unchanged_pending += 1;
@@ -1908,23 +1918,69 @@ pub fn evaluate_report(
         );
     }
 
-    let mut untracked_in_report = Vec::new();
-    for id in observed.keys() {
-        if !tracked_ids.contains(*id) {
-            untracked_in_report.push((*id).to_owned());
+    let untracked_in_report = observed
+        .keys()
+        .filter(|id| !tracked_ids.contains(**id))
+        .map(|id| (*id).to_owned())
+        .collect();
+
+    Ok(EvaluatedEntries {
+        regressions,
+        promotions,
+        newly_passed,
+        unchanged_pass,
+        unchanged_pending,
+        ledger_passed_before,
+        observed_ledger_total,
+        untracked_in_report,
+        updated_entries,
+    })
+}
+
+/// Evaluates an observed conformance report against `baseline`, enforcing the
+/// monotonic pass-only ratchet.
+///
+/// Rejects dry-run reports (`report.dry_run == true` or
+/// [`ReportFormat::DryRunText`]), empty reports (`report.tests.is_empty()`),
+/// and empty baseline ledgers (`baseline.tests.is_empty()`).
+/// Any `pass` entry in `baseline` that is observed as `Failed`, `Aborted`,
+/// `Skipped`, `Pending`, or (in full-suite mode) is **missing** from `report`
+/// is recorded as a regression and sets `summary.ratchet_ok = false`.
+pub fn evaluate_report(
+    baseline: &ConformanceLedger,
+    report: &ParsedReport,
+    ctx: &EvaluationContext<'_>,
+) -> Result<RatchetEvaluation, String> {
+    validate_evaluation_inputs(baseline, report)?;
+
+    // Aggregate observed outcomes by test ID deterministically regardless of
+    // encounter order (`Failed` > `Aborted` > `Skipped` > `Pending` > `Passed`)
+    // so neither `(passed, skipped)` nor `(skipped, passed)` can hide a regression.
+    let mut observed: BTreeMap<&str, &ObservedTest> = BTreeMap::new();
+    for test in &report.tests {
+        match observed.get(test.id.as_str()) {
+            None => {
+                observed.insert(test.id.as_str(), test);
+            }
+            Some(existing) => {
+                if should_replace_outcome(existing, test) {
+                    observed.insert(test.id.as_str(), test);
+                }
+            }
         }
     }
 
-    let ratchet_ok = regressions.is_empty();
-    let applied_promotions = promote && ratchet_ok && !promotions.is_empty();
+    let eval = evaluate_ledger_entries(baseline, &observed, ctx)?;
+    let ratchet_ok = eval.regressions.is_empty();
+    let applied_promotions = ctx.promote && ratchet_ok && !eval.promotions.is_empty();
 
     // Never mutate the ledger when regressions occurred.
-    let updated_ledger = if ratchet_ok && promote {
+    let updated_ledger = if ratchet_ok && ctx.promote {
         ConformanceLedger {
             schema_version: baseline.schema_version,
             kubernetes_version: baseline.kubernetes_version.clone(),
             wire_content_type: baseline.wire_content_type.clone(),
-            tests: updated_entries,
+            tests: eval.updated_entries,
         }
     } else {
         baseline.clone()
@@ -1966,39 +2022,39 @@ pub fn evaluate_report(
 
     let summary = RunSummary {
         schema_version: baseline.schema_version,
-        run_id: run_id.to_owned(),
-        timestamp_utc: timestamp_utc.to_owned(),
-        git_sha: git_sha.to_owned(),
+        run_id: ctx.run_id.to_owned(),
+        timestamp_utc: ctx.timestamp_utc.to_owned(),
+        git_sha: ctx.git_sha.to_owned(),
         kubernetes_version: baseline.kubernetes_version.clone(),
         wire_content_type: baseline.wire_content_type.clone(),
-        runner: runner_label.to_owned(),
-        runner_exit_code,
+        runner: ctx.runner_label.to_owned(),
+        runner_exit_code: ctx.runner_exit_code,
         ledger_total: baseline.tests.len(),
-        ledger_passed_before,
+        ledger_passed_before: eval.ledger_passed_before,
         ledger_passed_after,
         ledger_pending_after,
         observed_total: observed.len(),
-        observed_ledger_total,
-        scoped,
+        observed_ledger_total: eval.observed_ledger_total,
+        scoped: ctx.scoped,
         observed_passed,
         observed_failed,
         observed_skipped,
-        newly_passed_count: newly_passed.len(),
+        newly_passed_count: eval.newly_passed.len(),
         promoted: applied_promotions,
-        regression_count: regressions.len(),
+        regression_count: eval.regressions.len(),
         ratchet_ok,
-        regressions: regressions.clone(),
-        newly_passed,
+        regressions: eval.regressions.clone(),
+        newly_passed: eval.newly_passed,
     };
 
     let diff = LedgerDiff {
-        run_id: run_id.to_owned(),
+        run_id: ctx.run_id.to_owned(),
         applied_promotions,
-        unchanged_pass,
-        unchanged_pending,
-        promotions,
-        regressions,
-        untracked_in_report,
+        unchanged_pass: eval.unchanged_pass,
+        unchanged_pending: eval.unchanged_pending,
+        promotions: eval.promotions,
+        regressions: eval.regressions,
+        untracked_in_report: eval.untracked_in_report,
     };
 
     Ok(RatchetEvaluation {
@@ -2609,6 +2665,95 @@ pub fn run_e2e_dry_run(e2e_bin: &Path, focus: &str) -> Result<(ParsedReport, Str
     }
 }
 
+type RunnerOutput = (Option<i32>, Option<String>, Option<String>);
+
+fn run_e2e_backend(config: &RunConfig, run_dir: &Path) -> Result<RunnerOutput, String> {
+    let raw_report_json_path = run_dir.join(".runner-report.json");
+    let raw_junit_xml_path = run_dir.join(".runner-junit.xml");
+    let args = build_e2e_args(config, &raw_report_json_path, &raw_junit_xml_path)?;
+    let status = Command::new(&config.e2e_bin)
+        .args(&args)
+        .status()
+        .map_err(|err| format!("failed to invoke `{}`: {err}", config.e2e_bin.display()))?;
+
+    let json_raw = fs::read_to_string(&raw_report_json_path).ok();
+    let junit_raw = fs::read_to_string(&raw_junit_xml_path).ok();
+    let _ = fs::remove_file(&raw_report_json_path);
+    let _ = fs::remove_file(&raw_junit_xml_path);
+
+    Ok((status.code(), json_raw, junit_raw))
+}
+
+fn run_sonobuoy_backend(
+    config: &RunConfig,
+    args: &[String],
+    run_dir: &Path,
+) -> Result<RunnerOutput, String> {
+    let status = Command::new(&config.sonobuoy_bin)
+        .args(args)
+        .status()
+        .map_err(|err| {
+            format!(
+                "failed to invoke `{}`: {err}",
+                config.sonobuoy_bin.display()
+            )
+        })?;
+
+    if !status.success() {
+        return Err(format!(
+            "`{} run` exited with non-zero status {status}; refusing to invoke \
+             `sonobuoy retrieve` to avoid ingesting stale artifacts from a prior run",
+            config.sonobuoy_bin.display()
+        ));
+    }
+
+    let tarball = run_dir.join("sonobuoy-results.tar.gz");
+    let mut retrieve = Command::new(&config.sonobuoy_bin);
+    retrieve.args(["retrieve", "--filename", "sonobuoy-results.tar.gz"]);
+    if let Some(ref kubeconfig) = config.kubeconfig {
+        retrieve.arg(format!("--kubeconfig={}", kubeconfig.display()));
+    }
+    retrieve.arg(run_dir);
+    let retrieve_status = retrieve.status().map_err(|err| {
+        format!(
+            "failed to invoke `{} retrieve`: {err}",
+            config.sonobuoy_bin.display()
+        )
+    })?;
+    if !retrieve_status.success() {
+        return Err(format!(
+            "`sonobuoy retrieve` exited with status {retrieve_status}"
+        ));
+    }
+
+    let extract_dir = run_dir.join(".sonobuoy-extract");
+    fs::create_dir_all(&extract_dir).map_err(|err| {
+        format!(
+            "failed to create sonobuoy extract dir `{}`: {err}",
+            extract_dir.display()
+        )
+    })?;
+    let tar_status = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&extract_dir)
+        .status()
+        .map_err(|err| format!("failed to extract sonobuoy tarball: {err}"))?;
+    if !tar_status.success() {
+        return Err(format!(
+            "`tar -xzf` failed extracting sonobuoy results ({tar_status})"
+        ));
+    }
+
+    let junit_raw = find_sonobuoy_junit(&extract_dir).and_then(|p| fs::read_to_string(p).ok());
+    let json_raw = find_sonobuoy_json(&extract_dir).and_then(|p| fs::read_to_string(p).ok());
+    let _ = fs::remove_dir_all(&extract_dir);
+    let _ = fs::remove_file(&tarball);
+
+    Ok((status.code(), json_raw, junit_raw))
+}
+
 /// Executes an end-to-end conformance run using unmodified `e2e.test` or
 /// `sonobuoy`, enforces native Protobuf wire transport, evaluates the ratchet,
 /// archives all 4 immutable run artifacts, and optionally promotes passing tests.
@@ -2661,93 +2806,13 @@ pub fn execute_conformance_run(
     let (run_id, run_dir) = create_unique_run_dir(&config.archive_dir, requested_run_id)?;
     let mut run_dir_guard = ArchiveDirGuard::new(run_dir.clone());
 
-    let raw_report_json_path = run_dir.join(".runner-report.json");
-    let raw_junit_xml_path = run_dir.join(".runner-junit.xml");
-
     let (runner_exit_code, raw_ginkgo_json, raw_junit_xml) = match config.runner {
-        ConformanceRunner::E2e => {
-            let args = build_e2e_args(config, &raw_report_json_path, &raw_junit_xml_path)?;
-            let status = Command::new(&config.e2e_bin)
-                .args(&args)
-                .status()
-                .map_err(|err| format!("failed to invoke `{}`: {err}", config.e2e_bin.display()))?;
-
-            let json_raw = fs::read_to_string(&raw_report_json_path).ok();
-            let junit_raw = fs::read_to_string(&raw_junit_xml_path).ok();
-            let _ = fs::remove_file(&raw_report_json_path);
-            let _ = fs::remove_file(&raw_junit_xml_path);
-
-            (status.code(), json_raw, junit_raw)
-        }
+        ConformanceRunner::E2e => run_e2e_backend(config, &run_dir)?,
         ConformanceRunner::Sonobuoy => {
             let args = validated_sonobuoy_args
                 .as_deref()
                 .expect("validated sonobuoy args");
-            let status = Command::new(&config.sonobuoy_bin)
-                .args(args)
-                .status()
-                .map_err(|err| {
-                    format!(
-                        "failed to invoke `{}`: {err}",
-                        config.sonobuoy_bin.display()
-                    )
-                })?;
-
-            if !status.success() {
-                return Err(format!(
-                    "`{} run` exited with non-zero status {status}; refusing to invoke \
-                     `sonobuoy retrieve` to avoid ingesting stale artifacts from a prior run",
-                    config.sonobuoy_bin.display()
-                ));
-            }
-
-            let tarball = run_dir.join("sonobuoy-results.tar.gz");
-            let mut retrieve = Command::new(&config.sonobuoy_bin);
-            retrieve.args(["retrieve", "--filename", "sonobuoy-results.tar.gz"]);
-            if let Some(ref kubeconfig) = config.kubeconfig {
-                retrieve.arg(format!("--kubeconfig={}", kubeconfig.display()));
-            }
-            retrieve.arg(&run_dir);
-            let retrieve_status = retrieve.status().map_err(|err| {
-                format!(
-                    "failed to invoke `{} retrieve`: {err}",
-                    config.sonobuoy_bin.display()
-                )
-            })?;
-            if !retrieve_status.success() {
-                return Err(format!(
-                    "`sonobuoy retrieve` exited with status {retrieve_status}"
-                ));
-            }
-
-            let extract_dir = run_dir.join(".sonobuoy-extract");
-            fs::create_dir_all(&extract_dir).map_err(|err| {
-                format!(
-                    "failed to create sonobuoy extract dir `{}`: {err}",
-                    extract_dir.display()
-                )
-            })?;
-            let tar_status = Command::new("tar")
-                .args(["-xzf"])
-                .arg(&tarball)
-                .arg("-C")
-                .arg(&extract_dir)
-                .status()
-                .map_err(|err| format!("failed to extract sonobuoy tarball: {err}"))?;
-            if !tar_status.success() {
-                return Err(format!(
-                    "`tar -xzf` failed extracting sonobuoy results ({tar_status})"
-                ));
-            }
-
-            let junit_raw =
-                find_sonobuoy_junit(&extract_dir).and_then(|p| fs::read_to_string(p).ok());
-            let json_raw =
-                find_sonobuoy_json(&extract_dir).and_then(|p| fs::read_to_string(p).ok());
-            let _ = fs::remove_dir_all(&extract_dir);
-            let _ = fs::remove_file(&tarball);
-
-            (status.code(), json_raw, junit_raw)
+            run_sonobuoy_backend(config, args, &run_dir)?
         }
     };
 
@@ -2877,8 +2942,7 @@ pub fn build_ledger_header(kubernetes_version: &str, tarball_sha256: Option<&str
 pub fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Detects the short git commit SHA (`HEAD`) near `anchor_path`, returning `"nogit"` on failure.

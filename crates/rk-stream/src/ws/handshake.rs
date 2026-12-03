@@ -87,14 +87,16 @@ pub fn base64(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
         ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for i in 0..4 {
             if i <= chunk.len() {
-                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 0x3F) as usize]));
+                if let Some(&ch) = ALPHABET.get(((n >> (18 - 6 * i)) & 0x3F) as usize) {
+                    out.push(char::from(ch));
+                }
             } else {
                 out.push('=');
             }
@@ -121,11 +123,19 @@ pub fn sha1(input: &[u8]) -> [u8; 20] {
     msg.extend_from_slice(&bit_len.to_be_bytes());
     for block in msg.chunks_exact(64) {
         let mut w = [0u32; 80];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (dst, word) in w.iter_mut().zip(block.chunks_exact(4)) {
+            if let Some(&bytes) = word.first_chunk::<4>() {
+                *dst = u32::from_be_bytes(bytes);
+            }
         }
         for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            if let (Some(&w3), Some(&w8), Some(&w14), Some(&w16)) =
+                (w.get(i - 3), w.get(i - 8), w.get(i - 14), w.get(i - 16))
+            {
+                if let Some(slot) = w.get_mut(i) {
+                    *slot = (w3 ^ w8 ^ w14 ^ w16).rotate_left(1);
+                }
+            }
         }
         let [mut a, mut b, mut c, mut d, mut e] = h;
         for (i, wi) in w.iter().enumerate() {
@@ -172,7 +182,14 @@ mod tests {
 
     #[test]
     fn sha1_and_base64_vectors() {
-        let hex = |d: [u8; 20]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let hex = |d: [u8; 20]| {
+            use std::fmt::Write as _;
+            let mut s = String::with_capacity(40);
+            for b in d {
+                let _ = write!(s, "{b:02x}");
+            }
+            s
+        };
         assert_eq!(
             hex(sha1(b"abc")),
             "a9993e364706816aba3e25717850c26c9cd0d89d"

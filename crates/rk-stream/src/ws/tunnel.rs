@@ -144,15 +144,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsTunnel<T> {
             }
             if this.read_drives_write {
                 match this.poll_read_side_drain(cx) {
-                    Poll::Ready(Ok(())) => {}
                     // The peer may already be gone; that only ends the handshake early.
                     Poll::Ready(Err(_)) if this.read_closed => this.wbuf.clear(),
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     // Finish the closing handshake — Close written *and flushed* — before
                     // reporting EOF.
                     Poll::Pending if this.read_closed => return Poll::Pending,
-                    // A Pong still on its way out: keep reading meanwhile.
-                    Poll::Pending => {}
+                    // Completed drain, or a Pong still on its way out: keep reading meanwhile.
+                    Poll::Ready(Ok(())) | Poll::Pending => {}
                 }
             }
             if this.read_closed {
@@ -188,7 +187,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsTunnel<T> {
                 None => {
                     let start = this.rbuf.len();
                     this.rbuf.resize(start + READ_CHUNK, 0);
-                    let mut read = ReadBuf::new(&mut this.rbuf[start..]);
+                    let tail = this.rbuf.get_mut(start..).unwrap_or(&mut []);
+                    let mut read = ReadBuf::new(tail);
                     let res = Pin::new(&mut this.io).poll_read(cx, &mut read);
                     let n = read.filled().len();
                     this.rbuf.truncate(start + n);
@@ -220,8 +220,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsTunnel<T> {
             std::task::ready!(this.poll_drain(cx))?;
         }
         let n = data.len().min(this.max_message);
+        let chunk = data.get(..n).unwrap_or(data);
         this.codec
-            .encode_frame(opcode::BINARY, &[&data[..n]], &mut this.wbuf);
+            .encode_frame(opcode::BINARY, &[chunk], &mut this.wbuf);
         if let Poll::Ready(Err(err)) = this.poll_drain(cx) {
             return Poll::Ready(Err(err));
         }

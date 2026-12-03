@@ -278,78 +278,14 @@ impl CniRuntime {
         self.journal.write_pending(&journal_entry)?;
 
         // 4. Execute plugin chain in strict forward order (0..N), threading prevResult.
-        //    Funnel ALL per-step errors (`build_plugin_stdin`, `exec`, JSON decode)
-        //    through the same reverse-DEL rollback path.
-        let mut prev_result: Option<CniResult> = None;
-        for (idx, plugin) in effective_config.plugins.iter().enumerate() {
-            let step_res: Result<CniResult, CniError> = (|| {
-                let stdin_bytes = effective_config.build_plugin_stdin(
-                    plugin,
-                    prev_result.as_ref(),
-                    Some(&attachment.runtime_config),
-                    None,
-                )?;
-                let env = ExecEnv {
-                    command: CniCommand::Add,
-                    container_id: Some(&attachment.container_id),
-                    netns: Some(&netns_str),
-                    ifname: Some(&attachment.ifname),
-                    cni_args: Some(&cni_args),
-                };
-                let out = self
-                    .executor
-                    .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
-                serde_json::from_slice(&out.stdout).map_err(|e| {
-                    CniError::json(
-                        format!("decode CNI ADD result from '{}'", plugin.plugin_type),
-                        e,
-                    )
-                })
-            })();
-
-            match step_res {
-                Ok(parsed) => {
-                    prev_result = Some(parsed);
-                    journal_entry.completed_plugins = idx + 1;
-                    journal_entry.result = prev_result.clone();
-
-                    if failpoint == FailPoint::AfterPluginAdd(idx) {
-                        // Persist partial progress and abort WITHOUT cleanup to simulate SIGKILL!
-                        let _ = self.journal.write_pending(&journal_entry);
-                        return Err(CniError::new(CniErrorKind::SimulatedCrash {
-                            point: "AfterPluginAdd",
-                        }));
-                    }
-                }
-                Err(add_err) => {
-                    // Roll back in strict reverse order including plugin `idx` (which may have
-                    // partially allocated IPAM state before failing or returning invalid JSON).
-                    let rollback_res = self.exec_reverse_del(
-                        &effective_config,
-                        idx,
-                        attachment,
-                        &cni_args,
-                        prev_result.as_ref(),
-                        DelErrorMode::BestEffortContinue,
-                        FailPoint::None,
-                    );
-                    if rollback_res.is_ok() {
-                        let _ = self.journal.remove_pending(
-                            &effective_config.name,
-                            &attachment.container_id,
-                            &attachment.ifname,
-                        );
-                    }
-                    // If rollback failed, keep `.pending` on disk so `recover_pending()` retries!
-                    return Err(add_err);
-                }
-            }
-        }
-
-        let mut final_result = prev_result.unwrap_or_else(|| CniResult {
-            cni_version: effective_config.cni_version.clone(),
-            ..Default::default()
-        });
+        let mut final_result = self.exec_forward_add_chain(
+            &effective_config,
+            attachment,
+            &netns_str,
+            &cni_args,
+            &mut journal_entry,
+            failpoint,
+        )?;
 
         // 5. Apply ADR-023 per-route RTAX_MTU clamping inside the pod netns (keeping veth 1500+GSO/GRO).
         if let Err(clamp_err) = apply_pod_route_mtu_clamp(&attachment.netns, &mtu_plan) {
@@ -392,6 +328,87 @@ impl CniRuntime {
         // 7. Atomically commit the durable journal record (`pending` -> `committed` + fsync).
         self.journal.commit(&journal_entry, final_result.clone())?;
         Ok(final_result)
+    }
+
+    fn exec_forward_add_chain(
+        &self,
+        effective_config: &NetworkConfigList,
+        attachment: &Attachment,
+        netns_str: &str,
+        cni_args: &str,
+        journal_entry: &mut JournalEntry,
+        failpoint: FailPoint,
+    ) -> Result<CniResult, CniError> {
+        let mut prev_result: Option<CniResult> = None;
+        for (idx, plugin) in effective_config.plugins.iter().enumerate() {
+            let step_res: Result<CniResult, CniError> = (|| {
+                let stdin_bytes = effective_config.build_plugin_stdin(
+                    plugin,
+                    prev_result.as_ref(),
+                    Some(&attachment.runtime_config),
+                    None,
+                )?;
+                let env = ExecEnv {
+                    command: CniCommand::Add,
+                    container_id: Some(&attachment.container_id),
+                    netns: Some(netns_str),
+                    ifname: Some(&attachment.ifname),
+                    cni_args: Some(cni_args),
+                };
+                let out = self
+                    .executor
+                    .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
+                serde_json::from_slice(&out.stdout).map_err(|e| {
+                    CniError::json(
+                        format!("decode CNI ADD result from '{}'", plugin.plugin_type),
+                        e,
+                    )
+                })
+            })();
+
+            match step_res {
+                Ok(parsed) => {
+                    prev_result = Some(parsed);
+                    journal_entry.completed_plugins = idx + 1;
+                    journal_entry.result = prev_result.clone();
+
+                    if failpoint == FailPoint::AfterPluginAdd(idx) {
+                        // Persist partial progress and abort WITHOUT cleanup to simulate SIGKILL!
+                        let _ = self.journal.write_pending(journal_entry);
+                        return Err(CniError::new(CniErrorKind::SimulatedCrash {
+                            point: "AfterPluginAdd",
+                        }));
+                    }
+                }
+                Err(add_err) => {
+                    // Roll back in strict reverse order including plugin `idx` (which may have
+                    // partially allocated IPAM state before failing or returning invalid JSON).
+                    let rollback_res = self.exec_reverse_del(
+                        effective_config,
+                        idx,
+                        attachment,
+                        cni_args,
+                        prev_result.as_ref(),
+                        DelErrorMode::BestEffortContinue,
+                        FailPoint::None,
+                    );
+                    if rollback_res.is_ok() {
+                        let _ = self.journal.remove_pending(
+                            &effective_config.name,
+                            &attachment.container_id,
+                            &attachment.ifname,
+                        );
+                    }
+                    // If rollback failed, keep `.pending` on disk so `recover_pending()` retries!
+                    return Err(add_err);
+                }
+            }
+        }
+
+        Ok(prev_result.unwrap_or_else(|| CniResult {
+            cni_version: effective_config.cni_version.clone(),
+            ..Default::default()
+        }))
     }
 
     /// Detach a sandbox from `config` by executing the plugin chain in **strict
@@ -440,7 +457,7 @@ impl CniRuntime {
             .as_ref()
             .or(committed.as_ref())
             .or(pending.as_ref());
-        let effective_config = journaled.map(|e| &e.config_list).unwrap_or(config);
+        let effective_config = journaled.map_or(config, |e| &e.config_list);
         let prev_result = deleting
             .as_ref()
             .and_then(|e| e.result.as_ref())
@@ -735,141 +752,155 @@ impl CniRuntime {
 
         // 1. Replay interrupted `.deleting` entries first.
         for entry in deleting_scan.entries {
-            let _guard = self.locker.lock_sandbox(&entry.container_id);
-            let va = ValidAttachment {
-                container_id: entry.container_id.clone(),
-                ifname: entry.ifname.clone(),
-            };
-
-            let Some(current) = self.journal.load_deleting(
-                &entry.network_name,
-                &entry.container_id,
-                &entry.ifname,
-            )?
-            else {
-                continue;
-            };
-
-            let attachment = current.to_attachment();
-            let cni_args = attachment.pod_args.to_cni_args().unwrap_or_default();
-            let last_idx = current.config_list.plugins.len().saturating_sub(1);
-
-            match self.exec_reverse_del(
-                &current.config_list,
-                last_idx,
-                &attachment,
-                &cni_args,
-                current.result.as_ref(),
-                DelErrorMode::BestEffortContinue,
-                FailPoint::None,
-            ) {
-                Ok(()) => {
-                    self.journal.remove_committed(
-                        &current.network_name,
-                        &current.container_id,
-                        &current.ifname,
-                    )?;
-                    self.journal.remove_pending(
-                        &current.network_name,
-                        &current.container_id,
-                        &current.ifname,
-                    )?;
-                    self.journal.remove_deleting(
-                        &current.network_name,
-                        &current.container_id,
-                        &current.ifname,
-                    )?;
-                    report.reclaimed.push(va);
-                }
-                Err(err) => {
-                    report.failed.push((va, err.to_string()));
-                }
-            }
+            self.recover_deleting_entry(&entry, &mut report)?;
         }
 
         // 2. Replay uncommitted `.pending` entries.
         for entry in pending_scan.entries {
-            let _guard = self.locker.lock_sandbox(&entry.container_id);
-            let va = ValidAttachment {
-                container_id: entry.container_id.clone(),
-                ifname: entry.ifname.clone(),
-            };
+            self.recover_pending_entry(&entry, &mut report)?;
+        }
 
-            // Re-check under the lock in case `.deleting` replay or another caller removed it.
-            let Some(current) = self.journal.load_pending(
-                &entry.network_name,
-                &entry.container_id,
-                &entry.ifname,
-            )?
-            else {
-                continue;
-            };
+        Ok(report)
+    }
 
-            // If an unresolved `.deleting` record exists for the same key, defer to it.
-            if self
-                .journal
-                .load_deleting(
+    fn recover_deleting_entry(
+        &self,
+        entry: &JournalEntry,
+        report: &mut RecoveryReport,
+    ) -> Result<(), CniError> {
+        let _guard = self.locker.lock_sandbox(&entry.container_id);
+        let va = ValidAttachment {
+            container_id: entry.container_id.clone(),
+            ifname: entry.ifname.clone(),
+        };
+
+        let Some(current) =
+            self.journal
+                .load_deleting(&entry.network_name, &entry.container_id, &entry.ifname)?
+        else {
+            return Ok(());
+        };
+
+        let attachment = current.to_attachment();
+        let cni_args = attachment.pod_args.to_cni_args().unwrap_or_default();
+        let last_idx = current.config_list.plugins.len().saturating_sub(1);
+
+        match self.exec_reverse_del(
+            &current.config_list,
+            last_idx,
+            &attachment,
+            &cni_args,
+            current.result.as_ref(),
+            DelErrorMode::BestEffortContinue,
+            FailPoint::None,
+        ) {
+            Ok(()) => {
+                self.journal.remove_committed(
                     &current.network_name,
                     &current.container_id,
                     &current.ifname,
-                )?
-                .is_some()
-            {
-                continue;
-            }
-
-            // If the committed record already exists, the crash happened right after
-            // atomic commit and before unlinking `.pending` — simply remove `.pending`.
-            if self
-                .journal
-                .load_committed(
-                    &current.network_name,
-                    &current.container_id,
-                    &current.ifname,
-                )?
-                .is_some()
-            {
+                )?;
                 self.journal.remove_pending(
                     &current.network_name,
                     &current.container_id,
                     &current.ifname,
                 )?;
-                report.finalized_stale_pending.push(va);
-                continue;
+                self.journal.remove_deleting(
+                    &current.network_name,
+                    &current.container_id,
+                    &current.ifname,
+                )?;
+                report.reclaimed.push(va);
             }
-
-            // Otherwise, the crash happened during ADD or between ADD and commit.
-            // Run strict reverse DEL across the entire effective plugin chain so every
-            // plugin (especially IPAM like `host-local`) reclaims any allocated state.
-            let attachment = current.to_attachment();
-            let cni_args = attachment.pod_args.to_cni_args().unwrap_or_default();
-            let last_idx = current.config_list.plugins.len().saturating_sub(1);
-
-            match self.exec_reverse_del(
-                &current.config_list,
-                last_idx,
-                &attachment,
-                &cni_args,
-                current.result.as_ref(),
-                DelErrorMode::BestEffortContinue,
-                FailPoint::None,
-            ) {
-                Ok(()) => {
-                    self.journal.remove_pending(
-                        &current.network_name,
-                        &current.container_id,
-                        &current.ifname,
-                    )?;
-                    report.reclaimed.push(va);
-                }
-                Err(err) => {
-                    // Retain `.pending` on disk so a subsequent recovery pass can retry.
-                    report.failed.push((va, err.to_string()));
-                }
+            Err(err) => {
+                report.failed.push((va, err.to_string()));
             }
         }
+        Ok(())
+    }
 
-        Ok(report)
+    fn recover_pending_entry(
+        &self,
+        entry: &JournalEntry,
+        report: &mut RecoveryReport,
+    ) -> Result<(), CniError> {
+        let _guard = self.locker.lock_sandbox(&entry.container_id);
+        let va = ValidAttachment {
+            container_id: entry.container_id.clone(),
+            ifname: entry.ifname.clone(),
+        };
+
+        // Re-check under the lock in case `.deleting` replay or another caller removed it.
+        let Some(current) =
+            self.journal
+                .load_pending(&entry.network_name, &entry.container_id, &entry.ifname)?
+        else {
+            return Ok(());
+        };
+
+        // If an unresolved `.deleting` record exists for the same key, defer to it.
+        if self
+            .journal
+            .load_deleting(
+                &current.network_name,
+                &current.container_id,
+                &current.ifname,
+            )?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        // If the committed record already exists, the crash happened right after
+        // atomic commit and before unlinking `.pending` — simply remove `.pending`.
+        if self
+            .journal
+            .load_committed(
+                &current.network_name,
+                &current.container_id,
+                &current.ifname,
+            )?
+            .is_some()
+        {
+            self.journal.remove_pending(
+                &current.network_name,
+                &current.container_id,
+                &current.ifname,
+            )?;
+            report.finalized_stale_pending.push(va);
+            return Ok(());
+        }
+
+        // Otherwise, the crash happened during ADD or between ADD and commit.
+        // Run strict reverse DEL across the entire effective plugin chain so every
+        // plugin (especially IPAM like `host-local`) reclaims any allocated state.
+        let attachment = current.to_attachment();
+        let cni_args = attachment.pod_args.to_cni_args().unwrap_or_default();
+        let last_idx = current.config_list.plugins.len().saturating_sub(1);
+
+        match self.exec_reverse_del(
+            &current.config_list,
+            last_idx,
+            &attachment,
+            &cni_args,
+            current.result.as_ref(),
+            DelErrorMode::BestEffortContinue,
+            FailPoint::None,
+        ) {
+            Ok(()) => {
+                self.journal.remove_pending(
+                    &current.network_name,
+                    &current.container_id,
+                    &current.ifname,
+                )?;
+                report.reclaimed.push(va);
+            }
+            Err(err) => {
+                // Retain `.pending` on disk so a subsequent recovery pass can retry.
+                report.failed.push((va, err.to_string()));
+            }
+        }
+        Ok(())
     }
 
     fn negotiate_chain_version(
@@ -885,8 +916,7 @@ impl CniRuntime {
         if eligible.is_empty() {
             return Err(CniError::new(CniErrorKind::UnsupportedVersion {
                 required: min_required
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "1.0.0 or 1.1.0".to_string()),
+                    .map_or_else(|| "1.0.0 or 1.1.0".to_string(), |v| v.to_string()),
                 found: config.cni_version.clone(),
             }));
         }

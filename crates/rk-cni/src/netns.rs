@@ -159,8 +159,8 @@ pub fn delete_netns_path(path: &Path) -> Result<(), CniError> {
 
 mod libc_like {
     // Standard Linux errno constants (identical on all Linux architectures).
-    pub const ENOENT: i32 = 2;
-    pub const EINVAL: i32 = 22;
+    pub(super) const ENOENT: i32 = 2;
+    pub(super) const EINVAL: i32 = 22;
 }
 
 /// Execute closure `f` inside the pinned network namespace at `netns_path` on a

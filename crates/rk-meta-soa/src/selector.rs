@@ -37,11 +37,19 @@ pub struct Requirement {
 
 impl Requirement {
     /// Build a requirement, normalising the value list.
-    pub fn new(key: impl Into<String>, op: Op, values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn new(
+        key: impl Into<String>,
+        op: Op,
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         let mut values: Vec<String> = values.into_iter().map(Into::into).collect();
         values.sort();
         values.dedup();
-        Requirement { key: key.into(), op, values }
+        Requirement {
+            key: key.into(),
+            op,
+            values,
+        }
     }
 
     /// Evaluate against the label value for `self.key` (`None` = absent).
@@ -85,7 +93,9 @@ fn valid_label_segment(s: &str) -> bool {
     }
     is_alnum(bytes[0])
         && is_alnum(bytes[bytes.len() - 1])
-        && bytes.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn valid_dns_subdomain(s: &str) -> bool {
@@ -97,14 +107,19 @@ fn valid_dns_subdomain(s: &str) -> bool {
         !bytes.is_empty()
             && bytes.len() <= 63
             && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-            && (bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit())
-            && bytes.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && (bytes[bytes.len() - 1].is_ascii_lowercase()
+                || bytes[bytes.len() - 1].is_ascii_digit())
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     })
 }
 
 fn valid_key(s: &str) -> bool {
     match s.split_once('/') {
-        Some((prefix, name)) => !name.contains('/') && valid_dns_subdomain(prefix) && valid_label_segment(name),
+        Some((prefix, name)) => {
+            !name.contains('/') && valid_dns_subdomain(prefix) && valid_label_segment(name)
+        }
         None => valid_label_segment(s),
     }
 }
@@ -182,7 +197,15 @@ impl LabelSelector {
         }
         if let Some(rest) = s.strip_prefix('!') {
             let key = rest.trim();
-            return if valid_key(key) { Ok(Requirement::new(key, Op::DoesNotExist, Vec::<String>::new())) } else { Err(err()) };
+            return if valid_key(key) {
+                Ok(Requirement::new(
+                    key,
+                    Op::DoesNotExist,
+                    Vec::<String>::new(),
+                ))
+            } else {
+                Err(err())
+            };
         }
         let (key, op, value) = if let Some((k, v)) = s.split_once("!=") {
             (k, Op::NotEq, v)
@@ -191,7 +214,11 @@ impl LabelSelector {
         } else if let Some((k, v)) = s.split_once('=') {
             (k, Op::Eq, v)
         } else {
-            return if valid_key(s) { Ok(Requirement::new(s, Op::Exists, Vec::<String>::new())) } else { Err(err()) };
+            return if valid_key(s) {
+                Ok(Requirement::new(s, Op::Exists, Vec::<String>::new()))
+            } else {
+                Err(err())
+            };
         };
         let (key, value) = (key.trim(), value.trim());
         if !valid_key(key) || !valid_value(value) {
@@ -207,13 +234,18 @@ impl LabelSelector {
 
     /// Exact evaluation given a label lookup function.
     pub fn matches_with<'a>(&self, lookup: impl Fn(&str) -> Option<&'a str>) -> bool {
-        self.requirements.iter().all(|r| r.matches_value(lookup(&r.key)))
+        self.requirements
+            .iter()
+            .all(|r| r.matches_value(lookup(&r.key)))
     }
 
     /// Exact evaluation against `(key, value)` pairs.
     pub fn matches_pairs<K: AsRef<str>, V: AsRef<str>>(&self, labels: &[(K, V)]) -> bool {
         self.requirements.iter().all(|r| {
-            let v = labels.iter().find(|(k, _)| k.as_ref() == r.key).map(|(_, v)| v.as_ref());
+            let v = labels
+                .iter()
+                .find(|(k, _)| k.as_ref() == r.key)
+                .map(|(_, v)| v.as_ref());
             r.matches_value(v)
         })
     }
@@ -294,7 +326,9 @@ pub fn bloom_pair_bits(key: &str, value: &str) -> u64 {
 
 /// Full Bloom word for a label set: key bits plus pair bits for every label.
 pub fn label_bloom<K: AsRef<str>, V: AsRef<str>>(labels: &[(K, V)]) -> u64 {
-    labels.iter().fold(0, |acc, (k, v)| acc | bloom_key_bit(k.as_ref()) | bloom_pair_bits(k.as_ref(), v.as_ref()))
+    labels.iter().fold(0, |acc, (k, v)| {
+        acc | bloom_key_bit(k.as_ref()) | bloom_pair_bits(k.as_ref(), v.as_ref())
+    })
 }
 
 /// Bloom pre-filter: may return false positives, never false negatives.
@@ -309,17 +343,36 @@ mod tests {
 
     #[test]
     fn parse_and_match_all_ops() {
-        let s = LabelSelector::parse("app=web, tier!=db,env in (prod, qa),release notin (canary),team,!legacy").unwrap();
+        let s = LabelSelector::parse(
+            "app=web, tier!=db,env in (prod, qa),release notin (canary),team,!legacy",
+        )
+        .unwrap();
         assert_eq!(s.requirements.len(), 6);
-        let ok = [("app", "web"), ("env", "qa"), ("team", "x"), ("release", "stable")];
+        let ok = [
+            ("app", "web"),
+            ("env", "qa"),
+            ("team", "x"),
+            ("release", "stable"),
+        ];
         assert!(s.matches_pairs(&ok));
-        assert!(!s.matches_pairs(&[("app", "web"), ("env", "qa"), ("team", "x"), ("legacy", "1")]));
+        assert!(!s.matches_pairs(&[
+            ("app", "web"),
+            ("env", "qa"),
+            ("team", "x"),
+            ("legacy", "1")
+        ]));
         assert!(!s.matches_pairs(&[("app", "web"), ("env", "dev"), ("team", "x")]));
         assert!(s.matches_pairs(&[("app", "web"), ("env", "prod"), ("team", "")]));
         assert!(bloom_may_match(label_bloom(&ok), s.required_bloom()));
-        assert_eq!(LabelSelector::parse("").unwrap(), LabelSelector::everything());
+        assert_eq!(
+            LabelSelector::parse("").unwrap(),
+            LabelSelector::everything()
+        );
         assert!(LabelSelector::parse("a in (b").is_err());
-        assert_eq!(LabelSelector::parse("a in ()").unwrap().requirements[0].values, vec![String::new()]);
+        assert_eq!(
+            LabelSelector::parse("a in ()").unwrap().requirements[0].values,
+            vec![String::new()]
+        );
         assert!(LabelSelector::parse("a=b c").is_err());
         let round = LabelSelector::parse(&s.to_string()).unwrap();
         assert_eq!(round, s);

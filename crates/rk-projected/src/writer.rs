@@ -457,9 +457,8 @@ impl AtomicWriter {
         let gen_fd = open_dir_nofollow(self.dir.as_fd(), gen_name)
             .map_err(Error::sys("openat(generation)"))?;
         for (path, want) in payload {
-            let fd = match open_beneath(&gen_fd, path, OFlags::RDONLY | OFlags::NOFOLLOW) {
-                Ok(fd) => fd,
-                Err(_) => return Ok(false),
+            let Ok(fd) = open_beneath(&gen_fd, path, OFlags::RDONLY | OFlags::NOFOLLOW) else {
+                return Ok(false);
             };
             let st = fs::fstat(&fd).map_err(Error::sys("fstat"))?;
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile

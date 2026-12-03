@@ -42,7 +42,7 @@ where
     F: Fn(&[u8], &mut Vec<(String, String)>) + Send + Sync + 'static,
 {
     fn extract(&self, value: &[u8], out: &mut Vec<(String, String)>) {
-        self(value, out)
+        self(value, out);
     }
 }
 

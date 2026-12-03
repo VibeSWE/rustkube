@@ -1,6 +1,8 @@
 //! `emptyDir` (disk / tmpfs), memory-backed Secret volumes and `hostPath`
 //! type validation.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 #[path = "../../rk-mount/tests/common/mod.rs"]
 mod common;
 

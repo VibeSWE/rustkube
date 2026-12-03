@@ -9,6 +9,8 @@
 //! * a deliberately slow watcher with a tiny queue must get a deterministic
 //!   `410 Gone` after a gap-free prefix — and writers must never stall on it.
 
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};

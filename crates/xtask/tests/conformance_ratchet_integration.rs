@@ -9,7 +9,9 @@
 //! * Structural verification of the checked-in `conformance/ledger.toml`
 
 #![forbid(unsafe_code)]
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
+use std::fmt::Write as _;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -1545,13 +1547,14 @@ kubernetes_version = \"v1.37.3\"\n\
 wire_content_type = \"application/vnd.kubernetes.protobuf\"\n",
     );
     for idx in 0..20usize {
-        ledger_toml.push_str(&format!(
+        let _ = write!(
+            ledger_toml,
             "\n[[tests]]\n\
 id = \"[sig-node] Concurrent promotion test {idx:02} [Conformance]\"\n\
 status = \"pending\"\n\
 track = \"07-kubelet-runtime\"\n\
 owner = \"sig-node\"\n"
-        ));
+        );
     }
     let ledger_path = tmp.write_file("ledger.toml", &ledger_toml);
 

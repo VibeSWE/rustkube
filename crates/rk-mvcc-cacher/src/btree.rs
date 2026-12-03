@@ -340,13 +340,20 @@ fn maybe_merge(c: &mut Vec<Child>, i: usize) {
     } else {
         return;
     };
+    if !matches!(
+        (&*c[l].node, &*c[r].node),
+        (Node::Leaf(_), Node::Leaf(_)) | (Node::Internal(_), Node::Internal(_))
+    ) {
+        debug_assert!(false, "B+tree leaves are at uniform depth");
+        return;
+    }
     let right = c.remove(r);
     let left = &mut c[l];
     left.count += right.count;
     match (Arc::make_mut(&mut left.node), &*right.node) {
         (Node::Leaf(a), Node::Leaf(b)) => a.extend(b.iter().cloned()),
         (Node::Internal(a), Node::Internal(b)) => a.extend(b.iter().cloned()),
-        _ => unreachable!("B+tree leaves are at uniform depth"),
+        _ => {}
     }
 }
 

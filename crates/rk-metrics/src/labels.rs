@@ -430,7 +430,10 @@ impl<T, const K: usize> LabeledTable<T, K> {
         values: &[&str; K],
         make_entry: impl FnOnce() -> Box<LabeledEntry<T, K>>,
     ) -> Option<SeriesId> {
-        let _guard = self.reg_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .reg_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cur_n = self.len.load(Ordering::Acquire);
         if cur_n > scanned {
             if let Some(slots) = self.slots.get() {

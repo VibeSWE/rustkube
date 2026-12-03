@@ -6,6 +6,14 @@
 //!   `RK_STREAM_REQUIRE_GO=1`, in which case they fail (CI / gboat sandboxes set it).
 //! * `go` must be able to fetch `github.com/moby/spdystream` (or have it in the module cache).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::too_many_lines
+)]
+
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -33,10 +41,12 @@ fn go_harness() -> Option<PathBuf> {
     BUILT
         .get_or_init(|| {
             let required = std::env::var_os("RK_STREAM_REQUIRE_GO").is_some_and(|v| v != "0");
-            let go = std::env::var_os("GO")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("go"));
-            if Command::new(&go).arg("version").output().is_err() {
+            let go = std::env::var_os("GO").map_or_else(|| PathBuf::from("go"), PathBuf::from);
+            let go_ok = Command::new(&go)
+                .arg("version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !go_ok {
                 assert!(
                     !required,
                     "RK_STREAM_REQUIRE_GO is set but `go` is not runnable"

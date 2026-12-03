@@ -62,7 +62,13 @@ pub struct PropertyStats {
 
 impl PropertyStats {
     fn new(kind: AssertKind) -> Self {
-        PropertyStats { kind, evaluations: 0, satisfied: 0, seeds_satisfied: 0, first_failure: None }
+        PropertyStats {
+            kind,
+            evaluations: 0,
+            satisfied: 0,
+            seeds_satisfied: 0,
+            first_failure: None,
+        }
     }
 
     fn failures(&self) -> u64 {
@@ -87,8 +93,17 @@ impl AssertionRegistry {
     }
 
     fn entry(&mut self, kind: AssertKind, name: &'static str) -> &mut PropertyStats {
-        let e = self.props.entry(name).or_insert_with(|| PropertyStats::new(kind));
-        assert_eq!(e.kind, kind, "DST property {name:?} used as both {} and {}", e.kind.label(), kind.label());
+        let e = self
+            .props
+            .entry(name)
+            .or_insert_with(|| PropertyStats::new(kind));
+        assert_eq!(
+            e.kind,
+            kind,
+            "DST property {name:?} used as both {} and {}",
+            e.kind.label(),
+            kind.label()
+        );
         e
     }
 
@@ -98,7 +113,12 @@ impl AssertionRegistry {
     }
 
     /// Record an `always` evaluation; returns `Err(detail)` on violation.
-    pub fn always(&mut self, cond: bool, name: &'static str, detail: impl FnOnce() -> String) -> Result<(), String> {
+    pub fn always(
+        &mut self,
+        cond: bool,
+        name: &'static str,
+        detail: impl FnOnce() -> String,
+    ) -> Result<(), String> {
         let e = self.entry(AssertKind::Always, name);
         e.evaluations += 1;
         if cond {
@@ -106,7 +126,11 @@ impl AssertionRegistry {
             Ok(())
         } else {
             let d = detail();
-            let msg = if d.is_empty() { format!("always!({name}) violated") } else { format!("always!({name}) violated: {d}") };
+            let msg = if d.is_empty() {
+                format!("always!({name}) violated")
+            } else {
+                format!("always!({name}) violated: {d}")
+            };
             e.first_failure.get_or_insert_with(|| msg.clone());
             Err(msg)
         }
@@ -129,11 +153,19 @@ impl AssertionRegistry {
     }
 
     /// Record reaching an `unreachable` point; always returns `Err`.
-    pub fn unreachable(&mut self, name: &'static str, detail: impl FnOnce() -> String) -> Result<(), String> {
+    pub fn unreachable(
+        &mut self,
+        name: &'static str,
+        detail: impl FnOnce() -> String,
+    ) -> Result<(), String> {
         let e = self.entry(AssertKind::Unreachable, name);
         e.evaluations += 1;
         let d = detail();
-        let msg = if d.is_empty() { format!("unreachable!({name}) reached") } else { format!("unreachable!({name}) reached: {d}") };
+        let msg = if d.is_empty() {
+            format!("unreachable!({name}) reached")
+        } else {
+            format!("unreachable!({name}) reached: {d}")
+        };
         e.first_failure.get_or_insert_with(|| msg.clone());
         Err(msg)
     }
@@ -166,7 +198,11 @@ impl AssertionRegistry {
         self.props
             .iter()
             .filter(|(_, s)| s.failures() > 0)
-            .map(|(n, s)| s.first_failure.clone().unwrap_or_else(|| format!("{}!({n}) failed", s.kind.label())))
+            .map(|(n, s)| {
+                s.first_failure
+                    .clone()
+                    .unwrap_or_else(|| format!("{}!({n}) failed", s.kind.label()))
+            })
             .collect()
     }
 
@@ -176,11 +212,16 @@ impl AssertionRegistry {
         self.props
             .iter()
             .filter_map(|(n, s)| match s.kind {
-                AssertKind::Sometimes if s.satisfied == 0 => {
-                    Some(format!("sometimes!({n}) was never satisfied ({} evaluations) — vacuous test?", s.evaluations))
+                AssertKind::Sometimes if s.satisfied == 0 => Some(format!(
+                    "sometimes!({n}) was never satisfied ({} evaluations) — vacuous test?",
+                    s.evaluations
+                )),
+                AssertKind::Reachable if s.satisfied == 0 => {
+                    Some(format!("reachable!({n}) was never reached"))
                 }
-                AssertKind::Reachable if s.satisfied == 0 => Some(format!("reachable!({n}) was never reached")),
-                AssertKind::Always if s.evaluations == 0 => Some(format!("always!({n}) was declared but never evaluated")),
+                AssertKind::Always if s.evaluations == 0 => {
+                    Some(format!("always!({n}) was declared but never evaluated"))
+                }
                 _ => None,
             })
             .collect()
@@ -192,7 +233,9 @@ impl AssertionRegistry {
         for (name, s) in &self.props {
             let status = if s.failures() > 0 {
                 "FAIL"
-            } else if matches!(s.kind, AssertKind::Sometimes | AssertKind::Reachable) && s.satisfied == 0 {
+            } else if matches!(s.kind, AssertKind::Sometimes | AssertKind::Reachable)
+                && s.satisfied == 0
+            {
                 "UNCOVERED"
             } else if s.kind == AssertKind::Always && s.evaluations == 0 {
                 "UNEVALUATED"
@@ -231,6 +274,7 @@ pub fn declare(kind: AssertKind, name: &'static str) {
 
 /// `always` against the thread registry; panics (failing the seed) on violation.
 #[track_caller]
+#[allow(clippy::panic)]
 pub fn always(cond: bool, name: &'static str, detail: impl FnOnce() -> String) {
     let r = CURRENT.with(|c| c.borrow_mut().always(cond, name, detail));
     if let Err(msg) = r {
@@ -250,6 +294,7 @@ pub fn reachable(name: &'static str) {
 
 /// `unreachable` against the thread registry; always panics.
 #[track_caller]
+#[allow(clippy::panic)]
 pub fn unreachable(name: &'static str, detail: impl FnOnce() -> String) {
     let r = CURRENT.with(|c| c.borrow_mut().unreachable(name, detail));
     if let Err(msg) = r {

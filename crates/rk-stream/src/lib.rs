@@ -30,6 +30,7 @@
 //! * `#![forbid(unsafe_code)]` (workspace lint).
 
 #![warn(missing_docs)]
+#![deny(clippy::indexing_slicing)]
 
 pub mod channel;
 mod error;

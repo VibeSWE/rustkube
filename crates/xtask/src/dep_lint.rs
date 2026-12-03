@@ -656,111 +656,35 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
         let reachable = reachable_deps(member_id, &packages, &nodes, include_build);
         let shipped = is_shipped_crate(root_name, root_tier);
 
-        // Also inspect declared manifest normal dependencies (including `optional = true`)
-        // so optional feature-gated edges cannot bypass DAG/storage isolation.
-        let mut declared_checked: BTreeSet<&str> = BTreeSet::new();
-        for mdep in &root_pkg.dependencies {
-            if mdep.kind.as_deref() == Some("dev") {
-                continue;
-            }
-            if mdep.kind.as_deref() == Some("build") && !include_build {
-                continue;
-            }
-            if !declared_checked.insert(mdep.name.as_str()) {
-                continue;
-            }
-            if is_store_crate(&mdep.name) && !is_allowed_store_dependent(root_name) {
-                let already_reported = reachable
-                    .keys()
-                    .any(|id| packages.get(id).is_some_and(|p| p.name == mdep.name));
-                if !already_reported {
-                    let rule = if root_tier == CrateTier::Tier2 {
-                        RuleId::Tier2StoreIsolation
-                    } else {
-                        RuleId::StoreIsolation
-                    };
-                    violations.push(Violation {
-                        rule,
-                        crate_name: root_name.to_owned(),
-                        message: format!(
-                            "{root_tier} crate `{root_name}` declares forbidden storage dependency `{}` (even if optional)",
-                            mdep.name
-                        ),
-                        path: vec![root_name.to_owned(), mdep.name.clone()],
-                    });
-                }
-            }
-        }
+        check_declared_store_deps(
+            root_pkg,
+            root_tier,
+            include_build,
+            &reachable,
+            &packages,
+            &mut violations,
+        );
 
-        // Compute whether ANY package in this shipped crate's normal closure
-        // declares `serde_json` with `preserve_order` (immune to dev-dep feature unification).
         let has_manifest_deps = !root_pkg.dependencies.is_empty()
             || reachable
                 .keys()
                 .any(|id| packages.get(id).is_some_and(|p| !p.dependencies.is_empty()));
-        let closure_enables_preserve_order = if has_manifest_deps {
-            manifest_enables_serde_json_preserve_order(root_pkg)
-                || reachable.keys().any(|id| {
-                    packages
-                        .get(id)
-                        .is_some_and(|p| manifest_enables_serde_json_preserve_order(p))
-                })
-        } else {
-            // Fallback for minimal synthetic unit-test graphs without manifest dep metadata.
-            reachable.keys().any(|id| {
-                packages.get(id).is_some_and(|p| p.name == "serde_json")
-                    && nodes
-                        .get(id)
-                        .is_some_and(|n| n.features.iter().any(|f| f == "preserve_order"))
-            })
-        };
+        let closure_enables_preserve_order = closure_has_serde_preserve_order(
+            root_pkg,
+            has_manifest_deps,
+            &reachable,
+            &packages,
+            &nodes,
+        );
 
         for (dep_id, path) in &reachable {
             let Some(dep_pkg) = packages.get(dep_id) else {
                 continue;
             };
             let dep_name = dep_pkg.name.as_str();
-            let dep_is_workspace = workspace_set.contains(dep_id);
 
-            // Rule 2: Strict 4-tier DAG ordering across workspace crates.
-            if dep_is_workspace {
-                let dep_tier = classify_tier(dep_name);
-                let tier_forbidden = match root_tier {
-                    CrateTier::Tier0 => dep_tier != CrateTier::Tier0,
-                    CrateTier::Tier1 => !matches!(dep_tier, CrateTier::Tier0 | CrateTier::Tier1),
-                    CrateTier::Tier2 => {
-                        matches!(dep_tier, CrateTier::Tier3 | CrateTier::TestTooling)
-                    }
-                    CrateTier::Tier3 => dep_tier == CrateTier::TestTooling,
-                    CrateTier::TestTooling => false,
-                };
-
-                if tier_forbidden {
-                    violations.push(Violation {
-                        rule: RuleId::TierDagViolation,
-                        crate_name: root_name.to_owned(),
-                        message: format!(
-                            "{root_tier} crate `{root_name}` must not depend on {dep_tier} crate `{dep_name}`"
-                        ),
-                        path: path.clone(),
-                    });
-                }
-
-                // Rule 2b: Non-apiserver Tier-2 crates must depend on `rk-client-api`,
-                // never directly on `rk-apiserver*`.
-                if root_tier == CrateTier::Tier2
-                    && !is_apiserver_crate(root_name)
-                    && is_apiserver_crate(dep_name)
-                {
-                    violations.push(Violation {
-                        rule: RuleId::Tier2ApiserverIsolation,
-                        crate_name: root_name.to_owned(),
-                        message: format!(
-                            "Tier-2 service `{root_name}` must talk via `rk-client-api`, not import `{dep_name}`"
-                        ),
-                        path: path.clone(),
-                    });
-                }
+            if workspace_set.contains(dep_id) {
+                check_workspace_dep(root_name, root_tier, dep_name, path, &mut violations);
             }
 
             // Rule 3: Tier-0 zero-async-runtime purity.
@@ -794,114 +718,16 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
 
             // Rule 5: ADR-020 dependency hygiene on shipped/core crates.
             if shipped {
-                if dep_name == "rayon" || dep_name == "rayon-core" {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020BannedCrate,
-                        crate_name: root_name.to_owned(),
-                        message: format!(
-                            "ADR-020/ADR-022 bans `{dep_name}` in shipped crates (use bounded `RkFutexCpuPool`)"
-                        ),
-                        path: path.clone(),
-                    });
-                }
-
-                if dep_name == "tonic" && !is_tonic_shim_crate(root_name) {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020BannedCrate,
-                        crate_name: root_name.to_owned(),
-                        message: "ADR-020 bans `tonic` in shipped/core crates (use bare `hyper` 1.x; only standalone `rk-etcd-shim`/`rustkube-cri-client` may use `tonic`)".to_owned(),
-                        path: path.clone(),
-                    });
-                }
-
-                if (dep_name == "hickory-proto"
-                    || dep_name == "hickory-server"
-                    || dep_name == "hickory-resolver"
-                    || dep_name == "hickory-client")
-                    && !is_hickory_opt_in_crate(root_name)
-                {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020BannedCrate,
-                        crate_name: root_name.to_owned(),
-                        message: format!(
-                            "ADR-020/ADR-023 bans `{dep_name}` in the core daemon and core crates (use zero-alloc `rk-dns-wire`)"
-                        ),
-                        path: path.clone(),
-                    });
-                }
-
-                if (dep_name == "prost" || dep_name == "prost-types")
-                    && !is_prost_shim_crate(root_name)
-                {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020BannedCrate,
-                        crate_name: root_name.to_owned(),
-                        message: format!(
-                            "ADR-016/ADR-020 bans `{dep_name}` in core crates (use `FieldDesc` streaming codec)"
-                        ),
-                        path: path.clone(),
-                    });
-                }
-
-                if dep_name == "aya" && !is_aya_loader_crate(root_name) {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020BannedCrate,
-                        crate_name: root_name.to_owned(),
-                        message: "ADR-020 bans `aya` in the core daemon (isolate eBPF loader in `rk-proxy-ebpf`/`rustkube-helper`)".to_owned(),
-                        path: path.clone(),
-                    });
-                }
-
-                if dep_name == "libnftnl" && !is_libnftnl_crate(root_name) {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020BannedCrate,
-                        crate_name: root_name.to_owned(),
-                        message:
-                            "ADR-020 bans `libnftnl` outside `rk-proxy-nft` (use direct netlink)"
-                                .to_owned(),
-                        path: path.clone(),
-                    });
-                }
-
-                if dep_name == "rtnetlink" {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020BannedCrate,
-                        crate_name: root_name.to_owned(),
-                        message: "ADR-020 bans `rtnetlink` in shipped crates (use lightweight direct netlink)".to_owned(),
-                        path: path.clone(),
-                    });
-                }
-
-                if dep_name == "serde_json" && closure_enables_preserve_order {
-                    violations.push(Violation {
-                        rule: RuleId::Adr020SerdeJsonPreserveOrder,
-                        crate_name: root_name.to_owned(),
-                        message: "ADR-020 bans `serde_json`'s `preserve_order` feature (pulls in `indexmap` bloat)".to_owned(),
-                        path: path.clone(),
-                    });
-                }
-
-                if dep_name == "aws-lc-rs" || dep_name == "aws-lc-sys" {
-                    let allowed = if has_manifest_deps {
-                        aws_lc_properly_fips_gated(root_pkg)
-                    } else {
-                        let root_features: BTreeSet<&str> = nodes
-                            .get(member_id)
-                            .map(|n| n.features.iter().map(String::as_str).collect())
-                            .unwrap_or_default();
-                        root_features.contains("fips") && !root_features.contains("default")
-                    };
-                    if !allowed {
-                        violations.push(Violation {
-                            rule: RuleId::Adr020AwsLcWithoutFips,
-                            crate_name: root_name.to_owned(),
-                            message: format!(
-                                "ADR-020 bans `{dep_name}` unless declared `optional = true` and gated exclusively behind a non-default `fips` feature (use single `ring` crypto by default)"
-                            ),
-                            path: path.clone(),
-                        });
-                    }
-                }
+                check_adr020_dep(
+                    root_pkg,
+                    member_id,
+                    dep_name,
+                    path,
+                    has_manifest_deps,
+                    closure_enables_preserve_order,
+                    &nodes,
+                    &mut violations,
+                );
             }
         }
     }
@@ -910,6 +736,202 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
         inspected,
         violations,
     })
+}
+
+fn check_declared_store_deps(
+    root_pkg: &Package,
+    root_tier: CrateTier,
+    include_build: bool,
+    reachable: &BTreeMap<&str, Vec<String>>,
+    packages: &BTreeMap<&str, &Package>,
+    violations: &mut Vec<Violation>,
+) {
+    let root_name = root_pkg.name.as_str();
+    let mut declared_checked: BTreeSet<&str> = BTreeSet::new();
+    for mdep in &root_pkg.dependencies {
+        if mdep.kind.as_deref() == Some("dev") {
+            continue;
+        }
+        if mdep.kind.as_deref() == Some("build") && !include_build {
+            continue;
+        }
+        if !declared_checked.insert(mdep.name.as_str()) {
+            continue;
+        }
+        if is_store_crate(&mdep.name) && !is_allowed_store_dependent(root_name) {
+            let already_reported = reachable
+                .keys()
+                .any(|id| packages.get(id).is_some_and(|p| p.name == mdep.name));
+            if !already_reported {
+                let rule = if root_tier == CrateTier::Tier2 {
+                    RuleId::Tier2StoreIsolation
+                } else {
+                    RuleId::StoreIsolation
+                };
+                violations.push(Violation {
+                    rule,
+                    crate_name: root_name.to_owned(),
+                    message: format!(
+                        "{root_tier} crate `{root_name}` declares forbidden storage dependency `{}` (even if optional)",
+                        mdep.name
+                    ),
+                    path: vec![root_name.to_owned(), mdep.name.clone()],
+                });
+            }
+        }
+    }
+}
+
+fn closure_has_serde_preserve_order(
+    root_pkg: &Package,
+    has_manifest_deps: bool,
+    reachable: &BTreeMap<&str, Vec<String>>,
+    packages: &BTreeMap<&str, &Package>,
+    nodes: &BTreeMap<&str, &ResolveNode>,
+) -> bool {
+    if has_manifest_deps {
+        manifest_enables_serde_json_preserve_order(root_pkg)
+            || reachable.keys().any(|id| {
+                packages
+                    .get(id)
+                    .is_some_and(|p| manifest_enables_serde_json_preserve_order(p))
+            })
+    } else {
+        reachable.keys().any(|id| {
+            packages.get(id).is_some_and(|p| p.name == "serde_json")
+                && nodes
+                    .get(id)
+                    .is_some_and(|n| n.features.iter().any(|f| f == "preserve_order"))
+        })
+    }
+}
+
+fn check_workspace_dep(
+    root_name: &str,
+    root_tier: CrateTier,
+    dep_name: &str,
+    path: &[String],
+    violations: &mut Vec<Violation>,
+) {
+    let dep_tier = classify_tier(dep_name);
+    let tier_forbidden = match root_tier {
+        CrateTier::Tier0 => dep_tier != CrateTier::Tier0,
+        CrateTier::Tier1 => !matches!(dep_tier, CrateTier::Tier0 | CrateTier::Tier1),
+        CrateTier::Tier2 => matches!(dep_tier, CrateTier::Tier3 | CrateTier::TestTooling),
+        CrateTier::Tier3 => dep_tier == CrateTier::TestTooling,
+        CrateTier::TestTooling => false,
+    };
+
+    if tier_forbidden {
+        violations.push(Violation {
+            rule: RuleId::TierDagViolation,
+            crate_name: root_name.to_owned(),
+            message: format!(
+                "{root_tier} crate `{root_name}` must not depend on {dep_tier} crate `{dep_name}`"
+            ),
+            path: path.to_vec(),
+        });
+    }
+
+    // Rule 2b: Non-apiserver Tier-2 crates must depend on `rk-client-api`,
+    // never directly on `rk-apiserver*`.
+    if root_tier == CrateTier::Tier2
+        && !is_apiserver_crate(root_name)
+        && is_apiserver_crate(dep_name)
+    {
+        violations.push(Violation {
+            rule: RuleId::Tier2ApiserverIsolation,
+            crate_name: root_name.to_owned(),
+            message: format!(
+                "Tier-2 service `{root_name}` must talk via `rk-client-api`, not import `{dep_name}`"
+            ),
+            path: path.to_vec(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_adr020_dep(
+    root_pkg: &Package,
+    member_id: &str,
+    dep_name: &str,
+    path: &[String],
+    has_manifest_deps: bool,
+    closure_enables_preserve_order: bool,
+    nodes: &BTreeMap<&str, &ResolveNode>,
+    violations: &mut Vec<Violation>,
+) {
+    let root_name = root_pkg.name.as_str();
+    let banned_msg: Option<String> = match dep_name {
+        "rayon" | "rayon-core" => Some(format!(
+            "ADR-020/ADR-022 bans `{dep_name}` in shipped crates (use bounded `RkFutexCpuPool`)"
+        )),
+        "tonic" if !is_tonic_shim_crate(root_name) => Some(
+            "ADR-020 bans `tonic` in shipped/core crates (use bare `hyper` 1.x; only standalone `rk-etcd-shim`/`rustkube-cri-client` may use `tonic`)".to_owned(),
+        ),
+        "hickory-proto" | "hickory-server" | "hickory-resolver" | "hickory-client"
+            if !is_hickory_opt_in_crate(root_name) =>
+        {
+            Some(format!(
+                "ADR-020/ADR-023 bans `{dep_name}` in the core daemon and core crates (use zero-alloc `rk-dns-wire`)"
+            ))
+        }
+        "prost" | "prost-types" if !is_prost_shim_crate(root_name) => Some(format!(
+            "ADR-016/ADR-020 bans `{dep_name}` in core crates (use `FieldDesc` streaming codec)"
+        )),
+        "aya" if !is_aya_loader_crate(root_name) => Some(
+            "ADR-020 bans `aya` in the core daemon (isolate eBPF loader in `rk-proxy-ebpf`/`rustkube-helper`)".to_owned(),
+        ),
+        "libnftnl" if !is_libnftnl_crate(root_name) => Some(
+            "ADR-020 bans `libnftnl` outside `rk-proxy-nft` (use direct netlink)".to_owned(),
+        ),
+        "rtnetlink" => Some(
+            "ADR-020 bans `rtnetlink` in shipped crates (use lightweight direct netlink)".to_owned(),
+        ),
+        _ => None,
+    };
+
+    if let Some(message) = banned_msg {
+        violations.push(Violation {
+            rule: RuleId::Adr020BannedCrate,
+            crate_name: root_name.to_owned(),
+            message,
+            path: path.to_vec(),
+        });
+    }
+
+    if dep_name == "serde_json" && closure_enables_preserve_order {
+        violations.push(Violation {
+            rule: RuleId::Adr020SerdeJsonPreserveOrder,
+            crate_name: root_name.to_owned(),
+            message:
+                "ADR-020 bans `serde_json`'s `preserve_order` feature (pulls in `indexmap` bloat)"
+                    .to_owned(),
+            path: path.to_vec(),
+        });
+    }
+
+    if dep_name == "aws-lc-rs" || dep_name == "aws-lc-sys" {
+        let allowed = if has_manifest_deps {
+            aws_lc_properly_fips_gated(root_pkg)
+        } else {
+            let root_features: BTreeSet<&str> = nodes
+                .get(member_id)
+                .map(|n| n.features.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            root_features.contains("fips") && !root_features.contains("default")
+        };
+        if !allowed {
+            violations.push(Violation {
+                rule: RuleId::Adr020AwsLcWithoutFips,
+                crate_name: root_name.to_owned(),
+                message: format!(
+                    "ADR-020 bans `{dep_name}` unless declared `optional = true` and gated exclusively behind a non-default `fips` feature (use single `ring` crypto by default)"
+                ),
+                path: path.to_vec(),
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -989,39 +1011,40 @@ mod tests {
 
     #[test]
     fn tier_classification_matches_track10_and_graph_yaml() {
-        assert_eq!(classify_tier("rk-store-api"), CrateTier::Tier0);
-        assert_eq!(classify_tier("rk-meta-soa"), CrateTier::Tier0);
-        assert_eq!(classify_tier("rk-metrics"), CrateTier::Tier0);
-        assert_eq!(classify_tier("rk-client-api"), CrateTier::Tier0);
-        assert_eq!(classify_tier("rk-api-core"), CrateTier::Tier0);
-        assert_eq!(classify_tier("rk-api-groups-rest"), CrateTier::Tier0);
-        assert_eq!(classify_tier("rk-cel"), CrateTier::Tier0);
-
-        assert_eq!(classify_tier("rk-wal"), CrateTier::Tier1);
-        assert_eq!(classify_tier("rk-mvcc-cacher"), CrateTier::Tier1);
-        assert_eq!(classify_tier("rk-raft-store-ha"), CrateTier::Tier1);
-        assert_eq!(classify_tier("rk-controller-runtime"), CrateTier::Tier1);
-        assert_eq!(classify_tier("rk-proxy-ebpf"), CrateTier::Tier1);
-        assert_eq!(classify_tier("rustkube-oci"), CrateTier::Tier1);
-        assert_eq!(classify_tier("rustkube-cri-client"), CrateTier::Tier1);
-        assert_eq!(classify_tier("rk-brand-new-leaf"), CrateTier::Tier1);
-
-        assert_eq!(classify_tier("rk-apiserver"), CrateTier::Tier2);
-        assert_eq!(classify_tier("rk-apiserver-core"), CrateTier::Tier2);
-        assert_eq!(classify_tier("rk-scheduler"), CrateTier::Tier2);
-        assert_eq!(classify_tier("rk-scheduler-core"), CrateTier::Tier2);
-        assert_eq!(classify_tier("rk-controller-manager"), CrateTier::Tier2);
-        assert_eq!(classify_tier("rk-controllers-workloads"), CrateTier::Tier2);
-        assert_eq!(classify_tier("rk-kubelet"), CrateTier::Tier2);
-        assert_eq!(classify_tier("rk-kubelet-core"), CrateTier::Tier2);
-        assert_eq!(classify_tier("rk-proxy"), CrateTier::Tier2);
-
-        assert_eq!(classify_tier("rustkube"), CrateTier::Tier3);
-        assert_eq!(classify_tier("rustkube-anchor"), CrateTier::Tier3);
-        assert_eq!(classify_tier("rustkube-rt"), CrateTier::Tier3);
-        assert_eq!(classify_tier("xtask"), CrateTier::Tier3);
-
-        assert_eq!(classify_tier("rk-dst"), CrateTier::TestTooling);
+        let cases = [
+            ("rk-store-api", CrateTier::Tier0),
+            ("rk-meta-soa", CrateTier::Tier0),
+            ("rk-metrics", CrateTier::Tier0),
+            ("rk-client-api", CrateTier::Tier0),
+            ("rk-api-core", CrateTier::Tier0),
+            ("rk-api-groups-rest", CrateTier::Tier0),
+            ("rk-cel", CrateTier::Tier0),
+            ("rk-wal", CrateTier::Tier1),
+            ("rk-mvcc-cacher", CrateTier::Tier1),
+            ("rk-raft-store-ha", CrateTier::Tier1),
+            ("rk-controller-runtime", CrateTier::Tier1),
+            ("rk-proxy-ebpf", CrateTier::Tier1),
+            ("rustkube-oci", CrateTier::Tier1),
+            ("rustkube-cri-client", CrateTier::Tier1),
+            ("rk-brand-new-leaf", CrateTier::Tier1),
+            ("rk-apiserver", CrateTier::Tier2),
+            ("rk-apiserver-core", CrateTier::Tier2),
+            ("rk-scheduler", CrateTier::Tier2),
+            ("rk-scheduler-core", CrateTier::Tier2),
+            ("rk-controller-manager", CrateTier::Tier2),
+            ("rk-controllers-workloads", CrateTier::Tier2),
+            ("rk-kubelet", CrateTier::Tier2),
+            ("rk-kubelet-core", CrateTier::Tier2),
+            ("rk-proxy", CrateTier::Tier2),
+            ("rustkube", CrateTier::Tier3),
+            ("rustkube-anchor", CrateTier::Tier3),
+            ("rustkube-rt", CrateTier::Tier3),
+            ("xtask", CrateTier::Tier3),
+            ("rk-dst", CrateTier::TestTooling),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(classify_tier(name), expected, "crate `{name}`");
+        }
     }
 
     #[test]

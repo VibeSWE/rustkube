@@ -20,15 +20,24 @@ struct Slot {
 
 impl Slot {
     fn acquire(&self) {
-        let mut locked = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut locked = self
+            .locked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *locked {
-            locked = self.cv.wait(locked).unwrap_or_else(|e| e.into_inner());
+            locked = self
+                .cv
+                .wait(locked)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         *locked = true;
     }
 
     fn release(&self) {
-        let mut locked = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut locked = self
+            .locked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *locked = false;
         self.cv.notify_one();
     }
@@ -51,19 +60,31 @@ struct GcGate {
 
 impl GcGate {
     fn read_lock(&self) -> GcReadGuard<'_> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while st.writer_active || st.waiting_writers > 0 {
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         st.active_readers += 1;
         GcReadGuard { gate: self }
     }
 
     fn write_lock(&self) -> GcWriteGuard<'_> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.waiting_writers += 1;
         while st.writer_active || st.active_readers > 0 {
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         st.waiting_writers -= 1;
         st.writer_active = true;
@@ -78,7 +99,11 @@ pub(crate) struct GcReadGuard<'a> {
 
 impl Drop for GcReadGuard<'_> {
     fn drop(&mut self) {
-        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.active_readers -= 1;
         if st.active_readers == 0 && st.waiting_writers > 0 {
             self.gate.cv.notify_all();
@@ -93,7 +118,11 @@ pub(crate) struct GcWriteGuard<'a> {
 
 impl Drop for GcWriteGuard<'_> {
     fn drop(&mut self) {
-        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.writer_active = false;
         self.gate.cv.notify_all();
     }
@@ -122,7 +151,10 @@ impl SandboxLocker {
 
         // Map mutex is held ONLY for the HashMap lookup/insert, never across plugin execution.
         let slot = {
-            let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
                 existing
             } else {

@@ -60,8 +60,14 @@ pub struct HotMetaRow {
     pub owner_ref: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<HotMetaRow>() == 64, "HotMetaRow must be exactly one cache line");
-const _: () = assert!(core::mem::align_of::<HotMetaRow>() == 64, "HotMetaRow must be cache-line aligned");
+const _: () = assert!(
+    core::mem::size_of::<HotMetaRow>() == 64,
+    "HotMetaRow must be exactly one cache line"
+);
+const _: () = assert!(
+    core::mem::align_of::<HotMetaRow>() == 64,
+    "HotMetaRow must be cache-line aligned"
+);
 
 /// Pack an arena `(offset, len)` reference.
 #[inline]
@@ -192,7 +198,12 @@ impl Default for HotMetaTable {
 impl HotMetaTable {
     /// Empty table.
     pub fn new() -> Self {
-        let empty_set = LabelSetEntry { labels_ref: pack_ref(0, 0), bloom: 0, refcount: u32::MAX, hash: hash_label_pairs(&[]) };
+        let empty_set = LabelSetEntry {
+            labels_ref: pack_ref(0, 0),
+            bloom: 0,
+            refcount: u32::MAX,
+            hash: hash_label_pairs(&[]),
+        };
         HotMetaTable {
             rows: Vec::new(),
             col_gvk: Vec::new(),
@@ -264,7 +275,9 @@ impl HotMetaTable {
         if let Some(bucket) = self.label_set_by_hash.get(&hash) {
             for &set_id in bucket {
                 let entry = self.label_sets[set_id as usize];
-                if entry.refcount > 0 && self.label_slice(entry.labels_ref) == self.scratch_pairs.as_slice() {
+                if entry.refcount > 0
+                    && self.label_slice(entry.labels_ref) == self.scratch_pairs.as_slice()
+                {
                     self.label_sets[set_id as usize].refcount += 1;
                     return (set_id, entry.labels_ref, entry.bloom);
                 }
@@ -281,7 +294,12 @@ impl HotMetaTable {
         let count = u32::try_from(self.scratch_pairs.len()).expect("too many labels on object");
         self.labels.extend_from_slice(&self.scratch_pairs);
         let labels_ref = pack_ref(offset, count);
-        let entry = LabelSetEntry { labels_ref, bloom, refcount: 1, hash };
+        let entry = LabelSetEntry {
+            labels_ref,
+            bloom,
+            refcount: 1,
+            hash,
+        };
         let set_id = if let Some(id) = self.free_label_sets.pop() {
             self.label_sets[id as usize] = entry;
             id
@@ -333,7 +351,9 @@ impl HotMetaTable {
             self.scratch_pairs.sort_by_key(|p| p.0);
             let mut write = 0usize;
             for read in 0..self.scratch_pairs.len() {
-                if read + 1 == self.scratch_pairs.len() || self.scratch_pairs[read].0 != self.scratch_pairs[read + 1].0 {
+                if read + 1 == self.scratch_pairs.len()
+                    || self.scratch_pairs[read].0 != self.scratch_pairs[read + 1].0
+                {
                     self.scratch_pairs[write] = self.scratch_pairs[read];
                     write += 1;
                 }
@@ -351,19 +371,24 @@ impl HotMetaTable {
         let name = syms.intern(meta.name);
         self.prepare_scratch_labels(syms, meta.labels);
 
-        let key = ObjectKey { gvk: meta.gvk, ns, name };
+        let key = ObjectKey {
+            gvk: meta.gvk,
+            ns,
+            name,
+        };
         if let Some(&idx) = self.index.get(&key) {
             let i = idx as usize;
             let old_set_id = self.col_label_set[i];
             let old_ref = self.rows[i].labels_ref;
             // Fast path for status/lease/heartbeat updates: labels unchanged!
-            let (set_id, labels_ref, bloom) = if self.label_slice(old_ref) == self.scratch_pairs.as_slice() {
-                (old_set_id, old_ref, self.rows[i].label_bloom)
-            } else {
-                let (new_set, new_ref, new_bloom) = self.intern_label_set(syms);
-                self.release_label_set(old_set_id);
-                (new_set, new_ref, new_bloom)
-            };
+            let (set_id, labels_ref, bloom) =
+                if self.label_slice(old_ref) == self.scratch_pairs.as_slice() {
+                    (old_set_id, old_ref, self.rows[i].label_bloom)
+                } else {
+                    let (new_set, new_ref, new_bloom) = self.intern_label_set(syms);
+                    self.release_label_set(old_set_id);
+                    (new_set, new_ref, new_bloom)
+                };
             let row = HotMetaRow {
                 gvk: meta.gvk,
                 flags: meta.flags,
@@ -416,8 +441,18 @@ impl HotMetaTable {
     /// **Lifetime guarantee:** `remove` never compacts the label arena before returning,
     /// so calling [`Self::labels_of`] on the returned row immediately after removal
     /// yields the exact removed labels (needed for Watch `DELETED` selector evaluation).
-    pub fn remove(&mut self, syms: &SymbolTable, gvk: u16, namespace: &str, name: &str) -> Option<HotMetaRow> {
-        let key = ObjectKey { gvk, ns: syms.lookup(namespace)?, name: syms.lookup(name)? };
+    pub fn remove(
+        &mut self,
+        syms: &SymbolTable,
+        gvk: u16,
+        namespace: &str,
+        name: &str,
+    ) -> Option<HotMetaRow> {
+        let key = ObjectKey {
+            gvk,
+            ns: syms.lookup(namespace)?,
+            name: syms.lookup(name)?,
+        };
         let idx = self.index.remove(&key)? as usize;
         let removed = self.rows.swap_remove(idx);
         self.col_gvk.swap_remove(idx);
@@ -428,7 +463,11 @@ impl HotMetaTable {
         self.release_label_set(removed_set);
         if idx < self.rows.len() {
             let moved = self.rows[idx];
-            let mk = ObjectKey { gvk: moved.gvk, ns: moved.ns, name: moved.name };
+            let mk = ObjectKey {
+                gvk: moved.gvk,
+                ns: moved.ns,
+                name: moved.name,
+            };
             self.index.insert(mk, idx as u32);
         }
         Some(removed)
@@ -440,8 +479,18 @@ impl HotMetaTable {
     }
 
     /// Point lookup.
-    pub fn get(&self, syms: &SymbolTable, gvk: u16, namespace: &str, name: &str) -> Option<&HotMetaRow> {
-        let key = ObjectKey { gvk, ns: syms.lookup(namespace)?, name: syms.lookup(name)? };
+    pub fn get(
+        &self,
+        syms: &SymbolTable,
+        gvk: u16,
+        namespace: &str,
+        name: &str,
+    ) -> Option<&HotMetaRow> {
+        let key = ObjectKey {
+            gvk,
+            ns: syms.lookup(namespace)?,
+            name: syms.lookup(name)?,
+        };
         self.index.get(&key).map(|&i| &self.rows[i as usize])
     }
 
@@ -498,12 +547,20 @@ impl HotMetaTable {
                     if key.is_none() {
                         return CompiledSelector::Unsatisfiable;
                     }
-                    out.push(CompiledReq { key, op: Op::Exists, values: Vec::new() });
+                    out.push(CompiledReq {
+                        key,
+                        op: Op::Exists,
+                        values: Vec::new(),
+                    });
                 }
                 Op::DoesNotExist => {
                     // Key isn't interned anywhere -> requirement is always satisfied.
                     if key.is_some() {
-                        out.push(CompiledReq { key, op: Op::DoesNotExist, values: Vec::new() });
+                        out.push(CompiledReq {
+                            key,
+                            op: Op::DoesNotExist,
+                            values: Vec::new(),
+                        });
                     }
                 }
                 Op::Eq | Op::In => {
@@ -514,7 +571,11 @@ impl HotMetaTable {
                     if vals.is_empty() {
                         return CompiledSelector::Unsatisfiable;
                     }
-                    out.push(CompiledReq { key, op: r.op, values: vals });
+                    out.push(CompiledReq {
+                        key,
+                        op: r.op,
+                        values: vals,
+                    });
                 }
                 Op::NotEq | Op::NotIn => {
                     // Uninterned key or no interned values in exclusion list -> tautology.
@@ -525,7 +586,11 @@ impl HotMetaTable {
                     if vals.is_empty() {
                         continue;
                     }
-                    out.push(CompiledReq { key, op: r.op, values: vals });
+                    out.push(CompiledReq {
+                        key,
+                        op: r.op,
+                        values: vals,
+                    });
                 }
             }
         }
@@ -543,7 +608,10 @@ impl HotMetaTable {
                 if labels.len() <= 16 {
                     labels.iter().find(|&&(lk, _)| lk == k).map(|&(_, lv)| lv)
                 } else {
-                    labels.binary_search_by_key(&k, |p| p.0).ok().map(|i| labels[i].1)
+                    labels
+                        .binary_search_by_key(&k, |p| p.0)
+                        .ok()
+                        .map(|i| labels[i].1)
                 }
             });
             let in_set = |v: SymId| r.values.contains(&v);
@@ -590,7 +658,9 @@ impl HotMetaTable {
             if (self.col_flags[i] & FLAG_DELETED) != 0 {
                 continue;
             }
-            if gvk.is_some_and(|g| g != self.col_gvk[i]) || ns.is_some_and(|nid| nid != self.col_ns[i]) {
+            if gvk.is_some_and(|g| g != self.col_gvk[i])
+                || ns.is_some_and(|nid| nid != self.col_ns[i])
+            {
                 continue;
             }
             stats.scanned += 1;
@@ -621,7 +691,13 @@ impl HotMetaTable {
     }
 
     /// Exact selection without the Bloom pre-filter (reference path for tests).
-    pub fn select_exhaustive(&self, syms: &SymbolTable, gvk: Option<u16>, namespace: Option<&str>, sel: &LabelSelector) -> Vec<usize> {
+    pub fn select_exhaustive(
+        &self,
+        syms: &SymbolTable,
+        gvk: Option<u16>,
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+    ) -> Vec<usize> {
         let ns = match namespace {
             Some(n) => match syms.lookup(n) {
                 Some(id) => Some(id),
@@ -698,14 +774,15 @@ mod tests {
     fn upsert_select_remove() {
         let mut syms = SymbolTable::new();
         let mut t = HotMetaTable::new();
-        let meta = |name: &'static str, labels: &'static [(&'static str, &'static str)]| ObjectMeta {
-            gvk: 1,
-            namespace: "default",
-            name,
-            labels,
-            mod_rev: 1_000_000_000_001,
-            ..Default::default()
-        };
+        let meta =
+            |name: &'static str, labels: &'static [(&'static str, &'static str)]| ObjectMeta {
+                gvk: 1,
+                namespace: "default",
+                name,
+                labels,
+                mod_rev: 1_000_000_000_001,
+                ..Default::default()
+            };
         assert!(t.upsert(&mut syms, &meta("web-0", &[("app", "web"), ("tier", "fe")])));
         assert!(t.upsert(&mut syms, &meta("db-0", &[("app", "db")])));
         assert!(!t.upsert(&mut syms, &meta("web-0", &[("app", "web"), ("tier", "be")])));
@@ -729,7 +806,14 @@ mod tests {
         for i in 0..50 {
             t.upsert(
                 &mut syms,
-                &ObjectMeta { gvk: 1, namespace: "default", name: &format!("pod-{i}"), labels, mod_rev: 100 + i, ..Default::default() },
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: "default",
+                    name: &format!("pod-{i}"),
+                    labels,
+                    mod_rev: 100 + i,
+                    ..Default::default()
+                },
             );
         }
         // All 50 pods share the exact same 2-pair label slice!
@@ -737,7 +821,14 @@ mod tests {
         // Status-only update keeps arena at 2 pairs.
         t.upsert(
             &mut syms,
-            &ObjectMeta { gvk: 1, namespace: "default", name: "pod-0", labels, mod_rev: 999, ..Default::default() },
+            &ObjectMeta {
+                gvk: 1,
+                namespace: "default",
+                name: "pod-0",
+                labels,
+                mod_rev: 999,
+                ..Default::default()
+            },
         );
         assert_eq!(t.label_arena_len(), 2);
     }
@@ -768,8 +859,11 @@ mod tests {
         for i in 0..600 {
             let name = format!("p-{i}");
             let removed = t.remove(&syms, 1, "default", &name).unwrap();
-            let got: Vec<(&str, &str)> =
-                t.labels_of(&removed).iter().map(|&(k, v)| (syms.resolve(k).unwrap(), syms.resolve(v).unwrap())).collect();
+            let got: Vec<(&str, &str)> = t
+                .labels_of(&removed)
+                .iter()
+                .map(|&(k, v)| (syms.resolve(k).unwrap(), syms.resolve(v).unwrap()))
+                .collect();
             let k1 = format!("k{i}");
             let v1 = format!("v{i}");
             let k2 = format!("m{i}");
@@ -790,20 +884,69 @@ mod tests {
         let _tmp = syms.intern("z-temp");
         syms.advance_epoch();
         syms.sweep();
-        for (ns, name) in [("kube-system", "coredns"), ("default", "zeta"), ("default", "alpha"), ("apps", "beta")] {
-            t.upsert(&mut syms, &ObjectMeta { gvk: 1, namespace: ns, name, mod_rev: 1, ..Default::default() });
+        for (ns, name) in [
+            ("kube-system", "coredns"),
+            ("default", "zeta"),
+            ("default", "alpha"),
+            ("apps", "beta"),
+        ] {
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: ns,
+                    name,
+                    mod_rev: 1,
+                    ..Default::default()
+                },
+            );
         }
         // Also insert a FLAG_DELETED tombstone that must be excluded.
-        t.upsert(&mut syms, &ObjectMeta { gvk: 1, namespace: "apps", name: "aaa-dead", flags: FLAG_DELETED, mod_rev: 2, ..Default::default() });
+        t.upsert(
+            &mut syms,
+            &ObjectMeta {
+                gvk: 1,
+                namespace: "apps",
+                name: "aaa-dead",
+                flags: FLAG_DELETED,
+                mod_rev: 2,
+                ..Default::default()
+            },
+        );
 
         let all = t.list_lexical(&syms, 1, None, None, 0);
-        let names: Vec<(&str, &str)> =
-            all.iter().map(|&i| (syms.resolve(t.rows()[i].ns).unwrap(), syms.resolve(t.rows()[i].name).unwrap())).collect();
-        assert_eq!(names, vec![("apps", "beta"), ("default", "alpha"), ("default", "zeta"), ("kube-system", "coredns")]);
+        let names: Vec<(&str, &str)> = all
+            .iter()
+            .map(|&i| {
+                (
+                    syms.resolve(t.rows()[i].ns).unwrap(),
+                    syms.resolve(t.rows()[i].name).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("apps", "beta"),
+                ("default", "alpha"),
+                ("default", "zeta"),
+                ("kube-system", "coredns")
+            ]
+        );
 
         let page2 = t.list_lexical(&syms, 1, None, Some(("default", "alpha")), 2);
-        let p2_names: Vec<(&str, &str)> =
-            page2.iter().map(|&i| (syms.resolve(t.rows()[i].ns).unwrap(), syms.resolve(t.rows()[i].name).unwrap())).collect();
-        assert_eq!(p2_names, vec![("default", "zeta"), ("kube-system", "coredns")]);
+        let p2_names: Vec<(&str, &str)> = page2
+            .iter()
+            .map(|&i| {
+                (
+                    syms.resolve(t.rows()[i].ns).unwrap(),
+                    syms.resolve(t.rows()[i].name).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            p2_names,
+            vec![("default", "zeta"), ("kube-system", "coredns")]
+        );
     }
 }

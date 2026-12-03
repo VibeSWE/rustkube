@@ -384,14 +384,12 @@ const fn parse_le_label_fixed(label: &str, scale: FixedScale) -> u64 {
                     b.is_ascii_digit(),
                     "unit histogram le label must contain only ASCII digits"
                 );
-                val = match val.checked_mul(10) {
-                    Some(v) => v,
-                    None => panic!("unit histogram le label overflows u64"),
-                };
-                val = match val.checked_add((b - b'0') as u64) {
-                    Some(v) => v,
-                    None => panic!("unit histogram le label overflows u64"),
-                };
+                val = val
+                    .checked_mul(10)
+                    .expect("unit histogram le label overflows u64");
+                val = val
+                    .checked_add((b - b'0') as u64)
+                    .expect("unit histogram le label overflows u64");
                 i += 1;
             }
             val
@@ -405,21 +403,23 @@ const fn parse_le_label_fixed(label: &str, scale: FixedScale) -> u64 {
             let mut i = 0usize;
             while i < bytes.len() {
                 let b = bytes[i];
+                assert!(
+                    b == b'.' || b.is_ascii_digit(),
+                    "duration histogram le label contains invalid character"
+                );
                 if b == b'.' {
                     assert!(!seen_dot, "duration histogram le label has multiple '.'");
                     seen_dot = true;
-                } else if b.is_ascii_digit() {
+                } else {
                     seen_digit = true;
                     let d = (b - b'0') as u64;
                     if !seen_dot {
-                        secs = match secs.checked_mul(10) {
-                            Some(v) => v,
-                            None => panic!("duration histogram le label seconds overflow"),
-                        };
-                        secs = match secs.checked_add(d) {
-                            Some(v) => v,
-                            None => panic!("duration histogram le label seconds overflow"),
-                        };
+                        secs = secs
+                            .checked_mul(10)
+                            .expect("duration histogram le label seconds overflow");
+                        secs = secs
+                            .checked_add(d)
+                            .expect("duration histogram le label seconds overflow");
                     } else {
                         assert!(
                             frac_digits < 9,
@@ -428,8 +428,6 @@ const fn parse_le_label_fixed(label: &str, scale: FixedScale) -> u64 {
                         nanos_frac = nanos_frac * 10 + d;
                         frac_digits += 1;
                     }
-                } else {
-                    panic!("duration histogram le label contains invalid character");
                 }
                 i += 1;
             }
@@ -438,14 +436,12 @@ const fn parse_le_label_fixed(label: &str, scale: FixedScale) -> u64 {
                 nanos_frac *= 10;
                 frac_digits += 1;
             }
-            let secs_ns = match secs.checked_mul(1_000_000_000) {
-                Some(v) => v,
-                None => panic!("duration histogram le label overflows u64 nanoseconds"),
-            };
-            match secs_ns.checked_add(nanos_frac) {
-                Some(v) => v,
-                None => panic!("duration histogram le label overflows u64 nanoseconds"),
-            }
+            let secs_ns = secs
+                .checked_mul(1_000_000_000)
+                .expect("duration histogram le label overflows u64 nanoseconds");
+            secs_ns
+                .checked_add(nanos_frac)
+                .expect("duration histogram le label overflows u64 nanoseconds")
         }
     }
 }

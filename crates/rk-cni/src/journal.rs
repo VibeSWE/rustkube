@@ -506,8 +506,7 @@ impl ResultJournal {
             let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
+                .map_or(0, |d| d.as_nanos());
             let tmp_path = self
                 .state_dir
                 .join(format!("{TMP_PREFIX}{pid}-{seq}-{nanos}"));
