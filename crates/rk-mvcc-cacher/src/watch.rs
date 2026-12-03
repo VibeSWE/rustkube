@@ -453,13 +453,19 @@ impl MvccWatch {
             return;
         }
         let mut pos = scanned;
-        for d in ring.range(scanned, until).take(SCAN_BUDGET) {
-            pos = d.rev;
-            if d.key.starts_with(&self.prefix) {
-                self.buf.push_back(Item::Delta(d.clone()));
-                if self.buf.len() >= BATCH {
-                    break;
+        let mut scanned_deltas = 0usize;
+        for (rev, deltas) in ring.range_revs(scanned, until) {
+            // Consume an entire atomic revision before checking batch/scan budgets so
+            // multi-key single-revision commits are never split across catch-up steps.
+            for d in deltas {
+                scanned_deltas += 1;
+                if d.key.starts_with(&self.prefix) {
+                    self.buf.push_back(Item::Delta(d.clone()));
                 }
+            }
+            pos = rev;
+            if self.buf.len() >= BATCH || scanned_deltas >= SCAN_BUDGET {
+                break;
             }
         }
         drop(ring);

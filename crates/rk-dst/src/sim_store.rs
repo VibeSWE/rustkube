@@ -20,8 +20,9 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use rk_store_api::{
-    ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, MAX_REVISION, Revision, StoreError,
-    TxnOutcome, TxnRequest, WatchCursor, WatchEvent, WriteOp,
+    BatchOpResult, BatchTxnRequest, BatchTxnResponse, ExpectRev, INITIAL_REVISION, KvEntry,
+    KvStore, ListPage, MAX_REVISION, Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor,
+    WatchEvent, WriteOp,
 };
 
 use crate::faults::{Fault, FaultPlan, FaultPoint};
@@ -289,6 +290,145 @@ impl SimKvStore {
             },
         })
     }
+
+    fn commit_batch(g: &mut Inner, req: &BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        if req.ops.is_empty() {
+            return Ok(BatchTxnResponse {
+                rev: Revision(g.rev),
+                mutated: false,
+                results: Vec::new(),
+            });
+        }
+        let any_mutates = req.ops.iter().any(|op| match op.op {
+            WriteOp::Put { .. } => true,
+            WriteOp::Delete => g.live(&op.key).is_some(),
+        });
+        if !any_mutates {
+            let results = req
+                .ops
+                .iter()
+                .map(|_| BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                })
+                .collect();
+            return Ok(BatchTxnResponse {
+                rev: Revision(g.rev),
+                mutated: false,
+                results,
+            });
+        }
+        if g.rev >= MAX_REVISION {
+            return Err(StoreError::Transient("revision space exhausted"));
+        }
+        let next_rev = Revision(g.rev + 1);
+        // Validate all `rv_offset`s before mutating any state.
+        let mut prepared_vals: Vec<Option<Bytes>> = Vec::with_capacity(req.ops.len());
+        for op in &req.ops {
+            match &op.op {
+                WriteOp::Put {
+                    value, rv_offset, ..
+                } => {
+                    let stored_val = match rv_offset {
+                        Some(off) => {
+                            let mut buf = value.to_vec();
+                            next_rev
+                                .patch_fixed_ascii(&mut buf, *off as usize)
+                                .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+                            Bytes::from(buf)
+                        }
+                        None => value.clone(),
+                    };
+                    prepared_vals.push(Some(stored_val));
+                }
+                WriteOp::Delete => prepared_vals.push(None),
+            }
+        }
+
+        g.rev = next_rev.get();
+        let mut results = Vec::with_capacity(req.ops.len());
+        for (op, stored_val) in req.ops.iter().zip(prepared_vals) {
+            let prev = g.live(&op.key).cloned();
+            match stored_val {
+                Some(val) => {
+                    let entry = KvEntry {
+                        key: op.key.clone(),
+                        value: val,
+                        create_rev: prev.as_ref().map_or(next_rev, |p| p.create_rev),
+                        mod_rev: next_rev,
+                        version: prev.as_ref().map_or(1, |p| p.version + 1),
+                    };
+                    let ev = match &prev {
+                        Some(p) => WatchEvent::Modified {
+                            entry: entry.clone(),
+                            prev: p.clone(),
+                        },
+                        None => WatchEvent::Added {
+                            entry: entry.clone(),
+                        },
+                    };
+                    g.versions
+                        .entry(op.key.clone())
+                        .or_default()
+                        .push((next_rev.get(), Some(entry.clone())));
+                    g.history.push(ev.clone());
+                    g.audit.push(ev);
+                    results.push(BatchOpResult {
+                        mutated: true,
+                        prev: if req.return_flags.return_prev {
+                            prev
+                        } else {
+                            None
+                        },
+                        current: if req.return_flags.return_current {
+                            Some(entry)
+                        } else {
+                            None
+                        },
+                    });
+                }
+                None => {
+                    if let Some(p) = prev {
+                        let ev = WatchEvent::Deleted {
+                            prev: p.clone(),
+                            rev: next_rev,
+                        };
+                        g.versions
+                            .entry(op.key.clone())
+                            .or_default()
+                            .push((next_rev.get(), None));
+                        g.history.push(ev.clone());
+                        g.audit.push(ev);
+                        results.push(BatchOpResult {
+                            mutated: true,
+                            prev: if req.return_flags.return_prev {
+                                Some(p)
+                            } else {
+                                None
+                            },
+                            current: None,
+                        });
+                    } else {
+                        results.push(BatchOpResult {
+                            mutated: false,
+                            prev: None,
+                            current: None,
+                        });
+                    }
+                }
+            }
+        }
+        g.trace.push(format!(
+            "batch_txn ops={} -> commit rev={next_rev}",
+            req.ops.len()
+        ));
+        Ok(BatchTxnResponse {
+            rev: next_rev,
+            mutated: true,
+            results,
+        })
+    }
 }
 
 impl KvStore for SimKvStore {
@@ -424,6 +564,34 @@ impl KvStore for SimKvStore {
         result
     }
 
+    async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        yield_ticks(self.pre_latency()).await;
+        let (result, post) = {
+            let mut g = self.lock();
+            let first_key = req.ops.first().map(|o| o.key.as_ref());
+            let fault = g.fault(FaultPoint::Write, first_key);
+            if fault == Some(Fault::WriteNotCommitted) {
+                g.trace.count("write_not_committed");
+                g.trace.push("batch_txn -> FAULT write_not_committed");
+                return Err(StoreError::Transient("injected: write not committed"));
+            }
+            let mut result = Self::commit_batch(&mut g, &req);
+            if fault == Some(Fault::CommittedThenError) {
+                if matches!(result, Ok(BatchTxnResponse { mutated: true, .. })) {
+                    g.trace.count("committed_then_error");
+                    g.trace.push("batch_txn -> FAULT committed_then_error");
+                } else {
+                    g.trace.count("uncertain_not_committed");
+                }
+                result = Err(StoreError::UncertainWrite);
+            }
+            let post = g.latency();
+            (result, post)
+        };
+        yield_ticks(post).await;
+        result
+    }
+
     async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {
         yield_ticks(self.pre_latency()).await;
         let mut g = self.lock();
@@ -514,12 +682,23 @@ impl WatchCursor for SimWatch {
             }));
         }
         let start = g.history.partition_point(|e| e.rev().get() <= self.after);
-        if let Some(ev) = g.history[start..]
+        if let Some(rel_idx) = g.history[start..]
             .iter()
-            .find(|e| e.key().is_some_and(|k| k.starts_with(&self.prefix)))
+            .position(|e| e.key().is_some_and(|k| k.starts_with(&self.prefix)))
         {
-            self.after = ev.rev().get();
-            return Poll::Ready(Ok(ev.clone()));
+            let first_idx = start + rel_idx;
+            let target_rev = g.history[first_idx].rev().get();
+            let first = g.history[first_idx].clone();
+            for ev in &g.history[first_idx + 1..] {
+                if ev.rev().get() != target_rev {
+                    break;
+                }
+                if ev.key().is_some_and(|k| k.starts_with(&self.prefix)) {
+                    self.pending.push_back(ev.clone());
+                }
+            }
+            self.after = target_rev;
+            return Poll::Ready(Ok(first));
         }
         // Nothing for this prefix in (after, rev]: advance so compaction of
         // unrelated revisions does not spuriously expire this watcher.

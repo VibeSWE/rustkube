@@ -27,6 +27,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 tower-service = "0.3"
 
 [dev-dependencies]
+proptest.workspace = true
 rk-dst.workspace = true
 
 [lints]

@@ -33,6 +33,12 @@ pub const MSG_LEASE_EXIST: &str = "etcdserver: lease already exists";
 pub const MSG_LEASE_TTL_TOO_LARGE: &str = "etcdserver: too large lease TTL";
 /// Exact etcd `rpctypes.ErrGRPCDuplicateWatchID` message.
 pub const MSG_DUPLICATE_WATCH_ID: &str = "etcdserver: duplicate watch id provided";
+/// Exact etcd `rpctypes.ErrGRPCTooManyOps` message.
+pub const MSG_TOO_MANY_OPS: &str = "etcdserver: too many operations in txn request";
+/// Exact etcd `rpctypes.ErrGRPCRequestTooLarge` message.
+pub const MSG_REQUEST_TOO_LARGE: &str = "etcdserver: request is too large";
+/// Exact etcd `mvcc.ErrEmptyWatcherRange` cancel reason string.
+pub const MSG_EMPTY_WATCHER_RANGE: &str = "mvcc: watcher range is empty";
 
 /// Requested revision has been compacted.
 pub fn compacted() -> Box<Status> {
@@ -87,6 +93,21 @@ pub fn lease_exist() -> Box<Status> {
 /// Lease TTL exceeds `MAX_LEASE_TTL`.
 pub fn lease_ttl_too_large() -> Box<Status> {
     Box::new(Status::new(Code::OutOfRange, MSG_LEASE_TTL_TOO_LARGE))
+}
+
+/// Too many operations in a transaction request (`maxTxnOps`).
+pub fn too_many_ops() -> Box<Status> {
+    Box::new(Status::new(Code::InvalidArgument, MSG_TOO_MANY_OPS))
+}
+
+/// Request exceeds configured `max_request_bytes`.
+pub fn request_too_large() -> Box<Status> {
+    Box::new(Status::new(Code::InvalidArgument, MSG_REQUEST_TOO_LARGE))
+}
+
+/// Empty or reversed watch key range (`key >= range_end`).
+pub fn empty_watcher_range() -> Box<Status> {
+    Box::new(Status::new(Code::InvalidArgument, MSG_EMPTY_WATCHER_RANGE))
 }
 
 /// Map a [`StoreError`] into the closest canonical etcd gRPC [`Status`].

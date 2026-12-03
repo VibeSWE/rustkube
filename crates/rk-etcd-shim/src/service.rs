@@ -41,12 +41,16 @@ use crate::proto::etcdserverpb::{
     MemberListResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, StatusRequest,
     StatusResponse, TxnRequest, TxnResponse, WatchRequest, WatchResponse,
 };
-use crate::watch::spawn_watch_stream;
+use crate::watch::{WatchResponseStream, spawn_watch_stream};
 
-/// Max inbound gRPC message size (64 MiB; avoids `ResourceExhausted` on large K8s objects).
-const MAX_DECODING_BYTES: usize = 64 * 1024 * 1024;
+/// Additional gRPC framing overhead added to `max_request_bytes` (matching etcd's 512 KiB).
+const GRPC_OVERHEAD_BYTES: usize = 512 * 1024;
 /// Bounded channel capacity for `LeaseKeepAlive` responses.
 const KEEPALIVE_CHANNEL_CAPACITY: usize = 64;
+/// Periodic interval for pruning lease history even when no leases are active.
+const LEASE_HISTORY_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+/// Retry backoff when a lease expiry store commit hits a transient error.
+const LEASE_EXPIRY_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -70,13 +74,18 @@ impl<T> Stream for ReceiverStream<T> {
     }
 }
 
-fn new_grpc<T, U>() -> Grpc<ProstCodec<T, U>>
+fn new_grpc<T, U>(max_request_bytes: usize) -> Grpc<ProstCodec<T, U>>
 where
     T: prost::Message + Default + 'static,
     U: prost::Message + Default + 'static,
 {
+    let max_decode = if max_request_bytes == 0 {
+        usize::MAX
+    } else {
+        max_request_bytes.saturating_add(GRPC_OVERHEAD_BYTES)
+    };
     Grpc::new(ProstCodec::<T, U>::default())
-        .max_decoding_message_size(MAX_DECODING_BYTES)
+        .max_decoding_message_size(max_decode)
         .max_encoding_message_size(usize::MAX)
 }
 
@@ -145,25 +154,26 @@ impl<S: KvStore> Service<HttpRequest<BoxBody>> for KvGrpcService<S> {
 
     fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
         let backend = Arc::clone(&self.backend);
+        let max_bytes = backend.config().max_request_bytes;
         match req.uri().path() {
             "/etcdserverpb.KV/Range" => Box::pin(async move {
-                let mut grpc = new_grpc::<RangeResponse, RangeRequest>();
+                let mut grpc = new_grpc::<RangeResponse, RangeRequest>(max_bytes);
                 Ok(grpc.unary(RangeSvc(backend), req).await)
             }),
             "/etcdserverpb.KV/Put" => Box::pin(async move {
-                let mut grpc = new_grpc::<PutResponse, PutRequest>();
+                let mut grpc = new_grpc::<PutResponse, PutRequest>(max_bytes);
                 Ok(grpc.unary(PutSvc(backend), req).await)
             }),
             "/etcdserverpb.KV/DeleteRange" => Box::pin(async move {
-                let mut grpc = new_grpc::<DeleteRangeResponse, DeleteRangeRequest>();
+                let mut grpc = new_grpc::<DeleteRangeResponse, DeleteRangeRequest>(max_bytes);
                 Ok(grpc.unary(DeleteRangeSvc(backend), req).await)
             }),
             "/etcdserverpb.KV/Txn" => Box::pin(async move {
-                let mut grpc = new_grpc::<TxnResponse, TxnRequest>();
+                let mut grpc = new_grpc::<TxnResponse, TxnRequest>(max_bytes);
                 Ok(grpc.unary(TxnSvc(backend), req).await)
             }),
             "/etcdserverpb.KV/Compact" => Box::pin(async move {
-                let mut grpc = new_grpc::<CompactionResponse, CompactionRequest>();
+                let mut grpc = new_grpc::<CompactionResponse, CompactionRequest>(max_bytes);
                 Ok(grpc.unary(CompactSvc(backend), req).await)
             }),
             _ => Box::pin(async { Ok(unimplemented_grpc()) }),
@@ -194,14 +204,14 @@ struct WatchStreamSvc<S: KvStore>(Arc<EtcdBackend<S>>);
 
 impl<S: KvStore> StreamingService<WatchRequest> for WatchStreamSvc<S> {
     type Response = WatchResponse;
-    type ResponseStream = ReceiverStream<Result<WatchResponse, Status>>;
+    type ResponseStream = WatchResponseStream;
     type Future = BoxFuture<Result<Response<Self::ResponseStream>, Status>>;
 
     fn call(&mut self, request: Request<Streaming<WatchRequest>>) -> Self::Future {
         let backend = Arc::clone(&self.0);
         Box::pin(async move {
-            let rx = spawn_watch_stream(backend, request.into_inner());
-            Ok(Response::new(ReceiverStream::new(rx)))
+            let stream = spawn_watch_stream(backend, request.into_inner());
+            Ok(Response::new(stream))
         })
     }
 }
@@ -217,9 +227,10 @@ impl<S: KvStore> Service<HttpRequest<BoxBody>> for WatchGrpcService<S> {
 
     fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
         let backend = Arc::clone(&self.backend);
+        let max_bytes = backend.config().max_request_bytes;
         match req.uri().path() {
             "/etcdserverpb.Watch/Watch" => Box::pin(async move {
-                let mut grpc = new_grpc::<WatchResponse, WatchRequest>();
+                let mut grpc = new_grpc::<WatchResponse, WatchRequest>(max_bytes);
                 Ok(grpc.streaming(WatchStreamSvc(backend), req).await)
             }),
             _ => Box::pin(async { Ok(unimplemented_grpc()) }),
@@ -284,14 +295,27 @@ impl<S: KvStore> StreamingService<LeaseKeepAliveRequest> for LeaseKeepAliveSvc<S
             let mut inbound = request.into_inner();
             let (tx, rx) = mpsc::channel(KEEPALIVE_CHANNEL_CAPACITY);
             tokio::spawn(async move {
-                while let Ok(Some(req)) = inbound.message().await {
+                loop {
+                    let req = tokio::select! {
+                        biased;
+                        _ = tx.closed() => break,
+                        msg = inbound.message() => match msg {
+                            Ok(Some(req)) => req,
+                            _ => break,
+                        }
+                    };
                     let ttl = backend.leases().keep_alive(req.id).unwrap_or(0);
                     let resp = LeaseKeepAliveResponse {
                         header: Some(backend.current_header()),
                         id: req.id,
                         ttl,
                     };
-                    if tx.send(Ok(resp)).await.is_err() {
+                    let sent = tokio::select! {
+                        biased;
+                        _ = tx.closed() => false,
+                        res = tx.send(Ok(resp)) => res.is_ok(),
+                    };
+                    if !sent {
                         break;
                     }
                 }
@@ -312,25 +336,27 @@ impl<S: KvStore> Service<HttpRequest<BoxBody>> for LeaseGrpcService<S> {
 
     fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
         let backend = Arc::clone(&self.backend);
+        let max_bytes = backend.config().max_request_bytes;
         match req.uri().path() {
             "/etcdserverpb.Lease/LeaseGrant" => Box::pin(async move {
-                let mut grpc = new_grpc::<LeaseGrantResponse, LeaseGrantRequest>();
+                let mut grpc = new_grpc::<LeaseGrantResponse, LeaseGrantRequest>(max_bytes);
                 Ok(grpc.unary(LeaseGrantSvc(backend), req).await)
             }),
             "/etcdserverpb.Lease/LeaseRevoke" => Box::pin(async move {
-                let mut grpc = new_grpc::<LeaseRevokeResponse, LeaseRevokeRequest>();
+                let mut grpc = new_grpc::<LeaseRevokeResponse, LeaseRevokeRequest>(max_bytes);
                 Ok(grpc.unary(LeaseRevokeSvc(backend), req).await)
             }),
             "/etcdserverpb.Lease/LeaseKeepAlive" => Box::pin(async move {
-                let mut grpc = new_grpc::<LeaseKeepAliveResponse, LeaseKeepAliveRequest>();
+                let mut grpc = new_grpc::<LeaseKeepAliveResponse, LeaseKeepAliveRequest>(max_bytes);
                 Ok(grpc.streaming(LeaseKeepAliveSvc(backend), req).await)
             }),
             "/etcdserverpb.Lease/LeaseTimeToLive" => Box::pin(async move {
-                let mut grpc = new_grpc::<LeaseTimeToLiveResponse, LeaseTimeToLiveRequest>();
+                let mut grpc =
+                    new_grpc::<LeaseTimeToLiveResponse, LeaseTimeToLiveRequest>(max_bytes);
                 Ok(grpc.unary(LeaseTimeToLiveSvc(backend), req).await)
             }),
             "/etcdserverpb.Lease/LeaseLeases" => Box::pin(async move {
-                let mut grpc = new_grpc::<LeaseLeasesResponse, LeaseLeasesRequest>();
+                let mut grpc = new_grpc::<LeaseLeasesResponse, LeaseLeasesRequest>(max_bytes);
                 Ok(grpc.unary(LeaseLeasesSvc(backend), req).await)
             }),
             _ => Box::pin(async { Ok(unimplemented_grpc()) }),
@@ -379,25 +405,26 @@ impl<S: KvStore> Service<HttpRequest<BoxBody>> for MaintenanceGrpcService<S> {
 
     fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
         let backend = Arc::clone(&self.backend);
+        let max_bytes = backend.config().max_request_bytes;
         match req.uri().path() {
             "/etcdserverpb.Maintenance/Alarm" => Box::pin(async move {
-                let mut grpc = new_grpc::<AlarmResponse, AlarmRequest>();
+                let mut grpc = new_grpc::<AlarmResponse, AlarmRequest>(max_bytes);
                 Ok(grpc.unary(AlarmSvc(backend), req).await)
             }),
             "/etcdserverpb.Maintenance/Status" => Box::pin(async move {
-                let mut grpc = new_grpc::<StatusResponse, StatusRequest>();
+                let mut grpc = new_grpc::<StatusResponse, StatusRequest>(max_bytes);
                 Ok(grpc.unary(StatusSvc(backend), req).await)
             }),
             "/etcdserverpb.Maintenance/Defragment" => Box::pin(async move {
-                let mut grpc = new_grpc::<DefragmentResponse, DefragmentRequest>();
+                let mut grpc = new_grpc::<DefragmentResponse, DefragmentRequest>(max_bytes);
                 Ok(grpc.unary(DefragmentSvc(backend), req).await)
             }),
             "/etcdserverpb.Maintenance/Hash" => Box::pin(async move {
-                let mut grpc = new_grpc::<HashResponse, HashRequest>();
+                let mut grpc = new_grpc::<HashResponse, HashRequest>(max_bytes);
                 Ok(grpc.unary(HashSvc(backend), req).await)
             }),
             "/etcdserverpb.Maintenance/HashKV" => Box::pin(async move {
-                let mut grpc = new_grpc::<HashKvResponse, HashKvRequest>();
+                let mut grpc = new_grpc::<HashKvResponse, HashKvRequest>(max_bytes);
                 Ok(grpc.unary(HashKvSvc(backend), req).await)
             }),
             _ => Box::pin(async { Ok(unimplemented_grpc()) }),
@@ -442,9 +469,10 @@ impl<S: KvStore> Service<HttpRequest<BoxBody>> for ClusterGrpcService<S> {
 
     fn call(&mut self, req: HttpRequest<BoxBody>) -> Self::Future {
         let backend = Arc::clone(&self.backend);
+        let max_bytes = backend.config().max_request_bytes;
         match req.uri().path() {
             "/etcdserverpb.Cluster/MemberList" => Box::pin(async move {
-                let mut grpc = new_grpc::<MemberListResponse, MemberListRequest>();
+                let mut grpc = new_grpc::<MemberListResponse, MemberListRequest>(max_bytes);
                 Ok(grpc.unary(MemberListSvc(backend), req).await)
             }),
             _ => Box::pin(async { Ok(unimplemented_grpc()) }),
@@ -472,6 +500,17 @@ pub fn build_grpc_routes<S: KvStore>(backend: Arc<EtcdBackend<S>>) -> Routes {
     .prepare()
 }
 
+fn text_http_response(status: StatusCode, body: &'static str) -> HttpResponse<BoxBody> {
+    let body = Full::new(Bytes::from_static(body.as_bytes()))
+        .map_err(|never: Infallible| match never {})
+        .boxed_unsync();
+    HttpResponse::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(body)
+        .unwrap_or_else(|_| HttpResponse::new(tonic::body::empty_body()))
+}
+
 fn json_http_response(status: StatusCode, body: &'static str) -> HttpResponse<BoxBody> {
     let body = Full::new(Bytes::from_static(body.as_bytes()))
         .map_err(|never: Infallible| match never {})
@@ -497,11 +536,14 @@ async fn handle_http_or_grpc(
 ) -> Result<HttpResponse<BoxBody>, Infallible> {
     if !is_grpc_request(&req) {
         match req.uri().path() {
-            "/health" | "/livez" | "/readyz" => {
+            "/health" => {
                 return Ok(json_http_response(
                     StatusCode::OK,
                     r#"{"health":"true","reason":""}"#,
                 ));
+            }
+            "/livez" | "/readyz" => {
+                return Ok(text_http_response(StatusCode::OK, "ok\n"));
             }
             "/version" => {
                 let payload = concat!(
@@ -567,7 +609,7 @@ impl ServerHandle {
     }
 }
 
-/// Spawn the background lease expiry loop for `backend`.
+/// Spawn the background lease expiry and historical lease pruning loop for `backend`.
 pub fn spawn_lease_expiry<S: KvStore>(
     backend: Arc<EtcdBackend<S>>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -579,32 +621,27 @@ pub fn spawn_lease_expiry<S: KvStore>(
                 return;
             }
             let now = Instant::now();
-            let _ = backend.expire_due_leases(now).await;
+            let (_expired, had_error) = backend.expire_due_leases(now).await;
 
-            match backend.leases().next_deadline() {
-                Some(deadline) => {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                return;
-                            }
-                        }
-                        _ = tokio::time::sleep_until(deadline) => {}
-                        _ = wakeup.notified() => {}
+            let next_wake = if had_error {
+                Instant::now() + LEASE_EXPIRY_RETRY_BACKOFF
+            } else {
+                let prune_wake = Instant::now() + LEASE_HISTORY_PRUNE_INTERVAL;
+                match backend.leases().next_deadline() {
+                    Some(deadline) => deadline.min(prune_wake),
+                    None => prune_wake,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
                     }
                 }
-                None => {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                return;
-                            }
-                        }
-                        _ = wakeup.notified() => {}
-                    }
-                }
+                _ = tokio::time::sleep_until(next_wake) => {}
+                _ = wakeup.notified() => {}
             }
         }
     })

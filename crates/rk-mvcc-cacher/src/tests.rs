@@ -1608,3 +1608,75 @@ fn lease_failure_reports_servable_compacted_revision() {
     s.compact_sync(s.current_revision());
     check(&s, &p);
 }
+
+#[test]
+fn batch_txn_commits_atomically_at_one_revision_with_catchup_and_rollback() {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+
+    let s = MvccCacher::new();
+    let r0 = s.current_revision();
+
+    // Empty and absent-only delete batches do not advance the revision.
+    let noop = s.batch_txn_sync(BatchTxnRequest::new(vec![])).unwrap();
+    assert!(!noop.mutated);
+    assert_eq!(noop.rev, r0);
+    let absent_del = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![BatchOp::delete("/missing")]))
+        .unwrap();
+    assert!(!absent_del.mutated);
+    assert_eq!(absent_del.rev, r0);
+
+    // Invalid rv_offset on second op rolls back the entire batch (0 keys written).
+    let bad = s.batch_txn_sync(BatchTxnRequest::new(vec![
+        BatchOp::put("/b/1", "ok"),
+        BatchOp::put("/b/2", "short").with_rv_offset(100),
+    ]));
+    assert!(bad.is_err());
+    assert_eq!(s.current_revision(), r0);
+    assert!(s.get_sync(b"/b/1", None).unwrap().0.is_none());
+
+    // Multi-key batch > BATCH (70 keys) commits at ONE single revision!
+    let mut live_watch = s.subscribe(b"/b/", r0).unwrap();
+    let ops: Vec<BatchOp> = (0..70)
+        .map(|i| BatchOp::put(format!("/b/k{i:03}"), format!("v{i}")))
+        .collect();
+    let res = s.batch_txn_sync(BatchTxnRequest::new(ops)).unwrap();
+    assert!(res.mutated);
+    let r1 = res.rev;
+    assert_eq!(r1.get(), r0.get() + 1);
+    assert_eq!(s.stats().live_keys, 70);
+
+    // Historical read at r0 sees 0 keys; at r1 sees all 70 keys.
+    assert_eq!(
+        s.list_page_counted(b"/b/", None, 0, Some(r0))
+            .unwrap()
+            .page
+            .entries
+            .len(),
+        0
+    );
+    assert_eq!(
+        s.list_page_counted(b"/b/", None, 0, Some(r1))
+            .unwrap()
+            .page
+            .entries
+            .len(),
+        70
+    );
+
+    // Both live watch and historical catch-up watch deliver ALL 70 events at r1!
+    let mut live_evs = Vec::new();
+    while let Some(ev) = live_watch.try_next().unwrap() {
+        live_evs.push(ev);
+    }
+    assert_eq!(live_evs.len(), 70);
+    assert!(live_evs.iter().all(|e| e.rev() == r1));
+
+    let mut catchup = s.subscribe(b"/b/", r0).unwrap();
+    let mut catchup_evs = Vec::new();
+    while let Some(ev) = catchup.try_next().unwrap() {
+        catchup_evs.push(ev);
+    }
+    assert_eq!(catchup_evs.len(), 70);
+    assert!(catchup_evs.iter().all(|e| e.rev() == r1));
+}

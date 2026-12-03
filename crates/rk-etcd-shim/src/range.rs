@@ -111,6 +111,11 @@ pub fn longest_common_prefix(a: &[u8], b: &[u8]) -> Vec<u8> {
 }
 
 /// Apply etcd `min/max` mod/create revision filters in place.
+///
+/// Matches upstream etcd `server/etcdserver/txn/txn.go`:
+/// - `min_mod > 0` / `min_create > 0` filter out revisions strictly less than the bound.
+/// - Any non-zero `max_mod` / `max_create` (including negative values) filters out
+///   revisions strictly greater than the bound.
 pub fn filter_by_revisions(
     kvs: &mut Vec<KeyValue>,
     min_mod: i64,
@@ -118,20 +123,20 @@ pub fn filter_by_revisions(
     min_create: i64,
     max_create: i64,
 ) {
-    if min_mod <= 0 && max_mod <= 0 && min_create <= 0 && max_create <= 0 {
+    if min_mod <= 0 && max_mod == 0 && min_create <= 0 && max_create == 0 {
         return;
     }
     kvs.retain(|kv| {
         if min_mod > 0 && kv.mod_revision < min_mod {
             return false;
         }
-        if max_mod > 0 && kv.mod_revision > max_mod {
+        if max_mod != 0 && kv.mod_revision > max_mod {
             return false;
         }
         if min_create > 0 && kv.create_revision < min_create {
             return false;
         }
-        if max_create > 0 && kv.create_revision > max_create {
+        if max_create != 0 && kv.create_revision > max_create {
             return false;
         }
         true
@@ -141,6 +146,8 @@ pub fn filter_by_revisions(
 /// Validate and apply etcd `sort_order` / `sort_target` in place.
 ///
 /// Assumes `kvs` is already sorted ascending by key (the `KvStore` invariant).
+/// Matching upstream etcd v3.7, `sort_order == NONE` with `sort_target != KEY`
+/// sorts ascending by `sort_target`.
 pub fn sort_kvs(
     kvs: &mut [KeyValue],
     sort_order: i32,
@@ -148,10 +155,15 @@ pub fn sort_kvs(
 ) -> Result<(), Box<Status>> {
     let order = SortOrder::try_from(sort_order).map_err(|_| error::invalid_sort_option())?;
     let target = SortTarget::try_from(sort_target).map_err(|_| error::invalid_sort_option())?;
-    if order == SortOrder::None {
-        return Ok(());
-    }
-    if order == SortOrder::Ascend && target == SortTarget::Key {
+    let effective_order = if order == SortOrder::None {
+        if target == SortTarget::Key {
+            return Ok(());
+        }
+        SortOrder::Ascend
+    } else {
+        order
+    };
+    if effective_order == SortOrder::Ascend && target == SortTarget::Key {
         // Already ascending by key.
         return Ok(());
     }
@@ -163,7 +175,7 @@ pub fn sort_kvs(
             SortTarget::Mod => a.mod_revision.cmp(&b.mod_revision),
             SortTarget::Value => a.value.cmp(&b.value),
         };
-        let ord = if order == SortOrder::Descend {
+        let ord = if effective_order == SortOrder::Descend {
             ord.reverse()
         } else {
             ord

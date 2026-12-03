@@ -8,8 +8,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rk_dst::SimKvStore;
-use rk_etcd_shim::error::{MSG_COMPACTED, MSG_FUTURE_REV, MSG_LEASE_NOT_FOUND};
+use rk_dst::{DstRng, Fault, FaultPlan, SimKvStore, Trace};
+use rk_etcd_shim::error::{
+    MSG_COMPACTED, MSG_DUPLICATE_KEY, MSG_EMPTY_WATCHER_RANGE, MSG_FUTURE_REV, MSG_KEY_NOT_FOUND,
+    MSG_LEASE_NOT_FOUND, MSG_REQUEST_TOO_LARGE, MSG_TOO_MANY_OPS,
+};
 use rk_etcd_shim::proto::etcdserverpb::{
     AlarmRequest, CompactionRequest, Compare, DefragmentRequest, DeleteRangeRequest, HashKvRequest,
     HashRequest, LeaseGrantRequest, LeaseKeepAliveRequest, LeaseLeasesRequest, LeaseRevokeRequest,
@@ -271,7 +274,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
     assert_eq!(sorted.kvs[1].key, b"/registry/pods/c"); // rev3
     assert_eq!(sorted.kvs[2].key, b"/registry/pods/a"); // rev2
 
-    // min_mod_revision / max_mod_revision filters.
+    // min_mod_revision / max_mod_revision filters: count is pre-filter total (3), kvs has 2.
     let filtered = client
         .range(RangeRequest {
             key: b"/registry/pods/".to_vec(),
@@ -282,7 +285,8 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         })
         .await
         .unwrap();
-    assert_eq!(filtered.count, 2);
+    assert_eq!(filtered.count, 3);
+    assert_eq!(filtered.kvs.len(), 2);
 
     // Put with ignore_value preserves value and increments version.
     client
@@ -569,7 +573,7 @@ async fn compact_and_watch_compacted_prev_kv_filters_and_progress() {
     assert!(events[2].kv.as_ref().unwrap().value.is_empty());
     assert_eq!(events[2].prev_kv.as_ref().unwrap().value, b"two");
 
-    // RequestProgress returns empty-events bookmark with header.revision >= r3.
+    // RequestProgress returns ONE stream-wide empty-events bookmark with watch_id == -1.
     wtx.send(WatchRequest {
         request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
     })
@@ -580,6 +584,7 @@ async fn compact_and_watch_compacted_prev_kv_filters_and_progress() {
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(prog.watch_id, -1);
     assert!(prog.events.is_empty());
     assert!(!prog.created && !prog.canceled);
     assert!(prog.header.unwrap().revision >= r3);
@@ -1003,6 +1008,7 @@ async fn maintenance_cluster_and_http_health_version_endpoints() {
     let h1 = client.hash(HashRequest {}).await.unwrap();
     let hkv = client.hash_kv(HashKvRequest { revision: 0 }).await.unwrap();
     assert_eq!(h1.hash, hkv.hash);
+    assert_eq!(hkv.hash_revision, h1.header.unwrap().revision);
 
     let _ = client.defragment(DefragmentRequest {}).await.unwrap();
 
@@ -1013,8 +1019,13 @@ async fn maintenance_cluster_and_http_health_version_endpoints() {
     assert_eq!(members.members.len(), 1);
     assert_eq!(members.members[0].client_urls, vec![handle.endpoint_url()]);
 
-    // HTTP/1.1 GET /health and /version on the SAME port!
-    for (path, needle) in [("/health", r#""health":"true""#), ("/version", "3.7.3")] {
+    // HTTP/1.1 GET /health, /version, /livez, /readyz on the SAME port!
+    for (path, content_type, needle) in [
+        ("/health", "application/json", r#""health":"true""#),
+        ("/version", "application/json", "3.7.3"),
+        ("/livez", "text/plain", "ok\n"),
+        ("/readyz", "text/plain", "ok\n"),
+    ] {
         let mut sock = TcpStream::connect(handle.addr()).await.unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         sock.write_all(req.as_bytes()).await.unwrap();
@@ -1024,6 +1035,10 @@ async fn maintenance_cluster_and_http_health_version_endpoints() {
         assert!(
             text.starts_with("HTTP/1.1 200 OK"),
             "unexpected HTTP status for {path}: {text}"
+        );
+        assert!(
+            text.contains(content_type),
+            "missing content-type {content_type} for {path}: {text}"
         );
         assert!(text.contains(needle), "missing {needle} in {text}");
     }
@@ -1060,6 +1075,594 @@ async fn works_over_alternative_kvstore_implementation_sim_kv_store() {
         .unwrap();
     assert_eq!(got.count, 1);
     assert_eq!(got.kvs[0].value, b"sim-val");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn atomic_single_revision_txn_validation_and_leases() {
+    let (mut client, handle) = start_default_server().await;
+
+    // Grant two distinct leases for a multi-key single-revision Txn.
+    let l1 = client
+        .lease_grant(LeaseGrantRequest { id: 77, ttl: 60 })
+        .await
+        .unwrap()
+        .id;
+    let l2 = client
+        .lease_grant(LeaseGrantRequest { id: 88, ttl: 60 })
+        .await
+        .unwrap()
+        .id;
+
+    // 1. 2-put Txn with missing lease on 2nd put commits 0 keys (full rollback).
+    let err = client
+        .txn(TxnRequest {
+            compare: vec![],
+            success: vec![
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/atomic/a".to_vec(),
+                        value: b"va".to_vec(),
+                        lease: l1,
+                        ..Default::default()
+                    })),
+                },
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/atomic/b".to_vec(),
+                        value: b"vb".to_vec(),
+                        lease: 999_999,
+                        ..Default::default()
+                    })),
+                },
+            ],
+            failure: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(err.message(), MSG_LEASE_NOT_FOUND);
+    let check_empty = client
+        .range(RangeRequest {
+            key: b"/atomic/".to_vec(),
+            range_end: b"/atomic0".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(check_empty.count, 0);
+
+    // 2. Untaken branch error (missing lease in failure branch) does NOT fail the Txn!
+    let base_rev = check_empty.header.unwrap().revision;
+    let ok_txn = client
+        .txn(TxnRequest {
+            compare: vec![],
+            success: vec![
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/atomic/a".to_vec(),
+                        value: b"va".to_vec(),
+                        lease: l1,
+                        ..Default::default()
+                    })),
+                },
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/atomic/b".to_vec(),
+                        value: b"vb".to_vec(),
+                        lease: l2,
+                        ..Default::default()
+                    })),
+                },
+            ],
+            failure: vec![RequestOp {
+                request: Some(OpReq::RequestPut(PutRequest {
+                    key: b"/atomic/bad".to_vec(),
+                    value: b"x".to_vec(),
+                    lease: 999_999,
+                    ..Default::default()
+                })),
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(ok_txn.succeeded);
+    let final_rev = ok_txn.header.unwrap().revision;
+    assert_eq!(
+        final_rev,
+        base_rev + 1,
+        "2-put Txn must bump rev by exactly 1"
+    );
+
+    // Both keys share ONE mod_revision and each reports its OWN lease!
+    let live = client
+        .range(RangeRequest {
+            key: b"/atomic/".to_vec(),
+            range_end: b"/atomic0".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(live.count, 2);
+    assert_eq!(live.kvs[0].mod_revision, final_rev);
+    assert_eq!(live.kvs[0].lease, l1);
+    assert_eq!(live.kvs[1].mod_revision, final_rev);
+    assert_eq!(live.kvs[1].lease, l2);
+
+    // 0 keys visible at `final_rev - 1` (no intermediate revision!).
+    let prev = client
+        .range(RangeRequest {
+            key: b"/atomic/".to_vec(),
+            range_end: b"/atomic0".to_vec(),
+            revision: final_rev - 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(prev.count, 0);
+
+    // 3. Cross-branch nested Txn duplicate key rejected with 0 partial writes.
+    let dup_err = client
+        .txn(TxnRequest {
+            compare: vec![],
+            success: vec![
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/atomic/dup".to_vec(),
+                        value: b"1".to_vec(),
+                        ..Default::default()
+                    })),
+                },
+                RequestOp {
+                    request: Some(OpReq::RequestTxn(Box::new(TxnRequest {
+                        compare: vec![],
+                        success: vec![RequestOp {
+                            request: Some(OpReq::RequestPut(PutRequest {
+                                key: b"/atomic/dup".to_vec(),
+                                value: b"2".to_vec(),
+                                ..Default::default()
+                            })),
+                        }],
+                        failure: vec![],
+                    }))),
+                },
+            ],
+            failure: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(dup_err.code(), Code::InvalidArgument);
+    assert_eq!(dup_err.message(), MSG_DUPLICATE_KEY);
+    assert_eq!(
+        client
+            .range(RangeRequest {
+                key: b"/atomic/dup".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+
+    // 4. Empty RequestOp returns ErrGRPCKeyNotFound.
+    let empty_op_err = client
+        .txn(TxnRequest {
+            compare: vec![],
+            success: vec![RequestOp { request: None }],
+            failure: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(empty_op_err.code(), Code::InvalidArgument);
+    assert_eq!(empty_op_err.message(), MSG_KEY_NOT_FOUND);
+
+    // 5. maxTxnOps (128) exceeded returns ErrGRPCTooManyOps.
+    let too_many_ops: Vec<RequestOp> = (0..129)
+        .map(|i| RequestOp {
+            request: Some(OpReq::RequestPut(PutRequest {
+                key: format!("/many/{i}").into_bytes(),
+                value: b"v".to_vec(),
+                ..Default::default()
+            })),
+        })
+        .collect();
+    let ops_err = client
+        .txn(TxnRequest {
+            compare: vec![],
+            success: too_many_ops,
+            failure: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(ops_err.code(), Code::InvalidArgument);
+    assert_eq!(ops_err.message(), MSG_TOO_MANY_OPS);
+
+    // 6. Multi-key DeleteRange commits at ONE single revision.
+    let rev_before_del = client
+        .range(RangeRequest {
+            key: b"/atomic/a".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let del = client
+        .delete_range(DeleteRangeRequest {
+            key: b"/atomic/".to_vec(),
+            range_end: b"/atomic0".to_vec(),
+            prev_kv: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(del.deleted, 2);
+    assert_eq!(del.header.unwrap().revision, rev_before_del + 1);
+    assert_eq!(del.prev_kvs[0].lease, l1);
+    assert_eq!(del.prev_kvs[1].lease, l2);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn range_semantics_sort_default_negative_filters_and_compaction_floor_lease() {
+    let (mut client, handle) = start_default_server().await;
+
+    let lease_id = client
+        .lease_grant(LeaseGrantRequest { id: 77, ttl: 60 })
+        .await
+        .unwrap()
+        .id;
+
+    let r1 = client
+        .put(PutRequest {
+            key: b"/s/k1".to_vec(),
+            value: b"z".to_vec(),
+            lease: lease_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let r2 = client
+        .put(PutRequest {
+            key: b"/s/k2".to_vec(),
+            value: b"a".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+
+    // 1. count_only with min_mod_revision returns pre-filter total count (2).
+    let cnt = client
+        .range(RangeRequest {
+            key: b"/s/".to_vec(),
+            range_end: b"/s0".to_vec(),
+            count_only: true,
+            min_mod_revision: r2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(cnt.count, 2);
+    assert!(cnt.kvs.is_empty());
+
+    // 2. SortOrder::None + SortTarget::Value defaults to ascending ("a" before "z").
+    let sorted = client
+        .range(RangeRequest {
+            key: b"/s/".to_vec(),
+            range_end: b"/s0".to_vec(),
+            sort_order: SortOrder::None as i32,
+            sort_target: SortTarget::Value as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sorted.kvs.len(), 2);
+    assert_eq!(sorted.kvs[0].value, b"a");
+    assert_eq!(sorted.kvs[1].value, b"z");
+
+    // 3. Negative max_mod_revision filters out all keys while preserving pre-filter count.
+    let neg = client
+        .range(RangeRequest {
+            key: b"/s/".to_vec(),
+            range_end: b"/s0".to_vec(),
+            max_mod_revision: -1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(neg.count, 2);
+    assert!(neg.kvs.is_empty());
+
+    // 4. Compact to r2; historical read at compaction floor r2 preserves lease 77 on k1!
+    client
+        .compact(CompactionRequest {
+            revision: r2,
+            physical: true,
+        })
+        .await
+        .unwrap();
+    let at_floor = client
+        .range(RangeRequest {
+            key: b"/s/k1".to_vec(),
+            revision: r2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(at_floor.kvs.len(), 1);
+    assert_eq!(at_floor.kvs[0].mod_revision, r1);
+    assert_eq!(at_floor.kvs[0].lease, 77);
+
+    // 5. Watch starting at EXACT compaction floor r2 sends created then event at r2 (not canceled!).
+    let (wtx, wrx) = mpsc::channel(4);
+    let mut wstream = client.watch(mpsc_stream(wrx)).await.unwrap();
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/s/".to_vec(),
+            range_end: b"/s0".to_vec(),
+            start_revision: r2,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let created = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created.created && !created.canceled);
+    let ev_msg = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!ev_msg.canceled);
+    assert_eq!(ev_msg.events.len(), 1);
+    assert_eq!(ev_msg.events[0].kv.as_ref().unwrap().key, b"/s/k2");
+    assert_eq!(ev_msg.events[0].kv.as_ref().unwrap().mod_revision, r2);
+
+    drop(wtx);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn watch_range_validation_half_open_cleanup_and_periodic_progress() {
+    let store = Arc::new(MvccCacher::new());
+    let cfg = ShimConfig {
+        advertise_client_urls: Vec::new(),
+        watch_progress_interval: Duration::from_millis(80),
+        max_request_bytes: 1024,
+        ..ShimConfig::default()
+    };
+    let (_backend, handle) = EtcdShim::new(Arc::clone(&store), cfg)
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .unwrap();
+    let mut client = EtcdClient::connect(handle.endpoint_url()).await.unwrap();
+
+    // 1. max_request_bytes enforcement rejects oversized Put.
+    let big_err = client
+        .put(PutRequest {
+            key: b"/big".to_vec(),
+            value: vec![b'x'; 2048],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(big_err.code(), Code::InvalidArgument);
+    assert_eq!(big_err.message(), MSG_REQUEST_TOO_LARGE);
+
+    // 2. Reversed watch range is rejected without creating an inert watcher.
+    let (wtx, wrx) = mpsc::channel(8);
+    let mut wstream = client.watch(mpsc_stream(wrx)).await.unwrap();
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/z".to_vec(),
+            range_end: b"/a".to_vec(),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let rej = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(rej.created && rej.canceled);
+    assert_eq!(rej.watch_id, -1);
+    assert_eq!(rej.cancel_reason, MSG_EMPTY_WATCHER_RANGE);
+    assert_eq!(store.stats().watchers, 0);
+
+    // 3. Empty key with range_end="\0" normalizes to All-keys watch, and periodic
+    //    progress_notify fires even when head stays fixed!
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: Vec::new(),
+            range_end: vec![0],
+            progress_notify: true,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let created = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created.created && !created.canceled);
+    assert_eq!(store.stats().watchers, 1);
+
+    // Two periodic progress notifications fire even with zero writes!
+    for _ in 0..2 {
+        let p = timeout(Duration::from_secs(2), wstream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.watch_id, created.watch_id);
+        assert!(p.events.is_empty());
+        assert!(!p.created && !p.canceled);
+    }
+
+    // 4a. Full gRPC stream close drops all watchers.
+    drop(wtx);
+    drop(wstream);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && store.stats().watchers > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(store.stats().watchers, 0);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn watch_response_only_drop_cleans_up_watchers_immediately() {
+    use bytes::{BufMut, Bytes, BytesMut};
+    use http::{Request as HttpRequest, header};
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::body::Frame;
+    use prost::Message;
+    use rk_etcd_shim::{EtcdBackend, build_grpc_routes};
+    use tower_service::Service;
+
+    let store = Arc::new(MvccCacher::new());
+    let backend = Arc::new(EtcdBackend::new(Arc::clone(&store), ShimConfig::default()));
+    let mut routes = build_grpc_routes(backend);
+
+    // Build an open gRPC streaming request body carrying one WatchCreateRequest
+    // and keep `req_tx` alive so the inbound stream NEVER closes.
+    let (req_tx, req_rx) = mpsc::channel::<Result<Frame<Bytes>, tonic::Status>>(4);
+    let create = WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/halfopen/".to_vec(),
+            range_end: b"/halfopen0".to_vec(),
+            ..Default::default()
+        })),
+    };
+    let payload = create.encode_to_vec();
+    let mut grpc_frame = BytesMut::with_capacity(5 + payload.len());
+    grpc_frame.put_u8(0);
+    grpc_frame.put_u32(payload.len() as u32);
+    grpc_frame.put_slice(&payload);
+    req_tx
+        .send(Ok(Frame::data(grpc_frame.freeze())))
+        .await
+        .unwrap();
+
+    let body = StreamBody::new(mpsc_stream(req_rx)).boxed_unsync();
+    let http_req = HttpRequest::builder()
+        .method("POST")
+        .uri("/etcdserverpb.Watch/Watch")
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .body(body)
+        .unwrap();
+
+    let resp = routes.call(http_req).await.unwrap();
+    let mut resp_body = resp.into_body();
+    // Wait until the server emits the `created` frame and registers the watcher.
+    let first_frame = timeout(Duration::from_secs(2), resp_body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(first_frame.is_data());
+    assert_eq!(store.stats().watchers, 1);
+
+    // Drop ONLY the response half while keeping `req_tx` open!
+    drop(resp_body);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && store.stats().watchers > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        store.stats().watchers,
+        0,
+        "dropping only the response stream must immediately clean up watchers"
+    );
+    drop(req_tx);
+}
+
+#[tokio::test]
+async fn lease_revoke_preserves_lease_on_transient_store_failure() {
+    // Inject a single WriteNotCommitted fault on key `/leased/k1`.
+    let plan = FaultPlan::none().once_on(Fault::WriteNotCommitted, 0, "/leased/k1");
+    let sim = Arc::new(SimKvStore::new(
+        DstRng::new(1),
+        Trace::new(),
+        FaultPlan::none(),
+    ));
+    sim.set_max_latency(0);
+
+    let (_backend, handle) = EtcdShim::new(Arc::clone(&sim), ShimConfig::default())
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .unwrap();
+    let mut client = EtcdClient::connect(handle.endpoint_url()).await.unwrap();
+
+    let lease_id = client
+        .lease_grant(LeaseGrantRequest { id: 55, ttl: 60 })
+        .await
+        .unwrap()
+        .id;
+    client
+        .put(PutRequest {
+            key: b"/leased/k1".to_vec(),
+            value: b"v1".to_vec(),
+            lease: lease_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Arm the transient write fault right before LeaseRevoke.
+    sim.set_faults(plan);
+    let err = client
+        .lease_revoke(LeaseRevokeRequest { id: lease_id })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+
+    // Lease and its attachment MUST still be intact!
+    let ttl = client
+        .lease_time_to_live(LeaseTimeToLiveRequest {
+            id: lease_id,
+            keys: true,
+        })
+        .await
+        .unwrap();
+    assert!(ttl.ttl >= 0);
+    assert_eq!(ttl.keys, vec![b"/leased/k1".to_vec()]);
+
+    // Retrying LeaseRevoke after transient clears succeeds and deletes the key.
+    client
+        .lease_revoke(LeaseRevokeRequest { id: lease_id })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .range(RangeRequest {
+                key: b"/leased/k1".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .count,
+        0
+    );
 
     handle.shutdown().await;
 }

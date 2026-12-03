@@ -341,6 +341,97 @@ impl TxnOutcome {
     }
 }
 
+/// One mutation inside an atomic multi-key [`BatchTxnRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchOp {
+    /// Storage key.
+    pub key: Bytes,
+    /// Mutation to apply (`Put` or `Delete`).
+    pub op: WriteOp,
+}
+
+impl BatchOp {
+    /// Unconditional put operation inside a batch.
+    pub fn put(key: impl Into<Bytes>, value: impl Into<Bytes>) -> Self {
+        BatchOp {
+            key: key.into(),
+            op: WriteOp::Put {
+                value: value.into(),
+                ttl_secs: None,
+                rv_offset: None,
+            },
+        }
+    }
+
+    /// Delete operation inside a batch (deleting an absent key is a no-op).
+    pub fn delete(key: impl Into<Bytes>) -> Self {
+        BatchOp {
+            key: key.into(),
+            op: WriteOp::Delete,
+        }
+    }
+
+    /// Attach the byte offset of the 13-digit `resourceVersion` slot inside `Put::value`.
+    pub fn with_rv_offset(mut self, offset: u32) -> Self {
+        if let WriteOp::Put { rv_offset, .. } = &mut self.op {
+            *rv_offset = Some(offset);
+        }
+        self
+    }
+}
+
+/// Atomic multi-key batch transaction committing all mutations at ONE single
+/// MVCC revision (`head + 1`).
+///
+/// If `ops` is empty or every operation is a no-op (e.g. deletes of absent
+/// keys), the store revision does not advance and [`BatchTxnResponse::mutated`]
+/// is `false`. On any validation or transient error, zero mutations are applied.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchTxnRequest {
+    /// Ordered mutations to apply atomically at a single revision.
+    pub ops: Vec<BatchOp>,
+    /// Which values (`prev`/`current`) to materialize per operation.
+    pub return_flags: TxnReturnFlags,
+}
+
+impl BatchTxnRequest {
+    /// Construct a batch request with default return flags.
+    pub fn new(ops: Vec<BatchOp>) -> Self {
+        BatchTxnRequest {
+            ops,
+            return_flags: TxnReturnFlags::default(),
+        }
+    }
+
+    /// Configure whether `prev`/`current` must be materialized per operation.
+    pub fn with_return_flags(mut self, flags: TxnReturnFlags) -> Self {
+        self.return_flags = flags;
+        self
+    }
+}
+
+/// Per-operation outcome inside a [`BatchTxnResponse`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchOpResult {
+    /// `true` when this operation mutated the keyspace (`Put`, or `Delete` of a live key).
+    pub mutated: bool,
+    /// Value before this operation (populated when `return_prev` is `true`).
+    pub prev: Option<KvEntry>,
+    /// Value after this operation (populated when `return_current` is `true`; `None` for deletes).
+    pub current: Option<KvEntry>,
+}
+
+/// Result of an atomic [`BatchTxnRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchTxnResponse {
+    /// Commit revision when `mutated` is `true`, or the unchanged head revision otherwise.
+    pub rev: Revision,
+    /// `true` when at least one operation mutated the keyspace (advancing the revision by 1).
+    pub mutated: bool,
+    /// One result per input [`BatchOp`], in input order.
+    pub results: Vec<BatchOpResult>,
+}
+
 /// One page of an atomic, revision-pinned range read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListPage {
@@ -591,6 +682,12 @@ pub trait KvStore: Send + Sync + 'static {
 
     /// Single-key conditional transaction.
     fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send;
+
+    /// Atomic multi-key batch transaction committing all mutations at ONE single revision.
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send;
 
     /// Advance the compaction floor to `rev` (a replicated entry in the real store).
     fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send;

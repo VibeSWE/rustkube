@@ -740,18 +740,18 @@ pub mod etcdserverpb {
         /// Current Raft term.
         #[prost(uint64, tag = "6")]
         pub raft_term: u64,
+        /// Current applied Raft index.
+        #[prost(uint64, tag = "7")]
+        pub raft_applied_index: u64,
         /// Active server errors (empty when healthy).
-        #[prost(string, repeated, tag = "7")]
+        #[prost(string, repeated, tag = "8")]
         pub errors: Vec<String>,
         /// Approximate logical size in use in bytes.
-        #[prost(int64, tag = "8")]
+        #[prost(int64, tag = "9")]
         pub db_size_in_use: i64,
         /// Whether this member is a Raft learner.
-        #[prost(bool, tag = "9")]
+        #[prost(bool, tag = "10")]
         pub is_learner: bool,
-        /// Current applied Raft index.
-        #[prost(uint64, tag = "10")]
-        pub raft_applied_index: u64,
         /// Reported storage schema version (e.g. `"3.7.0"`).
         #[prost(string, tag = "11")]
         pub storage_version: String,
@@ -807,6 +807,9 @@ pub mod etcdserverpb {
         /// Current compacted revision.
         #[prost(int64, tag = "3")]
         pub compact_revision: i64,
+        /// Revision at which `hash` was computed (etcd v3.6+).
+        #[prost(int64, tag = "4")]
+        pub hash_revision: i64,
     }
 
     // ----------------------------------------------------------------- Cluster
@@ -848,5 +851,68 @@ pub mod etcdserverpb {
         /// Cluster members.
         #[prost(message, repeated, tag = "2")]
         pub members: Vec<Member>,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::etcdserverpb::{HashKvResponse, StatusResponse};
+
+    #[test]
+    fn status_response_golden_wire_tags_match_upstream_rpc_proto() {
+        // Upstream etcd `api/etcdserverpb/rpc.proto` StatusResponse fields 7..12:
+        //   7  uint64 raftAppliedIndex -> tag byte (7 << 3) | 0  = 0x38
+        //   8  repeated string errors  -> tag byte (8 << 3) | 2  = 0x42
+        //   9  int64 dbSizeInUse       -> tag byte (9 << 3) | 0  = 0x48
+        //   10 bool isLearner          -> tag byte (10 << 3) | 0 = 0x50
+        //   11 string storageVersion   -> tag byte (11 << 3) | 2 = 0x5a
+        //   12 int64 dbSizeQuota       -> tag byte (12 << 3) | 0 = 0x60
+        let msg = StatusResponse {
+            header: None,
+            version: String::new(),
+            db_size: 0,
+            leader: 0,
+            raft_index: 0,
+            raft_term: 0,
+            raft_applied_index: 42,
+            errors: vec!["e".to_owned()],
+            db_size_in_use: 99,
+            is_learner: true,
+            storage_version: "3.7.0".to_owned(),
+            db_size_quota: 120,
+        };
+        let encoded = msg.encode_to_vec();
+        let expected: Vec<u8> = vec![
+            0x38, 42, // tag 7 (varint): raft_applied_index = 42
+            0x42, 1, b'e', // tag 8 (len-delim): errors = ["e"]
+            0x48, 99, // tag 9 (varint): db_size_in_use = 99
+            0x50, 1, // tag 10 (varint): is_learner = true
+            0x5a, 5, b'3', b'.', b'7', b'.', b'0', // tag 11 (len-delim): storage_version
+            0x60, 120, // tag 12 (varint): db_size_quota = 120
+        ];
+        assert_eq!(encoded, expected);
+        let decoded = StatusResponse::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn hash_kv_response_golden_wire_tag_4_hash_revision() {
+        let msg = HashKvResponse {
+            header: None,
+            hash: 7,
+            compact_revision: 11,
+            hash_revision: 19,
+        };
+        let encoded = msg.encode_to_vec();
+        let expected: Vec<u8> = vec![
+            0x10, 7, // tag 2 (varint): hash = 7
+            0x18, 11, // tag 3 (varint): compact_revision = 11
+            0x20, 19, // tag 4 (varint): hash_revision = 19
+        ];
+        assert_eq!(encoded, expected);
+        let decoded = HashKvResponse::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, msg);
     }
 }

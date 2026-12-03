@@ -39,8 +39,9 @@ use std::time::Instant;
 use bytes::Bytes;
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{
-    Clock, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, MAX_REVISION, REVISION_DIGITS,
-    Revision, RevisionError, StoreError, TxnOutcome, TxnRequest, WriteOp,
+    BatchOpResult, BatchTxnRequest, BatchTxnResponse, Clock, ExpectRev, INITIAL_REVISION, KvEntry,
+    KvStore, ListPage, MAX_REVISION, REVISION_DIGITS, Revision, RevisionError, StoreError,
+    TxnOutcome, TxnRequest, WriteOp,
 };
 
 use crate::btree::{Tree, prefix_end};
@@ -605,6 +606,191 @@ impl MvccCacher {
         })
     }
 
+    /// Synchronous atomic multi-key batch transaction committing all mutations at
+    /// ONE single revision (`head + 1`).
+    pub fn batch_txn_sync(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        let core = &*self.core;
+        let mut w = lock(&core.writer);
+        let snap = read(&core.current).clone();
+
+        if req.ops.is_empty() {
+            return Ok(BatchTxnResponse {
+                rev: Revision(snap.rev),
+                mutated: false,
+                results: Vec::new(),
+            });
+        }
+
+        // Fast check: if every operation is a delete of an absent key, nothing mutates
+        // and the revision does not advance.
+        let any_mutates = req.ops.iter().any(|op| match op.op {
+            WriteOp::Put { .. } => true,
+            WriteOp::Delete => snap.tree.get(&op.key).is_some(),
+        });
+        if !any_mutates {
+            let results = req
+                .ops
+                .iter()
+                .map(|_| BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                })
+                .collect();
+            return Ok(BatchTxnResponse {
+                rev: Revision(snap.rev),
+                mutated: false,
+                results,
+            });
+        }
+
+        if snap.rev >= MAX_REVISION {
+            return Err(StoreError::Transient("revision space exhausted"));
+        }
+        let rev = Revision(snap.rev + 1);
+        let flags = req.return_flags;
+
+        let mut tree = snap.tree.clone();
+        let mut deltas: Vec<Arc<Delta>> = Vec::with_capacity(req.ops.len());
+        let mut results: Vec<BatchOpResult> = Vec::with_capacity(req.ops.len());
+
+        // Stage all ops into the CoW tree copy first; any error (e.g. bad rv_offset)
+        // aborts before mutating shared state.
+        for op in req.ops {
+            let prev = tree.get(&op.key).cloned();
+            match op.op {
+                WriteOp::Put {
+                    value, rv_offset, ..
+                } => {
+                    let value = match rv_offset {
+                        Some(off) => {
+                            let mut buf = value.to_vec();
+                            rev.patch_fixed_ascii(&mut buf, off as usize)
+                                .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+                            Bytes::from(buf)
+                        }
+                        None => value,
+                    };
+                    let cur = Arc::new(KvEntry {
+                        key: op.key.clone(),
+                        value,
+                        create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
+                        mod_rev: rev,
+                        version: prev.as_ref().map_or(1, |p| p.version + 1),
+                    });
+                    tree.upsert(cur.clone());
+                    let prev_ret = if flags.return_prev {
+                        prev.as_deref().cloned()
+                    } else {
+                        None
+                    };
+                    let cur_ret = if flags.return_current {
+                        Some(KvEntry::clone(&cur))
+                    } else {
+                        None
+                    };
+                    deltas.push(Arc::new(Delta {
+                        rev: rev.get(),
+                        key: op.key,
+                        prev,
+                        cur: Some(cur),
+                    }));
+                    results.push(BatchOpResult {
+                        mutated: true,
+                        prev: prev_ret,
+                        current: cur_ret,
+                    });
+                }
+                WriteOp::Delete => {
+                    if prev.is_some() {
+                        tree.remove(&op.key);
+                        let prev_ret = if flags.return_prev {
+                            prev.as_deref().cloned()
+                        } else {
+                            None
+                        };
+                        deltas.push(Arc::new(Delta {
+                            rev: rev.get(),
+                            key: op.key,
+                            prev,
+                            cur: None,
+                        }));
+                        results.push(BatchOpResult {
+                            mutated: true,
+                            prev: prev_ret,
+                            current: None,
+                        });
+                    } else {
+                        results.push(BatchOpResult {
+                            mutated: false,
+                            prev: None,
+                            current: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Run label extractors *before* mutating shared state for panic safety.
+        let prepared: Vec<_> = match &core.index {
+            Some(ix) => {
+                let ix = read(ix);
+                deltas
+                    .iter()
+                    .map(|d| ix.prepare(&d.key, d.cur.as_deref()))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+
+        drop(snap);
+
+        // 1. History first: single revision entry in DeltaRing.
+        let floor = write(&core.ring).push_batch(deltas.clone());
+        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
+        if floor > prev_floor {
+            lock(&core.pins).prune_below(floor);
+        }
+
+        // 2. Publish snapshot atomically with secondary index.
+        let next = Arc::new(Snapshot {
+            rev: rev.get(),
+            tree,
+        });
+        match &core.index {
+            Some(ix) => {
+                let mut ix = write(ix);
+                for (delta, prep) in deltas.iter().zip(prepared) {
+                    ix.apply(&delta.key, delta.cur.as_deref(), prep);
+                }
+                *write(&core.current) = next;
+            }
+            None => *write(&core.current) = next,
+        }
+
+        // 3. Fan out all deltas of this atomic revision to scoped watchers.
+        let mut wakers = std::mem::take(&mut w.wakers);
+        let mut overflowed = 0u64;
+        {
+            let mut hub = lock(&core.hub);
+            for delta in &deltas {
+                overflowed += hub.fanout(delta, &mut wakers);
+            }
+        }
+        if overflowed > 0 {
+            core.overflows.fetch_add(overflowed, Ordering::Relaxed);
+        }
+        core.rev.store(rev.get(), Ordering::Release);
+        drop(w);
+        self.wake(wakers);
+
+        Ok(BatchTxnResponse {
+            rev,
+            mutated: true,
+            results,
+        })
+    }
+
     /// Wake outside the writer lock; recycle the buffer if the lock is free.
     fn wake(&self, mut wakers: Vec<Waker>) {
         if wakers.is_empty() && wakers.capacity() == 0 {
@@ -1063,6 +1249,10 @@ impl KvStore for MvccCacher {
 
     async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
         self.txn_sync(req)
+    }
+
+    async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        self.batch_txn_sync(req)
     }
 
     async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {

@@ -69,10 +69,41 @@ impl Delta {
     }
 }
 
+/// One revision slot in [`DeltaRing`]: either a single-key [`Delta`] or an atomic
+/// multi-key batch committed at the same revision.
+#[derive(Debug)]
+enum RingEntry {
+    Single(Arc<Delta>),
+    Batch(Vec<Arc<Delta>>),
+}
+
+impl RingEntry {
+    fn rev(&self) -> u64 {
+        match self {
+            RingEntry::Single(d) => d.rev,
+            RingEntry::Batch(ds) => ds.first().map_or(0, |d| d.rev),
+        }
+    }
+
+    fn charge(&self) -> usize {
+        match self {
+            RingEntry::Single(d) => d.charge(),
+            RingEntry::Batch(ds) => ds.iter().map(|d| d.charge()).sum(),
+        }
+    }
+
+    fn as_slice(&self) -> &[Arc<Delta>] {
+        match self {
+            RingEntry::Single(d) => std::slice::from_ref(d),
+            RingEntry::Batch(ds) => ds.as_slice(),
+        }
+    }
+}
+
 /// Bounded, dense, revision-indexed delta history.
 #[derive(Debug)]
 pub struct DeltaRing {
-    deltas: VecDeque<Arc<Delta>>,
+    deltas: VecDeque<RingEntry>,
     floor: u64,
     charged: usize,
     max_events: usize,
@@ -122,9 +153,32 @@ impl DeltaRing {
     /// Append the delta for revision `head + 1`, evicting (and implicitly compacting)
     /// the oldest history when over budget. Returns the new floor.
     pub fn push(&mut self, delta: Arc<Delta>) -> u64 {
-        debug_assert_eq!(delta.rev, self.head() + 1, "revisions are dense");
-        self.charged += delta.charge();
-        self.deltas.push_back(delta);
+        self.push_entry(RingEntry::Single(delta))
+    }
+
+    /// Append an atomic multi-key batch of deltas all sharing revision `head + 1`,
+    /// evicting (and implicitly compacting) the oldest history when over budget.
+    /// Returns the new floor.
+    pub fn push_batch(&mut self, mut deltas: Vec<Arc<Delta>>) -> u64 {
+        if deltas.is_empty() {
+            return self.floor;
+        }
+        if deltas.len() == 1 {
+            if let Some(d) = deltas.pop() {
+                return self.push_entry(RingEntry::Single(d));
+            }
+        }
+        self.push_entry(RingEntry::Batch(deltas))
+    }
+
+    fn push_entry(&mut self, entry: RingEntry) -> u64 {
+        debug_assert_eq!(entry.rev(), self.head() + 1, "revisions are dense");
+        debug_assert!(
+            entry.as_slice().iter().all(|d| d.rev == entry.rev()),
+            "all deltas in a batch must share the same revision"
+        );
+        self.charged += entry.charge();
+        self.deltas.push_back(entry);
         // Strict budgets: even the just-pushed delta is evicted when it alone exceeds
         // the byte budget (its history is then compacted away, floor == head).
         while self.deltas.len() > self.max_events || self.charged > self.max_bytes {
@@ -134,9 +188,9 @@ impl DeltaRing {
     }
 
     fn evict_front(&mut self) {
-        if let Some(d) = self.deltas.pop_front() {
-            self.charged -= d.charge();
-            self.floor = d.rev;
+        if let Some(entry) = self.deltas.pop_front() {
+            self.charged -= entry.charge();
+            self.floor = entry.rev();
         }
     }
 
@@ -153,15 +207,22 @@ impl DeltaRing {
         self.floor
     }
 
-    /// The delta committed at `rev`, if retained.
+    /// The first delta committed at `rev`, if retained.
     pub fn get(&self, rev: u64) -> Option<&Arc<Delta>> {
-        let idx = rev.checked_sub(self.floor + 1)?;
-        self.deltas.get(usize::try_from(idx).ok()?)
+        self.get_rev(rev).and_then(|s| s.first())
     }
 
-    /// Deltas with revision in `(after, until]` (clamped to what is retained; empty
-    /// when `after >= head` or `until <= after`). Never panics.
-    pub fn range(&self, after: u64, until: u64) -> impl Iterator<Item = &Arc<Delta>> {
+    /// All deltas committed at `rev`, if retained.
+    pub fn get_rev(&self, rev: u64) -> Option<&[Arc<Delta>]> {
+        let idx = rev.checked_sub(self.floor + 1)?;
+        self.deltas
+            .get(usize::try_from(idx).ok()?)
+            .map(RingEntry::as_slice)
+    }
+
+    /// Revision-grouped deltas in `(after, until]` (clamped to what is retained;
+    /// empty when `after >= head` or `until <= after`). Never panics.
+    pub fn range_revs(&self, after: u64, until: u64) -> impl Iterator<Item = (u64, &[Arc<Delta>])> {
         let len = self.deltas.len();
         let offset = |rev: u64| {
             usize::try_from(rev.saturating_sub(self.floor))
@@ -170,7 +231,15 @@ impl DeltaRing {
         };
         let start = offset(after);
         let end = offset(until).max(start);
-        self.deltas.range(start..end)
+        self.deltas
+            .range(start..end)
+            .map(|entry| (entry.rev(), entry.as_slice()))
+    }
+
+    /// Deltas with revision in `(after, until]` (clamped to what is retained; empty
+    /// when `after >= head` or `until <= after`). Never panics.
+    pub fn range(&self, after: u64, until: u64) -> impl Iterator<Item = &Arc<Delta>> {
+        self.range_revs(after, until).flat_map(|(_, ds)| ds.iter())
     }
 
     /// Fail with `410 Gone` if `rev` is below the floor.

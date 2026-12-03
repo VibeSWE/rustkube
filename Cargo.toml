@@ -33,6 +33,21 @@ members = [
     "crates/rk-apigen-spike",
     "crates/rk-etcd-shim",
 ]
+# Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim) out of default
+# workspace builds while keeping `cargo test -p rk-etcd-shim` and `--workspace` working.
+default-members = [
+    "crates/rk-metrics",
+    "crates/rk-store-api",
+    "crates/rk-meta-soa",
+    "crates/rk-mvcc-cacher",
+    "crates/rk-mount",
+    "crates/rk-projected",
+    "crates/rk-dst",
+    "crates/rk-stream",
+    "crates/xtask",
+    "crates/rk-cni",
+    "crates/rk-apigen-spike",
+]
 
 [workspace.package]
 version = "0.0.1"

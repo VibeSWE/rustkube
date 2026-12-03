@@ -5,7 +5,7 @@
 //! `LeaseTimeToLive`, `LeaseLeases`) and maintains exact `KeyValue.lease`
 //! metadata for live keys, historical reads, and `prev_kv` watch events.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -18,6 +18,40 @@ use crate::error;
 
 /// Maximum lease TTL accepted by etcd (`9_000_000_000` seconds, ~285 years).
 pub const MAX_LEASE_TTL: i64 = 9_000_000_000;
+
+/// Compute `now + ttl_secs` without ever panicking if the monotonic clock would
+/// overflow on very large TTLs (e.g. `MAX_LEASE_TTL`).
+fn safe_deadline(now: Instant, ttl_secs: i64) -> Instant {
+    let secs = u64::try_from(ttl_secs.max(1)).unwrap_or(1);
+    if let Some(d) = now.checked_add(Duration::from_secs(secs)) {
+        return d;
+    }
+    let mut fallback = secs / 2;
+    while fallback > 0 {
+        if let Some(d) = now.checked_add(Duration::from_secs(fallback)) {
+            return d;
+        }
+        fallback /= 2;
+    }
+    now
+}
+
+/// Pending lease mutation to stage before commit and finalize on success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StagedLeaseOp {
+    /// Key put with `lease_id` (`0` = unleased / detached).
+    Put {
+        /// Storage key.
+        key: Bytes,
+        /// Lease ID (`0` if none).
+        lease_id: i64,
+    },
+    /// Key deleted.
+    Delete {
+        /// Storage key.
+        key: Bytes,
+    },
+}
 
 #[derive(Debug)]
 struct LeaseRecord {
@@ -32,11 +66,16 @@ struct LeaseState {
     leases: BTreeMap<i64, LeaseRecord>,
     /// Current live key -> attached lease ID.
     key_to_lease: HashMap<Bytes, i64>,
-    /// Current live leased key -> latest `mod_rev` (used to avoid pruning live keys).
-    key_live_rev: HashMap<Bytes, u64>,
-    /// `mod_rev -> lease_id` for all non-zero leased writes, enabling exact
-    /// historical `Range` and `prev_kv` lease reporting.
-    rev_to_lease: BTreeMap<u64, i64>,
+    /// Per-key revision history: `key -> (mod_rev -> lease_id)`.
+    ///
+    /// Keyed by `(Key, Revision)` so multi-key single-revision transactions with
+    /// different leases per key report the exact lease for each key. Unleased
+    /// overwrites and deletes of previously leased keys record `0` so compaction
+    /// pruning knows when an older leased version was superseded while preserving
+    /// any version still visible at `compacted_rev` or needed as `prev_kv`.
+    key_history: HashMap<Bytes, BTreeMap<u64, i64>>,
+    /// Highest compaction floor already pruned to (fast-path skip).
+    last_pruned_floor: u64,
 }
 
 impl Default for LeaseState {
@@ -45,8 +84,8 @@ impl Default for LeaseState {
             next_id: 1,
             leases: BTreeMap::new(),
             key_to_lease: HashMap::new(),
-            key_live_rev: HashMap::new(),
-            rev_to_lease: BTreeMap::new(),
+            key_history: HashMap::new(),
+            last_pruned_floor: 0,
         }
     }
 }
@@ -62,12 +101,12 @@ pub struct LeaseManager {
 }
 
 impl LeaseManager {
-    /// Create a new lease manager with the given minimum TTL clamp (at least 1s).
+    /// Create a new lease manager with the given minimum TTL clamp (`1..=MAX_LEASE_TTL`).
     pub fn new(min_ttl: i64) -> Self {
         Self {
             state: Mutex::new(LeaseState::default()),
             wakeup: Arc::new(Notify::new()),
-            min_ttl: min_ttl.max(1),
+            min_ttl: min_ttl.clamp(1, MAX_LEASE_TTL),
         }
     }
 
@@ -85,8 +124,8 @@ impl LeaseManager {
         if ttl > MAX_LEASE_TTL {
             return Err(error::lease_ttl_too_large());
         }
-        let granted_ttl = ttl.max(self.min_ttl);
-        let deadline = Instant::now() + Duration::from_secs(granted_ttl as u64);
+        let granted_ttl = ttl.clamp(self.min_ttl, MAX_LEASE_TTL);
+        let deadline = safe_deadline(Instant::now(), granted_ttl);
 
         let assigned_id = {
             let mut st = self.lock();
@@ -136,7 +175,7 @@ impl LeaseManager {
         if rec.deadline <= now {
             return None;
         }
-        rec.deadline = now + Duration::from_secs(rec.granted_ttl as u64);
+        rec.deadline = safe_deadline(now, rec.granted_ttl);
         Some(rec.granted_ttl)
     }
 
@@ -165,40 +204,104 @@ impl LeaseManager {
         st.leases.keys().copied().collect()
     }
 
-    /// Record the lease attachment of `key` committed at `mod_rev`.
-    ///
-    /// Detaches `key` from any previous lease. If `lease_id != 0`, attaches
-    /// `key` to `lease_id` and records `mod_rev -> lease_id`.
-    pub fn record_put(&self, key: Bytes, lease_id: i64, mod_rev: u64) {
+    /// Pre-stage `(key, expected_rev) -> lease_id` history entries BEFORE
+    /// committing to `KvStore`, so watch consumers woken immediately on commit
+    /// never race and observe `lease: 0` on a newly written leased key.
+    pub fn stage_batch_history(&self, expected_rev: u64, ops: &[StagedLeaseOp]) {
         let mut st = self.lock();
-        if let Some(old_id) = st.key_to_lease.remove(&key) {
-            if let Some(old_rec) = st.leases.get_mut(&old_id) {
-                old_rec.keys.remove(&key);
+        for op in ops {
+            if let StagedLeaseOp::Put { key, lease_id } = op {
+                if *lease_id != 0 {
+                    st.key_history
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(expected_rev, *lease_id);
+                } else if let Some(chain) = st.key_history.get_mut(key) {
+                    chain.insert(expected_rev, 0);
+                }
             }
-        }
-        if lease_id != 0 {
-            if let Some(rec) = st.leases.get_mut(&lease_id) {
-                rec.keys.insert(key.clone());
-                st.key_to_lease.insert(key.clone(), lease_id);
-                st.key_live_rev.insert(key, mod_rev);
-                st.rev_to_lease.insert(mod_rev, lease_id);
-            } else {
-                st.key_live_rev.remove(&key);
-            }
-        } else {
-            st.key_live_rev.remove(&key);
         }
     }
 
-    /// Detach `key` from any active lease (e.g. after deletion).
-    pub fn record_delete(&self, key: &[u8]) {
+    /// Roll back staged history entries for `expected_rev` if the store commit
+    /// failed or was a no-op.
+    pub fn rollback_batch_history(&self, expected_rev: u64, ops: &[StagedLeaseOp]) {
         let mut st = self.lock();
-        if let Some(old_id) = st.key_to_lease.remove(key) {
-            if let Some(old_rec) = st.leases.get_mut(&old_id) {
-                old_rec.keys.remove(key);
+        for op in ops {
+            if let StagedLeaseOp::Put { key, .. } = op {
+                let remove_key = if let Some(chain) = st.key_history.get_mut(key) {
+                    chain.remove(&expected_rev);
+                    chain.is_empty()
+                } else {
+                    false
+                };
+                if remove_key {
+                    st.key_history.remove(key);
+                }
             }
         }
-        st.key_live_rev.remove(key);
+    }
+
+    /// Commit live lease attachments and historical records for a batch that
+    /// succeeded at `actual_rev` (re-keying staged entries if `actual_rev != expected_rev`).
+    pub fn commit_batch(&self, expected_rev: u64, actual_rev: u64, ops: &[StagedLeaseOp]) {
+        let mut st = self.lock();
+        for op in ops {
+            match op {
+                StagedLeaseOp::Put { key, lease_id } => {
+                    if actual_rev != expected_rev {
+                        if let Some(chain) = st.key_history.get_mut(key) {
+                            chain.remove(&expected_rev);
+                        }
+                        if *lease_id != 0 {
+                            st.key_history
+                                .entry(key.clone())
+                                .or_default()
+                                .insert(actual_rev, *lease_id);
+                        } else if let Some(chain) = st.key_history.get_mut(key) {
+                            chain.insert(actual_rev, 0);
+                        }
+                    }
+                    if let Some(old_id) = st.key_to_lease.remove(key) {
+                        if let Some(old_rec) = st.leases.get_mut(&old_id) {
+                            old_rec.keys.remove(key);
+                        }
+                    }
+                    if *lease_id != 0 {
+                        if let Some(rec) = st.leases.get_mut(lease_id) {
+                            rec.keys.insert(key.clone());
+                            st.key_to_lease.insert(key.clone(), *lease_id);
+                        }
+                    }
+                }
+                StagedLeaseOp::Delete { key } => {
+                    if let Some(old_id) = st.key_to_lease.remove(key) {
+                        if let Some(old_rec) = st.leases.get_mut(&old_id) {
+                            old_rec.keys.remove(key);
+                        }
+                    }
+                    if let Some(chain) = st.key_history.get_mut(key) {
+                        chain.insert(actual_rev, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Detach `keys` from any active leases and record their deletion at `del_rev`
+    /// in lease history so compaction pruning can reclaim superseded entries.
+    pub fn record_deletes(&self, keys: &[Bytes], del_rev: u64) {
+        let mut st = self.lock();
+        for key in keys {
+            if let Some(old_id) = st.key_to_lease.remove(key) {
+                if let Some(old_rec) = st.leases.get_mut(&old_id) {
+                    old_rec.keys.remove(key);
+                }
+            }
+            if let Some(chain) = st.key_history.get_mut(key) {
+                chain.insert(del_rev, 0);
+            }
+        }
     }
 
     /// Current live lease ID attached to `key` (`0` if none).
@@ -207,49 +310,53 @@ impl LeaseManager {
         st.key_to_lease.get(key).copied().unwrap_or(0)
     }
 
-    /// Lease ID that was attached to the version committed at `mod_rev` (`0` if none).
-    pub fn lease_for_rev(&self, mod_rev: u64) -> i64 {
+    /// Lease ID attached to `(key, mod_rev)` (`0` if none).
+    pub fn lease_for_key_rev(&self, key: &[u8], mod_rev: u64) -> i64 {
         let st = self.lock();
-        st.rev_to_lease.get(&mod_rev).copied().unwrap_or(0)
+        st.key_history
+            .get(key)
+            .and_then(|chain| chain.get(&mod_rev))
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Remove lease `id` and return all keys currently attached to it.
-    pub fn take_lease(&self, id: i64) -> Option<Vec<Bytes>> {
+    /// Inspect all keys currently attached to lease `id` without removing the lease.
+    pub fn peek_lease_keys(&self, id: i64) -> Option<Vec<Bytes>> {
+        let st = self.lock();
+        let rec = st.leases.get(&id)?;
+        Some(rec.keys.iter().cloned().collect())
+    }
+
+    /// Remove lease `id` after its attached keys have been durably deleted at
+    /// `del_rev` (optional when no keys were deleted).
+    pub fn remove_lease(&self, id: i64, del_rev: Option<u64>) -> bool {
         let mut st = self.lock();
-        let rec = st.leases.remove(&id)?;
-        let keys: Vec<Bytes> = rec.keys.into_iter().collect();
-        for k in &keys {
+        let Some(rec) = st.leases.remove(&id) else {
+            return false;
+        };
+        for k in &rec.keys {
             if st.key_to_lease.get(k) == Some(&id) {
                 st.key_to_lease.remove(k);
-                st.key_live_rev.remove(k);
+            }
+            if let Some(rev) = del_rev {
+                if let Some(chain) = st.key_history.get_mut(k) {
+                    chain.insert(rev, 0);
+                }
             }
         }
-        Some(keys)
+        true
     }
 
-    /// Remove all leases whose deadline has passed (`<= now`) and return their
-    /// attached keys for deletion.
-    pub fn take_expired(&self, now: Instant) -> Vec<(i64, Vec<Bytes>)> {
-        let mut st = self.lock();
-        let expired_ids: Vec<i64> = st
-            .leases
+    /// Inspect all leases whose deadline has passed (`<= now`) along with their
+    /// attached keys, WITHOUT removing them (callers commit key deletions first
+    /// and then call [`Self::remove_lease`]).
+    pub fn peek_expired(&self, now: Instant) -> Vec<(i64, Vec<Bytes>)> {
+        let st = self.lock();
+        st.leases
             .iter()
-            .filter_map(|(&id, rec)| (rec.deadline <= now).then_some(id))
-            .collect();
-        let mut out = Vec::with_capacity(expired_ids.len());
-        for id in expired_ids {
-            if let Some(rec) = st.leases.remove(&id) {
-                let keys: Vec<Bytes> = rec.keys.into_iter().collect();
-                for k in &keys {
-                    if st.key_to_lease.get(k) == Some(&id) {
-                        st.key_to_lease.remove(k);
-                        st.key_live_rev.remove(k);
-                    }
-                }
-                out.push((id, keys));
-            }
-        }
-        out
+            .filter(|(_, rec)| rec.deadline <= now)
+            .map(|(&id, rec)| (id, rec.keys.iter().cloned().collect()))
+            .collect()
     }
 
     /// Earliest expiry deadline across all active leases, if any.
@@ -258,12 +365,95 @@ impl LeaseManager {
         st.leases.values().map(|r| r.deadline).min()
     }
 
-    /// Drop historical `rev_to_lease` entries below `compacted_rev` that do not
-    /// belong to any currently live leased key.
-    pub fn prune_below(&self, compacted_rev: u64) {
+    /// Prune historical lease entries superseded at or before `store_floor`
+    /// (`store.compacted_revision()`).
+    ///
+    /// For every key, preserves:
+    /// - the newest version with `rev <= store_floor` (still visible at the
+    ///   compaction floor AND potentially needed as `prev_kv` for the first
+    ///   retained event `> store_floor`), and
+    /// - every version with `rev > store_floor`.
+    ///
+    /// Drops any key whose retained chain contains only `lease_id == 0` entries,
+    /// guaranteeing bounded memory under both explicit `Compact` and implicit
+    /// `DeltaRing` eviction.
+    pub fn prune_below(&self, store_floor: u64) {
         let mut st = self.lock();
-        let live_revs: HashSet<u64> = st.key_live_rev.values().copied().collect();
-        st.rev_to_lease
-            .retain(|&rev, _| rev >= compacted_rev || live_revs.contains(&rev));
+        if store_floor <= st.last_pruned_floor {
+            return;
+        }
+        st.last_pruned_floor = store_floor;
+
+        st.key_history.retain(|_key, chain| {
+            // Find the largest revision `<= store_floor`.
+            let keep_floor_rev = chain.range(..=store_floor).next_back().map(|(&r, _)| r);
+            if let Some(keep_rev) = keep_floor_rev {
+                // Retain `keep_rev` and everything strictly after `store_floor`.
+                let mut newer = chain.split_off(&keep_rev);
+                std::mem::swap(chain, &mut newer);
+            }
+            // Drop keys that no longer have any non-zero lease in their retained history.
+            chain.values().any(|&lease_id| lease_id != 0)
+        });
+    }
+
+    /// Number of keys currently tracked in historical lease metadata (diagnostics/tests).
+    pub fn history_key_count(&self) -> usize {
+        self.lock().key_history.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_ttl_is_clamped_and_deadline_never_panics() {
+        let lm = LeaseManager::new(i64::MAX);
+        let (id, ttl) = lm.grant(0, 1).unwrap();
+        assert_eq!(ttl, MAX_LEASE_TTL);
+        assert!(lm.exists(id));
+        assert_eq!(lm.keep_alive(id), Some(MAX_LEASE_TTL));
+
+        let lm_neg = LeaseManager::new(-50);
+        let (_, ttl2) = lm_neg.grant(0, -10).unwrap();
+        assert_eq!(ttl2, 1);
+    }
+
+    #[test]
+    fn prune_preserves_floor_visible_and_prev_kv_reclaims_superseded() {
+        let lm = LeaseManager::new(1);
+        let (l1, _) = lm.grant(77, 60).unwrap();
+        let k = Bytes::from_static(b"/k");
+
+        // Write k at rev 10 with lease 77.
+        let op1 = [StagedLeaseOp::Put {
+            key: k.clone(),
+            lease_id: l1,
+        }];
+        lm.stage_batch_history(10, &op1);
+        lm.commit_batch(10, 10, &op1);
+
+        // Compact store to 15: k@10 is still visible at 15 -> preserved!
+        lm.prune_below(15);
+        assert_eq!(lm.lease_for_key_rev(&k, 10), 77);
+
+        // Overwrite k at rev 20 with lease 0.
+        let op2 = [StagedLeaseOp::Put {
+            key: k.clone(),
+            lease_id: 0,
+        }];
+        lm.stage_batch_history(20, &op2);
+        lm.commit_batch(20, 20, &op2);
+
+        // Compact store to 19 (etcd Compact(20)): k@10 is newest <= 19 (needed as prev_kv for rev 20!)
+        lm.prune_below(19);
+        assert_eq!(lm.lease_for_key_rev(&k, 10), 77);
+        assert_eq!(lm.lease_for_key_rev(&k, 20), 0);
+
+        // Compact store to 20 (etcd Compact(21)): k@20 supersedes k@10 and has lease 0 -> reclaimed!
+        lm.prune_below(20);
+        assert_eq!(lm.lease_for_key_rev(&k, 10), 0);
+        assert_eq!(lm.history_key_count(), 0);
     }
 }

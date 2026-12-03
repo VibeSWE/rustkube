@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rk_dst::{DstRng, Fault, FaultPlan, FaultPoint, Trace, yield_ticks};
 use rk_mvcc_cacher::{MvccCacher, MvccWatch};
 use rk_store_api::{
-    Bytes, KvEntry, KvStore, ListPage, Revision, StoreError, TxnOutcome, TxnRequest, WatchEvent,
+    BatchTxnRequest, BatchTxnResponse, Bytes, KvEntry, KvStore, ListPage, Revision, StoreError,
+    TxnOutcome, TxnRequest, WatchEvent,
 };
 
 #[derive(Debug)]
@@ -213,6 +214,50 @@ impl KvStore for DstMvcc {
             if matches!(result, Ok(TxnOutcome::Committed { .. })) {
                 self.lock().trace.count("committed_then_error");
                 self.trace(format!("txn {} -> FAULT committed_then_error", show(&key)));
+            } else {
+                self.lock().trace.count("uncertain_not_committed");
+            }
+            result = Err(StoreError::UncertainWrite);
+        }
+        yield_ticks(self.latency()).await;
+        result
+    }
+
+    async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        yield_ticks(self.latency()).await;
+        let first_key = req.ops.first().map(|o| o.key.as_ref());
+        let fault = self.fault(FaultPoint::Write, first_key);
+        if fault == Some(Fault::WriteNotCommitted) {
+            self.lock().trace.count("write_not_committed");
+            return Err(StoreError::Transient("injected: write not committed"));
+        }
+        let mut result = self.store.batch_txn(req).await;
+        if let Ok(resp) = &result {
+            if resp.mutated {
+                let mut g = self.lock();
+                for item in &resp.results {
+                    if !item.mutated {
+                        continue;
+                    }
+                    let ev = match (&item.prev, &item.current) {
+                        (None, Some(e)) => WatchEvent::Added { entry: e.clone() },
+                        (Some(p), Some(e)) => WatchEvent::Modified {
+                            entry: e.clone(),
+                            prev: p.clone(),
+                        },
+                        (Some(p), None) => WatchEvent::Deleted {
+                            prev: p.clone(),
+                            rev: resp.rev,
+                        },
+                        (None, None) => continue,
+                    };
+                    g.audit.push(ev);
+                }
+            }
+        }
+        if fault == Some(Fault::CommittedThenError) {
+            if matches!(result, Ok(BatchTxnResponse { mutated: true, .. })) {
+                self.lock().trace.count("committed_then_error");
             } else {
                 self.lock().trace.count("uncertain_not_committed");
             }
