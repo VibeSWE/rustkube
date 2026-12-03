@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use bytes::Bytes;
-use rk_meta_soa::LabelSelector;
+use rk_meta_soa::{LabelSelector, Op, Requirement};
 use rk_store_api::{KvEntry, KvStore, Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor, WatchEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -109,6 +109,9 @@ pub enum ApiRequest {
         namespace: String,
         /// Name.
         name: String,
+        /// Optional subresource (rejected with `404 NotFound` when unknown).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subresource: Option<String>,
         /// Precondition.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resource_version: Option<String>,
@@ -257,6 +260,202 @@ fn bad_request(resource: &str, msg: String) -> ApiResponse {
     ApiResponse::ok(400, status(400, "BadRequest", msg, None, resource))
 }
 
+fn unprocessable(resource: &str, name: Option<&str>, msg: String) -> ApiResponse {
+    ApiResponse::ok(422, status(422, "Invalid", msg, name, resource))
+}
+
+fn subresource_not_found(verb: &str, resource: &str, subresource: &str) -> ApiResponse {
+    let target = if subresource.is_empty() { resource.to_owned() } else { format!("{resource}/{subresource}") };
+    ApiResponse::ok(404, status(404, "NotFound", format!("the server could not find the requested resource ({verb} {target})"), None, resource))
+}
+
+fn supports_status_subresource(resource: &str) -> bool {
+    matches!(
+        resource,
+        "pods"
+            | "poddisruptionbudgets"
+            | "nodes"
+            | "services"
+            | "namespaces"
+            | "deployments"
+            | "replicasets"
+            | "statefulsets"
+            | "daemonsets"
+            | "jobs"
+            | "cronjobs"
+            | "persistentvolumes"
+            | "persistentvolumeclaims"
+            | "replicationcontrollers"
+            | "horizontalpodautoscalers"
+            | "ingresses"
+    )
+}
+
+fn tracks_generation(resource: &str) -> bool {
+    supports_status_subresource(resource)
+}
+
+/// Validate `(verb, resource, name, subresource)` before touching the store.
+/// Unknown or unsupported subresources always return `404 NotFound`.
+fn validate_subresource(verb: &str, resource: &str, name: Option<&str>, subresource: Option<&str>) -> Result<(), ApiResponse> {
+    match subresource {
+        None => {
+            if verb == "create" && name.is_some() {
+                return Err(subresource_not_found(verb, resource, ""));
+            }
+            Ok(())
+        }
+        Some("status") => {
+            if matches!(verb, "get" | "update") && supports_status_subresource(resource) {
+                Ok(())
+            } else {
+                Err(subresource_not_found(verb, resource, "status"))
+            }
+        }
+        Some("binding") => {
+            if verb == "create" && resource == "pods" && name.is_some() {
+                Ok(())
+            } else {
+                Err(subresource_not_found(verb, resource, "binding"))
+            }
+        }
+        Some("eviction") => {
+            if verb == "create" && resource == "pods" && name.is_some() {
+                Ok(())
+            } else {
+                Err(subresource_not_found(verb, resource, "eviction"))
+            }
+        }
+        Some(other) => Err(subresource_not_found(verb, resource, other)),
+    }
+}
+
+fn eviction_too_many_requests(pdb: &Value) -> ApiResponse {
+    let pdb_name = pdb.pointer("/metadata/name").and_then(Value::as_str).unwrap_or("unknown");
+    let cause_msg = match (
+        pdb.pointer("/status/desiredHealthy").and_then(Value::as_i64),
+        pdb.pointer("/status/currentHealthy").and_then(Value::as_i64),
+    ) {
+        (Some(desired), Some(current)) => {
+            format!("The disruption budget {pdb_name} needs {desired} healthy pods and has {current} currently")
+        }
+        _ => format!("The disruption budget {pdb_name} currently allows 0 disruptions"),
+    };
+    ApiResponse::ok(
+        429,
+        json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "message": "Cannot evict pod as it would violate the pod's disruption budget.",
+            "reason": "TooManyRequests",
+            "details": {
+                "causes": [
+                    {
+                        "reason": "DisruptionBudget",
+                        "message": cause_msg
+                    }
+                ]
+            },
+            "code": 429
+        }),
+    )
+}
+
+/// Convert a Kubernetes `metav1.LabelSelector` JSON object (`matchLabels` + `matchExpressions`)
+/// into a [`LabelSelector`]. A missing/null selector matches nothing (returns `None`).
+fn pdb_selector(pdb: &Value) -> Option<LabelSelector> {
+    let sel = pdb.pointer("/spec/selector")?.as_object()?;
+    let mut reqs = Vec::new();
+    if let Some(match_labels) = sel.get("matchLabels").and_then(Value::as_object) {
+        for (k, v) in match_labels {
+            let val = v.as_str().unwrap_or_default();
+            reqs.push(Requirement::new(k.clone(), Op::Eq, [val]));
+        }
+    }
+    if let Some(exprs) = sel.get("matchExpressions").and_then(Value::as_array) {
+        for expr in exprs {
+            let key = expr.get("key").and_then(Value::as_str)?;
+            let op_str = expr.get("operator").and_then(Value::as_str)?;
+            let op = match op_str {
+                "In" => Op::In,
+                "NotIn" => Op::NotIn,
+                "Exists" => Op::Exists,
+                "DoesNotExist" => Op::DoesNotExist,
+                _ => return None,
+            };
+            let vals: Vec<&str> = expr
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            reqs.push(Requirement::new(key, op, vals));
+        }
+    }
+    Some(LabelSelector::new(reqs))
+}
+
+fn is_terminal_pod(pod: &Value) -> bool {
+    matches!(pod.pointer("/status/phase").and_then(Value::as_str), Some("Succeeded" | "Failed"))
+}
+
+fn parse_int_or_percent(val: &Value, total: usize, round_up: bool) -> Option<usize> {
+    if let Some(n) = val.as_i64() {
+        return Some(usize::try_from(n.max(0)).unwrap_or(0));
+    }
+    if let Some(s) = val.as_str() {
+        if let Some(pct_str) = s.trim().strip_suffix('%') {
+            if let Ok(pct) = pct_str.trim().parse::<usize>() {
+                let prod = total.saturating_mul(pct);
+                return Some(if round_up { prod.div_ceil(100) } else { prod / 100 });
+            }
+        } else if let Ok(n) = s.trim().parse::<usize>() {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Evaluate all `PodDisruptionBudget`s in the pod's namespace against an eviction request.
+/// Returns `Some(429 TooManyRequests)` if any matching PDB forbids disruption.
+fn check_pdb_eviction(pod: &Value, pdbs: &[Value], pods_in_ns: &[Value]) -> Option<ApiResponse> {
+    if is_terminal_pod(pod) {
+        return None;
+    }
+    let pod_labels = labels_of(pod);
+    for pdb in pdbs {
+        let Some(sel) = pdb_selector(pdb) else {
+            continue;
+        };
+        if !sel.matches_pairs(&pod_labels) {
+            continue;
+        }
+        if let Some(allowed) = pdb.pointer("/status/disruptionsAllowed").and_then(Value::as_i64) {
+            if allowed <= 0 {
+                return Some(eviction_too_many_requests(pdb));
+            }
+            continue;
+        }
+        let matching_active = pods_in_ns.iter().filter(|p| !is_terminal_pod(p) && sel.matches_pairs(&labels_of(p))).count();
+        if let Some(max_unavail) = pdb.pointer("/spec/maxUnavailable") {
+            if let Some(limit) = parse_int_or_percent(max_unavail, matching_active, false) {
+                if limit == 0 {
+                    return Some(eviction_too_many_requests(pdb));
+                }
+            }
+        }
+        if let Some(min_avail) = pdb.pointer("/spec/minAvailable") {
+            if let Some(required) = parse_int_or_percent(min_avail, matching_active, true) {
+                if matching_active.saturating_sub(1) < required {
+                    return Some(eviction_too_many_requests(pdb));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn expired_event(requested: u64, floor: u64) -> WatchRecord {
     let mut s = status(410, "Expired", format!("too old resource version: {requested} ({floor})"), None, "");
     s.as_object_mut().expect("object").remove("details");
@@ -353,12 +552,17 @@ fn prepare_new(resource: &str, namespace: &str, body: &Value, uid: String, creat
     m.insert("namespace".into(), Value::String(namespace.into()));
     m.insert("uid".into(), Value::String(uid));
     m.insert("creationTimestamp".into(), Value::String(created.into()));
+    if tracks_generation(resource) {
+        m.insert("generation".into(), json!(1));
+    }
     m.remove("resourceVersion");
     Ok((name, obj))
 }
 
 /// Build the stored form of an update: body fields, identity carried from `current`.
-fn prepare_update(namespace: &str, name: &str, body: &Value, current: &Value) -> Value {
+/// For resources that track `metadata.generation`, increments `generation` iff `spec` changes
+/// and preserves existing `status`.
+fn prepare_update(resource: &str, namespace: &str, name: &str, body: &Value, current: &Value) -> Value {
     let mut obj = body.clone();
     if let Some(o) = obj.as_object_mut() {
         for k in ["apiVersion", "kind"] {
@@ -375,14 +579,24 @@ fn prepare_update(namespace: &str, name: &str, body: &Value, current: &Value) ->
                     m.insert(k.into(), v.clone());
                 }
             }
+            if tracks_generation(resource) {
+                let prev_gen = current.pointer("/metadata/generation").and_then(Value::as_u64).unwrap_or(1);
+                let next_gen = if body.get("spec") != current.get("spec") { prev_gen + 1 } else { prev_gen };
+                m.insert("generation".into(), json!(next_gen));
+            }
             m.remove("resourceVersion");
+        }
+        if supports_status_subresource(resource) {
+            if let Some(st) = current.get("status") {
+                o.insert("status".into(), st.clone());
+            }
         }
     }
     obj
 }
 
 /// Build the stored form of a `/status` subresource update: only `status` changes;
-/// `spec` and `metadata` identity are preserved from `current`.
+/// `spec` and `metadata` identity (including `generation`) are preserved from `current`.
 fn prepare_status_update(body: &Value, current: &Value) -> Value {
     let mut obj = current.clone();
     if let Some(o) = obj.as_object_mut() {
@@ -392,12 +606,33 @@ fn prepare_status_update(body: &Value, current: &Value) -> Value {
     obj
 }
 
-/// Apply a `v1/Binding` target node to a Pod, rejecting if already bound.
-fn apply_binding(current: &Value, body: &Value) -> Result<Value, String> {
+/// Validate a `v1/Binding` request payload: `target.kind` must be `"Node"` if present,
+/// and `target.name` must be a non-empty string.
+fn validate_binding_body<'a>(target_name: &str, body: &'a Value) -> Result<&'a str, ApiResponse> {
+    if let Some(kind_val) = body.pointer("/target/kind").filter(|v| !v.is_null()) {
+        if kind_val.as_str() != Some("Node") {
+            return Err(unprocessable(
+                "Binding",
+                Some(target_name),
+                format!("Binding \"{target_name}\" is invalid: target.kind: Unsupported value: {kind_val}: supported values: \"Node\""),
+            ));
+        }
+    }
+    let Some(node) = body.pointer("/target/name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        return Err(unprocessable(
+            "Binding",
+            Some(target_name),
+            format!("Binding \"{target_name}\" is invalid: target.name: Required value"),
+        ));
+    };
+    Ok(node)
+}
+
+/// Apply a validated `v1/Binding` target node to a Pod, rejecting if already bound.
+fn apply_binding(current: &Value, target_node: &str) -> Result<Value, String> {
     if let Some(existing) = current.pointer("/spec/nodeName").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         return Err(existing.to_owned());
     }
-    let target_node = body.pointer("/target/name").and_then(Value::as_str).unwrap_or_default();
     let mut obj = current.clone();
     if let Some(o) = obj.as_object_mut() {
         let spec = o.entry("spec").or_insert_with(|| Value::Object(Map::new()));
@@ -499,29 +734,53 @@ impl K8sModelOracle {
 impl ApiHandler for K8sModelOracle {
     fn handle(&mut self, req: &ApiRequest) -> ApiResponse {
         match req {
-            ApiRequest::Create { resource, namespace, name: Some(target_name), subresource: Some(sub), body, .. } => match sub.as_str() {
-                "binding" => {
-                    let Some(cur) = self.objects.get(&Self::key(resource, namespace, target_name)).cloned() else {
-                        return not_found(resource, target_name);
-                    };
-                    match apply_binding(&cur.obj, body) {
-                        Ok(bound) => {
-                            self.commit(resource, namespace, target_name, Some(bound));
+            ApiRequest::Create { resource, namespace, name, subresource, body, .. } => {
+                if let Err(resp) = validate_subresource("create", resource, name.as_deref(), subresource.as_deref()) {
+                    return resp;
+                }
+                if let (Some(target_name), Some(sub)) = (name.as_deref(), subresource.as_deref()) {
+                    return match sub {
+                        "binding" => {
+                            let target_node = match validate_binding_body(target_name, body) {
+                                Ok(n) => n,
+                                Err(r) => return r,
+                            };
+                            let Some(cur) = self.objects.get(&Self::key(resource, namespace, target_name)).cloned() else {
+                                return not_found(resource, target_name);
+                            };
+                            match apply_binding(&cur.obj, target_node) {
+                                Ok(bound) => {
+                                    self.commit(resource, namespace, target_name, Some(bound));
+                                    created_status()
+                                }
+                                Err(existing_node) => binding_conflict(target_name, &existing_node),
+                            }
+                        }
+                        "eviction" => {
+                            let Some(cur) = self.objects.get(&Self::key(resource, namespace, target_name)).cloned() else {
+                                return not_found(resource, target_name);
+                            };
+                            let pdbs: Vec<Value> = self
+                                .objects
+                                .iter()
+                                .filter(|((r, n, _), _)| r == "poddisruptionbudgets" && n == namespace)
+                                .map(|(_, o)| o.obj.clone())
+                                .collect();
+                            let pods_in_ns: Vec<Value> = self
+                                .objects
+                                .iter()
+                                .filter(|((r, n, _), _)| r == "pods" && n == namespace)
+                                .map(|(_, o)| o.obj.clone())
+                                .collect();
+                            if let Some(blocked) = check_pdb_eviction(&cur.obj, &pdbs, &pods_in_ns) {
+                                return blocked;
+                            }
+                            self.commit(resource, namespace, target_name, None);
                             created_status()
                         }
-                        Err(existing_node) => binding_conflict(target_name, &existing_node),
-                    }
+                        other => subresource_not_found("create", resource, other),
+                    };
                 }
-                "eviction" => {
-                    if !self.objects.contains_key(&Self::key(resource, namespace, target_name)) {
-                        return not_found(resource, target_name);
-                    }
-                    self.commit(resource, namespace, target_name, None);
-                    created_status()
-                }
-                other => bad_request(resource, format!("unsupported create subresource {other:?}")),
-            },
-            ApiRequest::Create { resource, namespace, body, .. } => {
                 self.uid_seq += 1;
                 let uid = format!("model-{:04}", self.uid_seq);
                 let (name, obj) = match prepare_new(resource, namespace, body, uid, "1970-01-01T00:00:00Z") {
@@ -534,11 +793,19 @@ impl ApiHandler for K8sModelOracle {
                 let rev = self.commit(resource, namespace, &name, Some(obj.clone()));
                 ApiResponse::ok(201, with_rv(&obj, rev))
             }
-            ApiRequest::Get { resource, namespace, name, .. } => match self.objects.get(&Self::key(resource, namespace, name)) {
-                Some(o) => ApiResponse::ok(200, with_rv(&o.obj, o.mod_rev)),
-                None => not_found(resource, name),
-            },
+            ApiRequest::Get { resource, namespace, name, subresource, .. } => {
+                if let Err(resp) = validate_subresource("get", resource, Some(name.as_str()), subresource.as_deref()) {
+                    return resp;
+                }
+                match self.objects.get(&Self::key(resource, namespace, name)) {
+                    Some(o) => ApiResponse::ok(200, with_rv(&o.obj, o.mod_rev)),
+                    None => not_found(resource, name),
+                }
+            }
             ApiRequest::Update { resource, namespace, name, subresource, body, .. } => {
+                if let Err(resp) = validate_subresource("update", resource, Some(name.as_str()), subresource.as_deref()) {
+                    return resp;
+                }
                 let Some(cur) = self.objects.get(&Self::key(resource, namespace, name)).cloned() else {
                     return not_found(resource, name);
                 };
@@ -550,12 +817,15 @@ impl ApiHandler for K8sModelOracle {
                 let obj = if subresource.as_deref() == Some("status") {
                     prepare_status_update(body, &cur.obj)
                 } else {
-                    prepare_update(namespace, name, body, &cur.obj)
+                    prepare_update(resource, namespace, name, body, &cur.obj)
                 };
                 let rev = self.commit(resource, namespace, name, Some(obj.clone()));
                 ApiResponse::ok(200, with_rv(&obj, rev))
             }
-            ApiRequest::Delete { resource, namespace, name, resource_version, .. } => {
+            ApiRequest::Delete { resource, namespace, name, subresource, resource_version, .. } => {
+                if let Err(resp) = validate_subresource("delete", resource, Some(name.as_str()), subresource.as_deref()) {
+                    return resp;
+                }
                 let Some(cur) = self.objects.get(&Self::key(resource, namespace, name)).cloned() else {
                     return not_found(resource, name);
                 };
@@ -768,37 +1038,70 @@ impl<S: KvStore> StoreBackedApi<S> {
 impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
     fn handle(&mut self, req: &ApiRequest) -> ApiResponse {
         match req {
-            ApiRequest::Create { resource, namespace, name: Some(target_name), subresource: Some(sub), body, .. } => {
-                let key = Self::key(resource, namespace, target_name);
-                match sub.as_str() {
-                    "binding" => {
-                        for _ in 0..16 {
-                            let cur = match block_on(self.store.get(&key, None)) {
-                                Ok((Some(c), _)) => c,
-                                Ok((None, _)) => return not_found(resource, target_name),
-                                Err(e) => return store_error(resource, target_name, &e),
-                            };
-                            let bound = match apply_binding(&Self::decode(&cur), body) {
-                                Ok(v) => v,
-                                Err(existing_node) => return binding_conflict(target_name, &existing_node),
-                            };
-                            match block_on(self.store.txn(TxnRequest::update(key.clone(), cur.mod_rev, Self::encode(&bound)))) {
-                                Ok(TxnOutcome::Committed { .. }) => return created_status(),
-                                Ok(TxnOutcome::Conflict { current: None, .. }) | Err(StoreError::NotFound) => return not_found(resource, target_name),
-                                Ok(TxnOutcome::Conflict { .. }) => continue,
-                                Err(e) => return store_error(resource, target_name, &e),
-                            }
-                        }
-                        conflict(resource, target_name)
-                    }
-                    "eviction" => match self.cas(resource, target_name, &key, None, true, |cur| TxnRequest::delete(key.clone(), Some(cur.mod_rev))) {
-                        Ok(_) => created_status(),
-                        Err(r) => r,
-                    },
-                    other => bad_request(resource, format!("unsupported create subresource {other:?}")),
+            ApiRequest::Create { resource, namespace, name, subresource, body, .. } => {
+                if let Err(resp) = validate_subresource("create", resource, name.as_deref(), subresource.as_deref()) {
+                    return resp;
                 }
-            }
-            ApiRequest::Create { resource, namespace, body, .. } => {
+                if let (Some(target_name), Some(sub)) = (name.as_deref(), subresource.as_deref()) {
+                    let key = Self::key(resource, namespace, target_name);
+                    return match sub {
+                        "binding" => {
+                            let target_node = match validate_binding_body(target_name, body) {
+                                Ok(n) => n,
+                                Err(r) => return r,
+                            };
+                            for _ in 0..16 {
+                                let cur = match block_on(self.store.get(&key, None)) {
+                                    Ok((Some(c), _)) => c,
+                                    Ok((None, _)) => return not_found(resource, target_name),
+                                    Err(e) => return store_error(resource, target_name, &e),
+                                };
+                                let bound = match apply_binding(&Self::decode(&cur), target_node) {
+                                    Ok(v) => v,
+                                    Err(existing_node) => return binding_conflict(target_name, &existing_node),
+                                };
+                                match block_on(self.store.txn(TxnRequest::update(key.clone(), cur.mod_rev, Self::encode(&bound)))) {
+                                    Ok(TxnOutcome::Committed { .. }) => return created_status(),
+                                    Ok(TxnOutcome::Conflict { current: None, .. }) | Err(StoreError::NotFound) => return not_found(resource, target_name),
+                                    Ok(TxnOutcome::Conflict { .. }) => continue,
+                                    Err(e) => return store_error(resource, target_name, &e),
+                                }
+                            }
+                            conflict(resource, target_name)
+                        }
+                        "eviction" => {
+                            for _ in 0..16 {
+                                let cur = match block_on(self.store.get(&key, None)) {
+                                    Ok((Some(c), _)) => c,
+                                    Ok((None, _)) => return not_found(resource, target_name),
+                                    Err(e) => return store_error(resource, target_name, &e),
+                                };
+                                let pod = Self::decode(&cur);
+                                let pdbs = match block_on(self.store.list_page(&Self::prefix("poddisruptionbudgets", namespace), None, 0, None)) {
+                                    Ok(page) => page.entries.iter().map(Self::decode).collect::<Vec<_>>(),
+                                    Err(e) => return store_error("poddisruptionbudgets", "", &e),
+                                };
+                                if !pdbs.is_empty() {
+                                    let pods_in_ns = match block_on(self.store.list_page(&Self::prefix("pods", namespace), None, 0, None)) {
+                                        Ok(page) => page.entries.iter().map(Self::decode).collect::<Vec<_>>(),
+                                        Err(e) => return store_error("pods", "", &e),
+                                    };
+                                    if let Some(blocked) = check_pdb_eviction(&pod, &pdbs, &pods_in_ns) {
+                                        return blocked;
+                                    }
+                                }
+                                match block_on(self.store.txn(TxnRequest::delete(key.clone(), Some(cur.mod_rev)))) {
+                                    Ok(TxnOutcome::Committed { .. }) => return created_status(),
+                                    Ok(TxnOutcome::Conflict { current: None, .. }) | Err(StoreError::NotFound) => return not_found(resource, target_name),
+                                    Ok(TxnOutcome::Conflict { .. }) => continue,
+                                    Err(e) => return store_error(resource, target_name, &e),
+                                }
+                            }
+                            conflict(resource, target_name)
+                        }
+                        other => subresource_not_found("create", resource, other),
+                    };
+                }
                 self.uid_seq += 1;
                 let uid = format!("{:08x}-0000-4000-8000-{:012x}", self.uid_seq, self.uid_seq);
                 let (name, obj) = match prepare_new(resource, namespace, body, uid, "2026-01-01T00:00:00Z") {
@@ -811,18 +1114,26 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
                     Err(e) => store_error(resource, &name, &e),
                 }
             }
-            ApiRequest::Get { resource, namespace, name, .. } => match block_on(self.store.get(&Self::key(resource, namespace, name), None)) {
-                Ok((Some(e), _)) => ApiResponse::ok(200, with_rv(&Self::decode(&e), e.mod_rev.get())),
-                Ok((None, _)) => not_found(resource, name),
-                Err(e) => store_error(resource, name, &e),
-            },
+            ApiRequest::Get { resource, namespace, name, subresource, .. } => {
+                if let Err(resp) = validate_subresource("get", resource, Some(name.as_str()), subresource.as_deref()) {
+                    return resp;
+                }
+                match block_on(self.store.get(&Self::key(resource, namespace, name), None)) {
+                    Ok((Some(e), _)) => ApiResponse::ok(200, with_rv(&Self::decode(&e), e.mod_rev.get())),
+                    Ok((None, _)) => not_found(resource, name),
+                    Err(e) => store_error(resource, name, &e),
+                }
+            }
             ApiRequest::Update { resource, namespace, name, subresource, body, .. } => {
+                if let Err(resp) = validate_subresource("update", resource, Some(name.as_str()), subresource.as_deref()) {
+                    return resp;
+                }
                 let key = Self::key(resource, namespace, name);
                 let explicit = body.pointer("/metadata/resourceVersion").and_then(Value::as_str).map(parse_rv);
                 let is_status = subresource.as_deref() == Some("status");
                 let result = self.cas(resource, name, &key, explicit, false, |cur| {
                     let decoded = Self::decode(cur);
-                    let obj = if is_status { prepare_status_update(body, &decoded) } else { prepare_update(namespace, name, body, &decoded) };
+                    let obj = if is_status { prepare_status_update(body, &decoded) } else { prepare_update(resource, namespace, name, body, &decoded) };
                     TxnRequest::update(key.clone(), cur.mod_rev, Self::encode(&obj))
                 });
                 match result {
@@ -831,7 +1142,10 @@ impl<S: KvStore> ApiHandler for StoreBackedApi<S> {
                     Err(r) => r,
                 }
             }
-            ApiRequest::Delete { resource, namespace, name, resource_version, .. } => {
+            ApiRequest::Delete { resource, namespace, name, subresource, resource_version, .. } => {
+                if let Err(resp) = validate_subresource("delete", resource, Some(name.as_str()), subresource.as_deref()) {
+                    return resp;
+                }
                 let key = Self::key(resource, namespace, name);
                 let explicit = resource_version.as_deref().map(parse_rv);
                 match self.cas(resource, name, &key, explicit, true, |cur| TxnRequest::delete(key.clone(), Some(cur.mod_rev))) {
@@ -989,7 +1303,7 @@ pub fn resolve_placeholders(req: &ApiRequest, responses: &[ApiResponse]) -> ApiR
 }
 
 /// Metadata fields that legitimately differ between implementations/runs.
-pub const VOLATILE_METADATA: &[&str] = &["uid", "creationTimestamp", "managedFields", "selfLink", "generation"];
+pub const VOLATILE_METADATA: &[&str] = &["uid", "creationTimestamp", "managedFields", "selfLink"];
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Role {
@@ -1066,7 +1380,12 @@ pub fn normalize_run(responses: &[ApiResponse]) -> Vec<ApiResponse> {
                 if let Some(conds) = v.pointer_mut("/status/conditions").and_then(Value::as_array_mut) {
                     for c in conds {
                         if let Some(obj) = c.as_object_mut() {
-                            obj.remove("lastTransitionTime");
+                            // Only strip server-generated transition timestamps (e.g. PodScheduled
+                            // synthesised by POST pods/binding); caller-supplied timestamps remain
+                            // verbatim so regressions in /status persistence are caught.
+                            if obj.get("type").and_then(Value::as_str) == Some("PodScheduled") {
+                                obj.remove("lastTransitionTime");
+                            }
                         }
                     }
                 }

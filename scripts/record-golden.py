@@ -160,6 +160,63 @@ class Binaries:
     etcd_version_line: str
 
 
+def extract_verified_etcd_binaries(
+    etcd_tarball: Path,
+    prefix: str,
+    targets: list[tuple[str, Path]],
+) -> None:
+    """Verify cached etcd/etcdctl binaries against the SHA256-verified tarball,
+    re-extracting atomically whenever a binary is missing or its SHA256 differs.
+    """
+    with tarfile.open(etcd_tarball, "r:gz") as tf:
+        for member_name, dest_path in targets:
+            full_member = f"{prefix}/{member_name}"
+            member = tf.getmember(full_member)
+            src = tf.extractfile(member)
+            if src is None:
+                raise RuntimeError(f"Missing {full_member} in {etcd_tarball}")
+            existing_sha = (
+                sha256_file(dest_path)
+                if dest_path.is_file() and not dest_path.is_symlink()
+                else None
+            )
+            tmp = dest_path.with_suffix(f".tmp.{os.getpid()}")
+            try:
+                h = hashlib.sha256()
+                with src, tmp.open("wb") as out:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        out.write(chunk)
+                expected_sha = h.hexdigest()
+                if existing_sha == expected_sha:
+                    dest_path.chmod(0o755)
+                    log(
+                        f"Using cached {dest_path.name} "
+                        f"(sha256 verified against tarball: {expected_sha[:12]}...)"
+                    )
+                    continue
+                if existing_sha is not None:
+                    log(
+                        f"Cached {dest_path.name} sha256 mismatch "
+                        f"({existing_sha} != {expected_sha}); re-extracting"
+                    )
+                actual_tmp_sha = sha256_file(tmp)
+                if actual_tmp_sha != expected_sha:
+                    raise RuntimeError(
+                        f"Extracted {dest_path.name} sha256 mismatch: "
+                        f"expected {expected_sha}, got {actual_tmp_sha}"
+                    )
+                tmp.chmod(0o755)
+                os.replace(tmp, dest_path)
+                log(f"Extracted verified {dest_path.name} (sha256: {expected_sha})")
+            finally:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+
+
 def ensure_binaries(
     bin_dir: Path,
     k8s_version: str,
@@ -185,22 +242,12 @@ def ensure_binaries(
 
     etcd_path = version_dir / "etcd"
     etcdctl_path = version_dir / "etcdctl"
-    if not (etcd_path.exists() and etcdctl_path.exists()):
-        prefix = f"etcd-v{etcd_version}-linux-{arch}"
-        with tarfile.open(etcd_tarball, "r:gz") as tf:
-            for member_name, dest_path in (
-                (f"{prefix}/etcd", etcd_path),
-                (f"{prefix}/etcdctl", etcdctl_path),
-            ):
-                member = tf.getmember(member_name)
-                src = tf.extractfile(member)
-                if src is None:
-                    raise RuntimeError(f"Missing {member_name} in {etcd_tarball}")
-                tmp = dest_path.with_suffix(".tmp")
-                with src, tmp.open("wb") as out:
-                    shutil.copyfileobj(src, out)
-                tmp.chmod(0o755)
-                os.replace(tmp, dest_path)
+    prefix = f"etcd-v{etcd_version}-linux-{arch}"
+    extract_verified_etcd_binaries(
+        etcd_tarball,
+        prefix,
+        [("etcd", etcd_path), ("etcdctl", etcdctl_path)],
+    )
 
     k8s_ver = subprocess.check_output([str(apiserver_path), "--version"], text=True).strip()
     if k8s_version not in k8s_ver:
@@ -221,10 +268,24 @@ def ensure_binaries(
     )
 
 
-def pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+def pick_free_ports(count: int) -> list[int]:
+    """Allocate `count` guaranteed-distinct loopback TCP ports by keeping all
+    bound sockets open simultaneously until every port has been assigned.
+    """
+    sockets: list[socket.socket] = []
+    try:
+        ports: list[int] = []
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            sockets.append(s)
+            ports.append(int(s.getsockname()[1]))
+        if len(set(ports)) != count:
+            raise RuntimeError(f"Failed to allocate {count} distinct loopback ports: {ports}")
+        return ports
+    finally:
+        for s in sockets:
+            s.close()
 
 
 def generate_pki(work_dir: Path) -> dict[str, Path]:
@@ -278,17 +339,37 @@ def generate_pki(work_dir: Path) -> dict[str, Path]:
 
 
 def terminate_proc(proc: subprocess.Popen[Any] | None, name: str) -> None:
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
     try:
-        proc.terminate()
+        pgid: int | None = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        pgid = None
+    if proc.poll() is not None and pgid is None:
+        return
+
+    def _send(sig: int) -> None:
+        try:
+            if pgid is not None:
+                os.killpg(pgid, sig)
+            elif proc.poll() is None:
+                proc.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
+    try:
+        _send(signal.SIGTERM)
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        log(f"Force-killing {name} (pid={proc.pid})")
-        proc.kill()
-        proc.wait(timeout=5)
-    except Exception:
-        pass
+        log(f"Force-killing {name} process group (pid={proc.pid})")
+        _send(signal.SIGKILL)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    except BaseException:
+        _send(signal.SIGKILL)
+        raise
 
 
 class EphemeralCluster:
@@ -316,28 +397,25 @@ class EphemeralCluster:
         self.work_dir = Path(tempfile.mkdtemp(prefix="rk-golden-cluster-"))
         try:
             pki = generate_pki(self.work_dir)
-            self.etcd_port = pick_free_port()
-            self.peer_port = pick_free_port()
-            self.api_port = pick_free_port()
+            self.etcd_port, self.peer_port, self.api_port = pick_free_ports(3)
             etcd_data = self.work_dir / "etcd-data"
-            etcd_log = (self.work_dir / "etcd.log").open("wb")
-            api_log = (self.work_dir / "apiserver.log").open("wb")
 
-            self.etcd_proc = subprocess.Popen(
-                [
-                    str(self.bins.etcd),
-                    f"--data-dir={etcd_data}",
-                    f"--listen-client-urls=http://127.0.0.1:{self.etcd_port}",
-                    f"--advertise-client-urls=http://127.0.0.1:{self.etcd_port}",
-                    f"--listen-peer-urls=http://127.0.0.1:{self.peer_port}",
-                    f"--initial-advertise-peer-urls=http://127.0.0.1:{self.peer_port}",
-                    f"--initial-cluster=default=http://127.0.0.1:{self.peer_port}",
-                    "--log-level=error",
-                ],
-                stdout=etcd_log,
-                stderr=subprocess.STDOUT,
-            )
-            etcd_log.close()
+            with (self.work_dir / "etcd.log").open("wb") as etcd_log:
+                self.etcd_proc = subprocess.Popen(
+                    [
+                        str(self.bins.etcd),
+                        f"--data-dir={etcd_data}",
+                        f"--listen-client-urls=http://127.0.0.1:{self.etcd_port}",
+                        f"--advertise-client-urls=http://127.0.0.1:{self.etcd_port}",
+                        f"--listen-peer-urls=http://127.0.0.1:{self.peer_port}",
+                        f"--initial-advertise-peer-urls=http://127.0.0.1:{self.peer_port}",
+                        f"--initial-cluster=default=http://127.0.0.1:{self.peer_port}",
+                        "--log-level=error",
+                    ],
+                    stdout=etcd_log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
             self._wait_etcd_ready()
 
             api_args = [
@@ -359,12 +437,13 @@ class EphemeralCluster:
             if self.disable_sa_admission:
                 api_args.append("--disable-admission-plugins=ServiceAccount")
 
-            self.api_proc = subprocess.Popen(
-                api_args,
-                stdout=api_log,
-                stderr=subprocess.STDOUT,
-            )
-            api_log.close()
+            with (self.work_dir / "apiserver.log").open("wb") as api_log:
+                self.api_proc = subprocess.Popen(
+                    api_args,
+                    stdout=api_log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
 
             self.ssl_ctx = ssl.create_default_context(cafile=str(pki["cert"]))
             self._wait_apiserver_ready()
@@ -373,9 +452,10 @@ class EphemeralCluster:
                 f"watch_cache={self.watch_cache}, disable_sa_admission={self.disable_sa_admission})"
             )
             return self
-        except Exception:
-            self._dump_logs()
-            self.__exit__(None, None, None)
+        except BaseException as exc:
+            if not isinstance(exc, KeyboardInterrupt):
+                self._dump_logs()
+            self.__exit__(type(exc), exc, exc.__traceback__)
             raise
 
     def _dump_logs(self) -> None:
@@ -483,10 +563,16 @@ class EphemeralCluster:
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        terminate_proc(self.api_proc, "kube-apiserver")
-        terminate_proc(self.etcd_proc, "etcd")
-        if self.work_dir and self.work_dir.exists():
-            shutil.rmtree(self.work_dir, ignore_errors=True)
+        try:
+            try:
+                terminate_proc(self.api_proc, "kube-apiserver")
+            finally:
+                terminate_proc(self.etcd_proc, "etcd")
+        finally:
+            self.api_proc = None
+            self.etcd_proc = None
+            if self.work_dir and self.work_dir.exists():
+                shutil.rmtree(self.work_dir, ignore_errors=True)
 
 
 def api_base_path(api_group: str | None) -> str:
@@ -584,11 +670,13 @@ class RecorderClient:
             parsed = json.loads(raw) if raw else None
             return {"code": err.code, "body": parsed}
 
-    def _watch(self, path: str, *, send_initial_events: bool) -> dict[str, Any]:
+    def _watch(
+        self, path: str, *, send_initial_events: bool, socket_timeout: int
+    ) -> dict[str, Any]:
         conn = http.client.HTTPSConnection(
             "127.0.0.1",
             self.cluster.api_port,
-            timeout=10,
+            timeout=socket_timeout,
             context=self.cluster.ssl_ctx,
         )
         try:
@@ -669,6 +757,8 @@ class RecorderClient:
         if verb == "delete":
             name = req["name"]
             path = f"{base}/namespaces/{ns}/{res}/{name}"
+            if sub:
+                path = f"{path}/{sub}"
             rv = req.get("resource_version")
             body = None
             if rv is not None:
@@ -693,17 +783,23 @@ class RecorderClient:
             if req.get("label_selector"):
                 params["labelSelector"] = req["label_selector"]
             if send_initial:
+                timeout_seconds = 15
                 params["sendInitialEvents"] = "true"
                 params["resourceVersionMatch"] = "NotOlderThan"
                 params["allowWatchBookmarks"] = "true"
-                params["timeoutSeconds"] = "5"
+                params["timeoutSeconds"] = str(timeout_seconds)
             else:
+                timeout_seconds = 5
                 if req.get("resource_version") is not None:
                     params["resourceVersion"] = req["resource_version"]
-                params["timeoutSeconds"] = "1"
+                params["timeoutSeconds"] = str(timeout_seconds)
             qs = urllib.parse.urlencode(params)
             path = f"{base}/namespaces/{ns}/{res}?{qs}"
-            return self._watch(path, send_initial_events=send_initial)
+            return self._watch(
+                path,
+                send_initial_events=send_initial,
+                socket_timeout=timeout_seconds + 15,
+            )
 
         raise RuntimeError(f"Unsupported verb: {verb!r}")
 
@@ -917,6 +1013,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume after a: only b is delivered",
+                    "expect_events": 1,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -943,6 +1040,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "tier=fe watcher sees a selector-exit DELETED carrying the OLD object at the NEW RV",
+                    "expect_events": 1,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -953,6 +1051,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "tier=be watcher sees a selector-enter ADDED",
+                    "expect_events": 1,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -963,6 +1062,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "WatchList: sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true",
+                    "expect_events": 3,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -977,6 +1077,8 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume from a compacted RV -> ERROR event with 410 Expired",
+                    "expect_events": 1,
+                    "expect_error_code": 410,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -994,6 +1096,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume after the update: DELETED b carries the last object at the deletion RV",
+                    "expect_events": 1,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1020,6 +1123,7 @@ def build_scenarios() -> dict[str, Scenario]:
             steps=[
                 {
                     "note": "WatchList on empty namespace still emits initial-events-end BOOKMARK",
+                    "expect_events": 1,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1071,6 +1175,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "unfiltered WatchList streams all 3 objects + initial-events-end BOOKMARK",
+                    "expect_events": 4,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1080,6 +1185,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "selector-filtered WatchList streams matching objects (cm-1, cm-3) + BOOKMARK",
+                    "expect_events": 3,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1118,6 +1224,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume watch from WatchList bookmark RV ($rv:5:event:2) delivers MODIFIED cm-1 and DELETED cm-3",
+                    "expect_events": 2,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1221,6 +1328,8 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "watch from compacted RV ($rv:0) -> ERROR 410 Expired",
+                    "expect_events": 1,
+                    "expect_error_code": 410,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1230,6 +1339,8 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "watch from compacted RV ($rv:1) -> ERROR 410 Expired",
+                    "expect_events": 1,
+                    "expect_error_code": 410,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1239,6 +1350,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "watch at exact compaction floor ($rv:3) succeeds with no events",
+                    "expect_events": 0,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1270,6 +1382,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "resume watch from post-compaction list RV ($rv:8) delivers ADDED item-2",
+                    "expect_events": 1,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1279,6 +1392,7 @@ def build_scenarios() -> dict[str, Scenario]:
                 },
                 {
                     "note": "WatchList recovery after compaction streams live objects + BOOKMARK",
+                    "expect_events": 3,
                     "request": {
                         "verb": "watch",
                         "resource": "configmaps",
@@ -1724,6 +1838,59 @@ def build_scenarios() -> dict[str, Scenario]:
     return {s.key: s for s in scenarios}
 
 
+def verify_watch_drain(
+    scenario_key: str,
+    step_idx: int,
+    step_def: dict[str, Any],
+    resp: dict[str, Any],
+) -> None:
+    req = step_def["request"]
+    if req.get("verb") != "watch":
+        return
+    if resp.get("code") != 200:
+        raise RuntimeError(
+            f"Scenario {scenario_key!r} step {step_idx}: watch returned HTTP {resp.get('code')} "
+            f"instead of 200: {resp.get('body')!r}"
+        )
+    events = resp.get("events")
+    if not isinstance(events, list):
+        raise RuntimeError(
+            f"Scenario {scenario_key!r} step {step_idx}: watch response missing 'events' list"
+        )
+    if req.get("send_initial_events"):
+        if not events:
+            raise RuntimeError(
+                f"Scenario {scenario_key!r} step {step_idx}: WatchList drained empty "
+                f"(expected initial-events-end BOOKMARK)"
+            )
+        last = events[-1]
+        ann = ((last.get("object") or {}).get("metadata") or {}).get("annotations") or {}
+        if last.get("type") != "BOOKMARK" or ann.get(INITIAL_EVENTS_END) != "true":
+            raise RuntimeError(
+                f"Scenario {scenario_key!r} step {step_idx}: WatchList did not end with "
+                f"initial-events-end BOOKMARK (last event: {last!r})"
+            )
+    expected_count = step_def.get("expect_events")
+    if expected_count is not None and len(events) != expected_count:
+        raise RuntimeError(
+            f"Scenario {scenario_key!r} step {step_idx}: watch drained {len(events)} event(s), "
+            f"expected {expected_count} (note={step_def.get('note')!r})"
+        )
+    expected_err = step_def.get("expect_error_code")
+    if expected_err is not None:
+        if not events or events[0].get("type") != "ERROR":
+            raise RuntimeError(
+                f"Scenario {scenario_key!r} step {step_idx}: expected ERROR watch event with code "
+                f"{expected_err}, got {events!r}"
+            )
+        actual_err = (events[0].get("object") or {}).get("code")
+        if actual_err != expected_err:
+            raise RuntimeError(
+                f"Scenario {scenario_key!r} step {step_idx}: expected ERROR code {expected_err}, "
+                f"got {actual_err!r}"
+            )
+
+
 def record_scenario(
     scenario: Scenario, bins: Binaries, *, env_label: str
 ) -> dict[str, Any]:
@@ -1743,6 +1910,7 @@ def record_scenario(
         for idx, step_def in enumerate(scenario.steps):
             req = step_def["request"]
             resp = client.execute(req, prior_responses)
+            verify_watch_drain(scenario.key, idx, step_def, resp)
             prior_responses.append(resp)
             entry: dict[str, Any] = {}
             if step_def.get("note"):

@@ -16,6 +16,7 @@ LOCAL_MODE=0
 GBOAT_FROM="rustkube-dev-v1"
 GBOAT_TYPE="large"
 GBOAT_TTL="3600"
+GBOAT_WAIT_TIMEOUT="${GBOAT_WAIT_TIMEOUT:-300}"
 EXISTING_SANDBOX=""
 OUT_DIR="$REPO_ROOT/crates/rk-dst/tests/golden"
 SCENARIOS="all"
@@ -42,6 +43,7 @@ Options:
   --from SNAPSHOT         gboat base snapshot (default: rustkube-dev-v1)
   --type SIZE             gboat machine type (default: large)
   --ttl SECONDS           gboat sandbox TTL (default: 3600)
+  --wait-timeout SECONDS  Timeout waiting for gboat sandbox readiness (default: 300)
   --sandbox ID            Reuse an existing gboat sandbox (not deleted on exit)
   --list                  List available scenario keys and exit
   -h, --help              Show this help
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
         --from)         GBOAT_FROM="$2"; shift 2 ;;
         --type)         GBOAT_TYPE="$2"; shift 2 ;;
         --ttl)          GBOAT_TTL="$2"; shift 2 ;;
+        --wait-timeout) GBOAT_WAIT_TIMEOUT="$2"; shift 2 ;;
         --sandbox)      EXISTING_SANDBOX="$2"; shift 2 ;;
         --list)         LIST_ONLY=1; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -92,23 +95,65 @@ SANDBOX_ID=""
 OWNED_SANDBOX=0
 cleanup() {
     if [[ "$OWNED_SANDBOX" -eq 1 && -n "$SANDBOX_ID" ]]; then
-        echo "[record-golden.sh] Deleting ephemeral gboat sandbox $SANDBOX_ID..." >&2
-        gboat rm "$SANDBOX_ID" >/dev/null 2>&1 || echo "[record-golden.sh] Warning: failed to remove $SANDBOX_ID" >&2
+        local id="$SANDBOX_ID"
+        OWNED_SANDBOX=0
+        echo "[record-golden.sh] Deleting ephemeral gboat sandbox $id..." >&2
+        gboat rm "$id" >/dev/null 2>&1 || echo "[record-golden.sh] Warning: failed to remove $id" >&2
     fi
 }
 trap cleanup EXIT INT TERM
+
+parse_sandbox_state() {
+    if command -v jq >/dev/null 2>&1; then
+        jq -r '.sandbox.state // empty' 2>/dev/null || true
+    else
+        python3 -c 'import json, sys; print((json.load(sys.stdin).get("sandbox") or {}).get("state", ""))' 2>/dev/null || true
+    fi
+}
+
+wait_for_sandbox_ready() {
+    local id="$1"
+    local timeout_s="$2"
+    local deadline=$(( $(date +%s) + timeout_s ))
+    local info st=""
+    echo "[record-golden.sh] Waiting for sandbox $id to become ready (timeout ${timeout_s}s)..." >&2
+    while true; do
+        if info="$(gboat info "$id" 2>/dev/null)"; then
+            st="$(printf '%s' "$info" | parse_sandbox_state)"
+            case "$st" in
+                ready)
+                    return 0
+                    ;;
+                error|cancelled|stopped|archived)
+                    echo "Error: gboat sandbox $id entered terminal state '$st'" >&2
+                    return 1
+                    ;;
+            esac
+        else
+            echo "[record-golden.sh] Warning: transient error polling $id; retrying..." >&2
+        fi
+        if [[ "$(date +%s)" -ge "$deadline" ]]; then
+            echo "Error: timed out after ${timeout_s}s waiting for sandbox $id (last state: ${st:-unknown})" >&2
+            return 1
+        fi
+        sleep 3
+    done
+}
 
 if [[ -n "$EXISTING_SANDBOX" ]]; then
     SANDBOX_ID="$EXISTING_SANDBOX"
     echo "[record-golden.sh] Using existing gboat sandbox $SANDBOX_ID" >&2
 else
     echo "[record-golden.sh] Provisioning ephemeral gboat sandbox from $GBOAT_FROM ($GBOAT_TYPE)..." >&2
-    SANDBOX_ID="$(gboat new --from "$GBOAT_FROM" --type "$GBOAT_TYPE" --no-snapshots --ttl "$GBOAT_TTL" --name "golden-recorder-$$" --wait | tail -n 1 | tr -d '\r')"
+    # Create without --wait so SANDBOX_ID is captured and owned by the trap
+    # BEFORE waiting for readiness; any timeout or signal cleans it up via gboat rm.
+    SANDBOX_ID="$(gboat new --from "$GBOAT_FROM" --type "$GBOAT_TYPE" --no-snapshots --ttl "$GBOAT_TTL" --name "golden-recorder-$$" | tail -n 1 | tr -d '\r')"
     if [[ -z "$SANDBOX_ID" ]]; then
         echo "Error: failed to create gboat sandbox" >&2
         exit 1
     fi
     OWNED_SANDBOX=1
+    wait_for_sandbox_ready "$SANDBOX_ID" "$GBOAT_WAIT_TIMEOUT"
     echo "[record-golden.sh] Sandbox ready: $SANDBOX_ID" >&2
 fi
 
