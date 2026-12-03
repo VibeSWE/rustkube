@@ -22,6 +22,10 @@ const USAGE: &str = "\
 Usage: cargo xtask <command> [options]
 
 Commands:
+  apigen [--check | --measure] [--root <dir>] [--manifest <path>]
+      Generate Kubernetes API types and FieldDesc/SMP/defaults/KindEntry tables
+      from the pinned IR in apigen/ir (offline); --check fails on stale output.
+
   doc-lint [--base-ref <git-ref>] [--root <path>]
       Enforce the strict no-markdown guardrail (only root AGENTS.md and
       README.md may be created or modified; historical docs/**/*.md are frozen).
@@ -114,6 +118,9 @@ fn main() -> ExitCode {
 
     let rest: Vec<String> = args.collect();
     let result = match cmd.as_str() {
+        "apigen" => xtask::apigen::parse_args(&rest)
+            .and_then(|o| xtask::apigen::run(&o))
+            .map(|report| print!("{report}")),
         "doc-lint" => run_doc_lint_cmd(&rest),
         "dep-lint" => run_dep_lint(&rest),
         "perf-lint" => run_perf_lint_cmd(&rest),

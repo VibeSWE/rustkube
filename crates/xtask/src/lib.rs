@@ -13,6 +13,8 @@
 //!   cold-path, monomorphization, layout, contract, and lock hygiene warnings.
 //! * [`ledger`]: parses and validates `conformance/ledger.toml` and enforces the
 //!   monotonic pass-only CNCF conformance ratchet.
+//! * [`apigen`]: offline Kubernetes API type + relocation-free descriptor-table
+//!   generator from the checked-in schema IR, with a byte-exact staleness gate.
 //! * [`conformance_ratchet`]: populates `conformance/ledger.toml` from upstream
 //!   Kubernetes `e2e.test`, runs unmodified `e2e.test` / `sonobuoy` over native
 //!   Protobuf (`application/vnd.kubernetes.protobuf`), evaluates ratchet
@@ -21,6 +23,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod apigen;
 pub mod conformance_ratchet;
 pub mod dep_lint;
 pub mod doc_lint;

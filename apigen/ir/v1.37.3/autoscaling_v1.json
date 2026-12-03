@@ -1,0 +1,59 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "autoscaling/v1",
+ "group": "autoscaling",
+ "version": "v1",
+ "go_package": "k8s.io/api/autoscaling/v1",
+ "proto_package": "k8s.io.api.autoscaling.v1",
+ "messages": [
+  {"name":"CrossVersionObjectReference","struct_type":"atomic","fields": [
+   {"go":"Kind","json":"kind","tag":1,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Name","json":"name","tag":2,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"APIVersion","json":"apiVersion","tag":3,"proto_name":"apiVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"HorizontalPodAutoscaler","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"autoscaling/v1.HorizontalPodAutoscalerSpec"},"go_type":"v1.HorizontalPodAutoscalerSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"autoscaling/v1.HorizontalPodAutoscalerStatus"},"go_type":"v1.HorizontalPodAutoscalerStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"HorizontalPodAutoscalerList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"autoscaling/v1.HorizontalPodAutoscaler"},"go_type":"[]v1.HorizontalPodAutoscaler","nullable":true}
+  ]},
+  {"name":"HorizontalPodAutoscalerSpec","fields": [
+   {"go":"ScaleTargetRef","json":"scaleTargetRef","tag":1,"proto_name":"scaleTargetRef","type":{"shape":"value","kind":"msg","msg":"autoscaling/v1.CrossVersionObjectReference"},"go_type":"v1.CrossVersionObjectReference"},
+   {"go":"MinReplicas","json":"minReplicas","tag":2,"proto_name":"minReplicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"MaxReplicas","json":"maxReplicas","tag":3,"proto_name":"maxReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"TargetCPUUtilizationPercentage","json":"targetCPUUtilizationPercentage","tag":4,"proto_name":"targetCPUUtilizationPercentage","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"HorizontalPodAutoscalerStatus","fields": [
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":1,"proto_name":"observedGeneration","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"LastScaleTime","json":"lastScaleTime","tag":2,"proto_name":"lastScaleTime","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true},
+   {"go":"CurrentReplicas","json":"currentReplicas","tag":3,"proto_name":"currentReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"DesiredReplicas","json":"desiredReplicas","tag":4,"proto_name":"desiredReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"CurrentCPUUtilizationPercentage","json":"currentCPUUtilizationPercentage","tag":5,"proto_name":"currentCPUUtilizationPercentage","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"Scale","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"autoscaling/v1.ScaleSpec"},"go_type":"v1.ScaleSpec","omit_empty":true,"optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"autoscaling/v1.ScaleStatus"},"go_type":"v1.ScaleStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ScaleSpec","fields": [
+   {"go":"Replicas","json":"replicas","tag":1,"proto_name":"replicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ScaleStatus","fields": [
+   {"go":"Replicas","json":"replicas","tag":1,"proto_name":"replicas","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"Selector","json":"selector","tag":2,"proto_name":"selector","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"HorizontalPodAutoscaler","msg":"autoscaling/v1.HorizontalPodAutoscaler","list_kind":"HorizontalPodAutoscalerList","list_msg":"autoscaling/v1.HorizontalPodAutoscalerList","plural":"horizontalpodautoscalers","singular":"horizontalpodautoscaler","namespaced":true,"short_names":["hpa"],"categories":["all"],"subresources":["status"]}
+ ],
+ "defaults": [
+  {"msg":"autoscaling/v1.HorizontalPodAutoscalerSpec","field":"minReplicas","op":"set_if_nil","value":"1","source":"set_defaults","func":"SetDefaults_HorizontalPodAutoscaler"},
+  {"msg":"autoscaling/v1.ScaleSpec","field":"replicas","op":"set_if_empty","value":"0","source":"marker","func":"+default"}
+ ]
+}

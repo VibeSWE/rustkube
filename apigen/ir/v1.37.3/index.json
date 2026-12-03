@@ -1,0 +1,282 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "kubernetes": "v1.37.3",
+ "modules": [
+  {
+   "path": "k8s.io/api",
+   "version": "v0.37.3",
+   "sum": "h1:FJiwAdL36Qacogp5Q78ANthlzjGHHOo3cNYsI3p4F7I="
+  },
+  {
+   "path": "k8s.io/apimachinery",
+   "version": "v0.37.3",
+   "sum": "h1:0fC5KINyhJo/QZBIkJ2IeqdWtrI+0WGNAFMnTE8HIjI="
+  }
+ ],
+ "openapi_v3": [
+  {
+   "file": "api__v1_openapi.json",
+   "sha256": "d09ab224a98fb9c0e7fd128b6f395f66b23d43b6635272109dcaaafc4a3dd9c9"
+  },
+  {
+   "file": "apis__apps__v1_openapi.json",
+   "sha256": "e1326db2904fd6356d2f16e6179f8ad8e4800c0112cb74ab3b21da7286df4dbe"
+  },
+  {
+   "file": "apis__authentication.k8s.io__v1_openapi.json",
+   "sha256": "443427d822f77db77202c96df06d453845abc5cc67390180129a67e6c74d421e"
+  },
+  {
+   "file": "apis__authorization.k8s.io__v1_openapi.json",
+   "sha256": "520953628cb42765e372fe5d616421e3743f42bd236bf0b12cfd37781aa37b0f"
+  },
+  {
+   "file": "apis__autoscaling__v1_openapi.json",
+   "sha256": "424e756aa03460e09e39ead79c767dcb0450d0647dd1a4302598d3961c159898"
+  },
+  {
+   "file": "apis__coordination.k8s.io__v1_openapi.json",
+   "sha256": "7799819c8dcc9d851cf8ba6150a8e5d4769299391bf7c04b61fe434533b0a2b3"
+  },
+  {
+   "file": "apis__discovery.k8s.io__v1_openapi.json",
+   "sha256": "ec495888f7179b410d365dca5491d3d928028330ace1337c507c29e800303155"
+  },
+  {
+   "file": "apis__events.k8s.io__v1_openapi.json",
+   "sha256": "d987e47b95996c84d6bd05a30e7064e377793641a442d28f884324d6e2e71693"
+  },
+  {
+   "file": "apis__networking.k8s.io__v1_openapi.json",
+   "sha256": "253b343c3cae24b9c42df30842b55f54d0aed3b30d91c35aa25bf0511f6c7848"
+  },
+  {
+   "file": "apis__policy__v1_openapi.json",
+   "sha256": "21d1bc36490cee723d1785f265de69d98228f1c51522b10f5c6e4c7d213ebb0b"
+  },
+  {
+   "file": "apis__rbac.authorization.k8s.io__v1_openapi.json",
+   "sha256": "58efa60097c0c4bfbde12e27bc14c00bbfd86e927feea109e5e368baee5c6fc0"
+  }
+ ],
+ "well_known": [
+  {
+   "kind": "duration",
+   "go": "k8s.io/apimachinery/pkg/apis/meta/v1.Duration",
+   "proto": "k8s.io.apimachinery.pkg.apis.meta.v1.Duration",
+   "json": "Go time.Duration string (\"1h2m3s\")",
+   "methods": [
+    "MarshalJSON@duration.go",
+    "UnmarshalJSON@duration.go",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  },
+  {
+   "kind": "fields_v1",
+   "go": "k8s.io/apimachinery/pkg/apis/meta/v1.FieldsV1",
+   "proto": "k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1",
+   "json": "raw JSON object (compacted)",
+   "methods": [
+    "Marshal@fieldsv1.go",
+    "MarshalCBOR@helpers.go",
+    "MarshalJSON@helpers.go",
+    "MarshalTo@fieldsv1.go",
+    "MarshalToSizedBuffer@fieldsv1.go",
+    "Unmarshal@fieldsv1.go",
+    "UnmarshalCBOR@helpers.go",
+    "UnmarshalJSON@helpers.go",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  },
+  {
+   "kind": "int_or_string",
+   "go": "k8s.io/apimachinery/pkg/util/intstr.IntOrString",
+   "proto": "k8s.io.apimachinery.pkg.util.intstr.IntOrString",
+   "json": "JSON number or string",
+   "methods": [
+    "MarshalCBOR@intstr.go",
+    "MarshalJSON@intstr.go",
+    "UnmarshalCBOR@intstr.go",
+    "UnmarshalJSON@intstr.go",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  },
+  {
+   "kind": "micro_time",
+   "go": "k8s.io/apimachinery/pkg/apis/meta/v1.MicroTime",
+   "proto": "k8s.io.apimachinery.pkg.apis.meta.v1.MicroTime",
+   "json": "RFC 3339 string with microseconds or null",
+   "methods": [
+    "Marshal@micro_time_proto.go",
+    "MarshalCBOR@micro_time.go",
+    "MarshalJSON@micro_time.go",
+    "MarshalText@promoted",
+    "MarshalTo@micro_time_proto.go",
+    "MarshalToSizedBuffer@micro_time_proto.go",
+    "Unmarshal@micro_time_proto.go",
+    "UnmarshalCBOR@micro_time.go",
+    "UnmarshalJSON@micro_time.go",
+    "UnmarshalText@promoted",
+    "encoding.TextMarshaler",
+    "encoding.TextUnmarshaler",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  },
+  {
+   "kind": "quantity",
+   "go": "k8s.io/apimachinery/pkg/api/resource.Quantity",
+   "proto": "k8s.io.apimachinery.pkg.api.resource.Quantity",
+   "json": "canonical quantity string",
+   "methods": [
+    "Marshal@quantity_proto.go",
+    "MarshalCBOR@quantity.go",
+    "MarshalJSON@quantity.go",
+    "MarshalTo@quantity_proto.go",
+    "MarshalToSizedBuffer@quantity_proto.go",
+    "Unmarshal@quantity_proto.go",
+    "UnmarshalCBOR@quantity.go",
+    "UnmarshalJSON@quantity.go",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  },
+  {
+   "kind": "raw_extension",
+   "go": "k8s.io/apimachinery/pkg/runtime.RawExtension",
+   "proto": "k8s.io.apimachinery.pkg.runtime.RawExtension",
+   "json": "embedded raw JSON object",
+   "methods": [
+    "MarshalCBOR@extension.go",
+    "MarshalJSON@extension.go",
+    "UnmarshalCBOR@extension.go",
+    "UnmarshalJSON@extension.go",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  },
+  {
+   "kind": "time",
+   "go": "k8s.io/apimachinery/pkg/apis/meta/v1.Time",
+   "proto": "k8s.io.apimachinery.pkg.apis.meta.v1.Time",
+   "json": "RFC 3339 string (seconds precision) or null",
+   "methods": [
+    "Marshal@time_proto.go",
+    "MarshalCBOR@time.go",
+    "MarshalJSON@time.go",
+    "MarshalText@promoted",
+    "MarshalTo@time_proto.go",
+    "MarshalToSizedBuffer@time_proto.go",
+    "Unmarshal@time_proto.go",
+    "UnmarshalCBOR@time.go",
+    "UnmarshalJSON@time.go",
+    "UnmarshalText@promoted",
+    "encoding.TextMarshaler",
+    "encoding.TextUnmarshaler",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  },
+  {
+   "kind": "unknown",
+   "go": "k8s.io/apimachinery/pkg/runtime.Unknown",
+   "proto": "k8s.io.apimachinery.pkg.runtime.Unknown",
+   "json": "k8s\\0 protobuf envelope (never a field)",
+   "methods": [
+    "MarshalJSON@embedded.go",
+    "UnmarshalJSON@embedded.go",
+    "json.Marshaler",
+    "json.Unmarshaler"
+   ]
+  }
+ ],
+ "groups": [
+  {
+   "key": "meta/v1",
+   "file": "meta_v1.json",
+   "sha256": "40b42877aaad541d7526f4cd584c47925cce4dd39fabaee5679569595e8bfccb",
+   "messages": 38,
+   "fields": 162
+  },
+  {
+   "key": "core/v1",
+   "file": "core_v1.json",
+   "sha256": "eb708fe9c24fd51788ea347dddfeadd78101c0019806dc36ea8ba79e6b542d23",
+   "messages": 243,
+   "fields": 1069
+  },
+  {
+   "key": "apps/v1",
+   "file": "apps_v1.json",
+   "sha256": "3ddad1a3fea6ccb326a4d82ba47e2e1d539fb6235ce2935c893b77d20f66786a",
+   "messages": 30,
+   "fields": 135
+  },
+  {
+   "key": "authentication/v1",
+   "file": "authentication_v1.json",
+   "sha256": "acae05a25ac1e3f83fa43277819d5e7ef40e369aa143c51408b9d46fc4d3e780",
+   "messages": 10,
+   "fields": 32
+  },
+  {
+   "key": "authorization/v1",
+   "file": "authorization_v1.json",
+   "sha256": "76414c5e214498ef83dafa1ea1d3fbafa79519c13b0ad94c50ee8b2e7c1f892a",
+   "messages": 15,
+   "fields": 54
+  },
+  {
+   "key": "autoscaling/v1",
+   "file": "autoscaling_v1.json",
+   "sha256": "f112c33f4eaf2d90aad9631b64a3c81826f9e9266180c1f2f74a5ce522bd8e8f",
+   "messages": 8,
+   "fields": 26
+  },
+  {
+   "key": "coordination/v1",
+   "file": "coordination_v1.json",
+   "sha256": "d9d2c1b0d8a252fd9c826afff8d1a22091873dd3b4b2029c06b276fb33952c10",
+   "messages": 3,
+   "fields": 13
+  },
+  {
+   "key": "discovery/v1",
+   "file": "discovery_v1.json",
+   "sha256": "1d625e0f44a3383cba6ded7e236b6951c83fafb046050d83ddffffbb4e228273",
+   "messages": 8,
+   "fields": 27
+  },
+  {
+   "key": "events/v1",
+   "file": "events_v1.json",
+   "sha256": "c2808c8c70b726658554594824b8ecbd3dabb7683fada6821dc069110d01daa0",
+   "messages": 3,
+   "fields": 21
+  },
+  {
+   "key": "networking/v1",
+   "file": "networking_v1.json",
+   "sha256": "f6f27455ccedfecf1d5d75f3f818e77d0ae1bf6318bdae0c462ce999deeafbe6",
+   "messages": 35,
+   "fields": 89
+  },
+  {
+   "key": "policy/v1",
+   "file": "policy_v1.json",
+   "sha256": "15a1272ef95b9dc89f5d5d1b34c1051803222929b70764be4a264e3d3d5eed8d",
+   "messages": 5,
+   "fields": 21
+  },
+  {
+   "key": "rbac/v1",
+   "file": "rbac_v1.json",
+   "sha256": "c7952a2d3e6180c53ba7c96c844cde90b21bc733fa47acc4d346f97e9f3b2273",
+   "messages": 12,
+   "fields": 40
+  }
+ ]
+}

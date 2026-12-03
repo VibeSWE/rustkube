@@ -1,0 +1,45 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "policy/v1",
+ "group": "policy",
+ "version": "v1",
+ "go_package": "k8s.io/api/policy/v1",
+ "proto_package": "k8s.io.api.policy.v1",
+ "messages": [
+  {"name":"Eviction","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"DeleteOptions","json":"deleteOptions","tag":2,"proto_name":"deleteOptions","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.DeleteOptions"},"go_type":"*v1.DeleteOptions","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodDisruptionBudget","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"policy/v1.PodDisruptionBudgetSpec"},"go_type":"v1.PodDisruptionBudgetSpec","omit_empty":true,"optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"policy/v1.PodDisruptionBudgetStatus"},"go_type":"v1.PodDisruptionBudgetStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodDisruptionBudgetList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"policy/v1.PodDisruptionBudget"},"go_type":"[]v1.PodDisruptionBudget","nullable":true}
+  ]},
+  {"name":"PodDisruptionBudgetSpec","fields": [
+   {"go":"MinAvailable","json":"minAvailable","tag":1,"proto_name":"minAvailable","type":{"shape":"ptr","kind":"int_or_string"},"go_type":"*intstr.IntOrString","omit_empty":true,"optional":true},
+   {"go":"Selector","json":"selector","tag":2,"proto_name":"selector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector","omit_empty":true,"optional":true,"patch_strategy":"replace"},
+   {"go":"MaxUnavailable","json":"maxUnavailable","tag":3,"proto_name":"maxUnavailable","type":{"shape":"ptr","kind":"int_or_string"},"go_type":"*intstr.IntOrString","omit_empty":true,"optional":true},
+   {"go":"UnhealthyPodEvictionPolicy","json":"unhealthyPodEvictionPolicy","tag":4,"proto_name":"unhealthyPodEvictionPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.UnhealthyPodEvictionPolicyType","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodDisruptionBudgetStatus","fields": [
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":1,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"DisruptedPods","json":"disruptedPods","tag":2,"proto_name":"disruptedPods","type":{"shape":"map","kind":"time"},"go_type":"map[string]v1.Time","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"DisruptionsAllowed","json":"disruptionsAllowed","tag":3,"proto_name":"disruptionsAllowed","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"CurrentHealthy","json":"currentHealthy","tag":4,"proto_name":"currentHealthy","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"DesiredHealthy","json":"desiredHealthy","tag":5,"proto_name":"desiredHealthy","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"ExpectedPods","json":"expectedPods","tag":6,"proto_name":"expectedPods","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"Conditions","json":"conditions","tag":7,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"PodDisruptionBudget","msg":"policy/v1.PodDisruptionBudget","list_kind":"PodDisruptionBudgetList","list_msg":"policy/v1.PodDisruptionBudgetList","plural":"poddisruptionbudgets","singular":"poddisruptionbudget","namespaced":true,"short_names":["pdb"],"categories":[],"subresources":["status"]}
+ ],
+ "defaults": []
+}

@@ -1,0 +1,181 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "networking/v1",
+ "group": "networking.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/networking/v1",
+ "proto_package": "k8s.io.api.networking.v1",
+ "messages": [
+  {"name":"HTTPIngressPath","fields": [
+   {"go":"Path","json":"path","tag":1,"proto_name":"path","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"PathType","json":"pathType","tag":3,"proto_name":"pathType","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.PathType"},
+   {"go":"Backend","json":"backend","tag":2,"proto_name":"backend","type":{"shape":"value","kind":"msg","msg":"networking/v1.IngressBackend"},"go_type":"v1.IngressBackend"}
+  ]},
+  {"name":"HTTPIngressRuleValue","fields": [
+   {"go":"Paths","json":"paths","tag":1,"proto_name":"paths","type":{"shape":"list","kind":"msg","msg":"networking/v1.HTTPIngressPath"},"go_type":"[]v1.HTTPIngressPath","nullable":true,"list_type":"atomic"}
+  ]},
+  {"name":"IPAddress","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"networking/v1.IPAddressSpec"},"go_type":"v1.IPAddressSpec","omit_empty":true}
+  ]},
+  {"name":"IPAddressList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"networking/v1.IPAddress"},"go_type":"[]v1.IPAddress","nullable":true}
+  ]},
+  {"name":"IPAddressSpec","fields": [
+   {"go":"ParentRef","json":"parentRef","tag":1,"proto_name":"parentRef","type":{"shape":"ptr","kind":"msg","msg":"networking/v1.ParentReference"},"go_type":"*v1.ParentReference","omit_empty":true}
+  ]},
+  {"name":"IPBlock","fields": [
+   {"go":"CIDR","json":"cidr","tag":1,"proto_name":"cidr","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Except","json":"except","tag":2,"proto_name":"except","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"Ingress","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"networking/v1.IngressSpec"},"go_type":"v1.IngressSpec","omit_empty":true,"optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"networking/v1.IngressStatus"},"go_type":"v1.IngressStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"IngressBackend","fields": [
+   {"go":"Service","json":"service","tag":4,"proto_name":"service","type":{"shape":"ptr","kind":"msg","msg":"networking/v1.IngressServiceBackend"},"go_type":"*v1.IngressServiceBackend","omit_empty":true,"optional":true},
+   {"go":"Resource","json":"resource","tag":3,"proto_name":"resource","type":{"shape":"ptr","kind":"msg","msg":"core/v1.TypedLocalObjectReference"},"go_type":"*v1.TypedLocalObjectReference","omit_empty":true,"optional":true}
+  ]},
+  {"name":"IngressClass","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"networking/v1.IngressClassSpec"},"go_type":"v1.IngressClassSpec","omit_empty":true,"optional":true}
+  ]},
+  {"name":"IngressClassList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"networking/v1.IngressClass"},"go_type":"[]v1.IngressClass","nullable":true}
+  ]},
+  {"name":"IngressClassParametersReference","fields": [
+   {"go":"APIGroup","json":"apiGroup","tag":1,"proto_name":"aPIGroup","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"Kind","json":"kind","tag":2,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Name","json":"name","tag":3,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Scope","json":"scope","tag":4,"proto_name":"scope","type":{"shape":"ptr","kind":"str"},"go_type":"*string","optional":true},
+   {"go":"Namespace","json":"namespace","tag":5,"proto_name":"namespace","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"IngressClassSpec","fields": [
+   {"go":"Controller","json":"controller","tag":1,"proto_name":"controller","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Parameters","json":"parameters","tag":2,"proto_name":"parameters","type":{"shape":"ptr","kind":"msg","msg":"networking/v1.IngressClassParametersReference"},"go_type":"*v1.IngressClassParametersReference","omit_empty":true,"optional":true}
+  ]},
+  {"name":"IngressList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"networking/v1.Ingress"},"go_type":"[]v1.Ingress","nullable":true}
+  ]},
+  {"name":"IngressLoadBalancerIngress","fields": [
+   {"go":"IP","json":"ip","tag":1,"proto_name":"ip","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Hostname","json":"hostname","tag":2,"proto_name":"hostname","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Ports","json":"ports","tag":4,"proto_name":"ports","type":{"shape":"list","kind":"msg","msg":"networking/v1.IngressPortStatus"},"go_type":"[]v1.IngressPortStatus","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"IngressLoadBalancerStatus","fields": [
+   {"go":"Ingress","json":"ingress","tag":1,"proto_name":"ingress","type":{"shape":"list","kind":"msg","msg":"networking/v1.IngressLoadBalancerIngress"},"go_type":"[]v1.IngressLoadBalancerIngress","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"IngressPortStatus","fields": [
+   {"go":"Port","json":"port","tag":1,"proto_name":"port","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"Protocol","json":"protocol","tag":2,"proto_name":"protocol","type":{"shape":"value","kind":"str"},"go_type":"v1.Protocol"},
+   {"go":"Error","json":"error","tag":3,"proto_name":"error","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"IngressRule","fields": [
+   {"go":"Host","json":"host","tag":1,"proto_name":"host","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"IngressRuleValue","tag":2,"proto_name":"ingressRuleValue","type":{"shape":"value","kind":"msg","msg":"networking/v1.IngressRuleValue"},"go_type":"v1.IngressRuleValue","inline":true,"optional":true}
+  ]},
+  {"name":"IngressRuleValue","fields": [
+   {"go":"HTTP","json":"http","tag":1,"proto_name":"http","type":{"shape":"ptr","kind":"msg","msg":"networking/v1.HTTPIngressRuleValue"},"go_type":"*v1.HTTPIngressRuleValue","omit_empty":true,"optional":true}
+  ]},
+  {"name":"IngressServiceBackend","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Port","json":"port","tag":2,"proto_name":"port","type":{"shape":"value","kind":"msg","msg":"networking/v1.ServiceBackendPort"},"go_type":"v1.ServiceBackendPort","omit_empty":true}
+  ]},
+  {"name":"IngressSpec","fields": [
+   {"go":"IngressClassName","json":"ingressClassName","tag":4,"proto_name":"ingressClassName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"DefaultBackend","json":"defaultBackend","tag":1,"proto_name":"defaultBackend","type":{"shape":"ptr","kind":"msg","msg":"networking/v1.IngressBackend"},"go_type":"*v1.IngressBackend","omit_empty":true,"optional":true},
+   {"go":"TLS","json":"tls","tag":2,"proto_name":"tls","type":{"shape":"list","kind":"msg","msg":"networking/v1.IngressTLS"},"go_type":"[]v1.IngressTLS","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Rules","json":"rules","tag":3,"proto_name":"rules","type":{"shape":"list","kind":"msg","msg":"networking/v1.IngressRule"},"go_type":"[]v1.IngressRule","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"IngressStatus","fields": [
+   {"go":"LoadBalancer","json":"loadBalancer","tag":1,"proto_name":"loadBalancer","type":{"shape":"value","kind":"msg","msg":"networking/v1.IngressLoadBalancerStatus"},"go_type":"v1.IngressLoadBalancerStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"IngressTLS","fields": [
+   {"go":"Hosts","json":"hosts","tag":1,"proto_name":"hosts","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"SecretName","json":"secretName","tag":2,"proto_name":"secretName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NetworkPolicy","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"networking/v1.NetworkPolicySpec"},"go_type":"v1.NetworkPolicySpec","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NetworkPolicyEgressRule","fields": [
+   {"go":"Ports","json":"ports","tag":1,"proto_name":"ports","type":{"shape":"list","kind":"msg","msg":"networking/v1.NetworkPolicyPort"},"go_type":"[]v1.NetworkPolicyPort","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"To","json":"to","tag":2,"proto_name":"to","type":{"shape":"list","kind":"msg","msg":"networking/v1.NetworkPolicyPeer"},"go_type":"[]v1.NetworkPolicyPeer","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"NetworkPolicyIngressRule","fields": [
+   {"go":"Ports","json":"ports","tag":1,"proto_name":"ports","type":{"shape":"list","kind":"msg","msg":"networking/v1.NetworkPolicyPort"},"go_type":"[]v1.NetworkPolicyPort","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"From","json":"from","tag":2,"proto_name":"from","type":{"shape":"list","kind":"msg","msg":"networking/v1.NetworkPolicyPeer"},"go_type":"[]v1.NetworkPolicyPeer","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"NetworkPolicyList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"networking/v1.NetworkPolicy"},"go_type":"[]v1.NetworkPolicy","nullable":true}
+  ]},
+  {"name":"NetworkPolicyPeer","fields": [
+   {"go":"PodSelector","json":"podSelector","tag":1,"proto_name":"podSelector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector","omit_empty":true,"optional":true},
+   {"go":"NamespaceSelector","json":"namespaceSelector","tag":2,"proto_name":"namespaceSelector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector","omit_empty":true,"optional":true},
+   {"go":"IPBlock","json":"ipBlock","tag":3,"proto_name":"ipBlock","type":{"shape":"ptr","kind":"msg","msg":"networking/v1.IPBlock"},"go_type":"*v1.IPBlock","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NetworkPolicyPort","fields": [
+   {"go":"Protocol","json":"protocol","tag":1,"proto_name":"protocol","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.Protocol","omit_empty":true,"optional":true},
+   {"go":"Port","json":"port","tag":2,"proto_name":"port","type":{"shape":"ptr","kind":"int_or_string"},"go_type":"*intstr.IntOrString","omit_empty":true,"optional":true},
+   {"go":"EndPort","json":"endPort","tag":3,"proto_name":"endPort","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NetworkPolicySpec","fields": [
+   {"go":"PodSelector","json":"podSelector","tag":1,"proto_name":"podSelector","type":{"shape":"value","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"v1.LabelSelector","optional":true},
+   {"go":"Ingress","json":"ingress","tag":2,"proto_name":"ingress","type":{"shape":"list","kind":"msg","msg":"networking/v1.NetworkPolicyIngressRule"},"go_type":"[]v1.NetworkPolicyIngressRule","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Egress","json":"egress","tag":3,"proto_name":"egress","type":{"shape":"list","kind":"msg","msg":"networking/v1.NetworkPolicyEgressRule"},"go_type":"[]v1.NetworkPolicyEgressRule","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"PolicyTypes","json":"policyTypes","tag":4,"proto_name":"policyTypes","type":{"shape":"list","kind":"str"},"go_type":"[]v1.PolicyType","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"ParentReference","fields": [
+   {"go":"Group","json":"group","tag":1,"proto_name":"group","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Resource","json":"resource","tag":2,"proto_name":"resource","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Namespace","json":"namespace","tag":3,"proto_name":"namespace","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Name","json":"name","tag":4,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true}
+  ]},
+  {"name":"ServiceBackendPort","struct_type":"atomic","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Number","json":"number","tag":2,"proto_name":"number","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ServiceCIDR","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"networking/v1.ServiceCIDRSpec"},"go_type":"v1.ServiceCIDRSpec","omit_empty":true,"optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"networking/v1.ServiceCIDRStatus"},"go_type":"v1.ServiceCIDRStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ServiceCIDRList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"networking/v1.ServiceCIDR"},"go_type":"[]v1.ServiceCIDR","nullable":true}
+  ]},
+  {"name":"ServiceCIDRSpec","fields": [
+   {"go":"CIDRs","json":"cidrs","tag":1,"proto_name":"cidrs","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"ServiceCIDRStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"IngressClass","msg":"networking/v1.IngressClass","list_kind":"IngressClassList","list_msg":"networking/v1.IngressClassList","plural":"ingressclasses","singular":"ingressclass","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"Ingress","msg":"networking/v1.Ingress","list_kind":"IngressList","list_msg":"networking/v1.IngressList","plural":"ingresses","singular":"ingress","namespaced":true,"short_names":["ing"],"categories":[],"subresources":["status"]},
+  {"kind":"IPAddress","msg":"networking/v1.IPAddress","list_kind":"IPAddressList","list_msg":"networking/v1.IPAddressList","plural":"ipaddresses","singular":"ipaddress","namespaced":false,"short_names":["ip"],"categories":[],"subresources":[]},
+  {"kind":"NetworkPolicy","msg":"networking/v1.NetworkPolicy","list_kind":"NetworkPolicyList","list_msg":"networking/v1.NetworkPolicyList","plural":"networkpolicies","singular":"networkpolicy","namespaced":true,"short_names":["netpol"],"categories":[],"subresources":[]},
+  {"kind":"ServiceCIDR","msg":"networking/v1.ServiceCIDR","list_kind":"ServiceCIDRList","list_msg":"networking/v1.ServiceCIDRList","plural":"servicecidrs","singular":"servicecidr","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]}
+ ],
+ "defaults": [
+  {"msg":"networking/v1.IngressClassParametersReference","field":"scope","op":"set_if_nil","value":"\"Cluster\"","source":"set_defaults","func":"SetDefaults_IngressClass"},
+  {"msg":"networking/v1.NetworkPolicyPort","field":"protocol","op":"set_if_nil","value":"\"TCP\"","source":"set_defaults","func":"SetDefaults_NetworkPolicyPort"},
+  {"msg":"networking/v1.NetworkPolicySpec","field":"policyTypes","op":"computed","source":"set_defaults","func":"SetDefaults_NetworkPolicy","rule":"networkPolicy.policyTypesFromRules"}
+ ]
+}

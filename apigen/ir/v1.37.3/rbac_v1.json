@@ -1,0 +1,85 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "rbac/v1",
+ "group": "rbac.authorization.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/rbac/v1",
+ "proto_package": "k8s.io.api.rbac.v1",
+ "messages": [
+  {"name":"AggregationRule","fields": [
+   {"go":"ClusterRoleSelectors","json":"clusterRoleSelectors","tag":1,"proto_name":"clusterRoleSelectors","type":{"shape":"list","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"[]v1.LabelSelector","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"ClusterRole","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Rules","json":"rules","tag":2,"proto_name":"rules","type":{"shape":"list","kind":"msg","msg":"rbac/v1.PolicyRule"},"go_type":"[]v1.PolicyRule","nullable":true,"optional":true,"list_type":"atomic"},
+   {"go":"AggregationRule","json":"aggregationRule","tag":3,"proto_name":"aggregationRule","type":{"shape":"ptr","kind":"msg","msg":"rbac/v1.AggregationRule"},"go_type":"*v1.AggregationRule","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ClusterRoleBinding","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Subjects","json":"subjects","tag":2,"proto_name":"subjects","type":{"shape":"list","kind":"msg","msg":"rbac/v1.Subject"},"go_type":"[]v1.Subject","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"RoleRef","json":"roleRef","tag":3,"proto_name":"roleRef","type":{"shape":"value","kind":"msg","msg":"rbac/v1.RoleRef"},"go_type":"v1.RoleRef"}
+  ]},
+  {"name":"ClusterRoleBindingList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"rbac/v1.ClusterRoleBinding"},"go_type":"[]v1.ClusterRoleBinding","nullable":true}
+  ]},
+  {"name":"ClusterRoleList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"rbac/v1.ClusterRole"},"go_type":"[]v1.ClusterRole","nullable":true}
+  ]},
+  {"name":"PolicyRule","fields": [
+   {"go":"Verbs","json":"verbs","tag":1,"proto_name":"verbs","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"atomic"},
+   {"go":"APIGroups","json":"apiGroups","tag":2,"proto_name":"apiGroups","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Resources","json":"resources","tag":3,"proto_name":"resources","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"ResourceNames","json":"resourceNames","tag":4,"proto_name":"resourceNames","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"NonResourceURLs","json":"nonResourceURLs","tag":5,"proto_name":"nonResourceURLs","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"Role","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Rules","json":"rules","tag":2,"proto_name":"rules","type":{"shape":"list","kind":"msg","msg":"rbac/v1.PolicyRule"},"go_type":"[]v1.PolicyRule","nullable":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"RoleBinding","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Subjects","json":"subjects","tag":2,"proto_name":"subjects","type":{"shape":"list","kind":"msg","msg":"rbac/v1.Subject"},"go_type":"[]v1.Subject","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"RoleRef","json":"roleRef","tag":3,"proto_name":"roleRef","type":{"shape":"value","kind":"msg","msg":"rbac/v1.RoleRef"},"go_type":"v1.RoleRef"}
+  ]},
+  {"name":"RoleBindingList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"rbac/v1.RoleBinding"},"go_type":"[]v1.RoleBinding","nullable":true}
+  ]},
+  {"name":"RoleList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"rbac/v1.Role"},"go_type":"[]v1.Role","nullable":true}
+  ]},
+  {"name":"RoleRef","struct_type":"atomic","fields": [
+   {"go":"APIGroup","json":"apiGroup","tag":1,"proto_name":"apiGroup","type":{"shape":"value","kind":"str"},"go_type":"string","optional":true},
+   {"go":"Kind","json":"kind","tag":2,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Name","json":"name","tag":3,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"Subject","struct_type":"atomic","fields": [
+   {"go":"Kind","json":"kind","tag":1,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"APIGroup","json":"apiGroup","tag":2,"proto_name":"apiGroup","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Name","json":"name","tag":3,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Namespace","json":"namespace","tag":4,"proto_name":"namespace","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"ClusterRoleBinding","msg":"rbac/v1.ClusterRoleBinding","list_kind":"ClusterRoleBindingList","list_msg":"rbac/v1.ClusterRoleBindingList","plural":"clusterrolebindings","singular":"clusterrolebinding","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"ClusterRole","msg":"rbac/v1.ClusterRole","list_kind":"ClusterRoleList","list_msg":"rbac/v1.ClusterRoleList","plural":"clusterroles","singular":"clusterrole","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"RoleBinding","msg":"rbac/v1.RoleBinding","list_kind":"RoleBindingList","list_msg":"rbac/v1.RoleBindingList","plural":"rolebindings","singular":"rolebinding","namespaced":true,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"Role","msg":"rbac/v1.Role","list_kind":"RoleList","list_msg":"rbac/v1.RoleList","plural":"roles","singular":"role","namespaced":true,"short_names":[],"categories":[],"subresources":[]}
+ ],
+ "defaults": [
+  {"msg":"rbac/v1.RoleRef","field":"apiGroup","root":"rbac/v1.ClusterRoleBinding","op":"set_if_empty","value":"\"rbac.authorization.k8s.io\"","source":"set_defaults","func":"SetDefaults_ClusterRoleBinding"},
+  {"msg":"rbac/v1.RoleRef","field":"apiGroup","root":"rbac/v1.RoleBinding","op":"set_if_empty","value":"\"rbac.authorization.k8s.io\"","source":"set_defaults","func":"SetDefaults_RoleBinding"},
+  {"msg":"rbac/v1.Subject","field":"apiGroup","op":"computed","source":"set_defaults","func":"SetDefaults_Subject","rule":"rbacSubject.apiGroupFromKind"}
+ ]
+}

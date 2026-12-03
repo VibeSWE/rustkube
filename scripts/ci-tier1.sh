@@ -6,12 +6,13 @@
 #   2. Strict no-markdown guardrail (`cargo --locked xtask doc-lint`)
 #   3. 4-tier DAG, hot-vs-cold bounds & ADR-020 dependency guardrails (`cargo --locked xtask dep-lint`)
 #   4. Hot-path performance guardrails (`cargo --locked xtask perf-lint`)
-#   5. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
-#   6. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   7. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --all-targets -- -D warnings`)
-#   8. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace --exclude rk-etcd-shim`)
-#   9. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
-#  10. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+#   5. Generated API code staleness gate (`cargo --locked xtask apigen --check`, < 2s)
+#   6. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
+#   7. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
+#   8. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --all-targets -- -D warnings`)
+#   9. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace --exclude rk-etcd-shim`)
+#  10. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
+#  11. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -48,6 +49,7 @@ fi
 run_step "doc-lint (strict no-markdown guardrail)" cargo "${doc_lint_args[@]}"
 run_step "dep-lint (4-tier DAG + hot-cold bounds + ADR-020)" cargo --locked xtask dep-lint
 run_step "perf-lint (hot-path performance guardrails)" cargo --locked xtask perf-lint
+run_step "apigen --check (generated API code is fresh)" cargo --locked xtask apigen --check
 
 ledger_args=(--locked xtask ledger-check --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
