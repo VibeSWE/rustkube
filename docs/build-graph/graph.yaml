@@ -716,7 +716,9 @@
   owner: opus-5.5 + astra-6.2 + deepseek-1017
   evidence:
   - commit 0455cab (rk-mount + rk-projected + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
-  - 'gboat privileged unshare: RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private cargo test --locked --workspace 100% green across all 8 crates (70+ mount/projected tests incl. RESOLVE_BENEATH & ELOOP procfs magic-link fail-closed, MS_NOSYMFOLLOW/ro/noexec inheritance, atomic ..data token rotation, fsGroup & 0o600 SA token mode), clippy -D warnings clean, dep-lint 8/8 crates OK'
+  - 'gboat privileged unshare: RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private cargo test --locked --workspace 100% green across all
+    8 crates (70+ mount/projected tests incl. RESOLVE_BENEATH & ELOOP procfs magic-link fail-closed, MS_NOSYMFOLLOW/ro/noexec inheritance, atomic
+    ..data token rotation, fsGroup & 0o600 SA token mode), clippy -D warnings clean, dep-lint 8/8 crates OK'
 - id: rk-cni
   kind: crate
   title: CNI 1.0/1.1 plugin runner with netns management and journal
@@ -802,7 +804,7 @@
   title: SPDY/3.1 and WebSocket v5 channel streaming
   phase: 1
   track: '02'
-  status: in-progress
+  status: done
   depends_on: []
   soft_after: []
   deliverable: Client and server halves of SPDY/3.1 and v5.channel.k8s.io WebSocket multiplexing including resize, status and half-close.
@@ -816,7 +818,10 @@
   - fable
   - neon
   - astra
-  owner: opus-5.5 (wave-1)
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 5c22ea4 (rk-stream + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat rustkube-dev-v2 (Go 1.24.3): RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream 70/70 pass (43 unit + 15 hardening + 10 loopback + 2 bidirectional Go spdystream interop tests), clippy --locked -D warnings clean, fmt clean, dep-lint 9/9 crates OK'
 - id: rk-kubelet-streaming
   kind: crate
   title: Kubelet HTTPS API (logs, exec, attach, port-forward, stats)
