@@ -1,0 +1,187 @@
+//! Kubernetes wire JSON: one table-driven decoder and one encoder for every generated type.
+
+mod canon;
+mod de;
+pub mod scan;
+mod ser;
+
+use std::fmt;
+
+pub use canon::go_float;
+pub use ser::{compact, encode, write_str};
+
+use crate::model::{Message, Object};
+
+/// Malformed JSON or a value of the wrong JSON type (upstream: 400 Bad Request).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonError {
+    /// Byte offset of the problem.
+    pub offset: usize,
+    /// What went wrong.
+    pub what: &'static str,
+}
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "json: {} at offset {}", self.what, self.offset)
+    }
+}
+
+impl std::error::Error for JsonError {}
+
+/// Encoder failure (only reachable from protobuf-sourced data Go would also refuse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// A generated accessor returned `FieldRef::Absent` (descriptor/accessor mismatch).
+    Absent,
+    /// `IntOrString.Type` other than 0/1 (Go: "impossible IntOrString.Type").
+    ImpossibleIntOrString,
+    /// `FieldsV1.Raw` is not valid JSON (Go: "error calling MarshalJSON").
+    InvalidRawJson,
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            EncodeError::Absent => "field accessor out of range",
+            EncodeError::ImpossibleIntOrString => "impossible IntOrString.Type",
+            EncodeError::InvalidRawJson => "FieldsV1 is not valid JSON",
+        })
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+/// Kind of a strict-decoding finding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrictKind {
+    /// Member not in the schema (and not preserved).
+    Unknown,
+    /// Member (or map key) repeated within one object literal.
+    Duplicate,
+}
+
+/// One `fieldValidation` finding, formatted exactly like `sigs.k8s.io/json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrictIssue {
+    /// Unknown or duplicate.
+    pub kind: StrictKind,
+    /// Dotted path with `[i]` list indexes, e.g. `spec.containers[0].foo`.
+    pub path: String,
+}
+
+impl fmt::Display for StrictIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            StrictKind::Unknown => "unknown",
+            StrictKind::Duplicate => "duplicate",
+        };
+        write!(f, "{kind} field \"{}\"", self.path)
+    }
+}
+
+/// `?fieldValidation=` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FieldValidation {
+    /// Drop unknown fields silently, last duplicate wins.
+    Ignore,
+    /// Same decode result; findings returned as warnings (`Warning:` headers).
+    #[default]
+    Warn,
+    /// Any finding rejects the request.
+    Strict,
+}
+
+/// JSON decode failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Malformed JSON / type mismatch.
+    Json(JsonError),
+    /// `fieldValidation=Strict` findings.
+    Strict(Vec<StrictIssue>),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::Json(e) => e.fmt(f),
+            DecodeError::Strict(issues) => {
+                f.write_str("strict decoding error: ")?;
+                for (i, issue) in issues.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    issue.fmt(f)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl From<JsonError> for DecodeError {
+    fn from(e: JsonError) -> Self {
+        DecodeError::Json(e)
+    }
+}
+
+/// Decodes `input` into `msg` (merging into its current contents, like Go).
+/// Returns the findings to surface as warnings (always empty for `Ignore`/`Strict`).
+pub fn decode(
+    input: &[u8],
+    msg: &mut dyn Message,
+    mode: FieldValidation,
+) -> Result<Vec<StrictIssue>, DecodeError> {
+    let mut d = de::Decoder::new(input, mode != FieldValidation::Ignore);
+    d.document(msg)?;
+    match mode {
+        FieldValidation::Ignore => Ok(Vec::new()),
+        FieldValidation::Warn => Ok(d.issues),
+        FieldValidation::Strict if d.issues.is_empty() => Ok(Vec::new()),
+        FieldValidation::Strict => Err(DecodeError::Strict(d.issues)),
+    }
+}
+
+/// [`decode`] for a top-level object.
+pub fn decode_object(
+    input: &[u8],
+    obj: &mut dyn Object,
+    mode: FieldValidation,
+) -> Result<Vec<StrictIssue>, DecodeError> {
+    decode(input, obj.as_message_mut(), mode)
+}
+
+/// [`encode`] for a top-level object.
+pub fn encode_object(obj: &dyn Object, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    encode(obj.as_message(), out)
+}
+
+/// Formats `v` into `buf`, returning the digits (no allocation).
+pub fn itoa_u64(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
+/// Signed [`itoa_u64`].
+pub fn itoa_i64(v: i64, buf: &mut [u8; 20]) -> &[u8] {
+    if v >= 0 {
+        return itoa_u64(v as u64, buf);
+    }
+    let mut tmp = [0u8; 20];
+    let digits = itoa_u64(v.unsigned_abs(), &mut tmp);
+    let n = digits.len();
+    buf[0] = b'-';
+    buf[1..=n].copy_from_slice(digits);
+    &buf[..=n]
+}
+
+pub(crate) use de::push_lossy as de_push_lossy;

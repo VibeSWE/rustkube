@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","metadata":{"name":"e"},"spec":{"containers":[],"securityContext":{},"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[]}}},"dnsConfig":{"options":[{"name":"ndots","value":""}]}},"status":{}}

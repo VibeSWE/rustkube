@@ -15,6 +15,8 @@
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #   Test tooling (dev-only, never linked into shipped binaries):
 #     crates/rk-dst         deterministic simulation + Kubernetes compatibility property harness
+#   Phase-0 spikes (throwaway evidence crates, never linked into shipped binaries):
+#     crates/rk-apigen-spike  generated Pod/ObjectMeta + FieldDesc JSON/k8s\0 protobuf codec
 [workspace]
 resolver = "3"
 members = [
@@ -28,6 +30,7 @@ members = [
     "crates/rk-stream",
     "crates/xtask",
     "crates/rk-cni",
+    "crates/rk-apigen-spike",
 ]
 
 [workspace.package]

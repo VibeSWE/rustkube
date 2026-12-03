@@ -1,0 +1,1 @@
+couldn't get version/kind; json parse error: invalid character 'x' after top-level value

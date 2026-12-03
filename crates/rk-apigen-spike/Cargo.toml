@@ -1,0 +1,22 @@
+[package]
+name = "rk-apigen-spike"
+description = "Phase-0 spike (spike-apigen-wire): generated ObjectMeta/Pod types with relocation-free FieldDesc tables driving one table-driven JSON + k8s\\0 protobuf codec, verified byte-for-byte against upstream Kubernetes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Zero runtime dependencies: the FieldDesc engine is std-only.
+[dependencies]
+
+# Comparison-only (examples/): the prost + serde model the decision memo measures against,
+# and an instrumented global allocator for allocation counts. Never linked into the library.
+[dev-dependencies]
+prost = "0.14.6"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+stats_alloc = "0.1.10"
+
+[lints]
+workspace = true

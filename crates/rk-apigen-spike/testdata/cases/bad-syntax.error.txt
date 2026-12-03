@@ -1,0 +1,1 @@
+couldn't get version/kind; json parse error: invalid character '}' looking for beginning of object key string

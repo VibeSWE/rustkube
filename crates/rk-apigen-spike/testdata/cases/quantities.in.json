@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","spec":{"overhead":{"cpu":"100m","memory":"64Mi","ephemeral-storage":"1Gi","nvidia.com/gpu":"1","x":"0","y":"1500m","z":"5e3","w":"1k"},"containers":[{"name":"c","resources":{"limits":{"cpu":"2","memory":"1Gi"},"requests":{"cpu":"250m","memory":"128974848"}}}]}}

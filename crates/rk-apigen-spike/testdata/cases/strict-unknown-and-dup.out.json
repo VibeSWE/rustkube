@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","metadata":{"name":"b","labels":{"x":"2","y":"3"},"ownerReferences":[{"apiVersion":"v1","kind":"Node","name":"n","uid":"u"}]},"spec":{"volumes":[{"name":"v2","emptyDir":{}}],"containers":[{"name":"c","image":"i","ports":[{"containerPort":80}],"resources":{}}],"nodeSelector":{"a":"c"}},"status":{"phase":"Running"}}
