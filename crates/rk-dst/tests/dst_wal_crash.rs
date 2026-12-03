@@ -60,7 +60,7 @@ fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
         .rate(Fault::FsyncStall { ticks: 12 }, 1, 4)
         .rate(Fault::FsyncStall { ticks: 40 }, 1, 20)
         .rate(Fault::TornWrite, 1, 2);
-    let dev = SimWalDevice::new(WalConfig { segment_size: 512, segments: 64 }, ctx.fork_rng(1), ctx.trace.clone(), faults);
+    let dev = SimWalDevice::new(WalConfig { segment_size: 512, segments: 64, block_align: 0 }, ctx.fork_rng(1), ctx.trace.clone(), faults);
     let model = Model { appended: RefCell::new(BTreeMap::new()), acked: RefCell::new(BTreeSet::new()), in_flight_syncs: Cell::new(0) };
     let cycles = 2 + ctx.rng.gen_index(3);
     for cycle in 0..cycles {
@@ -128,4 +128,48 @@ fn dst_wal_crash() {
         ])
         .expect_always(&["every acknowledged write survives power loss", "no torn, corrupted or resurrected frame is accepted"])
         .run(scenario);
+}
+
+#[test]
+fn dst_wal_block_aligned_and_streaming_recovery() {
+    let scenario_aligned = |ctx: &mut DstCtx| -> Result<(), String> {
+        let faults = FaultPlan::none()
+            .rate(Fault::FsyncStall { ticks: 8 }, 1, 4)
+            .rate(Fault::TornWrite, 1, 2);
+        let dev = SimWalDevice::new(WalConfig { segment_size: 2048, segments: 16, block_align: 256 }, ctx.fork_rng(1), ctx.trace.clone(), faults);
+        let model = Model { appended: RefCell::new(BTreeMap::new()), acked: RefCell::new(BTreeSet::new()), in_flight_syncs: Cell::new(0) };
+        for cycle in 0..3 {
+            model.in_flight_syncs.set(0);
+            let mut sched = ctx.scheduler();
+            for wid in 0..2 {
+                sched.spawn(format!("a{cycle}w{wid}"), writer(dev.clone(), ctx.fork_rng(200 + wid as u64), 4, &model));
+            }
+            sched.run_for(ctx.rng.gen_range(2..24));
+            let prev_epoch = dev.epoch();
+            dev.crash();
+            let mut streamed = Vec::new();
+            let rec = dev.recover_streaming(|seq, payload| streamed.push((seq, payload.to_vec())));
+            dst_always!(rec.next_epoch > prev_epoch, "recovery monotonically advances WAL epoch");
+            let appended = model.appended.borrow();
+            for (i, (seq, payload)) in streamed.iter().enumerate() {
+                dst_always!(*seq == i as u64 + 1, "block-aligned recovered log is contiguous");
+                dst_always!(appended.get(seq) == Some(payload), "block-aligned recovered payload matches");
+            }
+            let recovered = streamed.len() as u64;
+            for seq in model.acked.borrow().iter() {
+                dst_always!(*seq <= recovered, "every acknowledged write survives aligned power loss");
+            }
+            drop(appended);
+            model.appended.borrow_mut().retain(|s, _| *s <= recovered);
+        }
+        Ok(())
+    };
+    Sweep::new("dst_wal_block_aligned")
+        .expect_always(&[
+            "recovery monotonically advances WAL epoch",
+            "block-aligned recovered log is contiguous",
+            "block-aligned recovered payload matches",
+            "every acknowledged write survives aligned power loss",
+        ])
+        .run(scenario_aligned);
 }

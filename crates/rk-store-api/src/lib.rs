@@ -70,17 +70,43 @@ impl Revision {
     }
 
     /// Encode as exactly 13 ASCII digits (the on-wire `resourceVersion`).
+    ///
+    /// Uses a 200-byte two-digit lookup table (6 divisions instead of 13).
     pub fn to_fixed_ascii(self) -> Result<[u8; REVISION_DIGITS], RevisionError> {
+        const TWO_DIGITS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
         if !self.is_fixed_width() {
             return Err(RevisionError::OutOfRange(self.0));
         }
         let mut out = [b'0'; REVISION_DIGITS];
         let mut v = self.0;
-        for slot in out.iter_mut().rev() {
-            *slot = b'0' + (v % 10) as u8;
-            v /= 10;
+        let mut pos = REVISION_DIGITS;
+        while pos >= 2 {
+            let rem = (v % 100) as usize * 2;
+            v /= 100;
+            pos -= 2;
+            out[pos] = TWO_DIGITS[rem];
+            out[pos + 1] = TWO_DIGITS[rem + 1];
         }
+        out[0] = b'0' + v as u8;
         Ok(out)
+    }
+
+    /// Stamp this 13-digit ASCII `resourceVersion` in place at `offset..offset + 13`
+    /// inside an already-encoded canonical Protobuf/JSON buffer (ADR-013).
+    pub fn patch_fixed_ascii(self, buf: &mut [u8], offset: usize) -> Result<(), RevisionError> {
+        let end = offset.checked_add(REVISION_DIGITS).ok_or(RevisionError::BadWidth(0))?;
+        if end > buf.len() {
+            return Err(RevisionError::BadWidth(buf.len().saturating_sub(offset)));
+        }
+        let digits = self.to_fixed_ascii()?;
+        buf[offset..end].copy_from_slice(&digits);
+        Ok(())
     }
 
     /// Parse a 13-digit ASCII `resourceVersion`.
@@ -144,6 +170,24 @@ pub enum ExpectRev {
     Exact(Revision),
 }
 
+/// Controls which optional values [`TxnOutcome::Committed`] materializes.
+///
+/// Skipping `prev` on normal `PUT`/`Create` avoids decompressing or reading a
+/// cold-tier previous value when the caller does not inspect `prev_kv` (ADR-021).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TxnReturnFlags {
+    /// Materialize `prev` in `TxnOutcome::Committed`.
+    pub return_prev: bool,
+    /// Materialize `current` in `TxnOutcome::Committed`.
+    pub return_current: bool,
+}
+
+impl Default for TxnReturnFlags {
+    fn default() -> Self {
+        TxnReturnFlags { return_prev: true, return_current: true }
+    }
+}
+
 /// The mutation applied when the precondition holds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WriteOp {
@@ -153,6 +197,9 @@ pub enum WriteOp {
         value: Bytes,
         /// Optional TTL (Events); expiry is leader-proposed, never local wall clock.
         ttl_secs: Option<u32>,
+        /// Optional byte offset of the 13-digit fixed-width `resourceVersion` slot
+        /// inside `value` for zero-parse in-place leader stamping (ADR-013).
+        rv_offset: Option<u32>,
     },
     /// Delete the key.
     Delete,
@@ -167,6 +214,8 @@ pub struct TxnRequest {
     pub expect: ExpectRev,
     /// Mutation.
     pub op: WriteOp,
+    /// Which values (`prev`/`current`) the caller needs materialized on commit.
+    pub return_flags: TxnReturnFlags,
 }
 
 impl TxnRequest {
@@ -175,7 +224,8 @@ impl TxnRequest {
         TxnRequest {
             key: key.into(),
             expect: ExpectRev::Absent,
-            op: WriteOp::Put { value: value.into(), ttl_secs: None },
+            op: WriteOp::Put { value: value.into(), ttl_secs: None, rv_offset: None },
+            return_flags: TxnReturnFlags::default(),
         }
     }
 
@@ -184,7 +234,8 @@ impl TxnRequest {
         TxnRequest {
             key: key.into(),
             expect: ExpectRev::Exact(expect),
-            op: WriteOp::Put { value: value.into(), ttl_secs: None },
+            op: WriteOp::Put { value: value.into(), ttl_secs: None, rv_offset: None },
+            return_flags: TxnReturnFlags::default(),
         }
     }
 
@@ -193,7 +244,8 @@ impl TxnRequest {
         TxnRequest {
             key: key.into(),
             expect: ExpectRev::Any,
-            op: WriteOp::Put { value: value.into(), ttl_secs: None },
+            op: WriteOp::Put { value: value.into(), ttl_secs: None, rv_offset: None },
+            return_flags: TxnReturnFlags::default(),
         }
     }
 
@@ -203,7 +255,22 @@ impl TxnRequest {
             key: key.into(),
             expect: expect.map_or(ExpectRev::Any, ExpectRev::Exact),
             op: WriteOp::Delete,
+            return_flags: TxnReturnFlags::default(),
         }
+    }
+
+    /// Attach the byte offset of the 13-digit `resourceVersion` slot inside `Put::value`.
+    pub fn with_rv_offset(mut self, offset: u32) -> Self {
+        if let WriteOp::Put { rv_offset, .. } = &mut self.op {
+            *rv_offset = Some(offset);
+        }
+        self
+    }
+
+    /// Configure whether `prev`/`current` must be materialized in `TxnOutcome::Committed`.
+    pub fn with_return_flags(mut self, flags: TxnReturnFlags) -> Self {
+        self.return_flags = flags;
+        self
     }
 }
 
@@ -419,6 +486,24 @@ pub trait WatchCursor: Send {
             Poll::Ready(r) => r.map(Some),
             Poll::Pending => Ok(None),
         }
+    }
+
+    /// Non-blocking batch pull: drains up to `max_events` ready events into `out`
+    /// without blocking, amortizing cursor/lock overhead across bursts.
+    fn try_next_batch(&mut self, out: &mut Vec<WatchEvent>, max_events: usize) -> Result<usize, StoreError> {
+        let mut count = 0;
+        let mut cx = Context::from_waker(Waker::noop());
+        while count < max_events {
+            match self.poll_event(&mut cx) {
+                Poll::Ready(Ok(ev)) => {
+                    out.push(ev);
+                    count += 1;
+                }
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Pending => break,
+            }
+        }
+        Ok(count)
     }
 
     /// Future resolving to the next event.

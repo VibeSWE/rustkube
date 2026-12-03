@@ -190,10 +190,19 @@ impl SimKvStore {
         g.rev += 1;
         let rev = Revision(g.rev);
         let (current, ev) = match &req.op {
-            WriteOp::Put { value, .. } => {
+            WriteOp::Put { value, rv_offset, .. } => {
+                let stored_val = match rv_offset {
+                    Some(off) => {
+                        let mut buf = value.to_vec();
+                        rev.patch_fixed_ascii(&mut buf, *off as usize)
+                            .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+                        Bytes::from(buf)
+                    }
+                    None => value.clone(),
+                };
                 let entry = KvEntry {
                     key: req.key.clone(),
-                    value: value.clone(),
+                    value: stored_val,
                     create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
                     mod_rev: rev,
                     version: prev.as_ref().map_or(1, |p| p.version + 1),
@@ -216,7 +225,11 @@ impl SimKvStore {
             req.expect,
             rev
         ));
-        Ok(TxnOutcome::Committed { rev, prev, current })
+        Ok(TxnOutcome::Committed {
+            rev,
+            prev: if req.return_flags.return_prev { prev } else { None },
+            current: if req.return_flags.return_current { current } else { None },
+        })
     }
 }
 

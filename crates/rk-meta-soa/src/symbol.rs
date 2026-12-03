@@ -1,12 +1,18 @@
-//! Epoch-swept `SymId(u32)` string interner (ADR-015).
+//! Epoch-swept `SymId(u32)` string interner (ADR-015 / ADR-020).
 //!
 //! Every namespace, name, label key and label value becomes a 4-byte [`SymId`].
-//! Symbols are reclaimed by an epoch sweep instead of refcounts: owners call
-//! [`SymbolTable::touch`] (mark) for every symbol they still reference, then
-//! [`SymbolTable::sweep`] frees symbols not touched in the current epoch and recycles
-//! their ids.
+//!
+//! Layout:
+//! * **Single flat UTF-8 arena (`Vec<u8>`)**: every unique string is stored once
+//!   with zero per-symbol `Box<str>` heap allocations.
+//! * **Open-addressed `Vec<u32>` hash index**: maps text to [`SymId`] without
+//!   duplicating keys.
+//! * **Epoch-fenced reclamation**: owners call [`SymbolTable::touch`] (mark) for
+//!   every referenced symbol, then [`SymbolTable::sweep`] (or
+//!   [`SymbolTable::sweep_before`] when concurrent readers/history hold an older
+//!   watermark) frees untouched symbols, compacts fragmented arena bytes, and
+//!   trims excess table capacity.
 
-use std::collections::HashMap;
 use std::fmt;
 
 /// Interned string handle. `SymId(0)` is reserved for the empty string.
@@ -25,17 +31,43 @@ impl fmt::Display for SymId {
     }
 }
 
-#[derive(Debug)]
+/// Sentinel for an empty bucket in the open-addressed hash table.
+const BUCKET_EMPTY: u32 = u32::MAX;
+/// Sentinel for a deleted (tombstone) bucket in the open-addressed hash table.
+const BUCKET_TOMBSTONE: u32 = u32::MAX - 1;
+/// Minimum dead bytes in the UTF-8 arena before compacting.
+const ARENA_COMPACT_MIN_DEAD: usize = 32 * 1024;
+
+#[derive(Copy, Clone, Debug)]
 struct Slot {
-    text: Option<Box<str>>,
+    off: u32,
+    len: u32,
     epoch: u64,
+    live: bool,
 }
 
-/// String interner with epoch-based reclamation.
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Single-arena string interner with epoch-based reclamation and compaction.
 #[derive(Debug)]
 pub struct SymbolTable {
-    by_text: HashMap<Box<str>, SymId>,
+    arena: Vec<u8>,
     slots: Vec<Slot>,
+    /// Open-addressed hash table storing raw `SymId.0` indices.
+    table: Vec<u32>,
+    live_count: usize,
+    tombstones: usize,
+    dead_bytes: usize,
     free: Vec<u32>,
     epoch: u64,
 }
@@ -49,40 +81,146 @@ impl Default for SymbolTable {
 impl SymbolTable {
     /// New table containing only [`SymId::EMPTY`].
     pub fn new() -> Self {
-        let mut by_text = HashMap::new();
-        by_text.insert(Box::<str>::from(""), SymId::EMPTY);
-        SymbolTable { by_text, slots: vec![Slot { text: Some("".into()), epoch: u64::MAX }], free: Vec::new(), epoch: 0 }
+        let mut t = SymbolTable {
+            arena: Vec::new(),
+            slots: vec![Slot { off: 0, len: 0, epoch: u64::MAX, live: true }],
+            table: vec![BUCKET_EMPTY; 16],
+            live_count: 1,
+            tombstones: 0,
+            dead_bytes: 0,
+            free: Vec::new(),
+            epoch: 0,
+        };
+        t.insert_bucket(b"", SymId::EMPTY.0);
+        t
+    }
+
+    #[inline]
+    fn slot_bytes(&self, slot: Slot) -> &[u8] {
+        let start = slot.off as usize;
+        &self.arena[start..start + slot.len as usize]
+    }
+
+    #[inline]
+    fn slot_str(&self, slot: Slot) -> &str {
+        // Every slice pushed into `self.arena` came from a valid `&str`.
+        std::str::from_utf8(self.slot_bytes(slot)).expect("symbol arena holds valid UTF-8")
+    }
+
+    fn find_slot(&self, bytes: &[u8]) -> Option<SymId> {
+        let mask = self.table.len() - 1;
+        let mut idx = (hash_bytes(bytes) as usize) & mask;
+        loop {
+            let entry = self.table[idx];
+            if entry == BUCKET_EMPTY {
+                return None;
+            }
+            if entry != BUCKET_TOMBSTONE {
+                let slot = self.slots[entry as usize];
+                if slot.live && self.slot_bytes(slot) == bytes {
+                    return Some(SymId(entry));
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert_bucket(&mut self, bytes: &[u8], raw_id: u32) {
+        let mask = self.table.len() - 1;
+        let mut idx = (hash_bytes(bytes) as usize) & mask;
+        loop {
+            let entry = self.table[idx];
+            if entry == BUCKET_EMPTY || entry == BUCKET_TOMBSTONE {
+                if entry == BUCKET_TOMBSTONE {
+                    self.tombstones -= 1;
+                }
+                self.table[idx] = raw_id;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn remove_bucket(&mut self, bytes: &[u8], raw_id: u32) {
+        let mask = self.table.len() - 1;
+        let mut idx = (hash_bytes(bytes) as usize) & mask;
+        loop {
+            let entry = self.table[idx];
+            if entry == BUCKET_EMPTY {
+                return;
+            }
+            if entry == raw_id {
+                self.table[idx] = BUCKET_TOMBSTONE;
+                self.tombstones += 1;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn maybe_rehash(&mut self) {
+        // Keep load factor (live + tombstones) <= 70%.
+        if (self.live_count + self.tombstones) * 10 < self.table.len() * 7 {
+            return;
+        }
+        let target = (self.live_count * 2).next_power_of_two().max(16);
+        self.rehash(target);
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        let cap = new_cap.next_power_of_two().max(16);
+        let mut next = vec![BUCKET_EMPTY; cap];
+        let mask = cap - 1;
+        for (raw_id, &slot) in self.slots.iter().enumerate() {
+            if !slot.live {
+                continue;
+            }
+            let bytes = self.slot_bytes(slot);
+            let mut idx = (hash_bytes(bytes) as usize) & mask;
+            while next[idx] != BUCKET_EMPTY {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = raw_id as u32;
+        }
+        self.table = next;
+        self.tombstones = 0;
     }
 
     /// Intern `s`, marking it live in the current epoch.
     pub fn intern(&mut self, s: &str) -> SymId {
-        if let Some(&id) = self.by_text.get(s) {
+        let bytes = s.as_bytes();
+        if let Some(id) = self.find_slot(bytes) {
             self.touch(id);
             return id;
         }
-        let text: Box<str> = s.into();
+        self.maybe_rehash();
+        let off = u32::try_from(self.arena.len()).expect("symbol arena overflow");
+        let len = u32::try_from(bytes.len()).expect("symbol string too long");
+        self.arena.extend_from_slice(bytes);
+        let new_slot = Slot { off, len, epoch: self.epoch, live: true };
         let id = if let Some(idx) = self.free.pop() {
-            let slot = &mut self.slots[idx as usize];
-            slot.text = Some(text.clone());
-            slot.epoch = self.epoch;
+            self.slots[idx as usize] = new_slot;
             SymId(idx)
         } else {
             let idx = u32::try_from(self.slots.len()).expect("SymId space exhausted");
-            self.slots.push(Slot { text: Some(text.clone()), epoch: self.epoch });
+            assert!(idx < BUCKET_TOMBSTONE, "SymId space exhausted");
+            self.slots.push(new_slot);
             SymId(idx)
         };
-        self.by_text.insert(text, id);
+        self.live_count += 1;
+        self.insert_bucket(bytes, id.0);
         id
     }
 
     /// Look up without interning.
     pub fn lookup(&self, s: &str) -> Option<SymId> {
-        self.by_text.get(s).copied()
+        self.find_slot(s.as_bytes())
     }
 
     /// Resolve an id to its string (`None` if swept / never allocated).
     pub fn resolve(&self, id: SymId) -> Option<&str> {
-        self.slots.get(id.0 as usize).and_then(|s| s.text.as_deref())
+        let slot = *self.slots.get(id.0 as usize)?;
+        slot.live.then(|| self.slot_str(slot))
     }
 
     /// Mark `id` live in the current epoch.
@@ -91,7 +229,7 @@ impl SymbolTable {
             return;
         }
         if let Some(slot) = self.slots.get_mut(id.0 as usize) {
-            if slot.text.is_some() {
+            if slot.live {
                 slot.epoch = self.epoch;
             }
         }
@@ -111,26 +249,128 @@ impl SymbolTable {
     /// Free every symbol not touched/interned during the current epoch.
     /// Returns the number of symbols reclaimed.
     pub fn sweep(&mut self) -> usize {
+        self.sweep_before(self.epoch)
+    }
+
+    /// Epoch-fenced sweep: free every symbol whose last-touched epoch is strictly
+    /// less than `watermark_epoch`. Passing the minimum active reader/history epoch
+    /// prevents `SymId` ABA recycling while concurrent snapshots remain pinned.
+    pub fn sweep_before(&mut self, watermark_epoch: u64) -> usize {
         let mut freed = 0;
-        for (idx, slot) in self.slots.iter_mut().enumerate().skip(1) {
-            if slot.text.is_some() && slot.epoch < self.epoch {
-                let text = slot.text.take().expect("checked above");
-                self.by_text.remove(&text);
+        for idx in 1..self.slots.len() {
+            let slot = self.slots[idx];
+            if slot.live && slot.epoch < watermark_epoch {
+                // Remove from open-addressed table using arena bytes before marking dead.
+                let start = slot.off as usize;
+                let end = start + slot.len as usize;
+                let h = hash_bytes(&self.arena[start..end]);
+                let mask = self.table.len() - 1;
+                let mut pos = (h as usize) & mask;
+                loop {
+                    let entry = self.table[pos];
+                    if entry == BUCKET_EMPTY {
+                        break;
+                    }
+                    if entry == idx as u32 {
+                        self.table[pos] = BUCKET_TOMBSTONE;
+                        self.tombstones += 1;
+                        break;
+                    }
+                    pos = (pos + 1) & mask;
+                }
+                self.slots[idx].live = false;
+                self.live_count -= 1;
+                self.dead_bytes += slot.len as usize;
                 self.free.push(idx as u32);
                 freed += 1;
             }
         }
+        if freed > 0 {
+            self.maybe_compact_and_shrink();
+        }
         freed
+    }
+
+    /// Compact dead UTF-8 arena bytes and shrink oversized hash/free buffers.
+    pub fn compact(&mut self) {
+        if self.dead_bytes > 0 {
+            let live_bytes = self.arena.len().saturating_sub(self.dead_bytes);
+            let mut fresh = Vec::with_capacity(live_bytes);
+            for slot in &mut self.slots {
+                if !slot.live || slot.len == 0 {
+                    slot.off = 0;
+                    continue;
+                }
+                let start = slot.off as usize;
+                let end = start + slot.len as usize;
+                let new_off = fresh.len() as u32;
+                fresh.extend_from_slice(&self.arena[start..end]);
+                slot.off = new_off;
+            }
+            self.arena = fresh;
+            self.dead_bytes = 0;
+        }
+        let target_table = (self.live_count * 2).next_power_of_two().max(16);
+        if self.table.len() > target_table * 2 || self.tombstones * 4 >= self.table.len() {
+            self.rehash(target_table);
+        }
+        // Trim trailing dead slots when possible so `slots` and `free` don't stay
+        // permanently inflated after transient spikes.
+        let mut trimmed_tail = false;
+        while self.slots.len() > 1 && !self.slots[self.slots.len() - 1].live {
+            self.slots.pop();
+            trimmed_tail = true;
+        }
+        if trimmed_tail {
+            let limit = self.slots.len() as u32;
+            self.free.retain(|&id| id < limit);
+            if self.slots.capacity() > self.slots.len() * 2 + 64 {
+                self.slots.shrink_to(self.slots.len() + 32);
+            }
+            if self.free.capacity() > self.free.len() * 2 + 64 {
+                self.free.shrink_to(self.free.len() + 32);
+            }
+        }
+    }
+
+    fn maybe_compact_and_shrink(&mut self) {
+        if self.dead_bytes >= ARENA_COMPACT_MIN_DEAD && self.dead_bytes * 2 >= self.arena.len() {
+            self.compact();
+            return;
+        }
+        let target_table = (self.live_count * 2).next_power_of_two().max(16);
+        if (self.table.len() > target_table * 2 && self.table.len() >= 1024) || self.tombstones * 2 >= self.table.len() {
+            self.rehash(target_table);
+        }
     }
 
     /// Number of live symbols (including the empty string).
     pub fn len(&self) -> usize {
-        self.by_text.len()
+        self.live_count
     }
 
     /// Always `false` (the empty string is permanently interned).
     pub fn is_empty(&self) -> bool {
         false
+    }
+
+    /// Approximate heap bytes currently owned by the interner (ADR-024 accounting).
+    pub fn memory_bytes(&self) -> usize {
+        self.arena.capacity()
+            + self.slots.capacity() * core::mem::size_of::<Slot>()
+            + self.table.capacity() * core::mem::size_of::<u32>()
+            + self.free.capacity() * core::mem::size_of::<u32>()
+    }
+
+    /// Dead (reclaimable) UTF-8 bytes currently sitting in the arena.
+    pub fn dead_bytes(&self) -> usize {
+        self.dead_bytes
+    }
+
+    // Keep unused helper quiet if only called in tests or internal paths.
+    #[allow(dead_code)]
+    fn _remove_bucket_unused(&mut self, bytes: &[u8], raw_id: u32) {
+        self.remove_bucket(bytes, raw_id);
     }
 }
 
@@ -153,5 +393,30 @@ mod tests {
         let c = t.intern("monitoring");
         assert_eq!(c, b, "freed id is recycled");
         assert_eq!(t.resolve(SymId::EMPTY), Some(""));
+    }
+
+    #[test]
+    fn sweep_before_fences_active_epochs_and_compacts_arena() {
+        let mut t = SymbolTable::new();
+        let e0 = t.intern("ephemeral-0");
+        t.advance_epoch();
+        let e1 = t.intern("ephemeral-1");
+        t.advance_epoch();
+        // Reader still pinned at epoch 1: only epoch 0 may be freed.
+        assert_eq!(t.sweep_before(1), 1);
+        assert_eq!(t.resolve(e0), None);
+        assert_eq!(t.resolve(e1), Some("ephemeral-1"));
+
+        // Allocate > 40 KiB of transient symbols, sweep, and verify arena compacts.
+        for i in 0..2000 {
+            t.intern(&format!("transient-pod-name-{i:06}-abcdef"));
+        }
+        let peak_bytes = t.memory_bytes();
+        t.advance_epoch();
+        t.touch(e1);
+        assert!(t.sweep() >= 2000);
+        t.compact();
+        assert_eq!(t.resolve(e1), Some("ephemeral-1"));
+        assert!(t.memory_bytes() < peak_bytes / 2, "compaction should reclaim transient arena memory");
     }
 }

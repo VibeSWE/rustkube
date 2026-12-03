@@ -74,12 +74,43 @@ impl fmt::Display for SelectorParseError {
 
 impl std::error::Error for SelectorParseError {}
 
-fn valid_token(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+fn is_alnum(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+fn valid_label_segment(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    is_alnum(bytes[0])
+        && is_alnum(bytes[bytes.len() - 1])
+        && bytes.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_dns_subdomain(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    s.split('.').all(|part| {
+        let bytes = part.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            && (bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit())
+            && bytes.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn valid_key(s: &str) -> bool {
+    match s.split_once('/') {
+        Some((prefix, name)) => !name.contains('/') && valid_dns_subdomain(prefix) && valid_label_segment(name),
+        None => valid_label_segment(s),
+    }
 }
 
 fn valid_value(s: &str) -> bool {
-    s.is_empty() || valid_token(s)
+    s.is_empty() || valid_label_segment(s)
 }
 
 impl LabelSelector {
@@ -139,7 +170,7 @@ impl LabelSelector {
                 Some("notin") => Op::NotIn,
                 _ => return Err(err()),
             };
-            if head.next().is_some() || !valid_token(key) {
+            if head.next().is_some() || !valid_key(key) {
                 return Err(err());
             }
             let values: Vec<&str> = s[open + 1..close].split(',').map(str::trim).collect();
@@ -151,7 +182,7 @@ impl LabelSelector {
         }
         if let Some(rest) = s.strip_prefix('!') {
             let key = rest.trim();
-            return if valid_token(key) { Ok(Requirement::new(key, Op::DoesNotExist, Vec::<String>::new())) } else { Err(err()) };
+            return if valid_key(key) { Ok(Requirement::new(key, Op::DoesNotExist, Vec::<String>::new())) } else { Err(err()) };
         }
         let (key, op, value) = if let Some((k, v)) = s.split_once("!=") {
             (k, Op::NotEq, v)
@@ -160,10 +191,10 @@ impl LabelSelector {
         } else if let Some((k, v)) = s.split_once('=') {
             (k, Op::Eq, v)
         } else {
-            return if valid_token(s) { Ok(Requirement::new(s, Op::Exists, Vec::<String>::new())) } else { Err(err()) };
+            return if valid_key(s) { Ok(Requirement::new(s, Op::Exists, Vec::<String>::new())) } else { Err(err()) };
         };
         let (key, value) = (key.trim(), value.trim());
-        if !valid_token(key) || !valid_value(value) {
+        if !valid_key(key) || !valid_value(value) {
             return Err(err());
         }
         Ok(Requirement::new(key, op, [value]))
@@ -194,7 +225,9 @@ impl LabelSelector {
         let mut mask = 0;
         for r in &self.requirements {
             match r.op {
-                Op::Eq | Op::In if r.values.len() == 1 => mask |= bloom_pair_bits(&r.key, &r.values[0]),
+                Op::Eq | Op::In if r.values.len() == 1 => {
+                    mask |= bloom_key_bit(&r.key) | bloom_pair_bits(&r.key, &r.values[0]);
+                }
                 Op::Eq | Op::In | Op::Exists => mask |= bloom_key_bit(&r.key),
                 _ => {}
             }
@@ -251,11 +284,12 @@ pub fn bloom_key_bit(key: &str) -> u64 {
     1u64 << (fnv1a(&[b"k", key.as_bytes()]) & 63)
 }
 
-/// Bloom bits (k = 2) recording `key=value`.
+/// Bloom bits (k = 2, split across low/high 32-bit halves to guarantee 2 distinct bits)
+/// recording `key=value`.
 #[inline]
 pub fn bloom_pair_bits(key: &str, value: &str) -> u64 {
     let h = fnv1a(&[b"p", key.as_bytes(), value.as_bytes()]);
-    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
+    (1u64 << (h & 31)) | (1u64 << (32 + ((h >> 5) & 31)))
 }
 
 /// Full Bloom word for a label set: key bits plus pair bits for every label.

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# RustKube release build driver (ADR-020, transferred from Parseable PR A).
+# Supports portable and CPU-tuned builds (x86-64-v3 / neoverse-n1) plus
+# mutually exclusive PGO generate/use passes with lld call-graph sorting & RELR.
+set -euo pipefail
+
+target=${CARGO_BUILD_TARGET:-$(rustc --print host-tuple)}
+cpu=${RUSTKUBE_TARGET_CPU:-portable}
+case "$target/$cpu" in
+    x86_64-unknown-linux-gnu/portable|x86_64-unknown-linux-musl/portable)
+        cpu=x86-64; cflag=-march=x86-64 ;;
+    x86_64-unknown-linux-gnu/x86-64-v3|x86_64-unknown-linux-musl/x86-64-v3)
+        cflag=-march=x86-64-v3 ;;
+    aarch64-unknown-linux-gnu/portable|aarch64-unknown-linux-musl/portable)
+        cpu=generic; cflag=-march=armv8-a ;;
+    aarch64-unknown-linux-gnu/neoverse-n1|aarch64-unknown-linux-musl/neoverse-n1)
+        cflag=-mcpu=neoverse-n1 ;;
+    aarch64-apple-darwin/portable)
+        cpu=apple-m1; cflag=-mcpu=apple-m1 ;;
+    *)
+        echo "Unsupported RustKube target/CPU: $target/$cpu" >&2
+        exit 1 ;;
+esac
+
+pgo_generate=${RUSTKUBE_PGO_GENERATE:-}
+pgo_use=${RUSTKUBE_PGO_USE:-}
+if [[ -n "$pgo_generate" && -n "$pgo_use" ]]; then
+    echo "RUSTKUBE_PGO_GENERATE and RUSTKUBE_PGO_USE are mutually exclusive" >&2
+    exit 1
+fi
+if [[ -n "$pgo_use" && ! -s "$pgo_use" ]]; then
+    echo "RUSTKUBE_PGO_USE must point to an existing non-empty .profdata file: $pgo_use" >&2
+    exit 1
+fi
+
+append_rustflag() {
+    if [[ -n ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+        CARGO_ENCODED_RUSTFLAGS+=${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}
+        export CARGO_ENCODED_RUSTFLAGS+="$1"
+    else
+        export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$1"
+    fi
+}
+
+if [[ -n "$cflag" ]]; then
+    append_rustflag "-Ctarget-cpu=$cpu"
+    for flags in CFLAGS CXXFLAGS; do
+        key="${flags}_${target//-/_}"
+        export "$key=${!key:+${!key} }$cflag"
+    done
+fi
+
+# Linux ELF linker hygiene: section GC, safe ICF, RELR compact relative relocs,
+# and hot/cold .text prefix preservation for minimal RssFile page working sets.
+if [[ "$target" == *-linux-* ]]; then
+    append_rustflag "-Clink-arg=-Wl,--gc-sections"
+    if [[ "${RUSTKUBE_USE_LLD:-1}" == "1" ]] && command -v ld.lld >/dev/null 2>&1; then
+        append_rustflag "-Clink-arg=-fuse-ld=lld"
+        append_rustflag "-Clink-arg=-Wl,--icf=safe"
+        append_rustflag "-Clink-arg=-Wl,-z,pack-relative-relocs"
+        append_rustflag "-Clink-arg=-Wl,-z,keep-text-section-prefix"
+    fi
+fi
+
+profile=${RELEASE_PROFILE:-release}
+if [[ -n "$pgo_generate" ]]; then
+    mkdir -p "$pgo_generate"
+    profile=${RELEASE_PROFILE:-release-pgo}
+    append_rustflag "-Cprofile-generate=$pgo_generate"
+elif [[ -n "$pgo_use" ]]; then
+    profile=${RELEASE_PROFILE:-release-pgo}
+    append_rustflag "-Cprofile-use=$pgo_use"
+    append_rustflag "-Cllvm-args=-pgo-warn-missing-function"
+    if [[ "$target" == *-linux-* && "${RUSTKUBE_USE_LLD:-1}" == "1" ]] && command -v ld.lld >/dev/null 2>&1; then
+        append_rustflag "-Clink-arg=-Wl,--call-graph-profile-sort=cdsort"
+    fi
+fi
+
+exec cargo build --locked --workspace --target "$target" --profile "$profile" "$@"

@@ -171,4 +171,74 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn lexical_list_matches_utf8_order_across_sweeps(ops in prop::collection::vec(table_op(), 1..60)) {
+        let mut syms = SymbolTable::new();
+        let mut table = HotMetaTable::new();
+        let mut model: BTreeSet<(String, String)> = BTreeSet::new();
+        for (step, op) in ops.iter().enumerate() {
+            match op {
+                TableOp::Upsert { gvk, ns, name, labels, rev } => {
+                    let name_s = format!("obj-{name:02}");
+                    let pairs: Vec<(&str, &str)> = labels.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    table.upsert(&mut syms, &ObjectMeta { gvk: *gvk, namespace: NAMESPACES[*ns], name: &name_s, labels: &pairs, mod_rev: *rev, ..Default::default() });
+                    if *gvk == 1 {
+                        model.insert((NAMESPACES[*ns].to_owned(), name_s));
+                    }
+                }
+                TableOp::Remove { gvk, ns, name } => {
+                    let name_s = format!("obj-{name:02}");
+                    table.remove(&syms, *gvk, NAMESPACES[*ns], &name_s);
+                    if *gvk == 1 {
+                        model.remove(&(NAMESPACES[*ns].to_owned(), name_s));
+                    }
+                }
+            }
+            if step % 15 == 0 {
+                syms.advance_epoch();
+                table.mark_symbols(&mut syms);
+                syms.sweep();
+            }
+        }
+        let got_indices = table.list_lexical(&syms, 1, None, None, 0);
+        let got: Vec<(String, String)> = got_indices
+            .iter()
+            .map(|&i| {
+                let r = table.rows()[i];
+                (syms.resolve(r.ns).unwrap().to_owned(), syms.resolve(r.name).unwrap().to_owned())
+            })
+            .collect();
+        let want: Vec<(String, String)> = model.into_iter().collect();
+        prop_assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn selector_validation_enforces_k8s_label_rules_and_deleted_exclusion() {
+    // Reject `/` in label values and names > 63 chars (upstream apimachinery parity).
+    assert!(LabelSelector::parse("app=bad/value").is_err());
+    assert!(LabelSelector::parse("app=-badstart").is_err());
+    assert!(LabelSelector::parse(&format!("app={}", "a".repeat(64))).is_err());
+    assert!(LabelSelector::parse("app.kubernetes.io/name=my-app_1.0").is_ok());
+
+    // FLAG_DELETED rows must never appear in select() or select_exhaustive().
+    let mut syms = SymbolTable::new();
+    let mut table = HotMetaTable::new();
+    table.upsert(&mut syms, &ObjectMeta { gvk: 1, namespace: "default", name: "alive", labels: &[("app", "web")], mod_rev: 1, ..Default::default() });
+    table.upsert(&mut syms, &ObjectMeta {
+        gvk: 1,
+        namespace: "default",
+        name: "dead",
+        labels: &[("app", "web")],
+        flags: rk_meta_soa::FLAG_DELETED,
+        mod_rev: 2,
+        ..Default::default()
+    });
+    let sel = LabelSelector::parse("app=web").unwrap();
+    let (hits, _) = table.select(&syms, Some(1), Some("default"), &sel);
+    let exh = table.select_exhaustive(&syms, Some(1), Some("default"), &sel);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits, exh);
+    assert_eq!(syms.resolve(table.rows()[hits[0]].name), Some("alive"));
 }
