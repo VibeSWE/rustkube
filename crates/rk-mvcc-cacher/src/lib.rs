@@ -520,15 +520,7 @@ impl MvccCacher {
             WriteOp::Put {
                 value, rv_offset, ..
             } => {
-                let value = match rv_offset {
-                    Some(off) => {
-                        let mut buf = value.to_vec();
-                        rev.patch_fixed_ascii(&mut buf, off as usize)
-                            .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
-                        Bytes::from(buf)
-                    }
-                    None => value,
-                };
+                let value = patch_rv(value, rev, rv_offset)?;
                 Some(Arc::new(KvEntry {
                     key: req.key.clone(),
                     value,
@@ -1028,6 +1020,21 @@ impl MvccCacher {
     }
 }
 
+/// Patch a fixed-width ASCII resourceVersion into `value` at `rv_offset`,
+/// reusing the buffer in place when uniquely owned.
+fn patch_rv(value: Bytes, rev: Revision, rv_offset: Option<u32>) -> Result<Bytes, StoreError> {
+    let Some(off) = rv_offset else {
+        return Ok(value);
+    };
+    let mut buf = match value.try_into_mut() {
+        Ok(m) => m,
+        Err(shared) => bytes::BytesMut::from(shared.as_ref()),
+    };
+    rev.patch_fixed_ascii(&mut buf, off as usize)
+        .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+    Ok(buf.freeze())
+}
+
 struct StagedBatch {
     tree: Tree,
     deltas: Vec<Arc<Delta>>,
@@ -1052,15 +1059,7 @@ fn stage_batch_ops(
             WriteOp::Put {
                 value, rv_offset, ..
             } => {
-                let value = match rv_offset {
-                    Some(off) => {
-                        let mut buf = value.to_vec();
-                        rev.patch_fixed_ascii(&mut buf, off as usize)
-                            .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
-                        Bytes::from(buf)
-                    }
-                    None => value,
-                };
+                let value = patch_rv(value, rev, rv_offset)?;
                 let cur = Arc::new(KvEntry {
                     key: op.key.clone(),
                     value,

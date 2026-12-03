@@ -92,6 +92,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -121,6 +123,11 @@ jobs:
 
       - name: Run Go spdystream interop tests (rk-stream)
         run: RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream --test go_interop
+
+      - name: Clippy & test quarantined etcd v3 gRPC shim (rk-etcd-shim)
+        run: |
+          cargo clippy --locked -p rk-etcd-shim --all-targets -- -D warnings
+          cargo test --locked -p rk-etcd-shim
 
       - name: Pre-compile privileged test binaries as runner user
         run: cargo test --locked --no-run -p rk-cni --test cni_e2e -p rk-mount -p rk-projected

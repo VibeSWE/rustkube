@@ -6,7 +6,7 @@
 //! `start_revision`, historical catch-up including `start_revision == compact_rev`,
 //! bounded byte-budgeted outbound backpressure, and immediate half-open cleanup.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -159,7 +159,7 @@ pub fn spawn_watch_stream<S: KvStore>(
     let sink = OutboundSink::new(out_tx);
 
     tokio::spawn(async move {
-        let mut watchers: HashMap<i64, ActiveWatcher> = HashMap::new();
+        let mut watchers: BTreeMap<i64, ActiveWatcher> = BTreeMap::new();
         let mut next_auto_id: i64 = 0;
 
         loop {
@@ -222,7 +222,7 @@ pub fn spawn_watch_stream<S: KvStore>(
 async fn handle_stream_progress<S: KvStore>(
     backend: &Arc<EtcdBackend<S>>,
     sink: &OutboundSink,
-    watchers: &mut HashMap<i64, ActiveWatcher>,
+    watchers: &mut BTreeMap<i64, ActiveWatcher>,
 ) -> bool {
     watchers.retain(|_, w| !w.handle.is_finished());
 
@@ -311,7 +311,7 @@ fn plan_watch_subscription(
 async fn handle_create<S: KvStore>(
     backend: &Arc<EtcdBackend<S>>,
     sink: &OutboundSink,
-    watchers: &mut HashMap<i64, ActiveWatcher>,
+    watchers: &mut BTreeMap<i64, ActiveWatcher>,
     next_auto_id: &mut i64,
     creq: WatchCreateRequest,
 ) -> bool {
@@ -509,6 +509,11 @@ async fn next_cursor_event<C: WatchCursor>(
 /// Drain immediately ready events into `batch` without ever splitting a single
 /// revision across batches. Once `batch.len() >= EVENT_BATCH_SIZE`, stops at the
 /// first event of a NEW revision, stashing it in `peeked`.
+///
+/// If the cursor errors (e.g. compaction / overflow) while accumulating events
+/// for `last_rev`, any incomplete trailing events belonging to `last_rev` are
+/// discarded so callers only ever emit previously *completed* revisions before
+/// sending the watch cancellation.
 fn drain_complete_revisions<C: WatchCursor>(
     cursor: &mut C,
     batch: &mut Vec<WatchEvent>,
@@ -527,8 +532,65 @@ fn drain_complete_revisions<C: WatchCursor>(
                 batch.push(ev);
             }
             Ok(None) => return None,
-            Err(err) => return Some(err),
+            Err(err) => {
+                while batch.last().is_some_and(|e| e.rev() == last_rev) {
+                    batch.pop();
+                }
+                return Some(err);
+            }
         }
+    }
+}
+
+async fn emit_periodic_progress<S: KvStore>(
+    ctx: &WatcherCtx<S>,
+    state: &mut WatcherState<S>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> bool {
+    // Sample barrier revision BEFORE draining so progress can NEVER
+    // advance past an undelivered write!
+    let barrier_rev = ctx.backend.read_barrier_revision().await;
+    match flush_to_barrier(
+        ctx,
+        state,
+        barrier_rev,
+        Some(MAX_PERIODIC_FLUSH_CHUNKS),
+        cancel_rx,
+    )
+    .await
+    {
+        FlushOutcome::CaughtUp => {
+            let rev = state.last_notified_rev.max(barrier_rev);
+            state.last_notified_rev = rev;
+            let resp = WatchResponse {
+                header: Some(ctx.backend.header(rev)),
+                watch_id: ctx.watch_id,
+                created: false,
+                canceled: false,
+                compact_revision: 0,
+                cancel_reason: String::new(),
+                fragment: false,
+                events: Vec::new(),
+            };
+            match ctx.sink.send_cancellable(resp, cancel_rx).await {
+                SendOutcome::Sent => true,
+                SendOutcome::Canceled => {
+                    emit_canceled(ctx).await;
+                    false
+                }
+                SendOutcome::Closed => false,
+            }
+        }
+        FlushOutcome::ChunkLimit => {
+            // Still catching up under heavy load; yield back to `select!`
+            // without emitting a premature progress notification.
+            true
+        }
+        FlushOutcome::Canceled => {
+            emit_canceled(ctx).await;
+            false
+        }
+        FlushOutcome::Terminated => false,
     }
 }
 
@@ -590,23 +652,27 @@ async fn run_watcher<S: KvStore>(
                             &mut state.batch,
                             &mut state.peeked,
                         );
-                        match emit_batch(
-                            &ctx,
-                            &state.batch,
-                            &mut state.last_notified_rev,
-                            &mut state.lease_pin,
-                            &mut cancel_rx,
-                        ).await {
-                            SendOutcome::Sent => {
-                                if progress_notify {
-                                    interval.reset();
+                        if !state.batch.is_empty() {
+                            match emit_batch(
+                                &ctx,
+                                &state.batch,
+                                &mut state.last_notified_rev,
+                                &mut state.lease_pin,
+                                &mut cancel_rx,
+                            )
+                            .await
+                            {
+                                SendOutcome::Sent => {
+                                    if progress_notify {
+                                        interval.reset();
+                                    }
                                 }
+                                SendOutcome::Canceled => {
+                                    emit_canceled(&ctx).await;
+                                    return;
+                                }
+                                SendOutcome::Closed => return,
                             }
-                            SendOutcome::Canceled => {
-                                emit_canceled(&ctx).await;
-                                return;
-                            }
-                            SendOutcome::Closed => return,
                         }
                         if let Some(err) = overflow_err {
                             emit_cursor_error(&ctx, err).await;
@@ -621,47 +687,8 @@ async fn run_watcher<S: KvStore>(
             }
 
             _ = interval.tick(), if progress_notify => {
-                // Sample barrier revision BEFORE draining so progress can NEVER
-                // advance past an undelivered write!
-                let barrier_rev = ctx.backend.read_barrier_revision().await;
-                match flush_to_barrier(
-                    &ctx,
-                    &mut state,
-                    barrier_rev,
-                    Some(MAX_PERIODIC_FLUSH_CHUNKS),
-                    &mut cancel_rx,
-                ).await {
-                    FlushOutcome::CaughtUp => {
-                        let rev = state.last_notified_rev.max(barrier_rev);
-                        state.last_notified_rev = rev;
-                        let resp = WatchResponse {
-                            header: Some(ctx.backend.header(rev)),
-                            watch_id: ctx.watch_id,
-                            created: false,
-                            canceled: false,
-                            compact_revision: 0,
-                            cancel_reason: String::new(),
-                            fragment: false,
-                            events: Vec::new(),
-                        };
-                        match ctx.sink.send_cancellable(resp, &mut cancel_rx).await {
-                            SendOutcome::Sent => {}
-                            SendOutcome::Canceled => {
-                                emit_canceled(&ctx).await;
-                                return;
-                            }
-                            SendOutcome::Closed => return,
-                        }
-                    }
-                    FlushOutcome::ChunkLimit => {
-                        // Still catching up under heavy load; yield back to `select!`
-                        // without emitting a premature progress notification.
-                    }
-                    FlushOutcome::Canceled => {
-                        emit_canceled(&ctx).await;
-                        return;
-                    }
-                    FlushOutcome::Terminated => return,
+                if !emit_periodic_progress(&ctx, &mut state, &mut cancel_rx).await {
+                    return;
                 }
             }
         }
@@ -724,18 +751,20 @@ async fn flush_to_barrier<S: KvStore>(
             .last()
             .is_some_and(|e| e.rev().get() > barrier_rev);
 
-        match emit_batch(
-            ctx,
-            &state.batch,
-            &mut state.last_notified_rev,
-            &mut state.lease_pin,
-            cancel_rx,
-        )
-        .await
-        {
-            SendOutcome::Sent => {}
-            SendOutcome::Canceled => return FlushOutcome::Canceled,
-            SendOutcome::Closed => return FlushOutcome::Terminated,
+        if !state.batch.is_empty() {
+            match emit_batch(
+                ctx,
+                &state.batch,
+                &mut state.last_notified_rev,
+                &mut state.lease_pin,
+                cancel_rx,
+            )
+            .await
+            {
+                SendOutcome::Sent => {}
+                SendOutcome::Canceled => return FlushOutcome::Canceled,
+                SendOutcome::Closed => return FlushOutcome::Terminated,
+            }
         }
 
         if let Some(err) = overflow_err {
@@ -1192,5 +1221,257 @@ mod tests {
         // Once the watcher drops its pin, deferred lease-history pruning reclaims `/k`.
         drop(lease_pin);
         assert_eq!(backend.leases().history_key_count(), 0);
+    }
+
+    fn make_65_put_txn(prefix: &str) -> crate::proto::etcdserverpb::TxnRequest {
+        use crate::proto::etcdserverpb::{
+            PutRequest, RequestOp, TxnRequest, request_op::Request as OpReq,
+        };
+        TxnRequest {
+            compare: Vec::new(),
+            success: (0..65)
+                .map(|i| RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: format!("{prefix}{i:02}").into_bytes(),
+                        value: b"v".to_vec(),
+                        ..Default::default()
+                    })),
+                })
+                .collect(),
+            failure: Vec::new(),
+        }
+    }
+
+    fn make_overflow_txn(prefix: &str) -> crate::proto::etcdserverpb::TxnRequest {
+        use crate::proto::etcdserverpb::{
+            PutRequest, RequestOp, TxnRequest, request_op::Request as OpReq,
+        };
+        TxnRequest {
+            compare: Vec::new(),
+            success: (0..2)
+                .map(|i| RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: format!("{prefix}ov{i}").into_bytes(),
+                        value: b"ov".to_vec(),
+                        ..Default::default()
+                    })),
+                })
+                .collect(),
+            failure: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_mid_65_put_revision_run_watcher_emits_zero_partial_events() {
+        use rk_mvcc_cacher::MvccConfig;
+
+        let store = Arc::new(MvccCacher::with_config(MvccConfig {
+            watch_queue_capacity: 65,
+            ..MvccConfig::default()
+        }));
+        let backend = Arc::new(EtcdBackend::new(Arc::clone(&store), ShimConfig::default()));
+        let start_rev = store.current_revision();
+        let pin = backend.register_watcher_pin(start_rev.get());
+        let mut cursor = store.subscribe(b"/p/", start_rev).unwrap();
+
+        let txn_rev = backend
+            .txn(make_65_put_txn("/p/"))
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+
+        // Consume the 1st event of the 65-put revision, leaving 64 queued.
+        let first = cursor.try_next().unwrap().unwrap();
+        assert_eq!(first.rev().get(), txn_rev);
+
+        // Second writer commits 2 puts -> 64 + 2 > 65 -> overflows the watcher queue!
+        let ov_rev = backend
+            .txn(make_overflow_txn("/p/"))
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let (_progress_tx, progress_rx) = mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let ctx = WatcherCtx {
+            backend: Arc::clone(&backend),
+            sink: OutboundSink::new(tx),
+            watch_id: 1,
+            range: KeyRange::Prefix(b"/p/".to_vec()),
+            min_event_rev: txn_rev,
+            prev_kv: false,
+            no_put: false,
+            no_delete: false,
+        };
+        let state = WatcherState {
+            cursor,
+            batch: Vec::with_capacity(EVENT_BATCH_SIZE),
+            peeked: Some(first),
+            last_notified_rev: start_rev.get(),
+            lease_pin: WatcherLeasePin::new(Arc::clone(&backend), pin),
+        };
+
+        run_watcher(
+            ctx,
+            state,
+            false,
+            Duration::from_secs(60),
+            progress_rx,
+            cancel_rx,
+        )
+        .await;
+
+        let mut responses = Vec::new();
+        while let Some((item, _permit)) = rx.recv().await {
+            responses.push(item.unwrap());
+        }
+        assert_eq!(
+            responses.len(),
+            1,
+            "must emit ONLY cancellation, 0 partial events: {responses:?}"
+        );
+        assert!(responses[0].events.is_empty());
+        assert!(responses[0].canceled);
+        assert_eq!(responses[0].compact_revision, ov_rev as i64);
+    }
+
+    #[tokio::test]
+    async fn overflow_mid_65_put_revision_flush_to_barrier_emits_zero_partial_events() {
+        use rk_mvcc_cacher::MvccConfig;
+
+        let store = Arc::new(MvccCacher::with_config(MvccConfig {
+            watch_queue_capacity: 65,
+            ..MvccConfig::default()
+        }));
+        let backend = Arc::new(EtcdBackend::new(Arc::clone(&store), ShimConfig::default()));
+        let start_rev = store.current_revision();
+        let pin = backend.register_watcher_pin(start_rev.get());
+        let mut cursor = store.subscribe(b"/b/", start_rev).unwrap();
+
+        let txn_rev = backend
+            .txn(make_65_put_txn("/b/"))
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+        let first = cursor.try_next().unwrap().unwrap();
+        assert_eq!(first.rev().get(), txn_rev);
+
+        let ov_rev = backend
+            .txn(make_overflow_txn("/b/"))
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let ctx = WatcherCtx {
+            backend: Arc::clone(&backend),
+            sink: OutboundSink::new(tx),
+            watch_id: 2,
+            range: KeyRange::Prefix(b"/b/".to_vec()),
+            min_event_rev: txn_rev,
+            prev_kv: false,
+            no_put: false,
+            no_delete: false,
+        };
+        let mut state = WatcherState {
+            cursor,
+            batch: Vec::with_capacity(EVENT_BATCH_SIZE),
+            peeked: Some(first),
+            last_notified_rev: start_rev.get(),
+            lease_pin: WatcherLeasePin::new(Arc::clone(&backend), pin),
+        };
+
+        let outcome = flush_to_barrier(&ctx, &mut state, ov_rev, None, &mut cancel_rx).await;
+        assert_eq!(outcome, FlushOutcome::Terminated);
+        drop(ctx);
+
+        let mut responses = Vec::new();
+        while let Some((item, _permit)) = rx.recv().await {
+            responses.push(item.unwrap());
+        }
+        assert_eq!(
+            responses.len(),
+            1,
+            "flush_to_barrier must emit ONLY cancellation, 0 partial events: {responses:?}"
+        );
+        assert!(responses[0].events.is_empty());
+        assert!(responses[0].canceled);
+        assert_eq!(responses[0].compact_revision, ov_rev as i64);
+    }
+
+    #[tokio::test]
+    async fn overflow_after_completed_rev_keeps_completed_and_drops_interrupted() {
+        use crate::proto::etcdserverpb::PutRequest;
+        use rk_mvcc_cacher::MvccConfig;
+
+        let store = Arc::new(MvccCacher::with_config(MvccConfig {
+            watch_queue_capacity: 66,
+            ..MvccConfig::default()
+        }));
+        let backend = Arc::new(EtcdBackend::new(Arc::clone(&store), ShimConfig::default()));
+        let start_rev = store.current_revision();
+        let mut cursor = store.subscribe(b"/m/", start_rev).unwrap();
+
+        let r1 = backend
+            .put(PutRequest {
+                key: b"/m/done".to_vec(),
+                value: b"ok".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+        let r2 = backend
+            .txn(make_65_put_txn("/m/"))
+            .await
+            .unwrap()
+            .header
+            .unwrap()
+            .revision as u64;
+
+        // Consume r1 and the 1st event of r2 (leaving 64 of 66 slots used), then
+        // overflow with a 3-put write (64 + 3 > 66).
+        let mut batch = vec![
+            cursor.try_next().unwrap().unwrap(),
+            cursor.try_next().unwrap().unwrap(),
+        ];
+        assert_eq!(batch[0].rev().get(), r1);
+        assert_eq!(batch[1].rev().get(), r2);
+
+        let _ov_rev = backend
+            .txn(crate::proto::etcdserverpb::TxnRequest {
+                compare: Vec::new(),
+                success: (0..3)
+                    .map(|i| crate::proto::etcdserverpb::RequestOp {
+                        request: Some(crate::proto::etcdserverpb::request_op::Request::RequestPut(
+                            PutRequest {
+                                key: format!("/m/ov{i}").into_bytes(),
+                                value: b"ov".to_vec(),
+                                ..Default::default()
+                            },
+                        )),
+                    })
+                    .collect(),
+                failure: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut peeked = None;
+        let err = drain_complete_revisions(&mut cursor, &mut batch, &mut peeked);
+        assert!(matches!(err, Some(StoreError::Compacted { .. })));
+        assert_eq!(batch.len(), 1, "completed rev r1 kept, partial r2 dropped");
+        assert_eq!(batch[0].rev().get(), r1);
     }
 }

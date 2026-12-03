@@ -1,6 +1,6 @@
 //! Core etcd v3 state machine over any [`KvStore`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,7 +91,7 @@ impl Default for ShimConfig {
 #[derive(Debug, Default)]
 struct WatcherPinTable {
     next_id: u64,
-    by_id: HashMap<u64, u64>,
+    by_id: BTreeMap<u64, u64>,
     by_rev: BTreeMap<u64, usize>,
 }
 
@@ -197,6 +197,18 @@ struct BranchWrites {
     del_ranges: Vec<KeyRange>,
 }
 
+impl BranchWrites {
+    fn extend_from(&mut self, other: &BranchWrites) {
+        self.put_keys.extend(other.put_keys.iter().cloned());
+        self.del_ranges.extend(other.del_ranges.iter().cloned());
+    }
+
+    fn extend_owned(&mut self, other: BranchWrites) {
+        self.put_keys.extend(other.put_keys);
+        self.del_ranges.extend(other.del_ranges);
+    }
+}
+
 #[derive(Copy, Clone)]
 struct RangeScanOpts {
     count_only: bool,
@@ -253,14 +265,16 @@ impl<S: KvStore> EtcdBackend<S> {
     /// Because `KvStore` retains watch deltas strictly after `store_floor`
     /// (`(store_floor, head]`), whenever implicit eviction advances `store_floor`
     /// above `INITIAL_REVISION`, the earliest replayable revision is
-    /// `(store_floor + 1).min(head)`. For explicit `Compact(target)`, the store
-    /// is compacted to `target - 1`, so `store_floor + 1 == target == explicit`.
+    /// `store_floor + 1` — even when `store_floor == head` (ring emptied by a
+    /// single oversized batch, so `head` itself is evicted and retrying a watch
+    /// at `store_floor + 1` enters live tail cleanly). For explicit
+    /// `Compact(target)`, the store is compacted to `target - 1`, so
+    /// `store_floor + 1 == target == explicit`.
     pub fn effective_compact_rev(&self) -> u64 {
         let store_floor = self.store.compacted_revision().get();
         let explicit = self.explicit_compact_rev.load(Ordering::Acquire);
-        let head = self.store.current_revision().get();
         let implicit = if store_floor > INITIAL_REVISION {
-            store_floor.saturating_add(1).min(head)
+            store_floor.saturating_add(1)
         } else {
             INITIAL_REVISION
         };
@@ -392,7 +406,7 @@ impl<S: KvStore> EtcdBackend<S> {
             if rev > current_rev {
                 return Err(error::future_rev());
             }
-            if rev < compacted_rev {
+            if rev < compacted_rev && rev < current_rev {
                 return Err(error::compacted());
             }
             Some(Revision(rev))
@@ -788,7 +802,7 @@ impl<S: KvStore> EtcdBackend<S> {
     ///    with pre-staged lease history so watchers never observe `lease: 0`.
     pub async fn txn(&self, req: EtcdTxnRequest) -> ShimResult<TxnResponse> {
         self.check_request_bytes(&req)?;
-        validate_txn_static(&req, self.config.max_txn_ops, &BranchWrites::default())?;
+        let _ = validate_txn_static(&req, self.config.max_txn_ops, &BranchWrites::default())?;
         let _guard = self.rw_lock.write().await;
 
         let snapshot_rev = self.store.current_revision().get();
@@ -1432,7 +1446,7 @@ impl<S: KvStore> EtcdBackend<S> {
             if target > current_rev {
                 return Err(error::future_rev());
             }
-            if target < compacted_rev {
+            if target < compacted_rev && target < current_rev {
                 return Err(error::compacted());
             }
             Some(Revision(target))
@@ -1449,7 +1463,7 @@ impl<S: KvStore> EtcdBackend<S> {
         Ok(HashKvResponse {
             header: Some(self.header(header_rev)),
             hash,
-            compact_revision: compacted_rev as i64,
+            compact_revision: compacted_rev.min(header_rev) as i64,
             hash_revision: page.rev.get() as i64,
         })
     }
@@ -1531,7 +1545,7 @@ fn validate_txn_static(
     req: &EtcdTxnRequest,
     max_ops: usize,
     inherited: &BranchWrites,
-) -> ShimResult<()> {
+) -> ShimResult<BranchWrites> {
     let opc = req
         .compare
         .len()
@@ -1556,16 +1570,24 @@ fn validate_txn_static(
         })?;
     }
 
-    validate_branch_static(&req.success, child_budget, inherited.clone())?;
-    validate_branch_static(&req.failure, child_budget, inherited.clone())?;
-    Ok(())
+    // Validate `success` and `failure` independently against `inherited`
+    // (mutually exclusive branches may write the same key), then return the
+    // union of both branches' writes to the enclosing branch so sibling nested
+    // transactions cannot conflict on any key (matching stock etcd v3.7.3
+    // `server/etcdserver/api/v3rpc/key.go:240-279`).
+    let mut combined = validate_branch_static(&req.success, child_budget, inherited)?;
+    let failure_writes = validate_branch_static(&req.failure, child_budget, inherited)?;
+    combined.extend_owned(failure_writes);
+    Ok(combined)
 }
 
 fn validate_branch_static(
     ops: &[etcdserverpb::RequestOp],
     child_budget: usize,
-    mut writes: BranchWrites,
-) -> ShimResult<()> {
+    inherited: &BranchWrites,
+) -> ShimResult<BranchWrites> {
+    let mut writes = inherited.clone();
+    let mut local = BranchWrites::default();
     // First pass: validate all direct ops in this branch and collect all direct writes.
     for op in ops {
         match &op.request {
@@ -1585,13 +1607,15 @@ fn validate_branch_static(
                 if writes.del_ranges.iter().any(|r| r.matches(&key)) {
                     return Err(error::duplicate_key());
                 }
+                local.put_keys.insert(key);
             }
             Some(etcdserverpb::request_op::Request::RequestDeleteRange(d)) => {
                 let range = KeyRange::classify(&d.key, &d.range_end)?;
                 if writes.put_keys.iter().any(|k| range.matches(k)) {
                     return Err(error::duplicate_key());
                 }
-                writes.del_ranges.push(range);
+                writes.del_ranges.push(range.clone());
+                local.del_ranges.push(range);
             }
             Some(etcdserverpb::request_op::Request::RequestTxn(_)) => {}
             None => {
@@ -1601,13 +1625,16 @@ fn validate_branch_static(
     }
     // Second pass: recursively validate nested TxnRequests independently against
     // `child_budget = max_ops - opc` (matching stock etcd `checkRequestTxn`) and
-    // against this branch's direct writes.
+    // merge each nested txn's unioned write keys back into `writes` so sibling
+    // nested transactions are checked against one another as well as enclosing ops.
     for op in ops {
         if let Some(etcdserverpb::request_op::Request::RequestTxn(nested)) = &op.request {
-            validate_txn_static(nested, child_budget, &writes)?;
+            let child_writes = validate_txn_static(nested, child_budget, &writes)?;
+            writes.extend_from(&child_writes);
+            local.extend_owned(child_writes);
         }
     }
-    Ok(())
+    Ok(local)
 }
 
 fn validate_put_request(req: &PutRequest) -> ShimResult<()> {

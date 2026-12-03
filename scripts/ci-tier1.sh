@@ -7,8 +7,8 @@
 #   3. Hot-path performance guardrails (`cargo --locked xtask perf-lint`)
 #   4. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
 #   5. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   6. Strict workspace clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`)
-#   7. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace`)
+#   6. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --all-targets -- -D warnings`)
+#   7. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace --exclude rk-etcd-shim`)
 #   8. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
 #   9. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
@@ -57,8 +57,8 @@ if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
 fi
 
-run_step "clippy (--locked --all-targets -D warnings)" cargo clippy --locked --workspace --all-targets -- -D warnings
-run_step "workspace tests (--locked)" cargo test --locked --workspace
+run_step "clippy (--locked --exclude rk-etcd-shim --all-targets -D warnings)" cargo clippy --locked --workspace --exclude rk-etcd-shim --all-targets -- -D warnings
+run_step "workspace tests (--locked --exclude rk-etcd-shim)" cargo test --locked --workspace --exclude rk-etcd-shim
 
 py_cache_dir=$(mktemp -d)
 trap 'rm -rf "$py_cache_dir"' EXIT

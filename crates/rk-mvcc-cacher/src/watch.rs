@@ -227,54 +227,58 @@ impl Registry {
     /// enqueuing all matching deltas of a watcher under a single `slot.state` lock
     /// so live consumers never observe a half-enqueued revision.
     pub(crate) fn fanout_batch(&mut self, deltas: &[Arc<Delta>], wakers: &mut Vec<Waker>) -> u64 {
-        struct PendingBatch<'a> {
-            prefix: Bytes,
-            slot: Arc<Slot>,
-            deltas: Vec<&'a Arc<Delta>>,
-        }
-
-        if deltas.is_empty() {
+        let Some(first_delta) = deltas.first() else {
             return 0;
-        }
+        };
         if let [single] = deltas {
             return self.fanout(single, wakers);
         }
-        let mut per_watcher: BTreeMap<u64, PendingBatch<'_>> = BTreeMap::new();
-        for delta in deltas {
+        let rev = first_delta.rev;
+        let mut matches: Vec<(u64, usize)> = Vec::with_capacity(deltas.len());
+        let mut slots: BTreeMap<u64, (Bytes, Arc<Slot>)> = BTreeMap::new();
+        for (delta_idx, delta) in deltas.iter().enumerate() {
             let key = delta.key.as_ref();
             for &len in self.lens.keys() {
-                if len > key.len() {
+                let Some(prefix) = key.get(..len) else {
                     break;
-                }
-                let Some(bucket) = self.buckets.get(&key[..len]) else {
+                };
+                let Some(bucket) = self.buckets.get(prefix) else {
                     continue;
                 };
                 for (id, slot) in bucket {
-                    let entry = per_watcher.entry(*id).or_insert_with(|| PendingBatch {
-                        prefix: Bytes::copy_from_slice(&key[..len]),
-                        slot: slot.clone(),
-                        deltas: Vec::new(),
-                    });
-                    entry.deltas.push(delta);
+                    matches.push((*id, delta_idx));
+                    slots
+                        .entry(*id)
+                        .or_insert_with(|| (Bytes::copy_from_slice(prefix), slot.clone()));
                 }
             }
         }
+        // Stable sort groups by watcher id while preserving original delta order.
+        matches.sort_by_key(|&(id, _)| id);
+
         let mut overflowed = 0;
-        for (id, pending) in per_watcher {
-            let rev = pending.deltas[0].rev;
-            let mut st = lock(&pending.slot.state);
+        for group in matches.chunk_by(|a, b| a.0 == b.0) {
+            let Some(&(id, _)) = group.first() else {
+                continue;
+            };
+            let Some((prefix, slot)) = slots.remove(&id) else {
+                continue;
+            };
+            let mut st = lock(&slot.state);
             if st.overflow.is_some() || rev <= st.skip_through {
                 continue;
             }
-            if st.queue.len().saturating_add(pending.deltas.len()) > st.cap {
+            if st.queue.len().saturating_add(group.len()) > st.cap {
                 st.overflow = Some(rev);
                 st.queue = VecDeque::new();
-                pending.slot.overflowed.store(true, Ordering::Release);
+                slot.overflowed.store(true, Ordering::Release);
                 overflowed += 1;
-                self.evict.push((pending.prefix, id));
+                self.evict.push((prefix, id));
             } else {
-                for delta in pending.deltas {
-                    st.queue.push_back(Item::Delta(delta.clone()));
+                for &(_, delta_idx) in group {
+                    if let Some(delta) = deltas.get(delta_idx) {
+                        st.queue.push_back(Item::Delta(delta.clone()));
+                    }
                 }
             }
             if let Some(w) = st.waker.take() {

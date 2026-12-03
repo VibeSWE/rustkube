@@ -2248,3 +2248,279 @@ async fn watch_at_effective_implicit_floor_is_served_and_below_reports_exact_flo
     drop(wtx);
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn txn_sibling_nested_duplicate_key_in_unselected_branch_rejected() {
+    let (mut client, handle) = start_default_server().await;
+
+    // 1. Two sibling nested transactions inside the UNSELECTED `failure` branch
+    // each putting the same key -> MUST be rejected with InvalidArgument and
+    // leave the `success`-branch sentinel key unwritten!
+    let make_nested_put = |key: &[u8], val: &[u8]| RequestOp {
+        request: Some(OpReq::RequestTxn(Box::new(TxnRequest {
+            compare: Vec::new(),
+            success: vec![RequestOp {
+                request: Some(OpReq::RequestPut(PutRequest {
+                    key: key.to_vec(),
+                    value: val.to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: Vec::new(),
+        }))),
+    };
+
+    let err = client
+        .txn(TxnRequest {
+            compare: Vec::new(), // succeeds -> `failure` branch is unselected!
+            success: vec![RequestOp {
+                request: Some(OpReq::RequestPut(PutRequest {
+                    key: b"/sib/sentinel".to_vec(),
+                    value: b"must-not-exist".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![
+                make_nested_put(b"/sib/dup", b"a"),
+                make_nested_put(b"/sib/dup", b"b"),
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), MSG_DUPLICATE_KEY);
+    assert_eq!(
+        client
+            .range(RangeRequest {
+                key: b"/sib/sentinel".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .count,
+        0,
+        "success-branch sentinel key must remain unwritten"
+    );
+
+    // 2. Sibling nested txns conflicting across child `failure` (Put) and sibling
+    // `success` (DeleteRange) inside unselected outer `failure` branch -> rejected!
+    let err_put_del = client
+        .txn(TxnRequest {
+            compare: Vec::new(),
+            success: vec![RequestOp {
+                request: Some(OpReq::RequestPut(PutRequest {
+                    key: b"/sib/sentinel2".to_vec(),
+                    value: b"must-not-exist".to_vec(),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![
+                RequestOp {
+                    request: Some(OpReq::RequestTxn(Box::new(TxnRequest {
+                        compare: Vec::new(),
+                        success: Vec::new(),
+                        failure: vec![RequestOp {
+                            request: Some(OpReq::RequestPut(PutRequest {
+                                key: b"/sib/pd".to_vec(),
+                                value: b"v".to_vec(),
+                                ..Default::default()
+                            })),
+                        }],
+                    }))),
+                },
+                RequestOp {
+                    request: Some(OpReq::RequestTxn(Box::new(TxnRequest {
+                        compare: Vec::new(),
+                        success: vec![RequestOp {
+                            request: Some(OpReq::RequestDeleteRange(DeleteRangeRequest {
+                                key: b"/sib/".to_vec(),
+                                range_end: b"/sib0".to_vec(),
+                                ..Default::default()
+                            })),
+                        }],
+                        failure: Vec::new(),
+                    }))),
+                },
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_put_del.code(), Code::InvalidArgument);
+    assert_eq!(err_put_del.message(), MSG_DUPLICATE_KEY);
+    assert_eq!(
+        client
+            .range(RangeRequest {
+                key: b"/sib/sentinel2".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+
+    // 3. Mutually exclusive `success` Put and `failure` Delete on the SAME key
+    // inside a SINGLE nested txn remains valid (not a self-conflict).
+    let ok = client
+        .txn(TxnRequest {
+            compare: Vec::new(),
+            success: vec![RequestOp {
+                request: Some(OpReq::RequestTxn(Box::new(TxnRequest {
+                    compare: Vec::new(),
+                    success: vec![RequestOp {
+                        request: Some(OpReq::RequestPut(PutRequest {
+                            key: b"/sib/exclusive".to_vec(),
+                            value: b"ok".to_vec(),
+                            ..Default::default()
+                        })),
+                    }],
+                    failure: vec![RequestOp {
+                        request: Some(OpReq::RequestDeleteRange(DeleteRangeRequest {
+                            key: b"/sib/exclusive".to_vec(),
+                            ..Default::default()
+                        })),
+                    }],
+                }))),
+            }],
+            failure: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(ok.succeeded);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn watch_when_ring_evicts_head_advertises_next_rev_and_retry_succeeds() {
+    let store = Arc::new(MvccCacher::with_config(MvccConfig {
+        ring_max_events: 1,
+        ..MvccConfig::default()
+    }));
+    let (backend, handle) = EtcdShim::new(Arc::clone(&store), ShimConfig::default())
+        .bind_and_serve(loopback_ephemeral())
+        .await
+        .unwrap();
+    let mut client = EtcdClient::connect(handle.endpoint_url()).await.unwrap();
+
+    // Commit a 2-put single-revision txn with `ring_max_events = 1`:
+    // DeltaRing evicts `head` itself so `store_floor == head` and the ring is empty!
+    let head = client
+        .txn(TxnRequest {
+            compare: Vec::new(),
+            success: vec![
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/evict/a".to_vec(),
+                        value: b"1".to_vec(),
+                        ..Default::default()
+                    })),
+                },
+                RequestOp {
+                    request: Some(OpReq::RequestPut(PutRequest {
+                        key: b"/evict/b".to_vec(),
+                        value: b"2".to_vec(),
+                        ..Default::default()
+                    })),
+                },
+            ],
+            failure: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+
+    let expected_floor = head + 1;
+    assert_eq!(backend.effective_compact_rev() as i64, expected_floor);
+
+    // Range at latest (`revision = 0`) and at `head` still read the live snapshot.
+    assert_eq!(
+        client
+            .range(RangeRequest {
+                key: b"/evict/a".to_vec(),
+                revision: head,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+
+    // 1. Watch starting below the floor (at `head`, which was evicted!) receives
+    // `created: true`, then `canceled: true` with `compact_revision == head + 1`.
+    let (wtx, wrx) = mpsc::channel(8);
+    let mut wstream = client.watch(mpsc_stream(wrx)).await.unwrap();
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/evict/".to_vec(),
+            range_end: b"/evict0".to_vec(),
+            start_revision: head,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let created1 = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created1.created && !created1.canceled);
+    let canceled1 = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(canceled1.canceled);
+    assert_eq!(canceled1.compact_revision, expected_floor);
+
+    // 2. Retrying at the advertised `compact_revision` (`head + 1`) MUST succeed
+    // cleanly without cancellation and enter live tail!
+    wtx.send(WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: b"/evict/".to_vec(),
+            range_end: b"/evict0".to_vec(),
+            start_revision: canceled1.compact_revision,
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let created2 = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created2.created && !created2.canceled);
+
+    // Next live write at `head + 1` arrives cleanly on the retried watch!
+    let live_rev = client
+        .put(PutRequest {
+            key: b"/evict/c".to_vec(),
+            value: b"3".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    assert_eq!(live_rev, expected_floor);
+
+    let ev_msg = timeout(Duration::from_secs(2), wstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!ev_msg.canceled, "retried watch must not cancel");
+    assert_eq!(ev_msg.events.len(), 1);
+    let kv = ev_msg.events[0].kv.as_ref().unwrap();
+    assert_eq!(kv.key, b"/evict/c");
+    assert_eq!(kv.mod_revision, live_rev);
+
+    drop(wtx);
+    handle.shutdown().await;
+}
