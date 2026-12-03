@@ -888,22 +888,109 @@ fn ir_index_group_files_are_confined() {
     assert!(text(&o).contains("plain"), "{}", text(&o));
 }
 
+/// Runs `apigen --measure` against the real repository with a probe
+/// directory under a fresh temp dir; `XTASK_CARGO` is cleared unless set in
+/// `env`, so the outer environment cannot leak into the test.
+fn measure_with(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let t = Temp::new("measure");
+    let dir_s = t.root.join("probe").display().to_string();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    cmd.arg("apigen")
+        .args(["--measure", "--measure-dir", &dir_s])
+        .args(args)
+        .arg("--root")
+        .arg(repo_root())
+        .env_remove("XTASK_CARGO");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run xtask")
+}
+
+fn assert_cargo_failed(o: &Output, what: &str) {
+    assert!(!o.status.success(), "{what}: {}", text(o));
+    assert!(
+        text(o).contains("build of the probe workspace failed") && text(o).contains("/bin/false"),
+        "{what}: {}",
+        text(o)
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn measure_fails_when_cargo_fails() {
-    let t = Temp::new("measure");
-    let dir = t.root.join("probe");
-    let dir_s = dir.display().to_string();
-    let o = xtask_env(
-        &["--measure", "--measure-dir", &dir_s],
-        &repo_root(),
-        &[("CARGO", "/bin/false")],
+    // Direct invocation: CARGO is honoured.
+    let o = measure_with(&[], &[("CARGO", "/bin/false")]);
+    assert_cargo_failed(&o, "CARGO=/bin/false");
+}
+
+#[cfg(unix)]
+#[test]
+fn measure_cargo_override_survives_cargo_xtask() {
+    // `cargo xtask` overwrites CARGO with the real cargo before spawning
+    // xtask; XTASK_CARGO must still win over it.
+    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let o = measure_with(
+        &[],
+        &[
+            ("CARGO", real_cargo.as_str()),
+            ("XTASK_CARGO", "/bin/false"),
+        ],
     );
-    assert!(!o.status.success(), "{}", text(&o));
+    assert_cargo_failed(&o, "XTASK_CARGO=/bin/false under cargo's CARGO");
+    // --cargo wins over both environment variables.
+    let o = measure_with(
+        &["--cargo", "/bin/false"],
+        &[
+            ("CARGO", real_cargo.as_str()),
+            ("XTASK_CARGO", real_cargo.as_str()),
+        ],
+    );
+    assert_cargo_failed(&o, "--cargo /bin/false");
+}
+
+#[test]
+fn cargo_flag_requires_measure() {
+    let o = xtask(&["--check", "--cargo", "/bin/false"], &repo_root());
+    assert!(!o.status.success());
     assert!(
-        text(&o).contains("build of the probe workspace failed"),
+        text(&o).contains("--cargo only applies to --measure"),
         "{}",
         text(&o)
     );
+}
+
+#[test]
+fn manifest_rejects_path_like_crate_names() {
+    for bad in ["../escape", "a/b", "..", "Rk"] {
+        let t = scratch_repo("crname", true);
+        write_manifest(&t.root, |v| {
+            v["crates"][2]["name"] = serde_json::Value::from(bad);
+        });
+        for args in [&["--check"][..], &[][..]] {
+            let o = xtask(args, &t.root);
+            assert!(!o.status.success(), "crate name {bad:?} accepted");
+            assert!(text(&o).contains("crate name"), "{bad:?}: {}", text(&o));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinked_manifest() {
+    use std::os::unix::fs::symlink;
+    let t = scratch_repo("symmanifest", true);
+    let outside = Temp::new("symmanifest-target");
+    let target = outside.root.join("manifest.json");
+    fs::rename(t.root.join("apigen/manifest.json"), &target).expect("mv");
+    symlink(&target, t.root.join("apigen/manifest.json")).expect("symlink");
+    let before = out_digests(&t.root);
+    for args in [&["--check"][..], &[][..]] {
+        let o = xtask(args, &t.root);
+        assert!(!o.status.success(), "symlinked manifest accepted");
+        assert!(text(&o).contains("symbolic link"), "{}", text(&o));
+    }
+    assert_eq!(out_digests(&t.root), before, "output changed");
 }
 
 #[cfg(unix)]

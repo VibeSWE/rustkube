@@ -281,7 +281,7 @@ impl fmt::Display for Drift {
 
 /// Loads the manifest and IR under `root` and lowers them.
 pub fn load(root: &Path, manifest_path: &Path) -> Result<(Manifest, Model), ApigenError> {
-    let manifest = Manifest::load(&root.join(manifest_path))?;
+    let manifest = Manifest::load(root, manifest_path)?;
     let ir = Ir::load(root, &manifest.ir_dir()?)?;
     let model = model::lower(&ir, &manifest)?;
     Ok((manifest, model))
@@ -559,12 +559,14 @@ pub struct CliOptions {
     pub measure: bool,
     /// `--measure-dir`.
     pub measure_dir: PathBuf,
+    /// `--cargo` (only with `--measure`; see [`measure::resolve_cargo`]).
+    pub cargo: Option<PathBuf>,
 }
 
 /// Usage text for `cargo xtask apigen`.
 pub const USAGE: &str = "\
 Usage: cargo xtask apigen [--check | --measure] [--root <dir>] [--manifest <path>]
-                          [--measure-dir <dir>]
+                          [--measure-dir <dir>] [--cargo <path>]
 
   (no flag)    Regenerate every output directory listed in apigen/manifest.json
                from the checked-in IR (offline, pure Rust).
@@ -572,8 +574,13 @@ Usage: cargo xtask apigen [--check | --measure] [--root <dir>] [--manifest <path
                unexpected generated file (Tier-1 CI gate).
   --measure    Build a release probe linking every generated table (opt-level=s,
                RELR when the linker supports it) and print section sizes and
-               dynamic relocation counts. Needs cargo; default dir
-               target/apigen-measure.
+               dynamic relocation counts. Default dir target/apigen-measure
+               (the probe goes into a fresh run-* directory below it).
+  --cargo      cargo binary for --measure. Default: $XTASK_CARGO, else $CARGO,
+               else `cargo` (`cargo xtask` overwrites CARGO with its own path,
+               so use XTASK_CARGO or --cargo to override it there).
+  --manifest   Repository-relative manifest path (default apigen/manifest.json);
+               refused when it or a parent directory is a symlink.
 ";
 
 /// Parses `apigen` arguments.
@@ -584,6 +591,7 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         check: false,
         measure: false,
         measure_dir: PathBuf::from("target/apigen-measure"),
+        cargo: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -598,12 +606,16 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--root" => o.root = PathBuf::from(val("--root")?),
             "--manifest" => o.manifest = PathBuf::from(val("--manifest")?),
             "--measure-dir" => o.measure_dir = PathBuf::from(val("--measure-dir")?),
+            "--cargo" => o.cargo = Some(PathBuf::from(val("--cargo")?)),
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown apigen option `{other}`\n\n{USAGE}")),
         }
     }
     if o.check && o.measure {
         return Err(format!("--check and --measure are exclusive\n\n{USAGE}"));
+    }
+    if o.cargo.is_some() && !o.measure {
+        return Err(format!("--cargo only applies to --measure\n\n{USAGE}"));
     }
     Ok(o)
 }
@@ -621,7 +633,12 @@ pub fn run(o: &CliOptions) -> Result<String, String> {
         files.len()
     );
     if o.measure {
-        return measure::run(&o.root, &o.measure_dir, &model, &files);
+        let cargo = measure::resolve_cargo(
+            o.cargo.as_deref(),
+            std::env::var_os(measure::XTASK_CARGO_ENV),
+            std::env::var_os("CARGO"),
+        );
+        return measure::run(&o.root, &o.measure_dir, &cargo, &model, &files);
     }
     if o.check {
         let drift = check(&o.root, &model, &files).map_err(|e| e.to_string())?;

@@ -22,9 +22,10 @@ const USAGE: &str = "\
 Usage: cargo xtask <command> [options]
 
 Commands:
-  apigen [--check | --measure] [--root <dir>] [--manifest <path>]
+  apigen [--check | --measure [--cargo <path>]] [--root <dir>] [--manifest <path>]
       Generate Kubernetes API types and FieldDesc/SMP/defaults/KindEntry tables
       from the pinned IR in apigen/ir (offline); --check fails on stale output.
+      --measure builds with --cargo, else $XTASK_CARGO, else $CARGO.
 
   doc-lint [--base-ref <git-ref>] [--root <path>]
       Enforce the strict no-markdown guardrail (only root AGENTS.md and

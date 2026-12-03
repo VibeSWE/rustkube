@@ -11,6 +11,10 @@
 #   OPENAPI_DIR  Use already-downloaded api/openapi-spec/v3 files instead of
 #                fetching them from raw.githubusercontent.com.
 #
+# apigen/, apigen/ir/ and apigen/ir/$K8S_TAG must be real directories (never
+# symlinks) physically inside the repository; this is checked before anything
+# is read, downloaded, removed or written.
+#
 # The 11 upstream OpenAPI v3 documents are verified against the SHA-256 pins in
 # apigen/ir/$K8S_TAG/index.json when that index exists (a new release prints
 # fresh digests instead). The extractor runs with GOFLAGS=-mod=readonly, so the
@@ -60,6 +64,48 @@ if [[ "$tag" != v1.* || "v0.${tag#v1.}" != "$api_v" ]]; then
 fi
 
 ir_dir="$repo_root/apigen/ir/$tag"
+
+# The IR directory is read (index.json pins), replaced with `rm -rf` and
+# rewritten below: refuse to do any of that through a symlink. None of
+# apigen/, apigen/ir/ or apigen/ir/$tag may be a symlink, and the physical
+# location of apigen/ir must be <physical repo root>/apigen/ir. Checked before
+# anything is downloaded, and again right before the directory is replaced.
+physical_dir() {
+    (cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+assert_ir_dir_confined() {
+    local p
+    for p in "$repo_root/apigen" "$repo_root/apigen/ir" "$ir_dir"; do
+        if [[ -L "$p" ]]; then
+            echo "ERROR: $p is a symlink; refusing to read, delete or write the apigen IR through it" >&2
+            exit 1
+        fi
+        if [[ -e "$p" && ! -d "$p" ]]; then
+            echo "ERROR: $p exists but is not a directory" >&2
+            exit 1
+        fi
+    done
+    local real_root real_ir
+    real_root=$(physical_dir "$repo_root") || {
+        echo "ERROR: cannot resolve repository root $repo_root" >&2
+        exit 1
+    }
+    if [[ -d "$repo_root/apigen/ir" ]]; then
+        real_ir=$(physical_dir "$repo_root/apigen/ir")
+    elif [[ -d "$repo_root/apigen" ]]; then
+        real_ir="$(physical_dir "$repo_root/apigen")/ir"
+    else
+        real_ir="$real_root/apigen/ir"
+    fi
+    case "$real_ir" in
+        "$real_root/apigen/ir") ;;
+        *)
+            echo "ERROR: apigen/ir resolves to $real_ir, outside $real_root/apigen/ir; refusing to touch it" >&2
+            exit 1
+            ;;
+    esac
+}
+assert_ir_dir_confined
 
 files=(
     api__v1_openapi.json
@@ -128,8 +174,12 @@ if (( check )); then
         exit 1
     fi
 else
-    rm -rf "$ir_dir"
-    mkdir -p "$ir_dir"
+    # Re-check right before replacing: nothing above may have swapped a
+    # component for a symlink while the extractor ran.
+    assert_ir_dir_confined
+    rm -rf -- "$ir_dir"
+    mkdir -p -- "$ir_dir"
+    assert_ir_dir_confined
     cp "$out"/*.json "$ir_dir/"
     echo "apigen IR $tag written to apigen/ir/$tag; now run: cargo xtask apigen"
 fi

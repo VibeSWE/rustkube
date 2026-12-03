@@ -82,6 +82,36 @@ pub fn safe_rel_path(what: &str, raw: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
+/// Validates a manifest crate (Cargo package) name before it is used in any
+/// path join (`--measure` writes `<measure dir>/<name>/Cargo.toml`).
+///
+/// Accepted: `^[a-z][a-z0-9_-]*$`, at most 64 bytes. Everything else is
+/// rejected, in particular empty names, `/`, `\`, `..`, `.`, upper case,
+/// whitespace and control characters, so a name is always exactly one plain
+/// path component that cannot escape or alias its parent directory.
+pub fn validate_crate_name(name: &str) -> Result<(), String> {
+    const MAX: usize = 64;
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err("crate name is empty".into());
+    };
+    if name.len() > MAX {
+        return Err(format!("crate name {name:?} is longer than {MAX} bytes"));
+    }
+    if !first.is_ascii_lowercase() {
+        return Err(format!(
+            "crate name {name:?} must start with a lowercase ASCII letter"
+        ));
+    }
+    if let Some(bad) = chars.find(|&c| !matches!(c, 'a'..='z' | '0'..='9' | '_' | '-')) {
+        return Err(format!(
+            "crate name {name:?} contains {bad:?}; only [a-z0-9_-] is allowed (no path \
+             separators, `..` or control characters)"
+        ));
+    }
+    Ok(())
+}
+
 /// True when `a` and `b` (canonical, see [`safe_rel_path`]) are equal or one
 /// is an ancestor directory of the other.
 pub fn paths_overlap(a: &str, b: &str) -> bool {
@@ -94,13 +124,49 @@ pub fn paths_overlap(a: &str, b: &str) -> bool {
 }
 
 impl Manifest {
-    /// Reads and validates the manifest.
-    pub fn load(path: &Path) -> Result<Self, ApigenError> {
-        let bytes = fs::read(path).map_err(|e| ApigenError::Io {
+    /// Reads and validates the manifest at `rel` below the repository `root`.
+    ///
+    /// `rel` must be a plain repository-relative path (see [`safe_rel_path`]),
+    /// and neither the manifest nor any directory between `root` and it may
+    /// be a symbolic link: a symlinked `apigen/manifest.json` could point the
+    /// generator's output directories anywhere. The file must be a regular
+    /// file.
+    pub fn load(root: &Path, rel: &Path) -> Result<Self, ApigenError> {
+        let rel_s = rel.to_str().ok_or_else(|| {
+            ApigenError::Manifest(format!("manifest path {} is not UTF-8", rel.display()))
+        })?;
+        let rel_s = safe_rel_path("manifest path", rel_s).map_err(ApigenError::Manifest)?;
+        let path = root.join(&rel_s);
+        if !super::ensure_no_symlink(root, &rel_s)? {
+            return Err(ApigenError::Io {
+                path: path.display().to_string(),
+                msg: "manifest not found".into(),
+            });
+        }
+        let md = fs::symlink_metadata(&path).map_err(|e| ApigenError::Io {
             path: path.display().to_string(),
             msg: e.to_string(),
         })?;
-        let m: Self = serde_json::from_slice(&bytes).map_err(|e| ApigenError::Json {
+        if md.file_type().is_symlink() {
+            return Err(ApigenError::Symlink(rel_s));
+        }
+        if !md.is_file() {
+            return Err(ApigenError::Manifest(format!(
+                "{rel_s} is not a regular file"
+            )));
+        }
+        Self::parse(
+            &path,
+            &fs::read(&path).map_err(|e| ApigenError::Io {
+                path: path.display().to_string(),
+                msg: e.to_string(),
+            })?,
+        )
+    }
+
+    /// Parses and validates manifest JSON (`path` is only used in errors).
+    pub fn parse(path: &Path, bytes: &[u8]) -> Result<Self, ApigenError> {
+        let m: Self = serde_json::from_slice(bytes).map_err(|e| ApigenError::Json {
             path: path.display().to_string(),
             msg: e.to_string(),
         })?;
@@ -121,6 +187,14 @@ impl Manifest {
         let ir = self.ir_dir()?;
         if self.crates.iter().filter(|c| c.schema_module).count() != 1 {
             return bad("exactly one crate must set schema_module".into());
+        }
+        // Names first, before any of them reaches a path join.
+        for c in &self.crates {
+            validate_crate_name(&c.name).map_err(ApigenError::Manifest)?;
+            for d in &c.deps {
+                validate_crate_name(d)
+                    .map_err(|e| ApigenError::Manifest(format!("{}: dependency: {e}", c.name)))?;
+            }
         }
         let mut outs: Vec<(String, &str)> = Vec::with_capacity(self.crates.len());
         for (i, c) in self.crates.iter().enumerate() {
@@ -203,6 +277,118 @@ mod tests {
             "", ".", "./", "/", "..", "../x", "a/../b", "a/..", "/abs", "a\\b", "a\nb", "././",
         ] {
             assert!(safe_rel_path("p", bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn crate_names_are_strict_cargo_identifiers() {
+        for good in ["rk-api-meta", "a", "a_b", "a1-2"] {
+            assert!(validate_crate_name(good).is_ok(), "{good:?} rejected");
+        }
+        for bad in [
+            "",
+            "../escape",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "/abs",
+            "A",
+            "1a",
+            "-a",
+            "_a",
+            "a b",
+            "a\nb",
+            "a\0b",
+            "a.b",
+            "rk-api-\u{e9}",
+        ] {
+            assert!(validate_crate_name(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(validate_crate_name(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_crate_and_dependency_names() {
+        for bad in ["../escape", "a/b", "..", ""] {
+            let mut m = manifest(&["out"]);
+            if let Some(c) = m.crates.first_mut() {
+                c.name = bad.into();
+            }
+            let r = m.validate();
+            assert!(
+                matches!(&r, Err(ApigenError::Manifest(msg)) if msg.contains("crate name")),
+                "{bad:?}: {r:?}"
+            );
+            let mut m = manifest(&["out", "out2"]);
+            if let Some(c) = m.crates.get_mut(1) {
+                c.deps = vec![bad.into()];
+            }
+            let r = m.validate();
+            assert!(
+                matches!(&r, Err(ApigenError::Manifest(msg)) if msg.contains("crate name")),
+                "dep {bad:?}: {r:?}"
+            );
+        }
+    }
+
+    fn temp_root(label: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "apigen-manifest-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("apigen")).expect("mkdir");
+        d
+    }
+
+    const MINIMAL: &str = r#"{"ir":"apigen/ir/v1","crates":[{"name":"rk-api-meta",
+        "out_dir":"apigen/out/rk-api-meta","rust_path":"rk_api_meta::generated",
+        "schema_module":true,"schema_path":"super::schema",
+        "wellknown_path":"crate::wellknown","groups":[]}]}"#;
+
+    #[test]
+    fn load_reads_a_regular_manifest() {
+        let root = temp_root("ok");
+        fs::write(root.join("apigen/manifest.json"), MINIMAL).expect("write");
+        let r = Manifest::load(&root, Path::new("apigen/manifest.json"));
+        assert!(r.is_ok(), "{r:?}");
+        for bad in ["../manifest.json", "/etc/passwd", ""] {
+            let r = Manifest::load(&root, Path::new(bad));
+            assert!(matches!(r, Err(ApigenError::Manifest(_))), "{bad:?}: {r:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_symlinked_manifest_and_parent() {
+        use std::os::unix::fs::symlink;
+        // apigen/manifest.json -> a manifest outside the repository.
+        let root = temp_root("symfile");
+        let outside = temp_root("symfile-target");
+        let target = outside.join("apigen/manifest.json");
+        fs::write(&target, MINIMAL).expect("write");
+        symlink(&target, root.join("apigen/manifest.json")).expect("symlink");
+        let r = Manifest::load(&root, Path::new("apigen/manifest.json"));
+        assert!(
+            matches!(&r, Err(ApigenError::Symlink(p)) if p == "apigen/manifest.json"),
+            "{r:?}"
+        );
+        // apigen/ -> a directory outside the repository.
+        let root2 = temp_root("symdir");
+        fs::remove_dir_all(root2.join("apigen")).expect("rm");
+        symlink(outside.join("apigen"), root2.join("apigen")).expect("symlink");
+        let r = Manifest::load(&root2, Path::new("apigen/manifest.json"));
+        assert!(
+            matches!(&r, Err(ApigenError::Symlink(p)) if p == "apigen"),
+            "{r:?}"
+        );
+        for d in [root, root2, outside] {
+            let _ = fs::remove_dir_all(d);
         }
     }
 

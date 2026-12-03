@@ -2,18 +2,142 @@
 //! stripped release probe and reports section sizes and dynamic relocations
 //! (Steering rule #3: efficiency claims are measured, not asserted).
 //!
-//! The probe is a throwaway cargo workspace under `--measure-dir` (default
-//! `target/apigen-measure`): one crate per manifest crate that `#[path]`
-//! includes the generated module plus stub well-known types, a `probe` binary
-//! that walks every `Schema` and touches every companion table, and a
-//! `baseline` binary with the same I/O and no tables. Both are built with the
-//! workspace release profile (`opt-level = "s"`, fat LTO, `panic = "abort"`),
-//! once with RELR (`-z pack-relative-relocs`) and once without.
+//! The probe is a throwaway cargo workspace in a fresh, uniquely named
+//! directory (`run-<pid>-<nanos>-<seq>`, created with `create_dir`) under
+//! `--measure-dir` (default `target/apigen-measure`, which must not be a
+//! symlink): one crate per manifest crate that `#[path]` includes the
+//! generated module plus stub well-known types, a `probe` binary that walks
+//! every `Schema` and touches every companion table, and a `baseline` binary
+//! with the same I/O and no tables. Every probe file is written with
+//! `create_new` and every crate name was validated as a plain Cargo
+//! identifier first, so nothing is written through a symlink or outside the
+//! fresh directory. Both binaries are built with `opt-level = "s"`, fat LTO,
+//! `codegen-units = 1` and `panic = "abort"`, once with RELR
+//! (`-z pack-relative-relocs`) and once with plain RELA. The probe directory
+//! is removed after a successful run.
+//!
+//! The cargo used is `--cargo <path>`, else `$XTASK_CARGO`, else `$CARGO`,
+//! else `cargo` (see [`resolve_cargo`]): `cargo xtask` overwrites `CARGO`
+//! with its own path, so only `XTASK_CARGO` / `--cargo` can override it
+//! there. `--measure` fails if any build or probe run fails, or if the
+//! generated output is stale.
+//!
+//! # Phase-1 architecture and measured table cost
+//!
+//! ```text
+//! k8s.io/api + apimachinery v0.37.3 ─┐
+//! generated.proto, Go markers ───────┼─ tools/apigen-ir (Go, by hand) ─▶ apigen/ir/v1.37.3/*.json
+//! OpenAPI v3 (11 docs, sha256-pinned)┘                                   │ (checked in, sha256 per file)
+//!                                                                        ▼
+//! apigen/manifest.json ──────── cargo xtask apigen (pure Rust, offline) ─▶ apigen/out/rk-api-<group>/ (×12)
+//! ```
+//!
+//! * IR extraction (`tools/apigen-ir`, see its package documentation) is
+//!   the only Go and the only network step. It covers 12 v1 groups (meta,
+//!   core, apps, authentication, authorization, autoscaling, coordination,
+//!   discovery, events, networking, policy, rbac): 410 messages, 1,689
+//!   fields, 216 SMP-annotated fields, 138 defaults and 42 kinds,
+//!   cross-checked against `generated.proto`, the Go markers and the
+//!   SHA-256-pinned upstream OpenAPI v3 documents (372 messages, 1,394
+//!   fields, all 42 kinds).
+//! * Generation (`crates/xtask/src/apigen`) is pure Rust with no new
+//!   dependencies: `ir.rs` loads the IR and verifies each group file's digest
+//!   against `index.json`, `model.rs` lowers it and enforces every invariant,
+//!   `emit.rs` prints one module per group plus a crate `mod.rs`.
+//!   `schema.rs.in` (the shared descriptor contract) is emitted once into
+//!   `rk-api-meta`. There is one crate per group; each depends only on
+//!   `rk-api-meta`, or also on `rk-api-core`, and the integration tests
+//!   compile each alone under `rustc -D warnings`.
+//! * Path confinement: manifest `ir` / `out_dir` paths are plain relative
+//!   paths, output directories are pairwise disjoint and do not overlap the
+//!   IR, crate names are plain Cargo identifiers, the manifest itself and
+//!   every IR / output path are refused when they (or a parent below the
+//!   repository root) are symlinks, and outputs are written atomically.
+//! * Gate: `cargo xtask apigen --check` (Tier-1, `scripts/ci-tier1.sh`)
+//!   lists every missing, stale or unexpected file in about 70 ms.
+//!
+//! ## Table layout (zero relocations)
+//!
+//! Every row is `#[repr(C)]` plain integers with a compile-time size
+//! assertion: no `&'static str`, slice or function pointer, so the tables
+//! live entirely in `.rodata` and add no dynamic relocations to a PIE.
+//! Strings are `NameRef { off: u16, len: u16 }` into each group's
+//! deduplicated `NAMES` blob; messages are global `MsgId: u16`; fields are
+//! `u8` indexes. Typed access is static dispatch (`Message::visit_field` /
+//! `visit_field_mut` as a `match`, generic `FieldVisitor(Mut)` /
+//! `ValueVisitor(Mut)`): no `dyn`, no vtables, no relocations.
+//!
+//! | Table         | Row                  | Content |
+//! |---------------|----------------------|---------|
+//! | `NAMES`       | `[u8; N]`            | JSON / type names, merge keys, GVK strings, default literals (substring-deduplicated) |
+//! | `MESSAGES`    | `MessageDesc`, 14 B  | name, field range, proto-order range, tag-LUT range, max tag, flags |
+//! | `FIELDS`      | `FieldDesc`, 8 B     | name (`u16` off + `u8` len), element `MsgId`, tag `u8`, `Kind` (5 bits) + `Shape` (3 bits), flags |
+//! | `PROTO_ORDER` | `u8`                 | field indexes sorted by tag (encoding) |
+//! | `TAG_LUT`     | `u8`                 | dense tag → field index, 255 = unknown (decoding) |
+//! | `SMP`         | `SmpMeta`, 14 B      | patch strategy, merge key, listType, list-map keys, mapType / structType |
+//! | `DEFAULTS`    | `DefaultEntry`, 24 B | message, field, root, op, JSON literal, upstream function, rule, gate |
+//! | `KINDS`       | `KindEntry`, 38 B    | GVK, list kind, plural, singular, scope, short names, categories, subresources |
+//! | `NAME_LISTS`  | `NameRef`, 4 B       | list-map keys, short names, categories, subresources |
+//!
+//! `FieldDesc` packs losslessly to 8 B (`name_off u16 + msg u16 + tag u8 +
+//! name_len u8 + kind_shape u8 + flags u8`; was 10 B, saving 3,378 B over
+//! 1,689 fields). The largest Phase-1 protobuf tag is 44; a tag above 255
+//! aborts generation (`OffsetOverflow { table: "FieldDesc.tag" }`).
+//!
+//! ## Measured on a gboat `large` sandbox
+//!
+//! 8 vCPUs (AMD EPYC 7B12), rustc 1.100.1, GNU ld 2.42.
+//!
+//! | group               | crate                   | messages | fields | NAMES B | table B |
+//! |---------------------|-------------------------|---------:|-------:|--------:|--------:|
+//! | `meta/v1`           | `rk-api-meta`           |       38 |    162 |    1441 |    3930 |
+//! | `core/v1`           | `rk-api-core`           |      243 |   1069 |   11440 |   31105 |
+//! | `apps/v1`           | `rk-api-apps`           |       30 |    135 |    1578 |    4264 |
+//! | `authentication/v1` | `rk-api-authentication` |       10 |     32 |     402 |    1023 |
+//! | `authorization/v1`  | `rk-api-authorization`  |       15 |     54 |     634 |    1697 |
+//! | `autoscaling/v1`    | `rk-api-autoscaling`    |        8 |     26 |     456 |     928 |
+//! | `coordination/v1`   | `rk-api-coordination`   |        3 |     13 |     160 |     369 |
+//! | `discovery/v1`      | `rk-api-discovery`      |        8 |     27 |     329 |     871 |
+//! | `events/v1`         | `rk-api-events`         |        3 |     21 |     239 |     532 |
+//! | `networking/v1`     | `rk-api-networking`     |       35 |     89 |    1047 |    2955 |
+//! | `policy/v1`         | `rk-api-policy`         |        5 |     21 |     328 |     685 |
+//! | `rbac/v1`           | `rk-api-rbac`           |       12 |     40 |     401 |    1329 |
+//! | **total**           | 12 crates               |  **410** |**1689**|**18455**|**49688**|
+//!
+//! Release link (opt-level s, fat LTO, PIE):
+//!
+//! | build | binary               |   file |  .text | .rodata | .data.rel.ro | .rela.dyn | .rela.plt | .relr.dyn | dyn relocs |
+//! |-------|----------------------|-------:|-------:|--------:|-------------:|----------:|----------:|----------:|-----------:|
+//! | RELR  | baseline             | 277304 | 217376 |   20559 |         5672 |      1392 |        48 |       128 |        343 |
+//! | RELR  | probe                | 555448 | 417376 |   77279 |         5672 |      1392 |        48 |       128 |        343 |
+//! | RELR  | **probe - baseline** | 278144 | 200000 |   56720 |        **0** |         0 |         0 |         0 |      **0** |
+//! | RELA  | baseline             | 283840 | 217376 |   20559 |         5672 |      8184 |        48 |         0 |        343 |
+//! | RELA  | probe                | 561984 | 417376 |   77279 |         5672 |      8184 |        48 |         0 |        343 |
+//! | RELA  | **probe - baseline** | 278144 | 200000 |   56720 |        **0** |         0 |         0 |         0 |      **0** |
+//!
+//! * Tables: all 12 groups add 49.7 KB of tables; the rest of the 56.7 KB
+//!   `.rodata` delta is probe strings plus the PC-relative jump tables of the
+//!   generated `visit_field` / `visit_field_mut` `match`es.
+//! * Tables plus accessors add +0 B `.data.rel.ro` and +0 dynamic
+//!   relocations (`.rela.dyn`, `.rela.plt`, `.relr.dyn`) under RELR and RELA.
+//! * The +200 KB `.text` is the probe's generic visitor monomorphized for all
+//!   410 messages × {shared, mutable}; a consumer pays only for the visitors
+//!   it instantiates.
+//! * The baseline shares the probe's std `BTreeMap` runtime (two
+//!   `navigate.rs` panic `Location`s, one relocation each), so the delta is
+//!   the generated code alone.
+//!
+//! Refresh this section from the output of `cargo xtask apigen --measure`
+//! on a gboat `large` sandbox whenever the IR or the table layout changes.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::emit::GeneratedFile;
 use super::model::{GroupModel, Model};
@@ -100,11 +224,60 @@ fn crate_ident(name: &str) -> String {
     name.replace('-', "_")
 }
 
-fn write_file(path: &Path, contents: &str) -> Result<(), String> {
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+/// Creates `dir` (one component, parent must exist). Never follows a
+/// symlink: `mkdir` fails with `AlreadyExists` on any existing entry,
+/// including a symlink planted at that name.
+fn create_fresh_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// Writes a new file. `create_new` (`O_CREAT | O_EXCL`) never opens an
+/// existing file and never follows a symlink at `path`, so nothing outside
+/// the fresh probe directory can be written through a planted link.
+pub fn write_new_file(path: &Path, contents: &str) -> Result<(), String> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(contents.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Prepares `<measure dir>/run-<pid>-<nanos>-<seq>`, a directory this process
+/// just created (so nothing in it predates the run). The measure directory
+/// itself is created if missing and must be a real directory, not a symlink.
+pub fn fresh_probe_dir(base: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let md = fs::symlink_metadata(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    if md.file_type().is_symlink() {
+        return Err(format!(
+            "{}: measure directory is a symbolic link; apigen --measure refuses to write \
+             through symlinks",
+            base.display()
+        ));
     }
-    fs::write(path, contents).map_err(|e| format!("{}: {e}", path.display()))
+    if !md.is_dir() {
+        return Err(format!("{}: not a directory", base.display()));
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for _ in 0..64 {
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("run-{}-{nanos}-{seq}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "{}: could not create a fresh probe directory",
+        base.display()
+    ))
 }
 
 /// Visitors that walk a value through the generated `Message` / `Value`
@@ -306,14 +479,24 @@ fn main() {
 }
 "#;
 
-/// Writes the probe workspace; returns the directory.
+/// Writes the probe workspace into a fresh, uniquely named directory below
+/// `dir` (see [`fresh_probe_dir`]); returns that directory.
+///
+/// Every crate name was validated by the manifest
+/// ([`super::manifest::validate_crate_name`]) before it reaches a path join
+/// here, every directory is created with `create_dir` and every file with
+/// `create_new`, so nothing is ever written through a symlink.
 pub fn write_probe(root: &Path, dir: &Path, model: &Model) -> Result<PathBuf, String> {
-    let dir = if dir.is_absolute() {
+    let base = if dir.is_absolute() {
         dir.to_path_buf()
     } else {
         root.join(dir)
     };
+    for c in &model.crates {
+        super::manifest::validate_crate_name(&c.spec.name)?;
+    }
     let root_abs = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let dir = fresh_probe_dir(&base)?;
     let mut members = Vec::new();
     for c in &model.crates {
         members.push(format!("\"{}\"", c.spec.name));
@@ -321,7 +504,9 @@ pub fn write_probe(root: &Path, dir: &Path, model: &Model) -> Result<PathBuf, St
         for d in &c.spec.deps {
             let _ = writeln!(deps, "{d} = {{ path = \"../{d}\" }}");
         }
-        write_file(
+        create_fresh_dir(&dir.join(&c.spec.name))?;
+        create_fresh_dir(&dir.join(&c.spec.name).join("src"))?;
+        write_new_file(
             &dir.join(&c.spec.name).join("Cargo.toml"),
             &format!(
                 "[package]\nname = \"{}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
@@ -330,8 +515,8 @@ pub fn write_probe(root: &Path, dir: &Path, model: &Model) -> Result<PathBuf, St
             ),
         )?;
         let gen_mod = root_abs.join(&c.out_dir).join("mod.rs");
-        write_file(
-            &dir.join(&c.spec.name).join("src/lib.rs"),
+        write_new_file(
+            &dir.join(&c.spec.name).join("src").join("lib.rs"),
             &crate_lib_rs(&c.spec, &gen_mod),
         )?;
     }
@@ -339,20 +524,24 @@ pub fn write_probe(root: &Path, dir: &Path, model: &Model) -> Result<PathBuf, St
     for c in &model.crates {
         let _ = writeln!(all_deps, "{0} = {{ path = \"../{0}\" }}", c.spec.name);
     }
-    write_file(
+    for sub in ["probe", "baseline"] {
+        create_fresh_dir(&dir.join(sub))?;
+        create_fresh_dir(&dir.join(sub).join("src"))?;
+    }
+    write_new_file(
         &dir.join("probe/Cargo.toml"),
         &format!(
             "[package]\nname = \"probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
              [dependencies]\n{all_deps}"
         ),
     )?;
-    write_file(&dir.join("probe/src/main.rs"), &probe_main(model))?;
-    write_file(
+    write_new_file(&dir.join("probe/src/main.rs"), &probe_main(model))?;
+    write_new_file(
         &dir.join("baseline/Cargo.toml"),
         "[package]\nname = \"baseline\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n",
     )?;
-    write_file(&dir.join("baseline/src/main.rs"), BASELINE_MAIN)?;
-    write_file(
+    write_new_file(&dir.join("baseline/src/main.rs"), BASELINE_MAIN)?;
+    write_new_file(
         &dir.join("Cargo.toml"),
         &format!(
             "# Generated by `cargo xtask apigen --measure`; not part of the RustKube workspace.\n\
@@ -497,8 +686,32 @@ pub fn elf_stats(b: &[u8]) -> Option<ElfStats> {
     Some(st)
 }
 
-fn cargo_build(dir: &Path, target: &Path, rustflags: &str) -> Result<(), String> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+/// Environment variable that overrides the cargo used by `--measure`.
+///
+/// `cargo xtask ...` (the alias) runs xtask through cargo, which always
+/// overwrites `CARGO` with its own path before spawning it, so
+/// `CARGO=/bin/false cargo xtask apigen --measure` cannot override anything.
+/// `XTASK_CARGO` survives the alias.
+pub const XTASK_CARGO_ENV: &str = "XTASK_CARGO";
+
+/// The cargo `--measure` builds the probe with: `--cargo <path>`, else
+/// `$XTASK_CARGO`, else `$CARGO` (set by cargo for `cargo xtask` and by
+/// `cargo test`), else `cargo` from `PATH`. Empty values count as unset.
+pub fn resolve_cargo(
+    flag: Option<&Path>,
+    xtask_cargo: Option<OsString>,
+    cargo: Option<OsString>,
+) -> PathBuf {
+    if let Some(p) = flag.filter(|p| !p.as_os_str().is_empty()) {
+        return p.to_path_buf();
+    }
+    xtask_cargo
+        .filter(|v| !v.is_empty())
+        .or_else(|| cargo.filter(|v| !v.is_empty()))
+        .map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
+}
+
+fn cargo_build(cargo: &Path, dir: &Path, target: &Path, rustflags: &str) -> Result<(), String> {
     let out = Command::new(cargo)
         .args(["build", "--release", "--quiet", "--manifest-path"])
         .arg(dir.join("Cargo.toml"))
@@ -507,11 +720,16 @@ fn cargo_build(dir: &Path, target: &Path, rustflags: &str) -> Result<(), String>
         .env("RUSTFLAGS", rustflags)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .output()
-        .map_err(|e| format!("spawning cargo: {e}"))?;
+        .map_err(|e| format!("spawning {}: {e}", cargo.display()))?;
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        Err(format!(
+            "{} exited with {}: {}",
+            cargo.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ))
     }
 }
 
@@ -555,10 +773,13 @@ pub fn table_bytes(model: &Model) -> (usize, Vec<(String, usize)>) {
     (total, rows)
 }
 
-/// Builds the probe and renders the Markdown report.
+/// Builds the probe with `cargo` (see [`resolve_cargo`]) and renders the
+/// Markdown report. The fresh probe directory is removed after a successful
+/// measurement and kept (and named in the error) after a failed one.
 pub fn run(
     root: &Path,
     dir: &Path,
+    cargo: &Path,
     model: &Model,
     files: &[GeneratedFile],
 ) -> Result<String, String> {
@@ -567,6 +788,17 @@ pub fn run(
         return Err("generated output is stale; run `cargo xtask apigen` before --measure".into());
     }
     let dir = write_probe(root, dir, model)?;
+    match measure_in(&dir, cargo, model) {
+        Ok(mut r) => {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = writeln!(r, "probe workspace: `{}` (removed)", dir.display());
+            Ok(r)
+        }
+        Err(e) => Err(format!("{e}\n(probe workspace kept at {})", dir.display())),
+    }
+}
+
+fn measure_in(dir: &Path, cargo: &Path, model: &Model) -> Result<String, String> {
     let mut r = String::new();
     let fields: usize = model.groups.iter().map(GroupModel::field_count).sum();
     let names: usize = model.groups.iter().map(|g| g.names.as_str().len()).sum();
@@ -602,7 +834,7 @@ pub fn run(
     let mut probe_out = String::new();
     for (label, flags) in variants {
         let target = dir.join(format!("target-{}", label.to_ascii_lowercase()));
-        cargo_build(&dir, &target, flags).map_err(|e| {
+        cargo_build(cargo, dir, &target, flags).map_err(|e| {
             format!("apigen --measure: {label} build of the probe workspace failed:\n{e}")
         })?;
         let mut pair = Vec::new();
@@ -645,13 +877,96 @@ pub fn run(
         }
     }
     let _ = writeln!(r, "\nprobe output: `{probe_out}`");
-    let _ = writeln!(r, "probe workspace: `{}`", dir.display());
     Ok(r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::elf_stats;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn temp(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "apigen-measure-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).expect("mkdir");
+        d
+    }
+
+    #[test]
+    fn cargo_override_precedence() {
+        let os = |s: &str| Some(OsString::from(s));
+        let r = super::resolve_cargo;
+        assert_eq!(
+            r(Some(Path::new("/bin/false")), os("/x"), os("/y")),
+            PathBuf::from("/bin/false")
+        );
+        // `cargo xtask` sets CARGO to itself; XTASK_CARGO still wins.
+        assert_eq!(
+            r(None, os("/bin/false"), os("/usr/bin/cargo")),
+            PathBuf::from("/bin/false")
+        );
+        assert_eq!(r(None, None, os("/bin/false")), PathBuf::from("/bin/false"));
+        assert_eq!(r(None, os(""), os("/c")), PathBuf::from("/c"));
+        assert_eq!(r(Some(Path::new("")), None, None), PathBuf::from("cargo"));
+        assert_eq!(r(None, None, None), PathBuf::from("cargo"));
+    }
+
+    #[test]
+    fn fresh_probe_dirs_are_unique_and_new() {
+        let base = temp("fresh");
+        let a = super::fresh_probe_dir(&base.join("m")).expect("fresh a");
+        let b = super::fresh_probe_dir(&base.join("m")).expect("fresh b");
+        assert_ne!(a, b);
+        assert!(a.starts_with(base.join("m")) && a.is_dir() && b.is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_measure_dir_and_probe_files() {
+        use std::os::unix::fs::symlink;
+        let base = temp("sym");
+        let victim = temp("sym-victim");
+        // The measure directory itself is a symlink to a victim directory.
+        let link = base.join("measure");
+        symlink(&victim, &link).expect("symlink");
+        let r = super::fresh_probe_dir(&link);
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("symbolic link")),
+            "{r:?}"
+        );
+        assert_eq!(fs::read_dir(&victim).expect("read_dir").count(), 0);
+
+        // A probe file path already holding a symlink to a victim file is
+        // never followed (create_new / O_EXCL).
+        let target = victim.join("victim.rs");
+        fs::write(&target, "victim").expect("write");
+        let planted = base.join("Cargo.toml");
+        symlink(&target, &planted).expect("symlink");
+        assert!(super::write_new_file(&planted, "pwned").is_err());
+        assert_eq!(fs::read_to_string(&target).expect("read"), "victim");
+        // A dangling symlink is not created through either.
+        let dangling = base.join("lib.rs");
+        let dangling_target = victim.join("created.rs");
+        symlink(&dangling_target, &dangling).expect("symlink");
+        assert!(super::write_new_file(&dangling, "pwned").is_err());
+        assert!(!dangling_target.exists());
+        // ... and a fresh directory is never created through a symlink.
+        let dir_link = base.join("probe");
+        symlink(&victim, &dir_link).expect("symlink");
+        assert!(super::create_fresh_dir(&dir_link).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&victim);
+    }
 
     #[test]
     fn rejects_non_elf() {

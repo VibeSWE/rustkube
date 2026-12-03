@@ -107,7 +107,7 @@ func (x *extractor) checkOpenAPI(dir string) (*openAPIReport, error) {
 				if err := json.Unmarshal(raw, &s); err != nil {
 					return nil, fmt.Errorf("OpenAPI %s: %w", ref, err)
 				}
-				if err := x.checkOpenAPIMsg(m, ref, &s, markerDefaults); err != nil {
+				if err := x.checkOpenAPIMsg(m, &s, markerDefaults); err != nil {
 					return nil, fmt.Errorf("OpenAPI vs IR %s: %w", ref, err)
 				}
 			}
@@ -190,7 +190,7 @@ func isZeroJSON(v string) bool {
 	return false
 }
 
-func (x *extractor) checkOpenAPIMsg(m *msgState, ref string, s *oaSchema, markerDefaults map[string]string) error {
+func (x *extractor) checkOpenAPIMsg(m *msgState, s *oaSchema, markerDefaults map[string]string) error {
 	flat := x.flatJSON(m)
 	var props []string
 	for p := range s.Properties {
@@ -205,12 +205,14 @@ func (x *extractor) checkOpenAPIMsg(m *msgState, ref string, s *oaSchema, marker
 	if s.MapType != m.ir.StructType {
 		return fmt.Errorf("x-kubernetes-map-type %q != +structType %q", s.MapType, m.ir.StructType)
 	}
-	for i, f := range m.ir.Fields {
-		if f.Inline {
-			continue // checked on the inline struct's own definition
-		}
+	// Every flattened member is checked against the property it becomes,
+	// including members of inline structs (TypeMeta's kind / apiVersion,
+	// ListMeta, ...): inline-only structs have no OpenAPI definition of their
+	// own, so this is the only place their types are cross-checked.
+	for _, ff := range x.flatFields(m) {
+		f := ff.owner.ir.Fields[ff.i]
 		p := s.Properties[f.JSON]
-		if err := x.checkOAFieldType(f, m.elems[i], p); err != nil {
+		if err := x.checkOAFieldType(f, ff.owner.elems[ff.i], p); err != nil {
 			return fmt.Errorf("%s: %w", f.JSON, err)
 		}
 		checks := []struct {
@@ -228,7 +230,8 @@ func (x *extractor) checkOpenAPIMsg(m *msgState, ref string, s *oaSchema, marker
 				return fmt.Errorf("%s: %s %q != IR %q", f.JSON, c.what, c.oa, c.mine)
 			}
 		}
-		mine, hasMine := markerDefaults[ref+"#"+f.JSON]
+		// +default markers are keyed by the struct that declares the field.
+		mine, hasMine := markerDefaults[msgRef(ff.owner.t, ff.owner.g)+"#"+f.JSON]
 		if raw, ok := p["default"]; ok {
 			oa, err := canonicalJSON(string(raw))
 			if err != nil {
@@ -245,6 +248,27 @@ func (x *extractor) checkOpenAPIMsg(m *msgState, ref string, s *oaSchema, marker
 		}
 	}
 	return nil
+}
+
+// flatField is one flattened JSON member: field i of owner, where owner is
+// the message itself or a struct reached through inline fields.
+type flatField struct {
+	owner *msgState
+	i     int
+}
+
+// flatFields lists the flattened JSON members of m in the order flatJSON
+// names them, descending into inline structs.
+func (x *extractor) flatFields(m *msgState) []flatField {
+	var out []flatField
+	for i, f := range m.ir.Fields {
+		if f.Inline {
+			out = append(out, x.flatFields(x.msgs[m.elems[i]])...)
+			continue
+		}
+		out = append(out, flatField{owner: m, i: i})
+	}
+	return out
 }
 
 // oaComponentPrefix prefixes every `$ref` into the document's schemas.

@@ -264,9 +264,51 @@ func checkScalarFits(kind string, val any) bool {
 	return false
 }
 
+// checkLiteralFits reports whether a decoded JSON default literal fits an IR
+// field type by shape first, then element kind: a list needs a JSON array
+// whose every element fits, a map a JSON object whose every value fits, and a
+// map of slices an object of arrays. A scalar is never a container default
+// (`9` is not a ResourceList), and a container is never a scalar default.
+func checkLiteralFits(t irType, val any) bool {
+	elems := func(v any) bool {
+		arr, ok := v.([]any)
+		if !ok {
+			return false
+		}
+		for _, e := range arr {
+			if !checkScalarFits(t.Kind, e) {
+				return false
+			}
+		}
+		return true
+	}
+	switch t.Shape {
+	case "value", "ptr":
+		return checkScalarFits(t.Kind, val)
+	case "list":
+		return elems(val)
+	case "map", "map_list":
+		obj, ok := val.(map[string]any)
+		if !ok {
+			return false
+		}
+		for _, v := range obj {
+			if t.Shape == "map" && !checkScalarFits(t.Kind, v) {
+				return false
+			}
+			if t.Shape == "map_list" && !elems(v) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // checkDefaultValue rejects defaults whose op or JSON literal cannot apply to
 // the field's shape and kind. Computed defaults may omit the literal; when
-// they carry one (the typical result), it must fit the element kind too.
+// they carry one (the typical result), it must fit the field's shape (JSON
+// array for a list, JSON object for a map) and element kind too.
 func checkDefaultValue(f *irField, op, v string) error {
 	switch op {
 	case "computed":
@@ -277,10 +319,8 @@ func checkDefaultValue(f *irField, op, v string) error {
 		if err != nil {
 			return err
 		}
-		if f.Type.Shape == "value" || f.Type.Shape == "ptr" {
-			if !checkScalarFits(f.Type.Kind, val) {
-				return fmt.Errorf("computed default %s does not fit kind %s", v, f.Type.Kind)
-			}
+		if !checkLiteralFits(f.Type, val) {
+			return fmt.Errorf("computed default %s does not fit %s %s", v, f.Type.Shape, f.Type.Kind)
 		}
 		return nil
 	case "allocate_if_nil":
@@ -308,8 +348,8 @@ func checkDefaultValue(f *irField, op, v string) error {
 	if err != nil {
 		return err
 	}
-	if !checkScalarFits(f.Type.Kind, val) {
-		return fmt.Errorf("default %s does not fit kind %s", v, f.Type.Kind)
+	if !checkLiteralFits(f.Type, val) {
+		return fmt.Errorf("default %s does not fit %s %s", v, f.Type.Shape, f.Type.Kind)
 	}
 	return nil
 }
