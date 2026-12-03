@@ -371,15 +371,25 @@ impl ServiceAccountTokenProjection {
 /// Builds the payload for one bound token (obtained by the caller via
 /// `TokenRequest`).
 ///
+/// This is the single place the upstream token-mode policy is applied: the
+/// file mode is `mode_override` when the caller explicitly sets one,
+/// otherwise [`token_file_mode`]`(default_mode, fs_user, fs_group)` —
+/// [`TOKEN_OWNER_MODE`] (`0600`) whenever `fs_user` or `fs_group` is set.
+/// `fs_user` / `fs_group` are the *effective* values (token-level override,
+/// else volume-level). The file is owned by `fs_user`.
+///
 /// # Errors
 /// As [`ServiceAccountTokenProjection::validate`].
 pub fn token_payload(
     proj: &ServiceAccountTokenProjection,
     token: &[u8],
-    mode: u32,
+    default_mode: u32,
+    mode_override: Option<u32>,
     fs_user: Option<u32>,
+    fs_group: Option<u32>,
 ) -> Result<Payload> {
     proj.validate()?;
+    let mode = mode_override.unwrap_or_else(|| token_file_mode(default_mode, fs_user, fs_group));
     let (p, f) = checked_file(&proj.path, token.to_vec(), mode, fs_user)?;
     Ok(Payload::from([(p, f)]))
 }
@@ -404,12 +414,16 @@ pub enum ProjectionSource<'a> {
         projection: &'a ServiceAccountTokenProjection,
         /// The token obtained via `TokenRequest`.
         token: &'a [u8],
-        /// Owner for the token file (uniform `runAsUser` across containers).
+        /// Owner override for the token file (uniform `runAsUser` across
+        /// containers); `None` inherits the volume-level `fs_user` of
+        /// [`projected_payload`].
         fs_user: Option<u32>,
-        /// The pod's `fsGroup`. With `fs_user` or `fs_group` set the token
-        /// file mode is `0600` ([`token_file_mode`]); the group permissions
-        /// are then added by [`crate::AtomicWriter::with_fs_group`] on each
-        /// staged generation before it goes live.
+        /// `fsGroup` override; `None` inherits the volume-level `fs_group`
+        /// of [`projected_payload`]. With an effective `fs_user` or
+        /// `fs_group` the token file mode is `0600` ([`token_file_mode`]);
+        /// the group permissions are then added by
+        /// [`crate::AtomicWriter::with_fs_group`] on each staged generation
+        /// before it goes live.
         fs_group: Option<u32>,
     },
 }
@@ -427,8 +441,9 @@ pub struct ProjectedPayload {
 /// Merges `sources` in declaration order (later sources overwrite earlier
 /// ones on path collision, exactly like the kubelet's projected
 /// `collectData`). `default_mode` applies to items without a `mode` and to
-/// tokens, except that a token with `fsUser`/`fsGroup` gets `0600`
-/// ([`token_file_mode`], upstream `projected.go`).
+/// tokens, except that a token with an *effective* `fsUser`/`fsGroup`
+/// (token-level value, else the volume-level `fs_user` / `fs_group` passed
+/// here) gets `0600` ([`token_payload`], upstream `projected.go`).
 ///
 /// # Errors
 /// Any per-source error.
@@ -436,6 +451,7 @@ pub fn projected_payload(
     sources: &[ProjectionSource<'_>],
     default_mode: u32,
     fs_user: Option<u32>,
+    fs_group: Option<u32>,
 ) -> Result<ProjectedPayload> {
     let mut merged = ProjectedPayload::default();
     for source in sources {
@@ -448,13 +464,15 @@ pub fn projected_payload(
             ProjectionSource::ServiceAccountToken {
                 projection,
                 token,
-                fs_user,
-                fs_group,
+                fs_user: token_fs_user,
+                fs_group: token_fs_group,
             } => token_payload(
                 projection,
                 token,
-                token_file_mode(default_mode, *fs_user, *fs_group),
-                *fs_user,
+                default_mode,
+                None,
+                token_fs_user.or(fs_user),
+                token_fs_group.or(fs_group),
             )?,
         };
         for (path, file) in part {

@@ -101,11 +101,16 @@ fn open_dir(parent: BorrowedFd<'_>, name: &str) -> Result<OwnedFd> {
 ///
 /// Idempotent: if `parent/name` is already an active tmpfs mountpoint (pod
 /// sync retry, kubelet restart), that mount is adopted and its contents are
-/// kept — a second tmpfs is never stacked over live volume data.
+/// kept — a second tmpfs is never stacked over live volume data. The
+/// existing tmpfs is only adopted if it is at least as strict as a fresh
+/// mount would be (`nosuid,nodev`, capacity within `size_limit_bytes`,
+/// `noswap` when required); otherwise setup fails closed and the existing
+/// mount and its contents are left untouched.
 ///
 /// # Errors
 /// [`Error::InvalidVolumeName`] or [`Error::Mount`] (including when
-/// `parent/name` is a mountpoint of a non-tmpfs filesystem).
+/// `parent/name` is a mountpoint of a non-tmpfs filesystem, or a weaker
+/// tmpfs: [`rk_mount::Error::AdoptMismatch`]).
 pub fn setup_volume_dir(
     parent: impl AsFd,
     name: &str,
@@ -133,21 +138,6 @@ fn setup_volume_dir_with(
         fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
         return Ok(EmptyDirVolume { dir, mount: None });
     };
-    // Already set up (retry / restart): reuse, never stack a second tmpfs.
-    if let Some(existing) = TmpfsMount::adopt(parent, &dir)? {
-        if noswap == NoSwap::Required && !existing.noswap {
-            return Err(rk_mount::Error::Unsupported {
-                what: "existing tmpfs volume is not mounted noswap",
-                errno: Errno::OPNOTSUPP,
-            }
-            .into());
-        }
-        return Ok(EmptyDirVolume {
-            dir,
-            mount: Some(existing),
-        });
-    }
-    fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
     let opts = TmpfsOptions {
         size_bytes: size_limit_bytes.filter(|&n| n > 0),
         mode,
@@ -155,6 +145,15 @@ fn setup_volume_dir_with(
         attrs: MountAttrs::hardened(),
         ..TmpfsOptions::default()
     };
+    // Already set up (retry / restart): reuse, never stack a second tmpfs —
+    // but only if it satisfies `opts` (size cap, hardening, noswap).
+    if let Some(existing) = TmpfsMount::adopt(parent, &dir, &opts)? {
+        return Ok(EmptyDirVolume {
+            dir,
+            mount: Some(existing),
+        });
+    }
+    fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
     let mount = mount_tmpfs(&dir, &opts)?;
     // Re-open through the mount so `dir()` is the tmpfs root, not the
     // covered directory underneath it.

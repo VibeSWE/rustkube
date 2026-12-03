@@ -54,6 +54,13 @@ pub enum Error {
         /// The expected file type.
         expected: &'static str,
     },
+    /// An already-attached mount was found where one was about to be
+    /// created, but it is weaker than requested (missing `nosuid` / `nodev`
+    /// / `noexec` / `ro`, or larger than the size cap). Nothing was changed.
+    AdoptMismatch {
+        /// Which requirement the existing mount fails.
+        reason: &'static str,
+    },
     /// An operation failed *and* undoing its partial effect (e.g. detaching
     /// a just-attached mount) failed too. Both errors are kept; the caller
     /// must treat the target as possibly still mounted.
@@ -79,7 +86,10 @@ impl Error {
             Self::Escape { .. } => Some(Errno::XDEV),
             Self::Sys { errno, .. } | Self::Unsupported { errno, .. } => Some(*errno),
             Self::RollbackFailed { cause, .. } => cause.errno(),
-            Self::InvalidPath { .. } | Self::TooDeep { .. } | Self::WrongType { .. } => None,
+            Self::InvalidPath { .. }
+            | Self::TooDeep { .. }
+            | Self::WrongType { .. }
+            | Self::AdoptMismatch { .. } => None,
         }
     }
 
@@ -101,6 +111,9 @@ impl fmt::Display for Error {
             Self::Unsupported { what, errno } => write!(f, "unsupported: {what} ({errno})"),
             Self::TooDeep { limit } => write!(f, "directory tree deeper than {limit} levels"),
             Self::WrongType { path, expected } => write!(f, "{path:?} is not a {expected}"),
+            Self::AdoptMismatch { reason } => {
+                write!(f, "refusing to adopt existing mount: {reason}")
+            }
             Self::RollbackFailed { cause, rollback } => {
                 write!(f, "{cause}; rollback also failed: {rollback}")
             }

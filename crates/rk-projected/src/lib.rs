@@ -40,8 +40,8 @@ pub use hostpath::{
     prepare_host_path, validate_host_path,
 };
 pub use payload::{
-    FileProjection, MAX_FILE_NAME_LENGTH, MAX_MODE, MAX_PATH_LENGTH, Payload, clean_item_path,
-    top_level, validate_item_path, validate_mode, validate_payload,
+    FileProjection, MAX_FILE_NAME_LENGTH, MAX_MODE, MAX_PATH_DEPTH, MAX_PATH_LENGTH, Payload,
+    clean_item_path, top_level, validate_item_path, validate_mode, validate_payload,
 };
 pub use sources::{
     ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DEFAULT_TOKEN_EXPIRATION_SECONDS,

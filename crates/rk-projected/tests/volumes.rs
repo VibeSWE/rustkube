@@ -245,6 +245,100 @@ fn memory_setup_over_foreign_mount_fails_closed() {
     m.unmount().unwrap();
 }
 
+/// HIGH: adopting an existing tmpfs is only allowed when it is at least as
+/// strict as a fresh mount: capacity within the requested size cap and
+/// `nosuid,nodev` in effect. A weaker / larger tmpfs fails closed and its
+/// contents are left untouched (never destroyed, never covered).
+#[test]
+fn adopt_refuses_larger_or_unhardened_tmpfs_and_keeps_contents() {
+    if !privileged("adopt_refuses_larger_or_unhardened_tmpfs_and_keeps_contents") {
+        return;
+    }
+    let t = TempDir::new("ed-adopt-check");
+    let preexisting = |name: &str, size: Option<u64>, attrs: rk_mount::MountAttrs| {
+        std::fs::create_dir(t.join(name)).unwrap();
+        let m = rk_mount::mount_tmpfs(
+            t.open(name),
+            &rk_mount::TmpfsOptions {
+                size_bytes: size,
+                mode: 0o777,
+                noswap: rk_mount::NoSwap::Disabled,
+                attrs,
+                ..rk_mount::TmpfsOptions::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(t.join(name).join("marker"), b"live").unwrap();
+        m
+    };
+    let memory = |bytes: u64| EmptyDirMedium::Memory {
+        size_limit_bytes: Some(bytes),
+    };
+    let assert_refused = |name: &str, medium: EmptyDirMedium, why: &str| {
+        let res = setup_empty_dir(t.open(""), name, medium);
+        assert!(
+            matches!(
+                res,
+                Err(Error::Mount(rk_mount::Error::AdoptMismatch { .. }))
+            ),
+            "{name}: {why}: {res:?}"
+        );
+        assert_eq!(
+            std::fs::read(t.join(name).join("marker")).unwrap(),
+            b"live",
+            "{name}: contents destroyed"
+        );
+        assert_eq!(mount_count(&t.join(name)), 1, "{name}: tmpfs stacked");
+    };
+
+    // 4 MiB tmpfs where a 1 MiB cap is requested.
+    let big = preexisting("big", Some(4 << 20), rk_mount::MountAttrs::hardened());
+    assert_refused("big", memory(1 << 20), "larger than the size cap");
+    // A cap at or above the existing capacity is fine (page rounding too).
+    for ok in [4 << 20, (4 << 20) - 100, 8 << 20] {
+        let v = setup_empty_dir(t.open(""), "big", memory(ok)).unwrap();
+        assert!(v.is_memory_backed());
+        drop(v);
+    }
+    setup_empty_dir(
+        t.open(""),
+        "big",
+        EmptyDirMedium::Memory {
+            size_limit_bytes: None,
+        },
+    )
+    .unwrap();
+
+    // Unlimited tmpfs (`size=0`, f_blocks == 0) where a cap is requested.
+    let unlimited = preexisting("unlimited", Some(0), rk_mount::MountAttrs::hardened());
+    assert_eq!(rfs::statvfs(t.join("unlimited")).unwrap().f_blocks, 0);
+    assert_refused("unlimited", memory(1 << 20), "no size cap");
+
+    // Right size but missing nosuid/nodev.
+    let weak = preexisting("weak", Some(1 << 20), rk_mount::MountAttrs::default());
+    assert_refused("weak", memory(1 << 20), "not nosuid,nodev");
+    let no_nodev = preexisting(
+        "nonodev",
+        Some(1 << 20),
+        rk_mount::MountAttrs {
+            nodev: false,
+            ..rk_mount::MountAttrs::hardened()
+        },
+    );
+    assert_refused("nonodev", memory(1 << 20), "not nodev");
+
+    // Secret/token volumes: the same checks apply before the noswap check.
+    assert!(matches!(
+        setup_memory_backed_dir(t.open(""), "weak", Some(1 << 20)),
+        Err(Error::Mount(rk_mount::Error::AdoptMismatch { .. }))
+    ));
+    assert_eq!(std::fs::read(t.join("weak/marker")).unwrap(), b"live");
+
+    for m in [big, unlimited, weak, no_nodev] {
+        m.mount.unmount().unwrap();
+    }
+}
+
 /// `sizeLimit: 0` means "unset" (kernel default cap), never tmpfs
 /// `size=0`, which would be *unlimited*.
 #[test]

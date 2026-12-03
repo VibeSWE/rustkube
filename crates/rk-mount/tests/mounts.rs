@@ -7,6 +7,7 @@ use std::os::unix::fs::symlink;
 
 use common::{TempDir, ino, mountinfo_line, privileged};
 use rk_mount::rustix::fs::{self, RenameFlags, StatVfsMountFlags};
+use rk_mount::rustix::mount::MountFlags;
 use rk_mount::{
     Errno, Error, MountAttrs, NoSwap, Propagation, TmpfsOptions, bind_subpath, clone_tree,
     mount_tmpfs, resolve_subpath_beneath,
@@ -292,18 +293,31 @@ fn bind_of_ro_noexec_source_preserves_inherited_flags() {
     }
     let t = vol_fixture("bind-inherit");
     std::fs::create_dir(t.join("target2")).unwrap();
+    symlink("inside", t.join("vol/data/lnk")).unwrap();
     // Source: a read-only, noexec bind of vol/data.
     let src_attrs = MountAttrs {
         noexec: true,
         ..MountAttrs::hardened().read_only(true)
     };
     let src = bind_subpath(t.open("vol"), "data", t.open("target"), &src_attrs).unwrap();
+    // ... additionally made `nosymfollow` (Linux >= 5.10), which no
+    // `MountAttrs` field requests: it must still survive re-publication.
+    assert_eq!(std::fs::read(t.join("target/lnk")).unwrap(), b"inside");
+    rk_mount::rustix::mount::mount_remount(
+        t.join("target"),
+        MountFlags::BIND
+            | rk_mount::inherited_mount_flags(src.root()).unwrap()
+            | MountFlags::NOSYMFOLLOW,
+        "",
+    )
+    .expect("MS_NOSYMFOLLOW (Linux >= 5.10)");
     let src_flags = fs::statvfs(t.join("target")).unwrap().f_flag;
-    assert!(src_flags.contains(StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOEXEC));
-    let flags = rk_mount::inherited_mount_flags(src.root()).unwrap();
-    assert!(flags.contains(
-        rk_mount::rustix::mount::MountFlags::RDONLY | rk_mount::rustix::mount::MountFlags::NOEXEC
+    assert!(src_flags.contains(
+        StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOEXEC | rk_mount::ST_NOSYMFOLLOW
     ));
+    assert_eloop(&t.join("target/lnk"));
+    let flags = rk_mount::inherited_mount_flags(src.root()).unwrap();
+    assert!(flags.contains(MountFlags::RDONLY | MountFlags::NOEXEC | MountFlags::NOSYMFOLLOW));
 
     // Re-publish the read-only source with the *weaker* default attributes.
     let weak = MountAttrs::hardened();
@@ -315,6 +329,7 @@ fn bind_of_ro_noexec_source_preserves_inherited_flags() {
         StatVfsMountFlags::NOEXEC,
         StatVfsMountFlags::NOSUID,
         StatVfsMountFlags::NODEV,
+        rk_mount::ST_NOSYMFOLLOW,
     ] {
         assert!(
             vfs.f_flag.contains(flag),
@@ -325,16 +340,31 @@ fn bind_of_ro_noexec_source_preserves_inherited_flags() {
     let err = std::fs::write(t.join("target2/new"), b"x").unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc_erofs()), "{err}");
     let line = mountinfo_line(&t.join("target2")).unwrap();
-    assert!(line.contains(" ro,") && line.contains("noexec"), "{line}");
+    assert!(
+        line.contains(" ro,") && line.contains("noexec") && line.contains("nosymfollow"),
+        "{line}"
+    );
+    // Symlinks on the re-published mount are still never followed.
+    assert_eloop(&t.join("target2/lnk"));
     // Re-applying weaker attrs to the live mount cannot loosen it either.
     m.remount_bind(&weak).unwrap();
     let vfs = fs::statvfs(t.join("target2")).unwrap();
-    assert!(
-        vfs.f_flag
-            .contains(StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOEXEC)
-    );
+    assert!(vfs.f_flag.contains(
+        StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOEXEC | rk_mount::ST_NOSYMFOLLOW
+    ));
+    assert_eloop(&t.join("target2/lnk"));
     m.unmount().unwrap();
     src.unmount().unwrap();
+}
+
+fn assert_eloop(path: &std::path::Path) {
+    let err = std::fs::read(path).expect_err("nosymfollow mount followed a symlink");
+    assert_eq!(
+        err.raw_os_error(),
+        Some(Errno::LOOP.raw_os_error()),
+        "{}: {err}",
+        path.display()
+    );
 }
 
 /// The atime policy of the source survives the bind remount.

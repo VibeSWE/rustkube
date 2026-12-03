@@ -16,9 +16,9 @@ use common::{TempDir, ino, privileged};
 use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
 use rk_mount::{MountAttrs, clone_tree, resolve_subpath_beneath};
 use rk_projected::{
-    AtomicWriter, DATA_DIR_NAME, DEFAULT_MODE, Error, FileProjection, NEW_DATA_DIR_NAME, Payload,
-    ProjectionSource, ServiceAccountTokenProjection, TokenLifetime, TokenRotator,
-    is_generation_name, projected_payload, token_payload, utc_timestamp,
+    AtomicWriter, DATA_DIR_NAME, DEFAULT_MODE, Error, FileProjection, MAX_PATH_DEPTH,
+    NEW_DATA_DIR_NAME, Payload, ProjectionSource, ServiceAccountTokenProjection, TokenLifetime,
+    TokenRotator, is_generation_name, projected_payload, token_payload, utc_timestamp,
 };
 
 fn at(secs: u64) -> SystemTime {
@@ -367,6 +367,46 @@ fn invalid_item_paths_and_modes_rejected() {
     assert_eq!(read(&t.join("a/b")), "ok");
 }
 
+/// HIGH: the deepest accepted item path stages, rotates and is swept (all
+/// fd walkers stay within their depth limit); anything deeper — including
+/// the ~2000-component paths `MAX_PATH_LENGTH` alone would admit — is
+/// rejected before a generation is staged.
+#[test]
+fn deepest_accepted_path_rotates_and_deeper_is_rejected_before_staging() {
+    let t = TempDir::new("aw-depth");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let deepest = format!("{}/f", vec!["d"; MAX_PATH_DEPTH - 1].join("/"));
+    let first = w
+        .write_at(&payload(&[(&deepest, "v1", 0o644)]), at(1))
+        .unwrap();
+    assert_eq!(read(&t.join(&deepest)), "v1");
+    // Rotation lists the old generation and sweeps it with remove_tree_at.
+    let second = w
+        .write_at(&payload(&[(&deepest, "v2", 0o644)]), at(2))
+        .unwrap();
+    assert!(second.written);
+    assert_eq!(read(&t.join(&deepest)), "v2");
+    assert_eq!(generations(&t), vec![second.generation.clone()]);
+    assert_ne!(first.generation, second.generation);
+    for n in [MAX_PATH_DEPTH + 1, 600, 2000] {
+        let too_deep = format!("{}/f", vec!["d"; n - 1].join("/"));
+        let err = w
+            .write_at(&payload(&[(&too_deep, "x", 0o644)]), at(3))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidItemPath { .. }), "{n}: {err}");
+        assert_eq!(
+            generations(&t),
+            vec![second.generation.clone()],
+            "{n}: staged"
+        );
+        assert!(!t.join(NEW_DATA_DIR_NAME).exists());
+    }
+    // Removing everything sweeps the deep generation too.
+    w.write_at(&payload(&[("x", "y", 0o644)]), at(4)).unwrap();
+    assert!(!t.join("d").exists());
+    assert_eq!(generations(&t).len(), 1);
+}
+
 #[test]
 fn fs_user_owns_token_files() {
     if !privileged("fs_user_owns_token_files") {
@@ -379,7 +419,7 @@ fn fs_user_owns_token_files() {
         audience: None,
         expiration_seconds: 3600,
     };
-    let p = token_payload(&proj, b"jwt", 0o600, Some(1234)).unwrap();
+    let p = token_payload(&proj, b"jwt", DEFAULT_MODE, None, Some(1234), None).unwrap();
     w.write_at(&p, at(1)).unwrap();
     let meta = std::fs::metadata(t.join("token")).unwrap();
     assert_eq!(meta.uid(), 1234);
@@ -462,7 +502,14 @@ fn token_rotator_rotates_at_eighty_percent_ttl() {
     };
     let mut rot = TokenRotator::new();
     let issue = |iat: u64, n: u32| -> rk_projected::Result<(Payload, TokenLifetime)> {
-        let p = token_payload(&proj, format!("jwt-{n}").as_bytes(), 0o600, None)?;
+        let p = token_payload(
+            &proj,
+            format!("jwt-{n}").as_bytes(),
+            0o600,
+            None,
+            None,
+            None,
+        )?;
         Ok((p, TokenLifetime::new(iat, 3600)))
     };
     let first = rot
@@ -675,7 +722,7 @@ fn sa_token_0600_and_fs_group_applied_before_swap_on_rotation() {
             fs_user: None,
             fs_group: Some(GID),
         }];
-        Ok(projected_payload(&srcs, DEFAULT_MODE, None)?.payload)
+        Ok(projected_payload(&srcs, DEFAULT_MODE, None, None)?.payload)
     };
     assert_eq!(build("x").unwrap()["token"].mode, 0o600);
     let fs_group = rk_mount::FsGroupOptions {

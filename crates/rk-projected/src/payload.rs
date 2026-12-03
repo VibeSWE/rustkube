@@ -9,6 +9,19 @@ use crate::error::{Error, Result};
 pub const MAX_PATH_LENGTH: usize = 4096;
 /// Upstream `maxFileNameLength`.
 pub const MAX_FILE_NAME_LENGTH: usize = 255;
+/// Maximum number of components in a cleaned item path.
+///
+/// `MAX_PATH_LENGTH` alone would allow ~2048 components (`a/a/a/...`), far
+/// beyond the [`rk_mount::DEFAULT_MAX_DEPTH`] (512) frame limit of the
+/// fd-only walkers used for generation listing, `fsGroup` and orphan sweep
+/// (`remove_tree_at`). Rejecting deep paths up front means the writer can
+/// never stage a generation it later cannot list, rotate or remove.
+pub const MAX_PATH_DEPTH: usize = 256;
+
+// A generation adds one level (`..<timestamp>/`) on top of the item path;
+// keep a wide margin below every walker's frame limit.
+const _: () = assert!(MAX_PATH_DEPTH + 2 < rk_mount::DEFAULT_MAX_DEPTH);
+
 /// Highest permitted item mode (`0777`).
 pub const MAX_MODE: u32 = 0o777;
 
@@ -41,7 +54,9 @@ pub type Payload = BTreeMap<String, FileProjection>;
 /// Validates a payload item path exactly like upstream `validatePath`:
 /// non-empty, ≤ 4096 bytes, relative, no component > 255 bytes, no `..`
 /// component and **not starting with `..`** (which reserves `..data`,
-/// `..data_tmp` and `..<timestamp>` for the writer).
+/// `..data_tmp` and `..<timestamp>` for the writer). Additionally (beyond
+/// upstream) at most [`MAX_PATH_DEPTH`] components after cleaning, so every
+/// accepted path stays within the fd-only walkers' depth limit.
 ///
 /// The reserved-prefix check runs on the *cleaned* path
 /// ([`clean_item_path`]), so `./..data`, `.//..data_tmp` or
@@ -74,6 +89,14 @@ pub fn validate_item_path(path: &str) -> Result<()> {
         if component.len() > MAX_FILE_NAME_LENGTH {
             return Err(invalid("path component longer than 255 bytes"));
         }
+    }
+    if path
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .count()
+        > MAX_PATH_DEPTH
+    {
+        return Err(invalid("more than 256 path components"));
     }
     let cleaned = clean_item_path(path);
     if cleaned.starts_with("..") || top_level(&cleaned).starts_with("..") {

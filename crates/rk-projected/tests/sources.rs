@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use rk_projected::{
     ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DownwardApiField, DownwardApiItem, Error,
-    KeyToPath, MAX_REFRESH_INTERVAL_SECONDS, PodMetadata, ProjectionSource, SecretData,
-    SecretProjection, ServiceAccountTokenProjection, TOKEN_OWNER_MODE, TokenLifetime,
+    KeyToPath, MAX_PATH_DEPTH, MAX_REFRESH_INTERVAL_SECONDS, PodMetadata, ProjectionSource,
+    SecretData, SecretProjection, ServiceAccountTokenProjection, TOKEN_OWNER_MODE, TokenLifetime,
     configmap_payload, downward_api_payload, format_map, go_quote, projected_payload,
     secret_payload, token_file_mode, token_payload, validate_item_path,
 };
@@ -233,7 +233,7 @@ fn token_expiration_validation() {
         };
         assert!(
             matches!(
-                token_payload(&p, b"t", 0o600, None),
+                token_payload(&p, b"t", 0o600, None, None, None),
                 Err(Error::InvalidTokenExpiration(_))
             ),
             "{bad}"
@@ -245,7 +245,7 @@ fn token_expiration_validation() {
         expiration_seconds: 600,
     };
     assert_eq!(
-        token_payload(&p, b"t", 0o600, None).unwrap()["token"].data,
+        token_payload(&p, b"t", 0o600, None, None, None).unwrap()["token"].data,
         b"t"
     );
 }
@@ -294,7 +294,7 @@ fn projected_merges_in_order_later_wins() {
             fs_group: None,
         },
     ];
-    let merged = projected_payload(&sources, 0o640, None).unwrap();
+    let merged = projected_payload(&sources, 0o640, None, None).unwrap();
     assert_eq!(
         merged.payload["log"].data, b"from-secret",
         "later source wins"
@@ -358,7 +358,7 @@ fn sa_token_mode_is_0600_with_fs_user_or_fs_group() {
         }]
     };
     let mode = |fs_user, fs_group| {
-        projected_payload(&src(fs_user, fs_group), DEFAULT_MODE, None)
+        projected_payload(&src(fs_user, fs_group), DEFAULT_MODE, None, None)
             .unwrap()
             .payload["token"]
             .mode
@@ -366,6 +366,89 @@ fn sa_token_mode_is_0600_with_fs_user_or_fs_group() {
     assert_eq!(mode(None, None), 0o644);
     assert_eq!(mode(None, Some(2000)), 0o600);
     assert_eq!(mode(Some(1000), None), 0o600);
+}
+
+/// HIGH: a token source without its own `fs_user` / `fs_group` inherits the
+/// volume-level ones (never shadowed by `None`), and the `0600` policy is
+/// applied by `token_payload` itself for every caller.
+#[test]
+fn sa_token_inherits_volume_fs_user_and_fs_group() {
+    let tok = ServiceAccountTokenProjection {
+        path: "token".into(),
+        audience: None,
+        expiration_seconds: 3600,
+    };
+    let file = |token_user, token_group, vol_user, vol_group| {
+        let src = [ProjectionSource::ServiceAccountToken {
+            projection: &tok,
+            token: b"jwt",
+            fs_user: token_user,
+            fs_group: token_group,
+        }];
+        let p = projected_payload(&src, DEFAULT_MODE, vol_user, vol_group).unwrap();
+        (p.payload["token"].mode, p.payload["token"].fs_user)
+    };
+    // Volume-level fs_user only: inherited as owner, token becomes 0600.
+    assert_eq!(file(None, None, Some(1000), None), (0o600, Some(1000)));
+    // Volume-level fs_group only: 0600.
+    assert_eq!(file(None, None, None, Some(2000)), (0o600, None));
+    // Token-level values override the volume-level ones.
+    assert_eq!(file(Some(7), None, Some(1000), None), (0o600, Some(7)));
+    assert_eq!(
+        file(None, Some(3), Some(1000), Some(2000)),
+        (0o600, Some(1000))
+    );
+    // Neither: defaultMode.
+    assert_eq!(file(None, None, None, None), (DEFAULT_MODE, None));
+    // Non-token sources still get the volume fs_user and defaultMode.
+    let data = cm();
+    let src = [ProjectionSource::ConfigMap(ConfigMapProjection {
+        name: "cfg",
+        object: Some(&data),
+        items: &[],
+        optional: false,
+    })];
+    let p = projected_payload(&src, 0o640, Some(1000), Some(2000)).unwrap();
+    assert_eq!(
+        (p.payload["log"].mode, p.payload["log"].fs_user),
+        (0o640, Some(1000))
+    );
+
+    // `token_payload` is the single entry point for the policy.
+    let direct = |user, group, mode_override| {
+        let p = token_payload(&tok, b"jwt", 0o644, mode_override, user, group).unwrap();
+        (p["token"].mode, p["token"].fs_user)
+    };
+    assert_eq!(direct(None, None, None), (0o644, None));
+    assert_eq!(
+        direct(Some(1000), None, None),
+        (TOKEN_OWNER_MODE, Some(1000))
+    );
+    assert_eq!(direct(None, Some(2000), None), (TOKEN_OWNER_MODE, None));
+    // An explicit caller override wins.
+    assert_eq!(
+        direct(Some(1000), Some(2000), Some(0o440)),
+        (0o440, Some(1000))
+    );
+}
+
+/// HIGH: item paths deeper than `MAX_PATH_DEPTH` components are rejected
+/// lexically (well below the 512-frame fd walker limit); `.` and empty
+/// components do not count.
+#[test]
+fn item_path_depth_is_bounded_below_walker_limit() {
+    let deep = |n: usize| vec!["d"; n].join("/");
+    assert!(validate_item_path(&deep(MAX_PATH_DEPTH)).is_ok());
+    assert!(validate_item_path(&format!("./{}", deep(MAX_PATH_DEPTH).replace('/', "/./"))).is_ok());
+    assert!(validate_item_path(&deep(MAX_PATH_DEPTH).replace('/', "//")).is_ok());
+    for n in [MAX_PATH_DEPTH + 1, 513, 1000, 2048] {
+        let p = deep(n);
+        assert!(p.len() <= 4096);
+        assert!(
+            matches!(validate_item_path(&p), Err(Error::InvalidItemPath { .. })),
+            "{n} components accepted"
+        );
+    }
 }
 
 /// P0: `./..data` (and friends) clean to a writer-reserved name and must be

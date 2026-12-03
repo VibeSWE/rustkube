@@ -24,7 +24,7 @@
 //! writable/executable if only the requested [`MountAttrs`] were passed. The
 //! current flags of the pinned clone are read first with `fstatvfs(2)` and
 //! OR-ed with the requested ones, so attributes can only ever be *tightened*
-//! (the atime policy of the source is preserved too).
+//! (the atime policy and `nosymfollow` of the source are preserved too).
 
 use std::os::fd::AsRawFd;
 
@@ -130,12 +130,18 @@ fn proc_fd_path(fd: BorrowedFd<'_>) -> String {
 /// `statfs(2)` `f_type` of tmpfs.
 pub const TMPFS_MAGIC: i64 = 0x0102_1994;
 
+/// `ST_NOSYMFOLLOW` (Linux >= 5.10, `0x2000`): not (yet) named by
+/// `rustix`'s [`StatVfsMountFlags`], but retained in `f_flag` by
+/// `fstatvfs`.
+pub const ST_NOSYMFOLLOW: StatVfsMountFlags = StatVfsMountFlags::from_bits_retain(0x2000);
+
 /// The per-mount flags currently in effect on the mount that `fd` lives on
 /// (`fstatvfs(2)` `f_flag`), as `MS_*` flags suitable for
 /// `MS_REMOUNT | MS_BIND`.
 ///
-/// `ST_RDONLY`, `ST_NOSUID`, `ST_NODEV`, `ST_NOEXEC`, `ST_SYNCHRONOUS` and
-/// the atime policy (`ST_NOATIME`, `ST_NODIRATIME`, `ST_RELATIME`; neither
+/// `ST_RDONLY`, `ST_NOSUID`, `ST_NODEV`, `ST_NOEXEC`, `ST_SYNCHRONOUS`,
+/// `ST_NOSYMFOLLOW` ([`ST_NOSYMFOLLOW`] -> `MS_NOSYMFOLLOW`) and the atime
+/// policy (`ST_NOATIME`, `ST_NODIRATIME`, `ST_RELATIME`; neither
 /// `noatime` nor `relatime` means `strictatime`) are carried over.
 ///
 /// # Errors
@@ -153,6 +159,7 @@ pub fn inherited_mount_flags(fd: impl AsFd) -> Result<MountFlags> {
         (StatVfsMountFlags::NODIRATIME, MountFlags::NODIRATIME),
         (StatVfsMountFlags::RELATIME, MountFlags::RELATIME),
         (StatVfsMountFlags::SYNCHRONOUS, MountFlags::SYNCHRONOUS),
+        (ST_NOSYMFOLLOW, MountFlags::NOSYMFOLLOW),
     ] {
         flags.set(ms, have.contains(st));
     }
@@ -496,15 +503,71 @@ pub fn mount_tmpfs(target: impl AsFd, opts: &TmpfsOptions) -> Result<TmpfsMount>
 /// `true` if the `/proc/self/mountinfo` entry for mount `id` lists `noswap`
 /// among its super-block options. Unreadable mountinfo reads as `false`.
 fn mountinfo_has_noswap(id: u64) -> bool {
-    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
+    std::fs::read("/proc/self/mountinfo").is_ok_and(|info| mountinfo_bytes_has_noswap(&info, id))
+}
+
+/// Byte-level `/proc/self/mountinfo` lookup: mount points are arbitrary
+/// bytes (only space, tab, newline and backslash are octal-escaped by the
+/// kernel), so an unrelated mount with a non-UTF-8 path must never make the
+/// whole table unreadable.
+///
+/// Line format: `id parent maj:min root mountpoint opts [optional...] -
+/// fstype source superopts`.
+fn mountinfo_bytes_has_noswap(info: &[u8], id: u64) -> bool {
     let id = id.to_string();
-    info.lines()
-        .find(|l| l.split(' ').next() == Some(id.as_str()))
-        .and_then(|l| l.split_once(" - "))
-        .and_then(|(_, tail)| tail.split(' ').nth(2))
-        .is_some_and(|opts| opts.split(',').any(|o| o == "noswap"))
+    info.split(|&b| b == b'\n')
+        .find(|line| line.split(|&b| b == b' ').next() == Some(id.as_bytes()))
+        .and_then(|line| {
+            line.split(|&b| b == b' ')
+                .skip(6)
+                .skip_while(|field| *field != b"-")
+                .nth(3)
+        })
+        .is_some_and(|opts| opts.split(|&b| b == b',').any(|o| o == b"noswap"))
+}
+
+/// Checks that an existing tmpfs (statted via `fstatvfs`) satisfies `want`:
+/// every requested per-mount flag is in effect and its capacity does not
+/// exceed the requested `size=` cap (tmpfs rounds `size=` up to whole
+/// pages, `f_frsize`; `f_blocks == 0` means unlimited).
+fn check_adoptable(vfs: &fs::StatVfs, want: &TmpfsOptions) -> Result<()> {
+    let mismatch = |reason| Err(Error::AdoptMismatch { reason });
+    for (requested, flag, reason) in [
+        (
+            want.attrs.read_only,
+            StatVfsMountFlags::RDONLY,
+            "existing tmpfs is not read-only",
+        ),
+        (
+            want.attrs.nosuid,
+            StatVfsMountFlags::NOSUID,
+            "existing tmpfs is not nosuid",
+        ),
+        (
+            want.attrs.nodev,
+            StatVfsMountFlags::NODEV,
+            "existing tmpfs is not nodev",
+        ),
+        (
+            want.attrs.noexec,
+            StatVfsMountFlags::NOEXEC,
+            "existing tmpfs is not noexec",
+        ),
+    ] {
+        if requested && !vfs.f_flag.contains(flag) {
+            return mismatch(reason);
+        }
+    }
+    if let Some(limit) = want.size_bytes.filter(|&n| n > 0) {
+        if vfs.f_blocks == 0 {
+            return mismatch("existing tmpfs has no size cap");
+        }
+        let allowed_blocks = limit.div_ceil(vfs.f_frsize.max(1));
+        if vfs.f_blocks > allowed_blocks {
+            return mismatch("existing tmpfs is larger than the requested size cap");
+        }
+    }
+    Ok(())
 }
 
 impl TmpfsMount {
@@ -513,12 +576,21 @@ impl TmpfsMount {
     /// volume setup idempotent instead of stacking a second tmpfs over live
     /// data.
     ///
+    /// The existing mount must satisfy `want` (the options a fresh
+    /// [`mount_tmpfs`] would have used): every requested `ro` / `nosuid` /
+    /// `nodev` / `noexec` flag in effect, capacity (`f_blocks * f_frsize`)
+    /// not above `want.size_bytes` (rounded up to whole pages), and `noswap`
+    /// in effect when [`NoSwap::Required`]. On mismatch this fails closed and
+    /// touches nothing: the existing mount and its contents are kept.
+    ///
     /// Returns `Ok(None)` when `dir` is not a mountpoint.
     ///
     /// # Errors
     /// [`Error::WrongType`] if `dir` is a mountpoint of a filesystem other
-    /// than tmpfs (fail closed); otherwise [`Error::Sys`].
-    pub fn adopt(parent: impl AsFd, dir: impl AsFd) -> Result<Option<Self>> {
+    /// than tmpfs; [`Error::AdoptMismatch`] if the tmpfs is weaker than
+    /// `want`; [`Error::Unsupported`] if `noswap` is required but not in
+    /// effect; otherwise [`Error::Sys`].
+    pub fn adopt(parent: impl AsFd, dir: impl AsFd, want: &TmpfsOptions) -> Result<Option<Self>> {
         let dir = dir.as_fd();
         if !is_mount_root(parent, dir)? {
             return Ok(None);
@@ -531,7 +603,14 @@ impl TmpfsMount {
                 expected: "tmpfs mount",
             });
         }
+        check_adoptable(&fs::fstatvfs(dir).map_err(Error::sys("fstatvfs"))?, want)?;
         let noswap = mount_id(dir).is_ok_and(mountinfo_has_noswap);
+        if want.noswap == NoSwap::Required && !noswap {
+            return Err(Error::Unsupported {
+                what: "existing tmpfs volume is not mounted noswap",
+                errno: Errno::OPNOTSUPP,
+            });
+        }
         let fd = fs::openat(
             dir,
             ".",
@@ -543,5 +622,39 @@ impl TmpfsMount {
             mount: AttachedMount { fd },
             noswap,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INFO: &[u8] = b"22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n\
+          77 22 0:50 / /tmp/caf\xe9\xff\\040x rw,relatime - tmpfs tmpfs rw,size=64k\n\
+          91 22 0:51 / /run/a rw,nosuid,nodev shared:5 master:1 - tmpfs tmpfs rw,size=64k,noswap,mode=755\n\
+          92 22 0:52 / /run/b rw - tmpfs tmpfs rw,size=64k\n";
+
+    #[test]
+    fn mountinfo_noswap_is_parsed_from_raw_bytes() {
+        // `\xe9\xff` is not valid UTF-8: the old `read_to_string` parser
+        // returned `false` for *every* mount on such a table.
+        assert!(INFO.windows(2).any(|w| w == b"\xe9\xff"));
+        assert!(mountinfo_bytes_has_noswap(INFO, 91));
+        assert!(!mountinfo_bytes_has_noswap(INFO, 92));
+        assert!(!mountinfo_bytes_has_noswap(INFO, 77));
+        assert!(!mountinfo_bytes_has_noswap(INFO, 22));
+        assert!(!mountinfo_bytes_has_noswap(INFO, 9));
+        assert!(!mountinfo_bytes_has_noswap(b"", 91));
+        // `noswap` only counts in the super-block options, not elsewhere.
+        assert!(!mountinfo_bytes_has_noswap(
+            b"5 1 0:9 / /noswap rw,noswap - tmpfs noswap rw\n",
+            5
+        ));
+    }
+
+    #[test]
+    fn st_nosymfollow_matches_kernel_abi() {
+        assert_eq!(ST_NOSYMFOLLOW.bits(), 0x2000);
+        assert_eq!(MountFlags::NOSYMFOLLOW.bits(), 256);
     }
 }

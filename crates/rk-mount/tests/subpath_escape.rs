@@ -97,11 +97,15 @@ fn absolute_symlink_to_magic_link_fails_closed() {
     assert_escape(resolve_subpath_beneath(&vol, "magic/etc"), "magic/etc");
 }
 
+/// Every magic-link refusal must be `RESOLVE_NO_MAGICLINKS`' `ELOOP`
+/// specifically (checked by the kernel before any scoped-lookup `EXDEV`),
+/// so a regression that drops `NO_MAGICLINKS` cannot hide behind `EXDEV`.
 fn assert_magic_refused(result: rk_mount::Result<rk_mount::Resolved>, what: &str) {
     match result {
-        Err(e) => assert!(
-            matches!(e.errno(), Some(Errno::LOOP | Errno::XDEV)),
-            "{what}: expected ELOOP/EXDEV, got {e}"
+        Err(e) => assert_eq!(
+            e.errno(),
+            Some(Errno::LOOP),
+            "{what}: expected ELOOP (RESOLVE_NO_MAGICLINKS), got {e}"
         ),
         Ok(r) => panic!("{what}: magic link resolved to {:?}", r.stat()),
     }
@@ -128,10 +132,7 @@ fn real_procfs_magic_link_fails_closed() {
         assert_magic_refused(resolve_subpath_beneath(&proc_root, &link), &link);
         assert_magic_refused(resolve_internal_in_root(&proc_root, &link), &link);
         match open_beneath(&proc_root, &link, OFlags::PATH) {
-            Err(e) => assert!(
-                matches!(e.errno(), Some(Errno::LOOP | Errno::XDEV)),
-                "{link}: {e}"
-            ),
+            Err(e) => assert_eq!(e.errno(), Some(Errno::LOOP), "{link}: {e}"),
             Ok(_) => panic!("{link}: kernel followed a magic link"),
         }
     }
