@@ -38,6 +38,8 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 [workspace.lints.clippy]
 # Track 10: futures are polled inline on 2–4 Tokio workers with 512 KiB stacks.
 large_futures = "deny"
+large_stack_arrays = "deny"
+result_large_err = "warn"
 dbg_macro = "deny"
 todo = "deny"
 await_holding_lock = "deny"
@@ -51,9 +53,25 @@ debug = "line-tables-only"
 opt-level = 1
 
 [profile.release]
-# ADR-016 `.text` RSS diet.
-opt-level = "z"
+# ADR-016 / ADR-020: compact default for cold crates, opt-level = 3 for hot
+# data-plane crates so LLVM auto-vectorizes SoA/Bloom/wire loops under
+# `#![forbid(unsafe_code)]`. Use `release-pgo` + `scripts/build-release.sh` for
+# production PGO+PGSO artifacts.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.release.package.rk-meta-soa]
+opt-level = 3
+
+[profile.release.package.rk-store-api]
+opt-level = 3
+
+# Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
+# Leave symbols intact during build so BOLT/objcopy can split debuginfo and strip post-link.
+[profile.release-pgo]
+inherits = "release"
+opt-level = 3
+strip = false

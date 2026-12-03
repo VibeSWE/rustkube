@@ -24,24 +24,24 @@
 
 ### 2.1 The 3-Process Zero-Shim Architecture (ADR-007)
 Eliminates both `containerd` (129 MiB) and every per-pod Go shim (18.0 MiB/pod) while surviving **both** kubelet restarts and supervisor crashes cleanly:
-1. **`rustkube-anchor` (~500 LOC, ~300 KiB RSS, zero async/business logic):**
-   * Runs `prctl(PR_SET_CHILD_SUBREAPER, 1)` so all orphaned container grandchildren reparent to it.
-   * Holds an inert table of container `pidfd`s and stdio pipe FDs handed to it over a local Unix socket (`SCM_RIGHTS`). Because it has no parsing or policy logic, it virtually never changes or crashes.
-2. **`rustkube-rt` (~8–10 MiB RSS, single-threaded `epoll`/`io_uring` event loop):**
-   * The unified per-node container supervisor. Owns container lifecycle state, CRI log writing/rotation, cgroup v2 watches, and exec/attach PTY plumbing.
-   * **Short-lived `libcontainer` launcher:** To avoid forking from a multi-threaded Tokio process (and without keeping a resident shim per container!), `rustkube-rt` spawns a tiny transient `rustkube-launch` helper that uses `youki`'s `libcontainer` to set up namespaces/cgroups/seccomp/pivot_root, hands the container's `pidfd` + stdio FDs back to `rustkube-anchor` & `rustkube-rt` via `SCM_RIGHTS`, and **immediately exits**.
+1. **`rustkube-anchor` (~500 LOC, `#![no_std]` static binary, ~60–150 KiB RSS, zero async/business logic):**
+   * Runs `prctl(PR_SET_CHILD_SUBREAPER, 1)` so all orphaned container grandchildren reparent to it, and reaps immediately via `signalfd(SIGCHLD)` + `waitid(P_ALL, WEXITED | WNOHANG)` so zombies never accumulate.
+   * Holds an inert table of only the 3 unrecoverable FD classes per container (`pidfd` + stdout/stderr pipe read ends) handed to it over a local Unix socket (`SCM_RIGHTS`). Because it has no parsing or policy logic, it virtually never changes or crashes.
+2. **`rustkube-rt` (~0.7–1.7 MiB RSS per ADR-019/ADR-023, single-threaded `epoll` event loop, zero Tokio/SQLite/flate2):**
+   * The unified per-node container supervisor. Owns container lifecycle state, single-read batched `writev` CRI log writing (offloading rotated gzip compression out of loop), 1 shared `inotify` watch on `cgroup.events` + `memory.events.local`, and exec/attach PTY plumbing.
+   * **Short-lived `libcontainer` launcher (`rustkube-launch`, separate transient binary):** To avoid forking from a multi-threaded Tokio process (and without keeping a resident shim per container or linking `libseccomp` into `rustkube-rt`!), `rustkube-rt` spawns `rustkube-launch` to set up namespaces/cgroups/seccomp/pivot_root, hands the container's `pidfd` + stdio FDs back to `rustkube-anchor` & `rustkube-rt` via `SCM_RIGHTS`, and **immediately exits**.
    * **Restart & Crash Survival:**
      * `rk-kubelet` restart: pods keep running untouched; kubelet reconnects over UDS and replays the sequence-numbered event journal.
      * `rustkube-rt` upgrade: zero-downtime in-place `execve()` keeping FDs open.
      * `rustkube-rt` unexpected crash: `rustkube-anchor` respawns `rustkube-rt`, transfers all live `pidfd`s & stdio pipes back, and `rustkube-rt` recovers any exit codes missed during the crash window via Linux 6.15+'s **`PIDFD_INFO_EXIT`** ioctl (**natively supported on Linux `>= 6.15`!** Older kernels degrade cleanly to exit 137 / `ContainerStatusUnknown`).
-3. **`rk-kubelet` (~15–20 MiB RSS, Tokio policy engine):**
-   * Watches assigned Pods (`fieldSelector=spec.nodeName=<self>`), runs `PodUID`-keyed `PodWorker`s, `ProbeManager` (HTTP/TCP/gRPC/Exec), `VolumeManager` (Track 09), `CNI` (Track 08), QoS/eviction (`statvfs(2)`, `memory.current - inactive_file`, PSI), and serves the kubelet HTTPS API (`/exec`, `/attach`, `/portForward`, `/containerLogs`, `/metrics/resource`, `/stats/summary`).
+3. **`rk-kubelet` (integrated in-process via `RkClient::Loopback` per ADR-019, ≤ 2.5 MiB/node shared with volumes+proxy; flat `PodSlotTable` + transient `bumpalo` decode):**
+   * Watches assigned Pods (`fieldSelector=spec.nodeName=<self>`), runs a keyed `PodSlotTable` (zero idle per-pod tasks), a single coalesced 1s `ProbeManager` wheel (HTTP `Connection: close`, bare-`hyper` gRPC, direct `clone3(CLONE_PIDFD|CLONE_INTO_CGROUP)` + `setns(pidfd)` exec probes), `VolumeManager` (Track 09), `CNI` (Track 08), PSI-gated QoS/eviction (`statvfs(2)`, `memory.current - inactive_file`, PSI), and serves the kubelet HTTPS API (`/exec`, `/attach`, `/portForward`, `/containerLogs`, `/metrics/resource`, `/stats/summary`).
 
 ### 2.2 Zero-Pause Pod Sandboxes & Kernel-Driven `EventPleg`
-* **Zero-Pause Sandboxes:** Pod `net`, `ipc`, and `uts` namespaces are pinned directly via `nsfs` bind-mounts under `/run/rustkube/sandboxes/<pod-uid>/`. No pause container process is spawned **unless** `spec.shareProcessNamespace: true` (in which case a ~150 KiB `no_std` `rustkube-pause` reaper runs).
+* **Zero-Pause Sandboxes:** Pod `net`, `ipc`, and `uts` namespaces are pinned directly via `nsfs` bind-mounts under `/run/rustkube/sandboxes/<pod-uid>/`. No pause container process is spawned **unless** `spec.shareProcessNamespace: true` (in which case a ~60–150 KiB `no_std` `rustkube-pause` reaper runs).
 * **Kernel-Driven `EventPleg`:**
-  * Container exits arrive instantaneously via `epoll` on each container's `pidfd` (`waitid(P_PIDFD)`).
-  * Pod/container OOM kills and cgroup emptiness arrive via `inotify` on cgroup v2 `memory.events` (`oom_kill` counter → exact `OOMKilled` reason) and `cgroup.events` (`populated 0`).
+  * Container exits arrive instantaneously via `epoll` (`POLLIN`) on each container's `pidfd`, reading the exact exit status via **`ioctl(PIDFD_GET_INFO, PIDFD_INFO_EXIT)`** (not `waitid(P_PIDFD)`, which fails with `ECHILD` because reparented containers are children of `rustkube-anchor`!).
+  * Pod/container OOM kills and cgroup emptiness arrive via 1 shared `inotify` fd on container-leaf `memory.events.local` (`oom_kill` counter → exact `OOMKilled` reason) and `cgroup.events` (`populated 0`), with `IN_Q_OVERFLOW` full-rescan fallback.
   * `rustkube-rt` emits sequence-numbered lifecycle events to `rk-kubelet` over UDS—reducing steady-state inventory polling from **340,000 RPCs / 31h → 0** (with a single snapshot sync on reconnect and a 5-min safety audit).
 
 ### 2.3 High-Fidelity OCI Image Store (`rustkube-oci`)

@@ -1,8 +1,23 @@
-//! 64-byte `HotMetaRow` and the flat `HotMetaTable` (ADR-015).
+//! 64-byte `HotMetaRow` and the SoA-accelerated `HotMetaTable` (ADR-015 / ADR-020).
+//!
+//! Design highlights:
+//! * **Split-column hot scan arrays** (`col_gvk`, `col_flags`, `col_ns`, `col_bloom`)
+//!   sit alongside `rows: Vec<HotMetaRow>`, shrinking Bloom/scope scans by 8× in cache
+//!   lines and letting LLVM auto-vectorize under `opt-level = 3` with zero `unsafe`.
+//! * **Refcounted `LabelSet` deduplication**: identical sorted label sets (e.g., all
+//!   replicas of a Deployment) share one slice in the label arena and one precomputed
+//!   Bloom word. Status-only or Lease updates whose labels didn't change do **0 arena
+//!   writes, 0 Bloom hashes, and 0 heap allocations**.
+//! * **Compaction safety**: `remove()` never compacts the label arena before returning,
+//!   so `labels_of(&removed)` stays valid for Watch `DELETED` selector evaluation.
+//!   Dead label slices are compacted on subsequent `upsert()` or explicit
+//!   [`HotMetaTable::maintain`].
+//! * **True K8s lexical ordering**: [`HotMetaTable::list_lexical`] orders by actual
+//!   UTF-8 `(namespace, name)` bytes rather than `SymId` insertion order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::selector::{LabelSelector, Op, bloom_may_match, label_bloom};
+use crate::selector::{LabelSelector, Op, bloom_key_bit, bloom_may_match, bloom_pair_bits};
 use crate::symbol::{SymId, SymbolTable};
 
 /// Row flag: object has a deletion timestamp.
@@ -105,28 +120,94 @@ pub struct SelectStats {
     pub matched: usize,
 }
 
-/// A selector compiled to symbol ids.
+/// A selector requirement compiled to symbol ids.
 #[derive(Clone, Debug)]
 struct CompiledReq {
     key: Option<SymId>,
     op: Op,
-    values: Vec<Option<SymId>>,
+    /// Interned value symbols (only known symbols; uninterned values can never match).
+    values: Vec<SymId>,
 }
 
-/// Flat, cache-line-packed metadata table with Bloom-accelerated label selection.
-#[derive(Debug, Default)]
+/// Result of compiling a selector against the current [`SymbolTable`].
+enum CompiledSelector {
+    /// Proven unsatisfiable (e.g., `Eq`/`In`/`Exists` on an uninterned key/value).
+    Unsatisfiable,
+    /// Zero or more non-tautological requirements.
+    Active(Vec<CompiledReq>),
+}
+
+/// Refcounted deduplicated label set entry.
+#[derive(Copy, Clone, Debug)]
+struct LabelSetEntry {
+    labels_ref: u64,
+    bloom: u64,
+    refcount: u32,
+    hash: u64,
+}
+
+#[inline]
+fn hash_label_pairs(pairs: &[(SymId, SymId)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(k, v) in pairs {
+        let word = ((k.0 as u64) << 32) | (v.0 as u64);
+        h ^= word;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Cache-line-packed metadata table with parallel SoA hot scan columns,
+/// refcounted label-set deduplication, and Bloom-accelerated selection.
+#[derive(Debug)]
 pub struct HotMetaTable {
     rows: Vec<HotMetaRow>,
+    // Contiguous hot scan columns kept in lockstep with `rows`.
+    col_gvk: Vec<u16>,
+    col_flags: Vec<u16>,
+    col_ns: Vec<SymId>,
+    col_bloom: Vec<u64>,
+    col_label_set: Vec<u32>,
     index: BTreeMap<ObjectKey, u32>,
-    /// Flat arena of `(key, value)` label pairs, sorted by key within each row.
+    /// Flat arena of `(key, value)` label pairs, sorted by key within each set.
     labels: Vec<(SymId, SymId)>,
+    /// Deduplicated label sets; slot 0 is permanently the empty label set.
+    label_sets: Vec<LabelSetEntry>,
+    /// Hash -> list of live `label_sets` indices (handles rare 64-bit hash collisions).
+    label_set_by_hash: HashMap<u64, Vec<u32>>,
+    free_label_sets: Vec<u32>,
     garbage_labels: usize,
+    /// Reusable writer scratch to eliminate per-`upsert` heap allocations.
+    scratch_pairs: Vec<(SymId, SymId)>,
+}
+
+impl Default for HotMetaTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HotMetaTable {
     /// Empty table.
     pub fn new() -> Self {
-        Self::default()
+        let empty_set = LabelSetEntry { labels_ref: pack_ref(0, 0), bloom: 0, refcount: u32::MAX, hash: hash_label_pairs(&[]) };
+        HotMetaTable {
+            rows: Vec::new(),
+            col_gvk: Vec::new(),
+            col_flags: Vec::new(),
+            col_ns: Vec::new(),
+            col_bloom: Vec::new(),
+            col_label_set: Vec::new(),
+            index: BTreeMap::new(),
+            labels: Vec::new(),
+            label_sets: vec![empty_set],
+            label_set_by_hash: HashMap::new(),
+            free_label_sets: Vec::new(),
+            garbage_labels: 0,
+            scratch_pairs: Vec::new(),
+        }
     }
 
     /// Number of live rows.
@@ -139,33 +220,173 @@ impl HotMetaTable {
         self.rows.is_empty()
     }
 
-    /// Raw row slice (the SIMD-scannable column of cache lines).
+    /// Raw row slice (64-byte cache-line-aligned rows).
     pub fn rows(&self) -> &[HotMetaRow] {
         &self.rows
     }
 
-    /// Insert or update an object. Returns `true` when newly inserted.
-    pub fn upsert(&mut self, syms: &mut SymbolTable, meta: &ObjectMeta<'_>) -> bool {
-        let ns = syms.intern(meta.namespace);
-        let name = syms.intern(meta.name);
-        // Last duplicate key wins, then sort by key symbol for binary search.
-        let mut pairs: Vec<(SymId, SymId)> = Vec::with_capacity(meta.labels.len());
-        for (k, v) in meta.labels {
-            let (k, v) = (syms.intern(k), syms.intern(v));
-            match pairs.iter_mut().find(|(pk, _)| *pk == k) {
-                Some(slot) => slot.1 = v,
-                None => pairs.push((k, v)),
+    /// Contiguous Bloom column (8 bytes/row; 8× denser than scanning `HotMetaRow`).
+    pub fn bloom_column(&self) -> &[u64] {
+        &self.col_bloom
+    }
+
+    /// Approximate heap bytes currently owned by the table (ADR-024 accounting).
+    pub fn memory_bytes(&self) -> usize {
+        self.rows.capacity() * core::mem::size_of::<HotMetaRow>()
+            + self.col_gvk.capacity() * core::mem::size_of::<u16>()
+            + self.col_flags.capacity() * core::mem::size_of::<u16>()
+            + self.col_ns.capacity() * core::mem::size_of::<SymId>()
+            + self.col_bloom.capacity() * core::mem::size_of::<u64>()
+            + self.col_label_set.capacity() * core::mem::size_of::<u32>()
+            + self.labels.capacity() * core::mem::size_of::<(SymId, SymId)>()
+            + self.label_sets.capacity() * core::mem::size_of::<LabelSetEntry>()
+            + self.free_label_sets.capacity() * core::mem::size_of::<u32>()
+            + self.scratch_pairs.capacity() * core::mem::size_of::<(SymId, SymId)>()
+            + self.index.len() * 32
+    }
+
+    /// Current number of pairs stored in the label arena (for fragmentation/dedup tests).
+    pub fn label_arena_len(&self) -> usize {
+        self.labels.len()
+    }
+
+    #[inline]
+    fn label_slice(&self, labels_ref: u64) -> &[(SymId, SymId)] {
+        let (off, len) = unpack_ref(labels_ref);
+        &self.labels[off as usize..(off + len) as usize]
+    }
+
+    fn intern_label_set(&mut self, syms: &SymbolTable) -> (u32, u64, u64) {
+        if self.scratch_pairs.is_empty() {
+            return (0, pack_ref(0, 0), 0);
+        }
+        let hash = hash_label_pairs(&self.scratch_pairs);
+        if let Some(bucket) = self.label_set_by_hash.get(&hash) {
+            for &set_id in bucket {
+                let entry = self.label_sets[set_id as usize];
+                if entry.refcount > 0 && self.label_slice(entry.labels_ref) == self.scratch_pairs.as_slice() {
+                    self.label_sets[set_id as usize].refcount += 1;
+                    return (set_id, entry.labels_ref, entry.bloom);
+                }
             }
         }
-        pairs.sort_unstable_by_key(|p| p.0);
-        let bloom = {
-            let resolved: Vec<(&str, &str)> =
-                pairs.iter().map(|&(k, v)| (syms.resolve(k).unwrap_or(""), syms.resolve(v).unwrap_or(""))).collect();
-            label_bloom(&resolved)
-        };
+        // Compute Bloom directly from resolved symbol slices (0 temporary Vec allocs).
+        let mut bloom = 0u64;
+        for &(k, v) in &self.scratch_pairs {
+            let ks = syms.resolve(k).unwrap_or("");
+            let vs = syms.resolve(v).unwrap_or("");
+            bloom |= bloom_key_bit(ks) | bloom_pair_bits(ks, vs);
+        }
         let offset = u32::try_from(self.labels.len()).expect("label arena overflow");
-        let count = pairs.len() as u32;
-        self.labels.extend_from_slice(&pairs);
+        let count = u32::try_from(self.scratch_pairs.len()).expect("too many labels on object");
+        self.labels.extend_from_slice(&self.scratch_pairs);
+        let labels_ref = pack_ref(offset, count);
+        let entry = LabelSetEntry { labels_ref, bloom, refcount: 1, hash };
+        let set_id = if let Some(id) = self.free_label_sets.pop() {
+            self.label_sets[id as usize] = entry;
+            id
+        } else {
+            let id = u32::try_from(self.label_sets.len()).expect("label_sets overflow");
+            self.label_sets.push(entry);
+            id
+        };
+        self.label_set_by_hash.entry(hash).or_default().push(set_id);
+        (set_id, labels_ref, bloom)
+    }
+
+    fn release_label_set(&mut self, set_id: u32) {
+        if set_id == 0 {
+            return;
+        }
+        let entry = &mut self.label_sets[set_id as usize];
+        debug_assert!(entry.refcount > 0);
+        entry.refcount -= 1;
+        if entry.refcount == 0 {
+            let hash = entry.hash;
+            let len = unpack_ref(entry.labels_ref).1 as usize;
+            self.garbage_labels += len;
+            if let Some(bucket) = self.label_set_by_hash.get_mut(&hash) {
+                bucket.retain(|&id| id != set_id);
+                if bucket.is_empty() {
+                    self.label_set_by_hash.remove(&hash);
+                }
+            }
+            self.free_label_sets.push(set_id);
+        }
+    }
+
+    /// Normalize `meta.labels` into `self.scratch_pairs` (sorted by `SymId`, last duplicate wins)
+    /// without allocating on steady-state writes.
+    fn prepare_scratch_labels(&mut self, syms: &mut SymbolTable, labels: &[(&str, &str)]) {
+        self.scratch_pairs.clear();
+        if labels.is_empty() {
+            return;
+        }
+        self.scratch_pairs.reserve(labels.len());
+        for &(k, v) in labels {
+            let (ks, vs) = (syms.intern(k), syms.intern(v));
+            self.scratch_pairs.push((ks, vs));
+        }
+        // Stable sort preserves input order for duplicate keys so keeping the last
+        // element of each equal-key run implements "last duplicate key wins" in O(L log L).
+        if self.scratch_pairs.len() > 1 {
+            self.scratch_pairs.sort_by_key(|p| p.0);
+            let mut write = 0usize;
+            for read in 0..self.scratch_pairs.len() {
+                if read + 1 == self.scratch_pairs.len() || self.scratch_pairs[read].0 != self.scratch_pairs[read + 1].0 {
+                    self.scratch_pairs[write] = self.scratch_pairs[read];
+                    write += 1;
+                }
+            }
+            self.scratch_pairs.truncate(write);
+        }
+    }
+
+    /// Insert or update an object. Returns `true` when newly inserted.
+    pub fn upsert(&mut self, syms: &mut SymbolTable, meta: &ObjectMeta<'_>) -> bool {
+        // Run deferred compaction before allocating new label spans (never during `remove`).
+        self.maybe_compact_labels();
+
+        let ns = syms.intern(meta.namespace);
+        let name = syms.intern(meta.name);
+        self.prepare_scratch_labels(syms, meta.labels);
+
+        let key = ObjectKey { gvk: meta.gvk, ns, name };
+        if let Some(&idx) = self.index.get(&key) {
+            let i = idx as usize;
+            let old_set_id = self.col_label_set[i];
+            let old_ref = self.rows[i].labels_ref;
+            // Fast path for status/lease/heartbeat updates: labels unchanged!
+            let (set_id, labels_ref, bloom) = if self.label_slice(old_ref) == self.scratch_pairs.as_slice() {
+                (old_set_id, old_ref, self.rows[i].label_bloom)
+            } else {
+                let (new_set, new_ref, new_bloom) = self.intern_label_set(syms);
+                self.release_label_set(old_set_id);
+                (new_set, new_ref, new_bloom)
+            };
+            let row = HotMetaRow {
+                gvk: meta.gvk,
+                flags: meta.flags,
+                ns,
+                name,
+                node_or_owner: meta.node_or_owner,
+                mod_rev: meta.mod_rev,
+                uid_lo: meta.uid_lo,
+                label_bloom: bloom,
+                payload_ref: meta.payload_ref,
+                labels_ref,
+                owner_ref: self.rows[i].owner_ref,
+            };
+            self.rows[i] = row;
+            self.col_gvk[i] = meta.gvk;
+            self.col_flags[i] = meta.flags;
+            self.col_ns[i] = ns;
+            self.col_bloom[i] = bloom;
+            self.col_label_set[i] = set_id;
+            return false;
+        }
+
+        let (set_id, labels_ref, bloom) = self.intern_label_set(syms);
         let row = HotMetaRow {
             gvk: meta.gvk,
             flags: meta.flags,
@@ -176,40 +397,46 @@ impl HotMetaTable {
             uid_lo: meta.uid_lo,
             label_bloom: bloom,
             payload_ref: meta.payload_ref,
-            labels_ref: pack_ref(offset, count),
+            labels_ref,
             owner_ref: 0,
         };
-        let key = ObjectKey { gvk: meta.gvk, ns, name };
-        let inserted = match self.index.get(&key) {
-            Some(&idx) => {
-                self.garbage_labels += unpack_ref(self.rows[idx as usize].labels_ref).1 as usize;
-                self.rows[idx as usize] = row;
-                false
-            }
-            None => {
-                let idx = u32::try_from(self.rows.len()).expect("row overflow");
-                self.rows.push(row);
-                self.index.insert(key, idx);
-                true
-            }
-        };
-        self.maybe_compact_labels();
-        inserted
+        let idx = u32::try_from(self.rows.len()).expect("row overflow");
+        self.rows.push(row);
+        self.col_gvk.push(meta.gvk);
+        self.col_flags.push(meta.flags);
+        self.col_ns.push(ns);
+        self.col_bloom.push(bloom);
+        self.col_label_set.push(set_id);
+        self.index.insert(key, idx);
+        true
     }
 
     /// Remove an object; returns the removed row.
+    ///
+    /// **Lifetime guarantee:** `remove` never compacts the label arena before returning,
+    /// so calling [`Self::labels_of`] on the returned row immediately after removal
+    /// yields the exact removed labels (needed for Watch `DELETED` selector evaluation).
     pub fn remove(&mut self, syms: &SymbolTable, gvk: u16, namespace: &str, name: &str) -> Option<HotMetaRow> {
         let key = ObjectKey { gvk, ns: syms.lookup(namespace)?, name: syms.lookup(name)? };
         let idx = self.index.remove(&key)? as usize;
         let removed = self.rows.swap_remove(idx);
-        self.garbage_labels += unpack_ref(removed.labels_ref).1 as usize;
+        self.col_gvk.swap_remove(idx);
+        self.col_flags.swap_remove(idx);
+        self.col_ns.swap_remove(idx);
+        self.col_bloom.swap_remove(idx);
+        let removed_set = self.col_label_set.swap_remove(idx);
+        self.release_label_set(removed_set);
         if idx < self.rows.len() {
             let moved = self.rows[idx];
             let mk = ObjectKey { gvk: moved.gvk, ns: moved.ns, name: moved.name };
             self.index.insert(mk, idx as u32);
         }
-        self.maybe_compact_labels();
         Some(removed)
+    }
+
+    /// Run deferred maintenance: compact dead label arena slices and trim excess slack.
+    pub fn maintain(&mut self) {
+        self.maybe_compact_labels();
     }
 
     /// Point lookup.
@@ -220,8 +447,7 @@ impl HotMetaTable {
 
     /// Sorted label pairs of a row.
     pub fn labels_of(&self, row: &HotMetaRow) -> &[(SymId, SymId)] {
-        let (off, len) = unpack_ref(row.labels_ref);
-        &self.labels[off as usize..(off + len) as usize]
+        self.label_slice(row.labels_ref)
     }
 
     /// Mark every symbol referenced by the table live (epoch sweep "mark" phase).
@@ -229,9 +455,13 @@ impl HotMetaTable {
         for row in &self.rows {
             syms.touch(row.ns);
             syms.touch(row.name);
-            for &(k, v) in self.labels_of(row) {
-                syms.touch(k);
-                syms.touch(v);
+        }
+        for set in self.label_sets.iter().skip(1) {
+            if set.refcount > 0 {
+                for &(k, v) in self.label_slice(set.labels_ref) {
+                    syms.touch(k);
+                    syms.touch(v);
+                }
             }
         }
     }
@@ -240,29 +470,83 @@ impl HotMetaTable {
         if self.garbage_labels < 1024 || self.garbage_labels * 2 < self.labels.len() {
             return;
         }
-        let mut fresh = Vec::with_capacity(self.labels.len() - self.garbage_labels);
-        for row in &mut self.rows {
-            let (off, len) = unpack_ref(row.labels_ref);
+        let live_pairs = self.labels.len().saturating_sub(self.garbage_labels);
+        let mut fresh = Vec::with_capacity(live_pairs);
+        for set in self.label_sets.iter_mut().skip(1) {
+            if set.refcount == 0 {
+                set.labels_ref = pack_ref(0, 0);
+                continue;
+            }
+            let (off, len) = unpack_ref(set.labels_ref);
             let new_off = fresh.len() as u32;
             fresh.extend_from_slice(&self.labels[off as usize..(off + len) as usize]);
-            row.labels_ref = pack_ref(new_off, len);
+            set.labels_ref = pack_ref(new_off, len);
+        }
+        for (row, &set_id) in self.rows.iter_mut().zip(&self.col_label_set) {
+            row.labels_ref = self.label_sets[set_id as usize].labels_ref;
         }
         self.labels = fresh;
         self.garbage_labels = 0;
     }
 
-    fn compile(syms: &SymbolTable, sel: &LabelSelector) -> Vec<CompiledReq> {
-        sel.requirements
-            .iter()
-            .map(|r| CompiledReq { key: syms.lookup(&r.key), op: r.op, values: r.values.iter().map(|v| syms.lookup(v)).collect() })
-            .collect()
+    fn compile(syms: &SymbolTable, sel: &LabelSelector) -> CompiledSelector {
+        let mut out = Vec::with_capacity(sel.requirements.len());
+        for r in &sel.requirements {
+            let key = syms.lookup(&r.key);
+            match r.op {
+                Op::Exists => {
+                    if key.is_none() {
+                        return CompiledSelector::Unsatisfiable;
+                    }
+                    out.push(CompiledReq { key, op: Op::Exists, values: Vec::new() });
+                }
+                Op::DoesNotExist => {
+                    // Key isn't interned anywhere -> requirement is always satisfied.
+                    if key.is_some() {
+                        out.push(CompiledReq { key, op: Op::DoesNotExist, values: Vec::new() });
+                    }
+                }
+                Op::Eq | Op::In => {
+                    if key.is_none() {
+                        return CompiledSelector::Unsatisfiable;
+                    }
+                    let vals: Vec<SymId> = r.values.iter().filter_map(|v| syms.lookup(v)).collect();
+                    if vals.is_empty() {
+                        return CompiledSelector::Unsatisfiable;
+                    }
+                    out.push(CompiledReq { key, op: r.op, values: vals });
+                }
+                Op::NotEq | Op::NotIn => {
+                    // Uninterned key or no interned values in exclusion list -> tautology.
+                    if key.is_none() {
+                        continue;
+                    }
+                    let vals: Vec<SymId> = r.values.iter().filter_map(|v| syms.lookup(v)).collect();
+                    if vals.is_empty() {
+                        continue;
+                    }
+                    out.push(CompiledReq { key, op: r.op, values: vals });
+                }
+            }
+        }
+        CompiledSelector::Active(out)
     }
 
+    #[inline]
     fn eval_row(&self, reqs: &[CompiledReq], row: &HotMetaRow) -> bool {
+        if reqs.is_empty() {
+            return true;
+        }
         let labels = self.labels_of(row);
         reqs.iter().all(|r| {
-            let value = r.key.and_then(|k| labels.binary_search_by_key(&k, |p| p.0).ok().map(|i| labels[i].1));
-            let in_set = |v: SymId| r.values.contains(&Some(v));
+            let value = r.key.and_then(|k| {
+                if labels.len() <= 16 {
+                    labels.iter().find(|&&(lk, _)| lk == k).map(|&(_, lv)| lv)
+                } else {
+                    labels.binary_search_by_key(&k, |p| p.0).ok().map(|i| labels[i].1)
+                }
+            });
+            let in_set = |v: SymId| r.values.contains(&v);
             match r.op {
                 Op::Eq | Op::In => value.is_some_and(in_set),
                 Op::NotEq | Op::NotIn => value.is_none_or(|v| !in_set(v)),
@@ -270,6 +554,56 @@ impl HotMetaTable {
                 Op::DoesNotExist => value.is_none(),
             }
         })
+    }
+
+    /// Bloom-accelerated exact selection writing matching row indices into `out`
+    /// (zero result-vector allocation when caller reuses `out`).
+    ///
+    /// Skips rows flagged with [`FLAG_DELETED`]. `gvk`/`namespace` of `None` mean "any".
+    pub fn select_into(
+        &self,
+        syms: &SymbolTable,
+        gvk: Option<u16>,
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+        out: &mut Vec<usize>,
+    ) -> SelectStats {
+        out.clear();
+        let mut stats = SelectStats::default();
+        let ns = match namespace {
+            Some(n) => match syms.lookup(n) {
+                Some(id) => Some(id),
+                None => return stats,
+            },
+            None => None,
+        };
+        let reqs = match Self::compile(syms, sel) {
+            CompiledSelector::Unsatisfiable => return stats,
+            CompiledSelector::Active(r) => r,
+        };
+        let required = sel.required_bloom();
+        let n = self.rows.len();
+
+        // Scan compact SoA columns (`col_gvk`, `col_flags`, `col_ns`, `col_bloom`) so
+        // non-matching rows never pull the 64-byte `HotMetaRow` cache line.
+        for i in 0..n {
+            if (self.col_flags[i] & FLAG_DELETED) != 0 {
+                continue;
+            }
+            if gvk.is_some_and(|g| g != self.col_gvk[i]) || ns.is_some_and(|nid| nid != self.col_ns[i]) {
+                continue;
+            }
+            stats.scanned += 1;
+            if !bloom_may_match(self.col_bloom[i], required) {
+                continue;
+            }
+            stats.bloom_candidates += 1;
+            if reqs.is_empty() || self.eval_row(&reqs, &self.rows[i]) {
+                stats.matched += 1;
+                out.push(i);
+            }
+        }
+        stats
     }
 
     /// Bloom-accelerated exact selection. `gvk`/`namespace` of `None` mean "any".
@@ -281,46 +615,78 @@ impl HotMetaTable {
         namespace: Option<&str>,
         sel: &LabelSelector,
     ) -> (Vec<usize>, SelectStats) {
-        let mut stats = SelectStats::default();
-        let ns = match namespace {
-            Some(n) => match syms.lookup(n) {
-                Some(id) => Some(id),
-                None => return (Vec::new(), stats),
-            },
-            None => None,
-        };
-        let required = sel.required_bloom();
-        let reqs = Self::compile(syms, sel);
         let mut out = Vec::new();
-        for (i, row) in self.rows.iter().enumerate() {
-            if gvk.is_some_and(|g| g != row.gvk) || ns.is_some_and(|n| n != row.ns) {
-                continue;
-            }
-            stats.scanned += 1;
-            if !bloom_may_match(row.label_bloom, required) {
-                continue;
-            }
-            stats.bloom_candidates += 1;
-            if self.eval_row(&reqs, row) {
-                stats.matched += 1;
-                out.push(i);
-            }
-        }
+        let stats = self.select_into(syms, gvk, namespace, sel, &mut out);
         (out, stats)
     }
 
     /// Exact selection without the Bloom pre-filter (reference path for tests).
     pub fn select_exhaustive(&self, syms: &SymbolTable, gvk: Option<u16>, namespace: Option<&str>, sel: &LabelSelector) -> Vec<usize> {
-        let ns = namespace.map(|n| syms.lookup(n));
-        let reqs = Self::compile(syms, sel);
+        let ns = match namespace {
+            Some(n) => match syms.lookup(n) {
+                Some(id) => Some(id),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        let reqs = match Self::compile(syms, sel) {
+            CompiledSelector::Unsatisfiable => return Vec::new(),
+            CompiledSelector::Active(r) => r,
+        };
         self.rows
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                gvk.is_none_or(|g| g == row.gvk) && ns.is_none_or(|n| n == Some(row.ns)) && self.eval_row(&reqs, row)
+                (row.flags & FLAG_DELETED) == 0
+                    && gvk.is_none_or(|g| g == row.gvk)
+                    && ns.is_none_or(|n| n == row.ns)
+                    && self.eval_row(&reqs, row)
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Return live (non-[`FLAG_DELETED`]) row indices for `gvk` in strict Kubernetes
+    /// ascending UTF-8 `(namespace, name)` lexical order, independent of `SymId`
+    /// insertion or sweep-recycling order.
+    ///
+    /// Pass `start_after = Some((ns, name))` for `continue` pagination and `limit = 0`
+    /// for unbounded results.
+    pub fn list_lexical(
+        &self,
+        syms: &SymbolTable,
+        gvk: u16,
+        namespace: Option<&str>,
+        start_after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Vec<usize> {
+        let ns_filter = match namespace {
+            Some(n) => match syms.lookup(n) {
+                Some(id) => Some(id),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        let mut entries: Vec<(&str, &str, usize)> = Vec::new();
+        for i in 0..self.rows.len() {
+            if (self.col_flags[i] & FLAG_DELETED) != 0 || self.col_gvk[i] != gvk {
+                continue;
+            }
+            if ns_filter.is_some_and(|n| n != self.col_ns[i]) {
+                continue;
+            }
+            let ns_s = syms.resolve(self.col_ns[i]).unwrap_or("");
+            let name_s = syms.resolve(self.rows[i].name).unwrap_or("");
+            if start_after.is_some_and(|(sa_ns, sa_name)| (ns_s, name_s) <= (sa_ns, sa_name)) {
+                continue;
+            }
+            entries.push((ns_s, name_s, i));
+        }
+        entries.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        if limit > 0 && entries.len() > limit {
+            entries.truncate(limit);
+        }
+        entries.into_iter().map(|(_, _, i)| i).collect()
     }
 }
 
@@ -348,8 +714,96 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(stats.matched, 1);
         assert_eq!(syms.resolve(t.rows()[hits[0]].name), Some("web-0"));
-        assert!(t.remove(&syms, 1, "default", "web-0").is_some());
+        let removed = t.remove(&syms, 1, "default", "web-0").unwrap();
+        // Removed row's labels remain readable immediately after remove!
+        assert_eq!(t.labels_of(&removed).len(), 2);
         assert!(t.get(&syms, 1, "default", "web-0").is_none());
         assert!(t.get(&syms, 1, "default", "db-0").is_some());
+    }
+
+    #[test]
+    fn unchanged_labels_and_dedup_do_not_grow_arena() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        let labels = &[("app", "nginx"), ("env", "prod")];
+        for i in 0..50 {
+            t.upsert(
+                &mut syms,
+                &ObjectMeta { gvk: 1, namespace: "default", name: &format!("pod-{i}"), labels, mod_rev: 100 + i, ..Default::default() },
+            );
+        }
+        // All 50 pods share the exact same 2-pair label slice!
+        assert_eq!(t.label_arena_len(), 2);
+        // Status-only update keeps arena at 2 pairs.
+        t.upsert(
+            &mut syms,
+            &ObjectMeta { gvk: 1, namespace: "default", name: "pod-0", labels, mod_rev: 999, ..Default::default() },
+        );
+        assert_eq!(t.label_arena_len(), 2);
+    }
+
+    #[test]
+    fn remove_never_invalidates_returned_labels_even_at_compaction_threshold() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        // Create and delete >1024 unique label pairs to cross compaction threshold.
+        for i in 0..600 {
+            let k1 = format!("k{i}");
+            let v1 = format!("v{i}");
+            let k2 = format!("m{i}");
+            let v2 = format!("w{i}");
+            let name = format!("p-{i}");
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: "default",
+                    name: &name,
+                    labels: &[(&k1, &v1), (&k2, &v2)],
+                    mod_rev: i as u64,
+                    ..Default::default()
+                },
+            );
+        }
+        for i in 0..600 {
+            let name = format!("p-{i}");
+            let removed = t.remove(&syms, 1, "default", &name).unwrap();
+            let got: Vec<(&str, &str)> =
+                t.labels_of(&removed).iter().map(|&(k, v)| (syms.resolve(k).unwrap(), syms.resolve(v).unwrap())).collect();
+            let k1 = format!("k{i}");
+            let v1 = format!("v{i}");
+            let k2 = format!("m{i}");
+            let v2 = format!("w{i}");
+            assert_eq!(got.len(), 2);
+            assert!(got.contains(&(k1.as_str(), v1.as_str())));
+            assert!(got.contains(&(k2.as_str(), v2.as_str())));
+        }
+        t.maintain();
+        assert_eq!(t.label_arena_len(), 0);
+    }
+
+    #[test]
+    fn list_lexical_ignores_symid_insertion_and_recycle_order() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        // Insert out of lexical order and recycle SymIds via sweep.
+        let _tmp = syms.intern("z-temp");
+        syms.advance_epoch();
+        syms.sweep();
+        for (ns, name) in [("kube-system", "coredns"), ("default", "zeta"), ("default", "alpha"), ("apps", "beta")] {
+            t.upsert(&mut syms, &ObjectMeta { gvk: 1, namespace: ns, name, mod_rev: 1, ..Default::default() });
+        }
+        // Also insert a FLAG_DELETED tombstone that must be excluded.
+        t.upsert(&mut syms, &ObjectMeta { gvk: 1, namespace: "apps", name: "aaa-dead", flags: FLAG_DELETED, mod_rev: 2, ..Default::default() });
+
+        let all = t.list_lexical(&syms, 1, None, None, 0);
+        let names: Vec<(&str, &str)> =
+            all.iter().map(|&i| (syms.resolve(t.rows()[i].ns).unwrap(), syms.resolve(t.rows()[i].name).unwrap())).collect();
+        assert_eq!(names, vec![("apps", "beta"), ("default", "alpha"), ("default", "zeta"), ("kube-system", "coredns")]);
+
+        let page2 = t.list_lexical(&syms, 1, None, Some(("default", "alpha")), 2);
+        let p2_names: Vec<(&str, &str)> =
+            page2.iter().map(|&i| (syms.resolve(t.rows()[i].ns).unwrap(), syms.resolve(t.rows()[i].name).unwrap())).collect();
+        assert_eq!(p2_names, vec![("default", "zeta"), ("kube-system", "coredns")]);
     }
 }
