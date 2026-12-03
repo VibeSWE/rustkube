@@ -31,6 +31,7 @@ members = [
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-apigen-spike",
+    "crates/rk-etcd-shim",
 ]
 
 [workspace.package]
