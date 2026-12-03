@@ -1,0 +1,1459 @@
+model: astra
+nodes:
+- id: rk-store-api
+  kind: crate
+  title: KV store contract
+  phase: 0
+  track: '01'
+  status: done
+  depends_on: []
+  soft_after: []
+  deliverable: KV store contract.
+  exit_criteria:
+  - Transactions expose revision and watch semantics
+  effort: S
+  dogfood: none
+- id: rk-meta-soa
+  kind: crate
+  title: Metadata columns
+  phase: 0
+  track: '02'
+  status: done
+  depends_on: []
+  soft_after: []
+  deliverable: Metadata columns.
+  exit_criteria:
+  - Selector tests cover interned labels
+  effort: M
+  dogfood: none
+- id: rk-dst
+  kind: crate
+  title: Deterministic fault harness
+  phase: 0
+  track: test
+  status: done
+  depends_on:
+  - rk-store-api
+  - rk-meta-soa
+  soft_after: []
+  deliverable: Deterministic fault harness.
+  exit_criteria:
+  - Seed replay reproduces watch and lease scenarios
+  effort: M
+  dogfood: none
+- id: backup-k3s
+  kind: ops
+  title: Restore K3s into isolation
+  phase: 0
+  track: ops
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Restore K3s into isolation.
+  exit_criteria:
+  - Restore encrypted etcd snapshot with matching server token
+  - verify CA, CRDs and independently backed-up volume data
+  effort: M
+  dogfood: homelab-cluster
+- id: k3s-baseline-captured
+  kind: milestone
+  title: Capture pre-change baseline
+  phase: 0
+  track: ops
+  status: todo
+  depends_on:
+  - backup-k3s
+  soft_after: []
+  deliverable: Capture pre-change baseline.
+  exit_criteria:
+  - Archive workload counts, per-process RSS/PSS, per-pod shim slope and API read/write p50/p95 with repeatable load
+  effort: S
+  dogfood: homelab-cluster
+- id: spike-nvme-wal
+  kind: spike
+  title: Measure WAL durability on spare encrypted btrfs volume
+  phase: 0
+  track: '01'
+  status: todo
+  depends_on:
+  - k3s-baseline-captured
+  soft_after: []
+  deliverable: Measure WAL durability on spare encrypted btrfs volume.
+  exit_criteria:
+  - Compare NOCOW direct sync and fdatasync under pressure
+  - record power-loss acknowledged prefix
+  effort: M
+  dogfood: homelab-test-node
+- id: spike-raft
+  kind: spike
+  title: Compare Raft implementations over Tailscale
+  phase: 0
+  track: '01'
+  status: todo
+  depends_on:
+  - spike-nvme-wal
+  soft_after: []
+  deliverable: Compare Raft implementations over Tailscale.
+  exit_criteria:
+  - Record both libraries' quorum write p95 with a 2 s follower stall
+  effort: M
+  dogfood: homelab-cluster
+- id: spike-wire
+  kind: spike
+  title: Round-trip pinned upstream envelopes
+  phase: 0
+  track: '02'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Round-trip pinned upstream envelopes.
+  exit_criteria:
+  - Decode generated Pod protobuf in both directions with upstream Go codecs
+  effort: M
+  dogfood: none
+- id: spike-pidfd
+  kind: spike
+  title: Recover runtime descriptors on target kernel
+  phase: 0
+  track: '07'
+  status: todo
+  depends_on:
+  - k3s-baseline-captured
+  soft_after: []
+  deliverable: Recover runtime descriptors on target kernel.
+  exit_criteria:
+  - Kill supervisor with 26 containers
+  - recover pipes and exit statuses
+  - record RAM
+  effort: M
+  dogfood: homelab-test-node
+- id: spike-tailnet
+  kind: spike
+  title: Exercise hybrid service routing on isolated hardware
+  phase: 0
+  track: 08
+  status: todo
+  depends_on:
+  - k3s-baseline-captured
+  soft_after: []
+  deliverable: Exercise hybrid service routing on isolated hardware.
+  exit_criteria:
+  - Verify proxy-pod DNAT, MTU and preserved Tailscale marks
+  effort: M
+  dogfood: homelab-test-node
+- id: ci-ratchet
+  kind: tooling
+  title: Install tier and compatibility CI gates
+  phase: 0
+  track: '10'
+  status: todo
+  depends_on:
+  - rk-dst
+  soft_after: []
+  deliverable: Install tier and compatibility CI gates.
+  exit_criteria:
+  - Dep-lint rejects transitive storage imports outside apiserver services
+  - seed coverage and ledger regressions fail CI
+  effort: M
+  dogfood: none
+- id: phase0-spikes-done
+  kind: milestone
+  title: Record hardware decisions
+  phase: 0
+  track: '10'
+  status: todo
+  depends_on:
+  - spike-raft
+  - spike-wire
+  - spike-pidfd
+  - spike-tailnet
+  - ci-ratchet
+  soft_after: []
+  deliverable: Record hardware decisions.
+  exit_criteria:
+  - Publish measurements and chosen WAL, consensus, wire and runtime designs
+  effort: S
+  dogfood: none
+- id: client-fixtures
+  kind: tooling
+  title: Pin upstream binaries and golden traces
+  phase: 0
+  track: test
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Pin upstream binaries and golden traces.
+  exit_criteria:
+  - Record real v1.37 server CRUD/watch traces
+  - verify checksums for kubectl 1.36/1.37/1.38
+  - run every kubectl gate across all three
+  effort: M
+  dogfood: none
+- id: rk-api-meta
+  kind: crate
+  title: Generate versioned metadata
+  phase: 1
+  track: '03'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Generate versioned metadata.
+  exit_criteria:
+  - Offline regeneration produces identical descriptors
+  effort: M
+  dogfood: none
+- id: rk-api-core
+  kind: crate
+  title: Generate core and companion group types
+  phase: 1
+  track: '03'
+  status: todo
+  depends_on:
+  - rk-api-meta
+  soft_after: []
+  deliverable: Generate core and companion group types.
+  exit_criteria:
+  - Pod, Node, Lease and binding fixtures round-trip through hub conversion
+  effort: L
+  dogfood: none
+- id: rk-wire
+  kind: crate
+  title: Encode JSON and Kubernetes protobuf
+  phase: 1
+  track: '02'
+  status: todo
+  depends_on:
+  - rk-api-core
+  - spike-wire
+  soft_after: []
+  deliverable: Encode JSON and Kubernetes protobuf.
+  exit_criteria:
+  - Honor Accept weighting, fallback and Status framing
+  effort: L
+  dogfood: none
+- id: rk-client-api
+  kind: crate
+  title: Define component API operations
+  phase: 1
+  track: '06'
+  status: todo
+  depends_on:
+  - rk-api-meta
+  soft_after: []
+  deliverable: Define component API operations.
+  exit_criteria:
+  - Contracts expose watch, status and binding without store imports
+  effort: M
+  dogfood: none
+- id: remote-client
+  kind: tooling
+  title: Implement authenticated remote transport
+  phase: 1
+  track: '10'
+  status: todo
+  depends_on:
+  - rk-client-api
+  - rk-wire
+  soft_after: []
+  deliverable: Implement authenticated remote transport.
+  exit_criteria:
+  - Kubeconfig mTLS list/watch reconnects to K3s
+  effort: L
+  dogfood: k3s-interop
+- id: rk-informer
+  kind: crate
+  title: Share list/watch state
+  phase: 1
+  track: '06'
+  status: todo
+  depends_on:
+  - rk-client-api
+  soft_after: []
+  deliverable: Share list/watch state.
+  exit_criteria:
+  - Relist on 410 and converge after disconnect
+  effort: L
+  dogfood: none
+- id: rk-workqueue
+  kind: crate
+  title: Implement keyed retry queue
+  phase: 1
+  track: '06'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Implement keyed retry queue.
+  exit_criteria:
+  - Duplicate events coalesce and retries respect backoff
+  effort: M
+  dogfood: none
+- id: rk-scheduler
+  kind: crate
+  title: Implement opt-in scheduling and binding
+  phase: 1
+  track: '05'
+  status: todo
+  depends_on:
+  - rk-informer
+  - rk-workqueue
+  - rk-api-core
+  soft_after: []
+  deliverable: Implement opt-in scheduling and binding.
+  exit_criteria:
+  - Fit, taints and incremental scoring agree with scan oracle
+  effort: L
+  dogfood: k3s-interop
+- id: secondary-scheduler
+  kind: test-gate
+  title: Run secondary scheduler on K3s
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - remote-client
+  - rk-scheduler
+  - k3s-baseline-captured
+  soft_after: []
+  deliverable: Run secondary scheduler on K3s.
+  exit_criteria:
+  - Bind only named canary Pods
+  - uninstall and verify default scheduler still owns ordinary Pods
+  effort: M
+  dogfood: k3s-interop
+- id: rustkube-anchor
+  kind: crate
+  title: Hold pidfds and log pipes
+  phase: 1
+  track: '07'
+  status: todo
+  depends_on:
+  - spike-pidfd
+  soft_after: []
+  deliverable: Hold pidfds and log pipes.
+  exit_criteria:
+  - Descriptor transfer survives supervisor restart
+  effort: M
+  dogfood: none
+- id: rustkube-oci
+  kind: crate
+  title: Pull and mount OCI images
+  phase: 1
+  track: '07'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Pull and mount OCI images.
+  exit_criteria:
+  - Verify layer digests and recover interrupted unpack
+  effort: L
+  dogfood: none
+- id: rustkube-rt
+  kind: crate
+  title: Launch and recover OCI processes
+  phase: 1
+  track: '07'
+  status: todo
+  depends_on:
+  - rustkube-anchor
+  - rustkube-oci
+  soft_after: []
+  deliverable: Launch and recover OCI processes.
+  exit_criteria:
+  - Embedded libcontainer starts sandbox
+  - event-driven exit and CRI log framing survive restart
+  effort: L
+  dogfood: homelab-test-node
+- id: rk-mount
+  kind: crate
+  title: Constrain mounts by directory descriptor
+  phase: 1
+  track: 09
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Constrain mounts by directory descriptor.
+  exit_criteria:
+  - Reject symlink escapes and release mount after teardown
+  effort: M
+  dogfood: none
+- id: rk-cni
+  kind: crate
+  title: Journal external CNI plugin calls
+  phase: 1
+  track: 08
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Journal external CNI plugin calls.
+  exit_criteria:
+  - Recover interrupted ADD and idempotently DEL with isolated plugin configuration
+  effort: L
+  dogfood: homelab-test-node
+- id: rk-kubelet
+  kind: crate
+  title: Reconcile assigned pods into sandboxes
+  phase: 1
+  track: '07'
+  status: todo
+  depends_on:
+  - rustkube-rt
+  - rk-client-api
+  - rk-api-core
+  - rk-cni
+  - rk-mount
+  soft_after: []
+  deliverable: Reconcile assigned pods into sandboxes.
+  exit_criteria:
+  - Publish Node readiness, Lease heartbeat and Pod status
+  - recover after restart
+  effort: XL
+  dogfood: homelab-test-node
+- id: tainted-worker
+  kind: test-gate
+  title: Join a dedicated tainted worker to K3s
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - remote-client
+  - rk-kubelet
+  - k3s-baseline-captured
+  soft_after: []
+  deliverable: Join a dedicated tainted worker to K3s.
+  exit_criteria:
+  - Use separate node identity and compatible CNI/IPAM
+  - run tolerating canary and remove worker cleanly
+  effort: L
+  dogfood: homelab-test-node
+- id: k3s-interop-dogfood
+  kind: milestone
+  title: Run a K3s canary across both components
+  phase: 1
+  track: ops
+  status: todo
+  depends_on:
+  - secondary-scheduler
+  - tainted-worker
+  soft_after: []
+  deliverable: Run a K3s canary across both components.
+  exit_criteria:
+  - Opt-in scheduler binds tolerating Pod to test node
+  - K3s reports Ready
+  effort: S
+  dogfood: k3s-interop
+- id: rk-wal
+  kind: crate
+  title: Persist epoch-tagged commit frames
+  phase: 1
+  track: '01'
+  status: todo
+  depends_on:
+  - spike-nvme-wal
+  - rk-store-api
+  soft_after: []
+  deliverable: Persist epoch-tagged commit frames.
+  exit_criteria:
+  - Torn writes and recycled tails recover to acknowledged prefix
+  effort: L
+  dogfood: none
+- id: rk-mvcc
+  kind: crate
+  title: Own indexed objects and revision history
+  phase: 1
+  track: '01'
+  status: todo
+  depends_on:
+  - rk-meta-soa
+  - rk-store-api
+  soft_after: []
+  deliverable: Own indexed objects and revision history.
+  exit_criteria:
+  - Pagination and watch histories match seeded model after compaction
+  effort: L
+  dogfood: none
+- id: rk-raft-store
+  kind: crate
+  title: Commit through one durable voter
+  phase: 1
+  track: '01'
+  status: todo
+  depends_on:
+  - rk-wal
+  - rk-mvcc
+  - spike-raft
+  soft_after: []
+  deliverable: Commit through one durable voter.
+  exit_criteria:
+  - Restart preserves CAS revisions and acknowledged data
+  effort: L
+  dogfood: none
+- id: rk-cacher
+  kind: crate
+  title: Expose shared watch and list views
+  phase: 1
+  track: '02'
+  status: todo
+  depends_on:
+  - rk-mvcc
+  soft_after: []
+  deliverable: Expose shared watch and list views.
+  exit_criteria:
+  - Resume with bookmarks or 410
+  - selector changes emit correct transitions without duplicate object store
+  effort: M
+  dogfood: none
+- id: rk-authn
+  kind: crate
+  title: Bootstrap TLS client identity
+  phase: 1
+  track: '04'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Bootstrap TLS client identity.
+  exit_criteria:
+  - Trusted node certificate authenticates and unknown CA fails
+  effort: M
+  dogfood: none
+- id: rk-authz
+  kind: crate
+  title: Authorize RBAC and node operations
+  phase: 1
+  track: '04'
+  status: todo
+  depends_on:
+  - rk-api-core
+  soft_after: []
+  deliverable: Authorize RBAC and node operations.
+  exit_criteria:
+  - Cross-node pod status mutation denied
+  effort: L
+  dogfood: none
+- id: rk-apiserver
+  kind: crate
+  title: Serve authenticated built-in CRUD and watches
+  phase: 1
+  track: '02'
+  status: todo
+  depends_on:
+  - rk-wire
+  - rk-cacher
+  - rk-raft-store
+  - rk-authn
+  - rk-authz
+  soft_after: []
+  deliverable: Serve authenticated built-in CRUD and watches.
+  exit_criteria:
+  - Discovery maps resources
+  - CAS, validation, node restriction, status, audit and Lease endpoints pass replay
+  effort: XL
+  dogfood: none
+- id: single-node-binary
+  kind: tooling
+  title: Compose a single-node server and worker
+  phase: 1
+  track: '10'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - rk-kubelet
+  - rk-client-api
+  soft_after: []
+  deliverable: Compose a single-node server and worker.
+  exit_criteria:
+  - Loopback applies the same identity, admission and audit checks as HTTP
+  - node renews Lease
+  effort: L
+  dogfood: homelab-test-node
+- id: first-pod-single-node
+  kind: milestone
+  title: Run the first Pod entirely on RustKube
+  phase: 1
+  track: '10'
+  status: todo
+  depends_on:
+  - single-node-binary
+  soft_after:
+  - tainted-worker
+  deliverable: Run the first Pod entirely on RustKube.
+  exit_criteria:
+  - Stock kubectl creates a nodeName-bound test Pod with token automount disabled
+  - Ready status and container output verified after server restart
+  effort: S
+  dogfood: homelab-test-node
+- id: discovery-schema
+  kind: tooling
+  title: Publish OpenAPI and aggregated discovery
+  phase: 1
+  track: '03'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  soft_after: []
+  deliverable: Publish OpenAPI and aggregated discovery.
+  exit_criteria:
+  - Fetch v2 and v3 schema paths for served resources
+  effort: M
+  dogfood: none
+- id: test-kubectl-discovery
+  kind: test-gate
+  title: Verify API discovery and explain
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - discovery-schema
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify API discovery and explain.
+  exit_criteria:
+  - api-resources lists core kinds
+  - explain resolves nested Pod fields
+  effort: S
+  dogfood: none
+- id: test-kubectl-crud
+  kind: test-gate
+  title: Verify basic resource operations
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify basic resource operations.
+  exit_criteria:
+  - Create/get/list/delete ConfigMaps with explicit JSON output and client validation disabled
+  effort: S
+  dogfood: none
+- id: test-kubectl-watch
+  kind: test-gate
+  title: Verify resumable watch
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify resumable watch.
+  exit_criteria:
+  - Compare get -w transitions and reconnect RV against recorded reference
+  effort: S
+  dogfood: none
+- id: table-printing
+  kind: tooling
+  title: Serve meta.k8s.io Table
+  phase: 1
+  track: '02'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  soft_after: []
+  deliverable: Serve meta.k8s.io Table.
+  exit_criteria:
+  - Negotiate Table and include requested object metadata
+  effort: M
+  dogfood: none
+- id: test-wire-output
+  kind: test-gate
+  title: Verify server printing and negotiated bytes
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - table-printing
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify server printing and negotiated bytes.
+  exit_criteria:
+  - Check kubectl columns and directly inspect protobuf and JSON Content-Type and body on built-ins
+  effort: S
+  dogfood: none
+- id: rk-ssa
+  kind: crate
+  title: Implement patch and structured field ownership
+  phase: 1
+  track: '02'
+  status: todo
+  depends_on:
+  - rk-api-core
+  soft_after: []
+  deliverable: Implement patch and structured field ownership.
+  exit_criteria:
+  - JSON Patch, merge patch, strategic merge and SSA match upstream conflict fixtures
+  effort: L
+  dogfood: none
+- id: patch-routes
+  kind: tooling
+  title: Dispatch PATCH and dry-run through admission
+  phase: 1
+  track: '02'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - rk-ssa
+  soft_after: []
+  deliverable: Dispatch PATCH and dry-run through admission.
+  exit_criteria:
+  - Dry-run preserves RV and ownership
+  - real patch persists both atomically
+  effort: M
+  dogfood: none
+- id: test-kubectl-patch
+  kind: test-gate
+  title: Exercise patch and edit
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - patch-routes
+  - client-fixtures
+  soft_after: []
+  deliverable: Exercise patch and edit.
+  exit_criteria:
+  - All three patch types and scripted kubectl edit preserve unrelated fields
+  effort: S
+  dogfood: none
+- id: test-kubectl-apply
+  kind: test-gate
+  title: Verify client and server apply and diff
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - patch-routes
+  - discovery-schema
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify client and server apply and diff.
+  exit_criteria:
+  - Three-way SMP retains external edits
+  - SSA detects ownership conflict
+  - diff exits 0/1 without writes
+  effort: M
+  dogfood: none
+- id: test-kustomize
+  kind: test-gate
+  title: Verify standalone and embedded Kustomize
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - test-kubectl-apply
+  soft_after: []
+  deliverable: Verify standalone and embedded Kustomize.
+  exit_criteria:
+  - Compare rendered overlays and apply -k to a namespaced fixture
+  effort: S
+  dogfood: none
+- id: rk-stream
+  kind: crate
+  title: Implement multiplexed streaming transports
+  phase: 1
+  track: '02'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Implement multiplexed streaming transports.
+  exit_criteria:
+  - SPDY and WebSocket channel fixtures pass resize, EOF and backpressure checks
+  effort: L
+  dogfood: none
+- id: pod-stream-routes
+  kind: tooling
+  title: Connect pod streams to the authenticated node endpoint
+  phase: 1
+  track: '07'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - rk-kubelet
+  - rk-stream
+  soft_after: []
+  deliverable: Connect pod streams to the authenticated node endpoint.
+  exit_criteria:
+  - Authorize logs, exec, attach and portforward independently
+  - preserve channel close
+  effort: L
+  dogfood: none
+- id: test-kubectl-stream
+  kind: test-gate
+  title: Exercise interactive and file streams
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - pod-stream-routes
+  - client-fixtures
+  soft_after: []
+  deliverable: Exercise interactive and file streams.
+  exit_criteria:
+  - logs -f follows new lines
+  - exec -it resizes
+  - attach echoes
+  - port-forward transfers bytes
+  - cp round-trips via image tar
+  effort: M
+  dogfood: none
+- id: test-proxy-plugins
+  kind: test-gate
+  title: Verify local proxy and plugin dispatch
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify local proxy and plugin dispatch.
+  exit_criteria:
+  - GET discovery through kubectl proxy and run pinned Krew-installed read-only plugin against fixture API
+  effort: S
+  dogfood: none
+- id: review-apis
+  kind: tooling
+  title: Expose access and identity reviews
+  phase: 1
+  track: '04'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  soft_after: []
+  deliverable: Expose access and identity reviews.
+  exit_criteria:
+  - SelfSubjectAccessReview and SelfSubjectReview reflect effective user and RBAC
+  effort: M
+  dogfood: none
+- id: test-kubectl-auth
+  kind: test-gate
+  title: Exercise identity review clients
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - review-apis
+  - client-fixtures
+  soft_after: []
+  deliverable: Exercise identity review clients.
+  exit_criteria:
+  - auth can-i distinguishes allowed and denied users
+  - auth whoami returns certificate subject
+  effort: S
+  dogfood: none
+- id: kubectl-core-green
+  kind: milestone
+  title: Qualify core CLI workflows
+  phase: 1
+  track: '10'
+  status: todo
+  depends_on:
+  - first-pod-single-node
+  - test-kubectl-discovery
+  - test-kubectl-crud
+  - test-kubectl-watch
+  - test-wire-output
+  - test-kubectl-patch
+  - test-kubectl-apply
+  - test-kubectl-stream
+  - test-kubectl-auth
+  - test-proxy-plugins
+  - test-kustomize
+  soft_after: []
+  deliverable: Qualify core CLI workflows.
+  exit_criteria:
+  - Archive command results for all three pinned client minors
+  effort: S
+  dogfood: none
+- id: test-client-go
+  kind: test-gate
+  title: Exercise official client-go against RustKube
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - client-fixtures
+  soft_after: []
+  deliverable: Exercise official client-go against RustKube.
+  exit_criteria:
+  - Dynamic ConfigMap CRUD, SharedInformer resync/relist and two Lease contenders converge after disconnect
+  effort: M
+  dogfood: none
+- id: test-language-clients
+  kind: test-gate
+  title: Smoke-test generated clients
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - client-fixtures
+  soft_after: []
+  deliverable: Smoke-test generated clients.
+  exit_criteria:
+  - Pinned Python, Java, JavaScript and CSharp clients each create, watch and delete a ConfigMap
+  effort: M
+  dogfood: none
+- id: rk-crypto
+  kind: crate
+  title: Encrypt secrets with KMS v2
+  phase: 1
+  track: '04'
+  status: todo
+  depends_on:
+  - rk-store-api
+  soft_after: []
+  deliverable: Encrypt secrets with KMS v2.
+  exit_criteria:
+  - Rotation decrypts old records
+  - unavailable key fails closed
+  effort: L
+  dogfood: none
+- id: rk-projected
+  kind: crate
+  title: Publish projected volumes atomically
+  phase: 1
+  track: 09
+  status: todo
+  depends_on:
+  - rk-mount
+  soft_after: []
+  deliverable: Publish projected volumes atomically.
+  exit_criteria:
+  - Secret and ConfigMap updates switch ..data atomically
+  - bound token rotates
+  effort: L
+  dogfood: none
+- id: service-account-tokens
+  kind: tooling
+  title: Issue and validate scoped tokens
+  phase: 1
+  track: '04'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - rk-crypto
+  soft_after: []
+  deliverable: Issue and validate scoped tokens.
+  exit_criteria:
+  - TokenRequest enforces audience, expiration and bound-object deletion
+  - stored Secrets encrypted
+  effort: L
+  dogfood: none
+- id: rk-controller-manager
+  kind: crate
+  title: Reconcile core built-in workloads
+  phase: 1
+  track: '06'
+  status: todo
+  depends_on:
+  - rk-informer
+  - rk-workqueue
+  - rk-api-core
+  soft_after: []
+  deliverable: Reconcile core built-in workloads.
+  exit_criteria:
+  - Deployment creates ReplicaSets and Pods
+  - EndpointSlice, namespace, service account and GC reconcile after relist
+  effort: XL
+  dogfood: none
+- id: rk-proxy
+  kind: crate
+  title: Apply incremental hybrid Service routing
+  phase: 1
+  track: 08
+  status: todo
+  depends_on:
+  - rk-informer
+  - spike-tailnet
+  soft_after: []
+  deliverable: Apply incremental hybrid Service routing.
+  exit_criteria:
+  - Socket and nft paths track EndpointSlices
+  - proxy-mode none changes no rules
+  effort: L
+  dogfood: none
+- id: workload-cluster
+  kind: tooling
+  title: Compose schedulable networked workloads
+  phase: 1
+  track: '10'
+  status: todo
+  depends_on:
+  - single-node-binary
+  - rk-controller-manager
+  - rk-proxy
+  - rk-scheduler
+  - rk-projected
+  - service-account-tokens
+  soft_after:
+  - k3s-interop-dogfood
+  deliverable: Compose schedulable networked workloads.
+  exit_criteria:
+  - Default-SA Pod resolves a Service via CoreDNS and reaches its endpoints
+  effort: L
+  dogfood: homelab-test-node
+- id: test-kubectl-workloads
+  kind: test-gate
+  title: Verify workload lifecycle clients
+  phase: 1
+  track: test
+  status: todo
+  depends_on:
+  - workload-cluster
+  - patch-routes
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify workload lifecycle clients.
+  exit_criteria:
+  - Deployment scale subresource, rollout status and wait observe actual controller progress
+  - events returns emitted scheduling event
+  effort: M
+  dogfood: none
+- id: helm-chart-installs
+  kind: milestone
+  title: Install an upstream Helm chart
+  phase: 1
+  track: '10'
+  status: todo
+  depends_on:
+  - workload-cluster
+  - discovery-schema
+  - patch-routes
+  soft_after:
+  - kubectl-core-green
+  deliverable: Install an upstream Helm chart.
+  exit_criteria:
+  - Pinned chart with two replicas and Service installs with --wait, upgrades, rolls back and uninstalls
+  - release Secrets readable
+  effort: M
+  dogfood: none
+- id: rk-cel
+  kind: crate
+  title: Compile cost-metered CEL
+  phase: 2
+  track: '03'
+  status: todo
+  depends_on: []
+  soft_after: []
+  deliverable: Compile cost-metered CEL.
+  exit_criteria:
+  - Golden rules and budget exhaustion match cel-go
+  effort: L
+  dogfood: none
+- id: crd-registry
+  kind: tooling
+  title: Serve structural multi-version CRDs
+  phase: 2
+  track: '03'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - rk-cel
+  soft_after: []
+  deliverable: Serve structural multi-version CRDs.
+  exit_criteria:
+  - Prune/default/validate with schema IR
+  - status, scale and conversion webhook preserve round trips
+  effort: L
+  dogfood: none
+- id: rk-admission
+  kind: crate
+  title: Implement policy and webhook admission
+  phase: 2
+  track: '04'
+  status: todo
+  depends_on:
+  - crd-registry
+  - rk-cel
+  soft_after: []
+  deliverable: Implement policy and webhook admission.
+  exit_criteria:
+  - VAP/MAP and fail-closed mTLS webhooks match reference decisions on dry-run and writes
+  effort: L
+  dogfood: none
+- id: rk-apf
+  kind: crate
+  title: Bound request concurrency fairly
+  phase: 2
+  track: '04'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  soft_after: []
+  deliverable: Bound request concurrency fairly.
+  exit_criteria:
+  - Priority traffic progresses under saturation
+  effort: L
+  dogfood: none
+- id: test-controller-runtime
+  kind: test-gate
+  title: Run a Kubebuilder-style operator
+  phase: 2
+  track: test
+  status: todo
+  depends_on:
+  - crd-registry
+  - test-client-go
+  soft_after: []
+  deliverable: Run a Kubebuilder-style operator.
+  exit_criteria:
+  - Cached client reconciles a custom resource, patches status and removes finalizer after restart
+  effort: M
+  dogfood: none
+- id: controller-interop
+  kind: test-gate
+  title: Hand off one K3s controller on a staging clone
+  phase: 2
+  track: test
+  status: todo
+  depends_on:
+  - rk-controller-manager
+  - remote-client
+  - k3s-baseline-captured
+  soft_after: []
+  deliverable: Hand off one K3s controller on a staging clone.
+  exit_criteria:
+  - Disable matching upstream loop before takeover
+  - reconcile seeded ReplicaSet then restore original owner
+  effort: M
+  dogfood: k3s-interop
+- id: lease-fencing
+  kind: tooling
+  title: Fence control-loop writes on leadership change
+  phase: 2
+  track: '06'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - rk-controller-manager
+  - rk-scheduler
+  soft_after: []
+  deliverable: Fence control-loop writes on leadership change.
+  exit_criteria:
+  - Paused former leader cannot commit after new Lease term
+  - followers release informer state
+  effort: L
+  dogfood: none
+- id: raft-three-voter
+  kind: tooling
+  title: Replicate snapshots and linearizable reads
+  phase: 2
+  track: '01'
+  status: todo
+  depends_on:
+  - rk-raft-store
+  soft_after: []
+  deliverable: Replicate snapshots and linearizable reads.
+  exit_criteria:
+  - ReadIndex, snapshot catch-up and membership recovery pass partition history checker
+  effort: L
+  dogfood: none
+- id: three-node-ha
+  kind: milestone
+  title: Qualify three-node control plane
+  phase: 2
+  track: '10'
+  status: todo
+  depends_on:
+  - raft-three-voter
+  - lease-fencing
+  - workload-cluster
+  - remote-client
+  soft_after: []
+  deliverable: Qualify three-node control plane.
+  exit_criteria:
+  - Lose any one voter or stall its disk 2 s
+  - committed writes survive and stressed p95 stays at or below 250 ms
+  effort: L
+  dogfood: homelab-cluster
+- id: csi-volumes
+  kind: tooling
+  title: Implement CSI node, volume actors and binding
+  phase: 2
+  track: 09
+  status: todo
+  depends_on:
+  - rk-mount
+  - rk-kubelet
+  - rk-controller-manager
+  - rk-scheduler
+  soft_after: []
+  deliverable: Implement CSI node, volume actors and binding.
+  exit_criteria:
+  - SeaweedFS stage/publish/unpublish recovers after crash
+  - delayed binding and local-path btrfs PVC preserve data
+  effort: XL
+  dogfood: homelab-test-node
+- id: resource-metrics
+  kind: tooling
+  title: Serve native metrics.k8s.io
+  phase: 2
+  track: '10'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - rk-kubelet
+  soft_after: []
+  deliverable: Serve native metrics.k8s.io.
+  exit_criteria:
+  - Node and Pod samples expire and never enter WAL
+  effort: M
+  dogfood: none
+- id: test-kubectl-top
+  kind: test-gate
+  title: Verify resource metrics clients
+  phase: 2
+  track: test
+  status: todo
+  depends_on:
+  - resource-metrics
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify resource metrics clients.
+  exit_criteria:
+  - top pod and top node report sampled CPU and memory
+  effort: S
+  dogfood: none
+- id: maintenance-api
+  kind: tooling
+  title: Implement eviction and disruption budgets
+  phase: 2
+  track: '10'
+  status: todo
+  depends_on:
+  - rk-apiserver
+  - patch-routes
+  - rk-controller-manager
+  soft_after: []
+  deliverable: Implement eviction and disruption budgets.
+  exit_criteria:
+  - Eviction honors PDB and node unschedulable flag round-trips
+  effort: L
+  dogfood: none
+- id: test-kubectl-drain
+  kind: test-gate
+  title: Verify node maintenance workflow
+  phase: 2
+  track: test
+  status: todo
+  depends_on:
+  - maintenance-api
+  - workload-cluster
+  - client-fixtures
+  soft_after: []
+  deliverable: Verify node maintenance workflow.
+  exit_criteria:
+  - Cordon stops scheduling
+  - drain honors blocking PDB then evicts when allowed
+  - uncordon restores placement
+  effort: M
+  dogfood: none
+- id: test-crictl
+  kind: test-gate
+  title: Qualify optional CRI v1 adapter when shipped
+  phase: 2
+  track: test
+  status: todo
+  depends_on:
+  - rustkube-rt
+  soft_after: []
+  deliverable: Qualify optional CRI v1 adapter when shipped.
+  exit_criteria:
+  - With adapter enabled crictl info, runp, ps, logs and stopp pass
+  - record explicit N/A for embedded-only profile
+  effort: S
+  dogfood: none
+- id: conformance-seventy
+  kind: test-gate
+  title: Run upstream e2e.test through Sonobuoy
+  phase: 2
+  track: test
+  status: todo
+  depends_on:
+  - three-node-ha
+  - ci-ratchet
+  soft_after: []
+  deliverable: Run upstream e2e.test through Sonobuoy.
+  exit_criteria:
+  - Archive pinned full-suite results with at least 70 percent of eligible conformance cases passing and no ledger removals
+  effort: L
+  dogfood: none
+- id: pod-advanced
+  kind: tooling
+  title: Implement advanced Pod lifecycle
+  phase: 3
+  track: '07'
+  status: todo
+  depends_on:
+  - rk-kubelet
+  - rk-apiserver
+  soft_after: []
+  deliverable: Implement advanced Pod lifecycle.
+  exit_criteria:
+  - Ephemeralcontainers subresource starts requested container
+  - sidecar and resize transitions match reference
+  effort: L
+  dogfood: none
+- id: test-kubectl-debug
+  kind: test-gate
+  title: Run ephemeral debugging client
+  phase: 3
+  track: test
+  status: todo
+  depends_on:
+  - pod-advanced
+  - client-fixtures
+  soft_after: []
+  deliverable: Run ephemeral debugging client.
+  exit_criteria:
+  - kubectl debug adds a container to a running Pod and observes its termination
+  effort: S
+  dogfood: none
+- id: workload-parity
+  kind: tooling
+  title: Complete remaining control loops and plugins
+  phase: 3
+  track: '06'
+  status: todo
+  depends_on:
+  - workload-cluster
+  - resource-metrics
+  - csi-volumes
+  soft_after: []
+  deliverable: Complete remaining control loops and plugins.
+  exit_criteria:
+  - StatefulSet, DaemonSet, Job, CronJob, HPA, CSR, PSA, preemption and resource-claim cases pass pinned fixtures
+  effort: L
+  dogfood: none
+- id: qualify-artifact
+  kind: test-gate
+  title: Exercise exact release artifact under load and faults
+  phase: 3
+  track: test
+  status: todo
+  depends_on:
+  - three-node-ha
+  - csi-volumes
+  - ci-ratchet
+  - k3s-baseline-captured
+  soft_after: []
+  deliverable: Exercise exact release artifact under load and faults.
+  exit_criteria:
+  - Compare baseline latencies and shim slope
+  - crash WAL/runtime/CNI/CSI
+  - archive PSS <=96 MiB, memcg breakdown, BPF <=2 MiB/node and idle wakeups <6/s
+  effort: L
+  dogfood: homelab-cluster
+- id: conformance-100
+  kind: milestone
+  title: Pass full unmodified upstream conformance
+  phase: 3
+  track: test
+  status: todo
+  depends_on:
+  - conformance-seventy
+  - workload-parity
+  - pod-advanced
+  - rk-admission
+  - rk-apf
+  soft_after: []
+  deliverable: Pass full unmodified upstream conformance.
+  exit_criteria:
+  - Sonobuoy records zero failed or skipped required cases on exact PGO/BOLT binary with native protobuf
+  effort: L
+  dogfood: none
+- id: shadow-import
+  kind: ops
+  title: Rehearse workload and data migration on isolated clone
+  phase: 4
+  track: ops
+  status: todo
+  depends_on:
+  - three-node-ha
+  - crd-registry
+  - rk-admission
+  - csi-volumes
+  - backup-k3s
+  soft_after: []
+  deliverable: Rehearse workload and data migration on isolated clone.
+  exit_criteria:
+  - Replay all 28 CRDs and 43 Services
+  - exercise Tailscale, KEDA and SeaweedFS with isolated identities
+  - verify PVC checksums
+  effort: L
+  dogfood: none
+- id: rollback-drill
+  kind: ops
+  title: Rehearse reversal after new writes
+  phase: 4
+  track: ops
+  status: todo
+  depends_on:
+  - shadow-import
+  soft_after: []
+  deliverable: Rehearse reversal after new writes.
+  exit_criteria:
+  - Quiesce writers, restore or reconcile PV and API deltas to agreed recovery point, switch endpoints back and verify application reads
+  effort: M
+  dogfood: none
+- id: k3s-cutover
+  kind: milestone
+  title: Migrate onto fresh nodes in reversible stages
+  phase: 4
+  track: ops
+  status: todo
+  depends_on:
+  - rollback-drill
+  - conformance-100
+  - qualify-artifact
+  - kubectl-core-green
+  - helm-chart-installs
+  - k3s-interop-dogfood
+  - controller-interop
+  - test-controller-runtime
+  - test-language-clients
+  - test-kubectl-workloads
+  - test-kubectl-debug
+  - test-kubectl-top
+  - test-kubectl-drain
+  soft_after: []
+  deliverable: Migrate onto fresh nodes in reversible stages.
+  exit_criteria:
+  - Freeze writes, capture final deltas, verify restored services and volumes, shift traffic and retain rollback assets through 72 clean
+    hours
+  effort: L
+  dogfood: homelab-cluster
+critical_path:
+- backup-k3s
+- k3s-baseline-captured
+- spike-pidfd
+- rustkube-anchor
+- rustkube-rt
+- rk-kubelet
+- single-node-binary
+- first-pod-single-node
+milestones_order:
+- k3s-baseline-captured
+- phase0-spikes-done
+- k3s-interop-dogfood
+- first-pod-single-node
+- kubectl-core-green
+- helm-chart-installs
+- three-node-ha
+- conformance-100
+- k3s-cutover
+disagreements_with_roadmap:
+- Ship Remote early so scheduler and worker can qualify independently on K3s while the durable API develops on isolated data.
+- Define first pod as a directly bound Pod on a durable standalone server. Default scheduling, Service networking, streaming and Helm
+  have distinct later exits.
+- Run hardware experiments in parallel and gate each implementation on its own evidence. Use the ADR-013 shared object owner behind
+  the cacher facade.
+top_risks:
+- Worker IPAM, Flannel credentials or node bootstrap may require a staging K3s clone or a separate CNI configuration.
+- Consumer NVMe flush tails or kernel PIDFD_INFO_EXIT behavior may make the parallel storage branch or runtime recovery dominate first-pod
+  delivery.
+- K3s leases do not enforce RustKube write fencing. Controller takeover requires exclusive ownership and explicit handback.
+- Missing client minor releases or schema changes can delay skew qualification; record exact binaries and leave missing runs pending.
+- External volume writes and operator credentials cannot be recovered from an etcd snapshot alone.

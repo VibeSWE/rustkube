@@ -1,0 +1,16 @@
+{
+  "wiki_id": "HGOkmYm4GD7z0MQR5-bFMw",
+  "artifact_id": "f3e80aca-33ce-4f76-9cdc-cbb65a6dd534",
+  "pages": {
+    "home": "db96570a-23d7-429c-b2f6-2fd298679ded",
+    "agent-spec": "c752016e-7b10-454d-8444-35aac34f1c52",
+    "phase-0": "2f5f3b57-6ba3-4537-b304-21d4a4601dd1",
+    "phase-1": "aacb73b6-c98b-4685-810a-a99a73311f01",
+    "phase-2": "6a9155f3-6fef-4545-b669-b4a9c123da59",
+    "phase-3": "64361f44-903f-41bc-a912-aa8836466407",
+    "phase-4": "dd7107ff-f0c8-4b2e-8e49-4b433faecef9",
+    "client-tools": "3e1b3ed2-a44c-408c-ae6a-4cfb30763ec0",
+    "synthesis": "ea1797f1-68a8-407a-a027-36c70899bdde"
+  },
+  "agent_spec_revision": 3
+}

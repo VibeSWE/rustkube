@@ -1,0 +1,1455 @@
+model: neon
+
+nodes:
+  # ============================================================================
+  # EXISTING / DONE CRATES (Phase 0 Foundation)
+  # ============================================================================
+  - id: rk-store-api
+    kind: crate
+    title: Storage trait & MVCC contract
+    phase: 0
+    track: "01"
+    status: done
+    depends_on: []
+    soft_after: []
+    deliverable: Tier 0 bytes-only KvStore trait (RPITIT), Revision, TxnRequest, WatchEvent, StoreError, and Clock.
+    exit_criteria:
+      - cargo test -p rk-store-api passes with zero async runtime or I/O deps
+      - "#![forbid(unsafe_code)] and clippy lints clean"
+    effort: S
+    dogfood: none
+    notes: Already landed in crates/rk-store-api.
+
+  - id: rk-meta-soa
+    kind: crate
+    title: 64-byte HotMetaRow SoA & label Bloom table
+    phase: 0
+    track: "01"
+    status: done
+    depends_on: []
+    soft_after: []
+    deliverable: Tier 0 epoch-swept SymId interner, 64B cache-line HotMetaRow SoA table, AVX2 label Bloom filter, and K8s label selector parser.
+    exit_criteria:
+      - prop_meta_soa proves 64B alignment, zero Bloom false negatives, and BTreeMap equivalence
+      - Zero external dependencies
+    effort: S
+    dogfood: none
+    notes: Already landed in crates/rk-meta-soa.
+
+  - id: rk-dst
+    kind: crate
+    title: Deterministic simulation & K8s oracle harness
+    phase: 0
+    track: "test"
+    status: done
+    depends_on: [rk-store-api, rk-meta-soa]
+    soft_after: []
+    deliverable: Seeded single-threaded DST executor with SimKvStore, SimWalDevice, SimNetwork, Antithesis-style coverage macros, and K8sModelOracle golden replay.
+    exit_criteria:
+      - cargo test -p rk-dst passes all 6 DST/property suites with sometimes-coverage enforced
+      - All 5 documented mutation checks fail on seeded replay
+    effort: S
+    dogfood: none
+    notes: Already landed in crates/rk-dst; production crates slot behind the same traits.
+
+  # ============================================================================
+  # PHASE 0: K3S BASELINE, CI GUARDRAILS & HARDWARE SPIKES
+  # ============================================================================
+  - id: ops-k3s-backup
+    kind: ops
+    title: Back up live K3s etcd & cluster state
+    phase: 0
+    track: "ops"
+    status: todo
+    depends_on: []
+    soft_after: []
+    deliverable: Off-cluster verified K3s v1.37 etcd snapshot, cluster CA/SA key inventory, and full manifest/CRD/Helm export from the 3-node homelab.
+    exit_criteria:
+      - Verified etcd snapshot restores cleanly in an isolated scratch container
+      - All 28 CRDs, 43 Services, and workload manifests exported and checksummed
+    effort: S
+    dogfood: homelab-cluster
+    notes: Mandatory Day-1 safety step missing from roadmap.md before touching homelab hardware.
+
+  - id: ops-k3s-baseline
+    kind: ops
+    title: Capture K3s performance & memory baseline
+    phase: 0
+    track: "ops"
+    status: todo
+    depends_on: [ops-k3s-backup]
+    soft_after: []
+    deliverable: Automated benchmark report recording 3-node K3s v1.37 PSS/RSS, per-pod shim RAM, idle alloc churn, PLEG RPC rate, API/etcd p50/p95, and proxy sync latency.
+    exit_criteria:
+      - Reproducible measurement script committed with raw smaps_rollup, cgroup memory.stat, and apiserver histograms
+      - Baseline numbers locked as regression comparison targets for Phases 1-4
+    effort: S
+    dogfood: homelab-cluster
+    notes: Must be captured before any stress spikes or interop agents change homelab metrics.
+
+  - id: k3s-baseline-captured
+    kind: milestone
+    title: K3s backup & baseline captured
+    phase: 0
+    track: "ops"
+    status: todo
+    depends_on: [ops-k3s-backup, ops-k3s-baseline]
+    soft_after: []
+    deliverable: Reversible homelab rollback snapshot and pinned K3s performance baseline archived before hardware spikes begin.
+    exit_criteria:
+      - Backup restore drill passed
+      - Baseline JSON/markdown report stored and reviewed
+    effort: S
+    dogfood: homelab-cluster
+
+  - id: xtask-guardrails
+    kind: tooling
+    title: Workspace dep-lint & conformance ratchet CI
+    phase: 0
+    track: "10"
+    status: todo
+    depends_on: [rk-store-api, rk-meta-soa]
+    soft_after: []
+    deliverable: xtask dep-lint enforcing the 4-tier Cargo DAG (banning rk-store-* outside apiserver, tonic/rayon/hickory in core daemon, multi-crypto) plus initial conformance/ledger.toml ratchet.
+    exit_criteria:
+      - cargo xtask dep-lint fails on injected tier-violation test and passes on workspace
+      - Binary size budget and clippy large_futures gates wired in CI
+    effort: S
+    dogfood: none
+
+  - id: rk-metrics
+    kind: crate
+    title: Zero-alloc canonical Prometheus metrics crate
+    phase: 0
+    track: "10"
+    status: todo
+    depends_on: [xtask-guardrails]
+    soft_after: []
+    deliverable: Tier 0 dependency-free packed 8B AtomicU64 counters, sparse non-cumulative AtomicU32 histograms, and 16 KiB zero-alloc /metrics serializer with upstream K8s metric names.
+    exit_criteria:
+      - CountingAlloc test confirms 0 heap allocations during record and scrape
+      - Canonical apiserver/etcd/scheduler/kubelet metric names verified against Prometheus parser
+    effort: S
+    dogfood: none
+
+  - id: spike-nvme-wal
+    kind: spike
+    title: NVMe btrfs+LUKS WAL, Raft & allocator spike
+    phase: 0
+    track: "01"
+    status: todo
+    depends_on: [k3s-baseline-captured]
+    soft_after: [xtask-guardrails]
+    deliverable: Hardware benchmark on homelab node comparing openraft vs raft-rs over Tailscale, FS_NOCOW_FL + O_DIRECT|RWF_DSYNC FUA vs fdatasync under NVMe+zram stress, and jemalloc vs mimalloc (ADR-020).
+    exit_criteria:
+      - p95 quorum write latency <= 50ms normal and <= 250ms under 1-node NVMe stress
+      - Written ADR locking Raft crate, sync mode, and global allocator
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: spike-apigen-wire
+    kind: spike
+    title: FieldDesc apigen & k8s Protobuf wire spike
+    phase: 0
+    track: "03"
+    status: todo
+    depends_on: [xtask-guardrails]
+    soft_after: []
+    deliverable: Prototype xtask apigen emitting ADR-016/020 offset-indexed FieldDesc tables from K8s v1.37 OpenAPI/proto and verifying bidirectional k8s\0 Protobuf<->JSON transcoding against stock kubectl.
+    exit_criteria:
+      - Round-trip Pod, ConfigMap, Service, and Deployment bytes match pinned kube-apiserver v1.37
+      - IntOrString, Quantity, RawExtension, null-to-default, and unknown-field strict errors verified
+    effort: M
+    dogfood: none
+    notes: Highest-leverage critical-path de-risking spike; fallback is serde/prost if FieldDesc edge cases slip schedule.
+
+  - id: spike-zero-shim-rt
+    kind: spike
+    title: 3-process anchor/rt/libcontainer spike
+    phase: 0
+    track: "07"
+    status: todo
+    depends_on: [k3s-baseline-captured]
+    soft_after: [xtask-guardrails]
+    deliverable: Prototype rustkube-anchor + rustkube-rt + libcontainer launcher on Linux >= 6.15 running 26 idle containers and surviving kill -9 of supervisor via PIDFD_INFO_EXIT.
+    exit_criteria:
+      - All 26 pidfds and stdio pipes restored after supervisor kill -9 and missed exit code recovered
+      - Measured PSS < 20 MiB total vs 467 MiB Go shim baseline
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: spike-tailscale-hybrid-proxy
+    kind: spike
+    title: Aya eBPF + nftables Tailscale hybrid spike
+    phase: 0
+    track: "08"
+    status: todo
+    depends_on: [k3s-baseline-captured]
+    soft_after: [xtask-guardrails]
+    deliverable: Prototype Aya cgroup/connect4 (SK_STORAGE + BPF_F_NO_PREALLOC) + incremental netlink nftables DNAT maps verified with a Tailscale proxy pod forwarding into a ClusterIP.
+    exit_criteria:
+      - Tailscale pod-netns DNAT and east-west ClusterIP both route with fwmark 0x4000/0x4000 isolation
+      - bpftool map show confirms < 0.5 MiB BPF map RAM per node
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: phase0-spikes-done
+    kind: milestone
+    title: Phase 0 hardware & wire spikes done
+    phase: 0
+    track: "10"
+    status: todo
+    depends_on:
+      - xtask-guardrails
+      - rk-metrics
+      - spike-nvme-wal
+      - spike-apigen-wire
+      - spike-zero-shim-rt
+      - spike-tailscale-hybrid-proxy
+    soft_after: []
+    deliverable: All four high-risk Linux 6.15/btrfs/Tailscale/wire assumptions proven on real hardware with workspace CI guardrails enforced.
+    exit_criteria:
+      - All four spike reports merged with locked crate/design choices
+      - CI dep-lint and DST suites green on every commit
+    effort: S
+    dogfood: homelab-test-node
+
+  # ============================================================================
+  # PHASE 1: SINGLE-NODE VERTICAL SLICE, CORE KUBECTL, HELM & K3S INTEROP
+  # ============================================================================
+  - id: xtask-apigen
+    kind: tooling
+    title: Production offline K8s v1.37 apigen
+    phase: 1
+    track: "03"
+    status: todo
+    depends_on: [spike-apigen-wire, xtask-guardrails]
+    soft_after: []
+    deliverable: Checked-in offline generator consuming pinned K8s v1.37 OpenAPI v3 and generated.proto to emit per-group type crates, FieldDesc tables, SMP tags, and external openapi.gz.
+    exit_criteria:
+      - Deterministic zero-diff regeneration in CI
+      - Emits compact FieldDesc tables without prost/serde macro bloat (ADR-016/020)
+    effort: L
+    dogfood: none
+
+  - id: rk-api-meta
+    kind: crate
+    title: Core K8s metadata & codec primitives
+    phase: 1
+    track: "03"
+    status: todo
+    depends_on: [xtask-apigen, rk-meta-soa]
+    soft_after: []
+    deliverable: Tier 0 ObjectMeta, TypeMeta, ListMeta, Quantity, Time, IntOrString, LabelSelector, Status, and FieldDesc descriptor primitives with zero I/O deps.
+    exit_criteria:
+      - Unit and property tests pass for Quantity arithmetic, Time RFC3339Nano, and IntOrString round-trips
+      - Incremental rebuild < 1s
+    effort: M
+    dogfood: none
+
+  - id: rk-api-core
+    kind: crate
+    title: Phase 1 core K8s API group crates
+    phase: 1
+    track: "03"
+    status: todo
+    depends_on: [rk-api-meta]
+    soft_after: []
+    deliverable: Generated Tier 0 crates for core/v1, apps/v1, rbac/v1, discovery/v1, coordination/v1, policy/v1, and authn/authz v1.
+    exit_criteria:
+      - Zero async/IO deps verified by dep-lint
+      - Round-trip JSON and Protobuf fixtures pass for all Phase 1 built-in resources
+    effort: M
+    dogfood: none
+    notes: Splits secondary groups (batch/storage/networking/CRD/DRA) into rk-api-extended in Phase 2 to accelerate Phase 1.
+
+  - id: rk-wire
+    kind: crate
+    title: SWAR JSON/Protobuf transcoder & K8s wire framing
+    phase: 1
+    track: "02"
+    status: todo
+    depends_on: [rk-api-core, rk-meta-soa]
+    soft_after: []
+    deliverable: Tier 1 K8s URL parser, RFC 7231 media negotiation, zero-unsafe SWAR JSON + k8s\0 Protobuf FieldDesc transcoder, PartialObjectMetadata, Table wire encoder, and 5-slice managedFields splice.
+    exit_criteria:
+      - Differential fuzzing matches upstream kube-apiserver v1.37 JSON and Protobuf responses
+      - Zero-copy fixed-width 13-digit RV stamping and managedFields round-trip verified
+    effort: L
+    dogfood: none
+
+  - id: rk-client-api
+    kind: crate
+    title: RkClient closed enum (Loopback & Remote mTLS)
+    phase: 1
+    track: "10"
+    status: todo
+    depends_on: [rk-api-core, rk-wire]
+    soft_after: []
+    deliverable: Tier 0/1 RkClient supporting both in-process Loopback pipeline dispatch and Remote HTTP/2 mTLS Protobuf/JSON transport with kubeconfig and CSR node cert loading.
+    exit_criteria:
+      - Remote client passes CRUD and Watch integration tests against a real K3s/kind API server
+      - Loopback trait preserves mandatory AuthZ/Admission/Audit hooks
+    effort: M
+    dogfood: k3s-interop
+    notes: Pulled Remote transport from Phase 2 into Phase 1 to unlock immediate K3s interop dogfooding.
+
+  - id: rk-wal
+    kind: crate
+    title: FS_NOCOW_FL group-commit WAL engine
+    phase: 1
+    track: "01"
+    status: todo
+    depends_on: [rk-store-api, spike-nvme-wal, rk-dst]
+    soft_after: []
+    deliverable: Pre-allocated 64 MiB recycled WAL segments with FS_NOCOW_FL, CRC32C + epoch-tagged frames, 4 KiB sync padding, and adaptive O_DIRECT|RWF_DSYNC/fdatasync group commit.
+    exit_criteria:
+      - Passes rk-dst dst_wal_crash across 500 seeds with torn-write truncation and zero lost acked writes
+      - Verified on real btrfs+LUKS homelab NVMe
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: rk-mvcc-cacher
+    kind: crate
+    title: Unified single-buffer MVCC & watch cache (ADR-013)
+    phase: 1
+    track: "01"
+    status: todo
+    depends_on: [rk-store-api, rk-meta-soa, rk-dst]
+    soft_after: [rk-metrics]
+    deliverable: ADR-013/014 unified MVCC store and per-GVR watch cache owning canonical k8s\0 Protobuf slices, HotMetaRow SoA, fixed-width 10^12 RVs, 2 MiB DeltaRing, zstd managedFields sidecar, and in-RAM cold tier.
+    exit_criteria:
+      - Passes rk-dst dst_mvcc_cas and dst_watch_conformance (WatchList bookmarks, 410 Gone, selector-exit DELETED)
+      - Wait-free rv=0 reads and zero-copy watch fan-out verified under CountingAlloc
+    effort: L
+    dogfood: none
+    notes: Merges Track 01 rk-mvcc and Track 02 rk-cacher per ADR-013 and decouples from rk-wire so it starts on Day 1.
+
+  - id: rk-raft-store-single
+    kind: crate
+    title: Single-voter Raft store & zstd checkpoints
+    phase: 1
+    track: "01"
+    status: todo
+    depends_on: [rk-wal, rk-mvcc-cacher, rk-metrics]
+    soft_after: []
+    deliverable: Single-voter embedded Raft engine wiring rk-wal and rk-mvcc-cacher behind KvStore with background zstd checkpoints, deterministic compaction, and Event TTL reaping.
+    exit_criteria:
+      - Survives kill -9 during write bursts with exact MVCC state recovery from checkpoint + WAL replay
+      - Passes all rk-dst KvStore compliance tests
+    effort: L
+    dogfood: homelab-test-node
+
+  - id: rk-authn
+    kind: crate
+    title: x509 CA, bound SA JWT & bootstrap auth
+    phase: 1
+    track: "04"
+    status: todo
+    depends_on: [rk-api-core, xtask-guardrails]
+    soft_after: [rk-metrics]
+    deliverable: Hot-reloaded rustls (ring) x509 client cert auth with auto-bootstrapped local CA, bound ServiceAccount JWT verification (aud/exp/UID liveness), constant-time bootstrap tokens, and impersonation.
+    exit_criteria:
+      - Deleting a bound Pod/SA immediately invalidates its JWT
+      - Zero-downtime CA rotation and impersonation RBAC gate tests pass
+    effort: M
+    dogfood: none
+
+  - id: rk-authz
+    kind: crate
+    title: Lock-free flat RBAC & NodeAuthorizer graph
+    phase: 1
+    track: "04"
+    status: todo
+    depends_on: [rk-api-core, rk-meta-soa, rk-authn]
+    soft_after: [rk-metrics]
+    deliverable: ArcSwap<RbacFlatTable> (16B flat rules, ClusterRole aggregation, SAR/SSAR/SSRR), materialized ArcSwap<NodeGraph> for NodeAuthorizer, and NodeRestriction admission checks.
+    exit_criteria:
+      - RBAC decision < 2 us with 0 heap allocations and 0 storage reads
+      - NodeAuthorizer blocks cross-node Secret reads and NodeRestriction blocks foreign node label/status edits
+    effort: M
+    dogfood: none
+
+  - id: rk-crypto
+    kind: crate
+    title: Fail-closed KMS v2 & AEAD secrets encryption
+    phase: 1
+    track: "04"
+    status: todo
+    depends_on: [rk-store-api, xtask-guardrails]
+    soft_after: []
+    deliverable: Fail-closed secrets encryption at rest (k8s:enc:kms:v2, aesgcm:v1, secretbox:v1) with storage-key AAD binding, Zeroizing + mlock key hygiene, and bare-hyper UDS KMS v2 client.
+    exit_criteria:
+      - Bidirectional decrypt parity with upstream kube-apiserver KMS v2 envelope
+      - Refuses boot/write on broken KMS config and rejects cross-key ciphertext transplantation
+    effort: M
+    dogfood: none
+
+  - id: rk-apiserver-core
+    kind: crate
+    title: Core HTTP/2 API server (CRUD, Watch & subresources)
+    phase: 1
+    track: "02"
+    status: todo
+    depends_on:
+      - rk-raft-store-single
+      - rk-wire
+      - rk-authn
+      - rk-authz
+      - rk-crypto
+      - rk-client-api
+      - rk-metrics
+    soft_after: []
+    deliverable: Bare hyper 1.x HTTP/2 ingress with ControlPlaneBundle pipeline, CRUD/List/Watch/WatchList, basic /api & /apis discovery, core subresources (/status, /binding, /scale, /eviction, /token, /finalize), and Loopback adapter.
+    exit_criteria:
+      - Replays live-recorded kube-apiserver v1.37 golden transcripts via rk-dst with zero diffs
+      - H2 send bounds (32 KiB send buf, stateless TLS tickets) verified per ADR-021
+    effort: L
+    dogfood: none
+
+  - id: rk-openapi-discovery
+    kind: crate
+    title: External OpenAPI v2/v3, Aggregated Discovery & Table printing
+    phase: 1
+    track: "03"
+    status: todo
+    depends_on: [rk-apiserver-core, xtask-apigen]
+    soft_after: []
+    deliverable: Zero-rodata /openapi/v2 (crc32::combine gzip splice) and /openapi/v3/<g>/<v> with ETag, Aggregated Discovery v2, server-side Table formatting (as=Table), dryRun=All, and fieldValidation=Strict.
+    exit_criteria:
+      - OpenAPI endpoints add 0 bytes .rodata RSS and pass ETag 304 caching tests
+      - dryRun=All executes full AuthZ/Validation pipeline with zero Raft writes
+    effort: M
+    dogfood: none
+
+  - id: rk-ssa
+    kind: crate
+    title: Patch engine & clean-room Server-Side Apply
+    phase: 1
+    track: "02"
+    status: todo
+    depends_on: [rk-api-core, rk-wire, rk-dst]
+    soft_after: []
+    deliverable: Schema-driven JSON Patch (RFC 6902), Merge Patch (RFC 7386), Strategic Merge Patch, and clean-room Server-Side Apply (FieldSet trie, managedFields fieldsV1 ownership, conflict detection, force takeover).
+    exit_criteria:
+      - Differential tests pass against golden kube-apiserver v1.37 patch and SSA conflict traces
+      - managedFields sidecar splice round-trips byte-identically on GET and SSA update
+    effort: L
+    dogfood: none
+
+  - id: rk-stream
+    kind: crate
+    title: Real SPDY/3.1 & WebSocket v5 streaming engine
+    phase: 1
+    track: "02"
+    status: todo
+    depends_on: [rk-wire]
+    soft_after: []
+    deliverable: Tier 1 SPDY/3.1 (preset-dictionary zlib) and WebSocket v1-v5 (KEP-4006 close) over protocol-neutral ChannelSet for API server and kubelet NodeStreamer (/exec, /attach, /portforward, /log, /proxy).
+    exit_criteria:
+      - Interops with stock kubectl exec -it, attach, port-forward (SPDY & WS), and cp
+      - Bounded backpressure prevents OOM on slow log/exec readers
+    effort: M
+    dogfood: none
+
+  - id: rk-informer
+    kind: crate
+    title: Zero-copy SharedInformer & MetadataInformer hub
+    phase: 1
+    track: "06"
+    status: todo
+    depends_on: [rk-client-api, rk-meta-soa]
+    soft_after: []
+    deliverable: Single-watch SharedInformer and PartialObjectMetadata informer over RkClient (Loopback SoA cursors + Remote HTTP/2 Protobuf ListWatch with bookmarks and 410 relist) with inline event handlers.
+    exit_criteria:
+      - 1 watch per GVR regardless of listener count; zero periodic idle resyncs
+      - Remote informer converges cleanly across injected watch drops and 410 Gone against K3s
+    effort: M
+    dogfood: k3s-interop
+
+  - id: rk-workqueue
+    kind: crate
+    title: Typed heap workqueue, expectations & fenced Lease
+    phase: 1
+    track: "06"
+    status: todo
+    depends_on: [rk-client-api, rk-dst]
+    soft_after: []
+    deliverable: BinaryHeap delay workqueue with RAII WorkGuard, ControllerExpectations, and coordination.k8s.io/v1 Lease leader election with term-scoped CancellationToken and monotonic write gate.
+    exit_criteria:
+      - Passes rk-dst dst_lease_fencing across 500 seeds including NTP jumps and asymmetric partitions
+      - Zero stuck keys on handler panic via WorkGuard Drop
+    effort: M
+    dogfood: k3s-interop
+
+  - id: rk-controllers-core
+    kind: crate
+    title: Core controllers (Deploy/RS/EndpointSlice/NS/SA/GC)
+    phase: 1
+    track: "06"
+    status: todo
+    depends_on: [rk-informer, rk-workqueue]
+    soft_after: [rk-metrics]
+    deliverable: Event-driven Deployment, ReplicaSet, EndpointSlice (100-chunking, terminating/serving), Namespace lifecycle, ServiceAccount, basic NodeLifecycle, and cycle-safe dynamic MetadataInformer GarbageCollector.
+    exit_criteria:
+      - Rolling update surge/unavailable, rollback, foreground/background/orphan GC cycles pass unit & integration tests
+      - dep-lint confirms zero rk-store-* transitive dependency and <= 40 Tokio tasks
+    effort: L
+    dogfood: k3s-interop
+
+  - id: rk-scheduler-core
+    kind: crate
+    title: Core event-driven scheduler & Binding loop
+    phase: 1
+    track: "05"
+    status: todo
+    depends_on: [rk-informer, rk-workqueue]
+    soft_after: [rk-metrics]
+    deliverable: Informer-fed ClusterCache (64B NodeFitRow SoA), activeQ/backoffQ/unschedulablePods with QueueingHints, inline N<=64 Filter/Score, core Fit/Affinity/Taint/Ports/Spread plugins, and async /binding loop.
+    exit_criteria:
+      - Differential parity with upstream kube-scheduler on core plugin corpus; Filter+Score <= 100 us on 3 nodes
+      - Respects schedulerName and reconciles ambiguous Bind timeouts before forget_pod
+    effort: L
+    dogfood: k3s-interop
+
+  - id: rustkube-anchor
+    kind: crate
+    title: Static no_std subreaper & FD store (rustkube-anchor)
+    phase: 1
+    track: "07"
+    status: todo
+    depends_on: [spike-zero-shim-rt, xtask-guardrails]
+    soft_after: []
+    deliverable: Minimal ~500-LOC #![no_std] static binary holding PR_SET_CHILD_SUBREAPER, immediate SIGCHLD reaping, and inert pidfd/stdio pipe FD table over UDS SCM_RIGHTS.
+    exit_criteria:
+      - RSS <= 300 KiB and zero zombie accumulation under rapid container exit churn
+      - Hands live FDs back to restarted rustkube-rt with zero dropped bytes
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: rustkube-rt
+    kind: crate
+    title: Single-threaded zero-shim supervisor & launcher
+    phase: 1
+    track: "07"
+    status: todo
+    depends_on: [rustkube-anchor, rk-metrics]
+    soft_after: []
+    deliverable: Single-threaded epoll container supervisor + transient rustkube-launch (libcontainer), zero-pause nsfs sandboxes, PIDFD_INFO_EXIT + cgroup.events EventPleg, CRI log writer/rotator, and SCM_RIGHTS PTY/stdio.
+    exit_criteria:
+      - Steady-state PLEG RPCs = 0/hr; incremental RAM < 64 KiB/pod across 26 running containers
+      - Survives supervisor kill -9 and in-place execve upgrade without disrupting running containers
+    effort: L
+    dogfood: homelab-test-node
+
+  - id: rustkube-oci
+    kind: crate
+    title: OCI Distribution v1.1 puller & ComposeFS/overlayfs store
+    phase: 1
+    track: "07"
+    status: todo
+    depends_on: [rk-api-core, xtask-guardrails]
+    soft_after: []
+    deliverable: Transient rustkube-oci-pull helper with singleflight digest pulls, imagePullSecrets, SHA-256 verification, xattrs/security.capability/whiteouts, and Linux 6.15+ EROFS ComposeFS / overlayfs mount backend.
+    exit_criteria:
+      - Pulls and unpacks multi-arch Docker Hub / GHCR images preserving capabilities and opaque whiteouts
+      - Helper exits to 0 B RSS after image extraction
+    effort: L
+    dogfood: homelab-test-node
+
+  - id: rk-cni
+    kind: crate
+    title: Spec-strict CNI 1.0/1.1 runner & netns manager
+    phase: 1
+    track: "08"
+    status: todo
+    depends_on: [xtask-guardrails]
+    soft_after: [spike-tailscale-hybrid-proxy]
+    deliverable: Lexicographical /etc/cni/net.d config loader, chained ADD/reverse-DEL/CHECK/STATUS/GC, durable /var/lib/cni/results journal, per-sandbox locking, pure-syscall netns, and RTAX_MTU=1280 Tailscale clamping.
+    exit_criteria:
+      - Passes CNI 1.0/1.1 lifecycle tests including crash recovery without leaked veths or IPAM leases
+      - Interops with real bridge/Flannel/Cilium CNI binaries on Linux >= 6.15
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: rk-mount
+    kind: crate
+    title: FD-only Linux mount & openat2 RESOLVE_BENEATH boundary
+    phase: 1
+    track: "09"
+    status: todo
+    depends_on: [xtask-guardrails]
+    soft_after: []
+    deliverable: Kernel-enforced mount library using openat2(RESOLVE_BENEATH) for user subPath, RESOLVE_IN_ROOT for internal walks, open_tree/move_mount/mount_setattr, mount propagation, and symlink-safe fchownat fsGroup.
+    exit_criteria:
+      - Symlink-escape subPath tests fail container start with EXDEV on Linux >= 6.15
+      - fsGroup walker never follows symlinks and honors OnRootMismatch
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: rk-projected
+    kind: crate
+    title: Atomic ..data tmpfs projected/Secret/ConfigMap writer
+    phase: 1
+    track: "09"
+    status: todo
+    depends_on: [rk-mount, rk-informer]
+    soft_after: []
+    deliverable: Unified atomic ..data symlink swap writer for Secret, ConfigMap, DownwardAPI, Projected, and emptyDir backed by noswap tmpfs, watch-driven hot reload, and proactive TokenRequest rotation.
+    exit_criteria:
+      - Zero disk writes for Secrets/tokens; atomic renameat leaves zero partial reads under concurrent readers
+      - Existing subPath mounts retain pinned inode across ..data updates
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: rk-kubelet
+    kind: crate
+    title: Core kubelet policy engine & NodeStreamer
+    phase: 1
+    track: "07"
+    status: todo
+    depends_on:
+      - rk-client-api
+      - rk-informer
+      - rustkube-rt
+      - rustkube-oci
+      - rk-cni
+      - rk-projected
+      - rk-stream
+      - rk-metrics
+    soft_after: []
+    deliverable: PodSlotTable lifecycle controller over RkClient, init/app container ordering, coalesced 1s ProbeManager (HTTP/TCP/setns exec), cgroup v2 QoS hierarchy, and NodeStreamer HTTPS endpoints.
+    exit_criteria:
+      - Runs multi-container pods with init containers, probes, projected Secrets, and streaming exec/logs/port-forward
+      - Zero polling loops; dep-lint confirms zero rk-store-* dependency
+    effort: XL
+    dogfood: k3s-interop
+
+  - id: rk-proxy
+    kind: crate
+    title: Hybrid Aya eBPF + netlink nftables service proxy
+    phase: 1
+    track: "08"
+    status: todo
+    depends_on: [rk-informer, spike-tailscale-hybrid-proxy, rk-metrics]
+    soft_after: []
+    deliverable: Incremental Service/EndpointSlice diff model driving transient rustkube-ebpf-load Aya socket LB + incremental netlink nftables concatenated DNAT maps (with --proxy-mode=none for Cilium).
+    exit_criteria:
+      - ClusterIP, NodePort, ExternalTrafficPolicy=Local, Terminating fallback, 0-endpoint REJECT, and UDP conntrack flush pass
+      - Sync latency < 0.2ms eBPF / < 5ms nftables and Tailscale proxy DNAT verified
+    effort: L
+    dogfood: k3s-interop
+
+  - id: rustkube-bin
+    kind: crate
+    title: Multicall rustkube binary & runtime assembly
+    phase: 1
+    track: "10"
+    status: todo
+    depends_on: [rk-apiserver-core, rk-scheduler-core, rk-kubelet, rk-metrics]
+    soft_after: [rk-controllers-core, rk-proxy, rk-ssa, rk-openapi-discovery]
+    deliverable: Tier 3 multicall binary (server --single-node, agent, scheduler, controller-manager) with bounded Tokio workers (2-4, 512 KiB stacks), RkFutexCpuPool, tuned allocator, and 6-phase shutdown drain.
+    exit_criteria:
+      - Single-node binary boots with auto-CA + admin kubeconfig in < 500ms
+      - Stripped binary size <= 16 MiB (full) / <= 8 MiB (agent)
+    effort: M
+    dogfood: homelab-test-node
+
+  # --- Phase 1 Client-Tool Test Gates & Milestones ---
+  - id: test-kubectl-crud-watch
+    kind: test-gate
+    title: "kubectl skew gate: CRUD, watch & Protobuf"
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [rustkube-bin]
+    soft_after: []
+    deliverable: Stock kubectl v1.36/v1.37/v1.38 creates, gets, lists, watches (-w + WatchList), and deletes a real OCI Pod over JSON and k8s\0 Protobuf until Running.
+    exit_criteria:
+      - All three kubectl skew versions pass with native Protobuf enabled
+      - Pod transitions Pending -> ContainerCreating -> Running -> Succeeded with real container output
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: first-pod-single-node
+    kind: milestone
+    title: First real pod running on single-node RustKube
+    phase: 1
+    track: "10"
+    status: todo
+    depends_on: [test-kubectl-crud-watch]
+    soft_after: []
+    deliverable: End-to-end single-node RustKube vertical slice taking stock kubectl create to a live zero-shim container with zero mocks on the hot path.
+    exit_criteria:
+      - test-kubectl-crud-watch green on Linux >= 6.15
+      - Zero per-pod shim processes and RSS measured against baseline
+    effort: S
+    dogfood: homelab-test-node
+    notes: Deliberately unblocked from SSA, SPDY/WS streaming, proxy, and Helm to get to a running pod as fast as possible.
+
+  - id: test-kubectl-discovery-explain-table
+    kind: test-gate
+    title: "kubectl skew gate: discovery, explain, table & auth"
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [rk-openapi-discovery, first-pod-single-node]
+    soft_after: []
+    deliverable: Stock kubectl v1.36/v1.37/v1.38 passes api-resources, explain (OpenAPI v2/v3), server-side Table printing (as=Table), events, and auth can-i / whoami.
+    exit_criteria:
+      - Aggregated Discovery v2 and OpenAPI v3 ETag caching verified
+      - auth can-i matches RBAC rules across users, groups, ServiceAccounts, and impersonation
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-kubectl-apply-patch
+    kind: test-gate
+    title: "kubectl skew gate: apply (3-way & SSA), patch, diff & edit"
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [rk-ssa, rk-openapi-discovery, first-pod-single-node]
+    soft_after: []
+    deliverable: Stock kubectl v1.36/v1.37/v1.38 passes patch (json/merge/strategic), client-side 3-way apply, --server-side apply (+ conflict/--force-conflicts), diff (dryRun=All), and edit.
+    exit_criteria:
+      - SSA field ownership conflicts between two managers detected and resolved via --force-conflicts
+      - kubectl diff performs zero storage commits
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-kubectl-streaming
+    kind: test-gate
+    title: "kubectl skew gate: logs -f, exec, attach, port-forward, cp & proxy"
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [rk-stream, first-pod-single-node]
+    soft_after: []
+    deliverable: Stock kubectl v1.36/v1.37/v1.38 passes logs -f, exec -it (TTY resize + non-zero exit), attach, port-forward (SPDY/3.1 & WS v5), cp, and proxy.
+    exit_criteria:
+      - Both SPDY/3.1 and WebSocket v5 transport paths explicitly exercised and green
+      - kubectl cp round-trips multi-file tar archive cleanly
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-kubectl-workloads-ops
+    kind: test-gate
+    title: "kubectl skew gate: rollout, scale, wait & drain/cordon"
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [rk-controllers-core, rk-proxy, test-kubectl-apply-patch]
+    soft_after: []
+    deliverable: Stock kubectl v1.36/v1.37/v1.38 passes rollout (status/history/undo/restart), scale, wait --for=condition=Available, cordon/uncordon/drain (Eviction + PDB), and ClusterIP Service routing.
+    exit_criteria:
+      - Deployment rolling update and undo converge with zero dropped ClusterIP requests
+      - drain honors PodDisruptionBudget minAvailable
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-kustomize
+    kind: test-gate
+    title: SIG kustomize build & kubectl -k gate
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [test-kubectl-apply-patch]
+    soft_after: []
+    deliverable: Standalone sigs.k8s.io/kustomize and kubectl apply -k (client-side & --server-side) deploy representative homelab kustomization overlays cleanly.
+    exit_criteria:
+      - ConfigMap/Secret generators, patches, and SSA prune work identically to K3s
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: kubectl-core-green
+    kind: milestone
+    title: Core kubectl & kustomize matrix green
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on:
+      - test-kubectl-discovery-explain-table
+      - test-kubectl-apply-patch
+      - test-kubectl-streaming
+      - test-kubectl-workloads-ops
+      - test-kustomize
+    soft_after: []
+    deliverable: Full core kubectl capability suite green across v1.36/v1.37/v1.38 skew over Protobuf and JSON with KMS v2 AEAD active.
+    exit_criteria:
+      - Zero failures across all 5 core kubectl capability suites and kustomize
+      - Single-node idle RSS <= 90 MiB
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-helm
+    kind: test-gate
+    title: CNCF Helm multi-pod chart lifecycle gate
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [kubectl-core-green]
+    soft_after: []
+    deliverable: Stock Helm v3 installs, upgrades, rolls back, runs helm test, and uninstalls a multi-pod chart (Deployment, Service, ConfigMap, Secret) on single-node RustKube.
+    exit_criteria:
+      - Helm Secret release storage compresses cleanly in ADR-014 cold tier
+      - All release revisions survive server restart and clean uninstall leaves zero orphan resources
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: helm-chart-installs
+    kind: milestone
+    title: Multi-pod Helm chart installs on RustKube
+    phase: 1
+    track: "10"
+    status: todo
+    depends_on: [test-helm]
+    soft_after: []
+    deliverable: Phase 1 single-node RustKube passes full Helm release lifecycle within the <= 90 MiB idle RSS and < 1 MiB/pod budgets.
+    exit_criteria:
+      - test-helm green
+      - smaps_rollup confirms <= 90 MiB idle RSS and < 1 MiB incremental RAM per pod
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-k3s-interop-scheduler
+    kind: test-gate
+    title: "K3s interop gate: secondary rk-scheduler"
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [rk-scheduler-core, k3s-baseline-captured]
+    soft_after: []
+    deliverable: Standalone rustkube scheduler runs against live/staging K3s v1.37 via RkClient::Remote as secondary scheduler (schedulerName=rustkube) scheduling real pods.
+    exit_criteria:
+      - Pods with schedulerName=rustkube bind and start on K3s nodes without interfering with default scheduler
+      - Differential placement parity verified against kube-scheduler
+    effort: S
+    dogfood: k3s-interop
+    notes: Can start as soon as rk-scheduler-core lands, independent of rk-apiserver-core!
+
+  - id: test-k3s-interop-worker
+    kind: test-gate
+    title: "K3s interop gate: tainted zero-shim worker node"
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [rk-kubelet, rk-proxy, k3s-baseline-captured]
+    soft_after: []
+    deliverable: rustkube agent joins K3s v1.37 on a dedicated tainted test mini-PC via CSR Node cert, running zero-shim pods, Tailscale proxy DNAT, and K3s-proxied kubectl exec/logs/port-forward.
+    exit_criteria:
+      - Node reports Ready in K3s; tainted test workloads run with < 1 MiB/pod overhead
+      - Stock K3s kubectl exec, logs -f, and ClusterIP traffic to/from the RustKube worker pass
+    effort: M
+    dogfood: homelab-test-node
+    notes: Pulled forward from Phase 4 Stage 2 to de-risk node plane against real K3s early.
+
+  - id: test-k3s-interop-controllers
+    kind: test-gate
+    title: "K3s interop gate: selective controller swap"
+    phase: 1
+    track: "test"
+    status: todo
+    depends_on: [rk-controllers-core, k3s-baseline-captured]
+    soft_after: []
+    deliverable: Individual rk-controllers-core controllers run against staging K3s API server via RkClient::Remote with Lease leader election and zero reconciliation drift.
+    exit_criteria:
+      - Deployment, ReplicaSet, and EndpointSlice controllers match K3s behavior across failover
+    effort: S
+    dogfood: k3s-interop
+
+  - id: k3s-interop-dogfood
+    kind: milestone
+    title: Incremental K3s interop dogfooding live
+    phase: 1
+    track: "10"
+    status: todo
+    depends_on:
+      - test-k3s-interop-scheduler
+      - test-k3s-interop-worker
+      - test-k3s-interop-controllers
+    soft_after: [helm-chart-installs]
+    deliverable: RustKube scheduler, zero-shim worker node (kubelet + rt + proxy), and core controllers all dogfooding cleanly against real K3s v1.37 while K3s still owns API/etcd.
+    exit_criteria:
+      - All three K3s interop gates green for >= 24h soak with zero K3s data-plane regressions
+    effort: S
+    dogfood: homelab-test-node
+    notes: Major roadmap pull-forward (Phase 4 -> Phase 1) directly implementing the user's incremental homelab dogfooding strategy.
+
+  # ============================================================================
+  # PHASE 2: FULL CRD/CEL/ADMISSION ECOSYSTEM, CSI, METRICS & 3-NODE HA
+  # ============================================================================
+  - id: rk-api-extended
+    kind: crate
+    title: Secondary K8s API group crates & hub conversions
+    phase: 2
+    track: "03"
+    status: todo
+    depends_on: [rk-api-core]
+    soft_after: []
+    deliverable: Generated Tier 0 crates for batch, networking, storage, autoscaling, admissionregistration, apiextensions, certificates, flowcontrol, and DRA resource groups plus hub-as-storage multi-version converters.
+    exit_criteria:
+      - Multi-version spoken<->hub conversions differentially match kube-apiserver v1.37
+      - Zero async/IO dependencies
+    effort: M
+    dogfood: none
+
+  - id: rk-dyndoc-schema
+    kind: crate
+    title: Arena DynDoc & compiled OpenAPI SchemaNode IR
+    phase: 2
+    track: "03"
+    status: todo
+    depends_on: [rk-api-extended, rk-wire]
+    soft_after: []
+    deliverable: Contiguous-arena DynDoc (CompactString + SmallVec) and description-stripped flat SchemaNode IR performing fused strict-decode/prune, structural defaulting, and OpenAPI v3 validation.
+    exit_criteria:
+      - Enforces K8s structural schemas, preserve-unknown-fields, list-type=map/set, and strict unknown-field errors
+      - ">= 70% fewer allocator calls than serde_json::Value on 28 homelab CRDs"
+    effort: L
+    dogfood: none
+
+  - id: rk-cel
+    kind: crate
+    title: Schema-typed cost-budgeted K8s CEL engine
+    phase: 2
+    track: "03"
+    status: todo
+    depends_on: [rk-dyndoc-schema]
+    soft_after: []
+    deliverable: Shared schema-aware CEL type checker, KEP-2876 static/runtime cost estimator, K8s stdlib (quantity/IP/CIDR/URL/lists/sets/regex), and DynDoc bytecode evaluator.
+    exit_criteria:
+      - Differentially verified against cel-go across the full K8s CEL conformance corpus
+      - Unbounded rules rejected at compile time; CRD validation < 150 us p99
+    effort: XL
+    dogfood: none
+    notes: Shared by Track 03 CRDs and Track 04 VAP/MAP/webhook matchConditions (ADR-004).
+
+  - id: rk-crd
+    kind: crate
+    title: Lock-free TypeRegistry, dynamic CRDs & conversion pool
+    phase: 2
+    track: "03"
+    status: todo
+    depends_on: [rk-cel, rk-apiserver-core, rk-openapi-discovery, rk-ssa]
+    soft_after: []
+    deliverable: ArcSwap<TypeRegistry> dynamic CRD routing, persisted version tags, pooled mTLS ConversionWebhookPool, compiled /status & /scale subresources, additionalPrinterColumns, CEL oldSelf/ratcheting, and dynamic OpenAPI v3 updates.
+    exit_criteria:
+      - All 28 homelab CRDs register, validate, convert, scale, and print custom columns cleanly
+      - Unchanged invalid fields ratchet cleanly on unrelated updates
+    effort: L
+    dogfood: none
+
+  - id: rk-admission-webhooks-cel
+    kind: crate
+    title: VAP/MAP CEL policies & fail-closed mTLS webhooks
+    phase: 2
+    track: "04"
+    status: todo
+    depends_on: [rk-cel, rk-apiserver-core, rk-authz]
+    soft_after: []
+    deliverable: ArcSwap<AdmissionSnapshot> compiling Validating/MutatingAdmissionPolicy + matchConditions and pooled HTTP/2 rustls mTLS webhooks (.svc watch resolver, reinvocationPolicy IfNeeded, fail-closed TLS).
+    exit_criteria:
+      - TLS cert verification structurally cannot be disabled; transport circuit breaker preserves failurePolicy Fail vs Ignore
+      - Re-invocation bounded to 1 pass and verified against upstream admission tests
+    effort: L
+    dogfood: none
+
+  - id: rk-apf
+    kind: crate
+    title: API Priority & Fairness shuffle-sharded FQSR
+    phase: 2
+    track: "04"
+    status: todo
+    depends_on: [rk-api-extended, rk-apiserver-core, rk-metrics]
+    soft_after: []
+    deliverable: Compiled ArcSwap<ApfSnapshot> (FlowSchema + PriorityLevelConfiguration) with 2-atomic < 100ns uncontended fast path, shuffle-sharded FQSR queues, LIST/WatchList seat multipliers, and PF response headers.
+    exit_criteria:
+      - Under synthetic flood, system-leader/kubelet FlowSchemas stay responsive while low-priority traffic queues/429s
+      - Emits accurate X-Kubernetes-PF-FlowSchema-UID and PriorityLevel-UID headers
+    effort: M
+    dogfood: none
+
+  - id: rk-volume-binding
+    kind: crate
+    title: PVBinder, AttachDetach & WaitForFirstConsumer library
+    phase: 2
+    track: "09"
+    status: todo
+    depends_on: [rk-api-extended, rk-informer, rk-workqueue]
+    soft_after: []
+    deliverable: Shared control-plane PVBinder (128-bit quantity match, crash-safe bind), AttachDetachController (VolumeAttachment), and WaitForFirstConsumer + CSIStorageCapacity topology solver.
+    exit_criteria:
+      - PVC bind, retain/delete reclaim policies, and VolumeAttachment lifecycle pass integration tests
+      - Shared topology solver reused without duplication by scheduler
+    effort: L
+    dogfood: none
+
+  - id: rk-csi-node
+    kind: crate
+    title: Event-driven inotify CSI v1.x UDS node manager
+    phase: 2
+    track: "09"
+    status: todo
+    depends_on: [rk-api-extended, rk-client-api, rk-mount]
+    soft_after: []
+    deliverable: Linux inotify plugin registry watcher ((path, inode) tracking), kubelet plugin registration handshake, bare-hyper HTTP/2 UDS CSI v1.x client, and CSINode/Node topology registration.
+    exit_criteria:
+      - Plugin discovery lag < 5ms (0 polling); handles socket replacement cleanly
+      - Zero tonic dependency in core daemon per ADR-020
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: rk-volume-manager
+    kind: crate
+    title: Per-volume actor DSW/ASW reconciler
+    phase: 2
+    track: "09"
+    status: todo
+    depends_on: [rk-csi-node, rk-projected, rk-informer, rk-kubelet]
+    soft_after: []
+    deliverable: One-actor-per-UniqueVolumeName DSW/ASW reconciler bootstrapped from /proc/self/mountinfo + vol_data.json journals with Uncertain timeout recovery and RWX refcounting.
+    exit_criteria:
+      - Concurrent RWX mounts/unmounts never race NodeUnstageVolume while any pod holds a reference
+      - Timeout during NodePublish transitions to Uncertain and recovers idempotently across kubelet restart
+    effort: L
+    dogfood: homelab-test-node
+
+  - id: rk-csi-local
+    kind: crate
+    title: Built-in local.csi.rustkube.io (btrfs squota + local-path shim)
+    phase: 2
+    track: "09"
+    status: todo
+    depends_on: [rk-volume-manager, rk-volume-binding]
+    soft_after: []
+    deliverable: In-process local NVMe driver creating Linux 6.15+ btrfs subvolumes with squota capacity limits and reflinks (plus XFS/ext4 project quotas) and opt-in rancher.io/local-path StorageClass compat shim.
+    exit_criteria:
+      - Local PV create/delete < 5ms with zero helper pods and kernel-enforced squota cap
+      - Existing K3s rancher.io/local-path PV layout mounts unmodified
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: rk-raft-store-ha
+    kind: crate
+    title: 3-voter HA Raft, ReadIndex & standby zero-state
+    phase: 2
+    track: "01"
+    status: todo
+    depends_on: [rk-raft-store-single, rk-workqueue, rk-dst]
+    soft_after: [rk-apiserver-core]
+    deliverable: 3-voter embedded Raft with parallel leader WAL + mTLS AppendEntries, ReadIndex quorum reads, chunked zstd InstallSnapshot, and ADR-017 Lease-gated Follower zero-state (current_thread runtime).
+    exit_criteria:
+      - Passes rk-dst SimNetwork partition + 2s NVMe stall scenarios with zero split-brain or lost acked writes
+      - Follower nodes hold 0 B scheduler/controller state and fail over in < 5ms on Lease acquisition
+    effort: XL
+    dogfood: homelab-test-node
+
+  - id: rk-metrics-api
+    kind: crate
+    title: Native in-memory metrics.k8s.io/v1beta1
+    phase: 2
+    track: "10"
+    status: todo
+    depends_on: [rk-kubelet, rk-apiserver-core, rk-metrics]
+    soft_after: []
+    deliverable: On-demand cgroup v2 cgroup_dirfd 4 KiB stack scanner in rk-kubelet (/metrics/resource, /stats/summary) aggregated into API server TTL ring buffer serving metrics.k8s.io/v1beta1 (yielding to external APIService).
+    exit_criteria:
+      - Zero Raft/WAL writes for resource metrics; 0 background cAdvisor polling
+      - Automatically yields when stock metrics-server APIService is registered
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: tooling-import-snapshot
+    kind: tooling
+    title: K3s etcd/manifest snapshot importer CLI
+    phase: 2
+    track: "10"
+    status: todo
+    depends_on: [rk-crd, rk-apiserver-core, ops-k3s-backup]
+    soft_after: []
+    deliverable: rustkube import-snapshot (--dry-run and live) CLI validating and replaying K3s etcd snapshots / manifest exports including all 28 CRDs, 43 Services, and persisted storage versions.
+    exit_criteria:
+      - Dry-run reports exact compatibility diff across all 958 homelab objects
+      - Live replay populates a fresh RustKube cluster with intact UIDs/owners/Secrets
+    effort: M
+    dogfood: homelab-test-node
+
+  # --- Phase 2 Client-Tool Test Gates & Milestone ---
+  - id: test-client-go
+    kind: test-gate
+    title: Official client-go informer, dynamic & leader-election gate
+    phase: 2
+    track: "test"
+    status: todo
+    depends_on: [kubectl-core-green, rk-crd]
+    soft_after: []
+    deliverable: Go test suite using stock k8s.io/client-go exercising typed + dynamic clients, SharedInformer resync & 410 relist, WatchList, Lease leader election, and Protobuf/JSON wire modes.
+    exit_criteria:
+      - SharedInformer cache matches server state across forced compaction and watch reconnects
+      - 3-way client-go leaderelection completes clean handoff on Lease expiry
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: test-controller-runtime
+    kind: test-gate
+    title: controller-runtime / kubebuilder operator gate
+    phase: 2
+    track: "test"
+    status: todo
+    depends_on: [test-client-go, rk-admission-webhooks-cel]
+    soft_after: []
+    deliverable: Stock sigs.k8s.io/controller-runtime operator suite exercising CRD reconcile, SSA patching, /status & /scale subresources, finalizers, leader election, CEL policies, and mTLS admission webhooks.
+    exit_criteria:
+      - Sample kubebuilder operator plus real Tailscale Operator / KEDA smoke reconciliation pass
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: test-csi-seaweedfs-local
+    kind: test-gate
+    title: SeaweedFS CSI & built-in btrfs local storage gate
+    phase: 2
+    track: "test"
+    status: todo
+    depends_on: [rk-csi-local, rk-volume-binding, rk-scheduler-core]
+    soft_after: []
+    deliverable: End-to-end tests running unmodified SeaweedFS CSI (RWX multi-pod attach/stage/publish/restart) and built-in local.csi.rustkube.io (btrfs squota + local-path shim) with WaitForFirstConsumer.
+    exit_criteria:
+      - Multi-pod RWX SeaweedFS volume survives kubelet restart without premature unstage
+      - btrfs squota enforces PVC capacity limit and local-path shim mounts cleanly
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: test-kubectl-top-metrics
+    kind: test-gate
+    title: "kubectl skew gate: top nodes & top pods"
+    phase: 2
+    track: "test"
+    status: todo
+    depends_on: [rk-metrics-api, kubectl-core-green]
+    soft_after: []
+    deliverable: Stock kubectl v1.36/v1.37/v1.38 top nodes and top pods verified against native metrics.k8s.io/v1beta1 (and external APIService yield test).
+    exit_criteria:
+      - Reported CPU/memory matches cgroup v2 cpu.stat and memory.current - inactive_file
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-ha-failover-28crd
+    kind: test-gate
+    title: 3-node HA failover, NVMe stall & 28-CRD replay gate
+    phase: 2
+    track: "test"
+    status: todo
+    depends_on:
+      - rk-raft-store-ha
+      - rk-apf
+      - tooling-import-snapshot
+      - test-controller-runtime
+      - test-csi-seaweedfs-local
+      - test-kubectl-top-metrics
+    soft_after: []
+    deliverable: 3-node RustKube HA cluster replays all 28 homelab CRDs, survives killing any 1 node or injecting 2s disk stalls on 1 NVMe with p95 write <= 250ms, and passes >= 70% CNCF conformance.
+    exit_criteria:
+      - Zero lost writes across leader kill and 2s NVMe stall; p95 write latency <= 250ms
+      - Conformance ledger ratchet >= 70% passing over native Protobuf
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: three-node-ha
+    kind: milestone
+    title: 3-node HA cluster with CRDs, CSI & failover proven
+    phase: 2
+    track: "10"
+    status: todo
+    depends_on: [test-ha-failover-28crd, k3s-interop-dogfood]
+    soft_after: []
+    deliverable: Production-topology 3-node HA RustKube running full CRD/CEL/webhook/CSI/APF/metrics stack with verified fault tolerance and >= 70% conformance.
+    exit_criteria:
+      - test-ha-failover-28crd green
+      - All 28 homelab CRDs and operator stacks verified on 3-node HA
+    effort: S
+    dogfood: homelab-test-node
+
+  # ============================================================================
+  # PHASE 3: CONFORMANCE COMPLETION, CLIENT ECOSYSTEM & EFFICIENCY HARDENING
+  # ============================================================================
+  - id: rk-controllers-extended
+    kind: crate
+    title: Extended controllers (STS/DS/Job/CronJob/HPA/CSR)
+    phase: 3
+    track: "06"
+    status: todo
+    depends_on: [rk-controllers-core, rk-api-extended, rk-metrics-api, rk-volume-binding]
+    soft_after: []
+    deliverable: StatefulSet (ordered/parallel, ControllerRevision, PVC retention), DaemonSet, Job (indexed/parallel/TTL), CronJob, HPA v2 (stabilization), CSR signer/approver, and zone-aware NodeLifecycle eviction.
+    exit_criteria:
+      - Upstream workload controller conformance tests pass for all 7 controllers
+      - Total controller-manager Tokio tasks <= 75
+    effort: XL
+    dogfood: homelab-test-node
+
+  - id: rk-scheduler-advanced
+    kind: crate
+    title: Preemption, VolumeBinding, DRA & >64-node parallelism
+    phase: 3
+    track: "05"
+    status: todo
+    depends_on: [rk-scheduler-core, rk-volume-binding, rk-api-extended]
+    soft_after: []
+    deliverable: DefaultPreemption (PDB-aware + nominatedNodeName), VolumeBinding/VolumeZone/VolumeRestrictions plugins, DRA ResourceSlice/ResourceClaim pools, and bounded RkFutexCpuPool parallelism for N>64 nodes.
+    exit_criteria:
+      - Incremental affinity/spread/DRA indexes fuzz-tested against full-scan oracle with zero drift
+      - Preemption respects PodDisruptionBudgets and priority order
+    effort: L
+    dogfood: homelab-test-node
+
+  - id: rk-kubelet-advanced
+    kind: crate
+    title: KEP-753 sidecars, debug, vertical resize & idmapped mounts
+    phase: 3
+    track: "07"
+    status: todo
+    depends_on: [rk-kubelet, rk-volume-manager, rk-api-extended]
+    soft_after: []
+    deliverable: KEP-753 native sidecars, ephemeral containers (kubectl debug), KEP-1287 in-place vertical pod resize, hostUsers:false idmapped mounts, AppArmor/SELinux/seccomp, PSI eviction, and oci:<binary> RuntimeClass.
+    exit_criteria:
+      - Native sidecar startup/shutdown ordering, live cgroup resize, and userns idmapped mounts pass on Linux >= 6.15
+    effort: L
+    dogfood: homelab-test-node
+
+  - id: rk-admission-psa
+    kind: crate
+    title: Pod Security Admission, OIDC & structured audit
+    phase: 3
+    track: "04"
+    status: todo
+    depends_on: [rk-admission-webhooks-cel, rk-authn]
+    soft_after: []
+    deliverable: Built-in Pod Security Admission (privileged/baseline/restricted enforce/audit/warn), OIDC JWKS discovery with CEL claim mapping, and non-blocking structured audit sink.
+    exit_criteria:
+      - PSA namespace label enforcement matches upstream K8s conformance matrix
+      - OIDC token verification and audit RequestReceived/ResponseComplete events pass
+    effort: M
+    dogfood: none
+
+  - id: rk-dns-wire
+    kind: crate
+    title: Bespoke zero-alloc node-local DNS (ADR-023)
+    phase: 3
+    track: "08"
+    status: todo
+    depends_on: [rk-proxy, rk-meta-soa, rk-informer]
+    soft_after: []
+    deliverable: Zero-alloc node-local DNS server (< 0.65 MiB/node, replacing Hickory per ADR-023) reading HotMetaRow EndpointSlices directly behind kube-dns ClusterIP with full K8s DNS v1.1.0 parity (CoreDNS remains default).
+    exit_criteria:
+      - Passes K8s DNS v1.1.0 conformance (A, AAAA, SRV, CNAME, PTR, headless, ExternalName)
+      - RSS <= 1.5 MiB/node and zero tailnet hops for local pod DNS queries
+    effort: M
+    dogfood: homelab-test-node
+    notes: Follows ADR-023 rk-dns-wire instead of Track 08/10's earlier Hickory plan.
+
+  - id: rustkube-cri
+    kind: crate
+    title: Optional isolated CRI v1 client/endpoint adapter
+    phase: 3
+    track: "07"
+    status: todo
+    depends_on: [rk-kubelet, rustkube-rt]
+    soft_after: []
+    deliverable: Out-of-core-binary CRI v1 gRPC adapter supporting cri:<socket> RuntimeClass (Kata/containerd escape hatch) and a CRI v1 inspection endpoint for crictl.
+    exit_criteria:
+      - dep-lint confirms tonic/CRI code never links into default core rustkube daemon (ADR-020)
+      - Kata/containerd RuntimeClass pod lifecycle passes
+    effort: M
+    dogfood: homelab-test-node
+
+  # --- Phase 3 Client-Tool, Chaos, Efficiency & Conformance Test Gates ---
+  - id: test-kubectl-debug
+    kind: test-gate
+    title: "kubectl skew gate: debug ephemeral containers"
+    phase: 3
+    track: "test"
+    status: todo
+    depends_on: [rk-kubelet-advanced, test-kubectl-streaming]
+    soft_after: []
+    deliverable: Stock kubectl v1.36/v1.37/v1.38 debug injects ephemeral containers with target process namespace sharing and launches node debug pods.
+    exit_criteria:
+      - Ephemeral container attaches to running pod PID namespace and exits cleanly
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-kubectl-krew-plugins
+    kind: test-gate
+    title: kubectl plugins via krew interop gate
+    phase: 3
+    track: "test"
+    status: todo
+    depends_on: [kubectl-core-green, test-kubectl-streaming]
+    soft_after: []
+    deliverable: Representative krew-installed kubectl plugins (ctx, ns, tree, neat, stern) verified end-to-end against RustKube kubeconfig, discovery, watch, and streaming logs.
+    exit_criteria:
+      - All 5 plugins operate unmodified against RustKube
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-k8s-polyglot-clients
+    kind: test-gate
+    title: Official kubernetes-client polyglot smoke gate
+    phase: 3
+    track: "test"
+    status: todo
+    depends_on: [test-client-go, test-kubectl-streaming]
+    soft_after: []
+    deliverable: Smoke test suite for official kubernetes-client org libraries (python, javascript, java, csharp) verifying kubeconfig TLS auth, CRUD, watch, and pod logs/exec.
+    exit_criteria:
+      - All four official client libraries pass CRUD, watch, and log smoke tests unmodified
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: test-crictl
+    kind: test-gate
+    title: SIG cri-tools crictl compatibility gate
+    phase: 3
+    track: "test"
+    status: todo
+    depends_on: [rustkube-cri]
+    soft_after: []
+    deliverable: Upstream kubernetes-sigs/cri-tools (crictl pods, ps, inspect, logs, exec) verified against RustKube's optional CRI v1 adapter.
+    exit_criteria:
+      - crictl pods/ps/inspect/logs/exec pass against running zero-shim workloads
+    effort: S
+    dogfood: homelab-test-node
+
+  - id: test-chaos-and-efficiency
+    kind: test-gate
+    title: Crash-kill chaos, PGO build & ADR-024 efficiency gate
+    phase: 3
+    track: "10"
+    status: todo
+    depends_on:
+      - three-node-ha
+      - rk-controllers-extended
+      - rk-scheduler-advanced
+      - rk-kubelet-advanced
+      - rk-dns-wire
+      - k3s-baseline-captured
+    soft_after: []
+    deliverable: Power-loss/crash-kill suite on WAL/rt/CNI/volume-manager, PGO+PGSO+RELR release build (ADR-020), and ADR-024 dual-layer efficiency benchmark vs k3s-baseline-captured.
+    exit_criteria:
+      - 3-node smaps_rollup PSS <= 96 MiB (with rk-dns-wire), bpftool <= 2 MiB/node, sched_yield == 0, idle wakeups < 6/s
+      - Zero leaked mounts/veths/WAL corruption across repeated crash-kill cycles
+    effort: L
+    dogfood: homelab-test-node
+
+  - id: test-sonobuoy-conformance
+    kind: test-gate
+    title: 100% unmodified Sonobuoy Protobuf conformance gate
+    phase: 3
+    track: "test"
+    status: todo
+    depends_on:
+      - three-node-ha
+      - rk-controllers-extended
+      - rk-scheduler-advanced
+      - rk-kubelet-advanced
+      - rk-admission-psa
+      - test-kubectl-debug
+      - test-chaos-and-efficiency
+    soft_after: []
+    deliverable: Unmodified upstream CNCF Sonobuoy / e2e.test suite executed over native application/vnd.kubernetes.protobuf against the exact PGO release artifact.
+    exit_criteria:
+      - 100% of upstream CNCF Conformance tests pass with zero JSON fallback hacks
+      - conformance/ledger.toml at 100% pass with archived immutable run artifacts
+    effort: L
+    dogfood: homelab-test-node
+
+  - id: conformance-100
+    kind: milestone
+    title: 100% CNCF Conformance & efficiency target met
+    phase: 3
+    track: "10"
+    status: todo
+    depends_on:
+      - test-sonobuoy-conformance
+      - test-kubectl-krew-plugins
+      - test-k8s-polyglot-clients
+      - test-crictl
+    soft_after: []
+    deliverable: Unmodified Protobuf Sonobuoy 100% green, full Kubernetes client/tool ecosystem verified, and sub-96 MiB 3-node efficiency budget proven against K3s baseline.
+    exit_criteria:
+      - All Phase 3 test gates green on the release candidate binary
+      - Benchmark delta report vs k3s-baseline-captured signed off
+    effort: S
+    dogfood: homelab-test-node
+
+  # ============================================================================
+  # PHASE 4: STAGED REVERSIBLE HOMELAB CUTOVER
+  # ============================================================================
+  - id: ops-shadow-cluster-rehearsal
+    kind: ops
+    title: 3-node shadow cluster import, 72h soak & rollback drill
+    phase: 4
+    track: "ops"
+    status: todo
+    depends_on: [conformance-100, tooling-import-snapshot, ops-k3s-backup]
+    soft_after: []
+    deliverable: 3-node staging VM/LXC RustKube cluster populated via import-snapshot running full homelab workload stack (28 CRDs, 43 Services, Tailscale Operator, KEDA, SeaweedFS) for a 72h soak plus rehearsed rollback.
+    exit_criteria:
+      - Zero crash loops, memory leaks, or reconciliation errors across 72h continuous soak
+      - Full rollback to K3s etcd snapshot rehearsed and timed
+    effort: M
+    dogfood: homelab-test-node
+
+  - id: k3s-cutover
+    kind: milestone
+    title: Production 3-node homelab cutover from K3s
+    phase: 4
+    track: "ops"
+    status: todo
+    depends_on: [ops-shadow-cluster-rehearsal]
+    soft_after: []
+    deliverable: Staged reversible migration of the 3 mini-PC homelab cluster to RustKube reusing CA/SA keys, preserving btrfs local PVs via local-path shim & SeaweedFS CSI, with K3s snapshot held for 72h rollback.
+    exit_criteria:
+      - All 28 CRDs, 43 Services, Tailscale proxies, KEDA, and SeaweedFS healthy for 72h in production
+      - Measured production PSS, per-pod RAM, and p95 write latency beat k3s-baseline-captured targets
+    effort: M
+    dogfood: homelab-cluster
+
+critical_path:
+  - xtask-guardrails
+  - spike-apigen-wire
+  - xtask-apigen
+  - rk-api-meta
+  - rk-api-core
+  - rk-wire
+  - rk-client-api
+  - rk-informer
+  - rk-projected
+  - rk-kubelet
+  - rustkube-bin
+  - test-kubectl-crud-watch
+  - first-pod-single-node
+
+milestones_order:
+  - k3s-baseline-captured
+  - phase0-spikes-done
+  - first-pod-single-node
+  - kubectl-core-green
+  - helm-chart-installs
+  - k3s-interop-dogfood
+  - three-node-ha
+  - conformance-100
+  - k3s-cutover
+
+disagreements_with_roadmap:
+  - "Pull RkClient::Remote and K3s component interop dogfooding from Phase 4 Stage 2 / Phase 2 all the way into Phase 1: running rk-scheduler (via schedulerName), a tainted rk-kubelet+rustkube-rt+rk-proxy worker node, and individual controllers against real K3s de-risks the runtime/scheduler/networking before rk-apiserver and storage ever touch live data."
+  - "Split the roadmap's monolithic Phase 1 vertical slice into three incremental gates (first-pod-single-node -> kubectl-core-green -> helm-chart-installs): do not block first-pod-single-node on SSA, SPDY/WS streaming, hybrid proxy, or Helm."
+  - "Add explicit Phase 0 Day-1 operational gates (ops-k3s-backup -> ops-k3s-baseline -> k3s-baseline-captured) before hardware spikes or interop work; the roadmap treats the baseline as already captured."
+  - "Resolve internal doc drift up front: build the ADR-013 unified rk-mvcc-cacher directly (not separate Track 01 rk-mvcc + Track 02 rk-cacher) decoupled from rk-wire so storage work starts Day 1, use ADR-023 bespoke rk-dns-wire instead of Hickory, and keep CRI/tonic isolated out of the core daemon per ADR-020."
+  - "Treat client-tool compatibility as incremental version-skewed test gates (kubectl v1.36/v1.37/v1.38 split into 7 capability gates, kustomize, Helm, client-go, controller-runtime, polyglot libs, krew, crictl, Sonobuoy) tied to exact server features rather than deferring ecosystem checks to Phase 3."
+
+top_risks:
+  - "Bespoke FieldDesc Protobuf<->JSON streaming codegen (ADR-016/020) sits directly on the critical path to first-pod-single-node: if subtle K8s JSON quirks (IntOrString, Quantity, RawExtension, null-to-default) stall xtask-apigen, fallback temporarily to generated serde/prost for core/v1 and migrate to FieldDesc before Phase 3 .text RSS gates."
+  - "Clean-room rk-ssa (structured-merge-diff + managedFields sidecar splicing) and rk-cel (K8s type-checker + static cost estimator + ratcheting) are the two highest-variance conformance sinks; slippage in rk-cel directly delays Phase 2 CRDs, VAP/MAP, and operator dogfooding (KEDA/Tailscale)."
+  - "Linux 6.15+ hardware spike surprises on consumer DRAM-less NVMe (btrfs FS_NOCOW_FL + LUKS FUA behavior) or Tailscale pod-netns DNAT / fwmark interactions could force switching Raft/WAL sync strategy or falling back to pure nftables proxy mode."
+  - "Zero-shim 3-process recovery (rustkube-anchor + rustkube-rt + libcontainer + PIDFD_INFO_EXIT) and OCI xattr/capability/whiteout edge cases could surface during K3s tainted-worker dogfooding—catching them in Phase 1 against K3s prevents compounding them with API server bugs."
+  - "Warm .text RssFile creep (ADR-016/020/024) or unbudgeted dependency pull-in could silently push 3-node PSS above the 96 MiB ceiling if xtask dep-lint and smaps_rollup checks are not enforced from Phase 1 onward."

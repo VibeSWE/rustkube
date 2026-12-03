@@ -171,9 +171,36 @@ Re-run this table whenever a scenario's fault mix changes.
 * **Structural invariants (`check_invariants`):** write RVs strictly increase, list RVs are not older than anything already observed, watch event RVs strictly increase after the initial-events-end bookmark, the bookmark covers all initial objects, error responses carry a matching `Status`, and (`ReplayOptions::fixed_width_rv`) every RV is 13 digits.
 * **Diagnostics:** `ReplayReport::render()` prints `step N /json/path: expected X got Y` per difference.
 
-The checked-in fixtures (`tests/golden/configmap_crud.json`, `tests/golden/watch_semantics.json`) were **hand-curated from upstream response shapes**, using upstream-style RVs, uids and `managedFields`. They are not yet byte-for-byte recordings. Re-record them against a pinned `kube-apiserver` before the Phase 1 exit gate.
+The checked-in fixtures (`tests/golden/configmap_crud.json`, `tests/golden/watch_semantics.json`) are **verbatim live recordings** captured from pinned upstream `kube-apiserver v1.37.3` + `etcd 3.7.3` (recorded on `gboat`). Recording them live caught a real upstream wire quirk: failed `DELETE` preconditions (`409 Conflict`) return the singular `Kind` (`"ConfigMap"`) in `Status.details.kind`, whereas `PUT` CAS conflicts and other errors return the plural resource (`"configmaps"`).
 
-### 7.3 How it plugs into Phases 1–3
+How they were recorded: a single-node `etcd 3.7.3` plus `kube-apiserver v1.37.3` with token auth and `--authorization-mode=AlwaysAllow`, driven over HTTPS with `Accept: application/json`. `watch_semantics.json` was recorded with `--watch-cache=false`, so that `etcdctl compact` takes effect immediately instead of being masked by the watch-cache ring. The recorder script was not checked in. Making it re-runnable is the `tool-golden-recorder` node in the build graph (`docs/build-graph/`).
+
+### 7.3 Upstream linearizability & robustness baselines
+
+Two upstream Porcupine-based suites were baselined on `gboat` (`large`, 8 vCPU / 15 GiB RAM) to guide Phase 1–3 verification:
+
+* **`kubernetes/kubernetes` storage correctness (`test/integration/apiserver/storage/correctness_test.go`, commit `95543ece`):** Uses `k8s.io/apiserver/pkg/storage/testing/correctness` + Porcupine to verify black-box linearizability, replay consistency, and watch invariants across 10 subtests (`etcd3`, `cacher`, `ConsistentGetFromCache`, prefix transformers, watch-breaking/delaying/bookmark-dropping fault wrappers, and small history; all 10/10 passed in 120.6 s on `etcd 3.7.3`), plus 24+ historical bug reproductions via `reproduce.sh`.
+  * *RustKube integration:* Run unmodified against RustKube's planned thin etcd v3 gRPC shim (Track 01) to validate storage/MVCC semantics, and later mirror/port its `correctness.Model` + watch validator against `rk-apiserver` / `rk-mvcc-cacher`. Context: [kubernetes/kubernetes#141652](https://github.com/kubernetes/kubernetes/issues/141652).
+  * *Reproduce the baseline* (in a `kubernetes/kubernetes` checkout):
+    ```bash
+    hack/install-etcd.sh && export PATH="$PWD/third_party/etcd:$PATH"
+    go test -count=1 ./staging/src/k8s.io/apiserver/pkg/storage/testing/correctness/...
+    go test -v -count=1 -timeout=10m -run '^TestCorrectness$' ./test/integration/apiserver/storage
+    ./test/integration/apiserver/storage/reproduce.sh <issue>   # e.g. 35415; succeeds when the bug is detected
+    ```
+* **`etcd-io/etcd` robustness suite (`tests/robustness`, commit `d53e2e0`):** Drives `traffic/kubernetes.go` (modeling the exact `kube-apiserver` ↔ `etcd` contract: `PrevKV`, List/Watch, pagination, conditional txns, compaction) against 3-node clusters under real failpoints (`make gofail-enable && make build`), checking Porcupine linearizability + watch + serializable invariants (`KubernetesHighTraffic/ClusterOfSize3` + `KubernetesLowTraffic/ClusterOfSize3` passed in 15.5 s).
+  * *RustKube integration:* Run black-box fault scenarios (`Kill`, network partitions/blackholes, crashes) against a 3-node `rk-raft-store` via the etcd v3 gRPC shim in Phase 2.
+  * *Reproduce the baseline* (in an `etcd-io/etcd` checkout). Without the gofail build, the target scenarios are **skipped silently** rather than failing, so check that they actually ran:
+    ```bash
+    make gofail-enable && make build
+    cd tests && go test -v -count=1 -timeout=5m ./robustness \
+      -run '^TestRobustnessExploratory/(KubernetesLowTraffic|KubernetesHighTraffic)/ClusterOfSize3' \
+      --bin-dir="$PWD/../bin"
+    ```
+
+Run these in an ephemeral `gboat` sandbox rather than on the mini PCs.
+
+### 7.4 How it plugs into Phases 1–3
 
 | Phase | Use |
 | :--- | :--- |
@@ -222,5 +249,4 @@ Rules:
 * **`SimNetwork` has no bandwidth or MTU model** (Tailscale's 1280 MTU is out of scope).
 * **The lease scenario models fencing as a server-side check atomic with Lease CAS.** Upstream Kubernetes has no fencing. RustKube must implement it as a Lease-RV precondition on leader writes, which is a design obligation for Track 06.
 * **TTL/lease expiry in `SimKvStore` is not modelled** (TTL fields are accepted and ignored).
-* **Golden fixtures are not yet live recordings** (see §7.2).
 * **Seed replays are tied to a source revision.**
