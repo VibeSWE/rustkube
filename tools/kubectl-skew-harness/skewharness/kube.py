@@ -130,7 +130,7 @@ class KubeClient:
             kept["etag"] = "<etag>"
         data = {"status": resp.status, "headers": kept, "body": body_out}
         # `headers` keeps the raw values for captures (e.g. the real ETag for If-None-Match).
-        return Res(0 if 200 <= resp.status < 400 else 1, json.dumps(data), "", data=data, headers=rh)
+        return Res(0 if 200 <= resp.status < 400 else 1, json.dumps(data), "", data=data, headers=rh, raw=data_bytes)
 
 
 def decode_binary(ctype: str, data: bytes) -> dict:

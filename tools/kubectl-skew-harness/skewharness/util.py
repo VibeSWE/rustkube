@@ -45,7 +45,19 @@ _CHILDREN: set[subprocess.Popen] = set()
 _LOCK = threading.Lock()
 
 
-def register_child(p: subprocess.Popen) -> subprocess.Popen:
+def _own_group(p: subprocess.Popen) -> int | None:
+    """The child's process group id, or None when it shares ours (never killpg that)."""
+    try:
+        pgid = os.getpgid(p.pid)
+    except (ProcessLookupError, PermissionError):
+        return p.pid  # reaped already; every caller starts its children with start_new_session
+    return None if pgid == os.getpgrp() else pgid
+
+
+def register_child(p: subprocess.Popen, pgid: int | None = None) -> subprocess.Popen:
+    """Track a child and remember its process group id *at spawn time*, so the
+    whole group can still be signalled after the group leader has exited."""
+    p._skew_pgid = pgid if pgid is not None else _own_group(p)  # type: ignore[attr-defined]
     with _LOCK:
         _CHILDREN.add(p)
     return p
@@ -56,36 +68,98 @@ def unregister_child(p: subprocess.Popen) -> None:
         _CHILDREN.discard(p)
 
 
+def child_pgid(p: subprocess.Popen) -> int | None:
+    if hasattr(p, "_skew_pgid"):
+        return p._skew_pgid  # type: ignore[attr-defined]
+    pgid = _own_group(p)
+    p._skew_pgid = pgid  # type: ignore[attr-defined]
+    return pgid
+
+
 def kill_process_group(p: subprocess.Popen, sig: int = signal.SIGKILL) -> None:
-    if p.poll() is not None:
-        return
-    try:
-        os.killpg(p.pid, sig)
-    except (ProcessLookupError, PermissionError):
+    """Signal the child's whole process group (the pgid recorded at spawn time),
+    whether or not the group leader is still running: a worker the leader forked
+    must not outlive an exited leader. Falls back to the leader alone only when
+    the child shares the harness' own process group."""
+    pgid = child_pgid(p)
+    if pgid is not None:
+        try:
+            os.killpg(pgid, sig)
+            return
+        except ProcessLookupError:
+            return  # nothing left in the group (the leader included)
+        except PermissionError:
+            pass
+    if p.poll() is None:
         try:
             p.send_signal(sig)
         except ProcessLookupError:
             pass
 
 
+def group_alive(pgid: int | None) -> bool:
+    if pgid is None:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def kill_children(grace: float = 2.0) -> int:
-    """SIGTERM every registered child process group, SIGKILL stragglers. Returns how many were alive."""
+    """SIGTERM every registered child's process group (even when its leader has
+    already exited), then SIGKILL whatever is left of each group. Returns how many
+    leaders were still alive."""
     with _LOCK:
         procs = list(_CHILDREN)
         _CHILDREN.clear()
     alive = [p for p in procs if p.poll() is None]
-    for p in alive:
+    for p in procs:
         kill_process_group(p, signal.SIGTERM)
     for p in alive:
         try:
             p.wait(timeout=grace)
         except subprocess.TimeoutExpired:
+            pass
+    for p in procs:
+        kill_process_group(p, signal.SIGKILL)  # stragglers, incl. workers of an exited leader
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return len(alive)
+
+
+def run_in_group(cmd: list[str], input: str | None, timeout: float | None, env: dict, cwd) -> tuple[int | None, str, str]:
+    """``subprocess.run`` for client commands, but in a session of its own: on a
+    timeout or an interrupt the *whole process group* is killed (not just the
+    leader, as ``subprocess.run`` does). Returns (rc or None on timeout, stdout, stderr)."""
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if input is not None else None, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, env=env, cwd=cwd, start_new_session=True)
+    register_child(p, pgid=p.pid)
+    try:
+        try:
+            out, err = p.communicate(input, timeout=timeout)
+            return p.returncode, out, err
+        except subprocess.TimeoutExpired:
             kill_process_group(p, signal.SIGKILL)
             try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-    return len(alive)
+                out, err = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:  # a grandchild escaped the group and holds the pipes
+                p.kill()
+                out, err = "", ""
+            return None, out or "", err or ""
+        except BaseException:
+            kill_process_group(p, signal.SIGKILL)
+            p.wait()
+            raise
+        finally:
+            kill_process_group(p, signal.SIGKILL)  # workers of an exited leader
+    finally:
+        unregister_child(p)
 
 
 # ---- klog (kubectl -v=N) ----------------------------------------------------------

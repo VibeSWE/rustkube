@@ -15,7 +15,9 @@ Each daemon's pid file records the pid, its kernel start time and argv[0];
 ``down`` signals a process group only when all three still match, so a reused
 pid can never make it kill an unrelated process. ``up`` checks that its ports
 are free, rolls back everything it started when a later daemon fails, and
-checks the daemons it spawned are the ones that answered readiness.
+checks the daemons it spawned are the ones that answered readiness. Every
+spawned daemon is tracked in memory (Popen + pgid) *before* its pid file is
+written, so a failed pid-file write or readiness check still rolls it back.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import time
 from pathlib import Path
 
 from . import install
+from .util import atomic_write_text
 
 
 def _require_sandbox(action: str = "start") -> None:
@@ -112,20 +115,62 @@ def _proc_argv0(pid: int) -> str | None:
         return None
 
 
-_SPAWNED: dict[str, subprocess.Popen] = {}
+class Spawned:
+    """In-memory handle of a daemon `up` started: kept *before* its pid file is
+    written, so a failed pid-file write or readiness check can still roll it back."""
+
+    def __init__(self, name: str, proc: subprocess.Popen, pgid: int):
+        self.name, self.proc, self.pgid = name, proc, pgid
+
+
+_STARTED: list[Spawned] = []
+
+
+def _spawned(name: str) -> subprocess.Popen | None:
+    return next((s.proc for s in _STARTED if s.name == name), None)
 
 
 def _spawn(d: Path, name: str, cmd: list[str]) -> int:
     with open(d / f"{name}.log", "w") as log:
         p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    _SPAWNED[name] = p
+    _STARTED.append(Spawned(name, p, p.pid))  # start_new_session: pgid == pid; tracked before anything can fail
     rec = {"pid": p.pid, "start_time": _proc_start_time(p.pid), "argv0": cmd[0]}
-    (d / f"{name}.pid").write_text(json.dumps(rec) + "\n")
+    atomic_write_text(d / f"{name}.pid", json.dumps(rec) + "\n")
     return p.pid
 
 
+def rollback_started(d: Path | None = None, grace: float = 10) -> list[str]:
+    """Terminate every daemon this process started (reverse order): SIGTERM its
+    process group, SIGKILL after `grace`, reap it, and remove its pid file.
+    Works from the in-memory handles, so it needs no (possibly unwritten) pid file."""
+    stopped = []
+    while _STARTED:
+        s = _STARTED.pop()
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(s.pgid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                s.proc.wait(timeout=grace if sig == signal.SIGTERM else 10)
+                if sig == signal.SIGTERM:
+                    try:  # leader gone: sweep any worker left in its group
+                        os.killpg(s.pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if d is not None:
+            pf = Path(d) / f"{s.name}.pid"
+            if pf.is_file():
+                pf.unlink()
+        stopped.append(s.name)
+    return stopped
+
+
 def _check_alive(*names: str) -> None:
-    dead = [f"{n} (exit {_SPAWNED[n].returncode})" for n in names if n in _SPAWNED and _SPAWNED[n].poll() is not None]
+    dead = [f"{n} (exit {p.returncode})" for n in names if (p := _spawned(n)) is not None and p.poll() is not None]
     if dead:
         raise SystemExit(f"spawned daemon(s) exited: {', '.join(dead)}; something else may own their ports; see logs")
 
@@ -148,10 +193,12 @@ def up(d: Path, cache: Path, controllers: bool = True, port: int = 6443) -> Path
     d.mkdir(parents=True, exist_ok=True)
     down(d)
     _require_ports_free([2379, 2380, port] + ([10257] if controllers else []))
+    _STARTED.clear()
     try:
         return _up(d, cache, controllers, port)
     except BaseException:
         print("control-plane up failed; rolling back the daemons it started", flush=True)
+        rollback_started(d)
         down(d)
         raise
 
@@ -212,10 +259,12 @@ def k3s_up(d: Path, cache: Path) -> Path:
     d.mkdir(parents=True, exist_ok=True)
     down(d)
     _require_ports_free([6443, 6444, 10250])
+    _STARTED.clear()
     try:
         return _k3s_up(d, cache)
     except BaseException:
         print("k3s-up failed; rolling back", flush=True)
+        rollback_started(d)
         down(d)
         raise
 
@@ -284,8 +333,8 @@ def down(d: Path, grace: float = 30) -> None:
     d = Path(d)
     for name in ("k3s", "kube-controller-manager", "kube-apiserver", "etcd"):
         pf = d / f"{name}.pid"
-        if not pf.exists():
-            continue
+        if not pf.is_file():
+            continue  # absent (or not a regular file: never ours to remove)
         rec = read_pidfile(pf)
         if rec is None or not owns(rec):
             print(f"{name}: pid file {pf} does not match a process this harness started; not signalling anything", flush=True)

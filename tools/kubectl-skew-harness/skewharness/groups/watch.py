@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -64,6 +65,68 @@ def _bookmark_covers_initial(r: Res, ctx):
     return bool(bm) and all(b >= max(added, default=0) for b in bm), "initial-events-end bookmark RV >= every initial ADDED RV"
 
 
+WATCH_EVENT_TYPES = frozenset({"ADDED", "MODIFIED", "DELETED", "BOOKMARK", "ERROR"})
+
+
+def is_watch_event(e) -> bool:
+    """A Kubernetes ``metav1.WatchEvent``: ``type`` is one of the five event types
+    and ``object`` is an object (an unrelated ConfigMap / Status is not one)."""
+    return (isinstance(e, dict) and set(e) == {"type", "object"} and e.get("type") in WATCH_EVENT_TYPES
+            and isinstance(e.get("object"), dict))
+
+
+def parse_watch_body(raw: bytes | str) -> list[dict]:
+    """Strictly parse a JSON watch response body: ``""`` (no events) or
+    newline-delimited JSON where every document is a WatchEvent. Plain text,
+    a non-WatchEvent document or trailing garbage raises ``ValueError``."""
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    if text == "":
+        return []
+    if not text.strip():
+        raise ValueError("watch body is whitespace only")
+    events = []
+    dec = json.JSONDecoder()
+    for n, line in enumerate(text.split("\n"), 1):
+        if not line.strip():
+            if line == "" or line == "\r":
+                continue
+            raise ValueError(f"watch body line {n} is blank but not empty")
+        obj, end = dec.raw_decode(line.strip())
+        if end != len(line.strip()):
+            raise ValueError(f"watch body line {n}: trailing data after a JSON document")
+        if not is_watch_event(obj):
+            raise ValueError(f"watch body line {n} is not a WatchEvent: {json.dumps(obj)[:80]}")
+        events.append(obj)
+    return events
+
+
+def _strict_events(r: Res) -> list[dict] | None:
+    """Events of an HTTP watch response, validated against the raw body when it is
+    available (KubeClient responses); ``None`` when the payload is not a valid
+    WatchEvent stream."""
+    if r.raw is not None:
+        try:
+            return parse_watch_body(r.raw)
+        except (ValueError, UnicodeDecodeError):
+            return None
+    d = r.data if isinstance(r.data, dict) else {}
+    if isinstance(d.get("events"), list):  # protobuf watch, already decoded frame by frame
+        evs = d["events"]
+    elif "body" in d:
+        body = d["body"]
+        if body is None:
+            return []
+        if isinstance(body, dict) and set(body) == {"stream"} and isinstance(body["stream"], list):
+            evs = body["stream"]
+        elif isinstance(body, dict):
+            evs = [body]
+        else:
+            return None  # plain text
+    else:
+        return None
+    return evs if all(is_watch_event(e) for e in evs) else None
+
+
 def _expired(r: Res, ctx):
     """A watch from a too-old RV: the server either rejects it with exactly one
     ERROR event (410 Expired), or, when it still holds the whole history since
@@ -71,17 +134,21 @@ def _expired(r: Res, ctx):
     replays its current state as ADDED events), streams that history. No w=4
     object exists yet, so the only valid history is an empty stream. Which of
     the two a server does depends on cache eviction / compaction timing, so the
-    step compares rc + checks, not the stream."""
-    d = r.data if isinstance(r.data, dict) else {}
-    evs = d.get("events")
-    if evs is None:
-        evs = _watch_events(d).get("events") if "body" in d else None
+    step compares rc + checks, not the stream.
+
+    The body is validated strictly: an empty body, or exactly one WatchEvent
+    ``{"type": "ERROR", "object": <Status 410 Expired>}``. Plain text or any
+    other JSON (an unrelated ConfigMap, a bare Status) fails the step."""
     desc = "watch from a too-old RV: exactly one ERROR event 410 Expired, or (history still held) an empty replay"
-    if not isinstance(evs, list):
+    evs = _strict_events(r)
+    if evs is None:
         return False, desc
-    expired = (len(evs) == 1 and evs[0].get("type") == "ERROR" and (evs[0].get("object") or {}).get("code") == 410
-               and (evs[0].get("object") or {}).get("reason") == "Expired")
-    return expired or evs == [], desc
+    if evs == []:
+        return True, desc
+    o = evs[0]["object"] if len(evs) == 1 else {}
+    expired = (len(evs) == 1 and evs[0]["type"] == "ERROR" and o.get("kind") == "Status" and o.get("code") == 410
+               and o.get("reason") == "Expired")
+    return expired, desc
 
 
 def _watch_events(d):
@@ -144,7 +211,7 @@ def _watch_with_unrelated_write(ctx) -> Res:
 
 
 def _bookmark_checks(r: Res, ctx):
-    evs = _watch_events(r.data)["events"] if isinstance(r.data, dict) else []
+    evs = _strict_events(r) or []  # plain text / non-WatchEvent JSON: no events, the check fails
     bms = [e for e in evs if e.get("type") == "BOOKMARK"]
     start = int(ctx.vars.get("rv_bm", "0") or 0)
     ok = bool(bms) and len(bms) == len(evs) and all(int(b["object"]["metadata"]["resourceVersion"]) >= start for b in bms)

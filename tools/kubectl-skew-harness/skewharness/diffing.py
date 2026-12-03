@@ -4,8 +4,18 @@ A later ``test-kubectl-*`` gate is ``run.py diff <control-transcripts> <rustkube
 empty output and exit 0 mean the group is wire-compatible after normalisation.
 
 The diff fails closed: a missing or empty expected directory, an unknown group
-or client filter, or an empty comparison set is an error (``DiffError``), never
-"0 differences". Transcripts are compared over the *union* of both sides, so a
+or client filter (a client must be in the pinned matrix, ``versions.json``), or
+an empty comparison set is an error (``DiffError``), never "0 differences".
+
+``run.py diff`` exit codes:
+
+* ``0``: every compared transcript is identical after normalisation;
+* ``1``: at least one difference: a step/check/rc/payload difference (a
+  trailing newline included), a transcript missing from actual, or an
+  unexpected transcript with no expected counterpart;
+* ``2``: the comparison itself is invalid: bad CLI arguments, a missing or
+  empty expected (baseline) or actual directory, an unknown group or client
+  filter, or filters that leave nothing to compare. Transcripts are compared over the *union* of both sides, so a
 missing golden and an unexpected extra transcript are both differences.
 
 Per step, ``status`` (pass/fail/skip), the checks (description + outcome), the
@@ -116,7 +126,7 @@ def diff_step(exp: dict, act: dict) -> list[str]:
     return out
 
 
-TRANSCRIPT_KEYS = ("group", "client", "profile", "status", "counts")
+TRANSCRIPT_KEYS = ("group", "client", "profile", "status", "counts", "error", "cleanup_errors")
 
 
 def diff_transcripts(exp: dict, act: dict) -> list[str]:
@@ -152,13 +162,19 @@ def _load(path: Path) -> tuple[dict | None, str | None]:
     return data, None
 
 
+def known_client_ids(versions: dict) -> list[str]:
+    """The pinned client matrix (``versions.json``) as transcript client ids."""
+    return [f"kubectl-{s}" for s in versions.get("kubectl", {})] + [f"helm-{s}" for s in versions.get("helm", {})]
+
+
 def diff_dirs(expected: Path, actual: Path, groups: Iterable[str] | None = None, clients: Iterable[str] | None = None,
-              known_groups: Iterable[str] | None = None) -> dict[str, list[str]]:
+              known_groups: Iterable[str] | None = None, known_clients: Iterable[str] | None = None) -> dict[str, list[str]]:
     """Compare every ``<group>/<client>.json`` transcript present on *either* side.
 
     Raises ``DiffError`` for a missing/empty expected or actual directory, an
-    unknown group or malformed client filter, or when the filters leave nothing
-    to compare."""
+    unknown group, a malformed client filter or (with ``known_clients``) one
+    outside the pinned client matrix, or when the filters leave nothing to
+    compare."""
     expected, actual = Path(expected), Path(actual)
     groups = sorted(set(groups)) if groups else None
     clients = sorted(set(clients)) if clients else None
@@ -170,6 +186,11 @@ def diff_dirs(expected: Path, actual: Path, groups: Iterable[str] | None = None,
         bad = [c for c in clients if not CLIENT_ID.match(c)]
         if bad:
             raise DiffError(f"unknown client(s) {bad} (expected kubectl-<major>.<minor> or helm-<major>)")
+        if known_clients is not None:
+            pinned = list(known_clients)
+            unpinned = [c for c in clients if c not in pinned]
+            if unpinned:
+                raise DiffError(f"unknown client(s) {unpinned}; pinned: {', '.join(pinned)}")
     for label, d in (("expected", expected), ("actual", actual)):
         if not d.is_dir():
             raise DiffError(f"{label} directory {d} does not exist")

@@ -2,8 +2,10 @@
 
 Kubernetes protobuf bodies are ``k8s\\0`` + ``runtime.Unknown{typeMeta, raw,
 contentEncoding, contentType}``; ``raw`` is the object itself. Watch streams
-(``;stream=watch``) are 4-byte big-endian length-prefixed frames, each an
-envelope around ``metav1.WatchEvent{type, object: RawExtension{raw}}``.
+(``;stream=watch``) are 4-byte big-endian length-prefixed frames, each a
+``metav1.WatchEvent{type, object: RawExtension{raw}}``: bare (what
+kube-apiserver sends) or inside an envelope whose kind must be ``WatchEvent``;
+``raw`` is the object's own ``k8s\\0`` envelope.
 
 Only the message types the harness asserts on are described (ConfigMap(List),
 PartialObjectMetadata(List), Status, WatchEvent, ObjectMeta, ListMeta). Field
@@ -21,6 +23,7 @@ from collections.abc import Callable
 from typing import Any
 
 MAGIC = b"k8s\x00"
+WATCH_EVENT_TYPES = frozenset({"ADDED", "MODIFIED", "DELETED", "BOOKMARK", "ERROR"})
 
 
 class ProtoError(ValueError):
@@ -217,13 +220,26 @@ def decode(buf: bytes, schema: Schema) -> dict:
 
 # ---- envelopes ---------------------------------------------------------------------------
 
-def decode_unknown(body: bytes) -> dict:
-    """Decode ``k8s\\0`` + runtime.Unknown. Returns typeMeta, content type/encoding
-    and, for known kinds, the decoded object (``object``)."""
+def _envelope(body: bytes) -> tuple[dict, dict]:
+    """Strictly split ``k8s\\0`` + runtime.Unknown into (typeMeta fields, envelope fields)."""
     if not body.startswith(MAGIC):
         raise ProtoError(f"missing k8s\\0 magic (got {body[:4].hex()})")
+    if len(body) == len(MAGIC):
+        raise ProtoError("k8s\\0 magic with an empty runtime.Unknown envelope")
     env = {n: v for n, _, v in fields(body[len(MAGIC):])}
-    tm = {n: v for n, _, v in fields(env.get(1, b""))}
+    if 1 not in env:
+        raise ProtoError("runtime.Unknown envelope without typeMeta")
+    tm = {n: v for n, _, v in fields(env[1])}
+    if not tm.get(2):
+        raise ProtoError("runtime.Unknown envelope with an empty typeMeta.kind")
+    return tm, env
+
+
+def decode_unknown(body: bytes) -> dict:
+    """Decode ``k8s\\0`` + runtime.Unknown. Returns typeMeta, content type/encoding
+    and, for known kinds, the decoded object (``object``). A bare magic, a
+    missing typeMeta or an empty kind is a ``ProtoError``."""
+    tm, env = _envelope(body)
     out: dict[str, Any] = {
         "apiVersion": _str(tm.get(1, b"")),
         "kind": _str(tm.get(2, b"")),
@@ -239,12 +255,6 @@ def decode_unknown(body: bytes) -> dict:
     return out
 
 
-def _decode_raw_object(raw: bytes) -> dict:
-    if raw.startswith(MAGIC):
-        return decode_unknown(raw)
-    return {"rawBytes": len(raw)}
-
-
 def decode_watch_stream(body: bytes) -> list[dict]:
     """``application/vnd.kubernetes.protobuf;stream=watch``: length-prefixed frames."""
     events = []
@@ -258,14 +268,30 @@ def decode_watch_stream(body: bytes) -> list[dict]:
             raise ProtoError("truncated frame")
         i += 4 + n
         if frame.startswith(MAGIC):
-            env = {f: v for f, _, v in fields(frame[len(MAGIC):])}
+            # An enveloped frame must say it is a WatchEvent: a Secret / Status /
+            # ConfigMap envelope in a watch stream is rejected, never decoded.
+            tm, env = _envelope(frame)
+            kind = _str(tm.get(2, b""))
+            if kind != "WatchEvent":
+                raise ProtoError(f"watch frame {len(events)}: outer typeMeta.kind is {kind!r}, not 'WatchEvent'")
             payload = env.get(2, b"")
-        else:  # some servers frame the bare WatchEvent
+        else:
+            # kube-apiserver's stream serializer frames the bare metav1.WatchEvent
+            # (no envelope, no TypeMeta): it must then look exactly like one.
             payload = frame
-        ev = {num: v for num, _, v in fields(payload)}
-        raw = {num: v for num, _, v in fields(ev.get(2, b""))}.get(1, b"")
-        inner = _decode_raw_object(raw)
-        events.append({"type": _str(ev.get(1, b"")), "object": inner.get("object", inner)})
+        ev_fields = fields(payload)
+        extra = sorted({num for num, _, _ in ev_fields} - {1, 2})
+        if extra or any(wt != 2 for _, wt, _ in ev_fields):
+            raise ProtoError(f"watch frame {len(events)}: not a WatchEvent message (fields {sorted({n for n, _, _ in ev_fields})})")
+        ev = {num: v for num, _, v in ev_fields}
+        etype = _str(ev.get(1, b""))
+        if etype not in WATCH_EVENT_TYPES:
+            raise ProtoError(f"watch frame {len(events)}: event type {etype!r} is not a WatchEvent type")
+        if 2 not in ev:
+            raise ProtoError(f"watch frame {len(events)}: WatchEvent without an object")
+        raw = {num: v for num, _, v in fields(ev[2])}.get(1, b"")
+        inner = decode_unknown(raw)  # the event object is itself a k8s\0 envelope
+        events.append({"type": etype, "object": inner.get("object", inner)})
     return events
 
 

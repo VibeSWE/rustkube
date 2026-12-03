@@ -367,12 +367,37 @@ def _line_parent(prefix: str) -> str | None:
     return None
 
 
+# `continue:` / `token:` with a string value, in YAML (``key: value``) or JSON
+# (``"key": "value"``) text. Non-string scalars (true/false/null/numbers) never match.
+OPAQUE_TEXT = re.compile(r'''(?P<k>(?P<kq>["']?)(?P<key>continue|token)(?P=kq)\s*:[ \t]*)'''
+                         r'''(?P<v>"(?:[^"\\]|\\.)+"|'(?:[^']|'')+'|(?![\[{|>&*!"'])[^\s,}\]#][^,}\]#\n]*?)'''
+                         r'''(?P<end>\s*(?:[,}\]]|\s#|$))''')
+_YAML_NON_STRINGS = {"null", "~", "true", "false", "True", "False", "TRUE", "FALSE", "Null", "NULL"}
+
+
+def _opaque_sub(mm: re.Match, parent: str | None) -> str:
+    key, v = mm.group("key"), mm.group("v")
+    parents, placeholder = SCOPED_OPAQUE_KEYS[key]
+    raw = v.strip()
+    if parent not in parents or raw in _YAML_NON_STRINGS or re.fullmatch(r"-?\d+(?:\.\d+)?", raw):
+        return mm.group(0)
+    q = raw[0] if raw[0] in "\"'" else ""
+    return f"{mm.group('k')}{q}{placeholder}{q}{mm.group('end')}"
+
+
 def scope_rv_text(text: str) -> str:
-    """Rewrite ``resourceVersion: "123"`` in YAML / JSON text only where its
-    parent is object metadata (or an object reference), found by indentation for
-    multi-line output or by brace nesting within a single line. A user key that
-    happens to be called ``resourceVersion`` (ConfigMap ``data``) is kept."""
-    if "esourceVersion" not in text:
+    """Rewrite server-issued opaque values in YAML / JSON *text* only where their
+    parent says they are server-issued, found by indentation for multi-line
+    output or by brace nesting within a single line:
+
+    * ``resourceVersion: "123"`` under object metadata or an object reference;
+    * ``continue: <token>`` under ``metadata`` (ListMeta) -> ``<continue>``;
+    * ``token: <jwt>`` under ``status`` (TokenRequest) or ``user`` (kubeconfig)
+      -> ``<token>``.
+
+    A user key that happens to be called ``resourceVersion``, ``continue`` or
+    ``token`` (ConfigMap ``data``, annotations, labels) is kept."""
+    if "esourceVersion" not in text and "continue" not in text and "token" not in text:
         return text
     lines = text.split("\n")
     stack: list[tuple[int, str]] = []  # (indent, key) of container-opening lines
@@ -384,14 +409,16 @@ def scope_rv_text(text: str) -> str:
             ind = len(m.group("ind")) + (2 if line.lstrip().startswith("- ") else 0)
         while stack and stack[-1][0] >= ind and line.strip():
             stack.pop()
-        if RV_TEXT.search(line):
-            block_parent = stack[-1][1] if stack else None
+        block_parent = stack[-1][1] if stack else None
 
-            def sub(mm: re.Match, line=line, block_parent=block_parent) -> str:
-                inline = _line_parent(line[: mm.start()])
-                parent = inline if inline is not None else block_parent
-                return f"{mm.group('k')}{mm.group('q')}<rv>{mm.group('q')}" if parent in RV_PARENTS else mm.group(0)
-            line = RV_TEXT.sub(sub, line)
+        def parent_at(pos: int, line=line, block_parent=block_parent) -> str | None:
+            inline = _line_parent(line[:pos])
+            return inline if inline is not None else block_parent
+        if RV_TEXT.search(line):
+            line = RV_TEXT.sub(lambda mm: (f"{mm.group('k')}{mm.group('q')}<rv>{mm.group('q')}"
+                                           if parent_at(mm.start()) in RV_PARENTS else mm.group(0)), line)
+        if "continue" in line or "token" in line:
+            line = OPAQUE_TEXT.sub(lambda mm: _opaque_sub(mm, parent_at(mm.start())), line)
         if m:
             v = m.group("v").strip()
             if v in ("", "{", "[") or v.endswith("{") or v.endswith("["):

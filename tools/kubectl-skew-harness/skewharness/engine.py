@@ -30,6 +30,7 @@ from .normalize import Normalizer, parse_json_stream
 from .util import (
     kill_process_group,
     register_child,
+    run_in_group,
     strip_klog,
     transport_evidence,
     unregister_child,
@@ -59,6 +60,7 @@ class Res:
     data: Any = None  # parsed stdout (before normalisation)
     extra: dict = field(default_factory=dict)
     headers: dict = field(default_factory=dict)  # raw HTTP response headers
+    raw: bytes | None = None  # raw (decompressed) HTTP response body, for strict checks; never recorded
 
 
 Check = Callable[[Res, "Ctx"], "tuple[bool, str]"]
@@ -206,14 +208,11 @@ def _command(step: Step, ctx: Ctx) -> list[str]:
 
 def _exec_proc(step: Step, ctx: Ctx) -> Res:
     cmd = _command(step, ctx)
-    try:
-        p = subprocess.run(cmd, input=_stdin_text(step, ctx), capture_output=True, text=True,
-                           timeout=step.timeout, env=ctx.env(step.env), cwd=ctx.work)
-        return Res(p.returncode, p.stdout, p.stderr)
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
-        err = e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
+    # Own process group: a timeout or an interrupt kills the whole group, never just the leader.
+    rc, out, err = run_in_group(cmd, _stdin_text(step, ctx), step.timeout, ctx.env(step.env), ctx.work)
+    if rc is None:
         return Res(None, out, err + f"\n<harness: timed out after {step.timeout}s>")
+    return Res(rc, out, err)
 
 
 def _exec_http(step: Step, ctx: Ctx) -> Res:
@@ -244,9 +243,10 @@ def _exec_bg(step: Step, ctx: Ctx) -> Res:
         err_f = ctx.work / f"bg-{step.id}.err"
         stdin = _stdin_text(step, ctx)
         with open(out_f, "w") as so, open(err_f, "w") as se:
-            p = register_child(subprocess.Popen(_command(step, ctx), stdout=so, stderr=se,
-                                                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                                text=True, env=ctx.env(step.env), cwd=ctx.work, start_new_session=True))
+            p = subprocess.Popen(_command(step, ctx), stdout=so, stderr=se,
+                                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                 text=True, env=ctx.env(step.env), cwd=ctx.work, start_new_session=True)
+            register_child(p, pgid=p.pid)  # new session: pgid == pid, recorded before the leader can exit
         if stdin is not None:
             assert p.stdin is not None
             p.stdin.write(stdin)
@@ -267,12 +267,13 @@ def _exec_bg(step: Step, ctx: Ctx) -> Res:
             time.sleep(0.2)
     # bg_stop
     if p.poll() is None:
+        kill_process_group(p, signal.SIGINT)
         try:
-            os.killpg(p.pid, signal.SIGINT)
             p.wait(timeout=step.timeout or 10)
-        except (subprocess.TimeoutExpired, ProcessLookupError):
+        except subprocess.TimeoutExpired:
             kill_process_group(p, signal.SIGKILL)
             p.wait()
+    kill_process_group(p, signal.SIGKILL)  # the group, even when its leader exited on its own
     unregister_child(p)
     ctx.bg.pop(name, None)
     return Res(p.returncode, out_f.read_text(), err_f.read_text())
@@ -434,9 +435,10 @@ def run_step(step: Step, ctx: Ctx) -> dict:
 
 def cleanup_bg(ctx: Ctx) -> None:
     for p, _, _ in list(ctx.bg.values()):
-        if p.poll() is None:
-            kill_process_group(p, signal.SIGKILL)
-            p.wait()
+        # Signal the recorded process group regardless of p.poll(): workers forked
+        # by a leader that already exited must not survive the step.
+        kill_process_group(p, signal.SIGKILL)
+        p.wait()
         unregister_child(p)
     ctx.bg.clear()
 

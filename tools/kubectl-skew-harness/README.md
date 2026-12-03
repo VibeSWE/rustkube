@@ -90,10 +90,14 @@ steps all skip is reported `SKIP`, never `PASS`.
   afterwards unless you pass `--keep-namespaces`.
 * Every delete is ownership-verified: the run records the uid the API server
   returned when it created a Namespace or CRD and deletes with a uid
-  precondition; a namespace must also still carry this run's run-id label. A
+  precondition; before the DELETE the live Namespace or CRD must still have
+  that uid *and* carry this run's run-id label (a CRD labelled with another
+  run's id is left alone and reported, even when its uid was recorded). A
   CRD this run did not create (for example a create that failed with
   `AlreadyExists`) is never deleted. If a create response was lost to an
   interrupt, the object is adopted only when it carries this run's run-id.
+  Any ownership lookup that fails with something other than `404` (a `503`,
+  say) is a cleanup error that fails the run, never a silent "nothing to do".
 * A namespace that already exists is never touched: without the harness label
   the run refuses it; with it (left by an earlier or concurrent run) the run
   refuses unless you pass `--reclaim-stale-namespaces` (never together with
@@ -102,6 +106,10 @@ steps all skip is reported `SKIP`, never `PASS`.
 * The only cluster-scoped objects it creates are CRDs named
   `skewwidgets.<group><client>.<prefix>.skew.rustkube.dev` (labelled with the
   run-id, deleted after each group) and the Namespaces.
+* Every client command runs in its own process group. A timed-out step, a
+  stopped background command, cleanup and `SIGTERM` / `SIGINT` signal the
+  whole group (recorded at spawn time), even when its leader already exited,
+  so no forked worker outlives its step.
 * `SIGTERM` / `SIGINT` stop the run: background kubectl process groups are
   terminated, the run-owned CRDs and namespaces are deleted (signals during
   cleanup are held back), `summary.json` is written with `overall:
@@ -119,7 +127,10 @@ steps all skip is reported `SKIP`, never `PASS`.
   `SKEW_HARNESS_SANDBOX=1`. Pid files record pid, kernel start time and
   argv[0]; `down` signals a process group only if all three still match.
   `up` checks its ports are free, checks that the daemons it spawned are the
-  ones answering readiness, and rolls back everything it started on failure.
+  ones answering readiness, and rolls back everything it started on failure:
+  each daemon's Popen handle and pgid are tracked in memory before its pid
+  file is written, so a failed pid-file write or readiness check still
+  terminates every process group it started.
 
 ### Running against the homelab K3s v1.37 (after human go-ahead)
 
@@ -141,12 +152,20 @@ v1.37.3+k3s1 on gboat. Only `--confirm-context` and the kubeconfig differ.
 * `OUT/summary.json` is machine-readable: per (group, client) `status`
   (`PASS|FAIL|SKIP`), pass/fail/skip counts, duration, cleanup errors and,
   with `--expected`, the number of golden diffs. `overall` is `FAIL` (exit 1)
-  on any failing step, golden diff or cleanup error; `SKIP` (exit 3) when a
+  on any failing step, golden diff or cleanup error. With `--expected`, *any*
+  difference the diff reports fails the run, including ones no result row
+  owns (a golden the run did not produce, a stale or unexpected transcript in
+  `--out`; listed as `golden_diffs_unattributed`), so `run --expected` and
+  `run.py diff` always agree; `SKIP` (exit 3) when a
   selected (group, client) had nothing runnable for the profile, unless
   `--allow-skip`; `INTERRUPTED` (exit 143/130) on a signal; else `PASS`.
   Transcripts and `summary.json` are written atomically.
 * A human-readable table goes to stdout, and failing checks with their
   normalised stderr go to stderr.
+* A (group, client) transcript is finalised only after its cleanup ran: a
+  cleanup failure (for example a namespace `DELETE` answering `503`) makes the
+  transcript `status: FAIL` with `cleanup_errors`, so a standalone
+  `run.py diff` against a golden fails too.
 * `OUT/<group>/<tool>-<slot>.json` is the normalised transcript. Each step
   records `cmd` (normalised; values captured from server output, such as
   resourceVersions, `continue` cursors and pod names, appear as `<var>`),
@@ -164,7 +183,22 @@ v1.37.3+k3s1 on gboat. Only `--confirm-context` and the kubeconfig differ.
   of both sides (a missing golden or an extra transcript is a difference), a
   trailing newline is a difference, and the diff fails closed (exit 2) on a
   missing or empty directory, an unknown `--group` / `--client`, or an empty
-  comparison set.
+  comparison set. `--client` must name a slot of the pinned matrix
+  (`versions.json`): `kubectl-9.99` is refused even when both sides have it.
+
+  | `run.py diff` exit | Meaning |
+  | --- | --- |
+  | `0` | every compared transcript is identical after normalisation |
+  | `1` | differences: step status/checks/cmd/rc/transport/payload (a trailing newline included), transcript status/counts/cleanup errors, a transcript missing from actual, an unexpected transcript |
+  | `2` | invalid comparison: bad arguments, missing or empty expected (baseline) or actual directory, unknown group or client, nothing to compare |
+* Watch steps validate payloads strictly: an HTTP 200 watch body must be
+  empty or newline-delimited `WatchEvent`s (`type` one of
+  ADDED/MODIFIED/DELETED/BOOKMARK/ERROR, `object` an object). `watch-410`
+  accepts exactly an empty body or one `ERROR` event carrying a `410 Expired`
+  `Status`; plain text or any other JSON (an unrelated ConfigMap) fails.
+  Protobuf bodies must be a full `k8s\0` envelope with a typeMeta kind (a bare
+  `k8s\0` is rejected) and every protobuf watch frame's outer kind must be
+  `WatchEvent`.
 
 ### Streaming transports
 
@@ -194,7 +228,10 @@ These values are rewritten deterministically:
   `preconditions` are rewritten, in JSON and in YAML/JSON text (by
   indentation or brace nesting); a ConfigMap `data.resourceVersion` key is
   user data and is kept. The same scoping applies to `token` (TokenRequest
-  `status.token`) and `continue` (`metadata.continue`).
+  `status.token`, kubeconfig `user.token`) and `continue`
+  (`metadata.continue`), in structured output and in YAML / JSON text: a
+  ConfigMap `data.token` / `data.continue` or an annotation of that name is
+  kept.
 * The WatchList `initial-events-end` bookmark carries the snapshot RV, which
   may be ahead of the last initial event when an unrelated object changed in
   between. Once checked to be `>=` every initial `ADDED` RV it becomes

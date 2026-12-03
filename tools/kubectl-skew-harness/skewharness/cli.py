@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from . import controlplane, install
-from .diffing import DiffError, diff_dirs
+from .diffing import DiffError, diff_dirs, known_client_ids
 from .engine import PROFILES, Ctx, cleanup_bg, run_step
 from .groups import GROUPS, Group
 from .kube import KubeClient
@@ -128,33 +128,59 @@ class RunOwner:
         body = (r.data or {}).get("body")
         return self._status(r), body if isinstance(body, dict) else {}
 
-    def adopt_crd(self, name: str, uid: str | None) -> None:
-        """Register a CRD by the uid its create returned. Without one (create
-        interrupted / output lost) it is adopted only if it carries this run's
-        run-id label, with the uid read back from the server."""
-        if uid:
-            self.crds[name] = uid
-            return
+    def _get_crd(self, name: str) -> tuple[int, dict]:
         r = self.client.request("GET", f"/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{quote(name)}")
         body = (r.data or {}).get("body")
-        meta = body.get("metadata", {}) if self._status(r) == 200 and isinstance(body, dict) else {}
+        return self._status(r), body if isinstance(body, dict) else {}
+
+    def adopt_crd(self, name: str, uid: str | None) -> list[str]:
+        """Register a CRD by the uid its create returned. Without one (create
+        interrupted / output lost) it is adopted only if it carries this run's
+        run-id label, with the uid read back from the server. A failed lookup
+        (anything but 200 / 404) is a cleanup error, never "nothing to do"."""
+        if uid:
+            self.crds[name] = uid
+            return []
+        st, body = self._get_crd(name)
+        if st == 404:
+            return []
+        if st != 200:
+            return [f"crd {name}: ownership lookup returned HTTP {st}; cannot tell whether this run created it"]
+        meta = body.get("metadata") or {}
         if (meta.get("labels") or {}).get(RUN_ID_LABEL) == self.run_id and meta.get("uid"):
             self.crds[name] = meta["uid"]
+        return []
 
-    def adopt_namespace(self, ns: str) -> None:
+    def adopt_namespace(self, ns: str) -> list[str]:
         """A namespace whose create response was lost (interrupt) is ours only if
-        it carries this run's run-id label."""
+        it carries this run's run-id label. A failed lookup is a cleanup error."""
         if ns in self.namespaces:
-            return
+            return []
         st, obj = self.get_namespace(ns)
+        if st == 404:
+            return []
+        if st != 200:
+            return [f"namespace {ns}: ownership lookup returned HTTP {st}; cannot tell whether this run created it"]
         meta = obj.get("metadata") or {}
-        if st == 200 and (meta.get("labels") or {}).get(RUN_ID_LABEL) == self.run_id and meta.get("uid"):
+        if (meta.get("labels") or {}).get(RUN_ID_LABEL) == self.run_id and meta.get("uid"):
             self.namespaces[ns] = meta["uid"]
+        return []
 
     def delete_crd(self, name: str) -> list[str]:
+        """Delete a CRD this run created. Even with the uid recorded at create
+        time the live object must still carry this run's run-id label (and that
+        uid) before the uid-preconditioned DELETE is sent."""
         uid = self.crds.pop(name, None)
         if uid is None:
             return []  # not created by this run: never touched
+        st, body = self._get_crd(name)
+        if st == 404:
+            return []
+        if st != 200:
+            return [f"crd {name}: get returned HTTP {st}"]
+        meta = body.get("metadata") or {}
+        if meta.get("uid") != uid or (meta.get("labels") or {}).get(RUN_ID_LABEL) != self.run_id:
+            return [f"crd {name}: uid/run-id label no longer match this run; left alone"]
         r = self.client.request("DELETE", f"/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{quote(name)}", body=self._delete_options(uid))
         st = self._status(r)
         if st in (200, 202, 404):
@@ -372,9 +398,9 @@ def run_group(group: Group, slot: str, args, bins: dict, kc: Path, client, facts
             cleanup_bg(ctx)
             kill_children()
             if group.uses_crd:
-                cleanup_errors += owner._safe(lambda n: owner.adopt_crd(n, ctx.vars.get("crd_uid")) or [], crd_name)
+                cleanup_errors += owner._safe(lambda n: owner.adopt_crd(n, ctx.vars.get("crd_uid")), crd_name)
                 cleanup_errors += owner._safe(owner.delete_crd, crd_name)
-            cleanup_errors += owner._safe(lambda n: owner.adopt_namespace(n) or [], ns)
+            cleanup_errors += owner._safe(owner.adopt_namespace, ns)
             if not args.keep_namespaces:
                 cleanup_errors += owner._safe(owner.delete_namespace, ns)
             owner.errors += cleanup_errors
@@ -387,7 +413,10 @@ def run_group(group: Group, slot: str, args, bins: dict, kc: Path, client, facts
     counts = {s: sum(1 for r in records if r["status"] == s) for s in ("pass", "fail", "skip")}
     if prep_error:
         counts["fail"] += 1
-    status = "FAIL" if counts["fail"] else ("SKIP" if counts["pass"] == 0 else "PASS")
+    # The transcript is written only after cleanup ran, so a cleanup failure (a
+    # namespace DELETE answering 503, a CRD that no longer looks like ours...)
+    # fails the transcript itself and a standalone `run.py diff` sees it too.
+    status = "FAIL" if counts["fail"] or cleanup_errors else ("SKIP" if counts["pass"] == 0 else "PASS")
     client_id = f"{tool}-{slot}"
     transcript = {
         "harness": HARNESS, "group": group.name, "graph_node": group.node, "client": {"tool": tool, "slot": slot, "version": version},
@@ -396,6 +425,8 @@ def run_group(group: Group, slot: str, args, bins: dict, kc: Path, client, facts
     }
     if prep_error:
         transcript["error"] = norm.scalar(prep_error)
+    if cleanup_errors:
+        transcript["cleanup_errors"] = [norm.scalar(e) for e in cleanup_errors]
     atomic_write_text(out_dir / group.name / f"{client_id}.json", json.dumps(transcript, indent=1, sort_keys=False) + "\n")
     out = {"group": group.name, "graph_node": group.node, "client": client_id, "version": version, "status": status,
            **counts, "seconds": round(time.monotonic() - t0, 1)}
@@ -404,9 +435,14 @@ def run_group(group: Group, slot: str, args, bins: dict, kc: Path, client, facts
     return out
 
 
-def overall_status(results: list[dict], allow_skip: bool = False, interrupted: bool = False) -> str:
+def overall_status(results: list[dict], allow_skip: bool = False, interrupted: bool = False, golden_failed: bool = False) -> str:
+    """``golden_failed``: the ``--expected`` diff reported a difference that is not
+    attributed to any result row (a missing golden counterpart, an unexpected or
+    stale transcript in the output dir, a diff error). It always fails the run."""
     if interrupted:
         return "INTERRUPTED"
+    if golden_failed:
+        return "FAIL"
     if not results:
         return "SKIP"
     if any(r["status"] == "FAIL" or r.get("golden_diffs") or r.get("cleanup_errors") for r in results):
@@ -496,14 +532,24 @@ def cmd_run(args) -> int:
 def _finish(args, names, results, interrupted, owner, facts, client, versions, kubectl_slots, helm_slots, started, out_dir, guard) -> str:
     with guard.deferred():
         diffs: dict = {}
+        unattributed: dict[str, int] = {}
         if args.expected and not interrupted:
             try:
-                diffs = diff_dirs(Path(args.expected), out_dir, names, [r["client"] for r in results], known_groups=GROUPS)
+                diffs = diff_dirs(Path(args.expected), out_dir, names, [r["client"] for r in results] or None, known_groups=GROUPS,
+                                  known_clients=known_client_ids(versions))
             except DiffError as e:
-                diffs = {f"{r['group']}/{r['client']}": [f"diff error: {e}"] for r in results}
+                diffs = {f"{r['group']}/{r['client']}": [f"diff error: {e}"] for r in results} or {"<diff>": [f"diff error: {e}"]}
+            ran = set()
             for r in results:
-                r["golden_diffs"] = len(diffs.get(f"{r['group']}/{r['client']}", ["(no golden)"]))
-        overall = overall_status(results, allow_skip=args.allow_skip, interrupted=interrupted is not None)
+                key = f"{r['group']}/{r['client']}"
+                ran.add(key)
+                r["golden_diffs"] = len(diffs.get(key, ["(no golden)"]))
+            # Any difference the diff reports fails the run, including transcripts
+            # no result row owns (missing golden counterparts, unexpected / stale
+            # transcripts in --out): `run --expected` and `run.py diff` must agree.
+            unattributed = {k: len(v) for k, v in diffs.items() if v and k not in ran}
+        overall = overall_status(results, allow_skip=args.allow_skip, interrupted=interrupted is not None,
+                                 golden_failed=bool(unattributed))
         summary = {
             "harness": HARNESS, "run_id": owner.run_id, "started": started, "profile": args.profile,
             "server": {"version": facts.get("serverVersion"), "context": client.context},
@@ -513,6 +559,8 @@ def _finish(args, names, results, interrupted, owner, facts, client, versions, k
         }
         if interrupted is not None:
             summary["interrupted_by"] = signal.Signals(interrupted.signum).name
+        if unattributed:
+            summary["golden_diffs_unattributed"] = unattributed
         if owner.errors:
             summary["cleanup_errors"] = owner.errors
         atomic_write_text(out_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
@@ -531,6 +579,8 @@ def render_table(summary: dict) -> str:
         rows.append((r["group"], r["client"], r["version"], str(r["pass"]), str(r["fail"]), str(r["skip"]), str(r["seconds"]), golden, r["status"]))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip() for row in rows]
+    for key, n in sorted((summary.get("golden_diffs_unattributed") or {}).items()):
+        lines.append(f"golden diff outside this run's results: {key}: {n} difference(s)")
     if summary.get("cleanup_errors"):
         lines.append(f"cleanup errors: {len(summary['cleanup_errors'])}")
     lines.append(f"overall: {summary['overall']}  (profile {summary['profile']}, server {summary['server']['version']})")
@@ -555,14 +605,20 @@ def cmd_list(args) -> int:
     return 0
 
 
+EXIT_DIFF = 1  # transcripts differ (incl. missing / unexpected transcripts, trailing newlines)
+EXIT_DIFF_ERROR = 2  # invalid comparison: bad args, missing/empty baseline, unknown group/client
+
+
 def cmd_diff(args) -> int:
+    """Exit 0: identical; 1: differences; 2: the comparison itself is invalid."""
     groups = [g for spec in (args.group or []) for g in spec.split(",") if g]
     clients = [c for spec in (args.client or []) for c in spec.split(",") if c]
     try:
-        diffs = diff_dirs(Path(args.expected), Path(args.actual), groups or None, clients or None, known_groups=GROUPS)
+        diffs = diff_dirs(Path(args.expected), Path(args.actual), groups or None, clients or None, known_groups=GROUPS,
+                          known_clients=known_client_ids(install.load_versions()))
     except DiffError as e:
         print(f"diff error: {e}", file=sys.stderr)
-        return 2
+        return EXIT_DIFF_ERROR
     bad = 0
     total = 0
     for key, lines in diffs.items():
@@ -572,7 +628,7 @@ def cmd_diff(args) -> int:
         bad += bool(lines)
         total += len(lines)
     print(f"compared {len(diffs)} transcript(s): {total} difference(s) in {bad} transcript(s)")
-    return 1 if bad else 0
+    return EXIT_DIFF if bad else 0
 
 
 def cmd_control_plane(args) -> int:
@@ -624,7 +680,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(fn=cmd_run)
 
-    p = sub.add_parser("diff", help="diff two transcript directories (expected vs actual)")
+    p = sub.add_parser("diff", help="diff two transcript directories (expected vs actual)",
+                       description="Exit codes: 0 identical; 1 differences (step/check/rc/payload, trailing newline, missing or "
+                                   "unexpected transcript); 2 invalid comparison (bad arguments, missing or empty baseline/actual "
+                                   "directory, unknown group or client, nothing to compare).")
     p.add_argument("expected")
     p.add_argument("actual")
     p.add_argument("--group", action="append", help="only these groups (repeatable or comma separated)")

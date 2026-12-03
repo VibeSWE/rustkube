@@ -21,6 +21,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent.parent
@@ -256,11 +257,12 @@ class FakeClient:
 
 
 CRD = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/skewwidgets.x.skew.rustkube.dev"
+OURS_CRD = {"metadata": {"uid": "uid-1", "labels": {"skew.rustkube.dev/run-id": "run1"}}}
 
 
 class UidPreconditionedCleanup(unittest.TestCase):
     def test_crd_deleted_only_with_recorded_uid_precondition(self):
-        c = FakeClient({("DELETE", CRD): (200, {})})
+        c = FakeClient({("GET", CRD): (200, OURS_CRD), ("DELETE", CRD): (200, {})})
         owner = cli.RunOwner(c, "run1")
         owner.adopt_crd("skewwidgets.x.skew.rustkube.dev", "uid-1")
         self.assertEqual(owner.delete_crd("skewwidgets.x.skew.rustkube.dev"), [])
@@ -285,7 +287,8 @@ class UidPreconditionedCleanup(unittest.TestCase):
         self.assertEqual(c.calls[-1][2]["preconditions"], {"uid": "ours"})
 
     def test_uid_conflict_is_surfaced(self):
-        c = FakeClient({("DELETE", CRD): (409, {"message": "Precondition failed: UID in precondition: uid-1, UID in object meta: other"})})
+        c = FakeClient({("GET", CRD): (200, OURS_CRD),
+                        ("DELETE", CRD): (409, {"message": "Precondition failed: UID in precondition: uid-1, UID in object meta: other"})})
         owner = cli.RunOwner(c, "run1")
         owner.adopt_crd("skewwidgets.x.skew.rustkube.dev", "uid-1")
         errs = owner.delete_crd("skewwidgets.x.skew.rustkube.dev")
@@ -351,6 +354,7 @@ SIGTERM_SCRIPT = textwrap.dedent('''
     def get_ns(b):
         return (200, state["ns"]) if "ns" in state else (404, {})
     client = FakeClient({("POST", "/api/v1/namespaces"): (post_ns, None), ("GET", NS): (get_ns, None),
+                         ("GET", CRD): (200, {"metadata": {"uid": "crd-uid", "labels": {cli.RUN_ID_LABEL: "run-sig"}}}),
                          ("DELETE", NS): (200, {}), ("DELETE", CRD): (200, {})}, log=tmp / "calls.log")
     def created_crd(ctx):
         ctx.vars["crd_uid"] = "crd-uid"
@@ -538,30 +542,40 @@ class ControlPlaneSafety(unittest.TestCase):
                 os.environ["SKEW_HARNESS_SANDBOX"] = old
 
     def test_down_never_signals_a_mismatched_pid(self):
+        # Deterministic on the first run: the identity is read only once the child
+        # has exec'd (argv0 / start time settled), argv0 is the absolute path we
+        # exec'd, SKEW_HARNESS_SANDBOX is restored exactly, and the child is
+        # reaped in every outcome.
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
-        p = subprocess.Popen(["sleep", "30"], start_new_session=True)
-        self.addCleanup(p.kill)
-        good = {"pid": p.pid, "start_time": controlplane._proc_start_time(p.pid), "argv0": "sleep"}
+        sleep = shutil.which("sleep") or "/bin/sleep"
+        p = subprocess.Popen([sleep, "60"], start_new_session=True)
+
+        def reap():
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=10)
+        self.addCleanup(reap)
+        deadline = time.monotonic() + 10
+        while controlplane._proc_argv0(p.pid) != sleep or controlplane._proc_start_time(p.pid) is None:
+            self.assertLess(time.monotonic(), deadline, "child never exec'd")
+            time.sleep(0.01)
+        good = {"pid": p.pid, "start_time": controlplane._proc_start_time(p.pid), "argv0": sleep}
         self.assertTrue(controlplane.owns(good))
         self.assertFalse(controlplane.owns({**good, "start_time": "1"}))  # pid reused by something else
         self.assertFalse(controlplane.owns({**good, "argv0": "/usr/bin/etcd"}))
         (tmp / "etcd.pid").write_text(json.dumps({**good, "start_time": "1"}))
         (tmp / "kube-apiserver.pid").write_text(str(p.pid))  # legacy bare pid: never trusted
-        os.environ["SKEW_HARNESS_SANDBOX"] = "1"
-        try:
+        with mock.patch.dict(os.environ, {"SKEW_HARNESS_SANDBOX": "1"}), _redirect(io.StringIO()):
             controlplane.down(tmp, grace=1)
-        finally:
-            del os.environ["SKEW_HARNESS_SANDBOX"]
         self.assertIsNone(p.poll(), "down() signalled a process it does not own")
         self.assertFalse((tmp / "etcd.pid").exists())
+        self.assertFalse((tmp / "kube-apiserver.pid").exists())
         (tmp / "etcd.pid").write_text(json.dumps(good))
-        os.environ["SKEW_HARNESS_SANDBOX"] = "1"
-        try:
-            controlplane.down(tmp, grace=5)
-        finally:
-            del os.environ["SKEW_HARNESS_SANDBOX"]
-        self.assertIsNotNone(p.wait(timeout=5))
+        with mock.patch.dict(os.environ, {"SKEW_HARNESS_SANDBOX": "1"}):
+            controlplane.down(tmp, grace=10)
+        self.assertEqual(p.wait(timeout=10), -signal.SIGTERM)
+        self.assertFalse((tmp / "etcd.pid").exists())
 
     def test_port_check(self):
         import socket
