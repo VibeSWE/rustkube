@@ -682,7 +682,10 @@ fn binder_prefilter_filter_assume_revert() {
     assert_eq!(vols.static_bindings.len(), 1);
 
     let owner = AssumeOwner::new("uid-p", 1);
-    let plan = b.assume_pod_volumes(on_a, &vols, &owner).unwrap().unwrap();
+    let plan = b
+        .assume_pod_volumes(&pod(&["c"]), on_a, &vols, &owner)
+        .unwrap()
+        .unwrap();
     assert!(b.pv_is_assumed("va"));
     assert_eq!(b.pv_owner("va"), Some(&owner));
     // Another claim can no longer take the assumed volume.
@@ -736,7 +739,10 @@ fn shared_claim_unreserve_never_discards_another_cycles_reservation() {
         .unwrap()
         .unwrap();
     let (_, vols) = b.find_pod_volumes(&claims, n);
-    let plan1 = b.assume_pod_volumes(n, &vols, &p1).unwrap().unwrap();
+    let plan1 = b
+        .assume_pod_volumes(&named_pod("p1", "uid-p1", &["c"]), n, &vols, &p1)
+        .unwrap()
+        .unwrap();
     assert!(plan1.static_bindings[0].owned);
 
     // Pod 2 shares the claim: it matches the PV reserved for the claim, but
@@ -747,7 +753,10 @@ fn shared_claim_unreserve_never_discards_another_cycles_reservation() {
         .unwrap();
     let (r, vols2) = b.find_pod_volumes(&claims2, n);
     assert!(r.is_empty(), "{r:?}");
-    let plan2 = b.assume_pod_volumes(n, &vols2, &p2).unwrap().unwrap();
+    let plan2 = b
+        .assume_pod_volumes(&named_pod("p2", "uid-p2", &["c"]), n, &vols2, &p2)
+        .unwrap()
+        .unwrap();
     assert_eq!(plan2.static_bindings.len(), 1);
     assert!(
         !plan2.static_bindings[0].owned,
@@ -765,7 +774,9 @@ fn shared_claim_unreserve_never_discards_another_cycles_reservation() {
         }],
         dynamic_provisions: Vec::new(),
     };
-    let err = b.assume_pod_volumes(n, &conflicting, &p2).unwrap_err();
+    let err = b
+        .assume_pod_volumes(&named_pod("p2", "uid-p2", &["other"]), n, &conflicting, &p2)
+        .unwrap_err();
     assert!(err.contains("already assumed"), "{err}");
     assert_eq!(b.pv_owner("va"), Some(&p1));
     assert!(b.revert(&plan1));
@@ -793,7 +804,7 @@ fn duplicate_claim_references_are_deduplicated() {
     assert!(r.is_empty(), "{r:?}");
     assert_eq!(vols.static_bindings.len(), 1);
     let plan = b
-        .assume_pod_volumes(n, &vols, &AssumeOwner::new("uid-p", 1))
+        .assume_pod_volumes(&p, n, &vols, &AssumeOwner::new("uid-p", 1))
         .unwrap()
         .unwrap();
     assert_eq!(plan.static_bindings.len(), 1);
@@ -929,7 +940,7 @@ fn csi_limits_count_attachments_reservations_and_static_pv_driver() {
     let first = named_pod("first", "uid-first", &["c1"]);
     let claims = b2.pod_claims(&first).unwrap().unwrap();
     let (_, vols1) = b2.find_pod_volumes(&claims, n);
-    b2.assume_pod_volumes(n, &vols1, &AssumeOwner::new("uid-first", 1))
+    b2.assume_pod_volumes(&first, n, &vols1, &AssumeOwner::new("uid-first", 1))
         .unwrap();
     b2.reserve_pod_node(&first, "n1", &vols1);
     let second = named_pod("second", "uid-second", &["c2"]);
@@ -945,4 +956,89 @@ fn csi_limits_count_attachments_reservations_and_static_pv_driver() {
     assert!(!b2.volume_limits_ok(&second, n, &vols2));
     b2.remove_pod("uid-first");
     assert!(b2.volume_limits_ok(&second, n, &vols2));
+}
+
+/// R3 P1-6 / P1-7: Reserve returns a plan for EVERY pod that references a
+/// claim -- also when all its claims are already `Bound` (nothing to write)
+/// -- carrying those claims in `bound_claims`, so PreBind always
+/// re-verifies them before `pods/binding`. Only a pod without any claim
+/// gets `None`.
+#[test]
+fn reserve_plans_all_bound_pods_and_skips_only_claimless_ones() {
+    let mut b = wffc_binder();
+    let c = pvc("c", "1Gi", "wffc");
+    let mut v = pv("v", "1Gi", "wffc", &["ReadWriteOnce"]);
+    v.metadata.uid = "uid-pv-v".to_owned();
+    let (v, bound) = fully_bound(&v, &c);
+    b.upsert_pv(Arc::new(v));
+    b.upsert_pvc(Arc::new(bound.clone()));
+    let l = labels(&[(ZONE, "a")]);
+    let n = NodeView {
+        name: "n1",
+        labels: &l,
+    };
+    let p = named_pod("p", "uid-p", &["c"]);
+    let claims = b.pod_claims(&p).unwrap().unwrap();
+    assert_eq!(claims.bound.len(), 1);
+    let (r, vols) = b.find_pod_volumes(&claims, n);
+    assert!(r.is_empty() && vols.is_empty(), "{r:?}");
+    let owner = AssumeOwner::new("uid-p", 1);
+    let plan = b
+        .assume_pod_volumes(&p, n, &vols, &owner)
+        .unwrap()
+        .expect("an all-bound pod still gets a plan");
+    assert!(plan.static_bindings.is_empty() && plan.provisions.is_empty());
+    assert_eq!(plan.bound_claims.len(), 1);
+    let bc = &plan.bound_claims[0];
+    assert_eq!(
+        (bc.name.as_str(), bc.pv_name.as_str(), bc.pv_uid.as_str()),
+        ("c", "v", "uid-pv-v")
+    );
+    assert_eq!(bc.pvc_uid, bound.metadata.uid);
+    let none = named_pod("bare", "uid-bare", &[]);
+    assert!(
+        b.assume_pod_volumes(&none, n, &PodVolumes::default(), &owner)
+            .unwrap()
+            .is_none(),
+        "no claims -> no plan"
+    );
+}
+
+/// R3 P1-10: an unresolved attachment named `N` (its PV is unknown) and a
+/// real volume whose opaque CSI handle is literally `"va:N"` are two
+/// distinct slots: 1 + 1 = 2 > driver limit 1.
+#[test]
+fn unresolved_attachment_slot_never_collides_with_a_literal_handle() {
+    let mut b = wffc_binder();
+    b.set_csi_node("n1", Some(Arc::new(csi_node("n1", "csi.example.com", 1))));
+    let name = "csi-unresolved";
+    let va = attachment(name, "missing-pv", "n1");
+    b.set_attachment(name, Some(&va));
+    let c = pvc("c", "1Gi", "wffc");
+    let mut v = pv("v", "1Gi", "wffc", &["ReadWriteOnce"]);
+    format!("va:{name}").clone_into(
+        &mut v
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_deref_mut()
+            .unwrap()
+            .volume_handle,
+    );
+    let (v, bound) = fully_bound(&v, &c);
+    b.upsert_pv(Arc::new(v));
+    b.upsert_pvc(Arc::new(bound));
+    let l = labels(&[(ZONE, "a")]);
+    let n = NodeView {
+        name: "n1",
+        labels: &l,
+    };
+    let p = named_pod("p", "uid-p", &["c"]);
+    assert!(
+        !b.volume_limits_ok(&p, n, &PodVolumes::default()),
+        "unresolved attachment + literal \"va:N\" handle = 2 > 1"
+    );
+    // Without the unresolved attachment the volume fits.
+    b.set_attachment(name, None);
+    assert!(b.volume_limits_ok(&p, n, &PodVolumes::default()));
 }

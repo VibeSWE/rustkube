@@ -30,7 +30,16 @@
 //!   lists it in `volumesInUse` / `volumesAttached`. A worker's handle
 //!   reservation is pinned while its `VolumeAttachment` create is in
 //!   flight: another node's worker never steals it on a `404` until the
-//!   owner's create returned.
+//!   owner's create returned. Every reservation AND every create attempt
+//!   of the owner carries a fresh `attempt_gen`; a takeover on a `404`
+//!   only succeeds when the reservation is still exactly the
+//!   `(node, attachment, attempt_gen)` observed before the `GET` was
+//!   issued (a stale `404` racing an owner's retry never steals it). A
+//!   create that failed ambiguously (transport / timeout / `5xx` / decode
+//!   error, or cancellation) KEEPS the reservation (idle): it may have
+//!   committed, so another node only takes over after a live `404`. Only
+//!   a definitive non-commit rejection (`400` / `403` / `404` / `405` /
+//!   `422`) releases it.
 //! * **Detach**: an attachment no pod needs any more is detached only once
 //!   the kubelet stopped reporting the volume in `Node.status.volumesInUse`
 //!   (confirmed by a live quorum read of the node, never a stale cache),
@@ -40,15 +49,24 @@
 //!   the volume from `Node.status.volumesAttached` (a
 //!   `resourceVersion`-preconditioned status write that must succeed), (2)
 //!   re-reads the node and aborts if the kubelet started using the volume
-//!   meanwhile, (3) deletes the exact attachment (`preconditions.uid`).
+//!   meanwhile, (3) records the exact `(name, uid)` as deleting, THEN
+//!   deletes the exact attachment (`preconditions.uid`). The record is
+//!   kept on success, `404` and any ambiguous error (the DELETE may have
+//!   committed); only a definitive non-delete (`403`, `409` precondition
+//!   mismatch, `422`, ...) rolls it back.
 //! * **Report**: `Node.status.volumesAttached` lists the attachments whose
 //!   `status.attached` is true and that are neither deleting (observed
 //!   `deletionTimestamp`, OR an exact `(name, uid)` this process issued the
 //!   DELETE for — remembered until the informer shows it gone or replaced,
 //!   so a lagging cache never re-advertises it when a new pod wants the
 //!   volume again) nor being detached (`kubernetes.io/csi/<driver>^<handle>`).
+//!   A deleting record is owned by its attachment's node and only pruned by
+//!   that node's (serialized) sync, and the report is computed from a FRESH
+//!   attachment snapshot taken after every attach / detach call of the
+//!   sync: an older snapshot can never re-advertise a deleted attachment.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -139,29 +157,79 @@ struct Reservation {
     /// The owner's `VolumeAttachment` create is in flight (not known to be
     /// committed or failed): the reservation must not be stolen.
     in_flight: bool,
+    /// Monotonic generation, bumped on every new reservation AND every
+    /// create attempt of the owner: a takeover is only valid against the
+    /// exact generation observed before its `404` `GET` was issued.
+    attempt_gen: u64,
 }
 
 type Reservations = Mutex<BTreeMap<VolumeId, Reservation>>;
 
 /// Clears its reservation's `in_flight` flag on drop (create returned, or
-/// the attaching future was cancelled mid-create).
+/// the attaching future was cancelled mid-create). The reservation itself
+/// is KEPT (idle): only a definitive non-commit rejection releases it.
 struct InFlight<'a> {
     claims: &'a Reservations,
     id: VolumeId,
     node: String,
     attachment: String,
+    attempt_gen: u64,
 }
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(r) = claims.get_mut(&self.id) {
-            if r.node == self.node && r.attachment == self.attachment {
+            if r.node == self.node
+                && r.attachment == self.attachment
+                && r.attempt_gen == self.attempt_gen
+            {
                 r.in_flight = false;
             }
         }
     }
 }
+
+/// Outcome of [`AttachDetachController::attached_elsewhere`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Placement {
+    /// Attached / attaching / detaching / in use elsewhere: wait.
+    Blocked,
+    /// Reserved for this node with its create in flight at this
+    /// generation.
+    Reserved(u64),
+}
+
+/// `true` only when a create error proves nothing was committed (the
+/// server rejected the request before persisting it). Transport errors,
+/// timeouts, `5xx`, decode errors of a committed response and unknown
+/// errors are ambiguous: the attachment may exist.
+fn create_definitely_not_committed(e: &ControllerError) -> bool {
+    e.client_error().is_some_and(|c| {
+        c.is_bad_request()
+            || c.is_forbidden()
+            || c.is_not_found()
+            || c.is_method_not_allowed()
+            || c.is_invalid()
+    })
+}
+
+/// `true` only when a DELETE error proves the attachment was NOT deleted
+/// (and is not being deleted) by this request: `400`, `403`, `405`, `409`
+/// (UID precondition mismatch: another incarnation), `422`. Success, `404`
+/// (already gone) and ambiguous errors keep the deleting record.
+fn delete_definitely_not_applied(e: &ControllerError) -> bool {
+    e.client_error().is_some_and(|c| {
+        c.is_bad_request()
+            || c.is_forbidden()
+            || c.is_method_not_allowed()
+            || c.is_conflict()
+            || c.is_invalid()
+    })
+}
+
+/// `(attachment name, uid)` of an issued DELETE.
+type DeletingKey = (String, String);
 
 /// Result of [`AttachDetachController::detach_stale`].
 #[derive(Debug, Default)]
@@ -214,10 +282,13 @@ pub struct AttachDetachController<C, S> {
     /// attachment reaches the informer cache, so two node workers never
     /// attach it twice.
     claims: Reservations,
-    /// `(name, uid)` of the attachments this process issued a DELETE for,
-    /// until the informer shows them gone or replaced: never re-reported
-    /// in `volumesAttached` (the cache may still show them live).
-    deleting: Mutex<BTreeSet<(String, String)>>,
+    /// Source of [`Reservation::attempt_gen`] (monotonic, never reused).
+    attempt_seq: AtomicU64,
+    /// `(name, uid)` → owning node of the attachments this process issued
+    /// (or is issuing) a DELETE for, until the owning node's sync sees the
+    /// informer show them gone or replaced: never re-reported in
+    /// `volumesAttached` (the cache may still show them live).
+    deleting: Mutex<BTreeMap<DeletingKey, String>>,
     max_wait: Duration,
 }
 
@@ -338,7 +409,8 @@ where
             detach_wanted: Mutex::new(BTreeMap::new()),
             ids: Mutex::new(BTreeMap::new()),
             claims: Mutex::new(BTreeMap::new()),
-            deleting: Mutex::new(BTreeSet::new()),
+            attempt_seq: AtomicU64::new(0),
+            deleting: Mutex::new(BTreeMap::new()),
             max_wait: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
         }
     }
@@ -560,20 +632,24 @@ where
             .remove(name);
     }
 
+    /// The node's attachments in the informer cache now.
+    fn node_attachments(&self, node_name: &str) -> Vec<Arc<VaObj>> {
+        self.attachments
+            .list_all()
+            .into_iter()
+            .filter(|va| va.spec.node_name == node_name)
+            .collect()
+    }
+
     async fn sync(&self, node_name: &str) -> Result<ReconcileAction, ControllerError> {
-        self.prune_deleting();
+        self.prune_deleting(node_name);
         let node = self.nodes.get_cluster(node_name);
         let desired = if node.is_some() {
             self.desired(node_name)
         } else {
             BTreeMap::new()
         };
-        let actual: Vec<Arc<VaObj>> = self
-            .attachments
-            .list_all()
-            .into_iter()
-            .filter(|va| va.spec.node_name == node_name)
-            .collect();
+        let actual = self.node_attachments(node_name);
         let pass = Box::pin(self.detach_stale(
             node_name,
             node.as_deref().map(|n| &n.0),
@@ -585,29 +661,39 @@ where
         if node.is_some() && Box::pin(self.attach_missing(node_name, &actual, &desired)).await? {
             requeue = merge_requeue(requeue, Some(ATTACH_ELSEWHERE_RETRY));
         }
-        // Report from the freshest node view (the live read when the
-        // detach pass made one).
+        // Report from the freshest views, read only now -- after every
+        // attach / detach call of this sync completed: the live node read
+        // when the detach pass made one (else the node cache), and a FRESH
+        // attachment snapshot filtered by the deleting records, so a
+        // deletion observed (and its record pruned) while this sync awaited
+        // can never be re-advertised from the sync's older snapshot.
         let latest = match pass.live {
             Some(live) => live,
-            None => node.as_deref().map(|n| n.0.clone()),
+            None => self.nodes.get_cluster(node_name).map(|n| n.0.clone()),
         };
+        let fresh = self.node_attachments(node_name);
         if let Some(n) = &latest {
-            Box::pin(self.report_attached(n, &actual, &pass.detached)).await?;
+            Box::pin(self.report_attached(n, &fresh, &pass.detached)).await?;
         }
-        self.prune_ids(node_name, &actual, &desired);
+        self.prune_ids(node_name, &fresh, &desired);
         Ok(requeue.map_or(ReconcileAction::Done, ReconcileAction::RequeueAfter))
     }
 
-    /// Forgets issued DELETEs whose attachment the informer shows gone or
-    /// replaced by another incarnation (a different UID).
-    fn prune_deleting(&self) {
+    /// Forgets `node`'s issued DELETEs whose attachment the informer shows
+    /// gone or replaced by another incarnation (a different UID). Only the
+    /// owning node's sync prunes its records (node syncs are serialized
+    /// per node): another node's sync never drops a record this node may
+    /// still be reporting from an older snapshot.
+    fn prune_deleting(&self, node: &str) {
         self.deleting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(name, uid)| {
-                self.attachments
-                    .get_cluster(name)
-                    .is_some_and(|va| va.metadata.uid == *uid)
+            .retain(|(name, uid), owner| {
+                owner != node
+                    || self
+                        .attachments
+                        .get_cluster(name)
+                        .is_some_and(|va| va.metadata.uid == *uid)
             });
     }
 
@@ -616,7 +702,7 @@ where
         self.deleting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&(va.metadata.name.clone(), va.metadata.uid.clone()))
+            .contains_key(&(va.metadata.name.clone(), va.metadata.uid.clone()))
     }
 
     /// Drops cached identities of `node`'s attachments that no longer
@@ -648,11 +734,20 @@ where
         let mut pass = DetachPass::default();
         for va in actual {
             let name = &va.metadata.name;
+            if va.metadata.deletion_timestamp.is_none() && self.is_deleting(va) {
+                // This exact incarnation's DELETE was issued (it is already
+                // withdrawn) but no `deletionTimestamp` is observed: the
+                // cache lags, or the DELETE failed ambiguously without
+                // applying. Re-issue it (UID-preconditioned, idempotent) so
+                // it can never be stranded, wanted again or not.
+                Box::pin(self.delete_attachment(va)).await?;
+                continue;
+            }
             if desired.contains_key(name) {
                 self.forget_wanted(name);
                 continue;
             }
-            if va.metadata.deletion_timestamp.is_some() || self.is_deleting(va) {
+            if va.metadata.deletion_timestamp.is_some() {
                 continue;
             }
             let mut verdict = self.may_detach(node, va, now);
@@ -733,9 +828,19 @@ where
     }
 
     /// Deletes exactly `va` (UID precondition): a same-name replacement is
-    /// never deleted on the strength of its predecessor's checks.
+    /// never deleted on the strength of its predecessor's checks. The
+    /// `(name, uid)` is recorded as deleting BEFORE the DELETE is issued
+    /// and kept on success, `404` and ambiguous errors (lost response,
+    /// timeout, `5xx`): the attachment may be gone or going while the
+    /// cache still shows it attached, so it is never re-advertised. Only a
+    /// definitive non-delete rejection rolls the record back.
     async fn delete_attachment(&self, va: &VolumeAttachment) -> Result<(), ControllerError> {
         let name = &va.metadata.name;
+        let key: DeletingKey = (name.clone(), va.metadata.uid.clone());
+        self.deleting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), va.spec.node_name.clone());
         let opts = DeleteOptions {
             preconditions: (!va.metadata.uid.is_empty()).then(|| {
                 Box::new(Preconditions {
@@ -751,16 +856,22 @@ where
             .delete_typed::<VaObj>(&self.ctx.request, NamespaceScope::cluster(), name, &opts)
             .await;
         match res {
-            Ok(_) => {
-                // Held by a finalizer (external attacher), the attachment
-                // may stay visible -- without `deletionTimestamp` -- in the
-                // cache for a while: never re-advertise it meanwhile.
+            // Held by a finalizer (external attacher), the attachment may
+            // stay visible -- without `deletionTimestamp` -- in the cache
+            // for a while (and a `404` means it is already gone while the
+            // cache may lag): the record stays, never re-advertise it.
+            Ok(_) => {}
+            Err(e) if is_not_found(&e) => {}
+            Err(e) if delete_definitely_not_applied(&e) => {
                 self.deleting
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert((name.clone(), va.metadata.uid.clone()));
+                    .remove(&key);
+                if !is_conflict(&e) {
+                    return Err(e);
+                }
             }
-            Err(e) if is_not_found(&e) || is_conflict(&e) => {}
+            // Ambiguous: the DELETE may have committed -- keep the record.
             Err(e) => return Err(e),
         }
         self.forget_wanted(name);
@@ -771,36 +882,42 @@ where
             .remove(name)
             .map(|(_, id)| id);
         if let Some(id) = id {
-            self.release_claim(&id, &va.spec.node_name, name);
+            self.release_claim(&id, &va.spec.node_name, name, None);
         }
         Ok(())
     }
 
-    fn release_claim(&self, id: &VolumeId, node: &str, name: &str) {
+    /// Releases `node`'s reservation of `id` for attachment `name`; with
+    /// `attempt_gen`, only that exact create attempt's reservation.
+    fn release_claim(&self, id: &VolumeId, node: &str, name: &str, attempt_gen: Option<u64>) {
         let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
-        if claims
-            .get(id)
-            .is_some_and(|r| r.node == node && r.attachment == name)
-        {
+        if claims.get(id).is_some_and(|r| {
+            r.node == node && r.attachment == name && attempt_gen.is_none_or(|g| r.attempt_gen == g)
+        }) {
             claims.remove(id);
         }
     }
 
-    /// Reserves `id` for `node` with its create in flight.
+    /// Reserves `id` for `node` with its create in flight, under a fresh
+    /// generation (returned).
     fn reserve(
+        &self,
         claims: &mut BTreeMap<VolumeId, Reservation>,
         id: &VolumeId,
         node: &str,
         name: &str,
-    ) {
+    ) -> u64 {
+        let attempt_gen = self.attempt_seq.fetch_add(1, Ordering::Relaxed) + 1;
         claims.insert(
             id.clone(),
             Reservation {
                 node: node.to_owned(),
                 attachment: name.to_owned(),
                 in_flight: true,
+                attempt_gen,
             },
         );
+        attempt_gen
     }
 
     /// `allocatable.count` of `driver` on `node` (`None`: unlimited).
@@ -819,16 +936,20 @@ where
     /// Whether single-node volume `d` is attached, attaching, detaching or
     /// still in use on a node other than `node` (cache, node reports and
     /// this process's in-flight attaches). Otherwise reserves it for `node`
-    /// with the create **in flight**: the caller must hold an [`InFlight`]
+    /// with the create **in flight** (a fresh generation, also on a retry
+    /// of `node`'s own reservation): the caller must hold an [`InFlight`]
     /// guard over its create. Another node's reservation is only taken
-    /// over when its owner's create is NOT in flight and the server says
-    /// the owner's attachment does not exist (`404`).
+    /// over when its owner's create is NOT in flight, the server says the
+    /// owner's attachment does not exist (`404`), AND the reservation is
+    /// still exactly the `(node, attachment, attempt_gen)` captured before
+    /// the `GET` was issued (an owner retry meanwhile -- which may have
+    /// committed -- bumps the generation and voids the stale `404`).
     async fn attached_elsewhere(
         &self,
         node: &str,
         name: &str,
         d: &Desired,
-    ) -> Result<bool, ControllerError> {
+    ) -> Result<Placement, ControllerError> {
         let unique = d.id.unique();
         let elsewhere = self.attachments.list_all().into_iter().any(|va| {
             va.spec.node_name != node
@@ -844,22 +965,22 @@ where
                 .iter()
                 .any(|n| n.metadata.name != node && node_lists(n, &unique))
         {
-            return Ok(true);
+            return Ok(Placement::Blocked);
         }
         let held = {
             let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
             match claims.get(&d.id) {
                 // The owner's create may commit any moment: never race it.
-                Some(r) if r.node != node && r.in_flight => return Ok(true),
-                Some(r) if r.node != node => Some((r.node.clone(), r.attachment.clone())),
-                _ => {
-                    Self::reserve(&mut claims, &d.id, node, name);
-                    None
+                Some(r) if r.node != node && r.in_flight => return Ok(Placement::Blocked),
+                Some(r) if r.node != node => {
+                    Err((r.node.clone(), r.attachment.clone(), r.attempt_gen))
                 }
+                _ => Ok(self.reserve(&mut claims, &d.id, node, name)),
             }
         };
-        let Some((other, other_va)) = held else {
-            return Ok(false);
+        let (other, other_va, seen_gen) = match held {
+            Ok(attempt_gen) => return Ok(Placement::Reserved(attempt_gen)),
+            Err(h) => h,
         };
         // Another worker attached it, but the attachment is not cached:
         // ask the server whether it still exists.
@@ -874,20 +995,28 @@ where
             )
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(Placement::Blocked),
             Err(e) if e.is_not_found() => {
                 let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
                 // Only an idle (not in-flight) reservation that is still
-                // the one the `404` was about may be taken over.
-                let stale = match claims.get(&d.id) {
-                    None => true,
-                    Some(r) => r.node == other && r.attachment == other_va && !r.in_flight,
-                };
+                // EXACTLY the attempt the `404` was about may be taken
+                // over; a vanished or re-generated one is re-evaluated on
+                // the next pass (from the cache first).
+                let stale = claims.get(&d.id).is_some_and(|r| {
+                    r.node == other
+                        && r.attachment == other_va
+                        && r.attempt_gen == seen_gen
+                        && !r.in_flight
+                });
                 if stale {
-                    Self::reserve(&mut claims, &d.id, node, name);
-                    Ok(false)
+                    Ok(Placement::Reserved(self.reserve(
+                        &mut claims,
+                        &d.id,
+                        node,
+                        name,
+                    )))
                 } else {
-                    Ok(true)
+                    Ok(Placement::Blocked)
                 }
             }
             Err(e) => Err(client_err(e)),
@@ -919,17 +1048,27 @@ where
                 // CSINode limit reached: an attachment deletion re-syncs.
                 continue;
             }
-            if d.single_node && Box::pin(self.attached_elsewhere(node, name, d)).await? {
-                blocked = true;
-                continue;
-            }
+            let attempt_gen = if d.single_node {
+                match Box::pin(self.attached_elsewhere(node, name, d)).await? {
+                    Placement::Blocked => {
+                        blocked = true;
+                        continue;
+                    }
+                    Placement::Reserved(g) => Some(g),
+                }
+            } else {
+                None
+            };
             // Pins the reservation while the create is in flight; dropped
-            // (even on cancellation) once the create returned.
-            let _in_flight = d.single_node.then(|| InFlight {
+            // (even on cancellation) once the create returned, leaving the
+            // reservation idle -- never removed -- unless the create was
+            // definitively rejected.
+            let _in_flight = attempt_gen.map(|attempt_gen| InFlight {
                 claims: &self.claims,
                 id: d.id.clone(),
                 node: node.to_owned(),
                 attachment: name.clone(),
+                attempt_gen,
             });
             self.ids
                 .lock()
@@ -959,7 +1098,13 @@ where
                 Ok(_) => {}
                 Err(e) if is_already_exists(&e) => {}
                 Err(e) => {
-                    self.release_claim(&d.id, node, name);
+                    // An ambiguous failure (lost response, decode error,
+                    // timeout, `5xx`) may have committed: keep the idle
+                    // reservation so another node must see a live `404`
+                    // of THIS attempt before taking over.
+                    if let Some(g) = attempt_gen.filter(|_| create_definitely_not_committed(&e)) {
+                        self.release_claim(&d.id, node, name, Some(g));
+                    }
                     return Err(e);
                 }
             }

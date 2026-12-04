@@ -51,7 +51,8 @@ pub use attach::{attach_required, csi_unique_volume_name, volume_attachment_name
 pub use binder::{
     BindPlan, BindingCheck, BoundClaim, ConflictReasons, NodeView, PlannedBinding,
     PlannedProvision, PodClaims, PodVolumes, PreFilterError, ProvisionLatch, StaticBinding,
-    VolumeBinder, check_bound_claim, check_provisioned_claim, check_static_binding, pvc_key,
+    VolumeBinder, VolumeLimitKey, check_bound_claim, check_provisioned_claim, check_static_binding,
+    pvc_key,
 };
 pub use claims::{
     PodClaimName, access_modes_satisfied, annotation, attributes_class_matches,

@@ -1235,15 +1235,11 @@ impl<K: Clock> SchedulerCore<K> {
             name: node,
             labels: &labels,
         };
-        let plan = v
-            .binder_mut()
-            .assume_pod_volumes(view, &vols, owner)?
-            .map(|mut p| {
-                // PreBind re-verifies the claims already bound now against
-                // live state and the node's current labels.
-                p.bound_claims = v.binder().bound_claims_of(pod);
-                p
-            });
+        // A pod with ANY claim gets a plan -- even when every claim is
+        // already `Bound` (nothing to write): PreBind then re-verifies the
+        // bound claims against live state and the node's current labels
+        // before `pods/binding`, never skipping straight to the bind.
+        let plan = v.binder_mut().assume_pod_volumes(pod, view, &vols, owner)?;
         v.binder_mut().reserve_pod_node(pod, node, &vols);
         Ok(plan.map(Arc::new))
     }

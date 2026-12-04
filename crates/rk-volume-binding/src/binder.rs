@@ -301,6 +301,23 @@ impl PodRefs {
     }
 }
 
+/// Identity of one CSI volume slot on a node for `NodeVolumeLimits`
+/// accounting, scoped by driver: a real (opaque) CSI `volumeHandle`, or an
+/// attachment whose handle could not be resolved. The variants never
+/// compare equal, so an unresolved attachment named `N` can never collide
+/// with -- and be deduplicated against -- a real volume whose handle is
+/// literally any string (e.g. `"va:N"`).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum VolumeLimitKey {
+    /// A CSI `volumeHandle` (PV, planned / provisioned volume, inline).
+    Handle(String),
+    /// A live `VolumeAttachment` (by name) whose volume handle is unknown.
+    UnresolvedAttachment(String),
+}
+
+/// `(driver, key)` of one CSI volume slot.
+type LimitSlot = (String, VolumeLimitKey);
+
 /// A live `VolumeAttachment` (CSI limit accounting).
 #[derive(Clone, Debug)]
 struct VaRef {
@@ -785,13 +802,17 @@ impl VolumeBinder {
         self.provisioner_volume(&refs.namespace, pvc)
     }
 
-    fn pod_csi_volumes(&self, refs: &PodRefs, out: &mut BTreeSet<(String, String)>) {
+    fn pod_csi_volumes(&self, refs: &PodRefs, out: &mut BTreeSet<LimitSlot>) {
         for c in &refs.claims {
-            if let Some(v) = self.csi_volume_of(refs, c) {
-                out.insert(v);
+            if let Some((driver, handle)) = self.csi_volume_of(refs, c) {
+                out.insert((driver, VolumeLimitKey::Handle(handle)));
             }
         }
-        out.extend(refs.inline.iter().cloned());
+        out.extend(
+            refs.inline
+                .iter()
+                .map(|(d, h)| (d.clone(), VolumeLimitKey::Handle(h.clone()))),
+        );
     }
 
     /// `(driver, handle)` occupied by an attachment: always charged to its
@@ -799,10 +820,11 @@ impl VolumeBinder {
     /// the dedup key when its driver is the attacher AND
     /// `(handle, attacher, node)` hashes to the attachment's name;
     /// otherwise (e.g. the PV was recreated with another driver or handle)
-    /// the attachment keeps a unique `va:<name>` key, so it can never be
-    /// erased from, or collapsed into another volume of, its driver's
+    /// the attachment keeps its own [`VolumeLimitKey::UnresolvedAttachment`]
+    /// key, so it can never be erased from, or collapsed into another
+    /// volume of (whatever that volume's handle string), its driver's
     /// occupied slots.
-    fn attachment_volume(&self, name: &str, va: &VaRef) -> (String, String) {
+    fn attachment_volume(&self, name: &str, va: &VaRef) -> LimitSlot {
         let driver = &va.driver;
         let handle = va.inline_handle.clone().or_else(|| {
             let pv = self.pvs.get(va.pv.as_deref()?)?;
@@ -810,8 +832,13 @@ impl VolumeBinder {
             (csi.driver == *driver).then(|| csi.volume_handle.clone())
         });
         match handle {
-            Some(h) if volume_attachment_name(&h, driver, &va.node) == name => (driver.clone(), h),
-            _ => (driver.clone(), format!("va:{name}")),
+            Some(h) if volume_attachment_name(&h, driver, &va.node) == name => {
+                (driver.clone(), VolumeLimitKey::Handle(h))
+            }
+            _ => (
+                driver.clone(),
+                VolumeLimitKey::UnresolvedAttachment(name.to_owned()),
+            ),
         }
     }
 
@@ -819,7 +846,7 @@ impl VolumeBinder {
     /// live `VolumeAttachment`s, assigned pods' volumes and active scheduler
     /// reservations (assumed pods with their planned volumes), except the
     /// pod `skip_uid`.
-    fn node_volumes(&self, node: &str, skip_uid: &str) -> BTreeSet<(String, String)> {
+    fn node_volumes(&self, node: &str, skip_uid: &str) -> BTreeSet<LimitSlot> {
         let mut out = BTreeSet::new();
         for (name, va) in &self.attachments {
             if va.node == node {
@@ -898,7 +925,14 @@ impl VolumeBinder {
     /// static binding's `claimRef` and every provisioned claim's
     /// `selected-node`. An entry that already carries the wanted state
     /// (e.g. reserved by another pod sharing the claim) is planned but not
-    /// owned. Returns `None` when every claim is already bound.
+    /// owned. The plan also records every claim of `pod` already fully
+    /// `Bound` now ([`BindPlan::bound_claims`]).
+    ///
+    /// Returns `None` **only** when `pod` references no claim at all: a pod
+    /// whose claims are ALL already bound (nothing to write) still gets a
+    /// plan, so PreBind always re-verifies its bound claims
+    /// ([`check_bound_claim`]: still `Bound`, not `Lost`, node affinity
+    /// against the node's **current** labels) before `pods/binding`.
     ///
     /// # Errors
     ///
@@ -906,11 +940,12 @@ impl VolumeBinder {
     /// out-of-sync version (everything assumed so far is reverted).
     pub fn assume_pod_volumes(
         &mut self,
+        pod: &Pod,
         node: NodeView<'_>,
         vols: &PodVolumes,
         owner: &AssumeOwner,
     ) -> Result<Option<BindPlan>, String> {
-        if vols.is_empty() {
+        if pod_claim_names(pod).is_empty() {
             return Ok(None);
         }
         let mut plan = BindPlan {
@@ -918,7 +953,7 @@ impl VolumeBinder {
             owner: owner.clone(),
             static_bindings: Vec::with_capacity(vols.static_bindings.len()),
             provisions: Vec::with_capacity(vols.dynamic_provisions.len()),
-            bound_claims: Vec::new(),
+            bound_claims: self.bound_claims_of(pod),
         };
         for b in &vols.static_bindings {
             let (pv, dirty) = bind_volume_to_claim(&b.pv, &b.pvc);

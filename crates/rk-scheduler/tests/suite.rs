@@ -4530,4 +4530,120 @@ mod volume_binding {
             );
         }
     }
+
+    /// R3 P1-6 / P1-7: a pod whose ONLY claim is already `Bound` (nothing
+    /// to bind or provision) still gets a Reserve plan carrying the bound
+    /// claim, so PreBind always re-verifies it before `pods/binding`: the
+    /// node relabeled out of the PV's zone, or the claim gone `Lost`,
+    /// between Reserve and Bind fails the PreBind and `pods/binding` is
+    /// NEVER issued; when everything stays valid the pod binds.
+    #[tokio::test(start_paused = true)]
+    async fn all_bound_pod_is_reverified_in_prebind_before_binding() {
+        for case in ["control", "relabel", "lost"] {
+            let mut c = vcore();
+            add_node(&mut c, label_node(node("n1", "4", "8Gi"), ZONE, "a"));
+            add_class(
+                &mut c,
+                class(
+                    "wffc",
+                    "WaitForFirstConsumer",
+                    "kubernetes.io/no-provisioner",
+                ),
+            );
+            let mut v = pv("pv-a", "1Gi", "wffc", "a");
+            let claim = bound(pvc("c", "1Gi", "wffc"), &mut v);
+            add_pv(&mut c, v.clone());
+            add_pvc(&mut c, claim.clone());
+            add_pod(&mut c, with_claims(pod("ns", "p", "100m", "64Mi"), &["c"]));
+            let req = expect_bind(&mut c);
+            assert_eq!(req.node, "n1", "{case}");
+            let plan = req
+                .volumes
+                .clone()
+                .unwrap_or_else(|| panic!("{case}: an all-bound pod must still get a plan"));
+            assert!(plan.static_bindings.is_empty() && plan.provisions.is_empty());
+            assert_eq!(
+                plan.bound_claims,
+                vec![BoundClaim {
+                    namespace: "ns".to_owned(),
+                    name: "c".to_owned(),
+                    pvc_uid: "uid-pvc-c".to_owned(),
+                    pv_name: "pv-a".to_owned(),
+                    pv_uid: "uid-pv-pv-a".to_owned(),
+                }],
+                "{case}"
+            );
+            // Between Reserve and PreBind the live state changes.
+            let router = Router::default();
+            seed_pv(&router, &v);
+            match case {
+                "relabel" => {
+                    seed_pvc(&router, &claim);
+                    seed_node(&router, "b");
+                }
+                "lost" => {
+                    let mut lost = claim.clone();
+                    "Lost".clone_into(&mut lost.status.phase);
+                    lost.metadata.resource_version = next_rv();
+                    seed_pvc(&router, &lost);
+                    seed_node(&router, "a");
+                }
+                _ => {
+                    seed_pvc(&router, &claim);
+                    seed_node(&router, "a");
+                }
+            }
+            let ctx = RequestContext::new(Identity::anonymous());
+            let res = prebind_and_bind(&router, &ctx, &req, Some(prebind_opts())).await;
+            let binds = router.pods.recorded_calls();
+            match case {
+                "control" => {
+                    assert!(res.is_ok(), "{case}: {res:?}");
+                    assert!(!binds.is_empty(), "{case}: pods/binding issued");
+                }
+                "relabel" => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("node affinity"), "{case}: {err}");
+                    assert!(binds.is_empty(), "{case}: no pods/binding {binds:?}");
+                }
+                _ => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("is Lost"), "{case}: {err}");
+                    assert!(binds.is_empty(), "{case}: no pods/binding {binds:?}");
+                }
+            }
+        }
+    }
+
+    /// R3 P1-10: an attachment whose volume cannot be resolved (its PV is
+    /// gone) keeps its own `UnresolvedAttachment` slot key, which never
+    /// collides with a REAL CSI volume whose opaque handle is literally
+    /// `"va:<attachment name>"`: with a driver limit of 1, the unresolved
+    /// attachment (1) plus that volume (1) is 2 > 1, so Filter rejects.
+    #[test]
+    fn unresolved_attachment_never_collides_with_a_literal_handle() {
+        let mut c = vcore();
+        zoned(&mut c);
+        one_slot(&mut c, "b1");
+        let n = "csi-unresolved-n";
+        c.on_volume_event(&VolumeEvent::Attachment(added(VolumeAttachmentObject(
+            attachment(n, "gone", "b1"),
+        ))));
+        let mut v = pv("literal", "1Gi", "wffc", "b");
+        format!("va:{n}").clone_into(
+            &mut v
+                .spec
+                .persistent_volume_source
+                .csi
+                .as_deref_mut()
+                .unwrap()
+                .volume_handle,
+        );
+        let claim = bound(pvc("c1", "1Gi", "wffc"), &mut v);
+        add_pv(&mut c, v);
+        add_pvc(&mut c, claim);
+        add_pod(&mut c, with_claims(pod("ns", "p", "100m", "64Mi"), &["c1"]));
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
+    }
 }
