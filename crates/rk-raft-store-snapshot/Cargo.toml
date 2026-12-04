@@ -1,0 +1,32 @@
+[package]
+name = "rk-raft-store-snapshot"
+description = "Tier 1 store tooling (tool-rk-snapshot-restore): portable, versioned RKSNAP snapshot archive (per-record CRC32C frames + whole-file SHA-256), cold / checkpoint-only / live save from rk-raft-store, and staged, atomic 1- or N-voter restore with a fresh cluster identity."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Zero async runtime, std-only file I/O, zero `unsafe`.
+# rk-raft-store: canonical RKCK checkpoint codec + RaftStore (cold / live save).
+# rk-wal: CRC32C kernel, segment-name parser and the WAL config types.
+# rk-mvcc-cacher: the immutable `Snapshot` a live save streams from.
+# ring: SHA-256 (the workspace's single crypto stack, shared with rk-crypto-kms / rk-authn).
+# rustix: safe `renameat2(RENAME_EXCHANGE)`, `flock(LOCK_EX | LOCK_NB)` and `O_NOFOLLOW`
+#   opens (the same fd-only syscall layer rk-wal uses; zero `unsafe` here).
+[dependencies]
+bytes.workspace = true
+ring = "0.17"
+rk-mvcc-cacher.workspace = true
+rk-raft-store.workspace = true
+rk-store-api.workspace = true
+rk-wal.workspace = true
+rustix.workspace = true
+
+# Tests only: Secrets encrypted at rest through `EncryptedKvStore<RaftStore>`.
+[dev-dependencies]
+proptest.workspace = true
+rk-crypto-kms.workspace = true
+
+[lints]
+workspace = true

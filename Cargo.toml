@@ -29,6 +29,9 @@
 #     crates/rk-wal         NOCOW recycled segment ring, CRC32C epoch frames, group commit, seal-on-open recovery
 #   Tier 1 (durable store, zero async runtime, dedicated writer/checkpoint OS threads):
 #     crates/rk-raft-store  single-voter (term, index) CRC log over rk-wal -> rk-mvcc-cacher, CRC32C checkpoints
+#   Tier 1 (store tooling, zero async runtime, std-only I/O):
+#     crates/rk-raft-store-snapshot portable RKSNAP archive (CRC32C frames + SHA-256 trailer),
+#                           cold / checkpoint-only / live save, staged 1- or N-voter restore
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
@@ -46,6 +49,7 @@
 #                           (CRI P/F, rotation-safe follow), /exec + /attach (WS v1-v5, SPDY/3.1),
 #                           /portForward (pod netns via SCM_RIGHTS), /metrics/resource (cgroup v2)
 #   Tier 3 (binaries & tooling):
+#     crates/rustkube       multicall CLI: `rustkube ctl snapshot save|restore|verify|status`
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #   Test tooling (dev-only, never linked into shipped binaries):
 #     crates/rk-dst         deterministic simulation + Kubernetes compatibility property harness
@@ -97,6 +101,7 @@ members = [
     "crates/rk-wire",
     "crates/rk-wal",
     "crates/rk-raft-store",
+    "crates/rk-raft-store-snapshot",
     "crates/rk-ssa",
     "crates/rk-mount",
     "crates/rk-projected",
@@ -122,6 +127,7 @@ members = [
     "crates/rk-runtime-spike",
     "crates/rustkube-anchor",
     "crates/rustkube-rt",
+    "crates/rustkube",
     "crates/rk-etcd-shim",
     "crates/rk-raft-spike",
     "crates/rk-wal-spike",
@@ -176,6 +182,7 @@ default-members = [
     "crates/rk-wire",
     "crates/rk-wal",
     "crates/rk-raft-store",
+    "crates/rk-raft-store-snapshot",
     "crates/rk-ssa",
     "crates/rk-mount",
     "crates/rk-projected",
@@ -203,6 +210,7 @@ default-members = [
     "crates/rk-kubelet",
     "crates/rustkube-kubelet-rt",
     "crates/rk-kubelet-streaming",
+    "crates/rustkube",
 ]
 
 [workspace.package]
@@ -255,6 +263,7 @@ rk-apiserver = { path = "crates/rk-apiserver" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-wal = { path = "crates/rk-wal" }
 rk-raft-store = { path = "crates/rk-raft-store" }
+rk-raft-store-snapshot = { path = "crates/rk-raft-store-snapshot" }
 rk-wire = { path = "crates/rk-wire" }
 rk-ssa = { path = "crates/rk-ssa" }
 rk-dst = { path = "crates/rk-dst" }

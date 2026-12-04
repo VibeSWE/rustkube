@@ -99,6 +99,24 @@ pub struct RaftConfig {
     /// Threaded store: pending [`crate::RaftStore::checkpoint`] requests beyond this are
     /// refused with a retryable `503` (no unbounded waiter growth).
     pub max_checkpoint_waiters: usize,
+    /// **Strict, non-destructive checkpoint recovery** (default `false`). Normally an
+    /// open skips a published checkpoint it cannot read or verify (falling back to an
+    /// older one, or to an empty store) and then prunes it. With this set, an open whose
+    /// **newest** published checkpoint fails to read (`EIO`, `EACCES`, vanished, …),
+    /// exceeds [`Self::max_checkpoint_bytes`] or fails verification — or that finds no
+    /// checkpoint at all — fails with [`ErrorKind::CheckpointIo`] **before** anything
+    /// is touched: no checkpoint is pruned or unlinked, the WAL is not opened, no
+    /// term-start `Noop` is written (Astra 6.2 R4 P1-1). For stores whose state must
+    /// come from a checkpoint (a restored data dir, a cold save of one), where silently
+    /// starting below it would lose the restored keyspace.
+    pub strict_checkpoint_recovery: bool,
+    /// With [`Self::strict_checkpoint_recovery`]: the exact checkpoint index the open
+    /// must load as the **newest** one (`None`: whichever is newest). A caller that
+    /// preflighted checkpoint `N` passes `Some(N)`; if `N` vanished (or a newer one
+    /// appeared) since, the open fails before syncing or pruning any checkpoint, opening
+    /// the WAL or writing a term-start `Noop` — never falling back to an older checkpoint
+    /// that also verifies (Astra 6.2 R5 P1-1).
+    pub required_checkpoint_index: Option<u64>,
 }
 
 impl Default for RaftConfig {
@@ -113,6 +131,8 @@ impl Default for RaftConfig {
             chain_break: ChainBreakPolicy::Refuse,
             max_checkpoint_bytes: DEFAULT_MAX_CHECKPOINT_BYTES,
             max_checkpoint_waiters: 64,
+            strict_checkpoint_recovery: false,
+            required_checkpoint_index: None,
         }
     }
 }
@@ -593,6 +613,42 @@ impl Tentative {
     }
 }
 
+/// [`RaftConfig::strict_checkpoint_recovery`]: the newest published checkpoint must be
+/// the one that loaded (`skipped` is newest first; nothing skipped below the loaded one
+/// matters — it is older). Runs before any checkpoint is pruned or the WAL is opened.
+fn strict_newest_loaded(
+    loaded: &crate::checkpoint::LoadedCheckpoints,
+    required: Option<u64>,
+) -> Result<()> {
+    let loaded_index = loaded.latest.as_ref().map(|c| c.meta.applied_index);
+    if let Some(want) = required.filter(|&want| loaded_index != Some(want)) {
+        return Err(strict_refusal(format!(
+            "newest loadable checkpoint is {loaded_index:?}, but the preflighted checkpoint {want} is required"
+        )));
+    }
+    match (loaded_index, loaded.skipped.first()) {
+        (None, None) => Err(strict_refusal(
+            "no published checkpoint to recover from".to_owned(),
+        )),
+        (None, Some(&newest)) => Err(strict_refusal(format!(
+            "newest published checkpoint {newest} could not be read or verified and no other loaded"
+        ))),
+        (Some(got), Some(&newest)) if newest > got => Err(strict_refusal(format!(
+            "newest published checkpoint {newest} could not be read or verified (would fall back to {got})"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn strict_refusal(why: String) -> Error {
+    io_err(
+        "strict checkpoint recovery: refusing to open before pruning any checkpoint or writing the WAL",
+        std::io::Error::other(why),
+    )
+}
+
 impl<S: BlockStore> RaftCore<S> {
     /// Recovers the store: newest valid checkpoint → `rk-wal` open → replay → new term.
     ///
@@ -610,6 +666,9 @@ impl<S: BlockStore> RaftCore<S> {
         let cfg = cfg.validated()?;
         let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let loaded = load_latest(ckpts, cfg.retain_checkpoints, cfg.max_checkpoint_bytes)?;
+        if cfg.strict_checkpoint_recovery {
+            strict_newest_loaded(&loaded, cfg.required_checkpoint_index)?;
+        }
         // A `.chk` renamed into place right before a crash may be visible without its
         // directory entry being durable: make it durable before it becomes the floor.
         ckpts
@@ -2067,6 +2126,117 @@ mod tests {
             }
             self.inner.remove(index)
         }
+    }
+
+    /// Checkpoint store whose `read` of the `broken` indexes fails with a real `EIO`
+    /// (and which records every `remove`).
+    #[derive(Default)]
+    struct EioCkpts {
+        inner: MemCheckpointStore,
+        broken: Vec<u64>,
+        removed: Vec<u64>,
+    }
+
+    impl CheckpointStore for EioCkpts {
+        fn bind(&mut self, owner: u64) {
+            self.inner.bind(owner);
+        }
+        fn bound_owner(&self) -> u64 {
+            self.inner.bound_owner()
+        }
+        fn list(&mut self) -> std::io::Result<Vec<u64>> {
+            self.inner.list()
+        }
+        fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+            if self.broken.contains(&index) {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            self.inner.read(index, max_len)
+        }
+        fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.publish(index, bytes)
+        }
+        fn remove(&mut self, index: u64) -> std::io::Result<()> {
+            self.removed.push(index);
+            self.inner.remove(index)
+        }
+    }
+
+    /// Astra 6.2 R4 P1-1: with `strict_checkpoint_recovery`, a transient `EIO` on the
+    /// newest checkpoint fails the open **before** any checkpoint is pruned and before
+    /// the WAL gets a term-start `Noop`; the default (lenient) open keeps skipping it.
+    #[test]
+    fn strict_recovery_fails_before_pruning_or_writing_the_wal() {
+        let strict = RaftConfig {
+            strict_checkpoint_recovery: true,
+            ..cfg(2)
+        };
+        let mut wal = mem(16 * 1024, 4);
+        let mut ck = EioCkpts::default();
+        let durable = {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            put(&mut core, &mut ck, "/s/0", b"0");
+            core.checkpoint_sync(&mut ck).unwrap();
+            put(&mut core, &mut ck, "/s/1", b"1");
+            core.wal_durable_index()
+        };
+        let newest = ck.inner.list().unwrap().into_iter().max().unwrap();
+        ck.broken = vec![newest];
+        ck.removed.clear();
+        let e = RaftCore::open(&mut wal, &mut ck, strict).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert!(ck.removed.is_empty(), "nothing pruned: {:?}", ck.removed);
+        assert!(ck.inner.list().unwrap().contains(&newest));
+        // The transient error clears: the strict open loads it and replays exactly the
+        // entries that were durable before — the refused open wrote no `Noop`.
+        ck.broken.clear();
+        let (core, report) = RaftCore::open(&mut wal, &mut ck, strict).unwrap();
+        assert_eq!(report.checkpoint_index, Some(newest));
+        assert_eq!(report.last_replayed_index, durable);
+        assert!(report.skipped_checkpoints.is_empty());
+        drop(core);
+        // Lenient default: the same `EIO` is skipped (older checkpoint + WAL replay).
+        ck.broken = vec![newest];
+        let (_core, lenient) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(lenient.skipped_checkpoints, vec![newest]);
+        // No checkpoint at all: a strict open refuses before creating anything.
+        let mut fresh = mem(16 * 1024, 4);
+        let mut none = MemCheckpointStore::default();
+        let e = RaftCore::open(&mut fresh, &mut none, strict).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert_eq!(fresh.writes(), 0, "WAL untouched");
+    }
+
+    /// Astra 6.2 R5 P1-1: the preflighted checkpoint vanished while an older valid one
+    /// remains — `required_checkpoint_index` refuses before the WAL is written or the
+    /// older checkpoint is touched (never a silent fall back to it).
+    #[test]
+    fn required_checkpoint_index_refuses_an_older_fallback() {
+        let mut wal = mem(16 * 1024, 4);
+        let mut ck = EioCkpts::default();
+        {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            put(&mut core, &mut ck, "/r/0", b"0");
+            core.checkpoint_sync(&mut ck).unwrap();
+            put(&mut core, &mut ck, "/r/1", b"1");
+            core.checkpoint_sync(&mut ck).unwrap();
+        }
+        let mut idx = ck.inner.list().unwrap();
+        idx.sort_unstable();
+        let (older, newest) = (idx[idx.len() - 2], idx[idx.len() - 1]);
+        ck.inner.remove(newest).unwrap();
+        ck.removed.clear();
+        let writes = wal.writes();
+        let pinned = RaftConfig {
+            strict_checkpoint_recovery: true,
+            required_checkpoint_index: Some(newest),
+            ..cfg(2)
+        };
+        let e = RaftCore::open(&mut wal, &mut ck, pinned).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert_eq!(wal.writes(), writes, "no term-start Noop written");
+        assert!(ck.removed.is_empty(), "nothing pruned: {:?}", ck.removed);
+        assert!(ck.inner.list().unwrap().contains(&older), "older untouched");
     }
 
     #[test]
