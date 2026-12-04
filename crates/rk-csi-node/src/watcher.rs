@@ -19,6 +19,13 @@
 //! 4. inserts the driver into the [`CsiPluginRegistry`] and calls
 //!    `NotifyRegistrationStatus(true)`; any failure is reported with
 //!    `NotifyRegistrationStatus(false, error)` instead.
+//!
+//! Transient handshake failures (and a failed `NotifyRegistrationStatus(true)`,
+//! which rolls the registration back) are retried with capped exponential
+//! backoff for as long as the socket inode exists — there is no attempt cap.
+//! On startup, registry entries announced through a socket in the watched
+//! directory that no longer registers are deregistered. Shutdown is observed
+//! between (and during) handshakes, never only after a full rescan.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -29,6 +36,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use rustix::fs::inotify;
 use tokio::io::unix::AsyncFd;
@@ -58,6 +67,11 @@ pub struct PluginWatcherConfig {
     pub force_polling: bool,
     /// `GetInfo` attempts while a freshly created socket is not yet listening.
     pub dial_attempts: u32,
+    /// First delay before re-running a failed (transient) handshake.
+    pub retry_initial_backoff: Duration,
+    /// Cap of the exponential handshake retry backoff (retries never stop
+    /// while the socket exists).
+    pub retry_max_backoff: Duration,
 }
 
 impl PluginWatcherConfig {
@@ -71,6 +85,8 @@ impl PluginWatcherConfig {
             fallback_poll_interval: Duration::from_secs(1),
             force_polling: false,
             dial_attempts: 10,
+            retry_initial_backoff: Duration::from_millis(500),
+            retry_max_backoff: Duration::from_secs(122),
         }
     }
 }
@@ -102,16 +118,26 @@ pub enum WatcherEvent {
     },
 }
 
-/// Handshake attempts per socket inode before giving up until it changes.
-const MAX_REGISTRATION_ATTEMPTS: u32 = 8;
-
 #[derive(Clone, Debug)]
 struct Tracked {
     ino: u64,
     driver: Option<String>,
-    /// Last failure was transient (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, ...).
+    /// Last failure was transient (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, ...)
+    /// or a rolled-back registration.
     retryable: bool,
+    /// Consecutive failed handshakes on this inode.
     failures: u32,
+    /// Earliest time of the next retry.
+    next_retry: Instant,
+}
+
+/// Capped exponential backoff after `failures` consecutive failures.
+fn retry_delay(config: &PluginWatcherConfig, failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(20);
+    config
+        .retry_initial_backoff
+        .saturating_mul(1u32 << shift)
+        .min(config.retry_max_backoff)
 }
 
 /// Watches `plugins_registry` and drives registration into a
@@ -301,6 +327,9 @@ impl PluginWatcher {
     }
 
     /// Watch loop until `shutdown` resolves (or its sender is dropped).
+    ///
+    /// Every await (initial scan, handshakes, retries) races `shutdown`, so a
+    /// stop request is honoured promptly even while sockets hang.
     pub async fn run(mut self, mut shutdown: oneshot::Receiver<()>) {
         let dir = self.config.dir.clone();
         // A failure here is tolerated: the directory may appear later and the
@@ -314,11 +343,16 @@ impl PluginWatcher {
         } else {
             init_inotify(&dir).ok()
         };
-        self.rescan().await;
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return,
+            () = self.startup() => {}
+        }
         let mut poll = tokio::time::interval(self.config.fallback_poll_interval);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let batch = tokio::select! {
+                biased;
                 _ = &mut shutdown => break,
                 batch = next_batch(notify.as_ref(), &dir) => batch,
                 _ = poll.tick() => InotifyBatch {
@@ -330,35 +364,76 @@ impl PluginWatcher {
             if batch.lost_watch {
                 notify = None;
             }
-            if batch.rescan {
-                self.rescan().await;
-                if notify.is_none() && !self.config.force_polling {
-                    notify = init_inotify(&dir).ok();
-                }
+            if batch.rescan && notify.is_none() && !self.config.force_polling {
+                notify = init_inotify(&dir).ok();
             }
-            for path in batch.changed {
-                if batch.removed.contains(&path) {
-                    // The tracked socket is gone even if a new one reused
-                    // its inode: drop it before looking at the path again.
-                    self.remove(&path);
-                }
-                self.reconcile_path(&path).await;
-            }
-            if batch.retry {
-                self.retry_failed().await;
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                () = self.process(batch) => {}
             }
         }
     }
 
+    /// Initial scan, then drops registry entries announced through sockets
+    /// of this directory that did not (re-)register.
+    async fn startup(&mut self) {
+        self.rescan().await;
+        self.reconcile_stale_registrations();
+    }
+
+    /// Deregisters every driver whose registration socket lives in the
+    /// watched directory but is not a tracked, registered socket (left over
+    /// from a previous watcher instance or a socket removed while no watcher
+    /// ran).
+    fn reconcile_stale_registrations(&mut self) {
+        for name in self.registry.names() {
+            let Some(d) = self.registry.get(&name) else {
+                continue;
+            };
+            let socket = d.registration_socket.clone();
+            if socket.parent() != Some(self.config.dir.as_path()) {
+                continue;
+            }
+            let live = self
+                .tracked
+                .get(&socket)
+                .is_some_and(|t| t.driver.as_deref() == Some(name.as_str()));
+            if !live && self.registry.deregister(&name, Some(&socket)) {
+                self.emit(WatcherEvent::Deregistered {
+                    driver: name,
+                    socket,
+                });
+            }
+        }
+    }
+
+    async fn process(&mut self, batch: InotifyBatch) {
+        if batch.rescan {
+            self.rescan().await;
+        }
+        for path in batch.changed {
+            if batch.removed.contains(&path) {
+                // The tracked socket is gone even if a new one reused
+                // its inode: drop it before looking at the path again.
+                self.remove(&path);
+            }
+            self.reconcile_path(&path).await;
+        }
+        if batch.retry {
+            self.retry_failed().await;
+        }
+    }
+
     /// Re-runs the handshake for sockets whose last attempt failed with a
-    /// transient status (bounded number of attempts per socket inode).
+    /// transient status (or whose registration was rolled back), with capped
+    /// exponential backoff and no attempt limit while the socket exists.
     async fn retry_failed(&mut self) {
+        let now = Instant::now();
         let due: Vec<(PathBuf, u64, u32)> = self
             .tracked
             .iter()
-            .filter(|(_, t)| {
-                t.driver.is_none() && t.retryable && t.failures < MAX_REGISTRATION_ATTEMPTS
-            })
+            .filter(|(_, t)| t.driver.is_none() && t.retryable && t.next_retry <= now)
             .map(|(p, t)| (p.clone(), t.ino, t.failures))
             .collect();
         for (path, ino, failures) in due {
@@ -367,6 +442,7 @@ impl PluginWatcher {
             if let Some(t) = self.tracked.get_mut(&path) {
                 if t.driver.is_none() {
                     t.failures = failures.saturating_add(1);
+                    t.next_retry = Instant::now() + retry_delay(&self.config, t.failures);
                 }
             }
         }
@@ -449,8 +525,9 @@ impl PluginWatcher {
                     }
                     Err(e) => {
                         // The plugin never learnt it is registered: roll back
-                        // so a re-created socket retries cleanly.
+                        // and retry with backoff while the socket exists.
                         self.registry.deregister(&name, Some(&path));
+                        retryable = true;
                         self.emit(WatcherEvent::Rejected {
                             socket: path.clone(),
                             error: format!("NotifyRegistrationStatus: {e}"),
@@ -478,6 +555,7 @@ impl PluginWatcher {
                 driver,
                 retryable,
                 failures: 1,
+                next_retry: Instant::now() + retry_delay(&self.config, 1),
             },
         );
     }
@@ -602,6 +680,18 @@ async fn next_batch(notify: Option<&AsyncFd<OwnedFd>>, dir: &Path) -> InotifyBat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_backoff_is_capped_and_unbounded_in_attempts() {
+        let mut c = PluginWatcherConfig::new("/x");
+        c.retry_initial_backoff = Duration::from_millis(100);
+        c.retry_max_backoff = Duration::from_secs(1);
+        assert_eq!(retry_delay(&c, 1), Duration::from_millis(100));
+        assert_eq!(retry_delay(&c, 2), Duration::from_millis(200));
+        assert_eq!(retry_delay(&c, 4), Duration::from_millis(800));
+        assert_eq!(retry_delay(&c, 5), Duration::from_secs(1));
+        assert_eq!(retry_delay(&c, u32::MAX), Duration::from_secs(1));
+    }
 
     #[test]
     fn candidate_names() {

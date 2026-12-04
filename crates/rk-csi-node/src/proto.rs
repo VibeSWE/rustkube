@@ -5,9 +5,9 @@
 //! scalars (`bool`, `int32`/enums, `int64`), length-delimited `string`,
 //! nested messages, `repeated` messages / strings and `map<string, string>`.
 //! Unknown fields (any wire type except the deprecated groups) are skipped, so
-//! newer CSI drivers that add fields stay wire-compatible. `oneof` members are
-//! modelled as independent `Option<Message>` fields, which is byte-identical on
-//! the wire.
+//! newer CSI drivers that add fields stay wire-compatible. Single-arm `oneof`s
+//! are plain `Option<Message>` fields; multi-arm `oneof`s are Rust enums with
+//! hand-written [`Message`] impls (one arm on encode, last arm wins on decode).
 //!
 //! Messages are declared with [`proto_message!`](crate::proto_message), which
 //! generates a plain `pub struct` plus a [`Message`] impl.
@@ -373,8 +373,13 @@ pub mod field {
         /// Encodes `Some` (even if empty: presence is significant).
         pub fn encode<M: Message>(tag: u32, v: &Option<M>, buf: &mut Vec<u8>) {
             if let Some(m) = v {
-                encode_len_delimited(tag, &m.encode_to_vec(), buf);
+                encode_present(tag, m, buf);
             }
+        }
+
+        /// Encodes a present message (a set `oneof` arm).
+        pub fn encode_present<M: Message>(tag: u32, m: &M, buf: &mut Vec<u8>) {
+            encode_len_delimited(tag, &m.encode_to_vec(), buf);
         }
 
         /// Decodes, merging into an existing value like upstream runtimes.

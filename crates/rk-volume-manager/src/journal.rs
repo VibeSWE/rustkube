@@ -6,12 +6,13 @@
 //! this lets a restarted kubelet tell "staged" from "maybe staged" without
 //! re-issuing work or leaking mounts.
 
+use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::paths::VOL_DATA_FILE;
+use crate::paths::{VOL_DATA_FILE, VOL_DATA_TMP_FILE};
 
 /// Progress of the operation the journal guards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +73,22 @@ pub struct VolData {
         skip_serializing_if = "String::is_empty"
     )]
     pub staging_path: String,
+    /// Pod journals: the pod's `pod.spec.volumes[].name` (the directory is
+    /// named by the durable PV name, `specVolID`).
+    #[serde(
+        rename = "rkVolumeAlias",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub alias: String,
+    /// Global journals: UIDs of every pod that consumed (or was about to
+    /// consume) the stage. Recorded *before* `NodeStageVolume` and before
+    /// each staged `NodePublishVolume`, so after a crash a pod still counts
+    /// as mounted until the global unstage has completed. Grow-only on
+    /// disk; consumers that no longer need the stage are pruned in memory
+    /// once the desired state is populated.
+    #[serde(rename = "rkConsumers", default, skip_serializing_if = "Vec::is_empty")]
+    pub consumers: Vec<String>,
 }
 
 impl VolData {
@@ -92,17 +109,49 @@ impl VolData {
         }
     }
 
-    /// Atomically (re)writes `<dir>/vol_data.json`.
+    /// Atomically and durably (re)writes `<dir>/vol_data.json`: the temp
+    /// file is `fsync`ed before the `rename(2)` and the directory after it,
+    /// so a power loss leaves either the old or the new journal, never an
+    /// empty or torn one.
     ///
     /// # Errors
     /// I/O failures.
     pub fn store(&self, dir: &Path) -> Result<()> {
         let bytes = serde_json::to_vec(self)
             .map_err(|e| crate::error::Error::new(crate::error::ErrorKind::Io, e.to_string()))?;
-        let tmp = dir.join(".vol_data.json.tmp");
-        std::fs::write(&tmp, bytes)?;
+        let tmp = dir.join(VOL_DATA_TMP_FILE);
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, dir.join(VOL_DATA_FILE))?;
+        std::fs::File::open(dir)?.sync_all()?;
         Ok(())
+    }
+
+    /// Adds `pods` to the consumers of the global journal in `dir` (no-op
+    /// when the journal is absent or already lists them).
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn add_consumers(dir: &Path, pods: &[String]) -> Result<()> {
+        if let Some(mut d) = Self::load(dir)? {
+            if d.merge_consumers(pods) {
+                d.store(dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Merges `pods` into [`Self::consumers`] (sorted, deduplicated);
+    /// returns whether anything was added.
+    pub fn merge_consumers(&mut self, pods: &[String]) -> bool {
+        let before = self.consumers.len();
+        self.consumers.extend(pods.iter().cloned());
+        self.consumers.sort();
+        self.consumers.dedup();
+        self.consumers.len() != before
     }
 
     /// Updates only the state.
@@ -144,5 +193,26 @@ mod tests {
         .unwrap();
         assert_eq!(up.state, JournalState::Pending);
         assert_eq!(up.spec_vol_id, "pv1");
+    }
+
+    #[test]
+    fn durable_store_and_consumer_merge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut d = VolData {
+            driver_name: "d".into(),
+            volume_handle: "h".into(),
+            ..VolData::default()
+        };
+        assert!(d.merge_consumers(&["b".into(), "a".into()]));
+        assert!(!d.merge_consumers(&["a".into()]));
+        d.store(tmp.path()).unwrap();
+        VolData::add_consumers(tmp.path(), &["c".into(), "a".into()]).unwrap();
+        let back = VolData::load(tmp.path()).unwrap().unwrap();
+        assert_eq!(back.consumers, ["a", "b", "c"]);
+        assert!(!tmp.path().join(VOL_DATA_TMP_FILE).exists());
+        // Absent journal: no-op, never creates one.
+        let empty = tempfile::tempdir().unwrap();
+        VolData::add_consumers(empty.path(), &["a".into()]).unwrap();
+        assert!(VolData::load(empty.path()).unwrap().is_none());
     }
 }

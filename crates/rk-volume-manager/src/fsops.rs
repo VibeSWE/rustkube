@@ -74,7 +74,9 @@ pub(crate) fn cleanup_dir(
 
 // ------------------------------------------------------------------ CSI
 
-/// Creates the global dir + staging path and records the stage intent.
+/// Creates the global dir + staging path and records the stage intent and
+/// its consumers (merged with any already journaled) *before*
+/// `NodeStageVolume`.
 pub(crate) fn prepare_stage(root: &File, paths: &KubeletPaths, journal: &VolData) -> Result<()> {
     let rel = paths.rel_csi_global_dir(&journal.driver_name, &journal.volume_handle);
     ensure_dir(
@@ -83,9 +85,25 @@ pub(crate) fn prepare_stage(root: &File, paths: &KubeletPaths, journal: &VolData
     )?;
     let dir = paths.root().join(&rel);
     match VolData::load(&dir)? {
-        Some(existing) if existing.state == JournalState::Complete => Ok(()),
-        _ => journal.store(&dir),
+        Some(mut existing) if existing.state == JournalState::Complete => {
+            if existing.merge_consumers(&journal.consumers) {
+                existing.store(&dir)?;
+            }
+            Ok(())
+        }
+        Some(existing) => {
+            let mut j = journal.clone();
+            j.merge_consumers(&existing.consumers);
+            j.store(&dir)
+        }
+        None => journal.store(&dir),
     }
+}
+
+/// Records `pod` as a consumer of the global stage in `global_dir` (before
+/// a staged `NodePublishVolume`).
+pub(crate) fn add_stage_consumer(global_dir: &Path, pod: &PodUid) -> Result<()> {
+    VolData::add_consumers(global_dir, &[pod.as_str().to_owned()])
 }
 
 /// Records completion (or teardown intent) in a journal directory.
@@ -111,17 +129,17 @@ pub(crate) fn cleanup_stage(
     )
 }
 
-/// Creates the pod volume dir (parent of the publish target) and records
-/// the publish intent.
+/// Creates the pod volume dir (parent of the publish target, named by the
+/// durable `dir_name`) and records the publish intent.
 pub(crate) fn prepare_publish(
     root: &File,
     paths: &KubeletPaths,
     pod: &PodUid,
-    spec_name: &str,
+    dir_name: &str,
     journal: &VolData,
 ) -> Result<()> {
     let rel = format!(
-        "{}/{spec_name}",
+        "{}/{dir_name}",
         paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi)
     );
     ensure_dir(root, &rel)?;
@@ -174,6 +192,57 @@ pub(crate) fn cleanup_pod_volume(
 
 // ------------------------------------------------------------------ built-in
 
+/// How memory-backed built-in volumes (`emptyDir.medium: Memory`, Secrets,
+/// bound tokens) get their `tmpfs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MemoryBacking {
+    /// A real, size-capped, hardened `tmpfs` (needs `CAP_SYS_ADMIN`).
+    #[default]
+    Tmpfs,
+    /// Simulates a `tmpfs` mount failure (`EPERM`) without touching the
+    /// kernel: exercises the fail-closed path deterministically in tests.
+    FailMount,
+}
+
+/// Memory-backed volume policy (from `VolumeManagerConfig`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MemoryPolicy {
+    pub(crate) backing: MemoryBacking,
+    /// Degrade to a disk directory when the tmpfs cannot be mounted
+    /// (never the default: Secrets must not silently land on disk).
+    pub(crate) allow_disk_fallback: bool,
+}
+
+impl MemoryPolicy {
+    /// Mounts the tmpfs via `mount`, honouring the backing / fallback policy.
+    fn setup(
+        self,
+        what: &str,
+        mount: impl FnOnce() -> rk_projected::Result<rk_projected::EmptyDirVolume>,
+        disk: impl FnOnce() -> rk_projected::Result<rk_projected::EmptyDirVolume>,
+    ) -> Result<rk_projected::EmptyDirVolume> {
+        let err = match self.backing {
+            MemoryBacking::Tmpfs => match mount() {
+                Ok(v) => return Ok(v),
+                Err(e) => Error::from(e),
+            },
+            MemoryBacking::FailMount => Error::new(
+                ErrorKind::Io,
+                "mount tmpfs: Operation not permitted (EPERM, simulated)",
+            ),
+        };
+        if self.allow_disk_fallback {
+            return Ok(disk()?);
+        }
+        Err(Error::new(
+            err.kind(),
+            format!(
+                "{what}: memory-backed volume needs a tmpfs and disk fallback is disabled: {err}"
+            ),
+        ))
+    }
+}
+
 /// Sets up (or refreshes) a built-in volume.
 pub(crate) fn setup_builtin(
     root: &File,
@@ -182,7 +251,7 @@ pub(crate) fn setup_builtin(
     spec_name: &str,
     spec: &VolumeSpec,
     fs_group: Option<u32>,
-    memory_ok: bool,
+    memory: MemoryPolicy,
 ) -> Result<()> {
     let plugin = spec.plugin();
     if let VolumeSpec::HostPath {
@@ -197,12 +266,16 @@ pub(crate) fn setup_builtin(
     let parent = rk_mount::ensure_dir_beneath(root, &rel_parent, Mode::from_raw_mode(DIR_MODE))?;
     match spec {
         VolumeSpec::EmptyDir { medium } => {
-            let medium = if memory_ok {
-                *medium
-            } else {
-                EmptyDirMedium::Disk
+            let vol = match medium {
+                EmptyDirMedium::Disk => {
+                    rk_projected::setup_empty_dir(parent.fd(), spec_name, EmptyDirMedium::Disk)?
+                }
+                EmptyDirMedium::Memory { .. } => memory.setup(
+                    spec_name,
+                    || rk_projected::setup_empty_dir(parent.fd(), spec_name, *medium),
+                    || rk_projected::setup_empty_dir(parent.fd(), spec_name, EmptyDirMedium::Disk),
+                )?,
             };
-            let vol = rk_projected::setup_empty_dir(parent.fd(), spec_name, medium)?;
             if let Some(gid) = fs_group {
                 rk_mount::apply_fs_group(vol.dir(), &FsGroupOptions::new(gid))?;
             }
@@ -211,8 +284,19 @@ pub(crate) fn setup_builtin(
         | VolumeSpec::Secret(p)
         | VolumeSpec::DownwardApi(p)
         | VolumeSpec::Projected(p) => {
-            let vol = if p.memory_backed && memory_ok {
-                rk_projected::setup_memory_backed_dir(parent.fd(), spec_name, None)?
+            let vol = if p.memory_backed {
+                memory.setup(
+                    spec_name,
+                    || rk_projected::setup_memory_backed_dir(parent.fd(), spec_name, None),
+                    || {
+                        rk_projected::setup_volume_dir(
+                            parent.fd(),
+                            spec_name,
+                            EmptyDirMedium::Disk,
+                            0o755,
+                        )
+                    },
+                )?
             } else {
                 rk_projected::setup_volume_dir(parent.fd(), spec_name, EmptyDirMedium::Disk, 0o755)?
             };
@@ -236,6 +320,11 @@ pub(crate) fn setup_builtin(
 }
 
 /// Tears down a built-in volume (unmounting a memory-backed tmpfs first).
+///
+/// Strict descendant mounts are checked *before* anything is detached: if
+/// any mount lives beneath the volume directory the teardown is refused and
+/// both the volume mount and the child mount are left untouched (a lazy
+/// `MNT_DETACH` of the parent would otherwise hide a live child mount).
 pub(crate) fn teardown_builtin(
     root: &File,
     paths: &KubeletPaths,
@@ -248,6 +337,20 @@ pub(crate) fn teardown_builtin(
         return Ok(());
     }
     let dir = paths.pod_volume_dir(pod, plugin, spec_name);
+    if let Some(child) = mounts
+        .mounts_under(&dir)
+        .into_iter()
+        .find(|p| *p != dir.as_path())
+    {
+        return Err(Error::new(
+            ErrorKind::StillMounted,
+            format!(
+                "refusing to tear down {}: descendant mount {} is still a mount point (nothing was detached)",
+                dir.display(),
+                child.display()
+            ),
+        ));
+    }
     let mut mounts = mounts.clone();
     if mounts.is_mount_point(&dir) {
         let parent =
@@ -270,11 +373,61 @@ pub(crate) fn teardown_builtin(
 }
 
 /// Whether `<root>/pods/<uid>/volumes` still holds any volume directory.
+///
+/// Fails closed: any I/O error other than "the directory does not exist"
+/// (permission denied, `EIO`, a failing entry) counts as "still present", so
+/// the deletion gate never opens on an unreadable tree.
 pub(crate) fn pod_volume_dirs_remaining(paths: &KubeletPaths, pod: &PodUid) -> bool {
-    let Ok(plugins) = std::fs::read_dir(paths.pod_volumes_dir(pod)) else {
-        return false;
+    fn non_empty(dir: &Path) -> std::io::Result<bool> {
+        match std::fs::read_dir(dir) {
+            Ok(mut it) => it.next().transpose().map(|e| e.is_some()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    let plugins = match std::fs::read_dir(paths.pod_volumes_dir(pod)) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
     };
-    plugins
-        .filter_map(std::result::Result::ok)
-        .any(|plugin| std::fs::read_dir(plugin.path()).is_ok_and(|mut it| it.next().is_some()))
+    for plugin in plugins {
+        let Ok(plugin) = plugin else {
+            return true;
+        };
+        if non_empty(&plugin.path()).unwrap_or(true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `dir` contains nothing but the manager-owned `allowed` layout:
+/// every entry is either an *empty* directory named in `dirs` or a regular
+/// file named in `files`. Anything else (unknown names, symlinks, non-empty
+/// leaves) means the directory is not ours to delete.
+///
+/// # Errors
+/// Enumeration failures (callers must treat them as "not ours").
+pub(crate) fn has_only_manager_layout(
+    dir: &Path,
+    dirs: &[&str],
+    files: &[&str],
+) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        let ok = if ty.is_dir() && dirs.contains(&name) {
+            std::fs::read_dir(entry.path())?.next().is_none()
+        } else {
+            ty.is_file() && files.contains(&name)
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

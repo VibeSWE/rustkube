@@ -2,7 +2,9 @@
 //! and to refuse removing directories that are still mount points.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// One mountinfo line.
@@ -29,10 +31,8 @@ pub struct MountEntry {
 }
 
 /// Decodes mountinfo octal escapes (`\040` space, `\011` tab, `\012`
-/// newline, `\134` backslash).
-#[must_use]
-pub(crate) fn unescape(s: &str) -> String {
-    let bytes = s.as_bytes();
+/// newline, `\134` backslash, and any other `\ooo` byte) on raw bytes.
+fn unescape_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
@@ -53,10 +53,20 @@ pub(crate) fn unescape(s: &str) -> String {
         out.push(b);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
-/// Encodes a path for a mountinfo line (inverse of [`unescape`]).
+/// A mountinfo path field as a raw (possibly non-UTF-8) path.
+fn path_field(field: &[u8]) -> PathBuf {
+    PathBuf::from(OsString::from_vec(unescape_bytes(field)))
+}
+
+/// A mountinfo text field (lossy: only paths must be byte-exact).
+fn text_field(field: &[u8]) -> String {
+    String::from_utf8_lossy(&unescape_bytes(field)).into_owned()
+}
+
+/// Encodes a path for a mountinfo line (inverse of [`unescape_bytes`]).
 #[cfg(test)]
 fn escape(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
@@ -72,20 +82,21 @@ fn escape(path: &str) -> String {
     out
 }
 
-fn parse_line(line: &str) -> Option<MountEntry> {
-    let (pre, post) = line.split_once(" - ")?;
-    let mut f = pre.split(' ');
-    let mount_id = f.next()?.parse().ok()?;
-    let parent_id = f.next()?.parse().ok()?;
-    let major_minor = f.next()?.to_owned();
-    let root = PathBuf::from(unescape(f.next()?));
-    let mount_point = PathBuf::from(unescape(f.next()?));
-    let mount_options = f.next()?.to_owned();
+fn parse_line(line: &[u8]) -> Option<MountEntry> {
+    let sep = line.windows(3).position(|w| w == b" - ")?;
+    let (pre, post) = (line.get(..sep)?, line.get(sep + 3..)?);
+    let mut f = pre.split(|&b| b == b' ');
+    let mount_id = std::str::from_utf8(f.next()?).ok()?.parse().ok()?;
+    let parent_id = std::str::from_utf8(f.next()?).ok()?.parse().ok()?;
+    let major_minor = text_field(f.next()?);
+    let root = path_field(f.next()?);
+    let mount_point = path_field(f.next()?);
+    let mount_options = text_field(f.next()?);
     // Remaining pre-separator fields are optional tags (shared:N, master:N).
-    let mut p = post.split(' ');
-    let fs_type = p.next()?.to_owned();
-    let source = unescape(p.next().unwrap_or_default());
-    let super_options = p.next().unwrap_or_default().to_owned();
+    let mut p = post.split(|&b| b == b' ');
+    let fs_type = text_field(p.next()?);
+    let source = text_field(p.next().unwrap_or_default());
+    let super_options = text_field(p.next().unwrap_or_default());
     Some(MountEntry {
         mount_id,
         parent_id,
@@ -110,7 +121,19 @@ impl MountTable {
     /// Parses mountinfo text, skipping malformed lines.
     #[must_use]
     pub fn parse(text: &str) -> Self {
-        let entries: Vec<MountEntry> = text.lines().filter_map(parse_line).collect();
+        Self::parse_bytes(text.as_bytes())
+    }
+
+    /// Parses raw `/proc/self/mountinfo` bytes, skipping malformed lines.
+    /// Paths are decoded byte-exactly (octal escapes included), so one
+    /// unrelated non-UTF-8 mount point never breaks the whole table.
+    #[must_use]
+    pub fn parse_bytes(raw: &[u8]) -> Self {
+        let entries: Vec<MountEntry> = raw
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .filter_map(parse_line)
+            .collect();
         let points = entries.iter().map(|e| e.mount_point.clone()).collect();
         Self { entries, points }
     }
@@ -190,7 +213,7 @@ pub struct ProcSelfMountInfo;
 
 impl MountInfoSource for ProcSelfMountInfo {
     fn snapshot(&self) -> io::Result<MountTable> {
-        std::fs::read_to_string("/proc/self/mountinfo").map(|t| MountTable::parse(&t))
+        std::fs::read("/proc/self/mountinfo").map(|raw| MountTable::parse_bytes(&raw))
     }
 }
 
@@ -221,7 +244,26 @@ garbage line
         let under = t.mounts_under(Path::new("/var/lib/kubelet/pods"));
         assert_eq!(under.len(), 1);
         assert!(t.mounts_under(Path::new("/var/lib/kubelet/pod")).is_empty());
-        assert_eq!(unescape(&escape("a b\\c\td")), "a b\\c\td");
+        assert_eq!(text_field(escape("a b\\c\td").as_bytes()), "a b\\c\td");
+    }
+
+    #[test]
+    fn non_utf8_mount_points_do_not_break_the_table() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut raw = b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n".to_vec();
+        // An unrelated mount whose path has a raw 0xff byte and an escaped
+        // `\377` byte (both invalid UTF-8).
+        raw.extend_from_slice(b"40 22 0:5 / /mnt/caf\xff/x\\377y rw - tmpfs tmpfs rw\n");
+        raw.extend_from_slice(
+            b"41 22 0:6 / /var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/v/mount rw - fuse f rw\n",
+        );
+        let t = MountTable::parse_bytes(&raw);
+        assert_eq!(t.entries().len(), 3);
+        let odd = &t.entries()[1].mount_point;
+        assert_eq!(odd.as_os_str().as_bytes(), b"/mnt/caf\xff/x\xffy");
+        assert!(t.is_mount_point(Path::new(
+            "/var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/v/mount"
+        )));
     }
 
     #[test]

@@ -12,8 +12,15 @@ use crate::types::{MountState, PodUid, PodVolumes, UniqueVolumeName, VolumePlugi
 /// One pod's desire to mount a volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesiredMount {
-    /// `pod.spec.volumes[].name`.
+    /// `pod.spec.volumes[].name` (the pod-local alias).
     pub spec_name: String,
+    /// Durable on-disk directory name ([`VolumeSpec::dir_name`]: the PV
+    /// name for PV-backed CSI volumes, the alias otherwise).
+    pub dir_name: String,
+    /// This pod's own spec. Publish-time settings (`readOnly`, publish
+    /// secrets, publish context, access mode, mount options, payload) are
+    /// per consumer and never overwritten by another pod sharing the volume.
+    pub spec: Arc<VolumeSpec>,
     /// `fsGroup`.
     pub fs_group: Option<u32>,
     /// Pod name (CSI `podInfoOnMount`).
@@ -25,7 +32,8 @@ pub struct DesiredMount {
 /// A volume some pod wants.
 #[derive(Clone, Debug)]
 pub struct DesiredVolume {
-    /// Latest spec.
+    /// Latest spec (used for the volume-wide global stage only; publishes use
+    /// each pod's [`DesiredMount::spec`]).
     pub spec: Arc<VolumeSpec>,
     /// Pods referencing it.
     pub pods: BTreeMap<PodUid, DesiredMount>,
@@ -47,6 +55,7 @@ impl DesiredStateOfWorld {
     /// driver names (the DSW is left unchanged).
     pub fn add_pod(&mut self, pod: &PodVolumes) -> Result<Vec<UniqueVolumeName>> {
         let mut names = BTreeSet::new();
+        let mut dirs = BTreeSet::new();
         let mut keys = Vec::with_capacity(pod.volumes.len());
         for v in &pod.volumes {
             validate_component("volume name", &v.name)?;
@@ -54,6 +63,17 @@ impl DesiredStateOfWorld {
                 return Err(Error::new(
                     ErrorKind::InvalidSpec,
                     format!("pod {}: duplicate volume name {:?}", pod.uid, v.name),
+                ));
+            }
+            let dir = v.spec.dir_name(&v.name);
+            validate_component("volume directory name", dir)?;
+            if !dirs.insert((v.spec.plugin(), dir)) {
+                return Err(Error::new(
+                    ErrorKind::InvalidSpec,
+                    format!(
+                        "pod {}: volume {:?} collides with another volume on directory {dir:?}",
+                        pod.uid, v.name
+                    ),
                 ));
             }
             if let Some(c) = v.spec.as_csi() {
@@ -93,6 +113,8 @@ impl DesiredStateOfWorld {
                 pod.uid.clone(),
                 DesiredMount {
                     spec_name: v.name.clone(),
+                    dir_name: v.spec.dir_name(&v.name).to_owned(),
+                    spec: Arc::clone(&v.spec),
                     fs_group: pod.fs_group,
                     pod_name: pod.name.clone(),
                     pod_namespace: pod.namespace.clone(),
@@ -183,7 +205,9 @@ pub struct CsiIdentity {
 /// One pod's actual mount of a volume.
 #[derive(Clone, Debug)]
 pub struct ActualPodMount {
-    /// `pod.spec.volumes[].name`.
+    /// Durable on-disk directory name (PV name for PV-backed CSI volumes).
+    pub dir_name: String,
+    /// `pod.spec.volumes[].name` (from the journal when reconstructed).
     pub spec_name: String,
     /// State.
     pub state: PodMountState,
@@ -202,15 +226,20 @@ pub struct ActualVolume {
     pub csi: Option<CsiIdentity>,
     /// Global stage state.
     pub global: GlobalMountState,
-    /// Cached `STAGE_UNSTAGE_VOLUME` (`None` until known).
+    /// Cached `STAGE_UNSTAGE_VOLUME` (`None` until known; reconstruction
+    /// infers it from the journals).
     pub stage_required: Option<bool>,
-    /// Cached `VOLUME_MOUNT_GROUP`.
-    pub mount_group: bool,
+    /// Cached `VOLUME_MOUNT_GROUP` (`None` until probed: reconstructed
+    /// volumes re-probe the driver before the next stage / publish).
+    pub mount_group: Option<bool>,
     /// Pods with an actual (or uncertain) publication.
     pub pods: BTreeMap<PodUid, ActualPodMount>,
-    /// Pods that released the volume as its last consumer and wait for the
-    /// global unstage before they count as torn down.
-    pub pending_release: BTreeSet<PodUid>,
+    /// Pods associated with the global stage (persisted in the global
+    /// journal, recorded before `NodeStageVolume` / each staged publish).
+    /// A consumer is released only once another pod still holds the stage,
+    /// or when the global unstage and its cleanup succeed; until then
+    /// [`ActualStateOfWorld::pod_has_volumes`] keeps it pinned.
+    pub consumers: BTreeSet<PodUid>,
     /// Global state discovered at startup.
     pub reconstructed: bool,
     /// Last operation error.
@@ -228,9 +257,9 @@ impl ActualVolume {
             csi,
             global: GlobalMountState::NotStaged,
             stage_required: None,
-            mount_group: false,
+            mount_group: None,
             pods: BTreeMap::new(),
-            pending_release: BTreeSet::new(),
+            consumers: BTreeSet::new(),
             reconstructed: false,
             last_error: None,
             failures: 0,
@@ -287,12 +316,13 @@ impl ActualStateOfWorld {
     }
 
     /// Whether any actual state still pins `pod` (publication in any state,
-    /// or a pending last-consumer unstage).
+    /// or an association with a global stage that has not been released:
+    /// in-flight stage, or pending / retrying last-consumer unstage).
     #[must_use]
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
         self.volumes
             .values()
-            .any(|v| v.pods.contains_key(pod) || v.pending_release.contains(pod))
+            .any(|v| v.pods.contains_key(pod) || v.consumers.contains(pod))
     }
 
     /// Mount state of `pod`'s volume `key`.
@@ -312,10 +342,13 @@ impl ActualStateOfWorld {
                 PodMountState::Unpublishing => MountState::Unpublishing,
             };
         }
-        if v.pending_release.contains(pod) {
-            return MountState::Unstaging;
-        }
         if !desired {
+            if v.consumers.contains(pod) {
+                return match v.global {
+                    GlobalMountState::Staging => MountState::Staging,
+                    _ => MountState::Unstaging,
+                };
+            }
             return MountState::TornDown;
         }
         match v.global {
@@ -353,4 +386,6 @@ pub struct VolumeStatus {
     pub failures: u32,
     /// Global stage path (CSI with staging).
     pub staging_path: Option<PathBuf>,
+    /// Pods associated with the global stage.
+    pub consumers: BTreeSet<PodUid>,
 }

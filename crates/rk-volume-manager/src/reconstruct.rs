@@ -1,14 +1,31 @@
 //! Startup reconstruction of the Actual State of World from the kubelet
 //! directory tree, `vol_data.json` journals and the mount table.
 //!
-//! | Journal state | Mounted? | Reconstructed as |
-//! | :--- | :--- | :--- |
-//! | `complete` | any | `Staged` / `Published` |
-//! | `pending` | yes | `Staged` / `Published` (crash after the RPC succeeded) |
-//! | `pending` | no | `Staging` / `Publishing` (uncertain: re-issue idempotently or tear down) |
-//! | `tearingDown` | any | `Unstaging` / `Unpublishing` (re-issue teardown) |
-//! | missing | yes | reported as a leaked mount, never touched |
-//! | missing | no | stale directory, removed |
+//! | Journal state | Mounted? | Global stage | Pod publication |
+//! | :--- | :--- | :--- | :--- |
+//! | `complete` | yes | `Staged` | `Published` |
+//! | `complete` | no | `Staging` (reboot: re-stage) | `Publishing` (reboot: re-publish) |
+//! | `pending` | yes | `Staged` (mountinfo proves it) | `Publishing` (local `fsGroup` + journal finalization still due) |
+//! | `pending` | no | `Staging` | `Publishing` |
+//! | `tearingDown` | any | `Unstaging` | `Unpublishing` |
+//! | missing / corrupt | yes | leaked, untouched | leaked, untouched, **and an unresolved hold** |
+//! | missing | no | removed only if the exact manager layout | removed only if the exact manager layout |
+//!
+//! Only `Published` releases `wait_for_pod_volumes_mounted`, so a journal
+//! that outlived a reboot (or a crash before `fsGroup`) never short-circuits
+//! the publish path.
+//!
+//! *Unresolved holds*: a live mount under `pods/` that no journal accounts
+//! for (missing / corrupt `vol_data.json`), or a `pods/` directory that could
+//! not be enumerated, may pin any staged volume, so every
+//! `NodeUnstageVolume` is blocked while such a mount exists (see
+//! `VolumeManager::unresolved_mounts`). Enumeration errors are never
+//! silently treated as empty directories.
+//!
+//! Stale-directory cleanup is restricted to validated manager-owned paths:
+//! a 64-hex `sha256(volumeHandle)` directory of a driver (never
+//! `volumeDevices/`) or a pod CSI volume directory, each containing nothing
+//! but our empty `globalmount` / `mount` leaf and journal temp file.
 //!
 //! Reconstructed entries are never torn down before the desired state of
 //! world has been populated (`VolumeManager::mark_desired_state_populated`),
@@ -16,15 +33,22 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::journal::{JournalState, VolData};
 use crate::mountinfo::MountTable;
-use crate::paths::{CSI_GLOBAL_MOUNT_DIR, KubeletPaths, sha256_hex};
+use crate::paths::{
+    CSI_GLOBAL_MOUNT_DIR, CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_TMP_FILE, sha256_hex,
+};
 use crate::state::{
     ActualPodMount, ActualStateOfWorld, CsiIdentity, GlobalMountState, PodMountState,
 };
 use crate::types::{PodUid, UniqueVolumeName, VolumePlugin};
+
+/// Kubelet's raw-block CSI tree under `plugins/kubernetes.io/csi/` (never a
+/// driver directory of ours).
+const VOLUME_DEVICES_DIR: &str = "volumeDevices";
 
 /// What reconstruction found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,42 +59,66 @@ pub struct ReconstructionReport {
     pub uncertain_stages: usize,
     /// Pod publications confirmed (`Published`).
     pub published: usize,
-    /// Pod publications with uncertain outcome.
+    /// Pod publications with uncertain outcome (including journals whose
+    /// mount is gone, and mounts whose local setup is unfinished).
     pub uncertain_publications: usize,
     /// Built-in volume directories adopted.
     pub builtin: usize,
-    /// Journal-less, unmounted directories that were removed.
+    /// Journal-less, unmounted manager-owned directories that were removed.
     pub removed_stale_dirs: Vec<PathBuf>,
     /// Mount points under the kubelet tree no journal accounts for (left
     /// untouched for an operator; never silently unmounted).
     pub leaked_mounts: Vec<PathBuf>,
-    /// Non-fatal problems (corrupt journals, unreadable dirs).
+    /// Unattributed live pod mounts and unreadable `pods/` directories:
+    /// every `NodeUnstageVolume` is held while anything unattributed is
+    /// mounted beneath one of these paths.
+    pub unresolved_mounts: Vec<PathBuf>,
+    /// Non-fatal problems (corrupt journals, unreadable dirs, unrecognized
+    /// layouts left in place).
     pub errors: Vec<String>,
 }
 
-fn read_dir_names(dir: &Path) -> Vec<String> {
-    std::fs::read_dir(dir)
-        .map(|it| {
-            it.filter_map(std::result::Result::ok)
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+/// Subdirectory names of `dir` (`Ok(empty)` if `dir` does not exist).
+/// Entry and file-type errors are errors, never silently skipped.
+/// Non-UTF-8 names are skipped (a mount beneath one is still caught as a
+/// leaked, unresolved mount).
+fn read_dir_names(dir: &Path) -> io::Result<Vec<String>> {
+    let it = match std::fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for entry in it {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            if let Ok(name) = entry.file_name().into_string() {
+                out.push(name);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_sha256_hex(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn global_state(state: JournalState, mounted: bool) -> GlobalMountState {
     match (state, mounted) {
-        (JournalState::Complete, _) | (JournalState::Pending, true) => GlobalMountState::Staged,
-        (JournalState::Pending, false) => GlobalMountState::Staging,
+        (JournalState::Complete | JournalState::Pending, true) => GlobalMountState::Staged,
+        (JournalState::Complete | JournalState::Pending, false) => GlobalMountState::Staging,
         (JournalState::TearingDown, _) => GlobalMountState::Unstaging,
     }
 }
 
 fn pod_state(state: JournalState, mounted: bool) -> PodMountState {
     match (state, mounted) {
-        (JournalState::Complete, _) | (JournalState::Pending, true) => PodMountState::Published,
-        (JournalState::Pending, false) => PodMountState::Publishing,
+        (JournalState::Complete, true) => PodMountState::Published,
+        // `complete` without a mount (reboot) must be re-published, and a
+        // `pending` mount still owes its fsGroup / journal finalization:
+        // both re-run the (idempotent) publish path before `Published`.
+        (JournalState::Complete | JournalState::Pending, _) => PodMountState::Publishing,
         (JournalState::TearingDown, _) => PodMountState::Unpublishing,
     }
 }
@@ -92,52 +140,107 @@ impl Ctx<'_> {
         }
     }
 
+    /// Removes a journal-less, unmounted directory only if it holds exactly
+    /// the manager-owned layout (`leaf` empty dir + journal temp file).
+    fn remove_if_manager_owned(&mut self, rel_parent: &str, name: &str, abs: PathBuf, leaf: &str) {
+        match crate::fsops::has_only_manager_layout(&abs, &[leaf], &[VOL_DATA_TMP_FILE]) {
+            Ok(true) => self.remove_stale(rel_parent, name, abs),
+            Ok(false) => self.report.errors.push(format!(
+                "{}: no journal and not a manager-owned layout; left untouched",
+                abs.display()
+            )),
+            Err(e) => self
+                .report
+                .errors
+                .push(format!("{}: {e}; left untouched", abs.display())),
+        }
+    }
+
+    /// A `pods/` side directory that could not be enumerated: it may hide a
+    /// live publication, so it becomes an unresolved hold.
+    fn unreadable_pod_dir(&mut self, dir: PathBuf, e: &io::Error) {
+        self.report.errors.push(format!(
+            "{}: {e} (holding NodeUnstageVolume)",
+            dir.display()
+        ));
+        self.report.unresolved_mounts.push(dir);
+    }
+
     fn scan_globals(&mut self) {
         let csi_dir = self.paths.csi_plugins_dir();
-        for driver in read_dir_names(&csi_dir) {
-            let driver_dir = csi_dir.join(&driver);
-            for hash in read_dir_names(&driver_dir) {
-                let dir = driver_dir.join(&hash);
-                let staging = dir.join(CSI_GLOBAL_MOUNT_DIR);
-                let mounted = self.mounts.is_mount_point(&staging);
-                match VolData::load(&dir) {
-                    Ok(Some(j))
-                        if j.driver_name == driver
-                            && sha256_hex(j.volume_handle.as_bytes()) == hash =>
-                    {
-                        let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
-                        let global = global_state(j.state, mounted);
-                        if global == GlobalMountState::Staged {
-                            self.report.staged += 1;
-                        } else {
-                            self.report.uncertain_stages += 1;
-                        }
-                        let v = self.asw.entry(
-                            &key,
-                            VolumePlugin::Csi,
-                            Some(CsiIdentity {
-                                driver: j.driver_name,
-                                volume_handle: j.volume_handle,
-                                ephemeral: false,
-                            }),
-                        );
-                        v.global = global;
-                        v.stage_required = Some(true);
-                        v.reconstructed = true;
-                        self.accounted.insert(staging);
-                    }
-                    Ok(Some(_)) => self.report.errors.push(format!(
-                        "{}: journal does not match its directory; left untouched",
-                        dir.display()
-                    )),
-                    Ok(None) if mounted => {}
-                    Ok(None) => {
-                        let rel = self.paths.rel_csi_driver_dir(&driver);
-                        self.remove_stale(&rel, &hash, dir);
-                    }
-                    Err(e) => self.report.errors.push(e.to_string()),
-                }
+        let drivers = match read_dir_names(&csi_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                self.report
+                    .errors
+                    .push(format!("{}: {e}", csi_dir.display()));
+                return;
             }
+        };
+        for driver in drivers {
+            if driver == VOLUME_DEVICES_DIR {
+                continue;
+            }
+            let driver_dir = csi_dir.join(&driver);
+            let hashes = match read_dir_names(&driver_dir) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.report
+                        .errors
+                        .push(format!("{}: {e}", driver_dir.display()));
+                    continue;
+                }
+            };
+            for hash in hashes {
+                if !is_sha256_hex(&hash) {
+                    // Not a `sha256(volumeHandle)` directory: never ours.
+                    continue;
+                }
+                self.scan_global(&driver, &hash, driver_dir.join(&hash));
+            }
+        }
+    }
+
+    fn scan_global(&mut self, driver: &str, hash: &str, dir: PathBuf) {
+        let staging = dir.join(CSI_GLOBAL_MOUNT_DIR);
+        let mounted = self.mounts.is_mount_point(&staging);
+        match VolData::load(&dir) {
+            Ok(Some(j))
+                if j.driver_name == driver && sha256_hex(j.volume_handle.as_bytes()) == hash =>
+            {
+                let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
+                let global = global_state(j.state, mounted);
+                if global == GlobalMountState::Staged {
+                    self.report.staged += 1;
+                } else {
+                    self.report.uncertain_stages += 1;
+                }
+                let v = self.asw.entry(
+                    &key,
+                    VolumePlugin::Csi,
+                    Some(CsiIdentity {
+                        driver: j.driver_name,
+                        volume_handle: j.volume_handle,
+                        ephemeral: false,
+                    }),
+                );
+                v.global = global;
+                v.stage_required = Some(true);
+                v.reconstructed = true;
+                v.consumers
+                    .extend(j.consumers.into_iter().filter_map(|c| PodUid::new(c).ok()));
+                self.accounted.insert(staging);
+            }
+            Ok(Some(_)) => self.report.errors.push(format!(
+                "{}: journal does not match its directory; left untouched",
+                dir.display()
+            )),
+            Ok(None) if mounted => {}
+            Ok(None) => {
+                let rel = self.paths.rel_csi_driver_dir(driver);
+                self.remove_if_manager_owned(&rel, hash, dir, CSI_GLOBAL_MOUNT_DIR);
+            }
+            Err(e) => self.report.errors.push(e.to_string()),
         }
     }
 
@@ -159,6 +262,13 @@ impl Ctx<'_> {
                 } else {
                     self.report.uncertain_publications += 1;
                 }
+                let alias = if !j.alias.is_empty() {
+                    j.alias.clone()
+                } else if !j.spec_vol_id.is_empty() {
+                    j.spec_vol_id.clone()
+                } else {
+                    name.to_owned()
+                };
                 let v = self.asw.entry(
                     &key,
                     VolumePlugin::Csi,
@@ -174,7 +284,8 @@ impl Ctx<'_> {
                 v.pods.insert(
                     pod.clone(),
                     ActualPodMount {
-                        spec_name: name.to_owned(),
+                        dir_name: name.to_owned(),
+                        spec_name: alias,
                         state,
                         applied: None,
                         reconstructed: true,
@@ -182,10 +293,12 @@ impl Ctx<'_> {
                 );
                 self.accounted.insert(target);
             }
+            // Mounted without a (readable) journal: left untouched, reported
+            // as leaked and held by `find_leaks`.
             Ok(None) if mounted => {}
             Ok(None) => {
                 let rel = self.paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi);
-                self.remove_stale(&rel, name, dir);
+                self.remove_if_manager_owned(&rel, name, dir, CSI_MOUNT_DIR);
             }
             Err(e) => self.report.errors.push(e.to_string()),
         }
@@ -193,16 +306,35 @@ impl Ctx<'_> {
 
     fn scan_pods(&mut self) {
         let pods_dir = self.paths.pods_dir();
-        for uid in read_dir_names(&pods_dir) {
+        let uids = match read_dir_names(&pods_dir) {
+            Ok(u) => u,
+            Err(e) => return self.unreadable_pod_dir(pods_dir, &e),
+        };
+        for uid in uids {
             let Ok(pod) = PodUid::new(uid) else {
                 continue;
             };
             let vols = self.paths.pod_volumes_dir(&pod);
-            for plugin_dir in read_dir_names(&vols) {
+            let plugin_dirs = match read_dir_names(&vols) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.unreadable_pod_dir(vols, &e);
+                    continue;
+                }
+            };
+            for plugin_dir in plugin_dirs {
                 let Some(plugin) = VolumePlugin::from_dir_name(&plugin_dir) else {
                     continue;
                 };
-                for name in read_dir_names(&vols.join(&plugin_dir)) {
+                let plugin_path = vols.join(&plugin_dir);
+                let names = match read_dir_names(&plugin_path) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.unreadable_pod_dir(plugin_path, &e);
+                        continue;
+                    }
+                };
+                for name in names {
                     if plugin == VolumePlugin::Csi {
                         self.scan_pod_csi(&pod, &name);
                     } else {
@@ -211,6 +343,7 @@ impl Ctx<'_> {
                         v.pods.insert(
                             pod.clone(),
                             ActualPodMount {
+                                dir_name: name.clone(),
                                 spec_name: name.clone(),
                                 state: PodMountState::Published,
                                 applied: None,
@@ -227,10 +360,16 @@ impl Ctx<'_> {
     }
 
     fn find_leaks(&mut self) {
-        for base in [self.paths.pods_dir(), self.paths.csi_plugins_dir()] {
+        let pods_dir = self.paths.pods_dir();
+        for base in [pods_dir.clone(), self.paths.csi_plugins_dir()] {
             for point in self.mounts.mounts_under(&base) {
                 if !self.accounted.contains(point) {
                     self.report.leaked_mounts.push(point.to_path_buf());
+                    if point.starts_with(&pods_dir) {
+                        // An unattributed live pod mount may pin a staged
+                        // volume: hold every unstage until it is resolved.
+                        self.report.unresolved_mounts.push(point.to_path_buf());
+                    }
                 }
             }
         }
@@ -254,5 +393,49 @@ pub(crate) fn reconstruct(
     ctx.scan_globals();
     ctx.scan_pods();
     ctx.find_leaks();
+    ctx.report.unresolved_mounts.sort();
+    ctx.report.unresolved_mounts.dedup();
     (ctx.asw, ctx.report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_and_mountinfo_cross_check() {
+        // Reboot: journal complete, mount gone -> re-stage / re-publish.
+        assert_eq!(
+            global_state(JournalState::Complete, false),
+            GlobalMountState::Staging
+        );
+        assert_eq!(
+            pod_state(JournalState::Complete, false),
+            PodMountState::Publishing
+        );
+        // Crash before fsGroup / journal finalization -> not yet Published.
+        assert_eq!(
+            pod_state(JournalState::Pending, true),
+            PodMountState::Publishing
+        );
+        assert_eq!(
+            pod_state(JournalState::Complete, true),
+            PodMountState::Published
+        );
+        assert_eq!(
+            global_state(JournalState::Pending, true),
+            GlobalMountState::Staged
+        );
+        assert_eq!(
+            pod_state(JournalState::TearingDown, true),
+            PodMountState::Unpublishing
+        );
+    }
+
+    #[test]
+    fn hash_dir_names() {
+        assert!(is_sha256_hex(&sha256_hex(b"h")));
+        assert!(!is_sha256_hex("staging"));
+        assert!(!is_sha256_hex(&sha256_hex(b"h").to_uppercase()));
+    }
 }

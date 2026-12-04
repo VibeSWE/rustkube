@@ -38,8 +38,8 @@ use crate::csi::{
     NodeGetVolumeStatsResponse, NodePublishVolumeRequest, NodePublishVolumeResponse, NodeRpcType,
     NodeServiceCapability, NodeStageVolumeRequest, NodeStageVolumeResponse,
     NodeUnpublishVolumeRequest, NodeUnpublishVolumeResponse, NodeUnstageVolumeRequest,
-    NodeUnstageVolumeResponse, PluginCapability, PluginCapabilityService, PluginServiceType,
-    ProbeResponse, Topology, UsageUnit, VolumeCondition, VolumeUsage,
+    NodeUnstageVolumeResponse, PluginCapability, PluginServiceType, ProbeResponse, Topology,
+    UsageUnit, VolumeCondition, VolumeUsage,
 };
 use crate::grpc::{decode_unary_frame, encode_frame};
 use crate::proto::Message;
@@ -110,10 +110,13 @@ async fn handle<H: GrpcHandler>(handler: Arc<H>, req: Request<Incoming>) -> Resp
     };
     match result {
         Ok(bytes) => {
+            let frame = match encode_frame(&bytes) {
+                Ok(f) => f,
+                Err(status) => return trailers_only(&status),
+            };
             let mut trailers = HeaderMap::new();
             trailers.insert("grpc-status", HeaderValue::from_static("0"));
-            let body = Full::new(encode_frame(&bytes))
-                .with_trailers(std::future::ready(Some(Ok(trailers))));
+            let body = Full::new(frame).with_trailers(std::future::ready(Some(Ok(trailers))));
             let mut resp = Response::new(Either::Right(body));
             resp.headers_mut().insert(
                 http::header::CONTENT_TYPE,
@@ -399,6 +402,10 @@ struct DriverState {
     published: BTreeMap<String, String>,
     in_flight: BTreeMap<String, u32>,
     max_in_flight_per_volume: u32,
+    /// Every decoded `NodeStageVolume` request, in arrival order.
+    stage_requests: Vec<NodeStageVolumeRequest>,
+    /// Every decoded `NodePublishVolume` request, in arrival order.
+    publish_requests: Vec<NodePublishVolumeRequest>,
 }
 
 struct DriverInner {
@@ -540,6 +547,18 @@ impl MockCsiDriver {
         self.lock().published.clone()
     }
 
+    /// Every `NodeStageVolume` request received (decoded), in arrival order.
+    #[must_use]
+    pub fn stage_requests(&self) -> Vec<NodeStageVolumeRequest> {
+        self.lock().stage_requests.clone()
+    }
+
+    /// Every `NodePublishVolume` request received (decoded), in arrival order.
+    #[must_use]
+    pub fn publish_requests(&self) -> Vec<NodePublishVolumeRequest> {
+        self.lock().publish_requests.clone()
+    }
+
     /// Highest number of concurrent volume RPCs observed on one volume id.
     #[must_use]
     pub fn max_in_flight_per_volume(&self) -> u32 {
@@ -613,21 +632,28 @@ impl MockCsiDriver {
                 "NodeStageVolume unsupported",
             ));
         }
-        let mut st = self.lock();
-        match st.staged.get(&req.volume_id) {
-            Some(p) if *p == req.staging_target_path => Ok(None),
+        // Decide under the lock, format any error after releasing it.
+        let conflict = {
+            let mut st = self.lock();
+            match st.staged.get(&req.volume_id) {
+                Some(p) if *p == req.staging_target_path => return Ok(None),
+                Some(p) => Some(p.clone()),
+                None => {
+                    st.staged
+                        .insert(req.volume_id.clone(), req.staging_target_path.clone());
+                    None
+                }
+            }
+        };
+        match conflict {
             Some(p) => Err(Status::new(
                 Code::AlreadyExists,
                 format!("volume {} already staged at {p}", req.volume_id),
             )),
-            None => {
-                st.staged
-                    .insert(req.volume_id.clone(), req.staging_target_path.clone());
-                Ok(Some(MountEvent::Staged {
-                    volume_id: req.volume_id.clone(),
-                    path: req.staging_target_path.clone(),
-                }))
-            }
+            None => Ok(Some(MountEvent::Staged {
+                volume_id: req.volume_id.clone(),
+                path: req.staging_target_path.clone(),
+            })),
         }
     }
 
@@ -638,20 +664,24 @@ impl MockCsiDriver {
                 "volume_id and staging_target_path are required",
             ));
         }
-        let mut st = self.lock();
-        if st.published.values().any(|v| *v == req.volume_id) {
+        let removed = {
+            let mut st = self.lock();
+            if st.published.values().any(|v| *v == req.volume_id) {
+                None
+            } else {
+                Some(st.staged.remove(&req.volume_id))
+            }
+        };
+        let Some(removed) = removed else {
             return Err(Status::new(
                 Code::FailedPrecondition,
                 format!("volume {} is still published", req.volume_id),
             ));
-        }
-        Ok(st
-            .staged
-            .remove(&req.volume_id)
-            .map(|path| MountEvent::Unstaged {
-                volume_id: req.volume_id.clone(),
-                path,
-            }))
+        };
+        Ok(removed.map(|path| MountEvent::Unstaged {
+            volume_id: req.volume_id.clone(),
+            path,
+        }))
     }
 
     fn apply_publish(&self, req: &NodePublishVolumeRequest) -> Result<Option<MountEvent>, Status> {
@@ -667,35 +697,46 @@ impl MockCsiDriver {
                 "volume_capability is required",
             ));
         }
-        let mut st = self.lock();
-        if self.has_cap(NodeRpcType::StageUnstageVolume) {
-            match st.staged.get(&req.volume_id) {
-                Some(p) if *p == req.staging_target_path => {}
-                _ => {
-                    return Err(Status::new(
-                        Code::FailedPrecondition,
-                        format!(
-                            "volume {} is not staged at {:?}",
-                            req.volume_id, req.staging_target_path
-                        ),
-                    ));
+        enum Verdict {
+            Done,
+            NotStaged,
+            Holds(String),
+            Applied,
+        }
+        let needs_stage = self.has_cap(NodeRpcType::StageUnstageVolume);
+        let verdict = {
+            let mut st = self.lock();
+            if needs_stage && st.staged.get(&req.volume_id) != Some(&req.staging_target_path) {
+                Verdict::NotStaged
+            } else {
+                match st.published.get(&req.target_path) {
+                    Some(v) if *v == req.volume_id => Verdict::Done,
+                    Some(v) => Verdict::Holds(v.clone()),
+                    None => {
+                        st.published
+                            .insert(req.target_path.clone(), req.volume_id.clone());
+                        Verdict::Applied
+                    }
                 }
             }
-        }
-        match st.published.get(&req.target_path) {
-            Some(v) if *v == req.volume_id => Ok(None),
-            Some(v) => Err(Status::new(
+        };
+        match verdict {
+            Verdict::Done => Ok(None),
+            Verdict::NotStaged => Err(Status::new(
+                Code::FailedPrecondition,
+                format!(
+                    "volume {} is not staged at {:?}",
+                    req.volume_id, req.staging_target_path
+                ),
+            )),
+            Verdict::Holds(v) => Err(Status::new(
                 Code::AlreadyExists,
                 format!("target {} already holds volume {v}", req.target_path),
             )),
-            None => {
-                st.published
-                    .insert(req.target_path.clone(), req.volume_id.clone());
-                Ok(Some(MountEvent::Published {
-                    volume_id: req.volume_id.clone(),
-                    path: req.target_path.clone(),
-                }))
-            }
+            Verdict::Applied => Ok(Some(MountEvent::Published {
+                volume_id: req.volume_id.clone(),
+                path: req.target_path.clone(),
+            })),
         }
     }
 
@@ -788,12 +829,9 @@ impl MockCsiDriver {
             IDENTITY_GET_PLUGIN_CAPABILITIES => {
                 self.identity_op(method).await?;
                 Ok(GetPluginCapabilitiesResponse {
-                    capabilities: vec![PluginCapability {
-                        service: Some(PluginCapabilityService {
-                            r#type: PluginServiceType::VolumeAccessibilityConstraints.as_i32(),
-                        }),
-                        volume_expansion: None,
-                    }],
+                    capabilities: vec![PluginCapability::service(
+                        PluginServiceType::VolumeAccessibilityConstraints,
+                    )],
                 }
                 .encode_to_vec())
             }
@@ -834,6 +872,7 @@ impl MockCsiDriver {
         match method {
             NODE_STAGE_VOLUME => {
                 let req: NodeStageVolumeRequest = decode(request)?;
+                self.lock().stage_requests.push(req.clone());
                 self.volume_op(method, &req.volume_id, &req.staging_target_path, || {
                     self.apply_stage(&req)
                 })
@@ -850,6 +889,7 @@ impl MockCsiDriver {
             }
             NODE_PUBLISH_VOLUME => {
                 let req: NodePublishVolumeRequest = decode(request)?;
+                self.lock().publish_requests.push(req.clone());
                 self.volume_op(method, &req.volume_id, &req.target_path, || {
                     self.apply_publish(&req)
                 })

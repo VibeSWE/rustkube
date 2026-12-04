@@ -28,24 +28,63 @@ use crate::status::{Code, Status, decode_grpc_message};
 /// Largest response message accepted (gRPC default receive limit, 4 MiB).
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Largest message a gRPC frame can describe (`len` is a `u32`).
+pub const MAX_MESSAGE_SIZE: u32 = u32::MAX;
+
+#[cold]
+#[inline(never)]
+fn too_large_to_send(len: usize, max: usize) -> Status {
+    Status::new(
+        Code::ResourceExhausted,
+        format!("trying to send message larger than max ({len} vs. {max})"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn too_large_to_receive(len: usize) -> Status {
+    Status::new(
+        Code::ResourceExhausted,
+        format!("received message larger than max ({len} vs. {MAX_RESPONSE_BYTES})"),
+    )
+}
+
 /// Encodes a gRPC length-prefixed (uncompressed) message frame.
-#[must_use]
-pub fn encode_frame(message: &[u8]) -> Bytes {
+///
+/// # Errors
+/// `RESOURCE_EXHAUSTED` when `message` exceeds [`MAX_MESSAGE_SIZE`] (the
+/// length is checked *before* framing, never silently truncated).
+pub fn encode_frame(message: &[u8]) -> Result<Bytes, Status> {
+    let len = u32::try_from(message.len()).map_err(|_overflow| {
+        too_large_to_send(
+            message.len(),
+            usize::try_from(MAX_MESSAGE_SIZE).unwrap_or(usize::MAX),
+        )
+    })?;
     let mut out = Vec::with_capacity(5 + message.len());
     out.push(0);
-    // gRPC frames carry a u32 length; CSI messages are far below 4 GiB and
-    // oversize ones are rejected by the peer's receive limit anyway.
-    let len = u32::try_from(message.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(message);
-    Bytes::from(out)
+    Ok(Bytes::from(out))
+}
+
+/// [`encode_frame`] with a tighter send limit (`max_send_message_size`).
+///
+/// # Errors
+/// `RESOURCE_EXHAUSTED` when `message` is longer than `max`.
+pub fn encode_frame_with_limit(message: &[u8], max: usize) -> Result<Bytes, Status> {
+    if message.len() > max {
+        return Err(too_large_to_send(message.len(), max));
+    }
+    encode_frame(message)
 }
 
 /// Decodes exactly one uncompressed message frame from a unary body.
 ///
 /// # Errors
 /// `INTERNAL` for truncated/compressed frames, `UNIMPLEMENTED`-style trailing
-/// data is rejected as `INTERNAL` too (unary calls carry exactly one message).
+/// data is rejected as `INTERNAL` too (unary calls carry exactly one message);
+/// `RESOURCE_EXHAUSTED` for a frame longer than [`MAX_RESPONSE_BYTES`].
 pub fn decode_unary_frame(mut body: Bytes) -> Result<Bytes, Status> {
     if body.len() < 5 {
         return Err(Status::new(Code::Internal, "truncated gRPC message frame"));
@@ -58,6 +97,9 @@ pub fn decode_unary_frame(mut body: Bytes) -> Result<Bytes, Status> {
         ));
     }
     let len = usize::try_from(body.get_u32()).unwrap_or(usize::MAX);
+    if len > MAX_RESPONSE_BYTES {
+        return Err(too_large_to_receive(len));
+    }
     if body.len() < len {
         return Err(Status::new(
             Code::Internal,
@@ -197,7 +239,7 @@ impl UdsChannel {
         request: &Req,
         timeout: Duration,
     ) -> Result<Resp, Status> {
-        let body = encode_frame(&request.encode_to_vec());
+        let body = encode_frame(&request.encode_to_vec())?;
         match tokio::time::timeout(timeout, self.unary_raw(method, body, timeout)).await {
             Ok(Ok(bytes)) => Resp::decode(&bytes)
                 .map_err(|e| Status::new(Code::Internal, format!("decode {method} response: {e}"))),
@@ -257,7 +299,17 @@ impl UdsChannel {
         let collected = Limited::new(incoming, MAX_RESPONSE_BYTES + 5)
             .collect()
             .await
-            .map_err(|e| Status::new(Code::Unavailable, format!("{method}: read response: {e}")))?;
+            .map_err(|e| {
+                // A body over the receive limit is the peer's fault, not a
+                // transport failure: surface it like grpc-go does.
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
+                    too_large_to_receive(MAX_RESPONSE_BYTES + 1)
+                } else {
+                    Status::new(Code::Unavailable, format!("{method}: read response: {e}"))
+                }
+            })?;
         let trailers_ok = match collected.trailers() {
             Some(t) => status_from_headers(t)?,
             None => false,
@@ -278,7 +330,7 @@ mod tests {
 
     #[test]
     fn frame_roundtrip_and_rejections() {
-        let f = encode_frame(b"abc");
+        let f = encode_frame(b"abc").unwrap();
         assert_eq!(&f[..], &[0, 0, 0, 0, 3, b'a', b'b', b'c']);
         assert_eq!(&decode_unary_frame(f).unwrap()[..], b"abc");
         assert_eq!(
@@ -290,6 +342,26 @@ mod tests {
         assert!(decode_unary_frame(Bytes::from_static(&[1, 0, 0, 0, 0])).is_err());
         assert!(decode_unary_frame(Bytes::from_static(&[0, 0, 0, 0, 2, 1])).is_err());
         assert!(decode_unary_frame(Bytes::from_static(&[0, 0, 0, 0, 0, 9])).is_err());
+    }
+
+    #[test]
+    fn oversize_frames_are_resource_exhausted() {
+        // Outbound: checked before framing, never truncated.
+        assert_eq!(
+            encode_frame_with_limit(b"abcd", 3).unwrap_err().code(),
+            Code::ResourceExhausted
+        );
+        assert_eq!(
+            &encode_frame_with_limit(b"abc", 3).unwrap()[..],
+            &[0, 0, 0, 0, 3, b'a', b'b', b'c']
+        );
+        // Inbound: a frame declaring more than the receive limit.
+        let too_big = u32::try_from(MAX_RESPONSE_BYTES + 1).unwrap().to_be_bytes();
+        let frame = Bytes::from(vec![0, too_big[0], too_big[1], too_big[2], too_big[3]]);
+        assert_eq!(
+            decode_unary_frame(frame).unwrap_err().code(),
+            Code::ResourceExhausted
+        );
     }
 
     #[test]

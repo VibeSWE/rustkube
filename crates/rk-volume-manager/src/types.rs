@@ -153,7 +153,27 @@ impl VolumePlugin {
     }
 }
 
+/// `CSIDriver.spec.fsGroupPolicy`: whether the kubelet applies `fsGroup`
+/// ownership itself when the driver does not take `VOLUME_MOUNT_GROUP`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FsGroupPolicy {
+    /// `None`: never change ownership.
+    None,
+    /// `File`: always apply `fsGroup`.
+    File,
+    /// `ReadWriteOnceWithFSType` (default): only with an explicit `fsType`
+    /// and a single-node-writer access mode (inline volumes always qualify).
+    #[default]
+    ReadWriteOnceWithFsType,
+}
+
 /// A CSI volume (PV-backed or inline ephemeral).
+///
+/// One instance is kept *per consuming pod* (in [`crate::DesiredMount`]):
+/// the publish-time settings (`read_only`, `publish_context`,
+/// `publish_secrets`, `access_mode`, `mount_flags`, ...) of one pod never
+/// overwrite another pod's, while the single global stage of the
+/// `(driver, volume_handle)` uses the latest spec.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CsiVolumeSpec {
     /// Driver name.
@@ -182,6 +202,8 @@ pub struct CsiVolumeSpec {
     pub publish_secrets: BTreeMap<String, String>,
     /// Inline (`Ephemeral` lifecycle): pod-scoped, never staged.
     pub ephemeral: bool,
+    /// `CSIDriver.spec.fsGroupPolicy`.
+    pub fs_group_policy: FsGroupPolicy,
 }
 
 impl CsiVolumeSpec {
@@ -239,10 +261,42 @@ impl CsiVolumeSpec {
             return VolumeCapability::block(mode);
         }
         let mut cap = VolumeCapability::mount(&self.fs_type, self.mount_flags.clone(), mode);
-        if let (Some(gid), Some(m)) = (mount_group, cap.mount.as_mut()) {
+        if let (Some(gid), Some(m)) = (mount_group, cap.as_mount_mut()) {
             m.volume_mount_group = gid.to_string();
         }
         cap
+    }
+
+    /// The `fsGroup` the kubelet must apply itself after `NodePublishVolume`
+    /// (upstream `supportsFSGroup`): none when the driver took it via
+    /// `VOLUME_MOUNT_GROUP`, for raw block, or when the [`FsGroupPolicy`]
+    /// excludes this volume (`ReadWriteOnceWithFSType` needs an `fsType`
+    /// and a single-node-writer access mode, so RWX volumes are skipped).
+    #[must_use]
+    pub fn local_fs_group(&self, fs_group: Option<u32>, driver_mount_group: bool) -> Option<u32> {
+        let gid = fs_group?;
+        if driver_mount_group || self.block {
+            return None;
+        }
+        match self.fs_group_policy {
+            FsGroupPolicy::None => None,
+            FsGroupPolicy::File => Some(gid),
+            FsGroupPolicy::ReadWriteOnceWithFsType => {
+                if self.fs_type.is_empty() {
+                    return None;
+                }
+                let rwo = self.ephemeral
+                    || matches!(
+                        self.access_mode,
+                        Some(
+                            AccessModeKind::SingleNodeWriter
+                                | AccessModeKind::SingleNodeSingleWriter
+                                | AccessModeKind::SingleNodeMultiWriter
+                        )
+                    );
+                rwo.then_some(gid)
+            }
+        }
     }
 }
 
@@ -312,6 +366,23 @@ impl VolumeSpec {
         match self {
             Self::Csi(c) if !c.ephemeral => UniqueVolumeName::csi(&c.driver, &c.volume_handle),
             other => UniqueVolumeName::pod_scoped(other.plugin(), pod, spec_name),
+        }
+    }
+
+    /// Durable on-disk directory name under
+    /// `pods/<uid>/volumes/<plugin>/` (upstream `spec.Name()`): the PV name
+    /// for PV-backed CSI volumes, the pod's volume name (`alias`) otherwise.
+    /// A pod mounting PV `pvc-123` as `data` therefore publishes at
+    /// `kubernetes.io~csi/pvc-123/mount`, exactly like stock kubelet.
+    #[must_use]
+    pub fn dir_name<'a>(&'a self, alias: &'a str) -> &'a str {
+        match self {
+            Self::Csi(CsiVolumeSpec {
+                ephemeral: false,
+                pv_name: Some(pv),
+                ..
+            }) => pv,
+            _ => alias,
         }
     }
 }
@@ -535,6 +606,55 @@ mod tests {
             VolumeSpec::Csi(spec).unique_name(&pod, "v").as_str(),
             "kubernetes.io/csi/p1-v"
         );
+    }
+
+    #[test]
+    fn dir_name_is_the_pv_name_for_pv_backed_csi() {
+        let pv = VolumeSpec::Csi(CsiVolumeSpec {
+            driver: "d".into(),
+            volume_handle: "h".into(),
+            pv_name: Some("pvc-123".into()),
+            ..CsiVolumeSpec::default()
+        });
+        assert_eq!(pv.dir_name("app-data"), "pvc-123");
+        let ed = VolumeSpec::EmptyDir {
+            medium: EmptyDirMedium::Disk,
+        };
+        assert_eq!(ed.dir_name("cache"), "cache");
+    }
+
+    #[test]
+    fn local_fs_group_follows_policy_and_access_mode() {
+        let rwo = CsiVolumeSpec {
+            fs_type: "ext4".into(),
+            access_mode: Some(AccessModeKind::SingleNodeWriter),
+            ..CsiVolumeSpec::default()
+        };
+        assert_eq!(rwo.local_fs_group(Some(7), false), Some(7));
+        assert_eq!(rwo.local_fs_group(Some(7), true), None, "driver took it");
+        assert_eq!(rwo.local_fs_group(None, false), None);
+        let rwx = CsiVolumeSpec {
+            access_mode: Some(AccessModeKind::MultiNodeMultiWriter),
+            ..rwo.clone()
+        };
+        assert_eq!(rwx.local_fs_group(Some(7), false), None, "RWX skipped");
+        let no_fs = CsiVolumeSpec {
+            fs_type: String::new(),
+            ..rwo.clone()
+        };
+        assert_eq!(no_fs.local_fs_group(Some(7), false), None);
+        let file = CsiVolumeSpec {
+            fs_group_policy: FsGroupPolicy::File,
+            ..rwx.clone()
+        };
+        assert_eq!(file.local_fs_group(Some(7), false), Some(7));
+        let none = CsiVolumeSpec {
+            fs_group_policy: FsGroupPolicy::None,
+            ..rwo.clone()
+        };
+        assert_eq!(none.local_fs_group(Some(7), false), None);
+        let block = CsiVolumeSpec { block: true, ..rwo };
+        assert_eq!(block.local_fs_group(Some(7), false), None);
     }
 
     #[test]

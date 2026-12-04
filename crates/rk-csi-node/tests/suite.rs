@@ -6,7 +6,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use bytes::Bytes;
 
 use rk_csi_node::csi::{
     AccessModeKind, CapacityRange, GetPluginInfoRequest, GetPluginInfoResponse, NODE_GET_INFO,
@@ -16,11 +20,13 @@ use rk_csi_node::csi::{
     VolumeCapability,
 };
 use rk_csi_node::grpc::UdsChannel;
-use rk_csi_node::mock::{Fault, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+use rk_csi_node::mock::{
+    Fault, GrpcHandler, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent, serve_uds,
+};
 use rk_csi_node::registration::{DEVICE_PLUGIN_TYPE, PluginInfo};
 use rk_csi_node::{
     Code, CsiNodeClient, CsiPluginRegistry, NodeCapabilities, PluginWatcher, PluginWatcherConfig,
-    WatcherEvent,
+    RegisteredCsiDriver, Status, WatcherEvent,
 };
 use tokio::sync::broadcast;
 
@@ -49,6 +55,8 @@ fn watcher_config(dir: &Path) -> PluginWatcherConfig {
     let mut c = PluginWatcherConfig::new(dir);
     c.rpc_timeout = Duration::from_secs(2);
     c.fallback_poll_interval = Duration::from_millis(50);
+    c.retry_initial_backoff = Duration::from_millis(20);
+    c.retry_max_backoff = Duration::from_millis(200);
     c
 }
 
@@ -328,8 +336,7 @@ async fn check_identity(c: &CsiNodeClient) {
     let caps = c.get_plugin_capabilities().await.unwrap();
     assert_eq!(
         caps.capabilities[0]
-            .service
-            .as_ref()
+            .as_service()
             .map(|s| PluginServiceType::from_i32(s.r#type)),
         Some(PluginServiceType::VolumeAccessibilityConstraints)
     );
@@ -594,4 +601,177 @@ async fn deadline_cancellation_and_reconnect() {
     // Nothing listening at all.
     let none = CsiNodeClient::new(e.plugin_dir.join("missing.sock"), Duration::from_secs(1));
     assert_eq!(none.probe().await.unwrap_err().code(), Code::Unavailable);
+}
+
+// ---------------------------------------------------------------- wire interop
+
+/// A `pluginregistration.Registration` server answering with hand-crafted
+/// protobuf bytes (independent of the production encoder) and recording the
+/// raw request bytes it receives.
+struct RawRegistrar {
+    get_info: Vec<u8>,
+    get_info_requests: Mutex<Vec<Vec<u8>>>,
+    notify_requests: Mutex<Vec<Vec<u8>>>,
+    /// `NotifyRegistrationStatus` calls to fail with `UNAVAILABLE` first.
+    notify_failures: AtomicUsize,
+}
+
+impl GrpcHandler for RawRegistrar {
+    async fn call(&self, method: &str, request: Bytes) -> Result<Vec<u8>, Status> {
+        match method {
+            "/pluginregistration.Registration/GetInfo" => {
+                self.get_info_requests
+                    .lock()
+                    .unwrap()
+                    .push(request.to_vec());
+                Ok(self.get_info.clone())
+            }
+            "/pluginregistration.Registration/NotifyRegistrationStatus" => {
+                self.notify_requests.lock().unwrap().push(request.to_vec());
+                let left = self.notify_failures.load(Ordering::SeqCst);
+                if left > 0 {
+                    self.notify_failures.store(left - 1, Ordering::SeqCst);
+                    return Err(Status::new(Code::Unavailable, "registrar restarting"));
+                }
+                Ok(Vec::new())
+            }
+            _ => Err(Status::new(Code::Unimplemented, "unknown method")),
+        }
+    }
+}
+
+/// Never answers (a wedged plugin).
+struct Hanging;
+
+impl GrpcHandler for Hanging {
+    async fn call(&self, _method: &str, _request: Bytes) -> Result<Vec<u8>, Status> {
+        std::future::pending().await
+    }
+}
+
+/// Answers every call with an over-limit message.
+struct Oversize;
+
+impl GrpcHandler for Oversize {
+    async fn call(&self, _method: &str, _request: Bytes) -> Result<Vec<u8>, Status> {
+        Ok(vec![0; rk_csi_node::grpc::MAX_RESPONSE_BYTES + 1])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_wire_registration_interop_and_rollback_retry() {
+    let e = env();
+    let csi_sock = e.plugin_dir.join("raw.sock");
+    let driver = mock_driver("raw.csi");
+    let _csi = driver.serve(&csi_sock).unwrap();
+    let endpoint = csi_sock.to_string_lossy().into_owned();
+    let ep_len = u8::try_from(endpoint.len()).unwrap();
+    assert!(ep_len < 0x80, "single-byte length prefix");
+    // PluginInfo { type = 1; name = 2; endpoint = 3; supported_versions = 4 }
+    // exactly as protoc-generated Go code (stock node-driver-registrar) emits it.
+    let mut get_info = vec![0x0a, 9];
+    get_info.extend_from_slice(b"CSIPlugin");
+    get_info.extend_from_slice(&[0x12, 7]);
+    get_info.extend_from_slice(b"raw.csi");
+    get_info.extend_from_slice(&[0x1a, ep_len]);
+    get_info.extend_from_slice(endpoint.as_bytes());
+    get_info.extend_from_slice(&[0x22, 5]);
+    get_info.extend_from_slice(b"1.0.0");
+    let reg = Arc::new(RawRegistrar {
+        get_info,
+        get_info_requests: Mutex::new(Vec::new()),
+        notify_requests: Mutex::new(Vec::new()),
+        notify_failures: AtomicUsize::new(2),
+    });
+    let registry = CsiPluginRegistry::new();
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
+    let _srv = serve_uds(&e.reg_dir.join("raw-reg.sock"), Arc::clone(&reg)).unwrap();
+    // NotifyRegistrationStatus(true) fails twice: the registration is rolled
+    // back and retried with backoff until the plugin acknowledges it.
+    tokio::time::timeout(T, async {
+        while reg.notify_requests.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("registration retried after rollback");
+    let d = registry.wait_for_driver("raw.csi", T).await.unwrap();
+    assert_eq!(d.endpoint, csi_sock);
+    assert_eq!(d.supported_versions, ["1.0.0"]);
+    let notifies = reg.notify_requests.lock().unwrap().clone();
+    assert_eq!(notifies.len(), 3, "two rolled-back attempts, then success");
+    for raw in &notifies {
+        // RegistrationStatus { plugin_registered = 1: true } — and nothing else.
+        assert_eq!(raw.as_slice(), [0x08, 0x01]);
+    }
+    let infos = reg.get_info_requests.lock().unwrap().clone();
+    assert_eq!(infos.len(), 3);
+    assert!(
+        infos.iter().all(Vec::is_empty),
+        "InfoRequest {{}} is empty on the wire"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_registry_entries_are_deregistered_on_startup() {
+    let e = env();
+    let registry = CsiPluginRegistry::new();
+    let stale = |name: &str, socket: PathBuf| RegisteredCsiDriver {
+        name: name.to_owned(),
+        endpoint: e.plugin_dir.join(format!("{name}.sock")),
+        registration_socket: socket,
+        supported_versions: vec!["1.0.0".into()],
+        vendor_version: String::new(),
+        node_id: "n".into(),
+        max_volumes_per_node: None,
+        topology: BTreeMap::new(),
+        capabilities: NodeCapabilities::NONE,
+        client: CsiNodeClient::new(e.plugin_dir.join(format!("{name}.sock")), T),
+    };
+    // Announced through a socket of the watched dir that no longer exists.
+    registry.register(stale("gone.csi", e.reg_dir.join("gone.sock")));
+    // Registered through some other directory: not ours to reconcile.
+    registry.register(stale("other.csi", e.plugin_dir.join("other-reg.sock")));
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
+    assert!(registry.wait_for_driver_removed("gone.csi", T).await);
+    assert!(registry.get("other.csi").is_some());
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_is_prompt_while_handshakes_hang() {
+    let e = env();
+    let mut servers = Vec::new();
+    for i in 0..3 {
+        servers
+            .push(serve_uds(&e.reg_dir.join(format!("hang{i}.sock")), Arc::new(Hanging)).unwrap());
+    }
+    let mut cfg = watcher_config(&e.reg_dir);
+    cfg.rpc_timeout = Duration::from_secs(60);
+    let handle = PluginWatcher::new(cfg, CsiPluginRegistry::new()).spawn();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), handle.shutdown())
+            .await
+            .is_ok(),
+        "shutdown must not wait for 3 x 60 s handshakes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversize_response_is_resource_exhausted() {
+    let e = env();
+    let sock = e.plugin_dir.join("big.sock");
+    let _srv = serve_uds(&sock, Arc::new(Oversize)).unwrap();
+    let ch = UdsChannel::new(&sock);
+    let err = ch
+        .unary::<rk_csi_node::csi::ProbeRequest, rk_csi_node::csi::ProbeResponse>(
+            "/csi.v1.Identity/Probe",
+            &rk_csi_node::csi::ProbeRequest {},
+            T,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted, "{err}");
 }

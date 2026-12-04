@@ -4,10 +4,12 @@
 //! Enum-typed fields are carried as raw `i32` (proto3 open enums: unknown
 //! values from newer drivers survive a decode/encode roundtrip); typed views
 //! are provided by [`NodeRpcType`], [`AccessModeKind`], [`PluginServiceType`],
-//! [`VolumeExpansionType`] and [`UsageUnit`].
+//! [`VolumeExpansionType`] and [`UsageUnit`]. Multi-arm `oneof`s
+//! ([`AccessType`], [`PluginCapabilityType`]) are Rust enums.
 
 use std::collections::BTreeMap;
 
+use crate::proto::{DecodeError, Decoder, Message, WireType, field};
 use crate::proto_message;
 
 /// `/csi.v1.Identity/GetPluginInfo`.
@@ -73,13 +75,94 @@ proto_message! {
     }
 }
 
-proto_message! {
-    /// `PluginCapability { oneof type { Service service = 1; VolumeExpansion volume_expansion = 2; } }`.
-    PluginCapability {
-        /// `service` arm.
-        1 => service: Option<PluginCapabilityService> = message,
-        /// `volume_expansion` arm.
-        2 => volume_expansion: Option<PluginCapabilityVolumeExpansion> = message,
+/// `PluginCapability.type` oneof (exactly one arm on the wire).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginCapabilityType {
+    /// `Service service = 1`.
+    Service(PluginCapabilityService),
+    /// `VolumeExpansion volume_expansion = 2`.
+    VolumeExpansion(PluginCapabilityVolumeExpansion),
+}
+
+/// `PluginCapability { oneof type { Service service = 1; VolumeExpansion volume_expansion = 2; } }`.
+///
+/// The `oneof` is a Rust enum: encoding emits at most one arm and decoding
+/// follows protobuf semantics (a repeated arm merges into itself, a different
+/// arm replaces the previous one: last arm wins).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginCapability {
+    /// The `type` oneof (`None` when unset or an unknown arm).
+    pub r#type: Option<PluginCapabilityType>,
+}
+
+impl PluginCapability {
+    /// A `service` capability.
+    #[must_use]
+    pub fn service(kind: PluginServiceType) -> Self {
+        Self {
+            r#type: Some(PluginCapabilityType::Service(PluginCapabilityService {
+                r#type: kind.as_i32(),
+            })),
+        }
+    }
+
+    /// The `service` arm, if set.
+    #[must_use]
+    pub fn as_service(&self) -> Option<&PluginCapabilityService> {
+        match &self.r#type {
+            Some(PluginCapabilityType::Service(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The `volume_expansion` arm, if set.
+    #[must_use]
+    pub fn as_volume_expansion(&self) -> Option<&PluginCapabilityVolumeExpansion> {
+        match &self.r#type {
+            Some(PluginCapabilityType::VolumeExpansion(v)) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+impl Message for PluginCapability {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        match &self.r#type {
+            Some(PluginCapabilityType::Service(m)) => field::message::encode_present(1, m, buf),
+            Some(PluginCapabilityType::VolumeExpansion(m)) => {
+                field::message::encode_present(2, m, buf);
+            }
+            None => {}
+        }
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire: WireType,
+        dec: &mut Decoder<'_>,
+    ) -> Result<(), DecodeError> {
+        match tag {
+            1 => {
+                let mut arm = match self.r#type.take() {
+                    Some(PluginCapabilityType::Service(m)) => Some(m),
+                    _ => None,
+                };
+                field::message::merge(&mut arm, wire, dec)?;
+                self.r#type = arm.map(PluginCapabilityType::Service);
+                Ok(())
+            }
+            2 => {
+                let mut arm = match self.r#type.take() {
+                    Some(PluginCapabilityType::VolumeExpansion(m)) => Some(m),
+                    _ => None,
+                };
+                field::message::merge(&mut arm, wire, dec)?;
+                self.r#type = arm.map(PluginCapabilityType::VolumeExpansion);
+                Ok(())
+            }
+            _ => dec.skip(wire),
+        }
     }
 }
 
@@ -217,15 +300,66 @@ proto_message! {
     }
 }
 
-proto_message! {
-    /// `VolumeCapability { oneof access_type { block = 1; mount = 2; } AccessMode access_mode = 3; }`.
-    VolumeCapability {
-        /// Raw block access.
-        1 => block: Option<BlockVolume> = message,
-        /// Filesystem access.
-        2 => mount: Option<MountVolume> = message,
-        /// Access mode.
-        3 => access_mode: Option<AccessMode> = message,
+/// `VolumeCapability.access_type` oneof (exactly one arm on the wire).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessType {
+    /// `BlockVolume block = 1`: raw block access.
+    Block(BlockVolume),
+    /// `MountVolume mount = 2`: filesystem access.
+    Mount(MountVolume),
+}
+
+/// `VolumeCapability { oneof access_type { block = 1; mount = 2; } AccessMode access_mode = 3; }`.
+///
+/// `access_type` is a Rust enum: encoding emits exactly the one set arm and
+/// decoding follows protobuf `oneof` semantics (the same arm twice merges, a
+/// different arm replaces the earlier one: last arm wins).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeCapability {
+    /// The `access_type` oneof (`None` when unset).
+    pub access_type: Option<AccessType>,
+    /// Access mode.
+    pub access_mode: Option<AccessMode>,
+}
+
+impl Message for VolumeCapability {
+    fn encode_raw(&self, buf: &mut Vec<u8>) {
+        match &self.access_type {
+            Some(AccessType::Block(m)) => field::message::encode_present(1, m, buf),
+            Some(AccessType::Mount(m)) => field::message::encode_present(2, m, buf),
+            None => {}
+        }
+        field::message::encode(3, &self.access_mode, buf);
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire: WireType,
+        dec: &mut Decoder<'_>,
+    ) -> Result<(), DecodeError> {
+        match tag {
+            1 => {
+                let mut arm = match self.access_type.take() {
+                    Some(AccessType::Block(m)) => Some(m),
+                    _ => None,
+                };
+                field::message::merge(&mut arm, wire, dec)?;
+                self.access_type = arm.map(AccessType::Block);
+                Ok(())
+            }
+            2 => {
+                let mut arm = match self.access_type.take() {
+                    Some(AccessType::Mount(m)) => Some(m),
+                    _ => None,
+                };
+                field::message::merge(&mut arm, wire, dec)?;
+                self.access_type = arm.map(AccessType::Mount);
+                Ok(())
+            }
+            3 => field::message::merge(&mut self.access_mode, wire, dec),
+            _ => dec.skip(wire),
+        }
     }
 }
 
@@ -234,12 +368,11 @@ impl VolumeCapability {
     #[must_use]
     pub fn mount(fs_type: &str, mount_flags: Vec<String>, mode: AccessModeKind) -> Self {
         Self {
-            block: None,
-            mount: Some(MountVolume {
+            access_type: Some(AccessType::Mount(MountVolume {
                 fs_type: fs_type.to_owned(),
                 mount_flags,
                 volume_mount_group: String::new(),
-            }),
+            })),
             access_mode: Some(AccessMode {
                 mode: mode.as_i32(),
             }),
@@ -250,12 +383,34 @@ impl VolumeCapability {
     #[must_use]
     pub fn block(mode: AccessModeKind) -> Self {
         Self {
-            block: Some(BlockVolume {}),
-            mount: None,
+            access_type: Some(AccessType::Block(BlockVolume {})),
             access_mode: Some(AccessMode {
                 mode: mode.as_i32(),
             }),
         }
+    }
+
+    /// The `mount` arm, if set.
+    #[must_use]
+    pub fn as_mount(&self) -> Option<&MountVolume> {
+        match &self.access_type {
+            Some(AccessType::Mount(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The `mount` arm, mutably.
+    pub fn as_mount_mut(&mut self) -> Option<&mut MountVolume> {
+        match &mut self.access_type {
+            Some(AccessType::Mount(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Whether the `block` arm is set.
+    #[must_use]
+    pub fn is_block(&self) -> bool {
+        matches!(self.access_type, Some(AccessType::Block(_)))
     }
 }
 
@@ -642,7 +797,6 @@ proto_message! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::Message;
 
     #[test]
     fn node_stage_request_matches_protoc_layout() {
@@ -695,6 +849,68 @@ mod tests {
                 ready: Some(BoolValue { value: false })
             }
             .is_ready()
+        );
+    }
+
+    #[test]
+    fn access_type_oneof_last_arm_wins_in_both_wire_orders() {
+        // mount{fs_type:"x"} then block{}: block wins.
+        let mount_then_block = [0x12, 3, 0x0a, 1, b'x', 0x0a, 0];
+        let cap = VolumeCapability::decode(&mount_then_block).unwrap();
+        assert!(cap.is_block());
+        assert_eq!(cap.as_mount(), None);
+        // block{} then mount{fs_type:"x"}: mount wins.
+        let block_then_mount = [0x0a, 0, 0x12, 3, 0x0a, 1, b'x'];
+        let cap = VolumeCapability::decode(&block_then_mount).unwrap();
+        assert!(!cap.is_block());
+        assert_eq!(cap.as_mount().map(|m| m.fs_type.as_str()), Some("x"));
+        // Encoding emits exactly the one arm.
+        assert_eq!(cap.encode_to_vec(), [0x12, 3, 0x0a, 1, b'x']);
+        // The same arm twice merges (protobuf message-merge semantics).
+        let merged = [0x12, 3, 0x0a, 1, b'x', 0x12, 3, 0x12, 1, b'f'];
+        let cap = VolumeCapability::decode(&merged).unwrap();
+        let m = cap.as_mount().unwrap();
+        assert_eq!(
+            (m.fs_type.as_str(), m.mount_flags.as_slice()),
+            ("x", &["f".to_owned()][..])
+        );
+        let block = VolumeCapability::block(AccessModeKind::SingleNodeWriter);
+        assert_eq!(block.encode_to_vec(), [0x0a, 0, 0x1a, 2, 0x08, 1]);
+        assert_eq!(
+            VolumeCapability::decode(&block.encode_to_vec()).unwrap(),
+            block
+        );
+    }
+
+    #[test]
+    fn plugin_capability_oneof_last_arm_wins_in_both_wire_orders() {
+        // service{type:1} then volume_expansion{type:1}.
+        let svc_then_exp = [0x0a, 2, 0x08, 1, 0x12, 2, 0x08, 1];
+        let cap = PluginCapability::decode(&svc_then_exp).unwrap();
+        assert_eq!(cap.as_service(), None);
+        assert_eq!(
+            cap.as_volume_expansion()
+                .map(|v| VolumeExpansionType::from_i32(v.r#type)),
+            Some(VolumeExpansionType::Online)
+        );
+        assert_eq!(cap.encode_to_vec(), [0x12, 2, 0x08, 1]);
+        let exp_then_svc = [0x12, 2, 0x08, 1, 0x0a, 2, 0x08, 1];
+        let cap = PluginCapability::decode(&exp_then_svc).unwrap();
+        assert_eq!(cap.as_volume_expansion(), None);
+        assert_eq!(
+            cap.as_service()
+                .map(|s| PluginServiceType::from_i32(s.r#type)),
+            Some(PluginServiceType::ControllerService)
+        );
+        assert_eq!(
+            cap,
+            PluginCapability::service(PluginServiceType::ControllerService)
+        );
+        assert_eq!(cap.encode_to_vec(), [0x0a, 2, 0x08, 1]);
+        // Unknown arms are skipped.
+        assert_eq!(
+            PluginCapability::decode(&[0x1a, 0]).unwrap(),
+            PluginCapability::default()
         );
     }
 }

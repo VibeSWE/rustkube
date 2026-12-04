@@ -15,6 +15,8 @@ use crate::types::{PodUid, VolumePlugin};
 
 /// Journal file name (upstream `vol_data.json`).
 pub const VOL_DATA_FILE: &str = "vol_data.json";
+/// Temp file of the atomic journal write.
+pub const VOL_DATA_TMP_FILE: &str = ".vol_data.json.tmp";
 /// CSI per-pod publish target leaf.
 pub const CSI_MOUNT_DIR: &str = "mount";
 /// CSI global staging leaf.

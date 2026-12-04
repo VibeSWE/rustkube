@@ -55,12 +55,13 @@ mod types;
 
 pub use backend::{CsiRegistryBackend, VolumeBackend};
 pub use error::{Error, ErrorKind, Result};
+pub use fsops::MemoryBacking;
 pub use journal::{JournalState, VolData};
 pub use manager::{VolumeManager, VolumeManagerConfig};
 pub use mountinfo::{MountEntry, MountInfoSource, MountTable, ProcSelfMountInfo};
 pub use paths::{
-    CSI_GLOBAL_MOUNT_DIR, CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_FILE, sha256_hex,
-    validate_component,
+    CSI_GLOBAL_MOUNT_DIR, CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_FILE, VOL_DATA_TMP_FILE,
+    sha256_hex, validate_component,
 };
 pub use reconstruct::ReconstructionReport;
 pub use state::{
@@ -68,6 +69,6 @@ pub use state::{
     DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, VolumeStatus,
 };
 pub use types::{
-    CoreVolume, CsiVolumeSpec, MountState, PayloadSpec, PodUid, PodVolume, PodVolumes,
-    UniqueVolumeName, VolumePlugin, VolumeSpec, classify_core_volume,
+    CoreVolume, CsiVolumeSpec, FsGroupPolicy, MountState, PayloadSpec, PodUid, PodVolume,
+    PodVolumes, UniqueVolumeName, VolumePlugin, VolumeSpec, classify_core_volume,
 };

@@ -18,13 +18,24 @@
 //! * `NodeStageVolume` precedes any `NodePublishVolume` when the driver
 //!   advertises `STAGE_UNSTAGE_VOLUME`;
 //! * `NodeUnstageVolume` only runs once *no* pod holds a publication (in any
-//!   state) and no pod desires the volume;
+//!   state) and no pod desires the volume, and never while reconstruction
+//!   found an unattributed live pod mount ([`VolumeManager::unresolved_mounts`]);
 //! * reconstructed state is never torn down before
 //!   [`VolumeManager::mark_desired_state_populated`].
+//!
+//! Per-consumer state: one actor and one global stage per
+//! `(driver, volume_handle)`, but every pod keeps its own [`DesiredMount`]
+//! (its own `readOnly`, publish secrets / context, access mode, `fsGroup`)
+//! and its durable on-disk directory (PV name, like stock kubelet) separate
+//! from its pod-local volume alias. Pods are recorded as consumers of the
+//! global stage in its journal *before* `NodeStageVolume` / each staged
+//! `NodePublishVolume`; the last consumer(s) stay pinned
+//! ([`VolumeManager::is_pod_unmounted`] is `false`) until the global unstage
+//! and its cleanup succeed, across restarts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -38,7 +49,7 @@ use tokio::task::AbortHandle;
 
 use crate::backend::VolumeBackend;
 use crate::error::{Error, ErrorKind, Result};
-use crate::fsops;
+use crate::fsops::{self, MemoryBacking, MemoryPolicy};
 use crate::journal::{JournalState, VolData};
 use crate::mountinfo::{MountInfoSource, MountTable};
 use crate::paths::KubeletPaths;
@@ -62,9 +73,14 @@ pub struct VolumeManagerConfig {
     pub initial_backoff: Duration,
     /// Retry delay cap (upstream `2m2s`).
     pub max_backoff: Duration,
-    /// Back `emptyDir{Memory}` / memory-backed payload volumes with tmpfs
-    /// (needs `CAP_SYS_ADMIN`; disk-backed otherwise).
-    pub memory_backed_volumes: bool,
+    /// How `emptyDir{medium: Memory}` and memory-backed payload volumes
+    /// (Secrets, bound tokens) get their size-capped `tmpfs`.
+    pub memory_backing: MemoryBacking,
+    /// Degrade memory-backed volumes to a disk directory when the `tmpfs`
+    /// cannot be mounted. **Off by default**: a Secret must never silently
+    /// land on disk; the setup error is surfaced instead (the pod stays
+    /// `ContainerCreating` with the error in `wait_for_pod_volumes_mounted`).
+    pub allow_disk_fallback_for_memory_volumes: bool,
 }
 
 impl VolumeManagerConfig {
@@ -76,7 +92,15 @@ impl VolumeManagerConfig {
             node_name: node_name.to_owned(),
             initial_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(122),
-            memory_backed_volumes: false,
+            memory_backing: MemoryBacking::Tmpfs,
+            allow_disk_fallback_for_memory_volumes: false,
+        }
+    }
+
+    fn memory_policy(&self) -> MemoryPolicy {
+        MemoryPolicy {
+            backing: self.memory_backing,
+            allow_disk_fallback: self.allow_disk_fallback_for_memory_volumes,
         }
     }
 }
@@ -91,6 +115,10 @@ struct State {
     dsw: DesiredStateOfWorld,
     asw: ActualStateOfWorld,
     actors: BTreeMap<UniqueVolumeName, ActorEntry>,
+    /// Unattributed live pod mounts / unreadable pod dirs found by
+    /// reconstruction: `NodeUnstageVolume` is held while anything
+    /// unattributed is mounted beneath one of them.
+    holds: BTreeSet<PathBuf>,
     /// Teardown of reconstructed state is allowed.
     populated: bool,
     closed: bool,
@@ -128,13 +156,17 @@ enum Op {
     },
     Stage {
         spec: CsiVolumeSpec,
+        /// Pods the stage is for (journaled before the RPC).
+        consumers: Vec<PodUid>,
+        /// `volume_mount_group` (driver has `VOLUME_MOUNT_GROUP`).
+        mount_group: Option<u32>,
     },
     Unstage {
         csi: CsiIdentity,
     },
     Publish {
         pod: PodUid,
-        spec: Arc<VolumeSpec>,
+        /// The pod's own desired mount (its own spec / publish settings).
         mount: DesiredMount,
         staged: bool,
         mount_group: bool,
@@ -143,7 +175,7 @@ enum Op {
         pod: PodUid,
         plugin: VolumePlugin,
         csi: Option<CsiIdentity>,
-        spec_name: String,
+        dir_name: String,
     },
 }
 
@@ -174,18 +206,18 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
         return Plan::Exit;
     }
 
-    // 1. Pods that no longer want the volume: unpublish first.
+    // 1. Pods that no longer want the volume (at this directory): unpublish.
     if let Some(a) = actual {
         for (pod, m) in &a.pods {
             let still = desired
                 .and_then(|d| d.pods.get(pod))
-                .is_some_and(|dm| dm.spec_name == m.spec_name);
+                .is_some_and(|dm| dm.dir_name == m.dir_name);
             if !still && (st.populated || !m.reconstructed) {
                 return Plan::Run(Box::new(Op::Unpublish {
                     pod: pod.clone(),
                     plugin: a.plugin,
                     csi: a.csi.clone(),
-                    spec_name: m.spec_name.clone(),
+                    dir_name: m.dir_name.clone(),
                 }));
             }
         }
@@ -212,16 +244,27 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
     let mut staged = false;
     let mut mount_group = false;
     if let VolumeSpec::Csi(c) = &*d.spec {
-        let Some(stage_required) = actual.and_then(|a| a.stage_required) else {
+        // Reconstructed volumes know `stage_required` from their journals
+        // but always re-probe (`VOLUME_MOUNT_GROUP` may have changed).
+        let caps = actual.and_then(|a| Some((a.stage_required?, a.mount_group?)));
+        let Some((stage_required, mg)) = caps else {
             return Plan::Run(Box::new(Op::Capabilities {
                 driver: c.driver.clone(),
             }));
         };
-        mount_group = actual.is_some_and(|a| a.mount_group);
+        mount_group = mg;
         let global = actual.map_or(GlobalMountState::NotStaged, |a| a.global);
         if stage_required && !c.ephemeral {
             if global != GlobalMountState::Staged {
-                return Plan::Run(Box::new(Op::Stage { spec: c.clone() }));
+                return Plan::Run(Box::new(Op::Stage {
+                    spec: c.clone(),
+                    consumers: d.pods.keys().cloned().collect(),
+                    mount_group: if mg {
+                        d.pods.values().find_map(|m| m.fs_group)
+                    } else {
+                        None
+                    },
+                }));
             }
             staged = true;
         }
@@ -232,16 +275,15 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
             None => true,
             Some(m) => {
                 m.state != PodMountState::Published
-                    || m.spec_name != dm.spec_name
+                    || m.dir_name != dm.dir_name
                     // Built-in payloads are rewritten when content changes
                     // (or after a restart, when the applied spec is unknown).
-                    || (!is_csi && m.applied.as_ref().is_none_or(|ap| **ap != *d.spec))
+                    || (!is_csi && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
             }
         };
         if needs {
             return Plan::Run(Box::new(Op::Publish {
                 pod: pod.clone(),
-                spec: Arc::clone(&d.spec),
                 mount: dm.clone(),
                 staged,
                 mount_group,
@@ -251,14 +293,42 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
     Plan::Idle
 }
 
+/// Releases stage consumers that no longer need the stage while some other
+/// pod still holds it (desired or publication present). The last holder(s)
+/// stay pinned until the global unstage + cleanup succeed. Nothing is
+/// released before the desired state is populated (a reconstructed
+/// consumer may still be re-added). Returns whether anything changed.
+fn prune_consumers(st: &mut State, key: &UniqueVolumeName) -> bool {
+    if !st.populated {
+        return false;
+    }
+    let desired = st.dsw.volume(key);
+    let Some(v) = st.asw.volume_mut(key) else {
+        return false;
+    };
+    let wanted = |p: &PodUid| desired.is_some_and(|d| d.pods.contains_key(p));
+    let any_holder = desired.is_some_and(|d| !d.pods.is_empty()) || !v.pods.is_empty();
+    if !any_holder || v.consumers.is_empty() {
+        return false;
+    }
+    let before = v.consumers.len();
+    let pods = &v.pods;
+    v.consumers.retain(|c| wanted(c) || pods.contains_key(c));
+    v.consumers.len() != before
+}
+
 /// Marks the transitional ASW state for `op`.
 fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
     match op {
         Op::Capabilities { .. } => {}
-        Op::Stage { spec } => {
-            st.asw
-                .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)))
-                .global = GlobalMountState::Staging;
+        Op::Stage {
+            spec, consumers, ..
+        } => {
+            let v = st
+                .asw
+                .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+            v.global = GlobalMountState::Staging;
+            v.consumers.extend(consumers.iter().cloned());
         }
         Op::Unstage { .. } => {
             if let Some(v) = st.asw.volume_mut(key) {
@@ -266,17 +336,23 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
             }
         }
         Op::Publish {
-            pod, spec, mount, ..
+            pod, mount, staged, ..
         } => {
+            let spec = &mount.spec;
             let v = st
                 .asw
                 .entry(key, spec.plugin(), spec.as_csi().map(csi_identity));
+            if *staged {
+                v.consumers.insert(pod.clone());
+            }
             let m = v.pods.entry(pod.clone()).or_insert_with(|| ActualPodMount {
+                dir_name: mount.dir_name.clone(),
                 spec_name: mount.spec_name.clone(),
                 state: PodMountState::Publishing,
                 applied: None,
                 reconstructed: false,
             });
+            m.dir_name.clone_from(&mount.dir_name);
             m.spec_name.clone_from(&mount.spec_name);
             m.state = PodMountState::Publishing;
         }
@@ -290,45 +366,42 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
 
 /// Records the outcome of `op`.
 fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Outcome>) {
-    let still_desired = st.dsw.volume(key).is_some();
     if let Op::Capabilities { driver } = op {
         // Always materialize the entry so a failed probe (e.g. driver not yet
         // registered) is visible through `last_error` / `failures`.
-        let v = st.asw.entry(
-            key,
-            VolumePlugin::Csi,
-            st.dsw
-                .volume(key)
-                .and_then(|d| d.spec.as_csi().map(csi_identity))
-                .or_else(|| {
-                    Some(CsiIdentity {
-                        driver: driver.clone(),
-                        volume_handle: String::new(),
-                        ephemeral: false,
-                    })
-                }),
-        );
+        let identity = st
+            .dsw
+            .volume(key)
+            .and_then(|d| d.spec.as_csi().map(csi_identity))
+            .unwrap_or_else(|| CsiIdentity {
+                driver: driver.clone(),
+                volume_handle: String::new(),
+                ephemeral: false,
+            });
+        let v = st.asw.entry(key, VolumePlugin::Csi, Some(identity));
         if let Ok(Outcome::Caps(caps)) = result {
             v.stage_required = Some(caps.contains(NodeCapabilities::STAGE_UNSTAGE_VOLUME));
-            v.mount_group = caps.contains(NodeCapabilities::VOLUME_MOUNT_GROUP);
+            v.mount_group = Some(caps.contains(NodeCapabilities::VOLUME_MOUNT_GROUP));
         }
     }
     let Some(v) = st.asw.volume_mut(key) else {
         return;
     };
+    let mut released = false;
     match (op, result) {
         (Op::Stage { .. }, Ok(_)) => v.global = GlobalMountState::Staged,
         (Op::Unstage { .. }, Ok(_)) => {
+            // Unstage *and* the global dir cleanup succeeded: release every
+            // consumer still pinned to the stage.
             v.global = GlobalMountState::NotStaged;
-            v.pending_release.clear();
+            v.consumers.clear();
         }
-        (Op::Publish { pod, spec, .. }, Ok(_)) => {
+        (Op::Publish { pod, mount, .. }, Ok(_)) => {
             if let Some(m) = v.pods.get_mut(pod) {
                 m.state = PodMountState::Published;
-                m.applied = Some(Arc::clone(spec));
+                m.applied = Some(Arc::clone(&mount.spec));
                 m.reconstructed = false;
             }
-            v.pending_release.clear();
         }
         (Op::Publish { staged: true, .. }, Err(e))
             if e.grpc_status()
@@ -339,10 +412,7 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
         }
         (Op::Unpublish { pod, .. }, Ok(_)) => {
             v.pods.remove(pod);
-            if v.pods.is_empty() && v.global != GlobalMountState::NotStaged && !still_desired {
-                // Last consumer: the pod is torn down only after the unstage.
-                v.pending_release.insert(pod.clone());
-            }
+            released = true;
         }
         _ => {}
     }
@@ -355,6 +425,9 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             v.failures = v.failures.saturating_add(1);
             v.last_error = Some(e.to_string());
         }
+    }
+    if released {
+        prune_consumers(st, key);
     }
 }
 
@@ -389,8 +462,8 @@ impl<B: VolumeBackend> Shared<B> {
         self.mounts.snapshot().map_err(Error::from)
     }
 
-    fn global_journal(&self, spec: &CsiVolumeSpec) -> VolData {
-        VolData {
+    fn global_journal(&self, spec: &CsiVolumeSpec, consumers: &[PodUid]) -> VolData {
+        let mut j = VolData {
             driver_name: spec.driver.clone(),
             volume_handle: spec.volume_handle.clone(),
             node_name: self.config.node_name.clone(),
@@ -398,6 +471,18 @@ impl<B: VolumeBackend> Shared<B> {
             volume_lifecycle_mode: "Persistent".to_owned(),
             state: JournalState::Pending,
             ..VolData::default()
+        };
+        let pods: Vec<String> = consumers.iter().map(|p| p.as_str().to_owned()).collect();
+        j.merge_consumers(&pods);
+        j
+    }
+
+    /// Host path of a pod's actual mount (publish target or built-in dir).
+    fn mount_path(&self, pod: &PodUid, plugin: VolumePlugin, dir_name: &str) -> PathBuf {
+        if plugin == VolumePlugin::Csi {
+            self.paths.csi_publish_target(pod, dir_name)
+        } else {
+            self.paths.pod_volume_dir(pod, plugin, dir_name)
         }
     }
 }
@@ -432,8 +517,9 @@ async fn run_actor<B: VolumeBackend>(
     notify: Arc<Notify>,
 ) {
     loop {
-        let op = {
+        let (op, pruned) = {
             let mut st = shared.lock();
+            let pruned = prune_consumers(&mut st, &key);
             match plan(&st, &key) {
                 Plan::Exit => {
                     st.asw.prune(&key);
@@ -442,14 +528,17 @@ async fn run_actor<B: VolumeBackend>(
                     shared.bump();
                     return;
                 }
-                Plan::Idle => None,
+                Plan::Idle => (None, pruned),
                 Plan::Run(op) => {
                     begin(&mut st, &key, &op);
-                    Some(*op)
+                    (Some(*op), pruned)
                 }
             }
         };
         let Some(op) = op else {
+            if pruned {
+                shared.bump();
+            }
             notify.notified().await;
             continue;
         };
@@ -475,30 +564,35 @@ async fn execute<B: VolumeBackend>(shared: &Arc<Shared<B>>, op: &Op) -> Result<O
             .await
             .map(Outcome::Caps)
             .map_err(|s| Error::csi("NodeGetCapabilities", s)),
-        Op::Stage { spec } => stage(shared, spec).await.map(|()| Outcome::Done),
+        Op::Stage {
+            spec,
+            consumers,
+            mount_group,
+        } => stage(shared, spec, consumers, *mount_group)
+            .await
+            .map(|()| Outcome::Done),
         Op::Unstage { csi } => unstage(shared, csi).await.map(|()| Outcome::Done),
         Op::Publish {
             pod,
-            spec,
             mount,
             staged,
             mount_group,
-        } => match &**spec {
+        } => match &*mount.spec {
             VolumeSpec::Csi(c) => publish_csi(shared, pod, c, mount, *staged, *mount_group)
                 .await
                 .map(|()| Outcome::Done),
             _ => {
                 let s = Arc::clone(shared);
-                let (pod, spec, mount) = (pod.clone(), Arc::clone(spec), mount.clone());
+                let (pod, mount) = (pod.clone(), mount.clone());
                 blocking(move || {
                     fsops::setup_builtin(
                         &s.root,
                         &s.paths,
                         &pod,
-                        &mount.spec_name,
-                        &spec,
+                        &mount.dir_name,
+                        &mount.spec,
                         mount.fs_group,
-                        s.config.memory_backed_volumes,
+                        s.config.memory_policy(),
                     )
                 })
                 .await
@@ -509,14 +603,14 @@ async fn execute<B: VolumeBackend>(shared: &Arc<Shared<B>>, op: &Op) -> Result<O
             pod,
             plugin,
             csi,
-            spec_name,
+            dir_name,
         } => match csi {
-            Some(csi) => unpublish_csi(shared, pod, csi, spec_name)
+            Some(csi) => unpublish_csi(shared, pod, csi, dir_name)
                 .await
                 .map(|()| Outcome::Done),
             None => {
                 let s = Arc::clone(shared);
-                let (pod, plugin, name) = (pod.clone(), *plugin, spec_name.clone());
+                let (pod, plugin, name) = (pod.clone(), *plugin, dir_name.clone());
                 blocking(move || {
                     let mounts = s.snapshot_mounts()?;
                     fsops::teardown_builtin(&s.root, &s.paths, &mounts, &pod, plugin, &name)
@@ -528,20 +622,25 @@ async fn execute<B: VolumeBackend>(shared: &Arc<Shared<B>>, op: &Op) -> Result<O
     }
 }
 
-async fn stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, spec: &CsiVolumeSpec) -> Result<()> {
+async fn stage<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    spec: &CsiVolumeSpec,
+    consumers: &[PodUid],
+    mount_group: Option<u32>,
+) -> Result<()> {
     let staging = shared
         .paths
         .csi_staging_path(&spec.driver, &spec.volume_handle);
     {
         let s = Arc::clone(shared);
-        let journal = shared.global_journal(spec);
+        let journal = shared.global_journal(spec, consumers);
         blocking(move || fsops::prepare_stage(&s.root, &s.paths, &journal)).await?;
     }
     let req = NodeStageVolumeRequest {
         volume_id: spec.volume_handle.clone(),
         publish_context: spec.publish_context.clone(),
         staging_target_path: staging.to_string_lossy().into_owned(),
-        volume_capability: Some(spec.capability(None)),
+        volume_capability: Some(spec.capability(mount_group)),
         secrets: spec.stage_secrets.clone(),
         volume_context: spec.volume_attributes.clone(),
     };
@@ -556,7 +655,66 @@ async fn stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, spec: &CsiVolumeSpec) 
     blocking(move || fsops::set_journal_state(&dir, JournalState::Complete)).await
 }
 
+/// `NodeUnstageVolume` is held while reconstruction found an unattributed
+/// live pod mount (or an unreadable pod dir with mounts beneath it) that is
+/// still mounted. Holds whose paths have nothing unattributed mounted any
+/// more are dropped.
+async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Result<()> {
+    let (holds, attributed) = {
+        let st = shared.lock();
+        if st.holds.is_empty() {
+            return Ok(());
+        }
+        let holds: Vec<PathBuf> = st.holds.iter().cloned().collect();
+        let attributed: Vec<(PodUid, VolumePlugin, String)> = st
+            .asw
+            .iter()
+            .flat_map(|(_, v)| {
+                v.pods
+                    .iter()
+                    .map(move |(p, m)| (p.clone(), v.plugin, m.dir_name.clone()))
+            })
+            .collect();
+        (holds, attributed)
+    };
+    let s = Arc::clone(shared);
+    let live: Vec<(PathBuf, PathBuf)> = blocking(move || {
+        let mounts = s.snapshot_mounts()?;
+        let attributed: BTreeSet<PathBuf> = attributed
+            .iter()
+            .map(|(p, plugin, d)| s.mount_path(p, *plugin, d))
+            .collect();
+        Ok(holds
+            .into_iter()
+            .filter_map(|h| {
+                let m = mounts
+                    .mounts_under(&h)
+                    .into_iter()
+                    .find(|m| !attributed.contains(*m))
+                    .map(Path::to_path_buf);
+                m.map(|m| (h, m))
+            })
+            .collect())
+    })
+    .await?;
+    {
+        let mut st = shared.lock();
+        st.holds.retain(|h| live.iter().any(|(l, _)| l == h));
+    }
+    match live.first() {
+        Some((_, mount)) => Err(Error::new(
+            ErrorKind::StillMounted,
+            format!(
+                "NodeUnstageVolume held: unattributed live pod mount {} (no readable vol_data.json) may still use a staged volume",
+                mount.display()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -> Result<()> {
+    check_unresolved_holds(shared).await?;
     let dir = shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle);
     let staging = shared
         .paths
@@ -588,7 +746,7 @@ async fn publish_csi<B: VolumeBackend>(
     staged: bool,
     mount_group: bool,
 ) -> Result<()> {
-    let target = shared.paths.csi_publish_target(pod, &mount.spec_name);
+    let target = shared.paths.csi_publish_target(pod, &mount.dir_name);
     let staging = if staged {
         shared
             .paths
@@ -601,7 +759,7 @@ async fn publish_csi<B: VolumeBackend>(
     let journal = VolData {
         driver_name: spec.driver.clone(),
         volume_handle: spec.volume_handle.clone(),
-        spec_vol_id: mount.spec_name.clone(),
+        spec_vol_id: mount.dir_name.clone(),
         pod_uid: pod.as_str().to_owned(),
         node_name: shared.config.node_name.clone(),
         volume_lifecycle_mode: if spec.ephemeral {
@@ -613,11 +771,25 @@ async fn publish_csi<B: VolumeBackend>(
         pv_name: spec.pv_name.clone().unwrap_or_default(),
         state: JournalState::Pending,
         staging_path: staging.clone(),
+        alias: mount.spec_name.clone(),
+        consumers: Vec::new(),
     };
     {
         let s = Arc::clone(shared);
-        let (pod, name) = (pod.clone(), mount.spec_name.clone());
-        blocking(move || fsops::prepare_publish(&s.root, &s.paths, &pod, &name, &journal)).await?;
+        let (pod, name) = (pod.clone(), mount.dir_name.clone());
+        let global = staged.then(|| {
+            shared
+                .paths
+                .csi_global_dir(&spec.driver, &spec.volume_handle)
+        });
+        blocking(move || {
+            if let Some(global) = global {
+                // Associate the pod with the stage before it can depend on it.
+                fsops::add_stage_consumer(&global, &pod)?;
+            }
+            fsops::prepare_publish(&s.root, &s.paths, &pod, &name, &journal)
+        })
+        .await?;
     }
     let group = if mount_group { mount.fs_group } else { None };
     let req = NodePublishVolumeRequest {
@@ -635,13 +807,13 @@ async fn publish_csi<B: VolumeBackend>(
         .node_publish_volume(&spec.driver, req)
         .await
         .map_err(|s| Error::csi("NodePublishVolume", s))?;
+    // Local post-publish setup, then the completion record: a crash in
+    // between leaves a `pending` journal that reconstruction re-runs.
     let s = Arc::clone(shared);
     let dir = shared
         .paths
-        .pod_volume_dir(pod, VolumePlugin::Csi, &mount.spec_name);
-    let fs_group = mount
-        .fs_group
-        .filter(|_| !mount_group && !spec.block && !spec.fs_type.is_empty());
+        .pod_volume_dir(pod, VolumePlugin::Csi, &mount.dir_name);
+    let fs_group = spec.local_fs_group(mount.fs_group, mount_group);
     let read_only = spec.read_only;
     blocking(move || {
         if let Some(gid) = fs_group {
@@ -656,12 +828,12 @@ async fn unpublish_csi<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     pod: &PodUid,
     csi: &CsiIdentity,
-    spec_name: &str,
+    dir_name: &str,
 ) -> Result<()> {
     let dir = shared
         .paths
-        .pod_volume_dir(pod, VolumePlugin::Csi, spec_name);
-    let target = shared.paths.csi_publish_target(pod, spec_name);
+        .pod_volume_dir(pod, VolumePlugin::Csi, dir_name);
+    let target = shared.paths.csi_publish_target(pod, dir_name);
     blocking(move || fsops::set_journal_state(&dir, JournalState::TearingDown)).await?;
     let req = NodeUnpublishVolumeRequest {
         volume_id: csi.volume_handle.clone(),
@@ -673,7 +845,7 @@ async fn unpublish_csi<B: VolumeBackend>(
         .await
         .map_err(|s| Error::csi("NodeUnpublishVolume", s))?;
     let s = Arc::clone(shared);
-    let (pod, name) = (pod.clone(), spec_name.to_owned());
+    let (pod, name) = (pod.clone(), dir_name.to_owned());
     blocking(move || {
         let mounts = s.snapshot_mounts()?;
         fsops::cleanup_pod_volume(&s.root, &s.paths, &mounts, &pod, VolumePlugin::Csi, &name)
@@ -748,6 +920,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         .await?;
         let mut st = self.shared.lock();
         st.populated = false;
+        st.holds.extend(report.unresolved_mounts.iter().cloned());
         let keys: Vec<UniqueVolumeName> = asw.iter().map(|(k, _)| k.clone()).collect();
         for (key, vol) in asw.iter() {
             if st.asw.volume(key).is_none() {
@@ -770,6 +943,15 @@ impl<B: VolumeBackend> VolumeManager<B> {
         for a in st.actors.values() {
             a.notify.notify_one();
         }
+    }
+
+    /// Unresolved holds from reconstruction (unattributed live pod mounts,
+    /// unreadable pod directories) that currently block every
+    /// `NodeUnstageVolume`. A hold disappears once nothing unattributed is
+    /// mounted beneath it any more.
+    #[must_use]
+    pub fn unresolved_mounts(&self) -> Vec<PathBuf> {
+        self.shared.lock().holds.iter().cloned().collect()
     }
 
     /// Adds or updates a pod's desired volumes.
@@ -814,9 +996,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
     }
 
     /// `true` once every volume of `pod` is fully torn down: no publication
-    /// in any state (including uncertain), no pending last-consumer unstage,
-    /// and no volume directory left under `pods/<uid>/volumes`. The kubelet
-    /// must not delete the pod (or its directory) before this is `true`.
+    /// in any state (including uncertain), no association with a global
+    /// stage that is still in flight or awaiting / retrying its last-consumer
+    /// unstage (persisted, so this survives restarts), and no volume
+    /// directory left under `pods/<uid>/volumes` (an unreadable tree counts
+    /// as "left"). The kubelet must not delete the pod (or its directory)
+    /// before this is `true`.
     #[must_use]
     pub fn is_pod_unmounted(&self, pod: &PodUid) -> bool {
         if self.shared.lock().asw.pod_has_volumes(pod) {
@@ -842,20 +1027,24 @@ impl<B: VolumeBackend> VolumeManager<B> {
     }
 
     fn pod_mounted(&self, pod: &PodUid) -> Result<bool> {
-        let st = self.shared.lock();
-        if !st.dsw.has_pod(pod) {
-            return Err(Error::new(
+        let mounted = {
+            let st = self.shared.lock();
+            st.dsw.has_pod(pod).then(|| {
+                st.dsw.pod_volumes(pod).iter().all(|key| {
+                    st.asw.volume(key).is_some_and(|v| {
+                        v.pods
+                            .get(pod)
+                            .is_some_and(|m| m.state == PodMountState::Published)
+                    })
+                })
+            })
+        };
+        mounted.ok_or_else(|| {
+            Error::new(
                 ErrorKind::InvalidSpec,
                 format!("pod {pod} is not in the desired state of world"),
-            ));
-        }
-        Ok(st.dsw.pod_volumes(pod).iter().all(|key| {
-            st.asw.volume(key).is_some_and(|v| {
-                v.pods
-                    .get(pod)
-                    .is_some_and(|m| m.state == PodMountState::Published)
-            })
-        }))
+            )
+        })
     }
 
     /// Waits until every desired volume of `pod` is `Published`.
@@ -882,17 +1071,19 @@ impl<B: VolumeBackend> VolumeManager<B> {
         match tokio::time::timeout(timeout, wait).await {
             Ok(r) => r,
             Err(_elapsed) => {
-                let st = self.shared.lock();
-                let errors: Vec<String> = st
-                    .dsw
-                    .pod_volumes(pod)
-                    .iter()
-                    .filter_map(|k| {
-                        st.asw
-                            .volume(k)
-                            .and_then(|v| v.last_error.as_ref().map(|e| format!("{k}: {e}")))
-                    })
-                    .collect();
+                let raw: Vec<(UniqueVolumeName, String)> = {
+                    let st = self.shared.lock();
+                    st.dsw
+                        .pod_volumes(pod)
+                        .iter()
+                        .filter_map(|k| {
+                            st.asw
+                                .volume(k)
+                                .and_then(|v| v.last_error.clone().map(|e| (k.clone(), e)))
+                        })
+                        .collect()
+                };
+                let errors: Vec<String> = raw.iter().map(|(k, e)| format!("{k}: {e}")).collect();
                 Err(Error::new(
                     ErrorKind::Timeout,
                     format!(
@@ -919,7 +1110,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         }
         let actual_key = st.asw.iter().find_map(|(k, v)| {
             let holds = v.pods.get(pod).is_some_and(|m| m.spec_name == spec_name)
-                || v.pending_release.contains(pod);
+                || (!v.pods.contains_key(pod) && v.consumers.contains(pod));
             holds.then_some(k)
         });
         actual_key.map_or(MountState::TornDown, |k| st.asw.mount_state(k, pod, false))
@@ -930,20 +1121,15 @@ impl<B: VolumeBackend> VolumeManager<B> {
     #[must_use]
     pub fn pod_volume_path(&self, pod: &PodUid, spec_name: &str) -> Option<PathBuf> {
         let st = self.shared.lock();
-        let key = st.dsw.pod_volumes(pod).iter().find(|k| {
+        let dm = st.dsw.pod_volumes(pod).iter().find_map(|k| {
             st.dsw
                 .volume(k)
                 .and_then(|d| d.pods.get(pod))
-                .is_some_and(|m| m.spec_name == spec_name)
+                .filter(|m| m.spec_name == spec_name)
         })?;
-        let spec = &st.dsw.volume(key)?.spec;
-        Some(match &**spec {
-            VolumeSpec::Csi(_) => self.shared.paths.csi_publish_target(pod, spec_name),
+        Some(match &*dm.spec {
             VolumeSpec::HostPath { path, .. } => PathBuf::from(path),
-            other => self
-                .shared
-                .paths
-                .pod_volume_dir(pod, other.plugin(), spec_name),
+            other => self.shared.mount_path(pod, other.plugin(), &dm.dir_name),
         })
     }
 
@@ -977,6 +1163,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                         .paths
                         .csi_staging_path(&c.driver, &c.volume_handle)
                 }),
+            consumers: v.consumers.clone(),
         }
     }
 
