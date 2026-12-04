@@ -25,6 +25,13 @@
 //! delivered in key order `dep-a` before `dep-b`) never shows the owner 0
 //! blockers after the `Modified(dep-a)` callback: the first callback of the
 //! relist ingests the whole committed snapshot under one graph lock.
+//!
+//! R14 P1: a mixed typed relist delivering `Modified(a-owner)` (foreground
+//! deletion starts), `Added(b-new)` (blocking ownerRef, empty UID) and
+//! `Modified(c-old)` (drops the owner's ONLY blocking edge) raises the
+//! UID-less gate for `b-new` while ingesting the committed snapshot on the
+//! FIRST callback, before `c-old`'s edge is dropped: the owner is never
+//! observable with 0 blockers and an open gate.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -784,6 +791,119 @@ async fn r13_p1_relist_two_modified_blocker_transfer_never_exposes_zero_blockers
 
     consistently(
         "dep-b is the foreground owner's only blocker; finalizer never removed",
+        Duration::from_millis(300),
+        || {
+            rig.state.monitors_synced()
+                && rig.blockers("uid-owner") == ["uid-b"]
+                && rig.finalizers_removed() == 0
+        },
+    )
+    .await;
+
+    rig.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// R14 P1: mixed relist raises the UID-less gate before dropping a blocker
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r14_p1_mixed_relist_raises_uidless_gate_before_dropping_old_blocker() {
+    let ns = "r14p1";
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let (w1, w1_stream) = MockWatchStream::pair();
+    let (w2, w2_stream) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_stream);
+    mock.enqueue_watch(w2_stream);
+
+    // Key order `a-owner` < `b-new` < `c-old`: the relist delivers
+    // `Modified(a-owner)`, `Added(b-new)`, `Modified(c-old)`.
+    seed_cm(&mock, &kube_cm(ns, "a-owner", "uid-owner", "5", Vec::new()));
+    seed_cm(&mock, &dep_of(ns, "c-old", "uid-c", "6", true));
+
+    // Hook registered AFTER the collector's handler: records
+    // `(label, blockers, gate raised)` right after EVERY relist callback.
+    let armed = Arc::new(AtomicBool::new(false));
+    let log: Arc<Mutex<Vec<(String, usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (hook_armed, hook_log) = (Arc::clone(&armed), Arc::clone(&log));
+    let rig = Rig::start(
+        &mock,
+        "r14-p1-gc",
+        |_, _| Vec::new(),
+        move |inf, state| {
+            let state = state.clone();
+            vec![inf.add_sync_handler(move |ev| {
+                if hook_armed.load(Ordering::SeqCst) {
+                    let gated = !state.monitors_synced();
+                    let n = state
+                        .graph
+                        .lock()
+                        .unwrap()
+                        .blocking_dependents("uid-owner")
+                        .len();
+                    hook_log.lock().unwrap().push((event_label(ev), n, gated));
+                }
+            })]
+        },
+    )
+    .await;
+    until("owner blocked by c-old only", || {
+        rig.state.monitors_synced() && rig.blockers("uid-owner") == ["uid-c"]
+    })
+    .await;
+
+    // One mixed relist: owner enters foreground deletion, UID-less blocking
+    // `b-new` appears, and `c-old` drops its blocking edge.
+    seed_cm(&mock, &fg_deleting_cm(ns, "a-owner", "uid-owner", "10"));
+    seed_cm(&mock, &dep_of(ns, "b-new", "", "11", true));
+    seed_cm(&mock, &dep_of(ns, "c-old", "uid-c", "12", false));
+    bump_mock_revision(&mock, ns, 13).await;
+    armed.store(true, Ordering::SeqCst);
+    rig.relist_via(&w1, "mixed relist committed").await;
+    until("relist Modified(c-old) delivered", || {
+        log.lock().unwrap().iter().any(|(l, _, _)| l == "mod:c-old")
+    })
+    .await;
+    armed.store(false, Ordering::SeqCst);
+
+    let seen = log.lock().unwrap().clone();
+    let pos = |label: &str| seen.iter().position(|(l, _, _)| l == label);
+    let (mod_owner, add_b, mod_c) = (pos("mod:a-owner"), pos("add:b-new"), pos("mod:c-old"));
+    assert!(
+        mod_owner.is_some() && add_b.is_some() && mod_c.is_some(),
+        "relist deltas: {seen:?}"
+    );
+    assert!(
+        mod_owner == Some(0) && mod_owner < add_b && add_b < mod_c,
+        "key-ordered delivery, Modified(a-owner) first: {seen:?}"
+    );
+    assert!(
+        seen.first().is_some_and(|(_, _, gated)| *gated),
+        "UID-less gate for b-new not raised right after Modified(a-owner): {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(_, n, gated)| *n >= 1 || *gated),
+        "owner observed 0 blockers with an open gate: {seen:?}"
+    );
+    assert_eq!(rig.finalizers_removed(), 0, "relist callbacks: {seen:?}");
+
+    consistently(
+        "UID-less b-new keeps the gate shut; finalizer never removed",
+        Duration::from_millis(300),
+        || !rig.state.monitors_synced() && rig.finalizers_removed() == 0,
+    )
+    .await;
+
+    // UID repair of `b-new` clears the gate and installs it as the blocker.
+    let b_fixed = dep_of(ns, "b-new", "uid-b", "14", true);
+    seed_cm(&mock, &b_fixed);
+    w2.push_event(ClientWatchEvent::Modified(raw_cm(&b_fixed)));
+    until("b-new UID repair clears the gate", || {
+        rig.state.monitors_synced() && rig.blockers("uid-owner") == ["uid-b"]
+    })
+    .await;
+    consistently(
+        "b-new is the foreground owner's only blocker; finalizer never removed",
         Duration::from_millis(300),
         || {
             rig.state.monitors_synced()

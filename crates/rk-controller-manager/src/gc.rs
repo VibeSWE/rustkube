@@ -1704,27 +1704,32 @@ impl GcState {
     ) -> Vec<GcKey> {
         let key = TypedGateKey::new(informer_id, api_version, kind, meta);
         let cache_handle = self.typed_cache_handle(informer_id);
-        let (raised_gen, raised_relist_gen) = if !deleted && meta.uid.is_empty() {
-            match cache_handle.as_ref().map(|h| (h.generations)()) {
-                Some(g) => (Some(g.generation), Some(g.relist_generation)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
         let mut gates = self
             .typed_uidless
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !deleted && meta.uid.is_empty() {
+            // Generations FIRST, live lookup second, both under
+            // `typed_uidless`: a stale replay (startup queue seeding /
+            // resync) of a UID-less object the live cache no longer holds
+            // (absent, or replaced by a UID-bearing object) never raises a
+            // gate, and a gate raised here always carries a
+            // `raised_relist_gen` older than any relist that already dropped
+            // the object, so the next reconciliation can clear it.
+            let gens = cache_handle.as_ref().map(|h| (h.generations)());
+            if cache_handle.as_ref().is_some_and(|h| {
+                (h.get)(&meta.namespace, &meta.name).is_none_or(|cur| !cur.uid.is_empty())
+            }) {
+                return Vec::new();
+            }
             let pre_gate_rv = self.pre_gate_rv_for(informer_id, api_version, kind, meta, old);
             self.raise_typed_gate(
                 &mut gates,
                 key,
                 &meta.resource_version,
                 pre_gate_rv,
-                raised_gen,
-                raised_relist_gen,
+                gens.as_ref().map(|g| g.generation),
+                gens.as_ref().map(|g| g.relist_generation),
             );
             return Vec::new();
         }
@@ -1739,7 +1744,7 @@ impl GcState {
             let gens = (handle.generations)();
             if gens.last_write_was_relist {
                 self.ingest_relist_snapshot_once(
-                    &gates,
+                    &mut gates,
                     informer_id,
                     handle,
                     gens.relist_generation,
@@ -2068,9 +2073,14 @@ impl GcState {
     /// `relist_generation`, and only while that relist is still the store's
     /// last write — so a relist's withdrawals (or a `Modified` dropping an
     /// old blocking edge) never run ahead of the blockers it installed.
+    ///
+    /// Every UID-less item of that snapshot has its `typed_uidless` gate
+    /// raised BEFORE any edge is applied (caller holds `typed_uidless`; lock
+    /// order `typed_uidless -> graph`), so a relist that both drops an old
+    /// blocker and adds a UID-less one never exposes a 0-blocker owner.
     fn ingest_relist_snapshot_once(
         &self,
-        gates: &BTreeMap<TypedGateKey, TypedGate>,
+        gates: &mut BTreeMap<TypedGateKey, TypedGate>,
         informer_id: u64,
         handle: &TypedCacheHandle,
         relist_generation: u64,
@@ -2091,6 +2101,14 @@ impl GcState {
         if !snap.last_write_was_relist || snap.relist_generation != relist_generation {
             return;
         }
+        self.record_uidless_in_snapshot(
+            gates,
+            informer_id,
+            handle,
+            snap.generation,
+            snap.relist_generation,
+            &snap.items,
+        );
         self.ingest_ungated_snapshot_items(gates, informer_id, handle, &snap.items, keys);
         self.relist_ingested
             .lock()
