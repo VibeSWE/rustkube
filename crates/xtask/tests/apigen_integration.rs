@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use xtask::apigen::model::{DefaultOp, ListType, Model, flag, patch};
-use xtask::apigen::{self, DEFAULT_MANIFEST, GeneratedFile, sha256};
+use xtask::apigen::{self, DEFAULT_MANIFEST, GeneratedFile, Manifest, manifest, sha256};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -58,8 +58,48 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A scratch repository holding a copy of `apigen/` (IR, manifest, output).
+/// Every crate `out_dir` of the checked-in manifest (`rk-api-meta` generates
+/// straight into `crates/rk-api-meta/src/generated`, the rest into
+/// `apigen/out/<crate>`), sorted.
+///
+/// The manifest goes through the generator's own [`Manifest::load`] (no
+/// symlinks, strict schema, safe repository-relative and pairwise-disjoint
+/// `out_dir`s) **before** any test copies into or deletes from these paths,
+/// so a malformed or hostile manifest can never steer the tests outside the
+/// scratch repository.
+fn out_dirs() -> Vec<String> {
+    let m = Manifest::load(&repo_root(), Path::new(DEFAULT_MANIFEST))
+        .expect("checked-in apigen manifest must load");
+    let mut dirs: Vec<String> = m
+        .crates
+        .iter()
+        .map(|c| {
+            manifest::safe_rel_path(&format!("{}: out_dir", c.name), &c.out_dir)
+                .expect("manifest out_dir must be a safe relative path")
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// Removes every generated output directory under `root`, propagating the
+/// first I/O error (a silently surviving directory would let the
+/// determinism check compare stale output with itself).
+fn remove_outputs(root: &Path) -> std::io::Result<()> {
+    for d in out_dirs() {
+        fs::remove_dir_all(root.join(d))?;
+    }
+    Ok(())
+}
+
+/// A scratch repository holding a copy of `apigen/` (IR, manifest) and, with
+/// `with_out`, every checked-in output directory.
+///
+/// The source manifest is validated by [`Manifest::load`] (via [`out_dirs`])
+/// first, before anything is copied — whether or not `with_out` is set — and
+/// only those validated output paths are copied.
 fn scratch_repo(label: &str, with_out: bool) -> Temp {
+    let dirs = out_dirs();
     let t = Temp::new(label);
     let src = repo_root().join("apigen");
     fs::create_dir_all(t.root.join("apigen")).expect("mkdir");
@@ -70,7 +110,9 @@ fn scratch_repo(label: &str, with_out: bool) -> Temp {
     )
     .expect("copy");
     if with_out {
-        copy_dir(&src.join("out"), &t.root.join("apigen/out"));
+        for d in &dirs {
+            copy_dir(&repo_root().join(d), &t.root.join(d));
+        }
     }
     t
 }
@@ -96,10 +138,10 @@ fn text(o: &Output) -> String {
     )
 }
 
-/// `(path, sha256)` of every file under `apigen/out`, sorted.
+/// `(path, sha256)` of every file under every output directory, sorted.
 fn out_digests(root: &Path) -> Vec<(String, String)> {
     let mut v = Vec::new();
-    let mut stack = vec![root.join("apigen/out")];
+    let mut stack: Vec<PathBuf> = out_dirs().iter().map(|d| root.join(d)).collect();
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d).expect("read_dir") {
             let p = e.expect("entry").path();
@@ -125,7 +167,7 @@ fn regeneration_is_deterministic() {
     let first = xtask(&[], &t.root);
     assert!(first.status.success(), "{}", text(&first));
     let a = out_digests(&t.root);
-    fs::remove_dir_all(t.root.join("apigen/out")).expect("rm out");
+    remove_outputs(&t.root).expect("remove generated outputs");
     let second = xtask(&[], &t.root);
     assert!(second.status.success(), "{}", text(&second));
     let b = out_digests(&t.root);
@@ -139,6 +181,30 @@ fn regeneration_is_deterministic() {
     let (_, x) = load();
     let (_, y) = load();
     assert_eq!(x, y);
+}
+
+/// `rk-api-meta` compiles the generated `meta/v1` tables directly: its
+/// `out_dir` is inside the crate and nothing is left under `apigen/out`.
+#[test]
+fn rk_api_meta_generates_into_its_crate() {
+    let dirs = out_dirs();
+    assert!(
+        dirs.contains(&"crates/rk-api-meta/src/generated".to_owned()),
+        "{dirs:?}"
+    );
+    assert!(!repo_root().join("apigen/out/rk-api-meta").exists());
+    let lib =
+        fs::read_to_string(repo_root().join("crates/rk-api-meta/src/lib.rs")).expect("lib.rs");
+    assert!(lib.contains("pub mod generated;"));
+    for f in ["mod.rs", "schema.rs", "meta_v1.rs"] {
+        assert!(
+            repo_root()
+                .join("crates/rk-api-meta/src/generated")
+                .join(f)
+                .is_file(),
+            "{f}"
+        );
+    }
 }
 
 #[test]
@@ -168,11 +234,11 @@ fn check_detects_stale_missing_and_unexpected_files() {
     );
 
     // Missing.
-    fs::remove_file(t.root.join("apigen/out/rk-api-meta/schema.rs")).expect("rm");
+    fs::remove_file(t.root.join("crates/rk-api-meta/src/generated/schema.rs")).expect("rm");
     let o = xtask(&["--check"], &t.root);
     assert!(!o.status.success());
     assert!(
-        text(&o).contains("missing:    apigen/out/rk-api-meta/schema.rs"),
+        text(&o).contains("missing:    crates/rk-api-meta/src/generated/schema.rs"),
         "{}",
         text(&o)
     );
@@ -690,7 +756,7 @@ fn maps_and_slice_map_values_are_nullable() {
     let core = src("rk-api-core/core_v1.rs");
     assert!(core.contains("pub data: Option<BTreeMap<String, Option<Vec<u8>>>>,"));
     assert!(core.contains("pub allocatable: Option<BTreeMap<String, wk::Quantity>>,"));
-    let meta = src("rk-api-meta/meta_v1.rs");
+    let meta = src("rk-api-meta/src/generated/meta_v1.rs");
     assert!(meta.contains("pub labels: Option<BTreeMap<String, String>>,"));
     let authn = src("rk-api-authentication/authentication_v1.rs");
     assert!(authn.contains("pub extra: Option<BTreeMap<String, Option<Vec<String>>>>,"));

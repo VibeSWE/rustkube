@@ -3,7 +3,7 @@
   "crates": [
     {
       "name": "rk-api-meta",
-      "out_dir": "apigen/out/rk-api-meta",
+      "out_dir": "crates/rk-api-meta/src/generated",
       "rust_path": "rk_api_meta::generated",
       "schema_module": true,
       "schema_path": "super::schema",

@@ -1352,6 +1352,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-api-meta"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "rk-apigen-spike"
 version = "0.0.1"
 dependencies = [
