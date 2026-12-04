@@ -308,7 +308,17 @@ fn full(r: RestResponse) -> Response<ResBody> {
     let mut resp = Response::new(ResBody::Full(Some(Bytes::from(r.body))));
     *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let h = resp.headers_mut();
-    h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
+    if !r.content_type.is_empty() {
+        h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
+    }
+    for (name, value) in &r.headers {
+        if let (Ok(n), Ok(v)) = (
+            http::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            h.append(n, v);
+        }
+    }
     for w in &r.warnings {
         if let Some(v) = warning_value(w) {
             h.append(http::header::WARNING, v);
@@ -515,6 +525,9 @@ where
 {
     let accept = header(&req, http::header::ACCEPT).to_owned();
     let content_type = header(&req, CONTENT_TYPE).to_owned();
+    let user_agent = header(&req, http::header::USER_AGENT).to_owned();
+    let if_none_match = header(&req, http::header::IF_NONE_MATCH).to_owned();
+    let accept_encoding = header(&req, http::header::ACCEPT_ENCODING).to_owned();
 
     // Defense-in-depth: never serve external HTTPS traffic until persisted RBAC is authoritative.
     if !shared.rbac_authoritative.load(Ordering::Acquire) {
@@ -668,6 +681,9 @@ where
         body: &body,
         identity: &identity,
         raw_items: false,
+        user_agent: &user_agent,
+        if_none_match: &if_none_match,
+        accept_encoding: &accept_encoding,
     };
     match shared.pipeline.handle(&rest).await {
         RestReply::Response(r) => {

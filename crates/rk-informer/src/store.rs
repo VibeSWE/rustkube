@@ -16,7 +16,7 @@
 //!   return [`InformerErrorKind::CapacityExceeded`](crate::InformerErrorKind::CapacityExceeded).
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use rk_client_api::ResourceObject;
@@ -31,6 +31,7 @@ use crate::index::{IndexDef, RegisteredIndex, SnapshotReverseIndex, SoaMetaIndex
 use crate::key::{ObjectKey, validate_meta_key};
 
 type NamespaceBucket<T> = BTreeMap<Arc<str>, Arc<T>>;
+type RelistKeySet = HashMap<Arc<str>, HashSet<Arc<str>>>;
 
 /// Immutable point-in-time snapshot shared across all [`Lister<T>`] clones.
 pub(crate) struct CacheSnapshot<T> {
@@ -39,6 +40,10 @@ pub(crate) struct CacheSnapshot<T> {
     len: usize,
     last_rv: Arc<str>,
     generation: u64,
+    relist_generation: u64,
+    last_relist_rv: Arc<str>,
+    last_relist_keys: Arc<RelistKeySet>,
+    last_write_was_relist: bool,
 }
 
 impl<T> Default for CacheSnapshot<T> {
@@ -49,6 +54,10 @@ impl<T> Default for CacheSnapshot<T> {
             len: 0,
             last_rv: Arc::from(""),
             generation: 0,
+            relist_generation: 0,
+            last_relist_rv: Arc::from(""),
+            last_relist_keys: Arc::new(HashMap::new()),
+            last_write_was_relist: false,
         }
     }
 }
@@ -129,6 +138,9 @@ impl<T> fmt::Debug for StoreSnapshot<T> {
             .field("len", &self.inner.len)
             .field("last_rv", &self.inner.last_rv)
             .field("generation", &self.inner.generation)
+            .field("relist_generation", &self.inner.relist_generation)
+            .field("last_relist_rv", &self.inner.last_relist_rv)
+            .field("last_write_was_relist", &self.inner.last_write_was_relist)
             .finish()
     }
 }
@@ -203,6 +215,53 @@ impl<T> StoreSnapshot<T> {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.inner.generation
+    }
+
+    /// Monotonic full-relist generation counter, incremented ONLY on atomic
+    /// full store replacements (`replace`) and never on single-object watch
+    /// events or index installations.
+    #[inline]
+    #[must_use]
+    pub fn relist_generation(&self) -> u64 {
+        self.inner.relist_generation
+    }
+
+    /// `resourceVersion` reported by the most recent full store replacement
+    /// (`replace`), or `""` before the first full list/relist commits.
+    #[inline]
+    #[must_use]
+    pub fn last_relist_resource_version(&self) -> &str {
+        &self.inner.last_relist_rv
+    }
+
+    /// `true` if `(namespace, name)` was present in the most recent full store
+    /// replacement (`replace`), independent of any subsequent single-object
+    /// watch upserts or deletes.
+    #[inline]
+    #[must_use]
+    pub fn last_relist_contains(&self, namespace: &str, name: &str) -> bool {
+        self.inner
+            .last_relist_keys
+            .get(namespace)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// `true` if `key` was present in the most recent full store replacement
+    /// (`replace`), independent of any subsequent single-object watch upserts
+    /// or deletes.
+    #[inline]
+    #[must_use]
+    pub fn last_relist_contains_key(&self, key: &ObjectKey) -> bool {
+        self.last_relist_contains(key.namespace(), key.name())
+    }
+
+    /// `true` when the most recent object mutation committed to the store was
+    /// an atomic full store replacement (`replace`) rather than a single-object
+    /// watch upsert or delete.
+    #[inline]
+    #[must_use]
+    pub fn last_write_was_relist(&self) -> bool {
+        self.inner.last_write_was_relist
     }
 }
 
@@ -378,6 +437,51 @@ impl<T> Lister<T> {
         self.snap_rx.borrow().generation
     }
 
+    /// Monotonic full-relist generation counter, incremented ONLY on atomic
+    /// full store replacements (`replace`) and never on single-object watch
+    /// events.
+    #[inline]
+    #[must_use]
+    pub fn relist_generation(&self) -> u64 {
+        self.snap_rx.borrow().relist_generation
+    }
+
+    /// `resourceVersion` reported by the most recent full store replacement
+    /// (`replace`), or `""` before the first full list/relist commits.
+    #[must_use]
+    pub fn last_relist_resource_version(&self) -> String {
+        let rv = self.last_relist_resource_version_arc();
+        rv.as_ref().to_owned()
+    }
+
+    /// `resourceVersion` reported by the most recent full store replacement
+    /// as a shared `Arc<str>` (zero-alloc).
+    #[inline]
+    #[must_use]
+    pub fn last_relist_resource_version_arc(&self) -> Arc<str> {
+        Arc::clone(&self.snap_rx.borrow().last_relist_rv)
+    }
+
+    /// `true` if `(namespace, name)` was present in the most recent full store
+    /// replacement (`replace`), independent of subsequent watch mutations.
+    #[inline]
+    #[must_use]
+    pub fn last_relist_contains(&self, namespace: &str, name: &str) -> bool {
+        self.snap_rx
+            .borrow()
+            .last_relist_keys
+            .get(namespace)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// `true` when the most recent object mutation committed to the store was
+    /// an atomic full store replacement (`replace`).
+    #[inline]
+    #[must_use]
+    pub fn last_write_was_relist(&self) -> bool {
+        self.snap_rx.borrow().last_write_was_relist
+    }
+
     fn select_with_soa(&self, namespace: Option<&str>, selector: &LabelSelector) -> Vec<Arc<T>> {
         let (mut keys, snap) = {
             let guard = self.meta.read().unwrap_or_else(PoisonError::into_inner);
@@ -425,6 +529,10 @@ struct WriterState<T> {
     max_objects: usize,
     last_rv: Arc<str>,
     generation: u64,
+    relist_generation: u64,
+    last_relist_rv: Arc<str>,
+    last_relist_keys: Arc<RelistKeySet>,
+    last_write_was_relist: bool,
     index_gen: u64,
 }
 
@@ -437,6 +545,10 @@ impl<T: ResourceObject> WriterState<T> {
             max_objects,
             last_rv: Arc::from(""),
             generation: 0,
+            relist_generation: 0,
+            last_relist_rv: Arc::from(""),
+            last_relist_keys: Arc::new(HashMap::new()),
+            last_write_was_relist: false,
             index_gen: 0,
         }
     }
@@ -482,6 +594,10 @@ impl<T: ResourceObject> WriterState<T> {
             len: self.len,
             last_rv: Arc::clone(&self.last_rv),
             generation: self.generation,
+            relist_generation: self.relist_generation,
+            last_relist_rv: Arc::clone(&self.last_relist_rv),
+            last_relist_keys: Arc::clone(&self.last_relist_keys),
+            last_write_was_relist: self.last_write_was_relist,
         })
     }
 
@@ -550,6 +666,7 @@ impl<T: ResourceObject> WriterState<T> {
         }
 
         self.maybe_advance_rv(obj.metadata().resource_version(), rv_override);
+        self.last_write_was_relist = false;
         self.generation = self.generation.saturating_add(1);
 
         let event = match existing {
@@ -578,6 +695,7 @@ impl<T: ResourceObject> WriterState<T> {
         let Some((key, _old)) = existing else {
             // Object was already absent; still advance RV/snapshot cleanly.
             let key = ObjectKey::namespaced(ns_str, name_str);
+            self.last_write_was_relist = false;
             self.generation = self.generation.saturating_add(1);
             return Ok(DeleteOutcome {
                 event: None,
@@ -600,6 +718,7 @@ impl<T: ResourceObject> WriterState<T> {
             idx.remove(&key);
         }
 
+        self.last_write_was_relist = false;
         self.generation = self.generation.saturating_add(1);
         Ok(DeleteOutcome {
             event: Some(InformerEvent::Deleted(obj)),
@@ -644,25 +763,32 @@ impl<T: ResourceObject> WriterState<T> {
 
         let mut next_flat: BTreeMap<ObjectKey, Arc<T>> = BTreeMap::new();
         let mut next_by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>> = BTreeMap::new();
-        let mut deltas: Vec<InformerEvent<T>> = Vec::new();
         let mut index_keys: Vec<(ObjectKey, bool)> = Vec::with_capacity(incoming.len());
 
-        // 1. Deleted: keys present in old_flat but absent in incoming.
-        for (old_key, old_obj) in &old_flat {
-            if !incoming.contains_key(old_key) {
-                deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
-            }
-        }
-
-        // 2. Added & Modified / Unchanged.
+        // Delta ORDER is part of the contract: every relist delta that
+        // INSTALLS state is delivered before any delta that WITHDRAWS it, so a
+        // consumer inspecting its derived state between two inline callbacks
+        // (e.g. a GC worker counting an owner's blocking dependents) never
+        // observes a window in which an object that disappeared has already
+        // been withdrawn while its replacement under a DIFFERENT key — already
+        // part of this committed snapshot — has not yet been installed:
+        //
+        // 1. `Added` (new keys) and `Modified` (same key, same UID);
+        // 2. same-key UID replacements as `Deleted(old)` immediately followed
+        //    by `Added(new)` (kept adjacent and in that order so key-indexed
+        //    consumers never drop the new object);
+        // 3. `Deleted` for keys absent from the relist, LAST.
+        let mut installs: Vec<InformerEvent<T>> = Vec::new();
+        let mut replacements: Vec<InformerEvent<T>> = Vec::new();
         for (key, new_obj) in incoming {
             let (final_obj, retained_old) = match old_flat.get(&key) {
                 None => {
-                    deltas.push(InformerEvent::Added(Arc::clone(&new_obj)));
+                    installs.push(InformerEvent::Added(Arc::clone(&new_obj)));
                     (new_obj, false)
                 }
                 Some(old_obj) => {
-                    let chosen = classify_relist_update(old_obj, new_obj, &mut deltas);
+                    let chosen =
+                        classify_relist_update(old_obj, new_obj, &mut installs, &mut replacements);
                     let retained = Arc::ptr_eq(&chosen, old_obj);
                     (chosen, retained)
                 }
@@ -683,6 +809,14 @@ impl<T: ResourceObject> WriterState<T> {
             next_flat.insert(canonical_key, final_obj);
         }
 
+        let mut deltas = installs;
+        deltas.append(&mut replacements);
+        for (old_key, old_obj) in &old_flat {
+            if !next_flat.contains_key(old_key) {
+                deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+            }
+        }
+
         // Rebuild all secondary indexes atomically without invoking user extractors.
         let empty_precomputed: BTreeMap<ObjectKey, Vec<String>> = BTreeMap::new();
         for (name, idx) in &mut self.indexes {
@@ -690,12 +824,28 @@ impl<T: ResourceObject> WriterState<T> {
             idx.rebuild_from_relist(index_keys.iter().map(|(k, r)| (k.clone(), *r)), precomputed);
         }
 
+        let mut relist_keys: RelistKeySet = HashMap::with_capacity(next_by_ns.len());
+        for (ns_arc, bucket) in &next_by_ns {
+            let mut names = HashSet::with_capacity(bucket.len());
+            for name_arc in bucket.keys() {
+                names.insert(Arc::clone(name_arc));
+            }
+            relist_keys.insert(Arc::clone(ns_arc), names);
+        }
+
         self.by_ns = next_by_ns;
         self.len = next_flat.len();
         if !list_rv.is_empty() {
-            self.last_rv = Arc::from(list_rv);
+            let rv_arc: Arc<str> = Arc::from(list_rv);
+            self.last_rv = Arc::clone(&rv_arc);
+            self.last_relist_rv = rv_arc;
+        } else {
+            self.last_relist_rv = Arc::from("");
         }
+        self.last_relist_keys = Arc::new(relist_keys);
+        self.last_write_was_relist = true;
         self.generation = self.generation.saturating_add(1);
+        self.relist_generation = self.relist_generation.saturating_add(1);
         let snapshot = self.build_snapshot();
         Ok(ReplaceOutcome {
             deltas,
@@ -719,10 +869,15 @@ impl<T: ResourceObject> WriterState<T> {
 
 /// Decides what synthetic delta(s) a relist produces when `key` existed before
 /// and exists after relist. Returns the `Arc<T>` to retain in the store.
+///
+/// A plain `Modified` goes to `installs`; a same-key UID replacement goes to
+/// `replacements` as an adjacent `Deleted(old)`, `Added(new)` pair (see the
+/// ordering contract in [`WriterState::replace_map`]).
 fn classify_relist_update<T: ResourceObject>(
     old_obj: &Arc<T>,
     new_obj: Arc<T>,
-    deltas: &mut Vec<InformerEvent<T>>,
+    installs: &mut Vec<InformerEvent<T>>,
+    replacements: &mut Vec<InformerEvent<T>>,
 ) -> Arc<T> {
     let old_meta = old_obj.metadata();
     let new_meta = new_obj.metadata();
@@ -731,20 +886,21 @@ fn classify_relist_update<T: ResourceObject>(
         !old_meta.uid.is_empty() && !new_meta.uid.is_empty() && old_meta.uid != new_meta.uid;
     if uid_replaced {
         // Object was deleted and recreated with the same `(ns, name)` between relists.
-        deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
-        deltas.push(InformerEvent::Added(Arc::clone(&new_obj)));
+        replacements.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+        replacements.push(InformerEvent::Added(Arc::clone(&new_obj)));
         return new_obj;
     }
 
     let same_rv = !old_meta.resource_version.is_empty()
         && old_meta.resource_version == new_meta.resource_version;
-    if same_rv {
+    let same_uid = old_meta.uid == new_meta.uid;
+    if same_rv && same_uid {
         // Unchanged at identical resourceVersion and UID: retain old Arc to
         // preserve pointer identity and avoid spurious Modified storms.
         return Arc::clone(old_obj);
     }
 
-    deltas.push(InformerEvent::Modified {
+    installs.push(InformerEvent::Modified {
         old: Arc::clone(old_obj),
         new: Arc::clone(&new_obj),
     });

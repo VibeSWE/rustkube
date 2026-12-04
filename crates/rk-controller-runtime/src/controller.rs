@@ -8,6 +8,7 @@ use core::future::Future;
 use core::hash::Hash;
 use core::pin::Pin;
 use core::time::Duration;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -263,6 +264,109 @@ impl AtomicControllerStats {
 /// checking shutdown / lease validity.
 const SEED_YIELD_BATCH_SIZE: usize = 64;
 
+/// Coordinates key `(namespace, name)` used to serialize startup lister
+/// seeding against concurrent live informer deliveries for the same object.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SeedCoords {
+    namespace: String,
+    name: String,
+}
+
+fn seed_coords<T: ResourceObject>(obj: &T) -> SeedCoords {
+    let meta = obj.metadata();
+    SeedCoords {
+        namespace: if T::is_namespaced() {
+            meta.namespace.clone()
+        } else {
+            String::new()
+        },
+        name: meta.name.clone(),
+    }
+}
+
+/// Per-watched-informer delivery coordinator guaranteeing strict monotonic
+/// ordering between startup cache seeding and inline live informer events:
+///
+/// * Before `lister.list_all()` snapshots the cache, `active_run` is armed and
+///   `live_keys` is cleared.
+/// * Every inline informer callback acquires this mutex, records the object's
+///   [`SeedCoords`] in `live_keys` while a seed run is active, and runs the
+///   mapper while holding the lock.
+/// * Each seeded snapshot entry acquires the same mutex and is skipped only
+///   when a live event delivered for its [`SeedCoords`] during this seed run
+///   SUPERSEDES the entry ([`LiveSeen::supersedes`]) — otherwise its mapper
+///   runs strictly before any subsequent live event for that key.
+///
+/// Because `SharedIndexInformer` commits every mutation to its snapshot BEFORE
+/// invoking inline handlers, a live event normally postdates the snapshot. A
+/// numeric snapshot entry is nevertheless still delivered after a live event
+/// carrying an OLDER numeric revision — e.g. a stale watch `Deleted@10`
+/// racing ahead of a seeded `@20` — so the mapper can fence against it. A
+/// live event at an opaque / empty revision cannot be fenced against (the
+/// mapper sees incomparable revisions), and opaque / missing snapshot
+/// revisions are unordered too: both keep the conservative "any live event
+/// supersedes" rule.
+#[derive(Default)]
+struct SeedTracker {
+    active_run: u64,
+    next_run: u64,
+    live_keys: HashMap<SeedCoords, LiveSeen>,
+}
+
+/// Revisions of the live inline events delivered for one [`SeedCoords`]
+/// during an active seed run (`Added` / `Modified` / `Deleted` alike).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LiveSeen {
+    /// Highest numeric `resourceVersion` seen, if any.
+    max_numeric_rv: Option<u64>,
+    /// A live event carried an opaque / empty (non-numeric) `resourceVersion`.
+    /// It is unordered against any snapshot revision, so downstream mappers
+    /// cannot fence a stale replay against it: such an event always wins.
+    seen_non_numeric: bool,
+}
+
+impl LiveSeen {
+    fn record(&mut self, resource_version: &str) {
+        match resource_version.parse::<u64>() {
+            Ok(rv) => self.max_numeric_rv = Some(self.max_numeric_rv.map_or(rv, |m| m.max(rv))),
+            Err(_) => self.seen_non_numeric = true,
+        }
+    }
+
+    /// `true` when the seeded snapshot entry at `snap_rv` must be skipped:
+    /// any live event with a non-numeric revision supersedes every entry
+    /// (e.g. a live `Modified@opaque-21` installing a blocking edge must never
+    /// be overwritten by a stale seeded `@20`, which a mapper cannot order
+    /// against it); otherwise a numeric `snap_rv` only by a live numeric
+    /// revision `>= snap_rv`, and an opaque or empty `snap_rv` (unordered) by
+    /// any live event.
+    fn supersedes(&self, snap_rv: &str) -> bool {
+        if self.seen_non_numeric {
+            return true;
+        }
+        match snap_rv.parse::<u64>() {
+            Ok(snap) => self.max_numeric_rv.is_some_and(|live| live >= snap),
+            Err(_) => true,
+        }
+    }
+}
+
+struct SeedRunGuard {
+    tracker: Arc<Mutex<SeedTracker>>,
+    run_id: u64,
+}
+
+impl Drop for SeedRunGuard {
+    fn drop(&mut self) {
+        let mut state = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.active_run == self.run_id {
+            state.active_run = 0;
+            state.live_keys.clear();
+            state.live_keys.shrink_to_fit();
+        }
+    }
+}
+
 type GuardHandle = Box<dyn Any + Send + Sync>;
 type SyncWaitFuture = Pin<Box<dyn Future<Output = Result<(), ControllerError>> + Send>>;
 type SyncWaitFn = Arc<dyn Fn() -> SyncWaitFuture + Send + Sync>;
@@ -435,70 +539,18 @@ where
         T: ResourceObject,
         F: Fn(&InformerEvent<T>) -> Option<K> + Send + Sync + 'static,
     {
-        let mapper = Arc::new(mapper);
-        let mapper_handler = Arc::clone(&mapper);
-        let q_slot = Arc::clone(&self.queue);
-        let guard = informer.add_sync_handler(move |event| {
-            if let Some(key) = mapper_handler(event) {
-                q_slot
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .add(key);
-            }
-        });
-        self.sync_guards
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Box::new(guard));
-
-        let inf_sync = informer.clone();
-        let wait_for_sync: SyncWaitFn = Arc::new(move || {
-            let inf = inf_sync.clone();
-            Box::pin(async move { inf.wait_for_sync().await.map_err(ControllerError::from) })
-        });
-        let lister = informer.lister();
-        let seed_queue: SeedQueueFn<K> = Arc::new(move |queue, mut shutdown, lease_term| {
-            let lister = lister.clone();
-            let mapper = Arc::clone(&mapper);
-            Box::pin(async move {
-                let Some(objs) =
-                    snapshot_lister_cancellable(lister, &mut shutdown, lease_term.as_ref()).await
-                else {
-                    return false;
-                };
-                let mut processed_in_batch = 0usize;
-                for obj in objs {
-                    if processed_in_batch == 0
-                        && (shutdown.is_triggered()
-                            || lease_term.as_ref().is_some_and(|t| !t.is_valid()))
-                    {
-                        return false;
-                    }
-                    let event = InformerEvent::Added(obj);
-                    if let Some(key) = mapper(&event) {
-                        queue.add(key);
-                    }
-                    processed_in_batch += 1;
-                    if processed_in_batch >= SEED_YIELD_BATCH_SIZE {
-                        processed_in_batch = 0;
-                        tokio::task::yield_now().await;
-                    }
-                }
-                !(shutdown.is_triggered() || lease_term.as_ref().is_some_and(|t| !t.is_valid()))
-            })
-        });
-        self.informers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(RegisteredInformer {
-                wait_for_sync,
-                seed_queue: Some(seed_queue),
-            });
+        self.watch_informer_many(informer, mapper);
     }
 
     /// Wires an inline synchronous handler on `informer` that maps each
     /// [`InformerEvent<T>`] to zero or more keys (e.g. secondary/owner watches),
     /// recording both its cache-sync barrier and initial-object enumeration.
+    ///
+    /// Startup cache seeding is strictly serialized with live inline deliveries
+    /// per watched informer: a key that receives a live event at or after
+    /// seeding begins is never replayed from the startup snapshot unless the
+    /// snapshot entry carries a numeric `resourceVersion` newer than every
+    /// numeric revision those live events carried (a stale live event).
     pub fn watch_informer_many<T, F, I>(&self, informer: &SharedIndexInformer<T>, mapper: F)
     where
         T: ResourceObject,
@@ -508,10 +560,28 @@ where
         let mapper = Arc::new(mapper);
         let mapper_handler = Arc::clone(&mapper);
         let q_slot = Arc::clone(&self.queue);
+        let tracker = Arc::new(Mutex::new(SeedTracker::default()));
+        let tracker_handler = Arc::clone(&tracker);
         let guard = informer.add_sync_handler(move |event| {
-            let q = q_slot.read().unwrap_or_else(PoisonError::into_inner);
-            for key in mapper_handler(event) {
-                q.add(key);
+            let keys: Vec<K> = {
+                let mut state = tracker_handler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.active_run != 0 && !event.is_resync() {
+                    let obj = event.object().as_ref();
+                    state
+                        .live_keys
+                        .entry(seed_coords(obj))
+                        .or_default()
+                        .record(&obj.metadata().resource_version);
+                }
+                mapper_handler(event).into_iter().collect()
+            };
+            if !keys.is_empty() {
+                let q = q_slot.read().unwrap_or_else(PoisonError::into_inner);
+                for key in keys {
+                    q.add(key);
+                }
             }
         });
         self.sync_guards
@@ -528,7 +598,19 @@ where
         let seed_queue: SeedQueueFn<K> = Arc::new(move |queue, mut shutdown, lease_term| {
             let lister = lister.clone();
             let mapper = Arc::clone(&mapper);
+            let tracker = Arc::clone(&tracker);
             Box::pin(async move {
+                let run_id = {
+                    let mut state = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.next_run = state.next_run.wrapping_add(1).max(1);
+                    state.active_run = state.next_run;
+                    state.live_keys.clear();
+                    state.active_run
+                };
+                let _seed_guard = SeedRunGuard {
+                    tracker: Arc::clone(&tracker),
+                    run_id,
+                };
                 let Some(objs) =
                     snapshot_lister_cancellable(lister, &mut shutdown, lease_term.as_ref()).await
                 else {
@@ -542,9 +624,25 @@ where
                     {
                         return false;
                     }
-                    let event = InformerEvent::Added(obj);
-                    for key in mapper(&event) {
-                        queue.add(key);
+                    {
+                        let coords = seed_coords(obj.as_ref());
+                        let keys: Vec<K> = {
+                            let state = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+                            let snap_rv = &obj.metadata().resource_version;
+                            if state
+                                .live_keys
+                                .get(&coords)
+                                .is_some_and(|l| l.supersedes(snap_rv))
+                            {
+                                Vec::new()
+                            } else {
+                                let event = InformerEvent::Added(obj);
+                                mapper(&event).into_iter().collect()
+                            }
+                        };
+                        for key in keys {
+                            queue.add(key);
+                        }
                     }
                     processed_in_batch += 1;
                     if processed_in_batch >= SEED_YIELD_BATCH_SIZE {
@@ -1171,5 +1269,60 @@ async fn run_worker<K, R>(
         if worker_should_stop(&shutdown, lease_term.as_ref(), drain_mode) {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::LiveSeen;
+
+    fn seen(rvs: &[&str]) -> LiveSeen {
+        let mut l = LiveSeen::default();
+        for rv in rvs {
+            l.record(rv);
+        }
+        l
+    }
+
+    #[test]
+    fn numeric_snapshot_skipped_only_by_newer_or_equal_live_rv() {
+        assert!(
+            !seen(&["10"]).supersedes("20"),
+            "stale Deleted@10 vs seed @20"
+        );
+        assert!(seen(&["20"]).supersedes("20"));
+        assert!(seen(&["10", "25", "12"]).supersedes("20"));
+        assert!(!seen(&["10", "19"]).supersedes("20"));
+        assert!(!LiveSeen::default().supersedes("20"));
+    }
+
+    /// Astra 6.2 R17 P1: a live event at an opaque / empty revision is
+    /// unordered against a numeric snapshot entry, so a mapper cannot fence a
+    /// stale replay against it — it must supersede the entry (in any order
+    /// relative to numeric live events).
+    #[test]
+    fn opaque_live_rv_supersedes_numeric_snapshot() {
+        assert!(
+            seen(&["opaque-21"]).supersedes("20"),
+            "live Modified@opaque-21 vs stale seed @20"
+        );
+        assert!(seen(&[""]).supersedes("20"), "empty live RV is unordered");
+        assert!(
+            seen(&["10", "opaque-21"]).supersedes("20"),
+            "numeric-then-opaque"
+        );
+        assert!(
+            seen(&["opaque-21", "10"]).supersedes("20"),
+            "opaque-then-numeric"
+        );
+        assert!(seen(&["opaque-21", "25"]).supersedes("20"));
+    }
+
+    #[test]
+    fn opaque_or_empty_snapshot_skipped_by_any_live_event() {
+        assert!(seen(&["opaque-a-2"]).supersedes("opaque-a-1"));
+        assert!(seen(&["10"]).supersedes("opaque-a-1"));
+        assert!(seen(&[""]).supersedes(""));
+        assert!(seen(&["opaque-x", "10"]).supersedes("opaque-a-1"));
     }
 }

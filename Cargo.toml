@@ -118,6 +118,7 @@ members = [
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
+    "crates/rk-controller-manager",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-model",
@@ -200,6 +201,7 @@ default-members = [
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
+    "crates/rk-controller-manager",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-model",
@@ -285,6 +287,7 @@ rk-proxy-model = { path = "crates/rk-proxy-model" }
 rk-proxy-nft = { path = "crates/rk-proxy-nft" }
 rk-proxy = { path = "crates/rk-proxy" }
 rk-dns-wire = { path = "crates/rk-dns-wire" }
+rk-controller-manager = { path = "crates/rk-controller-manager" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
 rustkube-oci = { path = "crates/rustkube-oci" }
 rustkube-rt = { path = "crates/rustkube-rt" }

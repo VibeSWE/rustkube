@@ -336,41 +336,40 @@ async fn gone_410_both_open_and_midstream_triggers_relist_with_exact_synthetic_d
     // Trigger mid-stream 410 Expired on Watch #1!
     w1_tx.push_event(ClientWatchEvent::error(Status::expired("compacted RV")));
 
-    // Collect the exact 5 synthetic delta events from relist #1:
-    // 1. Deleted(gone)
-    // 2. Added(fresh)
-    // 3. Modified(mod)
-    // 4. Deleted(reborn uid-old)
-    // 5. Added(reborn uid-new)
-    let mut saw_deleted_gone = false;
-    let mut saw_added_fresh = false;
-    let mut saw_modified_mod = false;
-    let mut saw_deleted_reborn_old = false;
-    let mut saw_added_reborn_new = false;
+    // Collect the exact 5 synthetic delta events from relist #1, in the
+    // install-before-withdraw order `replace_map` guarantees:
+    // 1. Added(fresh) / Modified(mod)            (installs, key order)
+    // 2. Deleted(reborn uid-old), Added(reborn uid-new) (adjacent pair)
+    // 3. Deleted(gone)                            (absent keys LAST)
+    let mut order: Vec<&'static str> = Vec::new();
     for _ in 0..5 {
         match sub.recv().await.expect("relist delta") {
-            InformerEvent::Deleted(p) if p.meta.name == "gone" => saw_deleted_gone = true,
+            InformerEvent::Deleted(p) if p.meta.name == "gone" => order.push("del-gone"),
             InformerEvent::Deleted(p) if p.meta.name == "reborn" && p.meta.uid == "uid-old" => {
-                saw_deleted_reborn_old = true;
+                order.push("del-reborn-old");
             }
-            InformerEvent::Added(p) if p.meta.name == "fresh" => saw_added_fresh = true,
+            InformerEvent::Added(p) if p.meta.name == "fresh" => order.push("add-fresh"),
             InformerEvent::Added(p) if p.meta.name == "reborn" && p.meta.uid == "uid-new" => {
-                saw_added_reborn_new = true;
+                order.push("add-reborn-new");
             }
             InformerEvent::Modified { old, new } if new.meta.name == "mod" => {
                 assert_eq!(old.meta.resource_version, "11");
                 assert_eq!(new.meta.resource_version, "30");
-                saw_modified_mod = true;
+                order.push("mod-mod");
             }
             other => panic!("unexpected relist delta: {other:?}"),
         }
     }
-    assert!(
-        saw_deleted_gone
-            && saw_added_fresh
-            && saw_modified_mod
-            && saw_deleted_reborn_old
-            && saw_added_reborn_new
+    assert_eq!(
+        order,
+        [
+            "add-fresh",
+            "mod-mod",
+            "del-reborn-old",
+            "add-reborn-new",
+            "del-gone"
+        ],
+        "relist deltas must install before they withdraw"
     );
 
     // Unchanged object preserved exact Arc pointer identity (zero churn!).
@@ -3417,4 +3416,80 @@ async fn r5_p1_joined_epoch_retirement_unblocks_waiter_promptly() {
             .expect("parked joiner must return Ok(()) when sync completed before retirement");
         assert_eq!(informer.lister().len(), 1);
     }
+}
+
+/// R8 P1-3: A relist that restores a previously empty `metadata.uid` at the
+/// exact same `resourceVersion` MUST replace the cached object and emit
+/// `InformerEvent::Modified` (never treat equal RV with differing UID as unchanged).
+#[tokio::test]
+async fn r8_p1_3_relist_restoring_uid_at_equal_rv_updates_store_and_emits_modified() {
+    let mock = MockClient::new();
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (_w2_tx, w2_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+
+    let mut uidless = TestPod::new("default", "repair-me", "10");
+    uidless.meta.uid.clear();
+    uidless.seed_into(&mock);
+
+    let (cfg, _clock) = fast_config();
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
+    let mut sub = informer
+        .subscribe(SubscriptionConfig::new(16))
+        .expect("subscribe");
+
+    let shut = ShutdownController::new();
+    let run_task = {
+        let inf = informer.clone();
+        let client = mock.clone();
+        let sig = shut.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(2), informer.wait_for_sync())
+        .await
+        .expect("initial sync")
+        .expect("sync ok");
+    let first = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("initial Added")
+        .expect("open");
+    assert!(matches!(first, InformerEvent::Added(p) if p.meta.uid.is_empty()));
+
+    // Relist the same object with UID restored at the exact same RV "10".
+    let mut repaired = TestPod::new("default", "repair-me", "10");
+    repaired.meta.uid = "uid-restored-10".to_owned();
+    repaired.seed_into(&mock);
+
+    w1_tx.push_event(ClientWatchEvent::Error(Box::new(Status {
+        status: "Failure".to_owned(),
+        message: "too old resource version".to_owned(),
+        reason: "Expired".to_owned(),
+        code: 410,
+        ..Status::default()
+    })));
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("Modified emitted on UID repair at equal RV")
+        .expect("open");
+    match ev {
+        InformerEvent::Modified { old, new } => {
+            assert!(old.meta.uid.is_empty());
+            assert_eq!(new.meta.uid, "uid-restored-10");
+            assert_eq!(old.meta.resource_version, "10");
+            assert_eq!(new.meta.resource_version, "10");
+        }
+        other => panic!("expected Modified on UID repair at equal RV, got {other:?}"),
+    }
+
+    let cached = informer
+        .lister()
+        .get("default", "repair-me")
+        .expect("cached pod");
+    assert_eq!(cached.meta.uid, "uid-restored-10");
+
+    shut.shutdown();
+    run_task.await.unwrap().expect("clean shutdown");
 }

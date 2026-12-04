@@ -313,6 +313,29 @@ fn expectations_creations_deletions_and_monotonic_ttl_expiry() {
     assert!(exp.satisfied_expectations(&key));
 }
 
+/// `remaining_ttl` counts down from the timestamp recorded when the
+/// expectations were SET (a retry never gets a fresh full TTL), reports
+/// `ZERO` once expired, and `None` when nothing is pending.
+#[test]
+fn expectations_remaining_ttl_counts_from_the_recorded_timestamp() {
+    let clock = ManualRuntimeClock::paused();
+    let exp = ControllerExpectations::with_ttl(
+        Duration::from_secs(300),
+        RuntimeClock::Manual(Arc::clone(&clock)),
+    )
+    .expect("valid ttl");
+    let key = ObjectKey::namespaced("default", "rs-web");
+    assert_eq!(exp.remaining_ttl(&key), None);
+    exp.expect_creations(key.clone(), 2);
+    clock.advance(Duration::from_secs(240));
+    exp.creation_observed(&key);
+    assert_eq!(exp.remaining_ttl(&key), Some(Duration::from_secs(60)));
+    clock.advance(Duration::from_secs(61));
+    assert_eq!(exp.remaining_ttl(&key), Some(Duration::ZERO));
+    exp.creation_observed(&key);
+    assert_eq!(exp.remaining_ttl(&key), None, "fulfilled: nothing pending");
+}
+
 #[test]
 fn expectations_bounds_memory_via_fulfillment_eviction_and_periodic_sweep() {
     let clock = ManualRuntimeClock::paused();
@@ -2245,4 +2268,521 @@ fn controller_reuses_queue_and_fires_delayed_key_across_dropped_and_new_tokio_ru
         shut2.shutdown();
         run2.await.unwrap().unwrap();
     });
+}
+
+/// Astra 6.2 R7 root cause (`controller.rs` startup-seed replay ordering):
+/// live informer events (opaque-RV replacement and deletion) delivered while
+/// startup seeding is in progress MUST NOT be followed by a stale replay of
+/// those keys from the startup lister snapshot.
+#[tokio::test(flavor = "current_thread")]
+async fn startup_seed_never_replays_stale_snapshot_after_live_event() {
+    struct NoopReconciler;
+    impl Reconciler<ObjectKey> for NoopReconciler {
+        async fn reconcile(
+            &self,
+            _key: ObjectKey,
+            _ctx: &ReconcileContext,
+        ) -> Result<ReconcileAction, ControllerError> {
+            Ok(ReconcileAction::Done)
+        }
+    }
+
+    let api_mock = MockClient::with_format(ContentFormat::Json);
+    let (watch_handle, watch_stream) = MockWatchStream::pair();
+    api_mock.enqueue_watch(watch_stream);
+
+    // Two full 64-item cooperative seed batches (`a-000..a-063`, `b-000..b-063`)
+    // followed by two target keys in batch 3 (`z-deleted`, `z-replaced`).
+    for (prefix, base) in [("a", 1u64), ("b", 100u64)] {
+        for idx in 0..64u64 {
+            let pod = TestPod {
+                meta: ObjectMeta {
+                    namespace: "default".to_owned(),
+                    name: format!("{prefix}-{idx:03}"),
+                    uid: format!("uid-{prefix}-{idx:03}"),
+                    resource_version: (base + idx).to_string(),
+                    ..ObjectMeta::default()
+                },
+                phase: "Running".to_owned(),
+            };
+            api_mock
+                .seed_object(
+                    &pod.object_ref().unwrap(),
+                    RawObject::from_body(pod.encode(ContentFormat::Json).unwrap())
+                        .with_resource_version((base + idx).to_string()),
+                )
+                .unwrap();
+        }
+    }
+    let orig_replaced = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-replaced".to_owned(),
+            uid: "uid-a".to_owned(),
+            resource_version: "opaque-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Running".to_owned(),
+    };
+    api_mock
+        .seed_object(
+            &orig_replaced.object_ref().unwrap(),
+            RawObject::from_body(orig_replaced.encode(ContentFormat::Json).unwrap())
+                .with_resource_version("opaque-1"),
+        )
+        .unwrap();
+    let orig_deleted = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-deleted".to_owned(),
+            uid: "uid-del".to_owned(),
+            resource_version: "opaque-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Running".to_owned(),
+    };
+    api_mock
+        .seed_object(
+            &orig_deleted.object_ref().unwrap(),
+            RawObject::from_body(orig_deleted.encode(ContentFormat::Json).unwrap())
+                .with_resource_version("opaque-1"),
+        )
+        .unwrap();
+
+    let inf_clock = InformerManualClock::paused();
+    let informer = SharedIndexInformer::<TestPod>::new(
+        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+    )
+    .unwrap();
+    let inf_shutdown = ShutdownController::new();
+    let inf_task = {
+        let inf = informer.clone();
+        let client = api_mock.clone();
+        let sig = inf_shutdown.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+    informer.wait_for_sync().await.unwrap();
+
+    let ctrl = Arc::new(
+        Controller::new(NoopReconciler, ControllerConfig::new("seed-order-ctrl")).unwrap(),
+    );
+    let batch1_done = Arc::new(tokio::sync::Notify::new());
+    let live_seen = Arc::new(tokio::sync::Notify::new());
+    type EventLog = Arc<Mutex<Vec<(&'static str, String, String, String)>>>;
+    let log: EventLog = Arc::new(Mutex::new(Vec::new()));
+    let count = Arc::new(AtomicUsize::new(0));
+
+    let b1 = Arc::clone(&batch1_done);
+    let ls = Arc::clone(&live_seen);
+    let log_cb = Arc::clone(&log);
+    let count_cb = Arc::clone(&count);
+    ctrl.watch_informer_many(&informer, move |ev| {
+        let tag = match ev {
+            rk_informer::InformerEvent::Added(_) => "Added",
+            rk_informer::InformerEvent::Modified { .. } => "Modified",
+            rk_informer::InformerEvent::Deleted(_) => "Deleted",
+            rk_informer::InformerEvent::Resync(_) => "Resync",
+        };
+        let m = ev.object().metadata();
+        if m.name.starts_with("z-") {
+            log_cb.lock().unwrap().push((
+                tag,
+                m.name.clone(),
+                m.uid.clone(),
+                m.resource_version.clone(),
+            ));
+            if tag == "Deleted" {
+                ls.notify_one();
+            }
+        }
+        if count_cb.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
+            b1.notify_one();
+        }
+        ObjectKey::from_meta(m, true).ok()
+    });
+
+    let ctrl_shut = ShutdownController::new();
+    let ctrl_task = {
+        let c = Arc::clone(&ctrl);
+        let sig = ctrl_shut.signal();
+        tokio::spawn(async move { c.run(sig).await })
+    };
+
+    // Wait for batch 1 (64 items) to finish, then push live replacement + live
+    // deletion for batch 3 keys while seeding is still yielded mid-flight.
+    tokio::time::timeout(Duration::from_secs(2), batch1_done.notified())
+        .await
+        .expect("batch 1 seeded");
+
+    let live_replaced = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-replaced".to_owned(),
+            uid: "uid-b".to_owned(),
+            resource_version: "opaque-2".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Succeeded".to_owned(),
+    };
+    watch_handle.push_event(ClientWatchEvent::Modified(
+        RawObject::from_body(live_replaced.encode(ContentFormat::Json).unwrap())
+            .with_resource_version("opaque-2"),
+    ));
+    watch_handle.push_event(ClientWatchEvent::Deleted(
+        RawObject::from_body(orig_deleted.encode(ContentFormat::Json).unwrap())
+            .with_resource_version("opaque-2"),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), live_seen.notified())
+        .await
+        .expect("live events delivered");
+
+    // Wait for seeding to finish all remaining batches and reconciles to run.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ctrl.stats().succeeded < 128 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("seeding and reconciles completed");
+
+    ctrl_shut.shutdown();
+    ctrl_task.await.unwrap().unwrap();
+    inf_shutdown.shutdown();
+    inf_task.await.unwrap().unwrap();
+
+    let entries = log.lock().unwrap().clone();
+    let replaced_events: Vec<_> = entries
+        .iter()
+        .filter(|(_, name, _, _)| name == "z-replaced")
+        .collect();
+    let deleted_events: Vec<_> = entries
+        .iter()
+        .filter(|(_, name, _, _)| name == "z-deleted")
+        .collect();
+
+    assert!(
+        !replaced_events.is_empty(),
+        "expected live replacement event for z-replaced"
+    );
+    assert_eq!(
+        replaced_events.last().map(|(_, _, _, rv)| rv.as_str()),
+        Some("opaque-2"),
+        "stale seed opaque-1 replayed after live opaque-RV replacement opaque-2: {replaced_events:?}"
+    );
+    assert!(
+        !replaced_events
+            .iter()
+            .any(|(tag, _, _, rv)| *tag == "Added" && rv == "opaque-1"),
+        "stale seed snapshot opaque-1 must not be delivered after live replacement: {replaced_events:?}"
+    );
+    assert_eq!(
+        deleted_events.last().map(|(tag, _, _, _)| *tag),
+        Some("Deleted"),
+        "stale seed replayed after live Deleted: {deleted_events:?}"
+    );
+}
+
+/// Astra 6.2 R8 P2-7: a live `InformerEvent::Resync` arriving during startup
+/// seeding MUST NOT mark the coordinate as superseded in `SeedTracker`, so a
+/// mapper that ignores `Resync` and maps `Added` still reconciles the object.
+#[tokio::test(flavor = "current_thread")]
+async fn r8_p2_7_resync_during_startup_seeding_never_suppresses_seed_added() {
+    struct CaptureReconciler {
+        seen: Arc<Mutex<Vec<ObjectKey>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+    impl Reconciler<ObjectKey> for CaptureReconciler {
+        async fn reconcile(
+            &self,
+            key: ObjectKey,
+            _ctx: &ReconcileContext,
+        ) -> Result<ReconcileAction, ControllerError> {
+            self.seen.lock().unwrap().push(key);
+            self.notify.notify_waiters();
+            Ok(ReconcileAction::Done)
+        }
+    }
+
+    let api_mock = MockClient::with_format(ContentFormat::Json);
+    let (_watch_handle, watch_stream) = MockWatchStream::pair();
+    api_mock.enqueue_watch(watch_stream);
+
+    for (prefix, base) in [("a", 1u64), ("b", 100u64)] {
+        for idx in 0..64u64 {
+            let pod = TestPod {
+                meta: ObjectMeta {
+                    namespace: "default".to_owned(),
+                    name: format!("{prefix}-{idx:03}"),
+                    uid: format!("uid-{prefix}-{idx:03}"),
+                    resource_version: (base + idx).to_string(),
+                    ..ObjectMeta::default()
+                },
+                phase: "Running".to_owned(),
+            };
+            api_mock
+                .seed_object(
+                    &pod.object_ref().unwrap(),
+                    RawObject::from_body(pod.encode(ContentFormat::Json).unwrap())
+                        .with_resource_version((base + idx).to_string()),
+                )
+                .unwrap();
+        }
+    }
+    let target = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-target".to_owned(),
+            uid: "uid-z-target".to_owned(),
+            resource_version: "500".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Running".to_owned(),
+    };
+    api_mock
+        .seed_object(
+            &target.object_ref().unwrap(),
+            RawObject::from_body(target.encode(ContentFormat::Json).unwrap())
+                .with_resource_version("500"),
+        )
+        .unwrap();
+
+    let inf_clock = InformerManualClock::paused();
+    let informer = SharedIndexInformer::<TestPod>::new(
+        InformerConfig::new()
+            .with_resync_period(Some(Duration::from_secs(10)))
+            .with_clock(InformerClock::Manual(inf_clock.clone())),
+    )
+    .unwrap();
+    let inf_shutdown = ShutdownController::new();
+    let inf_task = {
+        let inf = informer.clone();
+        let client = api_mock.clone();
+        let sig = inf_shutdown.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+    informer.wait_for_sync().await.unwrap();
+
+    let reconciled = Arc::new(Mutex::new(Vec::new()));
+    let rec_notify = Arc::new(tokio::sync::Notify::new());
+    let ctrl = Arc::new(
+        Controller::new(
+            CaptureReconciler {
+                seen: Arc::clone(&reconciled),
+                notify: Arc::clone(&rec_notify),
+            },
+            ControllerConfig::new("r8-p2-7-resync-seed"),
+        )
+        .unwrap(),
+    );
+
+    let batch1_done = Arc::new(tokio::sync::Notify::new());
+    let resync_seen = Arc::new(tokio::sync::Notify::new());
+    let seed_added_count = Arc::new(AtomicUsize::new(0));
+    let target_seed_added = Arc::new(AtomicUsize::new(0));
+
+    let b1 = Arc::clone(&batch1_done);
+    let rs = Arc::clone(&resync_seen);
+    let sc = Arc::clone(&seed_added_count);
+    let tsa = Arc::clone(&target_seed_added);
+    ctrl.watch_informer(&informer, move |ev| match ev {
+        rk_informer::InformerEvent::Resync(p) => {
+            if p.meta.name == "z-target" {
+                rs.notify_one();
+            }
+            None
+        }
+        rk_informer::InformerEvent::Added(p) => {
+            if sc.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
+                b1.notify_one();
+            }
+            if p.meta.name == "z-target" {
+                tsa.fetch_add(1, Ordering::SeqCst);
+            }
+            ObjectKey::from_meta(&p.meta, true).ok()
+        }
+        _ => None,
+    });
+
+    let ctrl_shut = ShutdownController::new();
+    let ctrl_task = {
+        let c = Arc::clone(&ctrl);
+        let sig = ctrl_shut.signal();
+        tokio::spawn(async move { c.run(sig).await })
+    };
+
+    // Wait until batch 1 (64 items) has been seeded and yielded, then trigger a live Resync
+    // BEFORE seeding reaches batch 3 (`z-target`).
+    tokio::time::timeout(Duration::from_secs(2), batch1_done.notified())
+        .await
+        .expect("batch 1 seeded");
+    inf_clock.advance(Duration::from_secs(10));
+    tokio::time::timeout(Duration::from_secs(2), resync_seen.notified())
+        .await
+        .expect("live Resync for z-target observed mid-seed");
+
+    let target_key = ObjectKey::namespaced("default", "z-target");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !reconciled.lock().unwrap().contains(&target_key) {
+            rec_notify.notified().await;
+        }
+    })
+    .await
+    .expect("z-target MUST still receive startup Added and reconcile after mid-seed Resync");
+
+    assert_eq!(
+        target_seed_added.load(Ordering::SeqCst),
+        1,
+        "z-target must have been mapped on startup Added despite mid-seed Resync"
+    );
+
+    ctrl_shut.shutdown();
+    ctrl_task.await.unwrap().unwrap();
+    inf_shutdown.shutdown();
+    inf_task.await.unwrap().unwrap();
+}
+
+/// Astra 6.2 R8 P2-8: `watch_informer_many` MUST materialize the mapper's
+/// `IntoIterator` while holding the `SeedTracker` mutex, so a lazy iterator
+/// like `std::iter::once_with(...)` whose side effect runs when iterated can
+/// NEVER interleave out of order with a concurrent live watch event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r8_p2_8_watch_informer_many_materializes_lazy_iterator_under_seed_tracker_lock() {
+    struct NoopReconciler;
+    impl Reconciler<ObjectKey> for NoopReconciler {
+        async fn reconcile(
+            &self,
+            _key: ObjectKey,
+            _ctx: &ReconcileContext,
+        ) -> Result<ReconcileAction, ControllerError> {
+            Ok(ReconcileAction::Done)
+        }
+    }
+
+    let api_mock = MockClient::with_format(ContentFormat::Json);
+    let (watch_handle, watch_stream) = MockWatchStream::pair();
+    api_mock.enqueue_watch(watch_stream);
+
+    let seed_pod = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-lazy".to_owned(),
+            uid: "uid-lazy".to_owned(),
+            resource_version: "1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Pending".to_owned(),
+    };
+    api_mock
+        .seed_object(
+            &seed_pod.object_ref().unwrap(),
+            RawObject::from_body(seed_pod.encode(ContentFormat::Json).unwrap())
+                .with_resource_version("1"),
+        )
+        .unwrap();
+
+    let inf_clock = InformerManualClock::paused();
+    let informer = SharedIndexInformer::<TestPod>::new(
+        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+    )
+    .unwrap();
+    let inf_shutdown = ShutdownController::new();
+    let inf_task = {
+        let inf = informer.clone();
+        let client = api_mock.clone();
+        let sig = inf_shutdown.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+    informer.wait_for_sync().await.unwrap();
+
+    let ctrl = Arc::new(
+        Controller::new(NoopReconciler, ControllerConfig::new("r8-p2-8-lazy-iter")).unwrap(),
+    );
+
+    let seed_entered = Arc::new(tokio::sync::Notify::new());
+    let live_done = Arc::new(tokio::sync::Notify::new());
+    let state_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let latest_state = Arc::new(Mutex::new(String::new()));
+
+    let se = Arc::clone(&seed_entered);
+    let ld = Arc::clone(&live_done);
+    let log_cb = Arc::clone(&state_log);
+    let latest_cb = Arc::clone(&latest_state);
+    ctrl.watch_informer_many(&informer, move |ev| {
+        let is_seed_added = matches!(ev, rk_informer::InformerEvent::Added(_));
+        let rv = ev.object().meta.resource_version.clone();
+        let key = ObjectKey::from_meta(&ev.object().meta, true).ok();
+        let se = Arc::clone(&se);
+        let ld = Arc::clone(&ld);
+        let log_cb = Arc::clone(&log_cb);
+        let latest_cb = Arc::clone(&latest_cb);
+        std::iter::once_with(move || {
+            if is_seed_added {
+                se.notify_one();
+                // Pause inside the lazy iterator: if `SeedTracker` mutex were already
+                // released before iterating, the concurrent live Modified("2") would
+                // execute first and then this older seed("1") would overwrite it!
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            let tag = if is_seed_added {
+                format!("seed-{rv}")
+            } else {
+                format!("live-{rv}")
+            };
+            log_cb.lock().unwrap().push(tag.clone());
+            *latest_cb.lock().unwrap() = tag;
+            if !is_seed_added {
+                ld.notify_one();
+            }
+            key
+        })
+        .flatten()
+    });
+
+    let ctrl_shut = ShutdownController::new();
+    let ctrl_task = {
+        let c = Arc::clone(&ctrl);
+        let sig = ctrl_shut.signal();
+        tokio::spawn(async move { c.run(sig).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(2), seed_entered.notified())
+        .await
+        .expect("seed lazy iterator entered");
+
+    // Push live Modified("2") while seed's `once_with` is sleeping inside iteration.
+    let live_pod = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-lazy".to_owned(),
+            uid: "uid-lazy".to_owned(),
+            resource_version: "2".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Running".to_owned(),
+    };
+    watch_handle.push_event(ClientWatchEvent::Modified(
+        RawObject::from_body(live_pod.encode(ContentFormat::Json).unwrap())
+            .with_resource_version("2"),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), live_done.notified())
+        .await
+        .expect("live lazy iterator completed");
+
+    ctrl_shut.shutdown();
+    ctrl_task.await.unwrap().unwrap();
+    inf_shutdown.shutdown();
+    inf_task.await.unwrap().unwrap();
+
+    assert_eq!(
+        *latest_state.lock().unwrap(),
+        "live-2",
+        "older seed lazy iterator overwrote newer live state!"
+    );
+    assert_eq!(
+        *state_log.lock().unwrap(),
+        vec!["seed-1".to_owned(), "live-2".to_owned()],
+        "seed and live lazy iterators interleaved out of order!"
+    );
 }
