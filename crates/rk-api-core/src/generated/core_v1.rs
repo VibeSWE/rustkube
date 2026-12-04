@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -471,6 +471,7 @@ impl Value for Binding {
 impl Message for Binding {
     const MSG: MsgId = 45;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Binding"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1170,6 +1171,7 @@ impl Value for ComponentStatus {
 impl Message for ComponentStatus {
     const MSG: MsgId = 56;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ComponentStatus"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1227,6 +1229,7 @@ impl Value for ComponentStatusList {
 impl Message for ComponentStatusList {
     const MSG: MsgId = 57;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ComponentStatusList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1288,6 +1291,7 @@ impl Value for ConfigMap {
 impl Message for ConfigMap {
     const MSG: MsgId = 58;
     const FIELD_COUNT: u8 = 5;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ConfigMap"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1459,6 +1463,7 @@ impl Value for ConfigMapList {
 impl Message for ConfigMapList {
     const MSG: MsgId = 61;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ConfigMapList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -3024,6 +3029,7 @@ impl Value for Endpoints {
 impl Message for Endpoints {
     const MSG: MsgId = 86;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Endpoints"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -3081,6 +3087,7 @@ impl Value for EndpointsList {
 impl Message for EndpointsList {
     const MSG: MsgId = 87;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "EndpointsList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -3590,6 +3597,7 @@ impl Value for Event {
 impl Message for Event {
     const MSG: MsgId = 94;
     const FIELD_COUNT: u8 = 16;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Event"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -3673,6 +3681,7 @@ impl Value for EventList {
 impl Message for EventList {
     const MSG: MsgId = 95;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "EventList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -5276,6 +5285,7 @@ impl Value for LimitRange {
 impl Message for LimitRange {
     const MSG: MsgId = 122;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "LimitRange"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -5402,6 +5412,7 @@ impl Value for LimitRangeList {
 impl Message for LimitRangeList {
     const MSG: MsgId = 124;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "LimitRangeList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -5946,6 +5957,7 @@ impl Value for Namespace {
 impl Message for Namespace {
     const MSG: MsgId = 134;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Namespace"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -6070,6 +6082,7 @@ impl Value for NamespaceList {
 impl Message for NamespaceList {
     const MSG: MsgId = 136;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "NamespaceList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -6231,6 +6244,7 @@ impl Value for Node {
 impl Message for Node {
     const MSG: MsgId = 139;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Node"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -6844,6 +6858,7 @@ impl Value for NodeList {
 impl Message for NodeList {
     const MSG: MsgId = 150;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "NodeList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -7716,6 +7731,7 @@ impl Value for PersistentVolume {
 impl Message for PersistentVolume {
     const MSG: MsgId = 164;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PersistentVolume"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -7777,6 +7793,7 @@ impl Value for PersistentVolumeClaim {
 impl Message for PersistentVolumeClaim {
     const MSG: MsgId = 165;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PersistentVolumeClaim"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -7905,6 +7922,7 @@ impl Value for PersistentVolumeClaimList {
 impl Message for PersistentVolumeClaimList {
     const MSG: MsgId = 167;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PersistentVolumeClaimList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -8230,6 +8248,7 @@ impl Value for PersistentVolumeList {
 impl Message for PersistentVolumeList {
     const MSG: MsgId = 172;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PersistentVolumeList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -8621,6 +8640,7 @@ impl Value for Pod {
 impl Message for Pod {
     const MSG: MsgId = 177;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Pod"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -9359,6 +9379,7 @@ impl Value for PodList {
 impl Message for PodList {
     const MSG: MsgId = 189;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PodList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -10366,6 +10387,7 @@ impl Value for PodTemplate {
 impl Message for PodTemplate {
     const MSG: MsgId = 202;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PodTemplate"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -10423,6 +10445,7 @@ impl Value for PodTemplateList {
 impl Message for PodTemplateList {
     const MSG: MsgId = 203;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PodTemplateList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -11234,6 +11257,7 @@ impl Value for ReplicationController {
 impl Message for ReplicationController {
     const MSG: MsgId = 216;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ReplicationController"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -11358,6 +11382,7 @@ impl Value for ReplicationControllerList {
 impl Message for ReplicationControllerList {
     const MSG: MsgId = 218;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ReplicationControllerList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -11714,6 +11739,7 @@ impl Value for ResourceQuota {
 impl Message for ResourceQuota {
     const MSG: MsgId = 224;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ResourceQuota"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -11773,6 +11799,7 @@ impl Value for ResourceQuotaList {
 impl Message for ResourceQuotaList {
     const MSG: MsgId = 225;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ResourceQuotaList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -12446,6 +12473,7 @@ impl Value for Secret {
 impl Message for Secret {
     const MSG: MsgId = 236;
     const FIELD_COUNT: u8 = 6;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Secret"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -12619,6 +12647,7 @@ impl Value for SecretList {
 impl Message for SecretList {
     const MSG: MsgId = 239;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SecretList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -12999,6 +13028,7 @@ impl Value for Service {
 impl Message for Service {
     const MSG: MsgId = 245;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Service"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -13062,6 +13092,7 @@ impl Value for ServiceAccount {
 impl Message for ServiceAccount {
     const MSG: MsgId = 246;
     const FIELD_COUNT: u8 = 5;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ServiceAccount"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -13123,6 +13154,7 @@ impl Value for ServiceAccountList {
 impl Message for ServiceAccountList {
     const MSG: MsgId = 247;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ServiceAccountList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -13241,6 +13273,7 @@ impl Value for ServiceList {
 impl Message for ServiceList {
     const MSG: MsgId = 249;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ServiceList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

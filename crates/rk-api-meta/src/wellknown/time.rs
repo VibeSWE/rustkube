@@ -53,6 +53,24 @@ fn push2(out: &mut Vec<u8>, v: u32) {
     out.push(b'0' + (v % 10) as u8);
 }
 
+/// Appends the decimal digits of `v` without allocating (the RFC 3339
+/// writers are on the zero-allocation encode path of `rk-wire`).
+fn push_uint(out: &mut Vec<u8>, mut v: u64) {
+    let mut buf = [0_u8; 20];
+    let mut at = buf.len();
+    while at > 0 {
+        at -= 1;
+        if let Some(slot) = buf.get_mut(at) {
+            *slot = b'0' + (v % 10) as u8;
+        }
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(buf.get(at..).unwrap_or_default());
+}
+
 /// Appends `t.UTC().Format(layout)` for `RFC3339` (`micros == None`) or
 /// `RFC3339Micro` (`Some(µs)`, exactly six digits).
 pub(crate) fn format_rfc3339(secs: i64, micros: Option<u32>, out: &mut Vec<u8>) {
@@ -72,7 +90,7 @@ pub(crate) fn format_rfc3339(secs: i64, micros: Option<u32>, out: &mut Vec<u8>) 
         usize::from(ya < 1000)
     };
     out.extend(std::iter::repeat_n(b'0', width));
-    out.extend_from_slice(ya.to_string().as_bytes());
+    push_uint(out, ya);
     out.push(b'-');
     push2(out, m);
     out.push(b'-');
@@ -577,5 +595,25 @@ mod tests {
         assert_eq!(Time::from_system_time(t.to_system_time().unwrap()), t);
         assert_eq!((t.unix_seconds(), t.nanos()), (-5, 250));
         assert_eq!(Time::from_unix(1, -1), Time::from_unix(0, 999_999_999));
+    }
+
+    /// `seconds` varint whose terminal 10th byte overflows 64 bits (`> 1`)
+    /// is rejected rather than silently truncated.
+    #[test]
+    fn rejects_overflowing_tenth_varint_byte() {
+        // field 1 (seconds), varint: nine 0xff continuation bytes + a 10th byte.
+        let body = |last: u8| {
+            let mut b = vec![0x08];
+            b.extend_from_slice(&[0xff; 9]);
+            b.push(last);
+            b
+        };
+        let mut t = Time::default();
+        assert!(t.read_proto(&body(0x02)).is_err());
+        assert!(t.read_proto(&body(0x7f)).is_err());
+        // Bit 63 alone is fine: -1 seconds.
+        let mut t = Time::default();
+        t.read_proto(&body(0x01)).unwrap();
+        assert_eq!(t.unix_seconds(), -1);
     }
 }

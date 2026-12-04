@@ -9,7 +9,7 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -61,6 +61,7 @@ impl Value for ControllerRevision {
 impl Message for ControllerRevision {
     const MSG: MsgId = 281;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ControllerRevision"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -120,6 +121,7 @@ impl Value for ControllerRevisionList {
 impl Message for ControllerRevisionList {
     const MSG: MsgId = 282;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ControllerRevisionList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -179,6 +181,7 @@ impl Value for DaemonSet {
 impl Message for DaemonSet {
     const MSG: MsgId = 283;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "DaemonSet"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -303,6 +306,7 @@ impl Value for DaemonSetList {
 impl Message for DaemonSetList {
     const MSG: MsgId = 285;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "DaemonSetList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -565,6 +569,7 @@ impl Value for Deployment {
 impl Message for Deployment {
     const MSG: MsgId = 289;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Deployment"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -693,6 +698,7 @@ impl Value for DeploymentList {
 impl Message for DeploymentList {
     const MSG: MsgId = 291;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "DeploymentList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -963,6 +969,7 @@ impl Value for ReplicaSet {
 impl Message for ReplicaSet {
     const MSG: MsgId = 295;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ReplicaSet"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1087,6 +1094,7 @@ impl Value for ReplicaSetList {
 impl Message for ReplicaSetList {
     const MSG: MsgId = 297;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ReplicaSetList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1439,6 +1447,7 @@ impl Value for StatefulSet {
 impl Message for StatefulSet {
     const MSG: MsgId = 303;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "StatefulSet"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1563,6 +1572,7 @@ impl Value for StatefulSetList {
 impl Message for StatefulSetList {
     const MSG: MsgId = 305;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "StatefulSetList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

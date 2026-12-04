@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Kind, KindEntry, ListType, MapType,
+    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind, KindEntry, ListType, MapType,
     Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor,
     ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -119,6 +119,7 @@ impl Value for PodDisruptionBudget {
 impl Message for PodDisruptionBudget {
     const MSG: MsgId = 394;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PodDisruptionBudget"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -178,6 +179,7 @@ impl Value for PodDisruptionBudgetList {
 impl Message for PodDisruptionBudgetList {
     const MSG: MsgId = 395;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PodDisruptionBudgetList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

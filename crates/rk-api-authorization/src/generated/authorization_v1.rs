@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Kind, KindEntry, ListType, MapType,
+    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind, KindEntry, ListType, MapType,
     Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor,
     ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -167,6 +167,7 @@ impl Value for LocalSubjectAccessReview {
 impl Message for LocalSubjectAccessReview {
     const MSG: MsgId = 323;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "LocalSubjectAccessReview"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -476,6 +477,7 @@ impl Value for SelfSubjectAccessReview {
 impl Message for SelfSubjectAccessReview {
     const MSG: MsgId = 328;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SelfSubjectAccessReview"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -590,6 +592,7 @@ impl Value for SelfSubjectRulesReview {
 impl Message for SelfSubjectRulesReview {
     const MSG: MsgId = 330;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SelfSubjectRulesReview"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -700,6 +703,7 @@ impl Value for SubjectAccessReview {
 impl Message for SubjectAccessReview {
     const MSG: MsgId = 332;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SubjectAccessReview"));
 
     #[inline]
     fn schema() -> Option<Schema> {

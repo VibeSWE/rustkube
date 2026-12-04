@@ -9,9 +9,9 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Kind, KindEntry, Message, MessageDesc,
-    MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor, ValueVisitorMut,
-    defaults_of, defaults_rooted, smp_lookup,
+    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind, KindEntry, Message,
+    MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor,
+    ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
 use rk_api_meta::wellknown as wk;
 use rk_api_core::generated::core_v1;
@@ -85,6 +85,7 @@ impl Value for Event {
 impl Message for Event {
     const MSG: MsgId = 355;
     const FIELD_COUNT: u8 = 16;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Event"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -168,6 +169,7 @@ impl Value for EventList {
 impl Message for EventList {
     const MSG: MsgId = 356;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "EventList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

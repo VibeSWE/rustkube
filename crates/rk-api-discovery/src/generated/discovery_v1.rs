@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -312,6 +312,7 @@ impl Value for EndpointSlice {
 impl Message for EndpointSlice {
     const MSG: MsgId = 351;
     const FIELD_COUNT: u8 = 5;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "EndpointSlice"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -373,6 +374,7 @@ impl Value for EndpointSliceList {
 impl Message for EndpointSliceList {
     const MSG: MsgId = 352;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "EndpointSliceList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

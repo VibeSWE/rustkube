@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -121,6 +121,7 @@ impl Value for SelfSubjectReview {
 impl Message for SelfSubjectReview {
     const MSG: MsgId = 312;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SelfSubjectReview"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -404,6 +405,7 @@ impl Value for TokenReview {
 impl Message for TokenReview {
     const MSG: MsgId = 317;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "TokenReview"));
 
     #[inline]
     fn schema() -> Option<Schema> {

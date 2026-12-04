@@ -51,6 +51,27 @@ fn push_u00(out: &mut Vec<u8>, c: u8) {
     out.push(HEX.get(usize::from(c & 0xf)).copied().unwrap_or(b'0'));
 }
 
+/// Appends `strconv.FormatInt(v, 10)` without allocating.
+pub(crate) fn write_int(v: i64, out: &mut Vec<u8>) {
+    if v < 0 {
+        out.push(b'-');
+    }
+    let mut u = v.unsigned_abs();
+    let mut buf = [0_u8; 20];
+    let mut at = buf.len();
+    while at > 0 {
+        at -= 1;
+        if let Some(slot) = buf.get_mut(at) {
+            *slot = b'0' + (u % 10) as u8;
+        }
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(buf.get(at..).unwrap_or_default());
+}
+
 /// Appends `s` as a JSON string exactly like Go's HTML-safe `encoding/json`.
 pub(crate) fn write_str(s: &str, out: &mut Vec<u8>) {
     write_bytes_str(s.as_bytes(), out);

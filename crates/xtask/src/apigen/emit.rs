@@ -450,6 +450,7 @@ fn group_file(model: &Model, g: &GroupModel) -> String {
             "ValueVisitorMut",
         ]);
     }
+    imports.extend((!g.kinds.is_empty()).then_some("Gvk"));
     if !g.defaults.is_empty() {
         imports.extend(["DefaultOp", "DefaultSource"]);
     }
@@ -529,7 +530,7 @@ fn message_type(out: &mut Out, ctx: &mut Ctx<'_>, g: &GroupModel, m: &MsgModel) 
     o!(out, "    pub const MSG: MsgId = {};", m.id);
     out.line("}");
     out.line("");
-    message_impls(out, m);
+    message_impls(out, g, m);
 }
 
 /// `perf-lint` `large-generic-fn` threshold (generic fn span in lines).
@@ -537,8 +538,21 @@ const PERF_LINT_LARGE_GENERIC_FN_LINES: usize = 40;
 /// Lines of a generated `visit_field{,_mut}` besides its per-field match arms.
 const VISIT_FN_OVERHEAD_LINES: usize = 6;
 
+/// The served `(kind)` of message `m` in `g`'s `KINDS` (object or list kind).
+fn served_kind<'g>(g: &'g GroupModel, m: &MsgModel) -> Option<&'g str> {
+    g.kinds.iter().find_map(|k| {
+        if k.msg == m.id {
+            Some(k.ir.kind.as_str())
+        } else if k.list_msg != NO_MSG && k.list_msg == m.id && !k.ir.list_kind.is_empty() {
+            Some(k.ir.list_kind.as_str())
+        } else {
+            None
+        }
+    })
+}
+
 /// `Value` + `Message` impls: the index-based typed field accessor.
-fn message_impls(out: &mut Out, m: &MsgModel) {
+fn message_impls(out: &mut Out, g: &GroupModel, m: &MsgModel) {
     o!(out, "impl Value for {} {{", m.name);
     out.line("    #[inline]");
     out.line("    fn accept<V: ValueVisitor>(&self, v: &mut V) {");
@@ -553,6 +567,13 @@ fn message_impls(out: &mut Out, m: &MsgModel) {
     o!(out, "impl Message for {} {{", m.name);
     o!(out, "    const MSG: MsgId = {};", m.id);
     o!(out, "    const FIELD_COUNT: u8 = {};", m.fields.len());
+    if let Some(kind) = served_kind(g, m) {
+        // `GROUP` / `VERSION` keep the line within rustfmt's width.
+        o!(
+            out,
+            "    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, {kind:?}));"
+        );
+    }
     out.line("");
     out.line("    #[inline]");
     out.line("    fn schema() -> Option<Schema> {");

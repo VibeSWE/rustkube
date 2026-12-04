@@ -188,7 +188,7 @@ impl IntOrString {
     /// an unknown `Type` is an error ("impossible IntOrString.Type").
     pub fn write_json(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match self.ty {
-            INT => out.extend_from_slice(self.int_val.to_string().as_bytes()),
+            INT => json::write_int(i64::from(self.int_val), out),
             STRING => json::write_bytes_str(&self.str_val, out),
             _ => return Err(bad_int_or_string("impossible IntOrString.Type")),
         }

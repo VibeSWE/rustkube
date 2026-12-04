@@ -9,9 +9,9 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Kind, KindEntry, Message, MessageDesc,
-    MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor, ValueVisitorMut,
-    defaults_of, defaults_rooted, smp_lookup,
+    DefaultEntry, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind, KindEntry, Message,
+    MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value, ValueVisitor,
+    ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
 use rk_api_meta::wellknown as wk;
 use rk_api_meta::generated::meta_v1;
@@ -58,6 +58,7 @@ impl Value for Lease {
 impl Message for Lease {
     const MSG: MsgId = 344;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Lease"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -115,6 +116,7 @@ impl Value for LeaseList {
 impl Message for LeaseList {
     const MSG: MsgId = 345;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "LeaseList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

@@ -9,7 +9,7 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -165,6 +165,7 @@ impl Value for IPAddress {
 impl Message for IPAddress {
     const MSG: MsgId = 360;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IPAddress"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -222,6 +223,7 @@ impl Value for IPAddressList {
 impl Message for IPAddressList {
     const MSG: MsgId = 361;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IPAddressList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -383,6 +385,7 @@ impl Value for Ingress {
 impl Message for Ingress {
     const MSG: MsgId = 364;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Ingress"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -495,6 +498,7 @@ impl Value for IngressClass {
 impl Message for IngressClass {
     const MSG: MsgId = 366;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IngressClass"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -552,6 +556,7 @@ impl Value for IngressClassList {
 impl Message for IngressClassList {
     const MSG: MsgId = 367;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IngressClassList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -727,6 +732,7 @@ impl Value for IngressList {
 impl Message for IngressList {
     const MSG: MsgId = 370;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IngressList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1265,6 +1271,7 @@ impl Value for NetworkPolicy {
 impl Message for NetworkPolicy {
     const MSG: MsgId = 380;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "NetworkPolicy"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1428,6 +1435,7 @@ impl Value for NetworkPolicyList {
 impl Message for NetworkPolicyList {
     const MSG: MsgId = 383;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "NetworkPolicyList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1776,6 +1784,7 @@ impl Value for ServiceCIDR {
 impl Message for ServiceCIDR {
     const MSG: MsgId = 389;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ServiceCIDR"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -1835,6 +1844,7 @@ impl Value for ServiceCIDRList {
 impl Message for ServiceCIDRList {
     const MSG: MsgId = 390;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ServiceCIDRList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

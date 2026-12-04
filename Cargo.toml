@@ -14,6 +14,9 @@
 #                           + upstream defaulting & validation ports
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
+#   Tier 1 (wire hot kernel, zero async runtime, zero serde_json/prost):
+#     crates/rk-wire        K8s URL/query parser, RFC 7231 negotiation, JSON + k8s\0 protobuf codecs,
+#                           watch framing, Table / PartialObjectMetadata projection
 #   Tier 1 (storage hot kernel, zero async runtime, rustix-only I/O):
 #     crates/rk-wal         NOCOW recycled segment ring, CRC32C epoch frames, group commit, seal-on-open recovery
 #   Tier 1 (durable store, zero async runtime, dedicated writer/checkpoint OS threads):
@@ -56,6 +59,7 @@ members = [
     "crates/rk-api-rbac",
     "crates/rk-admission",
     "crates/rk-mvcc-cacher",
+    "crates/rk-wire",
     "crates/rk-wal",
     "crates/rk-raft-store",
     "crates/rk-mount",
@@ -102,6 +106,7 @@ default-members = [
     "crates/rk-api-rbac",
     "crates/rk-admission",
     "crates/rk-mvcc-cacher",
+    "crates/rk-wire",
     "crates/rk-wal",
     "crates/rk-raft-store",
     "crates/rk-mount",
@@ -137,12 +142,16 @@ rk-api-core = { path = "crates/rk-api-core" }
 rk-api-apps = { path = "crates/rk-api-apps" }
 rk-api-authentication = { path = "crates/rk-api-authentication" }
 rk-api-coordination = { path = "crates/rk-api-coordination" }
+rk-api-discovery = { path = "crates/rk-api-discovery" }
+rk-api-events = { path = "crates/rk-api-events" }
 rk-api-policy = { path = "crates/rk-api-policy" }
+rk-api-rbac = { path = "crates/rk-api-rbac" }
 rk-admission = { path = "crates/rk-admission" }
 rk-authn = { path = "crates/rk-authn" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-wal = { path = "crates/rk-wal" }
 rk-raft-store = { path = "crates/rk-raft-store" }
+rk-wire = { path = "crates/rk-wire" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
@@ -272,6 +281,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-wal]
+opt-level = 3
+
+[profile.release.package.rk-wire]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).

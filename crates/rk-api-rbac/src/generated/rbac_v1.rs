@@ -9,7 +9,7 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, ListType, MapType, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape,
     SmpMeta, Value, ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -108,6 +108,7 @@ impl Value for ClusterRole {
 impl Message for ClusterRole {
     const MSG: MsgId = 399;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ClusterRole"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -169,6 +170,7 @@ impl Value for ClusterRoleBinding {
 impl Message for ClusterRoleBinding {
     const MSG: MsgId = 400;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ClusterRoleBinding"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -228,6 +230,7 @@ impl Value for ClusterRoleBindingList {
 impl Message for ClusterRoleBindingList {
     const MSG: MsgId = 401;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ClusterRoleBindingList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -285,6 +288,7 @@ impl Value for ClusterRoleList {
 impl Message for ClusterRoleList {
     const MSG: MsgId = 402;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ClusterRoleList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -407,6 +411,7 @@ impl Value for Role {
 impl Message for Role {
     const MSG: MsgId = 404;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Role"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -466,6 +471,7 @@ impl Value for RoleBinding {
 impl Message for RoleBinding {
     const MSG: MsgId = 405;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "RoleBinding"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -525,6 +531,7 @@ impl Value for RoleBindingList {
 impl Message for RoleBindingList {
     const MSG: MsgId = 406;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "RoleBindingList"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -582,6 +589,7 @@ impl Value for RoleList {
 impl Message for RoleList {
     const MSG: MsgId = 407;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "RoleList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

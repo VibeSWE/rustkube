@@ -9,7 +9,7 @@
 //! order). The descriptor tables at the end are plain integers; see `schema`.
 
 use rk_api_meta::generated::schema::{
-    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Kind,
+    DefaultEntry, DefaultOp, DefaultSource, FieldDesc, FieldVisitor, FieldVisitorMut, Gvk, Kind,
     KindEntry, Message, MessageDesc, MsgId, NO_MSG, NameRef, Schema, Shape, SmpMeta, Value,
     ValueVisitor, ValueVisitorMut, defaults_of, defaults_rooted, smp_lookup,
 };
@@ -117,6 +117,7 @@ impl Value for HorizontalPodAutoscaler {
 impl Message for HorizontalPodAutoscaler {
     const MSG: MsgId = 337;
     const FIELD_COUNT: u8 = 4;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "HorizontalPodAutoscaler"));
 
     #[inline]
     fn schema() -> Option<Schema> {
@@ -176,6 +177,7 @@ impl Value for HorizontalPodAutoscalerList {
 impl Message for HorizontalPodAutoscalerList {
     const MSG: MsgId = 338;
     const FIELD_COUNT: u8 = 3;
+    const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "HorizontalPodAutoscalerList"));
 
     #[inline]
     fn schema() -> Option<Schema> {

@@ -1686,6 +1686,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-wire"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-apps",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-events",
+ "rk-api-meta",
+ "rk-api-rbac",
+]
+
+[[package]]
 name = "rust_decimal"
 version = "1.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
