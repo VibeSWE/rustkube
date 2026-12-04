@@ -1,0 +1,1492 @@
+//! Deterministic unit tests: CRC32C vectors, golden on-disk bytes, frame validation, engine
+//! recovery / sealing / recycling / chain-break policy / replay on [`MemStore`], and the
+//! threaded group-commit [`Wal`].
+
+use core::ops::ControlFlow;
+use std::sync::Arc;
+
+use crate::crc32c::{crc32c, crc32c_append};
+use crate::engine::{EngineOptions, WalEngine};
+use crate::error::WalErrorKind;
+use crate::frame::{
+    BLOCK, BatchBuf, Expect, FRAME_HEADER_LEN, FrameError, HeaderState, MAX_FRAME_BYTES, Records,
+    SCRATCH_KEEP, SegmentHeader, WalRecordKind, classify_segment_header, decode_frame,
+    encode_frame, encode_segment_header, frame_len_for, max_single_record_len, peek_frame_len,
+    split_frame_payload,
+};
+use crate::io::{AlignedBuf, BlockStore, Geometry, MemStore};
+use crate::recovery::{ChainBreakPolicy, SlotState, StopReason};
+use crate::stats::LatencyStats;
+use crate::wal::SCRATCH_IDLE_ROUNDS;
+use crate::wal::Wal;
+use crate::{ProbeOutcome, SyncMode, select_mode};
+
+fn geo(segment_len: u64, slots: u32) -> Geometry {
+    Geometry { segment_len, slots }
+}
+
+fn mem(segment_len: u64, slots: u32) -> MemStore {
+    MemStore::new(geo(segment_len, slots)).unwrap()
+}
+
+fn rec(i: u64, len: usize) -> Vec<u8> {
+    (0..len).map(|j| (i as usize * 31 + j * 7) as u8).collect()
+}
+
+fn commit_n(eng: &mut WalEngine<MemStore>, from: u64, n: u64, len: usize) {
+    for i in from..from + n {
+        let mut b = BatchBuf::new();
+        assert!(b.push(WalRecordKind::Entry, &rec(i, len)));
+        let info = eng.commit(&b).unwrap();
+        assert_eq!(info.first_index, i);
+    }
+}
+
+fn collect(eng: &mut WalEngine<MemStore>, from: u64) -> Vec<(u64, WalRecordKind, Vec<u8>)> {
+    let mut out = Vec::new();
+    eng.replay(from, u64::MAX, |r| {
+        out.push((r.index, r.kind, r.data.to_vec()));
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    out
+}
+
+fn reopen(store: MemStore, policy: ChainBreakPolicy) -> crate::Result<WalEngine<MemStore>> {
+    reopen_at(store, policy, 0)
+}
+
+fn reopen_at<S: BlockStore>(
+    store: S,
+    policy: ChainBreakPolicy,
+    compacted_index: u64,
+) -> crate::Result<WalEngine<S>> {
+    WalEngine::open(
+        store,
+        EngineOptions {
+            chain_break: policy,
+            compacted_index,
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// CRC32C & format
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn crc32c_rfc3720_vectors() {
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
+    assert_eq!(crc32c(&[0xFFu8; 32]), 0x62A8_AB43);
+    let inc: Vec<u8> = (0..32u8).collect();
+    assert_eq!(crc32c(&inc), 0x46DD_794E);
+    let dec: Vec<u8> = (0..32u8).rev().collect();
+    assert_eq!(crc32c(&dec), 0x113F_DB5C);
+    assert_eq!(crc32c(b""), 0);
+}
+
+#[test]
+fn crc32c_append_is_concatenation_at_every_split() {
+    let data: Vec<u8> = (0..1000u32).map(|i| (i * 13 + 7) as u8).collect();
+    let whole = crc32c(&data);
+    for cut in [0, 1, 7, 8, 9, 63, 64, 500, 999, 1000] {
+        assert_eq!(
+            crc32c_append(crc32c(&data[..cut]), &data[cut..]),
+            whole,
+            "cut {cut}"
+        );
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+#[test]
+fn golden_bytes_v2() {
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, b"hello"));
+    assert!(b.push(WalRecordKind::HardState, &[1, 2, 3]));
+    let mut out = vec![0xEEu8; 8192];
+    let n = encode_frame(&mut out, 7, 42, 1000, b.records(), b.as_bytes()).unwrap();
+    assert_eq!(n, BLOCK);
+    let expected_head = "524b57460200300007000000000000002a00000000000000e80300000000000010000000020000000010000058e131050500000168656c6c6f03000002010203";
+    let head = hex(&out[..FRAME_HEADER_LEN + 16]);
+    assert_eq!(head, expected_head);
+    assert!(
+        out[FRAME_HEADER_LEN + 16..BLOCK].iter().all(|&x| x == 0),
+        "padding zeroed"
+    );
+    assert!(
+        out[BLOCK..].iter().all(|&x| x == 0xEE),
+        "nothing written past the frame"
+    );
+
+    let mut block = vec![0xEEu8; BLOCK];
+    let h = SegmentHeader {
+        epoch: 7,
+        slot: 3,
+        base_seq: 40,
+        base_index: 990,
+        segment_len: 65536,
+    };
+    encode_segment_header(&mut block, &h);
+    let seg = hex(&block[..52]);
+    assert_eq!(
+        seg,
+        "524b575302003400070000000000000003000000000000002800000000000000de03000000000000000001000000000053b11c79"
+    );
+    assert!(block[52..].iter().all(|&x| x == 0));
+    assert_eq!(classify_segment_header(&block), HeaderState::Valid(h));
+}
+
+fn one_frame(epoch: u64, seq: u64, idx: u64, recs: &[&[u8]]) -> Vec<u8> {
+    let mut b = BatchBuf::new();
+    for r in recs {
+        assert!(b.push(WalRecordKind::Entry, r));
+    }
+    let mut out = vec![0u8; frame_len_for(b.as_bytes().len()).unwrap()];
+    encode_frame(&mut out, epoch, seq, idx, b.records(), b.as_bytes()).unwrap();
+    out
+}
+
+#[test]
+fn frame_round_trip_with_typed_records() {
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, b"a"));
+    assert!(b.push(WalRecordKind::HardState, b""));
+    assert!(b.push(WalRecordKind::Checkpoint, &[9u8; 5000]));
+    let mut out = vec![0u8; 3 * BLOCK];
+    let n = encode_frame(&mut out, 3, 5, 77, b.records(), b.as_bytes()).unwrap();
+    assert_eq!(n, 2 * BLOCK);
+    assert_eq!(peek_frame_len(&out), Some(n));
+    let exp = Expect {
+        epoch: 3,
+        seq: 5,
+        index: 77,
+    };
+    let (h, payload) = decode_frame(&out, exp).unwrap();
+    assert_eq!((h.record_count, h.frame_len as usize), (3, n));
+    let recs: Vec<_> = Records::new(payload, h.first_index).collect();
+    assert_eq!(recs.len(), 3);
+    assert_eq!(
+        (recs[0].index, recs[0].kind, recs[0].data),
+        (77, WalRecordKind::Entry, &b"a"[..])
+    );
+    assert_eq!(
+        (recs[1].index, recs[1].kind),
+        (78, WalRecordKind::HardState)
+    );
+    assert_eq!(
+        (recs[2].index, recs[2].kind, recs[2].data.len()),
+        (79, WalRecordKind::Checkpoint, 5000)
+    );
+}
+
+#[test]
+fn decode_rejects_every_class_of_bad_frame() {
+    let exp = Expect {
+        epoch: 2,
+        seq: 10,
+        index: 100,
+    };
+    let good = one_frame(2, 10, 100, &[b"xyz"]);
+    assert!(decode_frame(&good, exp).is_ok());
+    assert_eq!(decode_frame(&[0u8; BLOCK], exp), Err(FrameError::CleanEnd));
+    let mut garbage = good.clone();
+    garbage[0] ^= 0xFF;
+    assert_eq!(decode_frame(&garbage, exp), Err(FrameError::BadMagic));
+    let mut ver = good.clone();
+    ver[4] = 9;
+    assert_eq!(decode_frame(&ver, exp), Err(FrameError::BadVersion(9)));
+    let mut flip = good.clone();
+    flip[FRAME_HEADER_LEN + 5] ^= 1;
+    assert_eq!(decode_frame(&flip, exp), Err(FrameError::BadCrc));
+    let mut hflip = good.clone();
+    hflip[20] ^= 0x40;
+    assert_eq!(decode_frame(&hflip, exp), Err(FrameError::BadCrc));
+    assert_eq!(
+        decode_frame(&good, Expect { epoch: 3, ..exp }),
+        Err(FrameError::StaleEpoch)
+    );
+    assert_eq!(
+        decode_frame(&good, Expect { seq: 11, ..exp }),
+        Err(FrameError::SeqMismatch)
+    );
+    assert_eq!(
+        decode_frame(&good, Expect { index: 99, ..exp }),
+        Err(FrameError::IndexMismatch)
+    );
+    assert_eq!(decode_frame(&good[..100], exp), Err(FrameError::Truncated));
+    // Over-cap frame_len is a structural error even with a matching payload_len.
+    let mut big = good.clone();
+    big[32..36].copy_from_slice(&((MAX_FRAME_BYTES) as u32).to_le_bytes());
+    big[40..44].copy_from_slice(&((MAX_FRAME_BYTES + BLOCK) as u32).to_le_bytes());
+    assert_eq!(decode_frame(&big, exp), Err(FrameError::BadLength));
+}
+
+#[test]
+fn crc_valid_unknown_kind_or_bad_framing_is_bad_records() {
+    let exp = Expect {
+        epoch: 1,
+        seq: 1,
+        index: 1,
+    };
+    // Unknown kind 9 with a valid CRC.
+    let payload = [&((9u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
+    let mut out = vec![0u8; BLOCK];
+    encode_frame(&mut out, 1, 1, 1, 1, &payload).unwrap();
+    assert_eq!(decode_frame(&out, exp), Err(FrameError::BadRecords));
+    // Record count disagrees with the payload.
+    let ok = [&((1u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
+    encode_frame(&mut out, 1, 1, 1, 2, &ok).unwrap();
+    assert_eq!(decode_frame(&out, exp), Err(FrameError::BadRecords));
+    // Length past the payload.
+    let long = [&((1u32 << 24) | 200).to_le_bytes()[..], b"hi"].concat();
+    encode_frame(&mut out, 1, 1, 1, 1, &long).unwrap();
+    assert_eq!(decode_frame(&out, exp), Err(FrameError::BadRecords));
+}
+
+#[test]
+fn zero_base_or_corrupt_headers_are_corrupt_not_unused() {
+    let mut block = vec![0u8; BLOCK];
+    assert_eq!(classify_segment_header(&block), HeaderState::Unused);
+    let h = SegmentHeader {
+        epoch: 1,
+        slot: 0,
+        base_seq: 1,
+        base_index: 0,
+        segment_len: 8192,
+    };
+    encode_segment_header(&mut block, &h);
+    assert_eq!(classify_segment_header(&block), HeaderState::Corrupt);
+    encode_segment_header(&mut block, &SegmentHeader { base_index: 1, ..h });
+    block[3000] = 1;
+    assert!(matches!(
+        classify_segment_header(&block),
+        HeaderState::Valid(_)
+    ));
+    block[9] ^= 1;
+    assert_eq!(classify_segment_header(&block), HeaderState::Corrupt);
+}
+
+#[test]
+fn split_respects_cap_and_record_boundaries() {
+    let mut b = BatchBuf::new();
+    for i in 0..10u64 {
+        assert!(b.push(WalRecordKind::Entry, &rec(i, 1000)));
+    }
+    let (bytes, n) = split_frame_payload(b.as_bytes(), 3000).unwrap();
+    assert_eq!((bytes, n), (2 * 1004, 2));
+    // A lone record larger than the cap is still taken (callers bound it separately).
+    let (bytes, n) = split_frame_payload(b.as_bytes(), 10).unwrap();
+    assert_eq!((bytes, n), (1004, 1));
+    assert_eq!(split_frame_payload(&[], 10), None);
+    assert_eq!(split_frame_payload(&[1, 0, 0], 10), None);
+}
+
+#[test]
+fn batch_and_aligned_buffers_shrink_when_idle() {
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &vec![1u8; 200 << 10]));
+    assert!(b.capacity() > SCRATCH_KEEP);
+    b.reset();
+    assert_eq!(b.capacity(), 0);
+    assert!(b.push(WalRecordKind::Entry, &[1u8; 100]));
+    b.reset();
+    assert!(b.capacity() > 0, "small capacity is retained");
+
+    let mut a = AlignedBuf::zeroed(BLOCK);
+    a.ensure(300 << 10).unwrap();
+    assert!(a.len() >= 300 << 10);
+    assert_eq!(a.as_slice().as_ptr() as usize % BLOCK, 0);
+    a.shrink_idle();
+    assert_eq!(a.len(), SCRATCH_KEEP);
+    assert_eq!(a.as_slice().as_ptr() as usize % BLOCK, 0);
+    assert!(a.ensure(MAX_FRAME_BYTES + 1).is_err());
+}
+
+#[test]
+fn record_limits_follow_segment_geometry() {
+    assert_eq!(max_single_record_len(8192), 4096 - 52);
+    assert_eq!(max_single_record_len(64 << 20), (1 << 20) - 52);
+    assert!(geo(4096, 2).validate().is_err());
+    assert!(geo(8192, 1).validate().is_err());
+    assert!(geo(8193, 2).validate().is_err());
+    assert!(geo((1 << 30) + 4096, 2).validate().is_err());
+    assert!(geo(8192, 2).validate().is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn empty_open_commit_reopen_replay() {
+    let mut eng = reopen(mem(32 << 10, 4), ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(
+        (eng.durable_index(), eng.next_index(), eng.first_index()),
+        (0, 1, 1)
+    );
+    commit_n(&mut eng, 1, 20, 300);
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::HardState, b"term=3"));
+    assert!(b.push(WalRecordKind::Checkpoint, b"snap@10"));
+    let info = eng.commit(&b).unwrap();
+    assert_eq!(
+        (info.first_index, info.last_index, info.frames),
+        (21, 22, 1)
+    );
+    let store = eng.into_store();
+    let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+    let rep = *eng.recovery();
+    assert_eq!((rep.next_index, rep.records, rep.first_index), (23, 22, 1));
+    assert!(!rep.chain_break());
+    let all = collect(&mut eng, 1);
+    assert_eq!(all.len(), 22);
+    for (i, r) in all.iter().take(20).enumerate() {
+        assert_eq!(
+            (r.0, r.1, &r.2),
+            (i as u64 + 1, WalRecordKind::Entry, &rec(i as u64 + 1, 300))
+        );
+    }
+    assert_eq!(
+        (all[20].1, all[21].1),
+        (WalRecordKind::HardState, WalRecordKind::Checkpoint)
+    );
+    // Range replay and early stop.
+    let mut seen = Vec::new();
+    let st = eng
+        .replay(5, 9, |r| {
+            seen.push(r.index);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(
+        (seen, st.records, st.last_index),
+        (vec![5, 6, 7, 8, 9], 5, 9)
+    );
+    let st = eng.replay(3, u64::MAX, |_| ControlFlow::Break(())).unwrap();
+    assert_eq!(st.records, 1);
+}
+
+#[test]
+fn reopen_seals_the_recovered_segment_and_bumps_the_epoch() {
+    let mut eng = reopen(mem(32 << 10, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 3, 100);
+    let before: Vec<_> = eng.segments().collect();
+    assert_eq!(before.len(), 1);
+    let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 4, 1, 100);
+    let after: Vec<_> = eng.segments().collect();
+    assert_eq!(
+        after.len(),
+        2,
+        "first commit after reopen activates a fresh slot"
+    );
+    assert_eq!(after[0], before[0]);
+    assert!(after[1].epoch > after[0].epoch);
+    assert_eq!((after[1].base_index, after[1].base_seq), (4, 4));
+    let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(collect(&mut eng, 1).len(), 4);
+}
+
+#[test]
+fn torn_tail_truncates_at_the_first_bad_frame_and_appends_continue() {
+    let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 6, 500);
+    let seg = eng.segments().last().unwrap();
+    let mut store = eng.into_store();
+    // Tear frame #4 (index 4): corrupt one payload byte; frames 5 and 6 stay intact.
+    let off = BLOCK * 4 + FRAME_HEADER_LEN + 10;
+    store.image_mut(seg.slot).unwrap()[off] ^= 0x10;
+    let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+    let rep = *eng.recovery();
+    assert_eq!(
+        rep.next_index, 4,
+        "log ends before the torn frame; later frames are dropped"
+    );
+    assert_eq!(rep.tail_stop, Some(StopReason::Frame(FrameError::BadCrc)));
+    commit_n(&mut eng, 4, 3, 500);
+    let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
+    let all = collect(&mut eng, 1);
+    assert_eq!(
+        all.iter().map(|r| r.0).collect::<Vec<_>>(),
+        (1..=6).collect::<Vec<_>>()
+    );
+    assert!(all.iter().all(|r| r.2 == rec(r.0, 500)));
+}
+
+#[test]
+fn ring_full_is_non_sticky_and_writes_nothing_until_compaction() {
+    // 3 slots × 16 KiB: 3 one-block frames per segment.
+    let mut eng = reopen(mem(16 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 9, 100);
+    let writes = eng.store().writes();
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &rec(10, 100)));
+    let e = eng.commit(&b).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::RingFull);
+    assert_eq!(eng.store().writes(), writes, "nothing written");
+    assert_eq!(eng.durable_index(), 9);
+    assert!(
+        eng.advance_compacted_index(10).is_err(),
+        "cannot compact past durable"
+    );
+    eng.advance_compacted_index(2).unwrap();
+    assert_eq!(
+        eng.commit(&b).unwrap_err().kind(),
+        WalErrorKind::RingFull,
+        "slot 0 holds 3"
+    );
+    eng.advance_compacted_index(3).unwrap();
+    let info = eng.commit(&b).unwrap();
+    assert_eq!(info.first_index, 10);
+    assert_eq!(eng.stats().recycled, 1);
+    assert_eq!(eng.first_index(), 4);
+    let store = eng.into_store();
+    assert_eq!(
+        reopen(store.clone(), ChainBreakPolicy::Refuse)
+            .unwrap_err()
+            .kind(),
+        WalErrorKind::MissingPrefix,
+        "the caller must hand back its checkpoint: 1..=3 are only gone because they were compacted"
+    );
+    let mut eng = reopen_at(store, ChainBreakPolicy::Refuse, 3).unwrap();
+    assert_eq!(eng.recovery().first_index, 4);
+    let all = collect(&mut eng, 4);
+    assert_eq!(
+        all.iter().map(|r| r.0).collect::<Vec<_>>(),
+        (4..=10).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        eng.replay(1, 10, |_| ControlFlow::Continue(()))
+            .unwrap_err()
+            .kind(),
+        WalErrorKind::IndexUnavailable
+    );
+}
+
+#[test]
+fn recycled_segment_fences_stale_frames() {
+    let mut eng = reopen(mem(16 << 10, 2), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 6, 64); // slot 0: 1..=3, slot 1: 4..=6
+    eng.advance_compacted_index(3).unwrap();
+    commit_n(&mut eng, 7, 1, 64); // recycles slot 0: header + frame 7 at block 1
+    let recycled_slot = eng.segments().last().unwrap().slot;
+    let img = eng.store().images()[recycled_slot as usize].clone();
+    // Blocks 2 and 3 still hold CRC-valid frames (indexes 2, 3) from the previous life.
+    let stale = decode_frame(
+        &img[2 * BLOCK..],
+        Expect {
+            epoch: 1,
+            seq: 2,
+            index: 2,
+        },
+    );
+    assert!(stale.is_ok(), "stale frame is still CRC-valid on media");
+    let mut eng = reopen_at(eng.into_store(), ChainBreakPolicy::Refuse, 3).unwrap();
+    let rep = *eng.recovery();
+    assert_eq!(
+        rep.tail_stop,
+        Some(StopReason::Frame(FrameError::StaleEpoch))
+    );
+    let all = collect(&mut eng, 4);
+    assert_eq!(
+        all.iter().map(|r| r.0).collect::<Vec<_>>(),
+        vec![4, 5, 6, 7]
+    );
+}
+
+#[test]
+fn corrupt_header_refuses_without_writing_or_truncates_under_ha_policy() {
+    let mut eng = reopen(mem(16 << 10, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 7, 64); // slots 0,1 full, slot 2 has index 7
+    let mut store = eng.into_store();
+    store.image_mut(2).unwrap()[9] ^= 0x01; // corrupt the newest header
+    let snapshot = store.images().to_vec();
+    let writes = store.writes();
+    // The refused open runs over the very store inspected afterwards (borrowed, not a clone).
+    let e = reopen_at(&mut store, ChainBreakPolicy::Refuse, 0).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Corrupt);
+    assert_eq!(store.writes(), writes, "refusal issues no write");
+    assert_eq!(
+        store.images(),
+        &snapshot[..],
+        "refusal leaves every byte untouched"
+    );
+    let mut eng = reopen(store, ChainBreakPolicy::TruncateToPrefix).unwrap();
+    assert_eq!(eng.recovery().corrupt_headers, 1);
+    assert_eq!(eng.durable_index(), 6);
+    assert!(
+        eng.store().images()[2].iter().all(|&b| b == 0),
+        "corrupt slot scrubbed"
+    );
+    assert_eq!(eng.slots()[2], SlotState::Unused);
+    commit_n(&mut eng, 7, 2, 64);
+    let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(collect(&mut eng, 1).len(), 8);
+}
+
+#[test]
+fn chain_break_between_segments_is_detected() {
+    let mut eng = reopen(mem(16 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 5, 64); // slot 0: 1..=3, slot 1: 4..=5
+    let mut store = eng.into_store();
+    // Tear a frame in the *older* segment: the newer one no longer continues the chain.
+    store.image_mut(0).unwrap()[2 * BLOCK + FRAME_HEADER_LEN] ^= 0x80;
+    let e = reopen(store.clone(), ChainBreakPolicy::Refuse).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Corrupt);
+    let mut eng = reopen(store, ChainBreakPolicy::TruncateToPrefix).unwrap();
+    assert_eq!(eng.recovery().orphan_segments, 1);
+    assert_eq!(eng.durable_index(), 1);
+    assert!(
+        eng.store().images()[1].iter().all(|&b| b == 0),
+        "orphan scrubbed"
+    );
+    commit_n(&mut eng, 2, 4, 64);
+    let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(collect(&mut eng, 1).len(), 5);
+}
+
+#[test]
+fn large_batches_split_into_bounded_frames_across_segments() {
+    let seg = 256 << 10;
+    let mut eng = reopen(mem(seg, 4), ChainBreakPolicy::Refuse).unwrap();
+    let mut b = BatchBuf::new();
+    for i in 1..=40u64 {
+        assert!(b.push(WalRecordKind::Entry, &rec(i, 20_000)));
+    }
+    let info = eng.commit(&b).unwrap();
+    assert_eq!((info.first_index, info.last_index), (1, 40));
+    assert!(
+        info.frames >= 4,
+        "800 KB over a 252 KiB frame cap needs several frames"
+    );
+    assert!(info.activations >= 4);
+    for s in eng.segments() {
+        assert!(s.end_offset <= seg);
+    }
+    assert!(eng.scratch_len() > SCRATCH_KEEP);
+    eng.release_scratch();
+    assert_eq!(eng.scratch_len(), SCRATCH_KEEP);
+    let too_big = vec![0u8; max_single_record_len(seg) as usize + 1];
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &too_big));
+    assert_eq!(
+        eng.commit(&b).unwrap_err().kind(),
+        WalErrorKind::RecordTooLarge
+    );
+    assert!(!eng.is_poisoned());
+    let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
+    let all = collect(&mut eng, 1);
+    assert_eq!(all.len(), 40);
+    assert!(all.iter().all(|r| r.2 == rec(r.0, 20_000)));
+}
+
+/// A store whose writes start failing (with `kind`) after `budget` successful ones — a power
+/// cut when borrowed by `&mut` and reopened afterwards.
+struct FailingStore {
+    inner: MemStore,
+    budget: u32,
+    kind: WalErrorKind,
+}
+
+fn cut_after(inner: MemStore, budget: u32) -> FailingStore {
+    FailingStore {
+        inner,
+        budget,
+        kind: WalErrorKind::Io,
+    }
+}
+
+impl BlockStore for FailingStore {
+    fn geometry(&self) -> Geometry {
+        self.inner.geometry()
+    }
+    fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.inner.read_at(slot, offset, buf)
+    }
+    fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+        if self.budget == 0 {
+            return Err(crate::error::err(self.kind, "injected"));
+        }
+        self.budget -= 1;
+        self.inner.write_durable(slot, offset, data)
+    }
+}
+
+#[test]
+fn io_failure_poisons_the_engine() {
+    let store = cut_after(mem(16 << 10, 3), 3);
+    let mut eng = WalEngine::open(store, EngineOptions::default()).unwrap();
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, b"x"));
+    eng.commit(&b).unwrap(); // header + frame
+    eng.commit(&b).unwrap(); // frame
+    assert_eq!(eng.commit(&b).unwrap_err().kind(), WalErrorKind::Io);
+    assert!(eng.is_poisoned());
+    assert_eq!(eng.commit(&b).unwrap_err().kind(), WalErrorKind::Poisoned);
+    assert_eq!(eng.durable_index(), 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Threaded group commit
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn concurrent_group_commit_is_gap_free_and_recoverable() {
+    let wal = Arc::new(Wal::open(mem(64 << 10, 4), EngineOptions::default()).unwrap());
+    let writers = 8u64;
+    let per = 40u64;
+    std::thread::scope(|s| {
+        for w in 0..writers {
+            let wal = Arc::clone(&wal);
+            std::thread::Builder::new()
+                .stack_size(256 << 10)
+                .spawn_scoped(s, move || {
+                    for i in 0..per {
+                        let payload = [w as u8, i as u8, 0xAB];
+                        let mut idx = wal.append(WalRecordKind::Entry, &payload);
+                        while matches!(&idx, Err(e) if e.kind() == WalErrorKind::RingFull) {
+                            let d = wal.durable_index();
+                            wal.advance_compacted_index(d).unwrap();
+                            idx = wal.append(WalRecordKind::Entry, &payload);
+                        }
+                        idx.unwrap();
+                    }
+                })
+                .unwrap();
+        }
+    });
+    assert_eq!(wal.durable_index(), writers * per);
+    let st = wal.stats();
+    assert_eq!(st.records, writers * per);
+    assert!(st.batches <= writers * per);
+    let wal = Arc::into_inner(wal).unwrap();
+    let eng = wal.into_engine();
+    let compacted = eng.compacted_index();
+    let mut eng = reopen_at(eng.into_store(), ChainBreakPolicy::Refuse, compacted).unwrap();
+    let first = eng.first_index();
+    let got = collect(&mut eng, first);
+    let idx: Vec<u64> = got.iter().map(|r| r.0).collect();
+    assert_eq!(idx, (first..=writers * per).collect::<Vec<_>>());
+}
+
+#[test]
+fn wal_oversize_is_non_sticky_and_ring_full_releases_indexes() {
+    let wal = Wal::open(mem(16 << 10, 2), EngineOptions::default()).unwrap();
+    let too_big = vec![0u8; wal.max_record_len() as usize + 1];
+    assert_eq!(
+        wal.append(WalRecordKind::Entry, &too_big)
+            .unwrap_err()
+            .kind(),
+        WalErrorKind::RecordTooLarge
+    );
+    for i in 1..=6u64 {
+        assert_eq!(wal.append(WalRecordKind::Entry, &rec(i, 10)).unwrap(), i);
+    }
+    let e = wal.append(WalRecordKind::Entry, b"7").unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::RingFull);
+    assert_eq!(wal.stats().ring_full, 1);
+    wal.advance_compacted_index(3).unwrap();
+    assert_eq!(
+        wal.append(WalRecordKind::Entry, b"7").unwrap(),
+        7,
+        "released index reused"
+    );
+    let (a, b) = wal
+        .append_many(&[
+            (WalRecordKind::Entry, b"8"),
+            (WalRecordKind::HardState, b"hs"),
+        ])
+        .unwrap();
+    assert_eq!((a, b), (8, 9));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Probe selection & stats
+// ---------------------------------------------------------------------------------------------
+
+fn durable(p50: u64, p99: u64) -> ProbeOutcome {
+    ProbeOutcome::Durable(LatencyStats {
+        count: 64,
+        p50,
+        p95: p99,
+        p99,
+        max: p99,
+        mean: p50,
+    })
+}
+
+#[test]
+fn probe_selection_rule() {
+    let r = [
+        (SyncMode::DirectRwfDsync, durable(110, 200)),
+        (SyncMode::DirectODsync, durable(105, 190)),
+        (SyncMode::DirectFdatasync, durable(100, 180)),
+        (SyncMode::BufferedFdatasync, durable(90, 170)),
+    ];
+    // Band 15 % of 90 → 103: only the fdatasync modes qualify; preference picks Direct.
+    assert_eq!(select_mode(&r, 15), Some(SyncMode::DirectFdatasync));
+    // Ties inside 25 % go to RWF_DSYNC.
+    assert_eq!(select_mode(&r, 25), Some(SyncMode::DirectRwfDsync));
+    // A fast p50 with a terrible tail loses the tie-break guard.
+    let r2 = [
+        (SyncMode::DirectRwfDsync, durable(100, 1000)),
+        (SyncMode::DirectFdatasync, durable(100, 200)),
+    ];
+    assert_eq!(select_mode(&r2, 15), Some(SyncMode::DirectFdatasync));
+    // Regression: the lowest-p50 mode fails the global p99 guard and the lowest-p99 mode is
+    // outside the p50 band — a durable mode must still be picked.
+    let r3 = [
+        (SyncMode::DirectRwfDsync, durable(500, 600)),
+        (SyncMode::BufferedFdatasync, durable(100, 5000)),
+    ];
+    assert_eq!(select_mode(&r3, 15), Some(SyncMode::BufferedFdatasync));
+    let none = [(SyncMode::DirectRwfDsync, ProbeOutcome::OpenRejected(22))];
+    assert_eq!(select_mode(&none, 15), None);
+}
+
+#[test]
+fn latency_percentiles_nearest_rank() {
+    let mut s: Vec<u64> = (1..=100).rev().collect();
+    let st = LatencyStats::from_samples(&mut s);
+    assert_eq!(
+        (st.p50, st.p95, st.p99, st.max, st.count),
+        (50, 95, 99, 100, 100)
+    );
+    assert_eq!(LatencyStats::from_samples(&mut []), LatencyStats::default());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review regressions (Astra 6.2 / DeepSeek 1017)
+// ---------------------------------------------------------------------------------------------
+
+/// Writes a segment header (and optionally one frame) straight onto a 16 KiB-segment image.
+fn write_segment(store: &mut MemStore, slot: u32, epoch: u64, seq: u64, idx: u64, recs: &[&[u8]]) {
+    let mut block = vec![0u8; BLOCK];
+    let h = SegmentHeader {
+        epoch,
+        slot,
+        base_seq: seq,
+        base_index: idx,
+        segment_len: 16 << 10,
+    };
+    encode_segment_header(&mut block, &h);
+    let img = store.image_mut(slot).unwrap();
+    img[..BLOCK].copy_from_slice(&block);
+    if !recs.is_empty() {
+        let f = one_frame(epoch, seq, idx, recs);
+        img[BLOCK..BLOCK + f.len()].copy_from_slice(&f);
+    }
+}
+
+/// Astra's fixture: head `[1]` (epoch 1) in slot 0; slot 1 an epoch-2 orphan that does not
+/// continue the chain; slot 2 the **same** epoch 2, continuing the head exactly with record 2 —
+/// an orphan only because it sorts after slot 1.
+fn duplicate_epoch_orphans() -> MemStore {
+    let mut eng = reopen(mem(16 << 10, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 1, 64);
+    let mut store = eng.into_store();
+    write_segment(&mut store, 1, 2, 5, 5, &[]);
+    write_segment(&mut store, 2, 2, 2, 2, &[b"two"]);
+    store
+}
+
+#[test]
+fn two_phase_scrub_never_resurrects_an_orphan() {
+    let base = duplicate_epoch_orphans();
+    let e = reopen_at(&mut base.clone(), ChainBreakPolicy::Refuse, 0).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Corrupt);
+    let eng = reopen_at(base.clone(), ChainBreakPolicy::TruncateToPrefix, 0).unwrap();
+    assert_eq!(
+        (eng.recovery().orphan_segments, eng.durable_index()),
+        (2, 1)
+    );
+    // Phase 1: two head-first data writes per orphan (block 1 alone, then the rest);
+    // phase 2: one header write per orphan.
+    let total = eng.store().writes() - base.writes();
+    assert_eq!(total, 6);
+    for budget in 0..=total as u32 {
+        let mut cut = cut_after(base.clone(), budget);
+        let opened = reopen_at(&mut cut, ChainBreakPolicy::TruncateToPrefix, 0).is_ok();
+        assert_eq!(opened, budget as u64 == total, "budget {budget}");
+        let mut store = cut.inner;
+        // A single voter (Refuse) after the cut either refuses or opens — never with record 2.
+        match reopen_at(&mut store, ChainBreakPolicy::Refuse, 0) {
+            Ok(eng) => assert_eq!(
+                eng.durable_index(),
+                1,
+                "budget {budget}: orphan resurrected"
+            ),
+            Err(e) => assert_eq!(e.kind(), WalErrorKind::Corrupt, "budget {budget}"),
+        }
+        if budget == 5 {
+            // Astra's exact cut: right after clearing the first orphan's header. Slot 2 now
+            // continues the chain with a unique epoch, but phase 1 already emptied it.
+            let eng = reopen_at(&mut store, ChainBreakPolicy::Refuse, 0).unwrap();
+            assert_eq!(eng.segments().count(), 2);
+            assert_eq!(eng.durable_index(), 1);
+        }
+        let mut eng = reopen_at(store, ChainBreakPolicy::TruncateToPrefix, 0).unwrap();
+        assert_eq!(collect(&mut eng, 1).len(), 1, "budget {budget}");
+    }
+}
+
+#[test]
+fn damaged_oldest_header_is_missing_prefix_not_a_shorter_log() {
+    let mut eng = reopen(mem(16 << 10, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 5, 64); // slot 0: 1..=3, slot 1: 4..=5
+    let mut store = eng.into_store();
+    store.image_mut(0).unwrap()[9] ^= 0x01;
+    let snapshot = store.images().to_vec();
+    let refuse = reopen_at(&mut store, ChainBreakPolicy::Refuse, 0).unwrap_err();
+    assert_eq!(refuse.kind(), WalErrorKind::Corrupt);
+    let ha = reopen_at(&mut store, ChainBreakPolicy::TruncateToPrefix, 0).unwrap_err();
+    assert_eq!(
+        ha.kind(),
+        WalErrorKind::MissingPrefix,
+        "must fail instead of returning [4, 5]"
+    );
+    assert_eq!(store.images(), &snapshot[..], "nothing modified");
+    // A zeroed (not corrupt) oldest header is no chain break, but still a missing prefix.
+    let mut zeroed = store.clone();
+    zeroed.image_mut(0).unwrap()[..BLOCK].fill(0);
+    let e = reopen_at(&mut zeroed, ChainBreakPolicy::Refuse, 0).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::MissingPrefix);
+    // Once 1..=3 are covered by a checkpoint the suffix is the whole uncompacted history.
+    let mut eng = reopen_at(store, ChainBreakPolicy::TruncateToPrefix, 3).unwrap();
+    assert_eq!((eng.first_index(), eng.durable_index()), (4, 5));
+    let idx: Vec<u64> = collect(&mut eng, 4).iter().map(|r| r.0).collect();
+    assert_eq!(idx, vec![4, 5]);
+}
+
+/// Ring with `1..=6` (slot 0: 1..=3, slot 1: 4..=6) checkpointed at 5, then frame 2 torn:
+/// recovery keeps `[1]` and orphans slot 1.
+fn torn_below_the_floor() -> MemStore {
+    let mut eng = reopen(mem(16 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 6, 64);
+    let mut store = eng.into_store();
+    store.image_mut(0).unwrap()[2 * BLOCK + FRAME_HEADER_LEN] ^= 0x80;
+    store
+}
+
+#[test]
+fn truncated_checkpointed_tail_restarts_at_the_compaction_floor() {
+    let mut store = torn_below_the_floor();
+    let e = reopen_at(&mut store, ChainBreakPolicy::Refuse, 5).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Corrupt);
+    let mut eng = reopen_at(store, ChainBreakPolicy::TruncateToPrefix, 5).unwrap();
+    assert_eq!(
+        (eng.durable_index(), eng.next_index(), eng.first_index()),
+        (5, 6, 6)
+    );
+    assert!(
+        eng.store()
+            .images()
+            .iter()
+            .all(|img| img.iter().all(|&b| b == 0)),
+        "ring reset: no checkpointed index is ever reused"
+    );
+    assert_eq!(
+        eng.replay(1, 5, |_| ControlFlow::Continue(()))
+            .unwrap_err()
+            .kind(),
+        WalErrorKind::IndexUnavailable
+    );
+    commit_n(&mut eng, 6, 2, 64);
+    let mut eng = reopen_at(eng.into_store(), ChainBreakPolicy::Refuse, 5).unwrap();
+    assert_eq!(eng.first_index(), 6);
+    let got = collect(&mut eng, 6);
+    assert_eq!(got.iter().map(|r| r.0).collect::<Vec<_>>(), vec![6, 7]);
+    assert!(got.iter().all(|r| r.2 == rec(r.0, 64)));
+
+    // An intact log whose durable index is below the floor is an index regression.
+    let mut eng = reopen(mem(16 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 4, 64);
+    let mut store = eng.into_store();
+    let snapshot = store.images().to_vec();
+    for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+        let e = reopen_at(&mut store, policy, 9).unwrap_err();
+        assert_eq!(e.kind(), WalErrorKind::IndexRegression);
+    }
+    assert_eq!(store.images(), &snapshot[..], "nothing modified");
+
+    // An empty directory next to a restored snapshot starts right after it.
+    let eng = reopen_at(mem(16 << 10, 3), ChainBreakPolicy::Refuse, 41).unwrap();
+    assert_eq!((eng.next_index(), eng.first_index()), (42, 42));
+}
+
+#[test]
+fn reset_scrub_is_crash_safe_at_every_cut() {
+    let base = torn_below_the_floor();
+    let eng = reopen_at(base.clone(), ChainBreakPolicy::TruncateToPrefix, 5).unwrap();
+    let total = eng.store().writes() - base.writes();
+    assert!(total >= 4);
+    for budget in 0..total as u32 {
+        let mut cut = cut_after(base.clone(), budget);
+        assert!(reopen_at(&mut cut, ChainBreakPolicy::TruncateToPrefix, 5).is_err());
+        // Whatever survived, the HA voter converges to an empty log at the floor: never an
+        // index regression, a missing prefix, or a resurrected record.
+        let eng = reopen_at(cut.inner, ChainBreakPolicy::TruncateToPrefix, 5)
+            .unwrap_or_else(|e| panic!("budget {budget}: {e}"));
+        assert_eq!(
+            (
+                eng.durable_index(),
+                eng.next_index(),
+                eng.segments().count()
+            ),
+            (5, 6, 0),
+            "budget {budget}"
+        );
+    }
+}
+
+/// Astra 6.2's reset fixture: slot 0 is the live head `epoch 1, base_index 1, [1:A, 2:B]`;
+/// slot 1 is an epoch-2 orphan that restarts at `base_index 1` with `[1:X]` (same `base_seq`).
+/// Emptying slot 0 alone would make slot 1 look contiguous.
+fn live_then_overlapping_orphan() -> MemStore {
+    let mut store = mem(16 << 10, 3);
+    write_segment(&mut store, 0, 1, 1, 1, &[b"A", b"B"]);
+    write_segment(&mut store, 1, 2, 1, 1, &[b"X"]);
+    store
+}
+
+#[test]
+fn reset_scrub_zeroes_orphan_data_before_live_data_at_every_cut() {
+    let base = live_then_overlapping_orphan();
+    let e = reopen_at(&mut base.clone(), ChainBreakPolicy::Refuse, 0).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Corrupt);
+    let eng = reopen_at(base.clone(), ChainBreakPolicy::TruncateToPrefix, 5).unwrap();
+    assert_eq!(
+        (eng.recovery().orphan_segments, eng.recovery().records),
+        (1, 2)
+    );
+    assert_eq!(
+        (
+            eng.durable_index(),
+            eng.next_index(),
+            eng.segments().count()
+        ),
+        (5, 6, 0)
+    );
+    assert!(
+        eng.store()
+            .images()
+            .iter()
+            .all(|img| img.iter().all(|&b| b == 0))
+    );
+    // 1a orphan data (2 head-first writes), 1b live data (2), 2a orphan header, 2b live header.
+    let total = eng.store().writes() - base.writes();
+    assert_eq!(total, 6);
+    for budget in 0..=total as u32 {
+        let mut cut = cut_after(base.clone(), budget);
+        let opened = reopen_at(&mut cut, ChainBreakPolicy::TruncateToPrefix, 5).is_ok();
+        assert_eq!(opened, u64::from(budget) == total, "budget {budget}");
+        let store = cut.inner;
+        // A single voter (Refuse) after the cut, at any floor, either refuses or opens with a
+        // prefix of [A, B] — never with the orphan record `1:X`.
+        for floor in [0, 5] {
+            match reopen_at(store.clone(), ChainBreakPolicy::Refuse, floor) {
+                Ok(mut eng) => {
+                    let from = eng.first_index();
+                    let got: Vec<Vec<u8>> =
+                        collect(&mut eng, from).into_iter().map(|r| r.2).collect();
+                    assert!(
+                        got.iter().all(|d| d.as_slice() != b"X"),
+                        "budget {budget} floor {floor}: orphan 1:X resurrected: {got:?}"
+                    );
+                    let prefix: [&[u8]; 2] = [b"A", b"B"];
+                    assert!(
+                        got.iter().zip(prefix).all(|(d, p)| d.as_slice() == p),
+                        "budget {budget} floor {floor}: {got:?}"
+                    );
+                }
+                Err(e) => assert!(
+                    matches!(
+                        e.kind(),
+                        WalErrorKind::Corrupt | WalErrorKind::IndexRegression
+                    ),
+                    "budget {budget} floor {floor}: {e}"
+                ),
+            }
+        }
+        // Liveness: the HA voter always converges to an empty log at the floor.
+        let eng = reopen_at(store, ChainBreakPolicy::TruncateToPrefix, 5)
+            .unwrap_or_else(|e| panic!("budget {budget}: {e}"));
+        assert_eq!(
+            (
+                eng.durable_index(),
+                eng.next_index(),
+                eng.segments().count()
+            ),
+            (5, 6, 0),
+            "budget {budget}"
+        );
+    }
+}
+
+/// Writes a segment header plus contiguous frames from block 1 (frame `k` holds `frames[k]`,
+/// with consecutive seqs and indexes) straight onto a store image of any segment length.
+fn put_segment(
+    store: &mut MemStore,
+    slot: u32,
+    epoch: u64,
+    (base_seq, base_index): (u64, u64),
+    frames: &[&[&[u8]]],
+) {
+    let segment_len = store.geometry().segment_len;
+    let mut block = vec![0u8; BLOCK];
+    let h = SegmentHeader {
+        epoch,
+        slot,
+        base_seq,
+        base_index,
+        segment_len,
+    };
+    encode_segment_header(&mut block, &h);
+    let img = store.image_mut(slot).unwrap();
+    img[..BLOCK].copy_from_slice(&block);
+    let (mut off, mut seq, mut idx) = (BLOCK, base_seq, base_index);
+    for recs in frames {
+        let f = one_frame(epoch, seq, idx, recs);
+        img[off..off + f.len()].copy_from_slice(&f);
+        off += f.len();
+        seq += 1;
+        idx += recs.len() as u64;
+    }
+    assert!(off as u64 <= segment_len);
+}
+
+/// How the power cut treats the interrupted durable write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// Nothing of it persists.
+    Drop,
+    /// Every block of it persists **except the first** — the worst sector-level tear for a
+    /// head-first scrub (a lone one-block write persists nothing).
+    TornHead,
+}
+
+struct CutStore {
+    inner: MemStore,
+    budget: u32,
+    mode: Cut,
+    /// `true` once a torn write persisted part of the interrupted write.
+    torn: bool,
+}
+
+impl BlockStore for CutStore {
+    fn geometry(&self) -> Geometry {
+        self.inner.geometry()
+    }
+    fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.inner.read_at(slot, offset, buf)
+    }
+    fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+        if self.budget == 0 {
+            if self.mode == Cut::TornHead && data.len() > BLOCK {
+                self.inner
+                    .write_durable(slot, offset + BLOCK as u64, &data[BLOCK..])?;
+                self.torn = true;
+            }
+            return Err(crate::error::err(WalErrorKind::Io, "power cut"));
+        }
+        self.budget -= 1;
+        self.inner.write_durable(slot, offset, data)
+    }
+}
+
+/// Cuts the reset scrub of `base` (opened at `floor`) at **every** durable write — dropped and
+/// torn — and checks after each cut:
+/// * liveness: `TruncateToPrefix` at the floor always converges to an empty, fully zeroed
+///   ring at `floor + 1` (never `IndexRegression` / `MissingPrefix`);
+/// * safety: no open under any policy, at the floor or at `0`, ever surfaces a record other
+///   than the live record recorded at that index (orphan payloads in particular).
+///
+/// Returns the scrub's total write count.
+fn assert_reset_scrub_cut_safe(base: &MemStore, floor: u64, live: &[(u64, &[u8])]) -> u64 {
+    let converged = |eng: &WalEngine<MemStore>, what: &str| {
+        assert_eq!(
+            (
+                eng.durable_index(),
+                eng.next_index(),
+                eng.segments().count()
+            ),
+            (floor, floor + 1, 0),
+            "{what}"
+        );
+        let zero = vec![0u8; eng.geometry().segment_len as usize];
+        assert!(
+            eng.store().images().iter().all(|img| *img == zero),
+            "{what}: ring not fully scrubbed"
+        );
+    };
+    let eng = reopen_at(base.clone(), ChainBreakPolicy::TruncateToPrefix, floor).unwrap();
+    assert!(eng.recovery().chain_break());
+    assert!(eng.recovery().durable_index() < floor);
+    converged(&eng, "uncut");
+    let total = eng.store().writes() - base.writes();
+    for mode in [Cut::Drop, Cut::TornHead] {
+        for budget in 0..=total as u32 {
+            let mut cut = CutStore {
+                inner: base.clone(),
+                budget,
+                mode,
+                torn: false,
+            };
+            let opened = reopen_at(&mut cut, ChainBreakPolicy::TruncateToPrefix, floor).is_ok();
+            assert_eq!(
+                opened,
+                u64::from(budget) == total,
+                "{mode:?} budget {budget}"
+            );
+            if mode == Cut::TornHead && !cut.torn {
+                continue; // a one-block (or no) cut write: identical to the `Drop` cut
+            }
+            let store = cut.inner;
+            for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+                for at in [floor, 0] {
+                    let what = format!("{mode:?} budget {budget} {policy:?} floor {at}");
+                    match reopen_at(store.clone(), policy, at) {
+                        Ok(mut eng) => {
+                            let from = eng.first_index();
+                            for (idx, _, data) in collect(&mut eng, from) {
+                                assert!(
+                                    live.iter().any(|&(i, d)| i == idx && d == data.as_slice()),
+                                    "{what}: resurrected record {idx} ({} bytes)",
+                                    data.len()
+                                );
+                            }
+                            if at == floor {
+                                converged(&eng, &what);
+                            }
+                        }
+                        Err(e) => {
+                            let allowed = if at == floor {
+                                policy == ChainBreakPolicy::Refuse
+                                    && e.kind() == WalErrorKind::Corrupt
+                            } else {
+                                matches!(
+                                    e.kind(),
+                                    WalErrorKind::Corrupt | WalErrorKind::MissingPrefix
+                                )
+                            };
+                            assert!(allowed, "{what}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+const MIB: u64 = 1 << 20;
+
+#[test]
+fn scrub_cut_at_every_write_never_regresses_or_resurrects() {
+    // Astra 6.2's exact fixture: a `1 MiB + 8 KiB` live segment `epoch 1, [1:A @ 4 KiB,
+    // 2:B @ 8 KiB]` (one record per frame) and an epoch-2 orphan `base_seq = base_index = 2`
+    // with `[2:X]`, floor 5. Clearing the live data tail-first used to leave `[1:A]` next to
+    // the (emptied) orphan header — an intact chain with `durable 1 < 5`: `IndexRegression`
+    // under both policies, forever.
+    let mut astra = mem(MIB + 8192, 3);
+    put_segment(&mut astra, 0, 1, (1, 1), &[&[b"A"], &[b"B"]]);
+    put_segment(&mut astra, 1, 2, (2, 2), &[&[b"X"]]);
+    let live: [(u64, &[u8]); 2] = [(1, b"A"), (2, b"B")];
+    assert_eq!(
+        reopen_at(astra.clone(), ChainBreakPolicy::TruncateToPrefix, 0)
+            .unwrap()
+            .durable_index(),
+        2
+    );
+    // 1a orphan data (block 1, then 1 MiB), 1b live data (same), 2a + 2b one header each.
+    assert_eq!(assert_reset_scrub_cut_safe(&astra, 5, &live), 6);
+    // The exact cut: orphan data gone, live data's first write landed. The head-first write
+    // emptied slot 0 (`[1:A]` never survives alone), so the chain is empty and the HA voter
+    // resets instead of regressing.
+    let mut cut = CutStore {
+        inner: astra.clone(),
+        budget: 3,
+        mode: Cut::TornHead,
+        torn: false,
+    };
+    assert!(reopen_at(&mut cut, ChainBreakPolicy::TruncateToPrefix, 5).is_err());
+    let eng = reopen_at(&mut cut.inner, ChainBreakPolicy::TruncateToPrefix, 0).unwrap();
+    assert_eq!((eng.recovery().records, eng.durable_index()), (0, 0));
+
+    // Every orphan `base_index` against a single live segment: 1 (joins the chain once the
+    // head is emptied: an intact chain of two empty segments), 2 (Astra) and
+    // `live_last + 1 = 3` (would continue the untouched chain but for the earlier break).
+    let mut bases = mem(MIB + 8192, 5);
+    put_segment(&mut bases, 0, 1, (1, 1), &[&[b"A"], &[b"B"]]);
+    put_segment(&mut bases, 1, 2, (1, 1), &[&[b"Y"]]);
+    put_segment(&mut bases, 2, 3, (2, 2), &[&[b"X"]]);
+    put_segment(&mut bases, 3, 4, (3, 3), &[&[b"Z"]]);
+    assert_eq!(assert_reset_scrub_cut_safe(&bases, 5, &live), 4 * 2 + 4);
+}
+
+/// `2 MiB + 8 KiB` segments: each data region is cleared in three writes (block 1, then two
+/// 1 MiB chunks).
+const MULTI_CHUNK: u64 = 2 * MIB + 8192;
+
+/// Frames in every clear chunk: `[A @ 4 KiB, B (1 MiB frame) @ 8 KiB, C @ 1 MiB + 8 KiB]`.
+fn put_abc(store: &mut MemStore, slot: u32, epoch: u64, base: u64, big_b: &[u8]) {
+    put_segment(
+        store,
+        slot,
+        epoch,
+        (base, base),
+        &[&[b"A"], &[big_b], &[b"C"]],
+    );
+}
+
+#[test]
+fn multi_segment_multi_chunk_scrub_cut_at_every_write_never_regresses_or_resurrects() {
+    // Records in every live segment: slot 0 `epoch 1, [1:A, 2:B, 3:C]` (multi-chunk), slot 1
+    // `epoch 2, [4:D]`; orphans with `base_index` 2, 1, `live_last + 1 = 5` and slot 1's own
+    // base 4. Clearing slot 0 breaks the chain in front of slot 1. Floor 5.
+    let big_b = rec(2, (MIB - 4096) as usize);
+    let mut store = mem(MULTI_CHUNK, 6);
+    put_abc(&mut store, 0, 1, 1, &big_b);
+    put_segment(&mut store, 1, 2, (4, 4), &[&[b"D"]]);
+    put_segment(&mut store, 2, 3, (2, 2), &[&[b"X"]]);
+    put_segment(&mut store, 3, 4, (1, 1), &[&[b"Y"]]);
+    put_segment(&mut store, 4, 5, (5, 5), &[&[b"Z"]]);
+    put_segment(&mut store, 5, 6, (4, 4), &[&[b"W"]]);
+    let live: [(u64, &[u8]); 4] = [(1, b"A"), (2, &big_b), (3, b"C"), (4, b"D")];
+    let eng = reopen_at(store.clone(), ChainBreakPolicy::TruncateToPrefix, 0).unwrap();
+    assert_eq!(
+        (eng.recovery().segments, eng.recovery().orphan_segments),
+        (2, 4)
+    );
+    assert_eq!(eng.durable_index(), 4);
+    assert_eq!(assert_reset_scrub_cut_safe(&store, 5, &live), 6 * 3 + 6);
+}
+
+/// The only multi-segment shape in which a partially cleared live segment can reach an
+/// orphan: every earlier live segment holds no record and no other header breaks the chain.
+/// Slot 0 `epoch 1, base 1` is empty, slot 1 `epoch 2, base 1, [1:A, 2:B, 3:C]` (multi-chunk),
+/// and both orphans (epochs 3 and 4) restart at `base_seq = base_index = base` — the
+/// `next_index` of a prefix that a tail-first (`[1:A, 2:B]` → 3, `[1:A]` → 2) or torn
+/// head-first (`[1:A]` → 2) clear would leave behind, or 1 (slot 1 emptied: an intact chain
+/// of four empty segments). Floor 5.
+fn assert_empty_head_multi_chunk_cut_safe(base: u64) {
+    let big_b = rec(2, (MIB - 4096) as usize);
+    let mut store = mem(MULTI_CHUNK, 4);
+    put_segment(&mut store, 0, 1, (1, 1), &[]);
+    put_abc(&mut store, 1, 2, 1, &big_b);
+    put_segment(&mut store, 2, 3, (base, base), &[&[b"X"]]);
+    put_segment(&mut store, 3, 4, (base, base), &[&[b"Y"]]);
+    let eng = reopen_at(store.clone(), ChainBreakPolicy::TruncateToPrefix, 0).unwrap();
+    assert_eq!(
+        (
+            eng.recovery().segments,
+            eng.recovery().orphan_segments,
+            eng.durable_index()
+        ),
+        (2, 2, 3)
+    );
+    let live: [(u64, &[u8]); 3] = [(1, b"A"), (2, &big_b), (3, b"C")];
+    assert_eq!(assert_reset_scrub_cut_safe(&store, 5, &live), 4 * 3 + 4);
+}
+
+#[test]
+fn empty_head_multi_chunk_scrub_cut_safe_orphan_base_1() {
+    assert_empty_head_multi_chunk_cut_safe(1);
+}
+
+#[test]
+fn empty_head_multi_chunk_scrub_cut_safe_orphan_base_2() {
+    assert_empty_head_multi_chunk_cut_safe(2);
+}
+
+#[test]
+fn empty_head_multi_chunk_scrub_cut_safe_orphan_base_3() {
+    assert_empty_head_multi_chunk_cut_safe(3);
+}
+
+#[test]
+fn emptied_head_next_to_empty_orphan_with_the_same_base_resets() {
+    // Mid-scrub state for a `base_index = 1` orphan: live slot 0 emptied (header only) and an
+    // emptied epoch-2 orphan with the same `base_seq = base_index = 1`. That is an *intact*
+    // chain of two empty segments — no record under the floor, so both policies reset.
+    let mut store = mem(16 << 10, 3);
+    put_segment(&mut store, 0, 1, (1, 1), &[]);
+    put_segment(&mut store, 1, 2, (1, 1), &[]);
+    for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+        let eng = reopen_at(store.clone(), policy, 5).unwrap();
+        assert!(!eng.recovery().chain_break());
+        assert_eq!((eng.recovery().segments, eng.recovery().records), (2, 0));
+        assert_eq!(
+            (
+                eng.durable_index(),
+                eng.next_index(),
+                eng.segments().count()
+            ),
+            (5, 6, 0),
+            "{policy:?}"
+        );
+        assert!(
+            eng.store()
+                .images()
+                .iter()
+                .all(|img| img.iter().all(|&b| b == 0))
+        );
+    }
+}
+
+#[test]
+fn two_compacted_one_frame_slots_accept_a_two_frame_batch() {
+    // 2 slots × 16 KiB: one 10 KB record is one 12 KiB frame that fills a segment.
+    let mut eng = reopen(mem(16 << 10, 2), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 2, 10_000);
+    eng.advance_compacted_index(2).unwrap();
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &rec(3, 10_000)));
+    assert!(b.push(WalRecordKind::Entry, &rec(4, 10_000)));
+    let info = eng.commit(&b).unwrap();
+    assert_eq!(
+        (
+            info.first_index,
+            info.last_index,
+            info.frames,
+            info.activations
+        ),
+        (3, 4, 2, 2)
+    );
+    assert_eq!(eng.stats().recycled, 2);
+    let mut eng = reopen_at(eng.into_store(), ChainBreakPolicy::Refuse, 2).unwrap();
+    let got = collect(&mut eng, 3);
+    assert_eq!(got.iter().map(|r| r.0).collect::<Vec<_>>(), vec![3, 4]);
+    assert!(got.iter().all(|r| r.2 == rec(r.0, 10_000)));
+}
+
+#[test]
+fn newest_segment_is_not_recyclable_when_the_batch_appends_into_it() {
+    let mut eng = reopen(mem(16 << 10, 2), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 1, 10_000); // slot 0: [1] (full)
+    commit_n(&mut eng, 2, 1, 64); // slot 1: [2], room for 2 more blocks
+    eng.advance_compacted_index(2).unwrap();
+    // Frame A ([3], 4 KiB) lands in slot 1's tail; frames B and C need two activations, but
+    // only slot 0 is recyclable once slot 1 holds record 3.
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &rec(3, 4000)));
+    assert!(b.push(WalRecordKind::Entry, &rec(4, 10_000)));
+    assert!(b.push(WalRecordKind::Entry, &rec(5, 10_000)));
+    let writes = eng.store().writes();
+    let e = eng.commit(&b).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::RingFull);
+    assert_eq!(eng.store().writes(), writes, "refused before any write");
+    assert!(!eng.is_poisoned());
+}
+
+#[test]
+fn wal_never_releases_indexes_after_a_partial_multi_frame_write() {
+    // Header + frame 1 succeed; the second activation fails with a *non-Io* kind. The engine
+    // must poison itself and the Wal must report a sticky error — never RingFull / release.
+    let store = FailingStore {
+        inner: mem(16 << 10, 3),
+        budget: 2,
+        kind: WalErrorKind::InvalidConfig,
+    };
+    let wal = Wal::open(store, EngineOptions::default()).unwrap();
+    let (a, b) = (rec(1, 10_000), rec(2, 10_000));
+    let e = wal
+        .append_many(&[(WalRecordKind::Entry, &a), (WalRecordKind::Entry, &b)])
+        .unwrap_err();
+    assert!(e.kind().is_sticky(), "{e}");
+    assert_eq!(wal.durable_index(), 1, "frame 1 is durable");
+    assert!(wal.with_engine(WalEngine::is_poisoned));
+    let e = wal.append(WalRecordKind::Entry, b"x").unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Poisoned);
+    assert_eq!(wal.stats().ring_full, 0);
+}
+
+/// A store whose `budget + 1`-th write panics (a bug in a device layer, dev / test only).
+struct PanickingStore {
+    inner: MemStore,
+    budget: u32,
+}
+
+impl BlockStore for PanickingStore {
+    fn geometry(&self) -> Geometry {
+        self.inner.geometry()
+    }
+    fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.inner.read_at(slot, offset, buf)
+    }
+    fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+        assert!(self.budget > 0, "injected device panic");
+        self.budget -= 1;
+        self.inner.write_durable(slot, offset, data)
+    }
+}
+
+#[test]
+fn leader_unwinding_out_of_the_engine_never_wedges_the_queue() {
+    let store = PanickingStore {
+        inner: mem(16 << 10, 3),
+        budget: 2,
+    };
+    let wal = Wal::open(store, EngineOptions::default()).unwrap();
+    assert_eq!(wal.append(WalRecordKind::Entry, b"1").unwrap(), 1);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wal.append(WalRecordKind::Entry, b"2")
+    }));
+    assert!(unwound.is_err());
+    // Without the drop guard `in_flight` would stay set and this call would block forever.
+    let e = wal.append(WalRecordKind::Entry, b"3").unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Poisoned);
+    assert_eq!(wal.durable_index(), 1);
+}
+
+#[test]
+fn wal_retains_scratch_for_sparse_large_writes_and_releases_it_when_idle() {
+    let wal = Wal::open(mem(256 << 10, 4), EngineOptions::default()).unwrap();
+    let big = vec![7u8; 100 << 10];
+    let scratch = || wal.with_engine(WalEngine::scratch_len);
+    wal.append(WalRecordKind::Entry, &big).unwrap();
+    assert!(scratch() > SCRATCH_KEEP);
+    for _ in 1..SCRATCH_IDLE_ROUNDS {
+        wal.append(WalRecordKind::Entry, b"small").unwrap();
+    }
+    assert!(
+        scratch() > SCRATCH_KEEP,
+        "retained below the idle threshold"
+    );
+    wal.append(WalRecordKind::Entry, &big).unwrap();
+    for _ in 0..SCRATCH_IDLE_ROUNDS {
+        wal.append(WalRecordKind::Entry, b"small").unwrap();
+    }
+    assert_eq!(
+        scratch(),
+        SCRATCH_KEEP,
+        "released after a run of idle rounds"
+    );
+    wal.append(WalRecordKind::Entry, &big).unwrap();
+    wal.release_scratch();
+    assert_eq!(scratch(), SCRATCH_KEEP, "explicit release");
+}
+
+#[test]
+fn batch_mark_and_truncate_roll_back_exactly() {
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, b"keep"));
+    let mark = b.mark();
+    assert!(b.push(WalRecordKind::HardState, b"drop-1"));
+    assert!(b.push(WalRecordKind::Checkpoint, b"drop-2"));
+    b.truncate(mark);
+    assert_eq!((b.records(), b.as_bytes().len()), (1, 8));
+    let recs: Vec<_> = Records::new(b.as_bytes(), 1).collect();
+    assert_eq!((recs.len(), recs[0].data), (1, &b"keep"[..]));
+    b.truncate((5, 1 << 20)); // a mark from the future is ignored
+    assert_eq!(b.records(), 1);
+}

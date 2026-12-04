@@ -13,6 +13,7 @@
 //! | [`faults`] | [`Fault`] catalogue + seeded [`FaultPlan`]s |
 //! | [`sim_store`] | [`SimKvStore`] — MVCC `KvStore` with compaction, WatchList, faults |
 //! | [`sim_wal`] | [`SimWalDevice`] — power-loss WAL model (fsync, torn frames, CRC32C) |
+//! | [`sim_block`] | [`SimBlockDevice`] — sector-granular power-loss block device (out-of-order / torn / garbled unflushed sectors) for engines with their own on-disk format (`rk-wal`) |
 //! | [`sim_net`] | [`SimNetwork`] — delays, drops, reordering, asymmetric partitions |
 //! | [`oracle`] | Kubernetes reference model, store-backed handler, golden transcripts, lease model |
 //! | [`runner`] | [`run_seeded`] — `DST_SEED`/`DST_ITERS` sweeps, replay commands, `DST_COVERAGE` |
@@ -26,6 +27,7 @@ pub mod oracle;
 pub mod rng;
 pub mod runner;
 pub mod scheduler;
+pub mod sim_block;
 pub mod sim_net;
 pub mod sim_store;
 pub mod sim_wal;
@@ -41,6 +43,7 @@ pub use oracle::{
 pub use rng::DstRng;
 pub use runner::{DstConfig, DstCtx, Sweep, SweepReport, run_seeded};
 pub use scheduler::{ActorScheduler, SchedStats, block_on, yield_now, yield_ticks};
+pub use sim_block::{BlockCrashReport, SimBlockConfig, SimBlockDevice, SimIoError};
 pub use sim_net::{NodeId, SimNetwork};
 pub use sim_store::{SimKvStore, SimWatch};
 pub use sim_wal::{SimWalDevice, WalConfig, WalError, crc32c};

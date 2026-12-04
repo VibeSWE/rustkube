@@ -8,6 +8,8 @@
 #     crates/rk-client-api  RkClient RPITIT trait, Identity, Subresource, WatchStream, ClientError, TransportClient
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
+#   Tier 1 (storage hot kernel, zero async runtime, rustix-only I/O):
+#     crates/rk-wal         NOCOW recycled segment ring, CRC32C epoch frames, group commit, seal-on-open recovery
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
@@ -32,6 +34,7 @@ members = [
     "crates/rk-api-meta",
     "crates/rk-client-api",
     "crates/rk-mvcc-cacher",
+    "crates/rk-wal",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -60,6 +63,7 @@ default-members = [
     "crates/rk-api-meta",
     "crates/rk-client-api",
     "crates/rk-mvcc-cacher",
+    "crates/rk-wal",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -212,6 +216,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-mvcc-cacher]
+opt-level = 3
+
+[profile.release.package.rk-wal]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
