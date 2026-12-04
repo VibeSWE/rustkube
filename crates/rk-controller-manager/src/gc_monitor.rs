@@ -125,10 +125,40 @@ struct Monitor<C> {
     source_id: u64,
     state: GcState,
     cache: HashMap<String, ObjectMeta>,
+    max_seen_rv: Option<u64>,
     synced: bool,
 }
 
 impl<C: RkClient> Monitor<C> {
+    fn record_rv(&mut self, rv: &str) {
+        if let Ok(n) = rv.parse::<u64>() {
+            self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
+        }
+    }
+
+    /// `true` when a `LIST` response's `list_rv` is strictly older than any
+    /// numeric RV already observed by this monitor (or empty/non-numeric after
+    /// a numeric RV watermark has been established). Applying a stale `LIST`
+    /// could roll back a replacement object `B@20` to its predecessor `A@10`
+    /// and prematurely reopen GC.
+    fn is_stale_list(&self, list_rv: &str) -> bool {
+        if list_rv.is_empty() {
+            return self.max_seen_rv.is_some()
+                || self
+                    .cache
+                    .values()
+                    .any(|m| m.resource_version.parse::<u64>().is_ok());
+        }
+        let Ok(rv) = list_rv.parse::<u64>() else {
+            return self.max_seen_rv.is_some();
+        };
+        if self.max_seen_rv.is_some_and(|max| rv < max) {
+            return true;
+        }
+        self.cache
+            .values()
+            .any(|m| m.resource_version.parse::<u64>().is_ok_and(|cur| cur > rv))
+    }
     /// Lowers this monitor's gate (once per sync) after requeueing every
     /// virtual owner of this kind, so dangling references to owners of a
     /// newly served (even empty) kind are verified right away.
@@ -151,9 +181,11 @@ impl<C: RkClient> Monitor<C> {
         }
     }
 
-    fn apply_list(&mut self, items: Vec<ObjectMeta>) {
+    fn apply_list(&mut self, list_rv: &str, items: Vec<ObjectMeta>) {
+        self.record_rv(list_rv);
         let mut fresh: HashMap<String, ObjectMeta> = HashMap::with_capacity(items.len());
         for m in items {
+            self.record_rv(&m.resource_version);
             let replace = fresh
                 .get(&m.uid)
                 .is_none_or(|prev| !is_stale_rv(&m.resource_version, &prev.resource_version));
@@ -199,12 +231,18 @@ impl<C: RkClient> Monitor<C> {
         let (raw, deleted) = match ev {
             ClientWatchEvent::Added(raw) | ClientWatchEvent::Modified(raw) => (raw, false),
             ClientWatchEvent::Deleted(raw) => (raw, true),
-            ClientWatchEvent::Bookmark { .. } => return EventOutcome::Applied,
+            ClientWatchEvent::Bookmark {
+                resource_version, ..
+            } => {
+                self.record_rv(&resource_version);
+                return EventOutcome::Applied;
+            }
             ClientWatchEvent::Error(_) => return EventOutcome::Relist,
         };
         let Some(meta) = decode_meta_with_uid(&raw) else {
             return EventOutcome::Corrupt;
         };
+        self.record_rv(&meta.resource_version);
         let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
         let keys = if deleted {
             if self.cache.remove(&meta.uid).is_none() {
@@ -308,8 +346,20 @@ impl<C: RkClient> Monitor<C> {
                 break;
             };
             let rv = match listed {
+                Ok((rv, _items)) if self.is_stale_list(&rv) => {
+                    // Reject stale LIST completely: do NOT withdraw newer
+                    // objects, do NOT roll back the cache, and do NOT reopen
+                    // GC. Keep the monitor unsynced and retry until a fresh
+                    // LIST with `list_rv >= max_seen_rv` arrives.
+                    self.mark_unsynced();
+                    if !sleep_or_shutdown(backoff, &mut shutdown).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
                 Ok((rv, items)) => {
-                    self.apply_list(items);
+                    self.apply_list(&rv, items);
                     self.mark_synced();
                     rv
                 }
@@ -319,7 +369,7 @@ impl<C: RkClient> Monitor<C> {
                             // This version is not served (e.g. the CRD was
                             // deleted): withdraw ITS observations; objects
                             // still served through another version stay.
-                            self.apply_list(Vec::new());
+                            self.apply_list("", Vec::new());
                             self.mark_synced();
                         }
                         ListFailure::Client(e) if e.is_method_not_allowed() => {
@@ -469,6 +519,7 @@ pub(crate) async fn supervise<C>(
                     info,
                     state: state.clone(),
                     cache: HashMap::new(),
+                    max_seen_rv: None,
                     synced: false,
                 };
                 // PERF-ALLOW(spawn-in-loop): one long-lived monitor per registered kind

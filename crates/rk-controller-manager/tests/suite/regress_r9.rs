@@ -1184,13 +1184,23 @@ async fn r9_p2_7_monitor_apply_list_never_downgrades_cached_rv_on_stale_relist()
     })
     .await;
 
-    // Step 2: trigger a stale relist returning A@10 (while graph & cache already have A@20)!
+    // Step 2: advance the server's collection RV to >= rv_20 (via unrelated objects)
+    // while `w_a` itself in the server store STILL carries stale item RV `rv_10`,
+    // then trigger a relist returning A@10 (while graph & cache already have A@20)!
     // Monitor `apply_list` MUST retain A@20 in its cache instead of downgrading to A@10.
+    for i in 0..10u32 {
+        server
+            .create_obj(cm_with_owner(ns, &format!("bump-rv-{i}"), &[]))
+            .await;
+    }
     let epoch_before_relist = state.sync_epoch();
     server.error_watches("example.com", "widgets");
-    eventually(&server, ns, "stale relist completed and re-synced", || {
-        state.sync_epoch() > epoch_before_relist && state.monitors_synced()
-    })
+    eventually(
+        &server,
+        ns,
+        "relist with stale item RV completed and re-synced",
+        || state.sync_epoch() > epoch_before_relist && state.monitors_synced(),
+    )
     .await;
 
     // Step 3: push Deleted(B@15) at the same (ns, "w") with a different UID (`uid-b`).

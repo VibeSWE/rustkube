@@ -1340,9 +1340,16 @@ pub struct GcStats {
 /// Callback enqueuing a work item onto the collector's active workqueue.
 pub type GcEnqueue = Arc<dyn Fn(GcKey) + Send + Sync>;
 
-type TypedCacheSnapshot = Arc<dyn Fn() -> Option<(u64, Vec<ObjectMeta>)> + Send + Sync>;
+struct TypedCacheSnapshotData {
+    generation: u64,
+    relist_generation: u64,
+    last_relist_rv: String,
+    items: Vec<ObjectMeta>,
+}
+
+type TypedCacheSnapshot = Arc<dyn Fn() -> Option<TypedCacheSnapshotData> + Send + Sync>;
 type TypedCacheGet = Arc<dyn Fn(&str, &str) -> Option<ObjectMeta> + Send + Sync>;
-type TypedCacheGen = Arc<dyn Fn() -> u64 + Send + Sync>;
+type TypedCacheGen = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
 
 #[derive(Clone)]
 struct TypedCacheHandle {
@@ -1350,7 +1357,7 @@ struct TypedCacheHandle {
     kind: String,
     snapshot: TypedCacheSnapshot,
     get: TypedCacheGet,
-    generation: TypedCacheGen,
+    generations: TypedCacheGen,
 }
 
 /// Coordinates key for one gated typed-informer object in [`GcState::typed_uidless`].
@@ -1394,6 +1401,10 @@ pub(crate) struct TypedGate {
     pub(crate) pre_gate_rv: Option<String>,
     /// Typed informer store `generation()` at the time this gate was raised.
     pub(crate) raised_gen: Option<u64>,
+    /// Typed informer store `relist_generation()` at the time this gate was
+    /// raised (incremented ONLY on full relists, never on single-object watch
+    /// events, so a stale watch `Deleted` never clears an absent gate).
+    pub(crate) raised_relist_gen: Option<u64>,
 }
 
 /// Shared GC state handle (graph + counters).
@@ -1617,10 +1628,13 @@ impl GcState {
     ) -> Vec<GcKey> {
         let key = TypedGateKey::new(informer_id, api_version, kind, meta);
         let cache_handle = self.typed_cache_handle(informer_id);
-        let raised_gen = if !deleted && meta.uid.is_empty() {
-            cache_handle.as_ref().map(|h| (h.generation)())
+        let (raised_gen, raised_relist_gen) = if !deleted && meta.uid.is_empty() {
+            match cache_handle.as_ref().map(|h| (h.generations)()) {
+                Some((g, rg)) => (Some(g), Some(rg)),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let mut gates = self
             .typed_uidless
@@ -1634,6 +1648,7 @@ impl GcState {
                 &meta.resource_version,
                 pre_gate_rv,
                 raised_gen,
+                raised_relist_gen,
             );
             return Vec::new();
         }
@@ -1680,15 +1695,16 @@ impl GcState {
             // yet been delivered is recorded/ingested before `key` is dropped.
             let mut still_uidless_here = false;
             if let Some(handle) = cache_handle.as_ref() {
-                if let Some((snap_gen, items)) = (handle.snapshot)() {
+                if let Some(snap) = (handle.snapshot)() {
                     let any_uidless = self.record_uidless_in_snapshot(
                         &mut gates,
                         informer_id,
                         handle,
-                        snap_gen,
-                        &items,
+                        snap.generation,
+                        snap.relist_generation,
+                        &snap.items,
                     );
-                    still_uidless_here = items.iter().any(|item| {
+                    still_uidless_here = snap.items.iter().any(|item| {
                         item.uid.is_empty()
                             && item.namespace == meta.namespace
                             && item.name == meta.name
@@ -1698,7 +1714,7 @@ impl GcState {
                             &gates,
                             informer_id,
                             handle,
-                            &items,
+                            &snap.items,
                             &mut keys,
                         );
                     }
@@ -1731,16 +1747,32 @@ impl GcState {
         if !was_gated {
             // Fast O(1) lookup of this informer's live cache: never let a
             // synthetic relist `Deleted(A)` evict replacement `B` already
-            // present in the informer cache (even with opaque RVs).
+            // present in the informer cache (even with opaque RVs), AND ingest
+            // replacement `B` FIRST under the same graph lock before removing
+            // `A` so there is zero blocker gap even if `Added(B)` is paused.
             let live_at_coord = cache_handle.and_then(|h| (h.get)(&meta.namespace, &meta.name));
             return self.with_graph(|g| {
-                g.observe_deleted_for_source(
+                let mut keys = Vec::new();
+                if let Some(cur) = live_at_coord.as_ref() {
+                    if !cur.uid.is_empty() && cur.uid != meta.uid {
+                        let (_, k) = g.observe_checked_from_source(
+                            informer_id,
+                            cur,
+                            None,
+                            api_version,
+                            kind,
+                        );
+                        keys.extend(k);
+                    }
+                }
+                keys.extend(g.observe_deleted_for_source(
                     informer_id,
                     api_version,
                     kind,
                     meta,
                     live_at_coord.as_ref(),
-                )
+                ));
+                keys
             });
         }
 
@@ -1755,7 +1787,8 @@ impl GcState {
             None
         };
         let live_at_coord: Option<&ObjectMeta> = match &snap {
-            Some((_, items)) => items
+            Some(s) => s
+                .items
                 .iter()
                 .find(|m| m.namespace == meta.namespace && m.name == meta.name),
             None => fallback_live.as_ref(),
@@ -1771,39 +1804,56 @@ impl GcState {
             None => typed_gate_clears(gate, &meta.resource_version),
         });
         if !clears_gate {
-            if let (Some(handle), Some((snap_gen, items))) = (cache_handle, &snap) {
-                self.record_uidless_in_snapshot(gates, informer_id, handle, *snap_gen, items);
+            if let (Some(handle), Some(s)) = (cache_handle, &snap) {
+                self.record_uidless_in_snapshot(
+                    gates,
+                    informer_id,
+                    handle,
+                    s.generation,
+                    s.relist_generation,
+                    &s.items,
+                );
             }
             return Vec::new();
         }
 
-        let mut keys = self.with_graph(|g| {
-            g.observe_deleted_for_source(informer_id, api_version, kind, meta, live_at_coord)
+        // Ingest any live replacement `B` FIRST under the same graph lock
+        // before withdrawing `A`, guaranteeing zero blocker gap.
+        let (accepted_live, mut keys) = self.with_graph(|g| {
+            let mut keys = Vec::new();
+            let mut accepted_live = true;
+            if let Some(cur) = live_at_coord {
+                if !cur.uid.is_empty() {
+                    let (accepted, k) =
+                        g.observe_checked_from_source(informer_id, cur, None, api_version, kind);
+                    keys.extend(k);
+                    accepted_live = accepted;
+                }
+            }
+            keys.extend(g.observe_deleted_for_source(
+                informer_id,
+                api_version,
+                kind,
+                meta,
+                live_at_coord,
+            ));
+            (accepted_live, keys)
         });
 
         // Always scan this informer's full cache snapshot BEFORE removing `key`
         // (never guard with `gates.len() == 1`).
-        let mut allow_remove = true;
-        if let (Some(handle), Some((snap_gen, items))) = (cache_handle, &snap) {
-            let any_uidless =
-                self.record_uidless_in_snapshot(gates, informer_id, handle, *snap_gen, items);
-            if let Some(cur) = live_at_coord {
-                let (accepted, k) = self.with_graph(|g| {
-                    g.observe_checked_from_source(
-                        informer_id,
-                        cur,
-                        None,
-                        &handle.api_version,
-                        &handle.kind,
-                    )
-                });
-                keys.extend(k);
-                if !accepted {
-                    allow_remove = false;
-                }
-            }
+        let allow_remove = accepted_live;
+        if let (Some(handle), Some(s)) = (cache_handle, &snap) {
+            let any_uidless = self.record_uidless_in_snapshot(
+                gates,
+                informer_id,
+                handle,
+                s.generation,
+                s.relist_generation,
+                &s.items,
+            );
             if !any_uidless {
-                self.ingest_ungated_snapshot_items(gates, informer_id, handle, items, &mut keys);
+                self.ingest_ungated_snapshot_items(gates, informer_id, handle, &s.items, &mut keys);
             }
         }
         if allow_remove && gates.remove(key).is_some() && gates.is_empty() {
@@ -1866,7 +1916,7 @@ impl GcState {
         kind: &str,
         snapshot: TypedCacheSnapshot,
         get: TypedCacheGet,
-        generation: TypedCacheGen,
+        generations: TypedCacheGen,
     ) -> u64 {
         let informer_id = self.next_source_id();
         self.typed_caches
@@ -1879,7 +1929,7 @@ impl GcState {
                     kind: kind.to_owned(),
                     snapshot,
                     get,
-                    generation,
+                    generations,
                 },
             );
         informer_id
@@ -1902,6 +1952,7 @@ impl GcState {
         informer_id: u64,
         handle: &TypedCacheHandle,
         snap_gen: u64,
+        snap_relist_gen: u64,
         items: &[ObjectMeta],
     ) -> bool {
         let mut any_uidless = false;
@@ -1922,6 +1973,7 @@ impl GcState {
                     &meta.resource_version,
                     pre_gate_rv,
                     Some(snap_gen),
+                    Some(snap_relist_gen),
                 );
             }
         }
@@ -1973,7 +2025,7 @@ impl GcState {
                 let Some(handle) = caches.get(&informer_id) else {
                     continue;
                 };
-                let Some((snap_gen, items)) = (handle.snapshot)() else {
+                let Some(snap) = (handle.snapshot)() else {
                     continue;
                 };
                 // Pass 1: inspect ALL cached items in this informer's snapshot.
@@ -1984,31 +2036,33 @@ impl GcState {
                     &mut gates,
                     informer_id,
                     handle,
-                    snap_gen,
-                    &items,
+                    snap.generation,
+                    snap.relist_generation,
+                    &snap.items,
                 ) {
                     continue;
                 }
 
                 // Pass 2: snapshot is clean (every item carries a non-empty UID).
                 // Only reconcile when at least one gate for this informer is
-                // actually eligible to clear (newer generation AND absent or
-                // accepted by `typed_gate_clears`).
-                let present: HashMap<(&str, &str), &ObjectMeta> = items
+                // actually eligible to clear:
+                // - absent coordinate: ONLY if a genuine full relist newer than
+                //   the gate occurred (`relist_generation > raised_relist_gen`)
+                //   AND `typed_gate_clears(gate, &last_relist_rv)` passes (never
+                //   let a stale watch `Deleted` clear an absent gate!);
+                // - present coordinate: newer generation AND `typed_gate_clears`.
+                let present: HashMap<(&str, &str), &ObjectMeta> = snap
+                    .items
                     .iter()
                     .map(|m| ((m.namespace.as_str(), m.name.as_str()), m))
                     .collect();
                 let any_eligible = keys_for_informer.iter().any(|gate_key| {
-                    let Some(gate) = gates.get(gate_key) else {
-                        return false;
-                    };
-                    if !gate.raised_gen.is_some_and(|rg| snap_gen > rg) {
-                        return false;
-                    }
-                    match present.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
-                        None => true,
-                        Some(meta) => typed_gate_clears(gate, &meta.resource_version),
-                    }
+                    gates.get(gate_key).is_some_and(|gate| {
+                        let meta = present
+                            .get(&(gate_key.namespace.as_str(), gate_key.name.as_str()))
+                            .copied();
+                        typed_gate_snapshot_eligible(gate, &snap, meta)
+                    })
                 });
                 if !any_eligible {
                     continue;
@@ -2017,16 +2071,25 @@ impl GcState {
                 // Observe all non-gated items from this clean snapshot BEFORE
                 // lowering any gate so undelivered relist blockers are already
                 // wired in the dependency graph.
-                self.ingest_ungated_snapshot_items(&gates, informer_id, handle, &items, &mut enq);
+                self.ingest_ungated_snapshot_items(
+                    &gates,
+                    informer_id,
+                    handle,
+                    &snap.items,
+                    &mut enq,
+                );
 
                 for gate_key in keys_for_informer {
                     let Some(gate) = gates.get(&gate_key) else {
                         continue;
                     };
-                    if !gate.raised_gen.is_some_and(|rg| snap_gen > rg) {
+                    let present_meta = present
+                        .get(&(gate_key.namespace.as_str(), gate_key.name.as_str()))
+                        .copied();
+                    if !typed_gate_snapshot_eligible(gate, &snap, present_meta) {
                         continue;
                     }
-                    match present.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
+                    match present_meta {
                         None => {
                             let k = self.with_graph(|g| {
                                 g.observe_deleted_at_source(
@@ -2041,9 +2104,6 @@ impl GcState {
                             gates.remove(&gate_key);
                         }
                         Some(meta) => {
-                            if !typed_gate_clears(gate, &meta.resource_version) {
-                                continue;
-                            }
                             let (accepted, k) = self.with_graph(|g| {
                                 g.observe_checked_from_source(
                                     informer_id,
@@ -2094,27 +2154,25 @@ impl GcState {
                 any_uidless = true;
                 let key = TypedGateKey::new(0, api_version, kind, meta);
                 let pre_gate_rv = self.pre_gate_rv_for(0, api_version, kind, meta, None);
-                self.raise_typed_gate(&mut gates, key, &meta.resource_version, pre_gate_rv, None);
+                self.raise_typed_gate(
+                    &mut gates,
+                    key,
+                    &meta.resource_version,
+                    pre_gate_rv,
+                    None,
+                    None,
+                );
             }
         }
-        if any_uidless {
-            return Vec::new();
-        }
-        let present_by_coords: HashMap<(&str, &str), &ObjectMeta> = present
-            .iter()
-            .map(|m| ((m.namespace.as_str(), m.name.as_str()), m))
-            .collect();
-        let matching_keys: Vec<TypedGateKey> = gates
-            .keys()
-            .filter(|k| k.informer_id == 0 && k.api_version == api_version && k.kind == kind)
-            .cloned()
-            .collect();
-        let was_non_empty = !gates.is_empty();
         let mut out = Vec::new();
-        // Ingest ALL clean non-gated items from `present` into the graph FIRST,
-        // BEFORE clearing any gate, so newly relisted blockers are wired before
-        // the collector can reopen.
+        // ALWAYS ingest EVERY clean UID-bearing non-gated item from `present`
+        // into the graph BEFORE returning (even in a mixed relist containing a
+        // UID-less item), so repairing the UID-less item later can never open
+        // the gate while a newly relisted clean blocker is still missing.
         for meta in present {
+            if meta.uid.is_empty() {
+                continue;
+            }
             let item_key = TypedGateKey::new(0, api_version, kind, meta);
             if !gates.contains_key(&item_key) {
                 let (_, keys) = self.with_graph(|g| {
@@ -2123,6 +2181,20 @@ impl GcState {
                 out.extend(keys);
             }
         }
+        if any_uidless {
+            return out;
+        }
+        let present_by_coords: HashMap<(&str, &str), &ObjectMeta> = present
+            .iter()
+            .map(|m| ((m.namespace.as_str(), m.name.as_str()), m))
+            .collect();
+        let present_uids: HashSet<&str> = present.iter().map(|m| m.uid.as_str()).collect();
+        let matching_keys: Vec<TypedGateKey> = gates
+            .keys()
+            .filter(|k| k.informer_id == 0 && k.api_version == api_version && k.kind == kind)
+            .cloned()
+            .collect();
+        let was_non_empty = !gates.is_empty();
         for gate_key in matching_keys {
             match present_by_coords.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
                 Some(meta) => {
@@ -2155,6 +2227,42 @@ impl GcState {
                 }
             }
         }
+        // Clean full relist: withdraw ALL previously-observed source-0
+        // `(api_version, kind)` items absent from `present` (not just gated
+        // coordinates), skipping any coordinate still protected by an uncleared
+        // gate.
+        let still_gated: HashSet<(&str, &str)> = gates
+            .keys()
+            .filter(|k| k.informer_id == 0 && k.api_version == api_version && k.kind == kind)
+            .map(|k| (k.namespace.as_str(), k.name.as_str()))
+            .collect();
+        let obs_key = ObservationKey::new(0, api_version);
+        let absent_keys = self.with_graph(|g| {
+            let absent: Vec<(Arc<str>, String, String)> = g
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.observed
+                        && n.kind == kind
+                        && n.observations.contains_key(&obs_key)
+                        && !present_uids.contains(n.uid.as_ref())
+                        && !still_gated.contains(&(n.namespace.as_str(), n.name.as_str()))
+                })
+                .map(|n| (Arc::clone(&n.uid), n.namespace.clone(), n.name.clone()))
+                .collect();
+            let mut keys = Vec::new();
+            for (uid, namespace, name) in absent {
+                let gone = ObjectMeta {
+                    uid: uid.to_string(),
+                    namespace,
+                    name,
+                    ..ObjectMeta::default()
+                };
+                keys.extend(g.observe_deleted_by_source(0, api_version, &gone));
+            }
+            keys
+        });
+        out.extend(absent_keys);
         if was_non_empty && gates.is_empty() {
             self.monitor_synced();
         }
@@ -2170,6 +2278,7 @@ impl GcState {
         resource_version: &str,
         pre_gate_rv: Option<String>,
         raised_gen: Option<u64>,
+        raised_relist_gen: Option<u64>,
     ) {
         let rv = resource_version.parse::<u64>().ok();
         match gates.get_mut(&key) {
@@ -2186,6 +2295,10 @@ impl GcState {
                 if let Some(rg) = raised_gen {
                     gate.raised_gen = Some(gate.raised_gen.map_or(rg, |cur| cur.max(rg)));
                 }
+                if let Some(rrg) = raised_relist_gen {
+                    gate.raised_relist_gen =
+                        Some(gate.raised_relist_gen.map_or(rrg, |cur| cur.max(rrg)));
+                }
             }
             None => {
                 gates.insert(
@@ -2194,6 +2307,7 @@ impl GcState {
                         gate_rv: rv,
                         pre_gate_rv,
                         raised_gen,
+                        raised_relist_gen,
                     },
                 );
                 self.stats
@@ -2235,7 +2349,14 @@ impl GcState {
             .unwrap_or_else(PoisonError::into_inner);
         if !deleted && meta.uid.is_empty() {
             let pre_gate_rv = self.pre_gate_rv_for(0, api_version, kind, meta, None);
-            self.raise_typed_gate(&mut gates, key, &meta.resource_version, pre_gate_rv, None);
+            self.raise_typed_gate(
+                &mut gates,
+                key,
+                &meta.resource_version,
+                pre_gate_rv,
+                None,
+                None,
+            );
             return;
         }
         let clears = gates
@@ -2334,6 +2455,24 @@ impl GcState {
     }
 }
 
+fn typed_gate_snapshot_eligible(
+    gate: &TypedGate,
+    snap: &TypedCacheSnapshotData,
+    present_meta: Option<&ObjectMeta>,
+) -> bool {
+    match present_meta {
+        None => {
+            gate.raised_relist_gen
+                .is_some_and(|rrg| snap.relist_generation > rrg)
+                && typed_gate_clears(gate, &snap.last_relist_rv)
+        }
+        Some(meta) => {
+            gate.raised_gen.is_some_and(|rg| snap.generation > rg)
+                && typed_gate_clears(gate, &meta.resource_version)
+        }
+    }
+}
+
 /// `true` when a UID-bearing observation at `resource_version` may lower a
 /// typed-integrity gate raised by a UID-less delivery:
 ///
@@ -2366,7 +2505,7 @@ pub(crate) fn typed_gate_clears(gate: &TypedGate, resource_version: &str) -> boo
 /// Outcome of reading an observed node across all served versions of its kind.
 enum ObservedFetch {
     Present(Box<ObjectMeta>, String),
-    Absent,
+    Absent(BTreeSet<(String, String, String, String)>),
     UnknownKind,
     Uncertain,
 }
@@ -3087,6 +3226,7 @@ where
         &self,
         node: &GcNode,
     ) -> Result<ObservedFetch, ControllerError> {
+        let mut checked = BTreeSet::new();
         let mut resolved = match self
             .lookup(&node.api_version, &node.kind, &node.namespace, &node.name)
             .await?
@@ -3094,9 +3234,33 @@ where
             Lookup::Present(m) if m.uid == *node.uid => {
                 return Ok(ObservedFetch::Present(m, node.api_version.clone()));
             }
-            Lookup::Present(_) => return Ok(ObservedFetch::Absent),
+            Lookup::Present(_) => {
+                checked.insert((
+                    node.api_version.clone(),
+                    node.kind.clone(),
+                    node.namespace.clone(),
+                    node.name.clone(),
+                ));
+                for version in self.alternate_versions(&node.uid, &node.api_version, &node.kind) {
+                    checked.insert((
+                        version,
+                        node.kind.clone(),
+                        node.namespace.clone(),
+                        node.name.clone(),
+                    ));
+                }
+                return Ok(ObservedFetch::Absent(checked));
+            }
             Lookup::Uncertain => return Ok(ObservedFetch::Uncertain),
-            Lookup::Absent | Lookup::CrossScope => true,
+            Lookup::Absent | Lookup::CrossScope => {
+                checked.insert((
+                    node.api_version.clone(),
+                    node.kind.clone(),
+                    node.namespace.clone(),
+                    node.name.clone(),
+                ));
+                true
+            }
             Lookup::UnknownKind => false,
         };
         for version in self.alternate_versions(&node.uid, &node.api_version, &node.kind) {
@@ -3108,12 +3272,20 @@ where
                     return Ok(ObservedFetch::Present(m, version));
                 }
                 Lookup::Uncertain => return Ok(ObservedFetch::Uncertain),
-                Lookup::Present(_) | Lookup::Absent | Lookup::CrossScope => resolved = true,
+                Lookup::Present(_) | Lookup::Absent | Lookup::CrossScope => {
+                    checked.insert((
+                        version,
+                        node.kind.clone(),
+                        node.namespace.clone(),
+                        node.name.clone(),
+                    ));
+                    resolved = true;
+                }
                 Lookup::UnknownKind => {}
             }
         }
         Ok(if resolved {
-            ObservedFetch::Absent
+            ObservedFetch::Absent(checked)
         } else {
             ObservedFetch::UnknownKind
         })
@@ -3198,6 +3370,49 @@ where
         }
     }
 
+    /// Handles an [`ObservedFetch::Absent`] outcome for `uid`: if the node is
+    /// still observed (the informer has not yet delivered its deletion event),
+    /// re-enqueues dependents only when `epoch` is still stable; if it already
+    /// transitioned to a virtual tombstone, ALWAYS removes it through
+    /// [`GcState::remove_virtual_if_stable`] (holding `gate` before `graph`).
+    fn handle_observed_absent(
+        &self,
+        uid: &str,
+        epoch: u64,
+        checked: &BTreeSet<(String, String, String, String)>,
+    ) -> ReconcileAction {
+        let still_observed_deps = self.state.with_graph(|g| {
+            g.nodes.get(uid).filter(|n| n.observed).map(|n| {
+                n.dependents
+                    .iter()
+                    .filter(|d| d.as_ref() != uid)
+                    .map(|d| GcKey::Delete(Arc::clone(d)))
+                    .collect::<Vec<_>>()
+            })
+        });
+        if let Some(deps) = still_observed_deps {
+            if !self.state.stable_since(epoch) {
+                return if self.state.monitors_synced() {
+                    ReconcileAction::Requeue
+                } else {
+                    ReconcileAction::RequeueAfter(MONITOR_SYNC_REQUEUE)
+                };
+            }
+            self.state.enqueue_all(deps);
+            return ReconcileAction::Done;
+        }
+        match self.state.remove_virtual_if_stable(epoch, uid, checked) {
+            Some(keys) => {
+                self.state.enqueue_all(keys);
+                ReconcileAction::Done
+            }
+            None if !self.state.monitors_synced() => {
+                ReconcileAction::RequeueAfter(MONITOR_SYNC_REQUEUE)
+            }
+            None => ReconcileAction::Requeue,
+        }
+    }
+
     /// Upstream `attemptToDeleteItem`.
     async fn attempt_to_delete(
         &self,
@@ -3217,10 +3432,8 @@ where
             ObservedFetch::UnknownKind => return Ok(ReconcileAction::Done),
             ObservedFetch::Uncertain => return Ok(ReconcileAction::Requeue),
             ObservedFetch::Present(m, v) => (m, v),
-            ObservedFetch::Absent => {
-                let keys = self.state.with_graph(|g| g.remove_virtual(uid));
-                self.state.enqueue_all(keys);
-                return Ok(ReconcileAction::Done);
+            ObservedFetch::Absent(checked) => {
+                return Ok(self.handle_observed_absent(uid, epoch, &checked));
             }
         };
         if meta.resource_version.is_empty() {
@@ -3388,16 +3601,26 @@ pub fn watch_kind<T, C, S>(
                 return None;
             }
             let snap = lister_snap.snapshot();
-            let snap_gen = snap.generation();
+            let generation = snap.generation();
+            let relist_generation = snap.relist_generation();
+            let last_relist_rv = snap.last_relist_resource_version().to_owned();
             let items = snap
                 .list_all()
                 .into_iter()
                 .map(|o| o.meta().clone())
                 .collect();
-            Some((snap_gen, items))
+            Some(TypedCacheSnapshotData {
+                generation,
+                relist_generation,
+                last_relist_rv,
+                items,
+            })
         }),
         Arc::new(move |ns, name| lister_get.get(ns, name).map(|o| o.meta().clone())),
-        Arc::new(move || lister_gen.generation()),
+        Arc::new(move || {
+            let snap = lister_gen.snapshot();
+            (snap.generation(), snap.relist_generation())
+        }),
     );
     ctrl.watch_informer_many(informer, move |ev| {
         // UID-less objects can not enter the graph: gate the collector

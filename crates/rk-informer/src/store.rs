@@ -39,6 +39,8 @@ pub(crate) struct CacheSnapshot<T> {
     len: usize,
     last_rv: Arc<str>,
     generation: u64,
+    relist_generation: u64,
+    last_relist_rv: Arc<str>,
 }
 
 impl<T> Default for CacheSnapshot<T> {
@@ -49,6 +51,8 @@ impl<T> Default for CacheSnapshot<T> {
             len: 0,
             last_rv: Arc::from(""),
             generation: 0,
+            relist_generation: 0,
+            last_relist_rv: Arc::from(""),
         }
     }
 }
@@ -129,6 +133,8 @@ impl<T> fmt::Debug for StoreSnapshot<T> {
             .field("len", &self.inner.len)
             .field("last_rv", &self.inner.last_rv)
             .field("generation", &self.inner.generation)
+            .field("relist_generation", &self.inner.relist_generation)
+            .field("last_relist_rv", &self.inner.last_relist_rv)
             .finish()
     }
 }
@@ -203,6 +209,23 @@ impl<T> StoreSnapshot<T> {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.inner.generation
+    }
+
+    /// Monotonic full-relist generation counter, incremented ONLY on atomic
+    /// full store replacements (`replace`) and never on single-object watch
+    /// events or index installations.
+    #[inline]
+    #[must_use]
+    pub fn relist_generation(&self) -> u64 {
+        self.inner.relist_generation
+    }
+
+    /// `resourceVersion` reported by the most recent full store replacement
+    /// (`replace`), or `""` before the first full list/relist commits.
+    #[inline]
+    #[must_use]
+    pub fn last_relist_resource_version(&self) -> &str {
+        &self.inner.last_relist_rv
     }
 }
 
@@ -378,6 +401,31 @@ impl<T> Lister<T> {
         self.snap_rx.borrow().generation
     }
 
+    /// Monotonic full-relist generation counter, incremented ONLY on atomic
+    /// full store replacements (`replace`) and never on single-object watch
+    /// events.
+    #[inline]
+    #[must_use]
+    pub fn relist_generation(&self) -> u64 {
+        self.snap_rx.borrow().relist_generation
+    }
+
+    /// `resourceVersion` reported by the most recent full store replacement
+    /// (`replace`), or `""` before the first full list/relist commits.
+    #[must_use]
+    pub fn last_relist_resource_version(&self) -> String {
+        let rv = self.last_relist_resource_version_arc();
+        rv.as_ref().to_owned()
+    }
+
+    /// `resourceVersion` reported by the most recent full store replacement
+    /// as a shared `Arc<str>` (zero-alloc).
+    #[inline]
+    #[must_use]
+    pub fn last_relist_resource_version_arc(&self) -> Arc<str> {
+        Arc::clone(&self.snap_rx.borrow().last_relist_rv)
+    }
+
     fn select_with_soa(&self, namespace: Option<&str>, selector: &LabelSelector) -> Vec<Arc<T>> {
         let (mut keys, snap) = {
             let guard = self.meta.read().unwrap_or_else(PoisonError::into_inner);
@@ -425,6 +473,8 @@ struct WriterState<T> {
     max_objects: usize,
     last_rv: Arc<str>,
     generation: u64,
+    relist_generation: u64,
+    last_relist_rv: Arc<str>,
     index_gen: u64,
 }
 
@@ -437,6 +487,8 @@ impl<T: ResourceObject> WriterState<T> {
             max_objects,
             last_rv: Arc::from(""),
             generation: 0,
+            relist_generation: 0,
+            last_relist_rv: Arc::from(""),
             index_gen: 0,
         }
     }
@@ -482,6 +534,8 @@ impl<T: ResourceObject> WriterState<T> {
             len: self.len,
             last_rv: Arc::clone(&self.last_rv),
             generation: self.generation,
+            relist_generation: self.relist_generation,
+            last_relist_rv: Arc::clone(&self.last_relist_rv),
         })
     }
 
@@ -693,9 +747,14 @@ impl<T: ResourceObject> WriterState<T> {
         self.by_ns = next_by_ns;
         self.len = next_flat.len();
         if !list_rv.is_empty() {
-            self.last_rv = Arc::from(list_rv);
+            let rv_arc: Arc<str> = Arc::from(list_rv);
+            self.last_rv = Arc::clone(&rv_arc);
+            self.last_relist_rv = rv_arc;
+        } else {
+            self.last_relist_rv = Arc::from("");
         }
         self.generation = self.generation.saturating_add(1);
+        self.relist_generation = self.relist_generation.saturating_add(1);
         let snapshot = self.build_snapshot();
         Ok(ReplaceOutcome {
             deltas,
