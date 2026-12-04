@@ -1,0 +1,552 @@
+//! Pod / volume identities and volume specs.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use rk_api_core::{
+    CSIPersistentVolumeSource, CSIVolumeSource, ConfigMapVolumeSource, DownwardAPIVolumeSource,
+    ProjectedVolumeSource, SecretVolumeSource, Volume,
+};
+use rk_csi_node::csi::{AccessModeKind, VolumeCapability};
+use rk_projected::{EmptyDirMedium, HostPathType, Payload};
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::paths::validate_component;
+
+/// Pod UID (validated as a single path component).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PodUid(String);
+
+impl PodUid {
+    /// Validates `uid`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidSpec`] if it is not a single path component.
+    pub fn new(uid: impl Into<String>) -> Result<Self> {
+        let uid = uid.into();
+        validate_component("pod UID", &uid)?;
+        Ok(Self(uid))
+    }
+
+    /// The UID.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PodUid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Upstream `UniqueVolumeName`: `kubernetes.io/csi/<driver>^<handle>` for
+/// shareable CSI volumes, `<plugin>/<podUID>-<name>` for pod-scoped ones.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UniqueVolumeName(String);
+
+impl UniqueVolumeName {
+    /// Wraps a raw name.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    /// Shareable CSI volume key.
+    #[must_use]
+    pub fn csi(driver: &str, volume_handle: &str) -> Self {
+        Self(format!("kubernetes.io/csi/{driver}^{volume_handle}"))
+    }
+
+    /// Pod-scoped key.
+    #[must_use]
+    pub fn pod_scoped(plugin: VolumePlugin, pod: &PodUid, name: &str) -> Self {
+        Self(format!("{}/{}-{name}", plugin.name(), pod.as_str()))
+    }
+
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for UniqueVolumeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Volume plugin (directory naming + behaviour).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VolumePlugin {
+    /// `kubernetes.io/csi`.
+    Csi,
+    /// `kubernetes.io/empty-dir`.
+    EmptyDir,
+    /// `kubernetes.io/configmap`.
+    ConfigMap,
+    /// `kubernetes.io/secret`.
+    Secret,
+    /// `kubernetes.io/downward-api`.
+    DownwardApi,
+    /// `kubernetes.io/projected`.
+    Projected,
+    /// `kubernetes.io/host-path`.
+    HostPath,
+}
+
+impl VolumePlugin {
+    /// Every plugin that owns a per-pod volume directory.
+    pub const WITH_POD_DIR: [Self; 6] = [
+        Self::Csi,
+        Self::EmptyDir,
+        Self::ConfigMap,
+        Self::Secret,
+        Self::DownwardApi,
+        Self::Projected,
+    ];
+
+    /// Upstream plugin name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Csi => "kubernetes.io/csi",
+            Self::EmptyDir => "kubernetes.io/empty-dir",
+            Self::ConfigMap => "kubernetes.io/configmap",
+            Self::Secret => "kubernetes.io/secret",
+            Self::DownwardApi => "kubernetes.io/downward-api",
+            Self::Projected => "kubernetes.io/projected",
+            Self::HostPath => "kubernetes.io/host-path",
+        }
+    }
+
+    /// Escaped directory name (`/` → `~`).
+    #[must_use]
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            Self::Csi => "kubernetes.io~csi",
+            Self::EmptyDir => "kubernetes.io~empty-dir",
+            Self::ConfigMap => "kubernetes.io~configmap",
+            Self::Secret => "kubernetes.io~secret",
+            Self::DownwardApi => "kubernetes.io~downward-api",
+            Self::Projected => "kubernetes.io~projected",
+            Self::HostPath => "kubernetes.io~host-path",
+        }
+    }
+
+    /// Inverse of [`Self::dir_name`].
+    #[must_use]
+    pub fn from_dir_name(name: &str) -> Option<Self> {
+        Self::WITH_POD_DIR
+            .into_iter()
+            .chain([Self::HostPath])
+            .find(|p| p.dir_name() == name)
+    }
+
+    /// Whether the plugin stores data in a per-pod directory.
+    #[must_use]
+    pub fn has_pod_dir(self) -> bool {
+        self != Self::HostPath
+    }
+}
+
+/// A CSI volume (PV-backed or inline ephemeral).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CsiVolumeSpec {
+    /// Driver name.
+    pub driver: String,
+    /// Volume handle (`volume_id` in CSI calls).
+    pub volume_handle: String,
+    /// Backing PV name (`None` for inline volumes).
+    pub pv_name: Option<String>,
+    /// Publish read-only.
+    pub read_only: bool,
+    /// Filesystem type (empty: driver default).
+    pub fs_type: String,
+    /// Extra mount options (`PV.spec.mountOptions`).
+    pub mount_flags: Vec<String>,
+    /// Raw block (`volumeMode: Block`) instead of a filesystem.
+    pub block: bool,
+    /// CSI access mode.
+    pub access_mode: Option<AccessModeKind>,
+    /// `volumeAttributes`.
+    pub volume_attributes: BTreeMap<String, String>,
+    /// `VolumeAttachment.status.attachmentMetadata`.
+    pub publish_context: BTreeMap<String, String>,
+    /// Resolved `nodeStageSecretRef`.
+    pub stage_secrets: BTreeMap<String, String>,
+    /// Resolved `nodePublishSecretRef`.
+    pub publish_secrets: BTreeMap<String, String>,
+    /// Inline (`Ephemeral` lifecycle): pod-scoped, never staged.
+    pub ephemeral: bool,
+}
+
+impl CsiVolumeSpec {
+    /// A spec from a bound PV's `spec.csi` (`access_mode` from the PV/PVC).
+    #[must_use]
+    pub fn from_persistent_volume(
+        pv_name: &str,
+        src: &CSIPersistentVolumeSource,
+        access_mode: AccessModeKind,
+        mount_options: &[String],
+        claim_read_only: bool,
+    ) -> Self {
+        Self {
+            driver: src.driver.clone(),
+            volume_handle: src.volume_handle.clone(),
+            pv_name: Some(pv_name.to_owned()),
+            read_only: src.read_only || claim_read_only,
+            fs_type: src.fs_type.clone(),
+            mount_flags: mount_options.to_vec(),
+            block: false,
+            access_mode: Some(access_mode),
+            volume_attributes: src.volume_attributes.clone().unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// An inline ephemeral CSI volume (`pod.spec.volumes[].csi`). The handle
+    /// is `csi-<sha256(podUID + volumeName)>` like upstream.
+    #[must_use]
+    pub fn from_inline(src: &CSIVolumeSource, pod: &PodUid, volume_name: &str) -> Self {
+        let mut attrs = src.volume_attributes.clone().unwrap_or_default();
+        attrs.insert("csi.storage.k8s.io/ephemeral".to_owned(), "true".to_owned());
+        Self {
+            driver: src.driver.clone(),
+            volume_handle: format!(
+                "csi-{}",
+                crate::paths::sha256_hex(format!("{}{volume_name}", pod.as_str()).as_bytes())
+            ),
+            pv_name: None,
+            read_only: src.read_only.unwrap_or(false),
+            fs_type: src.fs_type.clone().unwrap_or_default(),
+            access_mode: Some(AccessModeKind::SingleNodeWriter),
+            volume_attributes: attrs,
+            ephemeral: true,
+            ..Self::default()
+        }
+    }
+
+    /// CSI `VolumeCapability` (`volume_mount_group` = `fsGroup` when the
+    /// driver advertises `VOLUME_MOUNT_GROUP`).
+    #[must_use]
+    pub fn capability(&self, mount_group: Option<u32>) -> VolumeCapability {
+        let mode = self.access_mode.unwrap_or(AccessModeKind::SingleNodeWriter);
+        if self.block {
+            return VolumeCapability::block(mode);
+        }
+        let mut cap = VolumeCapability::mount(&self.fs_type, self.mount_flags.clone(), mode);
+        if let (Some(gid), Some(m)) = (mount_group, cap.mount.as_mut()) {
+            m.volume_mount_group = gid.to_string();
+        }
+        cap
+    }
+}
+
+/// Payload-style (`..data`) volume content, already resolved by the caller.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PayloadSpec {
+    /// Files to project.
+    pub payload: Payload,
+    /// Back with a pod-scoped tmpfs (Secrets, SA tokens).
+    pub memory_backed: bool,
+}
+
+/// What to mount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VolumeSpec {
+    /// `emptyDir`.
+    EmptyDir {
+        /// Disk or memory.
+        medium: EmptyDirMedium,
+    },
+    /// `hostPath` (validated / created; bound directly from the host).
+    HostPath {
+        /// Absolute host path.
+        path: String,
+        /// Type check.
+        host_path_type: HostPathType,
+    },
+    /// `configMap`.
+    ConfigMap(PayloadSpec),
+    /// `secret`.
+    Secret(PayloadSpec),
+    /// `downwardAPI`.
+    DownwardApi(PayloadSpec),
+    /// `projected`.
+    Projected(PayloadSpec),
+    /// CSI (PVC-bound or inline).
+    Csi(CsiVolumeSpec),
+}
+
+impl VolumeSpec {
+    /// Plugin.
+    #[must_use]
+    pub fn plugin(&self) -> VolumePlugin {
+        match self {
+            Self::EmptyDir { .. } => VolumePlugin::EmptyDir,
+            Self::HostPath { .. } => VolumePlugin::HostPath,
+            Self::ConfigMap(_) => VolumePlugin::ConfigMap,
+            Self::Secret(_) => VolumePlugin::Secret,
+            Self::DownwardApi(_) => VolumePlugin::DownwardApi,
+            Self::Projected(_) => VolumePlugin::Projected,
+            Self::Csi(_) => VolumePlugin::Csi,
+        }
+    }
+
+    /// The CSI spec, if any.
+    #[must_use]
+    pub fn as_csi(&self) -> Option<&CsiVolumeSpec> {
+        match self {
+            Self::Csi(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Unique name for this volume mounted as `spec_name` by `pod`.
+    #[must_use]
+    pub fn unique_name(&self, pod: &PodUid, spec_name: &str) -> UniqueVolumeName {
+        match self {
+            Self::Csi(c) if !c.ephemeral => UniqueVolumeName::csi(&c.driver, &c.volume_handle),
+            other => UniqueVolumeName::pod_scoped(other.plugin(), pod, spec_name),
+        }
+    }
+}
+
+/// One volume a pod wants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodVolume {
+    /// `pod.spec.volumes[].name`.
+    pub name: String,
+    /// Resolved spec.
+    pub spec: Arc<VolumeSpec>,
+}
+
+impl PodVolume {
+    /// Convenience constructor.
+    #[must_use]
+    pub fn new(name: impl Into<String>, spec: VolumeSpec) -> Self {
+        Self {
+            name: name.into(),
+            spec: Arc::new(spec),
+        }
+    }
+}
+
+/// A pod's volume requirements (the DSW populator's input).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodVolumes {
+    /// Pod UID.
+    pub uid: PodUid,
+    /// Namespace (diagnostics, CSI `podInfoOnMount`).
+    pub namespace: String,
+    /// Name (diagnostics, CSI `podInfoOnMount`).
+    pub name: String,
+    /// `securityContext.fsGroup`.
+    pub fs_group: Option<u32>,
+    /// Volumes.
+    pub volumes: Vec<PodVolume>,
+}
+
+impl PodVolumes {
+    /// A pod with no volumes yet.
+    #[must_use]
+    pub fn new(uid: PodUid, namespace: &str, name: &str) -> Self {
+        Self {
+            uid,
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            fs_group: None,
+            volumes: Vec::new(),
+        }
+    }
+
+    /// Adds a volume (builder style).
+    #[must_use]
+    pub fn with_volume(mut self, name: &str, spec: VolumeSpec) -> Self {
+        self.volumes.push(PodVolume::new(name, spec));
+        self
+    }
+}
+
+/// Classification of a core `v1.Volume` for the DSW populator.
+#[derive(Debug)]
+pub enum CoreVolume<'a> {
+    /// Fully specified without API lookups (`emptyDir`, `hostPath`, inline CSI).
+    Ready(Box<VolumeSpec>),
+    /// Needs PVC → PV resolution, then [`CsiVolumeSpec::from_persistent_volume`].
+    PersistentVolumeClaim {
+        /// Claim name.
+        claim_name: &'a str,
+        /// `readOnly`.
+        read_only: bool,
+    },
+    /// Generic ephemeral volume: claim `<podName>-<volumeName>`.
+    GenericEphemeral,
+    /// Needs the ConfigMap ([`rk_projected::configmap_payload`]).
+    ConfigMap(&'a ConfigMapVolumeSource),
+    /// Needs the Secret ([`rk_projected::secret_payload`]).
+    Secret(&'a SecretVolumeSource),
+    /// Needs pod metadata ([`rk_projected::downward_api_payload`]).
+    DownwardApi(&'a DownwardAPIVolumeSource),
+    /// Needs its sources ([`rk_projected::projected_payload`]).
+    Projected(&'a ProjectedVolumeSource),
+}
+
+/// Classifies `volume`. Unknown / in-tree-removed volume types are an
+/// explicit error, never a silent empty directory.
+///
+/// # Errors
+/// [`ErrorKind::InvalidSpec`] for malformed sources and
+/// [`ErrorKind::Unsupported`] for unsupported types.
+pub fn classify_core_volume<'a>(pod: &PodUid, volume: &'a Volume) -> Result<CoreVolume<'a>> {
+    validate_component("volume name", &volume.name)?;
+    let src = &volume.volume_source;
+    if let Some(e) = &src.empty_dir {
+        let medium = if e.medium == "Memory" {
+            EmptyDirMedium::Memory {
+                size_limit_bytes: e
+                    .size_limit
+                    .as_ref()
+                    .and_then(rk_api_meta::wellknown::Quantity::as_bytes_i64)
+                    .and_then(|n| u64::try_from(n).ok()),
+            }
+        } else if e.medium.is_empty() {
+            EmptyDirMedium::Disk
+        } else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("volume {:?}: emptyDir medium {:?}", volume.name, e.medium),
+            ));
+        };
+        return Ok(CoreVolume::Ready(Box::new(VolumeSpec::EmptyDir { medium })));
+    }
+    if let Some(h) = &src.host_path {
+        let ty = h.type_.as_deref().unwrap_or("");
+        let host_path_type = HostPathType::parse(ty).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidSpec,
+                format!("volume {:?}: invalid hostPath type {ty:?}", volume.name),
+            )
+        })?;
+        return Ok(CoreVolume::Ready(Box::new(VolumeSpec::HostPath {
+            path: h.path.clone(),
+            host_path_type,
+        })));
+    }
+    if let Some(c) = &src.csi {
+        validate_component("CSI driver name", &c.driver)?;
+        return Ok(CoreVolume::Ready(Box::new(VolumeSpec::Csi(
+            CsiVolumeSpec::from_inline(c, pod, &volume.name),
+        ))));
+    }
+    if let Some(p) = &src.persistent_volume_claim {
+        return Ok(CoreVolume::PersistentVolumeClaim {
+            claim_name: &p.claim_name,
+            read_only: p.read_only,
+        });
+    }
+    if src.ephemeral.is_some() {
+        return Ok(CoreVolume::GenericEphemeral);
+    }
+    if let Some(c) = &src.config_map {
+        return Ok(CoreVolume::ConfigMap(c));
+    }
+    if let Some(s) = &src.secret {
+        return Ok(CoreVolume::Secret(s));
+    }
+    if let Some(d) = &src.downward_api {
+        return Ok(CoreVolume::DownwardApi(d));
+    }
+    if let Some(p) = &src.projected {
+        return Ok(CoreVolume::Projected(p));
+    }
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "volume {:?}: unsupported volume type (only emptyDir, hostPath, configMap, secret, downwardAPI, projected, csi, persistentVolumeClaim and ephemeral are supported)",
+            volume.name
+        ),
+    ))
+}
+
+/// Observable per-(pod, volume) lifecycle state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MountState {
+    /// Desired, nothing done yet.
+    Unmounted,
+    /// `NodeStageVolume` in flight or uncertain.
+    Staging,
+    /// Globally staged, not yet published for this pod.
+    Staged,
+    /// `NodePublishVolume` / built-in setup in flight or uncertain.
+    Publishing,
+    /// Mounted for the pod.
+    Published,
+    /// `NodeUnpublishVolume` / built-in teardown in flight or failing.
+    Unpublishing,
+    /// Pod released the volume; it was the last consumer and the global
+    /// stage is being torn down.
+    Unstaging,
+    /// Nothing left for this pod.
+    TornDown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_names_and_dirs() {
+        let pod = PodUid::new("p1").unwrap();
+        let csi = VolumeSpec::Csi(CsiVolumeSpec {
+            driver: "d".into(),
+            volume_handle: "h".into(),
+            ..CsiVolumeSpec::default()
+        });
+        assert_eq!(csi.unique_name(&pod, "x").as_str(), "kubernetes.io/csi/d^h");
+        let ed = VolumeSpec::EmptyDir {
+            medium: EmptyDirMedium::Disk,
+        };
+        assert_eq!(
+            ed.unique_name(&pod, "cache").as_str(),
+            "kubernetes.io/empty-dir/p1-cache"
+        );
+        for p in VolumePlugin::WITH_POD_DIR {
+            assert_eq!(VolumePlugin::from_dir_name(p.dir_name()), Some(p));
+        }
+        assert!(PodUid::new("../etc").is_err());
+    }
+
+    #[test]
+    fn inline_csi_is_pod_scoped() {
+        let pod = PodUid::new("p1").unwrap();
+        let src = CSIVolumeSource {
+            driver: "inline.csi".into(),
+            ..CSIVolumeSource::default()
+        };
+        let spec = CsiVolumeSpec::from_inline(&src, &pod, "v");
+        assert!(spec.ephemeral);
+        assert!(spec.volume_handle.starts_with("csi-"));
+        assert_eq!(
+            VolumeSpec::Csi(spec).unique_name(&pod, "v").as_str(),
+            "kubernetes.io/csi/p1-v"
+        );
+    }
+
+    #[test]
+    fn classify_rejects_unknown() {
+        let pod = PodUid::new("p1").unwrap();
+        let v = Volume {
+            name: "nfs".into(),
+            ..Volume::default()
+        };
+        assert_eq!(
+            classify_core_volume(&pod, &v).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+}

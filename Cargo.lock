@@ -1746,6 +1746,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-csi-node"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rk-api-meta",
+ "rk-api-storage",
+ "rustix 1.1.6",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rk-dst"
 version = "0.0.1"
 dependencies = [
@@ -2005,6 +2021,22 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rk-volume-manager"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-csi-node",
+ "rk-mount",
+ "rk-projected",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 
