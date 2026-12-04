@@ -2354,5 +2354,104 @@ fn http_request_observer_records_etag_and_304() {
         assert_eq!(recs[1].status, 304);
         assert_eq!(recs[1].if_none_match, etag);
         assert_eq!(recs[1].etag, etag);
+        assert!(recs[0].request_content_type.is_empty());
+    });
+}
+
+/// `ApiServer::with_request_observer` records the incoming request
+/// `Content-Type` header on PATCH requests so harnesses can verify exact patch
+/// media types (`json-patch+json`, `merge-patch+json`, `strategic-merge-patch+json`).
+#[test]
+fn http_request_observer_records_request_content_type() {
+    rt().block_on(async {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let pipe = Arc::new(api());
+        let admin = rk_client_api::Identity::new("admin").with_group("system:masters");
+        let opts = rk_apiserver::WriteOpts::new(&admin, false);
+        pipe.create::<rk_api_core::Namespace>(
+            "",
+            rk_api_core::Namespace {
+                metadata: rk_api_meta::ObjectMeta {
+                    name: "default".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &opts,
+        )
+        .await
+        .unwrap();
+        pipe.create::<rk_api_core::ConfigMap>(
+            "default",
+            rk_api_core::ConfigMap {
+                metadata: rk_api_meta::ObjectMeta {
+                    name: "obs-cm".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..Default::default()
+                },
+                data: Some([("a".to_owned(), "1".to_owned())].into_iter().collect()),
+                ..Default::default()
+            },
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        let srv = ApiServer::new(pipe)
+            .with_request_observer(move |r| {
+                sink.lock().unwrap().push(r.clone());
+            })
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        let path = "/api/v1/namespaces/default/configmaps/obs-cm";
+        for (ct, body) in [
+            ("application/merge-patch+json", r#"{"data":{"b":"2"}}"#),
+            (
+                "application/json-patch+json",
+                r#"[{"op":"replace","path":"/data/a","value":"9"}]"#,
+            ),
+            (
+                "application/strategic-merge-patch+json",
+                r#"{"data":{"c":"3"}}"#,
+            ),
+        ] {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let req = Request::builder()
+                .method("PATCH")
+                .uri(format!("http://{addr}{path}"))
+                .header("content-type", ct)
+                .header("accept", "application/json")
+                .body(Full::new(Bytes::from_static(body.as_bytes())))
+                .unwrap();
+            let (mut s, c) = hyper::client::conn::http2::handshake(
+                hyper_util::rt::TokioExecutor::new(),
+                TokioIo::new(tcp),
+            )
+            .await
+            .unwrap();
+            tokio::spawn(async move {
+                drop(c.await);
+            });
+            let resp = s.send_request(req).await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200, "PATCH {ct} failed");
+        }
+        srv.shutdown().await;
+
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].method, "PATCH");
+        assert_eq!(recs[0].request_content_type, "application/merge-patch+json");
+        assert_eq!(recs[1].request_content_type, "application/json-patch+json");
+        assert_eq!(
+            recs[2].request_content_type,
+            "application/strategic-merge-patch+json"
+        );
+        for r in recs.iter() {
+            assert_eq!(r.status, 200);
+            assert_eq!(r.content_type, "application/json");
+        }
     });
 }

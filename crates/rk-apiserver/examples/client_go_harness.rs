@@ -94,6 +94,7 @@ impl RequestRing {
             + rec.accept.capacity()
             + rec.if_none_match.capacity()
             + rec.accept_encoding.capacity()
+            + rec.request_content_type.capacity()
             + rec.content_type.capacity()
             + rec.etag.capacity()
             + rec.content_encoding.capacity()
@@ -519,6 +520,7 @@ fn requests_snapshot_json(requests: &RequestLog) -> String {
                 "accept": r.accept,
                 "if_none_match": r.if_none_match,
                 "accept_encoding": r.accept_encoding,
+                "request_content_type": r.request_content_type,
                 "status": r.status,
                 "content_type": r.content_type,
                 "etag": r.etag,
