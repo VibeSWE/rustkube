@@ -1347,7 +1347,7 @@
   title: '`rustkube server --single-node` multicall binary'
   phase: 1
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-authn
