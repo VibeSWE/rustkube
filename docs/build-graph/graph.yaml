@@ -939,7 +939,8 @@
   title: Workqueue, expectations, fenced Lease leader election
   phase: 1
   track: '06'
-  status: in-progress
+  status: done
+  evidence: "t3/wave4-batch 96540ad (Astra 6.2 R6 APPROVED; rk-workqueue + rk-controller-runtime: fenced Lease w/ UID + transitions + acquire_time + FencedWriteSink, ControllerExpectations, multi-runtime queue reuse, 68/68 crate tests, 1531/1531 workspace tests in 26.9s)"
   owner: neon-4 (wave-5)
   depends_on:
   - rk-informer
