@@ -234,6 +234,13 @@ pub struct ActualVolume {
     pub mount_group: Option<bool>,
     /// Pods with an actual (or uncertain) publication.
     pub pods: BTreeMap<PodUid, ActualPodMount>,
+    /// Further reconstructed publications of a pod that already has one in
+    /// [`Self::pods`] at a *different* directory (same pod and volume, e.g.
+    /// both an alias-named and a PV-named directory left by an older
+    /// kubelet), keyed by `(pod, dir_name)`. Every one of them is
+    /// unpublished before the volume may be unstaged, and the pod counts as
+    /// mounted ([`ActualStateOfWorld::pod_has_volumes`]) until all are gone.
+    pub duplicates: BTreeMap<(PodUid, String), ActualPodMount>,
     /// Pods associated with the global stage (persisted in the global
     /// journal, recorded before `NodeStageVolume` / each staged publish).
     /// A consumer is released only once another pod still holds the stage,
@@ -259,6 +266,7 @@ impl ActualVolume {
             stage_required: None,
             mount_group: None,
             pods: BTreeMap::new(),
+            duplicates: BTreeMap::new(),
             consumers: BTreeSet::new(),
             reconstructed: false,
             last_error: None,
@@ -269,7 +277,71 @@ impl ActualVolume {
     /// Nothing left on the node.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pods.is_empty() && self.global == GlobalMountState::NotStaged
+        !self.has_publications() && self.global == GlobalMountState::NotStaged
+    }
+
+    /// Any publication (primary or duplicate, in any state) left.
+    #[must_use]
+    pub fn has_publications(&self) -> bool {
+        !self.pods.is_empty() || !self.duplicates.is_empty()
+    }
+
+    /// Whether `pod` holds any publication (primary or duplicate).
+    #[must_use]
+    pub fn holds_pod(&self, pod: &PodUid) -> bool {
+        self.pods.contains_key(pod) || self.duplicates.keys().any(|(p, _)| p == pod)
+    }
+
+    /// Every publication: primaries first, then duplicates.
+    pub fn publications(&self) -> impl Iterator<Item = (&PodUid, &ActualPodMount)> {
+        self.pods
+            .iter()
+            .chain(self.duplicates.iter().map(|((p, _), m)| (p, m)))
+    }
+
+    /// The publication of `pod` at `dir_name` (primary or duplicate).
+    pub fn publication_mut(&mut self, pod: &PodUid, dir_name: &str) -> Option<&mut ActualPodMount> {
+        match self.pods.get_mut(pod) {
+            Some(m) if m.dir_name == dir_name => Some(m),
+            _ => self.duplicates.get_mut(&(pod.clone(), dir_name.to_owned())),
+        }
+    }
+
+    /// Records a discovered publication without ever overwriting a known
+    /// one: it becomes the pod's primary publication if it has none, is
+    /// ignored if the pod already has one at the same directory, and is
+    /// kept as a duplicate otherwise. Returns whether it was recorded.
+    pub fn adopt(&mut self, pod: PodUid, m: ActualPodMount) -> bool {
+        match self.pods.get(&pod) {
+            None => {
+                self.pods.insert(pod, m);
+                true
+            }
+            Some(have) if have.dir_name == m.dir_name => false,
+            Some(_) => {
+                let key = (pod, m.dir_name.clone());
+                if self.duplicates.contains_key(&key) {
+                    return false;
+                }
+                self.duplicates.insert(key, m);
+                true
+            }
+        }
+    }
+
+    /// Forgets the publication of `pod` at `dir_name` (after a successful
+    /// unpublish). A removed primary is replaced by one of the pod's
+    /// duplicates, if any, so it is never lost track of.
+    pub fn remove_publication(&mut self, pod: &PodUid, dir_name: &str) {
+        if self.pods.get(pod).is_some_and(|m| m.dir_name == dir_name) {
+            self.pods.remove(pod);
+            let next = self.duplicates.keys().find(|(p, _)| p == pod).cloned();
+            if let Some(next) = next.and_then(|k| self.duplicates.remove(&k)) {
+                self.pods.insert(pod.clone(), next);
+            }
+        } else {
+            self.duplicates.remove(&(pod.clone(), dir_name.to_owned()));
+        }
     }
 }
 
@@ -322,7 +394,7 @@ impl ActualStateOfWorld {
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
         self.volumes
             .values()
-            .any(|v| v.pods.contains_key(pod) || v.consumers.contains(pod))
+            .any(|v| v.holds_pod(pod) || v.consumers.contains(pod))
     }
 
     /// Mount state of `pod`'s volume `key`.

@@ -11,7 +11,7 @@ use rk_mount::{Errno, FsGroupOptions, TmpfsMount, TmpfsOptions};
 use rk_projected::{AtomicWriter, EmptyDirMedium};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::journal::{JournalState, VolData};
+use crate::journal::{DurableDirs, JournalState, VolData};
 use crate::mountinfo::MountTable;
 use crate::paths::KubeletPaths;
 use crate::types::{PodUid, VolumePlugin, VolumeSpec};
@@ -76,28 +76,40 @@ pub(crate) fn cleanup_dir(
 
 /// Creates the global dir + staging path and records the stage intent and
 /// its consumers (merged with any already journaled) *before*
-/// `NodeStageVolume`.
-pub(crate) fn prepare_stage(root: &File, paths: &KubeletPaths, journal: &VolData) -> Result<()> {
+/// `NodeStageVolume`. Every path (fresh journal *or* a retry reusing an
+/// existing one) makes the ancestor chain durable through `dirs` before
+/// returning, so a failed ancestor `fsync` is never bypassed by a retry.
+pub(crate) fn prepare_stage(
+    root: &File,
+    paths: &KubeletPaths,
+    dirs: &DurableDirs,
+    journal: &VolData,
+) -> Result<()> {
     let rel = paths.rel_csi_global_dir(&journal.driver_name, &journal.volume_handle);
     ensure_dir(
         root,
         &format!("{rel}/{}", crate::paths::CSI_GLOBAL_MOUNT_DIR),
     )?;
     let dir = paths.root().join(&rel);
-    match VolData::load(&dir)? {
+    let fresh = match VolData::load(&dir)? {
         Some(mut existing) if existing.state == JournalState::Complete => {
             if existing.merge_consumers(&journal.consumers) {
                 existing.store(&dir)?;
             }
-            Ok(())
+            false
         }
         Some(existing) => {
             let mut j = journal.clone();
             j.merge_consumers(&existing.consumers);
-            j.store(&dir)
+            j.store(&dir)?;
+            false
         }
-        None => journal.store_durable(&dir, paths.root()),
-    }
+        None => {
+            journal.store(&dir)?;
+            true
+        }
+    };
+    dirs.sync_ancestors(&dir, paths.root(), fresh)
 }
 
 /// Records `pod` as a consumer of the global stage in `global_dir` (before
@@ -134,6 +146,7 @@ pub(crate) fn cleanup_stage(
 pub(crate) fn prepare_publish(
     root: &File,
     paths: &KubeletPaths,
+    dirs: &DurableDirs,
     pod: &PodUid,
     dir_name: &str,
     journal: &VolData,
@@ -143,7 +156,7 @@ pub(crate) fn prepare_publish(
         paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi)
     );
     ensure_dir(root, &rel)?;
-    journal.store_durable(&paths.root().join(rel), paths.root())
+    journal.store_durable(&paths.root().join(rel), paths.root(), dirs)
 }
 
 /// Applies `fsGroup` to a freshly published CSI target (drivers without

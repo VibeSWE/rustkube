@@ -1337,8 +1337,13 @@ async fn stock_kubelet_pv_named_directory_with_pod_alias() {
     assert!(mounts.0.mount_points().contains(&target));
 
     let report = mgr.reconstruct().await.unwrap();
-    assert!(report.leaked_mounts.is_empty(), "{report:?}");
-    assert!(report.unresolved_mounts.is_empty(), "{report:?}");
+    // A stock journal carries no completion marker (`pending`, written
+    // before NodePublishVolume): [R3 P1-1] it never attributes the live
+    // mount, which stays an unresolved hold until the re-publish confirms
+    // it — but it is adopted, never treated as a duplicate or unpublished.
+    assert_eq!(report.uncertain_publications, 1, "{report:?}");
+    assert_eq!(report.leaked_mounts, vec![target.clone()], "{report:?}");
+    assert_eq!(report.unresolved_mounts, vec![target.clone()], "{report:?}");
     let spec = VolumeSpec::Csi(csi_spec("stock.csi", "h-123", "pvc-123"));
     mgr.add_pod(&pod("web-0").with_volume("app-data", spec))
         .unwrap();
@@ -1878,7 +1883,8 @@ async fn reconstructed_alias_publication_is_never_overwritten() {
 /// [R2 P1-6] Surviving memory-backed built-in directories (Secret,
 /// `emptyDir{Memory}`) without their tmpfs in the mount table (reboot) are
 /// not `Published` until setup re-establishes the tmpfs (or surfaces its
-/// error); with the tmpfs still mounted (plain restart) they are.
+/// error); with the tmpfs still mounted (plain restart) only the
+/// payload-less `emptyDir` is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconstructed_memory_backed_volume_needs_tmpfs_before_published() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1948,10 +1954,404 @@ async fn reconstructed_memory_backed_volume_needs_tmpfs_before_published() {
         assert_eq!(std::fs::read(creds.join("password")).unwrap(), b"hunter2");
     }
     // Plain kubelet restart: the tmpfs mounts are still in the mount table.
+    // The payload-less emptyDir is `Published`; the Secret still owes a
+    // payload rewrite ([R3 P1-4]: the tmpfs may have been mounted by a crash
+    // right before the payload write).
     mounts.0.insert(creds.clone());
     mounts.0.insert(scratch.clone());
     let mgr4 = manager_with(cfg(false), in_process(&[]), &mounts);
     mgr4.reconstruct().await.unwrap();
-    assert_eq!(mgr4.mount_state(&p, "creds"), MountState::Published);
+    assert_eq!(mgr4.mount_state(&p, "creds"), MountState::Publishing);
     assert_eq!(mgr4.mount_state(&p, "scratch"), MountState::Published);
+}
+
+// ------------------------------------------------------------------ Astra 6.2 R3 regressions
+
+fn operator_unpublish(target: &Path, volume_id: &str) -> Bytes {
+    Bytes::from(
+        NodeUnpublishVolumeRequest {
+            volume_id: volume_id.into(),
+            target_path: target.to_string_lossy().into_owned(),
+        }
+        .encode_to_vec(),
+    )
+}
+
+/// [R3 P1-1] A live target mount of stage `a` whose journal is corrupt, at a
+/// path where the desired state now names volume `b`: `b`'s `pending`
+/// intent journal (written before its failing `NodePublishVolume`) must
+/// not attribute the mount after a second restart. The hold survives every
+/// restart until `b` is driver-confirmed (`Published`) or the mount is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_journal_on_live_mount_keeps_unattributed_hold_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("pj.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let p = uid("p");
+    let wants = |handle: &str| {
+        pod("p").with_volume("v", VolumeSpec::Csi(csi_spec("pj.csi", handle, "pv-x")))
+    };
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&wants("a")).unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    }
+    let paths = canonical_paths(&root);
+    let target = paths.csi_publish_target(&p, "pv-x");
+    let pdir = target.parent().unwrap().to_path_buf();
+    std::fs::write(pdir.join("vol_data.json"), b"{corrupt").unwrap();
+
+    // Restart 1: `b`'s intent replaces the corrupt journal; the driver
+    // refuses to publish `b` over stage `a`'s live mount.
+    {
+        let mgr2 = manager(&root, backend.clone(), &mounts);
+        let report = mgr2.reconstruct().await.unwrap();
+        assert_eq!(report.unresolved_mounts, vec![target.clone()], "{report:?}");
+        mgr2.add_pod(&wants("b")).unwrap();
+        wait_until("b's pending journal over a's live mount", || {
+            d.call_count(NODE_PUBLISH_VOLUME) >= 2
+                && VolData::load(&pdir)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|j| j.volume_handle == "b" && j.state == JournalState::Pending)
+        })
+        .await;
+        assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    }
+    assert!(mounts.0.mount_points().contains(&target), "a still mounted");
+
+    // Restart 2: the `pending` journal of `b` never attributes the mount.
+    let mgr3 = manager(&root, backend.clone(), &mounts);
+    let report = mgr3.reconstruct().await.unwrap();
+    assert_eq!(
+        report.unresolved_mounts,
+        vec![target.clone()],
+        "hold survives the second restart: {report:?}"
+    );
+    assert_eq!(mgr3.unresolved_mounts(), vec![target.clone()]);
+    mgr3.add_pod(&wants("b")).unwrap();
+    mgr3.mark_desired_state_populated();
+    // Stage `a` is orphaned, but must never be unstaged under its live mount.
+    let key_a = UniqueVolumeName::csi("pj.csi", "a");
+    wait_until("unstage of a held", || {
+        last_error_contains(&mgr3, &key_a, "NodeUnstageVolume held")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "never unstaged under a live mount"
+    );
+    assert!(d.staged().contains_key("a"));
+    assert_eq!(mgr3.mount_state(&p, "v"), MountState::Publishing);
+    assert_eq!(mgr3.unresolved_mounts(), vec![target.clone()]);
+    // Convergence: the stray mount goes away, `b` publishes (`Published`),
+    // the hold resolves and `a` is unstaged.
+    d.call(NODE_UNPUBLISH_VOLUME, operator_unpublish(&target, "a"))
+        .await
+        .unwrap();
+    mgr3.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    wait_until("a unstaged", || mgr3.volume_status(&key_a).is_none()).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(mgr3.unresolved_mounts().is_empty());
+    assert_eq!(
+        d.published()
+            .get(&*target.to_string_lossy())
+            .map(String::as_str),
+        Some("b")
+    );
+    assert_eq!(
+        VolData::load(&pdir).unwrap().unwrap().state,
+        JournalState::Complete
+    );
+}
+
+/// [R3 P1-2] A `pods/<uid>/volumes` directory that could not be read at
+/// startup hides the mounted publication of a deleted pod. Once a re-scan
+/// reads it, its journal is adopted: the publication is unpublished, both
+/// holds (unreadable dir + unattributed mount) clear and the orphaned stage
+/// is unstaged — never left pinned forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rescan_after_unreadable_pod_dir_adopts_and_unpublishes_deleted_pod_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("rs.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let o = uid("o");
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&pod("o").with_volume("v", pv("rs.csi", "b")))
+            .unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&o, T).await.unwrap();
+    }
+    let paths = canonical_paths(&root);
+    let vols = paths.pod_volumes_dir(&o);
+    let hidden = vols.with_file_name("volumes.hidden");
+    let target = paths.csi_publish_target(&o, "pv-b");
+    // Transient I/O error: `volumes` cannot be enumerated (ENOTDIR,
+    // independent of privileges); the publication is still mounted.
+    std::fs::rename(&vols, &hidden).unwrap();
+    std::fs::write(&vols, b"").unwrap();
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![vols.clone()], "{report:?}");
+    assert_eq!(
+        report.unresolved_mounts,
+        vec![vols.clone(), target.clone()],
+        "{report:?}"
+    );
+    // Pod `o` was deleted while the kubelet was down.
+    mgr2.mark_desired_state_populated();
+    let key = UniqueVolumeName::csi("rs.csi", "b");
+    wait_until("unstage held by the unreadable dir", || {
+        last_error_contains(&mgr2, &key, "cannot be re-scanned")
+    })
+    .await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert!(!mgr2.is_pod_unmounted(&o));
+    // The directory becomes readable again: the re-scan adopts the journal.
+    std::fs::remove_file(&vols).unwrap();
+    std::fs::rename(&hidden, &vols).unwrap();
+    assert!(
+        mgr2.wait_for_pod_volumes_torn_down(&o, T).await,
+        "adopted publication unpublished and stage released: {:?}",
+        mgr2.volume_status(&key)
+    );
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        1,
+        "unstaged once, after the unpublish"
+    );
+    assert!(mounts.0.mount_points().is_empty());
+    assert!(d.published().is_empty() && d.staged().is_empty());
+    assert!(mgr2.unresolved_mounts().is_empty());
+    assert!(!target.parent().unwrap().exists());
+}
+
+/// [R3 P1-3] An older kubelet left the same `(pod, volume)` published at both
+/// an alias-named and a PV-named directory. Reconstruction keeps both; once
+/// the pod is gone both are unpublished before the single, successful
+/// `NodeUnstageVolume`, and the pod stays mounted until both are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconstructed_duplicate_alias_and_pv_dirs_both_unpublish_before_unstage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("dp.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let p = uid("p");
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&pod("p").with_volume("v", VolumeSpec::Csi(csi_spec("dp.csi", "h", "pv-h"))))
+            .unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    }
+    let paths = canonical_paths(&root);
+    let staging = paths.csi_staging_path("dp.csi", "h");
+    let alias_dir = paths.pod_volume_dir(&p, VolumePlugin::Csi, "v");
+    let alias_target = paths.csi_publish_target(&p, "v");
+    let pv_dir = paths.pod_volume_dir(&p, VolumePlugin::Csi, "pv-h");
+    let pv_target = paths.csi_publish_target(&p, "pv-h");
+    std::fs::create_dir_all(&alias_target).unwrap();
+    VolData {
+        driver_name: "dp.csi".into(),
+        volume_handle: "h".into(),
+        spec_vol_id: "v".into(),
+        pod_uid: "p".into(),
+        node_name: "node-a".into(),
+        volume_lifecycle_mode: "Persistent".into(),
+        state: JournalState::Complete,
+        staging_path: staging.to_string_lossy().into_owned(),
+        alias: "v".into(),
+        ..VolData::default()
+    }
+    .store(&alias_dir)
+    .unwrap();
+    let pre = NodePublishVolumeRequest {
+        volume_id: "h".into(),
+        staging_target_path: staging.to_string_lossy().into_owned(),
+        target_path: alias_target.to_string_lossy().into_owned(),
+        volume_capability: Some(rk_csi_node::csi::VolumeCapability::mount(
+            "",
+            Vec::new(),
+            AccessModeKind::SingleNodeWriter,
+        )),
+        ..NodePublishVolumeRequest::default()
+    };
+    d.call(NODE_PUBLISH_VOLUME, Bytes::from(pre.encode_to_vec()))
+        .await
+        .unwrap();
+    let points = mounts.0.mount_points();
+    assert!(points.contains(&alias_target) && points.contains(&pv_target));
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.published, 2, "{report:?}");
+    assert!(report.unresolved_mounts.is_empty(), "{report:?}");
+    assert!(!mgr2.is_pod_unmounted(&p));
+    // The pod was deleted: both directories go before the unstage.
+    mgr2.mark_desired_state_populated();
+    let key = UniqueVolumeName::csi("dp.csi", "h");
+    assert!(
+        mgr2.wait_for_pod_volumes_torn_down(&p, T).await,
+        "{:?}",
+        mgr2.volume_status(&key)
+    );
+    assert_eq!(
+        d.call_count(NODE_UNPUBLISH_VOLUME),
+        2,
+        "both directories unpublished"
+    );
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        1,
+        "one unstage, never issued while a duplicate was still published"
+    );
+    assert!(mounts.0.mount_points().is_empty());
+    assert!(d.published().is_empty() && d.staged().is_empty());
+    assert!(!alias_dir.exists() && !pv_dir.exists());
+}
+
+/// [R3 P1-4] Reconstructed payload volumes stay `Publishing` until setup has
+/// (re-)established their tmpfs *and* rewritten the payload:
+/// * a crash right after mounting a `Secret` / `projected` tmpfs but before
+///   the payload write leaves a live, empty tmpfs;
+/// * after a reboot, memory-backed `ConfigMap` / `downwardAPI` directories
+///   survive on disk while their tmpfs is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconstructed_payload_volumes_wait_for_write_and_memory_backed_remount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let p = uid("s");
+    let payload = |file: &str| PayloadSpec {
+        payload: BTreeMap::from([(
+            file.to_owned(),
+            FileProjection::new(file.as_bytes().to_vec(), 0o444),
+        )]),
+        memory_backed: true,
+    };
+    let spec = pod("s")
+        .with_volume("creds", VolumeSpec::Secret(payload("password")))
+        .with_volume("proj", VolumeSpec::Projected(payload("token")))
+        .with_volume("cm", VolumeSpec::ConfigMap(payload("config")))
+        .with_volume("dapi", VolumeSpec::DownwardApi(payload("labels")));
+    let names = ["creds", "proj", "cm", "dapi"];
+    // `FailMount` + disk fallback stands in for a working tmpfs.
+    let cfg = |fallback: bool| {
+        let mut c = config(&root);
+        c.memory_backing = MemoryBacking::FailMount;
+        c.allow_disk_fallback_for_memory_volumes = fallback;
+        c
+    };
+    {
+        let mgr1 = manager_with(cfg(true), in_process(&[]), &mounts);
+        mgr1.add_pod(&spec).unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    }
+    let paths = canonical_paths(&root);
+    let creds = paths.pod_volume_dir(&p, VolumePlugin::Secret, "creds");
+    let proj = paths.pod_volume_dir(&p, VolumePlugin::Projected, "proj");
+    let cm = paths.pod_volume_dir(&p, VolumePlugin::ConfigMap, "cm");
+    let dapi = paths.pod_volume_dir(&p, VolumePlugin::DownwardApi, "dapi");
+    // Crash between the tmpfs mount and the payload write: live, empty.
+    for dir in [&creds, &proj] {
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::create_dir(dir).unwrap();
+        mounts.0.insert(dir.clone());
+    }
+    // Reboot of the memory-backed ConfigMap / downwardAPI: the directories
+    // (and stale files) survive, the tmpfs is gone.
+    assert!(cm.join("config").exists() && dapi.join("labels").exists());
+    assert!(!mounts.0.mount_points().contains(&cm));
+    {
+        // The tmpfs cannot be (re-)mounted: never released to the pod.
+        let mgr2 = manager_with(cfg(false), in_process(&[]), &mounts);
+        let report = mgr2.reconstruct().await.unwrap();
+        assert_eq!(report.builtin, 4, "{report:?}");
+        for name in names {
+            assert_eq!(mgr2.mount_state(&p, name), MountState::Publishing, "{name}");
+        }
+        mgr2.add_pod(&spec).unwrap();
+        mgr2.mark_desired_state_populated();
+        let err = mgr2
+            .wait_for_pod_volumes_mounted(&p, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(err.detail().contains("disk fallback is disabled"), "{err}");
+        for name in names {
+            assert_eq!(mgr2.mount_state(&p, name), MountState::Publishing, "{name}");
+        }
+        assert!(!creds.join("password").exists());
+        assert!(!proj.join("token").exists());
+    }
+    // Setup works: `Published` only once every payload was rewritten.
+    let mgr3 = manager_with(cfg(true), in_process(&[]), &mounts);
+    mgr3.reconstruct().await.unwrap();
+    for name in names {
+        assert_eq!(mgr3.mount_state(&p, name), MountState::Publishing, "{name}");
+    }
+    mgr3.add_pod(&spec).unwrap();
+    mgr3.mark_desired_state_populated();
+    mgr3.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    for (dir, file) in [
+        (&creds, "password"),
+        (&proj, "token"),
+        (&cm, "config"),
+        (&dapi, "labels"),
+    ] {
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), file.as_bytes());
+    }
+    // Teardown of the (formerly reconstructed) volumes still works.
+    mgr3.remove_pod(&p);
+    assert!(mgr3.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert!(!creds.exists() && !cm.exists());
+}
+
+/// [R3 P1-5] A failed ancestor-directory `fsync` after the journal was
+/// renamed into place is never bypassed by the retry (the journal now
+/// exists): the stage and publish retries sync the ancestors again, and no
+/// `NodeStageVolume` / `NodePublishVolume` is issued until they succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_ancestor_fsync_is_retried_before_csi_publish_and_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("fs.csi", true, &mounts);
+    let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+    let p = uid("p");
+    let paths = mgr.paths().clone();
+    let gdir = paths.csi_global_dir("fs.csi", "h");
+    let pdir = paths.pod_volume_dir(&p, VolumePlugin::Csi, "pv-h");
+    let stage_ancestor = gdir.parent().unwrap().to_path_buf();
+    let publish_ancestor = pdir.parent().unwrap().to_path_buf();
+    // Two consecutive failures each: the first attempt creates the journal
+    // and fails; the retry (journal already present) must fail again.
+    mgr.durable_dirs().inject_failure(&stage_ancestor, 2);
+    mgr.durable_dirs().inject_failure(&publish_ancestor, 2);
+    mgr.add_pod(&pod("p").with_volume("v", pv("fs.csi", "h")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(
+        mgr.durable_dirs().pending_failures(),
+        0,
+        "every retry re-synced the failed ancestor before any CSI call"
+    );
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+    assert_eq!(
+        VolData::load(&gdir).unwrap().unwrap().state,
+        JournalState::Complete
+    );
+    assert_eq!(
+        VolData::load(&pdir).unwrap().unwrap().state,
+        JournalState::Complete
+    );
 }

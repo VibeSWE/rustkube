@@ -6,8 +6,10 @@
 //! this lets a restarted kubelet tell "staged" from "maybe staged" without
 //! re-issuing work or leaking mounts.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -130,30 +132,25 @@ impl VolData {
         Ok(())
     }
 
-    /// [`Self::store`] plus, when the journal is created for the first time,
-    /// an `fsync` of every ancestor directory of `dir` up to and including
-    /// `durable_root`: the directory entries of freshly created ancestors
-    /// (`pods/<uid>/volumes/...`, `plugins/kubernetes.io/csi/<driver>/...`)
-    /// survive a power loss together with the journal inside them.
+    /// [`Self::store`] plus a durable directory chain: every ancestor
+    /// directory of `dir` up to and including `durable_root` is `fsync`ed
+    /// through `dirs` (see [`DurableDirs::sync_ancestors`]), so the
+    /// directory entries of freshly created ancestors (`pods/<uid>/volumes/...`,
+    /// `plugins/kubernetes.io/csi/<driver>/...`) survive a power loss
+    /// together with the journal inside them. Whether the journal already
+    /// existed never decides that the chain is durable: an ancestor whose
+    /// `fsync` failed on an earlier attempt is synced again on the retry.
     ///
     /// # Errors
     /// I/O failures.
-    pub fn store_durable(&self, dir: &Path, durable_root: &Path) -> Result<()> {
+    pub fn store_durable(&self, dir: &Path, durable_root: &Path, dirs: &DurableDirs) -> Result<()> {
         let fresh = match std::fs::symlink_metadata(dir.join(VOL_DATA_FILE)) {
             Ok(_) => false,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(e) => return Err(e.into()),
         };
         self.store(dir)?;
-        if fresh {
-            for ancestor in dir.ancestors().skip(1) {
-                if !ancestor.starts_with(durable_root) {
-                    break;
-                }
-                std::fs::File::open(ancestor)?.sync_all()?;
-            }
-        }
-        Ok(())
+        dirs.sync_ancestors(dir, durable_root, fresh)
     }
 
     /// Adds `pods` to the consumers of the global journal in `dir` (no-op
@@ -192,6 +189,83 @@ impl VolData {
             }
         }
         Ok(())
+    }
+}
+
+/// In-process record of directories whose entries are known durable.
+///
+/// A directory is recorded only *after* its `fsync` succeeded, so a failed
+/// ancestor `fsync` is retried by the next attempt (even though the journal
+/// it guards now exists), while an already-synced chain costs no syscall.
+#[derive(Debug, Default)]
+pub struct DurableDirs {
+    synced: Mutex<BTreeSet<PathBuf>>,
+    /// Injected `fsync` failures (`dir -> remaining`), for fault tests.
+    faults: Mutex<BTreeMap<PathBuf, u32>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl DurableDirs {
+    /// Makes the directory chain of `dir` durable: `fsync`s every ancestor
+    /// of `dir` (exclusive) up to and including `root` that is not yet
+    /// recorded as synced. `fresh` (the journal in `dir` was just created)
+    /// first forgets the whole chain: one of its directories may have been
+    /// (re)created just now, adding an entry to a parent synced earlier.
+    ///
+    /// # Errors
+    /// The first failed `fsync`; it and every ancestor above it stay
+    /// unrecorded, so the next call syncs them again.
+    pub fn sync_ancestors(&self, dir: &Path, root: &Path, fresh: bool) -> Result<()> {
+        let chain: Vec<&Path> = dir
+            .ancestors()
+            .skip(1)
+            .take_while(|a| a.starts_with(root))
+            .collect();
+        if fresh {
+            let mut synced = locked(&self.synced);
+            for a in &chain {
+                synced.remove(*a);
+            }
+        }
+        for a in chain {
+            if locked(&self.synced).contains(a) {
+                continue;
+            }
+            self.fsync(a)?;
+            locked(&self.synced).insert(a.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn fsync(&self, dir: &Path) -> Result<()> {
+        if let Some(left) = locked(&self.faults).get_mut(dir).filter(|n| **n > 0) {
+            *left -= 1;
+            return Err(crate::error::Error::new(
+                crate::error::ErrorKind::Io,
+                format!(
+                    "fsync {}: Input/output error (EIO, injected)",
+                    dir.display()
+                ),
+            ));
+        }
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Fault injection: the next `times` `fsync`s of `dir` fail with `EIO`.
+    #[doc(hidden)]
+    pub fn inject_failure(&self, dir: &Path, times: u32) {
+        locked(&self.faults).insert(dir.to_path_buf(), times);
+    }
+
+    /// Fault injection: injected failures not yet consumed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_failures(&self) -> u32 {
+        locked(&self.faults).values().sum()
     }
 }
 
@@ -237,11 +311,21 @@ mod tests {
         assert_eq!(back.consumers, ["a", "b", "c"]);
         assert!(!tmp.path().join(VOL_DATA_TMP_FILE).exists());
         // First-time durable creation below a not-yet-synced tree.
+        let dirs = DurableDirs::default();
         let nested = tmp.path().join("a/b");
         std::fs::create_dir_all(&nested).unwrap();
-        d.store_durable(&nested, tmp.path()).unwrap();
+        d.store_durable(&nested, tmp.path(), &dirs).unwrap();
         assert_eq!(VolData::load(&nested).unwrap().unwrap(), d);
-        d.store_durable(&nested, tmp.path()).unwrap();
+        d.store_durable(&nested, tmp.path(), &dirs).unwrap();
+        // A failed ancestor fsync is retried although the journal exists.
+        let deeper = nested.join("c");
+        std::fs::create_dir_all(&deeper).unwrap();
+        dirs.inject_failure(&tmp.path().join("a"), 2);
+        assert!(d.store_durable(&deeper, tmp.path(), &dirs).is_err());
+        assert!(VolData::load(&deeper).unwrap().is_some());
+        assert!(d.store_durable(&deeper, tmp.path(), &dirs).is_err());
+        assert_eq!(dirs.pending_failures(), 0);
+        d.store_durable(&deeper, tmp.path(), &dirs).unwrap();
         // Absent journal: no-op, never creates one.
         let empty = tempfile::tempdir().unwrap();
         VolData::add_consumers(empty.path(), &["a".into()]).unwrap();

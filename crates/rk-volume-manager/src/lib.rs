@@ -56,7 +56,7 @@ mod types;
 pub use backend::{CsiRegistryBackend, VolumeBackend};
 pub use error::{Error, ErrorKind, Result};
 pub use fsops::MemoryBacking;
-pub use journal::{JournalState, VolData};
+pub use journal::{DurableDirs, JournalState, VolData};
 pub use manager::{VolumeManager, VolumeManagerConfig};
 pub use mountinfo::{MountEntry, MountInfoSource, MountTable, ProcSelfMountInfo};
 pub use paths::{
