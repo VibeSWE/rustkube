@@ -14,8 +14,9 @@
 use std::io::{self, Write as _};
 use std::process::ExitCode;
 
-use rustkube_server_single::SingleNodeServer;
+use rk_informer::ShutdownController;
 use rustkube_server_single::cli::{Command, USAGE, parse_args};
+use rustkube_server_single::{ErrorKind, SingleNodeServer};
 
 fn write_stdout(msg: &str) {
     let mut out = io::stdout().lock();
@@ -28,7 +29,7 @@ fn write_stderr(msg: &str) {
 }
 
 #[cfg(unix)]
-async fn wait_for_signal(mut sigterm: Option<&mut tokio::signal::unix::Signal>) {
+async fn wait_for_signal(mut sigterm: Option<tokio::signal::unix::Signal>) {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = async {
@@ -85,15 +86,36 @@ fn main() -> ExitCode {
                 }
             };
             rt.block_on(async move {
-                // Register signal handlers before start() so SIGTERM during startup is caught cleanly.
+                // Register SIGINT/SIGTERM handlers BEFORE start() and wire them to
+                // the startup ShutdownController so early termination cancels startup
+                // cleanly, drains partial components, and closes RaftStore.
+                let shutdown_ctl = ShutdownController::new();
                 #[cfg(unix)]
-                let mut sigterm =
+                let sigterm =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                let signal_ctl = shutdown_ctl.clone();
+                let signal_task = tokio::spawn(async move {
+                    #[cfg(unix)]
+                    wait_for_signal(sigterm).await;
+                    #[cfg(not(unix))]
+                    wait_for_signal().await;
+                    signal_ctl.shutdown();
+                });
 
-                let handle = match SingleNodeServer::start(*cfg).await {
+                let handle = match SingleNodeServer::start_with_shutdown(
+                    *cfg,
+                    shutdown_ctl.signal(),
+                )
+                .await
+                {
                     Ok(h) => h,
                     Err(e) => {
-                        write_stderr(&format!("error: start single-node server: {e}\n"));
+                        signal_task.abort();
+                        if e.kind() == ErrorKind::Cancelled {
+                            write_stderr(&format!("startup cancelled: {e}\n"));
+                        } else {
+                            write_stderr(&format!("error: start single-node server: {e}\n"));
+                        }
                         return ExitCode::FAILURE;
                     }
                 };
@@ -104,10 +126,9 @@ fn main() -> ExitCode {
                     handle.node_name(),
                     handle.kubeconfig_path().display(),
                 ));
-                #[cfg(unix)]
-                wait_for_signal(sigterm.as_mut()).await;
-                #[cfg(not(unix))]
-                wait_for_signal().await;
+                let mut run_sig = shutdown_ctl.signal();
+                run_sig.cancelled().await;
+                signal_task.abort();
                 if let Err(e) = handle.shutdown().await {
                     write_stderr(&format!("error: shutdown failed: {e}\n"));
                     return ExitCode::FAILURE;

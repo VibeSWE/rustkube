@@ -1,47 +1,138 @@
-//! RBAC + `system:masters` [`rk_authz::AuthorizerChain`] bridged to
-//! `rk-apiserver`, plus live [`SnapshotStore`] compilation helpers.
+//! RBAC + `system:node` resource-graph + startup-scoped bootstrap
+//! [`rk_authz::AuthorizerChain`] bridged to `rk-apiserver`, plus live
+//! single-revision [`SnapshotStore`] loading helpers.
+//!
+//! No internal component uses `system:masters` bypass:
+//! * `system:rk-bootstrap` — startup-only narrow authorizer (permanently
+//!   deactivated before external HTTPS listeners start accepting) plus narrow
+//!   persisted `ClusterRole` (`namespaces`, `serviceaccounts`, `services`).
+//! * `system:rk-rbac-syncer` — read-only `get/list/watch` on the four
+//!   `rbac.authorization.k8s.io` resources only.
+//! * `system:controller:node-controller` — `nodes`, `nodes/status`, `events` only.
+//! * `system:controller:serviceaccount-controller` — `get/list/watch` on
+//!   `namespaces` and `get/list/watch/create` on `serviceaccounts` only.
+//! * `system:node:<node-name>` — unrestricted cluster-wide `secrets` /
+//!   `configmaps` / `persistentvolumeclaims` / `persistentvolumes` reads are
+//!   stripped from `ClusterRole/system:node`; `NodeScopedAuthorizer` permits
+//!   named `get` ONLY for objects referenced by a Pod bound to `<node-name>`.
 
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use rk_api_core::{PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
-use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule, RoleRef, Subject};
+use rk_api_rbac::{
+    ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject,
+};
 use rk_apiserver::{Authorizer as ApiserverAuthorizer, AuthzAttributes, Decision as ApiDecision};
 use rk_authz::{
-    Attributes, Authorizer as _, AuthorizerChain, AuthzRequest, Decision as RbacDecision,
-    RbacAuthorizer, RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo,
-    bootstrap as rbac_bootstrap,
+    Attributes, Authorizer as RbacTraitAuthorizer, AuthorizerChain, AuthorizerResult, AuthzRequest,
+    Decision as RbacDecision, RbacAuthorizer, RbacObjectCache, ResourceAttrs, SnapshotStore,
+    Target, UserInfo, bootstrap as rbac_bootstrap,
 };
-use rk_client_api::NODE_USER_PREFIX;
+use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, NODE_USER_PREFIX};
+use rk_raft_store::RaftStore;
+use rk_store_api::{KvStore, Revision, StoreError};
 
-use crate::error::{ServerError, err_auth};
+use crate::error::{ServerError, err_auth, err_storage};
 
 /// Username of the in-process single-node lifecycle/taint controller.
 pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
 /// ClusterRole / ClusterRoleBinding name for the node lifecycle controller.
 pub const ROLE_NODE_CONTROLLER: &str = "system:controller:node-controller";
 
-/// Returns the `ClusterRole` granting the in-process node-lifecycle controller
-/// permission to reconcile Node taints and `spec.podCIDR` (never bypassing RBAC).
+/// Username of the in-process default ServiceAccount controller.
+pub const USER_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+/// ClusterRole / ClusterRoleBinding name for the default ServiceAccount controller.
+pub const ROLE_SA_CONTROLLER: &str = "system:controller:serviceaccount-controller";
+
+/// Username of the in-process RBAC snapshot syncer.
+pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
+/// ClusterRole / ClusterRoleBinding name for the RBAC snapshot syncer.
+pub const ROLE_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
+
+/// Username of the in-process cluster bootstrapper (never in `system:masters`).
+pub const USER_BOOTSTRAP: &str = "system:rk-bootstrap";
+/// ClusterRole / ClusterRoleBinding name for the cluster bootstrapper.
+pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
+
+const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
+const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
+const PREFIX_ROLES: &[u8] = b"/registry/roles/";
+const PREFIX_ROLEBINDINGS: &[u8] = b"/registry/rolebindings/";
+const PREFIX_PODS: &str = "/registry/pods/";
+const PREFIX_PVCS: &str = "/registry/persistentvolumeclaims/";
+const KEY_KUBE_SYSTEM_NS: &[u8] = b"/registry/namespaces/kube-system";
+
+const SNAPSHOT_MAX_RETRIES: usize = 8;
+
+/// Least-privilege identity for the startup cluster bootstrapper (NOT `system:masters`).
 #[must_use]
-pub fn node_controller_cluster_role() -> ClusterRole {
-    let mut labels = std::collections::BTreeMap::new();
+pub fn bootstrap_identity() -> Identity {
+    Identity::new(USER_BOOTSTRAP).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the live RBAC snapshot syncer (NOT `system:masters`).
+#[must_use]
+pub fn rbac_syncer_identity() -> Identity {
+    Identity::new(USER_RBAC_SYNCER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process node-lifecycle controller.
+#[must_use]
+pub fn node_controller_identity() -> Identity {
+    Identity::new(USER_NODE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+/// Least-privilege identity for the in-process default-ServiceAccount controller.
+#[must_use]
+pub fn serviceaccount_controller_identity() -> Identity {
+    Identity::new(USER_SA_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
+}
+
+fn rbac_meta(name: &str) -> ObjectMeta {
+    let mut labels = BTreeMap::new();
     labels.insert(
         rbac_bootstrap::BOOTSTRAPPING_LABEL.to_owned(),
         "rbac-defaults".to_owned(),
     );
-    let mut annotations = std::collections::BTreeMap::new();
+    let mut annotations = BTreeMap::new();
     annotations.insert(
         rbac_bootstrap::AUTOUPDATE_ANNOTATION.to_owned(),
         "true".to_owned(),
     );
+    ObjectMeta {
+        name: name.to_owned(),
+        labels: Some(labels),
+        annotations: Some(annotations),
+        ..ObjectMeta::default()
+    }
+}
+
+fn single_user_binding(name: &str, username: &str) -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: rbac_meta(name),
+        subjects: vec![rbac_bootstrap::user(username)],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: name.to_owned(),
+        },
+    }
+}
+
+/// Returns the `ClusterRole` granting the in-process node-lifecycle controller
+/// permission to reconcile Node taints and `spec.podCIDR` (never bypassing RBAC).
+#[must_use]
+pub fn node_controller_cluster_role() -> ClusterRole {
     ClusterRole {
         type_meta: ClusterRole::type_meta(),
-        metadata: ObjectMeta {
-            name: ROLE_NODE_CONTROLLER.to_owned(),
-            labels: Some(labels),
-            annotations: Some(annotations),
-            ..ObjectMeta::default()
-        },
+        metadata: rbac_meta(ROLE_NODE_CONTROLLER),
         rules: Some(vec![
             PolicyRule {
                 verbs: Some(vec![
@@ -72,48 +163,164 @@ pub fn node_controller_cluster_role() -> ClusterRole {
     }
 }
 
-/// Returns the `ClusterRoleBinding` binding `User("system:controller:node-controller")`
-/// to `ClusterRole/system:controller:node-controller`.
+/// Returns the `ClusterRoleBinding` binding `User("system:controller:node-controller")`.
 #[must_use]
 pub fn node_controller_cluster_role_binding() -> ClusterRoleBinding {
-    let mut labels = std::collections::BTreeMap::new();
-    labels.insert(
-        rbac_bootstrap::BOOTSTRAPPING_LABEL.to_owned(),
-        "rbac-defaults".to_owned(),
-    );
-    let mut annotations = std::collections::BTreeMap::new();
-    annotations.insert(
-        rbac_bootstrap::AUTOUPDATE_ANNOTATION.to_owned(),
-        "true".to_owned(),
-    );
-    ClusterRoleBinding {
-        type_meta: ClusterRoleBinding::type_meta(),
-        metadata: ObjectMeta {
-            name: ROLE_NODE_CONTROLLER.to_owned(),
-            labels: Some(labels),
-            annotations: Some(annotations),
-            ..ObjectMeta::default()
-        },
-        subjects: vec![rbac_bootstrap::user(USER_NODE_CONTROLLER)],
-        role_ref: RoleRef {
-            api_group: "rbac.authorization.k8s.io".to_owned(),
-            kind: "ClusterRole".to_owned(),
-            name: ROLE_NODE_CONTROLLER.to_owned(),
-        },
+    single_user_binding(ROLE_NODE_CONTROLLER, USER_NODE_CONTROLLER)
+}
+
+/// Returns the narrow `ClusterRole` for the default-ServiceAccount controller:
+/// `get/list/watch` on `namespaces` and `get/list/watch/create` on `serviceaccounts` ONLY.
+#[must_use]
+pub fn sa_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_SA_CONTROLLER),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: Some(vec![
+                    "get".to_owned(),
+                    "list".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["namespaces".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "list".to_owned(),
+                    "watch".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["serviceaccounts".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
     }
 }
 
-/// Returns the bootstrap `ClusterRole`s including `system:controller:node-controller`.
+/// Returns the `ClusterRoleBinding` binding `User("system:controller:serviceaccount-controller")`.
+#[must_use]
+pub fn sa_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_SA_CONTROLLER, USER_SA_CONTROLLER)
+}
+
+/// Returns the read-only `ClusterRole` for the live RBAC snapshot syncer:
+/// `get/list/watch` on the four `rbac.authorization.k8s.io` resources ONLY.
+#[must_use]
+pub fn rbac_syncer_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_RBAC_SYNCER),
+        rules: Some(vec![PolicyRule {
+            verbs: Some(vec![
+                "get".to_owned(),
+                "list".to_owned(),
+                "watch".to_owned(),
+            ]),
+            api_groups: vec!["rbac.authorization.k8s.io".to_owned()],
+            resources: vec![
+                "clusterroles".to_owned(),
+                "clusterrolebindings".to_owned(),
+                "roles".to_owned(),
+                "rolebindings".to_owned(),
+            ],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the `ClusterRoleBinding` binding `User("system:rk-rbac-syncer")`.
+#[must_use]
+pub fn rbac_syncer_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_RBAC_SYNCER, USER_RBAC_SYNCER)
+}
+
+/// Returns the narrow persisted `ClusterRole` for `system:rk-bootstrap`
+/// (no Secrets, no Pods, no Nodes, no `escalate`/`bind` after startup).
+#[must_use]
+pub fn bootstrap_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_BOOTSTRAP),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["namespaces".to_owned(), "serviceaccounts".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: Some(vec![
+                    "create".to_owned(),
+                    "get".to_owned(),
+                    "update".to_owned(),
+                ]),
+                api_groups: vec![String::new()],
+                resources: vec!["services".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Returns the `ClusterRoleBinding` binding `User("system:rk-bootstrap")`.
+#[must_use]
+pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(ROLE_BOOTSTRAP, USER_BOOTSTRAP)
+}
+
+/// Returns the bootstrap `ClusterRole`s with:
+/// * unrestricted `secrets`, `configmaps`, `persistentvolumeclaims`, and
+///   `persistentvolumes` read rules stripped from `system:node` (enforced
+///   instead by [`NodeScopedAuthorizer`] per Pod binding);
+/// * dedicated least-privilege roles for `system:controller:node-controller`,
+///   `system:controller:serviceaccount-controller`, `system:rk-rbac-syncer`,
+///   and `system:rk-bootstrap`.
 #[must_use]
 pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     let mut roles = rbac_bootstrap::cluster_roles();
+    for cr in &mut roles {
+        if cr.metadata.name == "system:node" {
+            if let Some(rules) = &mut cr.rules {
+                for rule in rules.iter_mut() {
+                    if rule.api_groups.iter().any(String::is_empty) {
+                        rule.resources.retain(|r| {
+                            !matches!(
+                                r.as_str(),
+                                "secrets"
+                                    | "configmaps"
+                                    | "persistentvolumeclaims"
+                                    | "persistentvolumes"
+                            )
+                        });
+                    }
+                }
+                rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
+            }
+        }
+    }
     roles.push(node_controller_cluster_role());
+    roles.push(sa_controller_cluster_role());
+    roles.push(rbac_syncer_cluster_role());
+    roles.push(bootstrap_cluster_role());
     roles
 }
 
 /// Returns the bootstrap `ClusterRoleBinding`s with `system:node` scoped to
 /// `User("system:node:<node_name>")` (never the whole `system:nodes` group)
-/// plus `system:controller:node-controller`.
+/// plus the dedicated least-privilege internal controller bindings.
 #[must_use]
 pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBinding> {
     let node_user = format!("{NODE_USER_PREFIX}{node_name}");
@@ -129,42 +336,467 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
         }
     }
     bindings.push(node_controller_cluster_role_binding());
+    bindings.push(sa_controller_cluster_role_binding());
+    bindings.push(rbac_syncer_cluster_role_binding());
+    bindings.push(bootstrap_cluster_role_binding());
     bindings
 }
 
-/// Builds the initial [`RbacObjectCache`] seeded with bootstrap policy for `node_name`.
-#[must_use]
-pub fn initial_rbac_cache(node_name: &str) -> RbacObjectCache {
-    let mut cache = RbacObjectCache::new();
-    for cr in bootstrap_cluster_roles() {
-        cache.upsert_cluster_role(cr);
-    }
-    for crb in bootstrap_cluster_role_bindings(node_name) {
-        cache.upsert_cluster_role_binding(crb);
-    }
-    for r in rbac_bootstrap::roles() {
-        cache.upsert_role(r);
-    }
-    for rb in rbac_bootstrap::role_bindings() {
-        cache.upsert_role_binding(rb);
-    }
-    cache
+/// Startup-only narrow authorizer for `system:rk-bootstrap`.
+///
+/// Active ONLY while `active` is `true` (during pre-HTTPS bootstrap) and
+/// permanently deactivated BEFORE external HTTPS listeners start accepting.
+/// Never grants `system:masters` or access to Pods, Secrets, ConfigMaps, or Nodes.
+struct BootstrapPhaseAuthorizer {
+    active: Arc<AtomicBool>,
 }
 
-/// Builds the [`SnapshotStore`] and [`AuthorizerChain`] (`system:masters` first,
-/// then live RBAC over the snapshot store; default-deny for everything else).
+impl BootstrapPhaseAuthorizer {
+    fn allowed(&self, attrs: &Attributes<'_>) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        if attrs.request.user.name != USER_BOOTSTRAP {
+            return false;
+        }
+        let Target::Resource(res) = attrs.request.target else {
+            return false;
+        };
+        if !res.subresource.is_empty() {
+            return false;
+        }
+        match (res.group, res.resource, attrs.request.verb) {
+            ("", "services", "create" | "get" | "update") => {
+                attrs.request.namespace == "default"
+                    && (res.name.is_empty() || res.name == "kubernetes")
+            }
+            ("", "namespaces" | "serviceaccounts", "create" | "get")
+            | (
+                "rbac.authorization.k8s.io",
+                "clusterroles" | "clusterrolebindings" | "roles" | "rolebindings",
+                "create" | "get" | "list" | "update",
+            )
+            | ("rbac.authorization.k8s.io", "clusterroles" | "roles", "bind" | "escalate") => true,
+            _ => false,
+        }
+    }
+}
+
+impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if self.allowed(attrs) {
+            RbacDecision::Allow
+        } else {
+            RbacDecision::NoOpinion
+        }
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        if self.allowed(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by startup-only bootstrap authorizer".to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult::bare(RbacDecision::NoOpinion)
+        }
+    }
+}
+
+/// Node-scoped authorizer (upstream `Node` authorizer graph semantics):
+/// allows `system:node:<node-name>` to `get` a named `Secret`, `ConfigMap`,
+/// `PersistentVolumeClaim`, or bound `PersistentVolume` ONLY when a live `Pod`
+/// scheduled on `<node-name>` (`spec.nodeName == <node-name>`) references it.
+///
+/// Never allows `list` or `watch` on Secrets/ConfigMaps/PVCs/PVs, and never
+/// allows reading objects unreferenced by Pods on `<node-name>`.
+struct NodeScopedAuthorizer {
+    store: RaftStore,
+}
+
+fn poll_ready_sync<F: Future>(fut: F) -> Option<F::Output> {
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    match Pin::as_mut(&mut fut).poll(&mut cx) {
+        Poll::Ready(out) => Some(out),
+        Poll::Pending => None,
+    }
+}
+
+fn pod_references_secret(pod: &Pod, name: &str) -> bool {
+    if pod.spec.image_pull_secrets.iter().any(|s| s.name == name) {
+        return true;
+    }
+    for vol in &pod.spec.volumes {
+        let src = &vol.volume_source;
+        if src.secret.as_ref().is_some_and(|s| s.secret_name == name) {
+            return true;
+        }
+        if let Some(proj) = &src.projected {
+            if proj.sources.iter().flatten().any(|p| {
+                p.secret
+                    .as_ref()
+                    .is_some_and(|s| s.local_object_reference.name == name)
+            }) {
+                return true;
+            }
+        }
+    }
+    let containers = pod
+        .spec
+        .init_containers
+        .iter()
+        .chain(pod.spec.containers.iter().flatten());
+    for c in containers {
+        if c.env.iter().any(|e| {
+            e.value_from
+                .as_ref()
+                .and_then(|vf| vf.secret_key_ref.as_ref())
+                .is_some_and(|r| r.local_object_reference.name == name)
+        }) {
+            return true;
+        }
+        if c.env_from.iter().any(|ef| {
+            ef.secret_ref
+                .as_ref()
+                .is_some_and(|r| r.local_object_reference.name == name)
+        }) {
+            return true;
+        }
+    }
+    for ec in &pod.spec.ephemeral_containers {
+        let common = &ec.ephemeral_container_common;
+        if common.env.iter().any(|e| {
+            e.value_from
+                .as_ref()
+                .and_then(|vf| vf.secret_key_ref.as_ref())
+                .is_some_and(|r| r.local_object_reference.name == name)
+        }) {
+            return true;
+        }
+        if common.env_from.iter().any(|ef| {
+            ef.secret_ref
+                .as_ref()
+                .is_some_and(|r| r.local_object_reference.name == name)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pod_references_configmap(pod: &Pod, name: &str) -> bool {
+    for vol in &pod.spec.volumes {
+        let src = &vol.volume_source;
+        if src
+            .config_map
+            .as_ref()
+            .is_some_and(|cm| cm.local_object_reference.name == name)
+        {
+            return true;
+        }
+        if let Some(proj) = &src.projected {
+            if proj.sources.iter().flatten().any(|p| {
+                p.config_map
+                    .as_ref()
+                    .is_some_and(|cm| cm.local_object_reference.name == name)
+            }) {
+                return true;
+            }
+        }
+    }
+    let containers = pod
+        .spec
+        .init_containers
+        .iter()
+        .chain(pod.spec.containers.iter().flatten());
+    for c in containers {
+        if c.env.iter().any(|e| {
+            e.value_from
+                .as_ref()
+                .and_then(|vf| vf.config_map_key_ref.as_ref())
+                .is_some_and(|r| r.local_object_reference.name == name)
+        }) {
+            return true;
+        }
+        if c.env_from.iter().any(|ef| {
+            ef.config_map_ref
+                .as_ref()
+                .is_some_and(|r| r.local_object_reference.name == name)
+        }) {
+            return true;
+        }
+    }
+    for ec in &pod.spec.ephemeral_containers {
+        let common = &ec.ephemeral_container_common;
+        if common.env.iter().any(|e| {
+            e.value_from
+                .as_ref()
+                .and_then(|vf| vf.config_map_key_ref.as_ref())
+                .is_some_and(|r| r.local_object_reference.name == name)
+        }) {
+            return true;
+        }
+        if common.env_from.iter().any(|ef| {
+            ef.config_map_ref
+                .as_ref()
+                .is_some_and(|r| r.local_object_reference.name == name)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pod_references_pvc(pod: &Pod, claim_name: &str) -> bool {
+    pod.spec.volumes.iter().any(|v| {
+        v.volume_source
+            .persistent_volume_claim
+            .as_ref()
+            .is_some_and(|pvc| pvc.claim_name == claim_name)
+    })
+}
+
+fn list_all_sync<T>(store: &RaftStore, prefix: &[u8]) -> Vec<T>
+where
+    T: rk_api_meta::schema::Message + Default,
+{
+    let mut out = Vec::new();
+    let mut start_after: Option<Vec<u8>> = None;
+    let opts = rk_wire::DecodeOptions::default();
+    loop {
+        let Some(Ok(page)) =
+            poll_ready_sync(store.list_page(prefix, start_after.as_deref(), 256, None))
+        else {
+            return out;
+        };
+        for entry in &page.entries {
+            if let Ok(obj) = rk_wire::decode_protobuf::<T>(&entry.value, &opts) {
+                out.push(obj);
+            }
+        }
+        let Some(next) = page.continue_after else {
+            break;
+        };
+        start_after = Some(next.to_vec());
+    }
+    out
+}
+
+impl NodeScopedAuthorizer {
+    fn check(&self, attrs: &Attributes<'_>) -> bool {
+        let Some(node_name) = attrs.request.user.name.strip_prefix(NODE_USER_PREFIX) else {
+            return false;
+        };
+        if node_name.is_empty() || attrs.request.verb != "get" {
+            return false;
+        }
+        let Target::Resource(res) = attrs.request.target else {
+            return false;
+        };
+        if !res.group.is_empty() || !res.subresource.is_empty() || res.name.is_empty() {
+            return false;
+        }
+        match res.resource {
+            "secrets" | "configmaps" | "persistentvolumeclaims" => {
+                if attrs.request.namespace.is_empty() {
+                    return false;
+                }
+                let prefix = format!("{PREFIX_PODS}{}/", attrs.request.namespace);
+                let pods: Vec<Pod> = list_all_sync(&self.store, prefix.as_bytes());
+                pods.iter().any(|pod| {
+                    pod.spec.node_name == node_name
+                        && match res.resource {
+                            "secrets" => pod_references_secret(pod, res.name),
+                            "configmaps" => pod_references_configmap(pod, res.name),
+                            "persistentvolumeclaims" => pod_references_pvc(pod, res.name),
+                            _ => false,
+                        }
+                })
+            }
+            "persistentvolumes" => {
+                let pods: Vec<Pod> = list_all_sync(&self.store, PREFIX_PODS.as_bytes());
+                let mut claims: BTreeSet<(String, String)> = BTreeSet::new();
+                for pod in &pods {
+                    if pod.spec.node_name != node_name {
+                        continue;
+                    }
+                    for v in &pod.spec.volumes {
+                        if let Some(pvc) = &v.volume_source.persistent_volume_claim {
+                            claims.insert((pod.metadata.namespace.clone(), pvc.claim_name.clone()));
+                        }
+                    }
+                }
+                let opts = rk_wire::DecodeOptions::default();
+                for (ns, claim) in claims {
+                    let key = format!("{PREFIX_PVCS}{ns}/{claim}");
+                    if let Some(Ok((Some(entry), _))) =
+                        poll_ready_sync(self.store.get(key.as_bytes(), None))
+                    {
+                        if let Ok(pvc) =
+                            rk_wire::decode_protobuf::<PersistentVolumeClaim>(&entry.value, &opts)
+                        {
+                            if pvc.spec.volume_name == res.name {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+impl RbacTraitAuthorizer for NodeScopedAuthorizer {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if self.check(attrs) {
+            RbacDecision::Allow
+        } else {
+            RbacDecision::NoOpinion
+        }
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        if self.check(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Allow,
+                reason: "allowed by node resource graph authorizer".to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult::bare(RbacDecision::NoOpinion)
+        }
+    }
+}
+
+async fn list_prefix_at<T>(
+    store: &RaftStore,
+    prefix: &[u8],
+    at: Revision,
+) -> Result<Vec<T>, StoreError>
+where
+    T: rk_api_meta::schema::Message + Default,
+{
+    let mut out = Vec::new();
+    let mut start_after: Option<Vec<u8>> = None;
+    let opts = rk_wire::DecodeOptions::default();
+    loop {
+        let page = store
+            .list_page(prefix, start_after.as_deref(), 256, Some(at))
+            .await?;
+        for entry in &page.entries {
+            if let Ok(obj) = rk_wire::decode_protobuf::<T>(&entry.value, &opts) {
+                out.push(obj);
+            }
+        }
+        let Some(next) = page.continue_after else {
+            break;
+        };
+        start_after = Some(next.to_vec());
+    }
+    Ok(out)
+}
+
+/// Loads all four RBAC collections directly from `RaftStore` at **one single
+/// consistent MVCC revision** starting from an **empty** [`RbacObjectCache`].
+///
+/// Returns `(cache, already_bootstrapped)` where `already_bootstrapped` is
+/// `true` if the cluster has already persisted `Namespace/kube-system` or any
+/// RBAC object (so restart preserves admin RBAC deletions/restrictions instead
+/// of resurrecting deleted bootstrap bindings).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn load_rbac_from_store_consistent(
+    store: &RaftStore,
+) -> Result<(RbacObjectCache, bool), ServerError> {
+    let mut last_err: Option<StoreError> = None;
+    for _ in 0..SNAPSHOT_MAX_RETRIES {
+        let rev = store
+            .read_index()
+            .await
+            .map_err(|e| err_storage(format!("RBAC initial read_index: {e}")))?;
+        let pass = async {
+            let (kube_sys, _) = store.get(KEY_KUBE_SYSTEM_NS, Some(rev)).await?;
+            let crs = list_prefix_at::<ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
+            let crbs = list_prefix_at::<ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
+                .await?;
+            let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
+            let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
+            Ok::<_, StoreError>((kube_sys.is_some(), crs, crbs, roles, rbs))
+        }
+        .await;
+
+        match pass {
+            Ok((has_kube_sys, crs, crbs, roles, rbs)) => {
+                let has_any_rbac =
+                    !crs.is_empty() || !crbs.is_empty() || !roles.is_empty() || !rbs.is_empty();
+                let mut cache = RbacObjectCache::new();
+                for cr in crs {
+                    cache.upsert_cluster_role(cr);
+                }
+                for crb in crbs {
+                    cache.upsert_cluster_role_binding(crb);
+                }
+                for r in roles {
+                    cache.upsert_role(r);
+                }
+                for rb in rbs {
+                    cache.upsert_role_binding(rb);
+                }
+                return Ok((cache, has_kube_sys || has_any_rbac));
+            }
+            Err(e @ StoreError::Compacted { .. }) => {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                return Err(err_storage(format!(
+                    "load persisted RBAC at rev {rev}: {e}"
+                )));
+            }
+        }
+    }
+    Err(err_storage(format!(
+        "load persisted RBAC: compaction retries exhausted: {:?}",
+        last_err
+    )))
+}
+
+/// Builds the [`SnapshotStore`] (starting **empty**, never pre-seeded with
+/// compiled bootstrap defaults!), the startup-only `bootstrap_active` gate,
+/// and the [`AuthorizerChain`] (`system:masters` -> startup-only bootstrap ->
+/// node-scoped resource graph -> live RBAC; default-deny for everything else).
 ///
 /// # Errors
 /// [`ServerError`] if authorizer chain construction fails.
 pub fn build_authorizer(
-    node_name: &str,
-) -> Result<(Arc<SnapshotStore>, ChainAuthorizerAdapter), ServerError> {
-    let initial = initial_rbac_cache(node_name).compile();
-    let store = Arc::new(SnapshotStore::new(initial));
-    let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&store)));
-    let chain = AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)])
-        .map_err(|e| err_auth(format!("build AuthorizerChain: {e}")))?;
-    Ok((store, ChainAuthorizerAdapter { chain }))
+    store: RaftStore,
+) -> Result<(Arc<SnapshotStore>, Arc<AtomicBool>, ChainAuthorizerAdapter), ServerError> {
+    let empty_snapshot = RbacObjectCache::new().compile();
+    let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
+    let bootstrap_active = Arc::new(AtomicBool::new(true));
+
+    let bootstrap_authz = Arc::new(BootstrapPhaseAuthorizer {
+        active: Arc::clone(&bootstrap_active),
+    });
+    let node_authz = Arc::new(NodeScopedAuthorizer { store });
+    let rbac_authz = Arc::new(RbacAuthorizer::new(Arc::clone(&snapshot_store)));
+
+    let chain = AuthorizerChain::with_privileged_group(vec![
+        ("bootstrap".to_owned(), bootstrap_authz),
+        ("node".to_owned(), node_authz),
+        ("rbac".to_owned(), rbac_authz),
+    ])
+    .map_err(|e| err_auth(format!("build AuthorizerChain: {e}")))?;
+
+    Ok((
+        snapshot_store,
+        bootstrap_active,
+        ChainAuthorizerAdapter { chain },
+    ))
 }
 
 /// Bridges [`rk_authz::AuthorizerChain`] to [`rk_apiserver::Authorizer`].

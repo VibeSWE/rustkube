@@ -20,17 +20,28 @@ use http::Request;
 use http_body_util::{BodyExt as _, Empty};
 use hyper_util::rt::TokioIo;
 use rk_api_coordination::Lease;
-use rk_api_core::{ConfigMap, Container, Namespace, Node, Pod, PodSpec, Service, ServiceAccount};
+use rk_api_core::{
+    ConfigMap, Container, EnvFromSource, LocalObjectReference, Namespace, Node, Pod, PodSpec,
+    Secret, SecretEnvSource, Service, ServiceAccount,
+};
 use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding};
 use rk_client_api::{
-    ClientError, ContentFormat, CreateOptions, EncodedBody, GetOptions, GroupVersionKind,
-    GroupVersionResource, Identity, ListOptions, NamespaceScope, RequestContext, ResourceObject,
-    RkClient,
+    ClientError, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
+    GroupVersionKind, GroupVersionResource, Identity, ListOptions, NamespaceScope, ObjectRef,
+    RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions,
 };
 use rk_client_remote::RemoteClient;
+use rk_informer::ShutdownController;
 use rk_kubelet::api::{NodeObj, PodObj, Typed};
-use rustkube_server_single::{AuditDecision, ServerConfig, SingleNodeServer, StorageMode};
+use rustkube_server_single::authz::{
+    bootstrap_identity, node_controller_identity, rbac_syncer_identity,
+    serviceaccount_controller_identity,
+};
+use rustkube_server_single::{
+    AuditCompletion, AuditDecision, AuditSink, ClusterPki, DEFAULT_RUNTIME_SOCKET, ErrorKind,
+    RuntimeMode, ServerConfig, SingleNodeServer, StorageMode, build_rt_volume_manager,
+};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
@@ -98,6 +109,7 @@ test_obj!(
 );
 test_obj!(SvcObj, Service, "", "v1", "services", "Service", true);
 test_obj!(CmObj, ConfigMap, "", "v1", "configmaps", "ConfigMap", true);
+test_obj!(SecretObj, Secret, "", "v1", "secrets", "Secret", true);
 test_obj!(
     LeaseObj,
     Lease,
@@ -217,62 +229,90 @@ async fn wait_for_pod_running(
     }
 }
 
+async fn raw_https_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, String), String> {
+    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in ca_ders {
+        roots
+            .add(CertificateDer::from(der))
+            .map_err(|e| e.to_string())?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots);
+    let mut tls_cfg = match client_cert_pem {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(CertificateDer::from)
+                    .collect();
+            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY")
+                .map_err(|e| e.to_string())?;
+            builder
+                .with_client_auth_cert(
+                    certs,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+                )
+                .map_err(|e| e.to_string())?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let server_name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let mut req_b = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", addr.port()));
+    for (k, v) in extra_headers {
+        req_b = req_b.header(*k, *v);
+    }
+    let req = req_b
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| e.to_string())?;
+    let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .to_bytes();
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
 async fn raw_https_get(
     addr: SocketAddr,
     path: &str,
     ca_pem: &str,
     client_cert_pem: Option<(&str, &str)>,
 ) -> (u16, String) {
-    let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    for der in ca_ders {
-        roots.add(CertificateDer::from(der)).unwrap();
-    }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots);
-    let mut tls_cfg = match client_cert_pem {
-        Some((cert_pem, key_pem)) => {
-            let certs: Vec<CertificateDer<'static>> =
-                rk_authn::decode_pem_all(cert_pem, "CERTIFICATE")
-                    .unwrap()
-                    .into_iter()
-                    .map(CertificateDer::from)
-                    .collect();
-            let key = rk_authn::decode_pem_single_secret(key_pem, "PRIVATE KEY").unwrap();
-            builder
-                .with_client_auth_cert(
-                    certs,
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
-                )
-                .unwrap()
-        }
-        None => builder.with_no_client_auth(),
-    };
-    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let server_name = ServerName::try_from("localhost").unwrap();
-    let tls = connector.connect(server_name, tcp).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+    raw_https_request(addr, "GET", path, ca_pem, client_cert_pem, &[])
         .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ignored = conn.await;
-    });
-    let req = Request::builder()
-        .method("GET")
-        .uri(path)
-        .header("host", format!("127.0.0.1:{}", addr.port()))
-        .body(Empty::<Bytes>::new())
-        .unwrap();
-    let resp = sender.send_request(req).await.unwrap();
-    let status = resp.status().as_u16();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8_lossy(&body).into_owned())
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -594,11 +634,12 @@ async fn loopback_authz_admission_and_audit_enforcement() {
 
     let audit = handle.audit().snapshot();
     assert!(
-        audit.iter().any(|r| r.username == "system:apiserver"
+        audit.iter().any(|r| r.username == "system:rk-bootstrap"
             && r.verb == "create"
             && r.resource == "namespaces"
-            && r.decision == AuditDecision::Allow),
-        "bootstrap writes must be audited under system:apiserver"
+            && r.decision == AuditDecision::Allow
+            && r.status_code == 201),
+        "bootstrap writes must be audited under least-privilege system:rk-bootstrap"
     );
     assert!(
         audit.iter().any(|r| r.username == "system:node:audit-node"
@@ -980,5 +1021,1464 @@ async fn live_rbac_sync_updates_authorizer() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    handle.shutdown().await.unwrap();
+}
+
+// ===========================================================================
+// Astra 6.2 R1 Regression Tests (7 P1 + 9 P2 = 16 dedicated tests)
+// ===========================================================================
+
+/// [P1-1] Default runtime socket matches `rustkube-kubelet-rt` (`/run/rustkube/rt.sock`),
+/// `/readyz` returns `503` throughout startup until Node is Ready=True, and readiness
+/// timeout (e.g. unavailable `rustkube-rt` socket) returns `Err(...)` with clean cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_1_readiness_503_timeout_error_and_default_runtime_socket() {
+    assert_eq!(DEFAULT_RUNTIME_SOCKET, "/run/rustkube/rt.sock");
+    assert_eq!(
+        rustkube_kubelet_rt::RtRuntimeConfig::default().socket,
+        std::path::PathBuf::from(DEFAULT_RUNTIME_SOCKET)
+    );
+
+    let dir = TempDir::new().unwrap();
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let bind_addr: SocketAddr = format!("127.0.0.1:{free_port}").parse().unwrap();
+
+    // Pre-bootstrap PKI so our probe task has the CA + admin cert to hit `/readyz` mid-startup.
+    let mut pre_cfg = ServerConfig::for_tests(dir.path());
+    pre_cfg.bind_addr = bind_addr;
+    let pre_pki = ClusterPki::load_or_bootstrap(&pre_cfg).unwrap();
+    let ca_pem = pre_pki.ca_cert_pem().to_owned();
+    let admin_kc = pre_pki.admin_kubeconfig(&format!("https://127.0.0.1:{free_port}"));
+
+    let mut rt_cfg = ServerConfig::for_tests(dir.path());
+    rt_cfg.storage = StorageMode::Durable;
+    rt_cfg.bind_addr = bind_addr;
+    rt_cfg.metrics_bind_addr = None;
+    rt_cfg.runtime = RuntimeMode::Rt {
+        socket: dir.path().join("missing-rt.sock"),
+    };
+    rt_cfg.startup_timeout = Duration::from_millis(800);
+
+    let probe_ca = ca_pem.clone();
+    let probe_cert = admin_kc.client_cert_pem.clone();
+    let probe_key = admin_kc.client_key_pem.to_string();
+    let probe_task = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok((code, _body)) = raw_https_request(
+                bind_addr,
+                "GET",
+                "/readyz",
+                &probe_ca,
+                Some((&probe_cert, &probe_key)),
+                &[],
+            )
+            .await
+            {
+                return Some(code);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
+    });
+
+    let err = SingleNodeServer::start(rt_cfg)
+        .await
+        .expect_err("startup MUST fail with Err on unavailable runtime socket / readiness timeout");
+    assert_eq!(
+        err.kind(),
+        ErrorKind::Kubelet,
+        "expected Kubelet timeout error, got {err}"
+    );
+    assert!(
+        err.message().contains("timed out"),
+        "expected timeout message, got: {}",
+        err.message()
+    );
+
+    let saw_readyz_code = probe_task.await.unwrap();
+    assert_eq!(
+        saw_readyz_code,
+        Some(503),
+        "/readyz must return 503 while server startup has not reached Ready=True"
+    );
+
+    // Verify clean shutdown released the durable WAL lock by booting cleanly on the same data_dir.
+    let mut ok_cfg = ServerConfig::for_tests(dir.path());
+    ok_cfg.storage = StorageMode::Durable;
+    let handle = SingleNodeServer::start(ok_cfg).await.unwrap();
+    handle.shutdown().await.unwrap();
+}
+
+/// [P1-2] External HTTPS listeners do NOT serve traffic while only compiled bootstrap
+/// defaults are loaded: a persisted restriction on a built-in ClusterRole is enforced
+/// with `403` from the very first external HTTPS request after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_2_persisted_rbac_restriction_enforced_from_first_https_request() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+    let bound_addr = handle1.local_addr();
+    let ca_pem = handle1.pki().ca_cert_pem().to_owned();
+
+    let alice_cert = handle1
+        .pki()
+        .issue_client_cert("alice", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let alice_creds = (alice_cert.cert_pem.clone(), alice_cert.key_pem.to_string());
+
+    // Before restriction, built-in `system:discovery` grants `system:authenticated` GET `/apis`.
+    let (code_before, _) = raw_https_get(
+        bound_addr,
+        "/apis",
+        &ca_pem,
+        Some((&alice_creds.0, &alice_creds.1)),
+    )
+    .await;
+    assert_eq!(
+        code_before, 200,
+        "alice should initially be allowed GET /apis"
+    );
+
+    // Persist a restriction removing `/apis` from built-in `ClusterRole/system:discovery`.
+    let remote = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    let mut discovery_cr = remote
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:discovery",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    discovery_cr.0.rules = Some(Vec::new());
+    remote
+        .update_typed(&admin_ctx, &discovery_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (code, _) = raw_https_get(
+            bound_addr,
+            "/apis",
+            &ca_pem,
+            Some((&alice_creds.0, &alice_creds.1)),
+        )
+        .await;
+        if code == 403 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "restriction did not take effect");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    handle1.shutdown().await.unwrap();
+
+    // Restart on the exact same data_dir and bind_addr, racing external HTTPS requests
+    // as `alice` to guarantee the VERY FIRST accepted HTTPS request returns 403 (never 200!).
+    let mut cfg2 = ServerConfig::for_tests(dir.path());
+    cfg2.storage = StorageMode::Durable;
+    cfg2.bind_addr = bound_addr;
+
+    let probe_ca = ca_pem.clone();
+    let probe_cert = alice_creds.0.clone();
+    let probe_key = alice_creds.1.clone();
+    let racer = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok((code, _)) = raw_https_request(
+                bound_addr,
+                "GET",
+                "/apis",
+                &probe_ca,
+                Some((&probe_cert, &probe_key)),
+                &[],
+            )
+            .await
+            {
+                return code;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("never connected to restarted server");
+    });
+
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let first_code = racer.await.unwrap();
+    assert_eq!(
+        first_code, 403,
+        "persisted RBAC restriction MUST be enforced as 403 from the very first HTTPS request"
+    );
+    handle2.shutdown().await.unwrap();
+}
+
+/// [P1-3] Deleting a bootstrap ClusterRoleBinding persists across restart and never
+/// survives in the live authorizer (empty initial cache + single-revision consistent sync).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_3_deleted_bootstrap_binding_never_survives_restart_and_consistent_rbac_sync() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    let alice = handle1
+        .pki()
+        .issue_client_cert("alice", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let alice_creds = (alice.cert_pem.clone(), alice.key_pem.to_string());
+    let ca_pem = handle1.pki().ca_cert_pem().to_owned();
+
+    remote1
+        .delete_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:discovery",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (code, _) = raw_https_get(
+            handle1.local_addr(),
+            "/apis",
+            &ca_pem,
+            Some((&alice_creds.0, &alice_creds.1)),
+        )
+        .await;
+        if code == 403 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live RBAC sync did not drop deleted binding"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    handle1.shutdown().await.unwrap();
+
+    let mut cfg2 = ServerConfig::for_tests(dir.path());
+    cfg2.storage = StorageMode::Durable;
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let (code_after, _) = raw_https_get(
+        handle2.local_addr(),
+        "/apis",
+        &ca_pem,
+        Some((&alice_creds.0, &alice_creds.1)),
+    )
+    .await;
+    assert_eq!(
+        code_after, 403,
+        "deleted bootstrap binding must NOT survive restart into live authorizer"
+    );
+
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let get_err = remote2
+        .get_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:discovery",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        get_err.status_code(),
+        Some(404),
+        "deleted bootstrap binding must remain 404 after restart"
+    );
+
+    let fresh_store = rk_authz::SnapshotStore::new(rk_authz::RbacObjectCache::new().compile());
+    let cache = Box::pin(rustkube_server_single::bootstrap::refresh_rbac_snapshot(
+        &handle2.loopback(),
+        &fresh_store,
+    ))
+    .await
+    .unwrap();
+    let snap = cache.compile();
+    let groups = ["system:authenticated".to_owned()];
+    let user = rk_authz::UserInfo::new("alice", &groups);
+    let req = rk_authz::AuthzRequest {
+        user,
+        verb: "get",
+        namespace: "",
+        target: rk_authz::Target::NonResource { path: "/apis" },
+    };
+    assert_ne!(
+        snap.authorize(&req),
+        rk_authz::Decision::Allow,
+        "consistent single-RV snapshot must not grant deleted system:discovery binding"
+    );
+
+    handle2.shutdown().await.unwrap();
+}
+
+/// [P1-4] Least-privilege internal identities (no `system:masters` bypass) and
+/// node-scoped Secret authorization (allowing ONLY Secrets bound to Pods on `<node-name>`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_4_least_privilege_internal_identities_and_node_secret_scoping() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "scoped-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    let lb = handle.loopback();
+
+    for name in ["bound-secret", "unbound-secret"] {
+        let sec = SecretObj(Secret {
+            type_meta: Secret::type_meta(),
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                namespace: "default".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Secret::default()
+        });
+        remote
+            .create_typed(&admin_ctx, &sec, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+
+    let mut pod = sample_pod("default", "secret-consumer");
+    pod.0.spec.containers.as_mut().unwrap()[0].env_from = vec![EnvFromSource {
+        secret_ref: Some(Box::new(SecretEnvSource {
+            local_object_reference: LocalObjectReference {
+                name: "bound-secret".to_owned(),
+            },
+            optional: None,
+        })),
+        ..EnvFromSource::default()
+    }];
+    remote
+        .create_typed(&admin_ctx, &pod, &CreateOptions::default())
+        .await
+        .unwrap();
+    let _running = wait_for_pod_running(
+        &remote,
+        &admin_ctx,
+        "default",
+        "secret-consumer",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // 1. `system:kube-scheduler` cannot read Secrets -> 403.
+    let sched_ctx = RequestContext::new(Identity::kube_scheduler());
+    assert_eq!(
+        lb.get_typed::<SecretObj>(
+            &sched_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unbound-secret",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "system:kube-scheduler must be denied Secret reads"
+    );
+
+    // 2. `system:node:scoped-node` CAN get `bound-secret`, CANNOT get `unbound-secret`, CANNOT list Secrets.
+    let node_ctx = RequestContext::new(Identity::node("scoped-node").unwrap());
+    let got_bound = lb
+        .get_typed::<SecretObj>(
+            &node_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "bound-secret",
+            &GetOptions::default(),
+        )
+        .await;
+    assert!(
+        got_bound.is_ok(),
+        "system:node:scoped-node must be allowed to read a Secret referenced by a Pod bound to it: {got_bound:?}"
+    );
+    assert_eq!(
+        lb.get_typed::<SecretObj>(
+            &node_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unbound-secret",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "system:node:scoped-node must be denied reading an unbound Secret"
+    );
+    assert_eq!(
+        lb.list_typed::<SecretObj>(
+            &node_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "system:node:scoped-node must be denied listing Secrets"
+    );
+
+    // 3. `system:controller:node-controller` cannot read Secrets or create Pods -> 403.
+    let nc_ctx = RequestContext::new(node_controller_identity());
+    assert_eq!(
+        lb.get_typed::<SecretObj>(
+            &nc_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unbound-secret",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+    assert_eq!(
+        lb.create_typed(
+            &nc_ctx,
+            &sample_pod("default", "nc-denied"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+
+    // 4. `system:controller:serviceaccount-controller` cannot read Secrets, delete SAs, or create Pods -> 403.
+    let sa_ctx = RequestContext::new(serviceaccount_controller_identity());
+    assert_eq!(
+        lb.list_typed::<SecretObj>(&sa_ctx, NamespaceScope::Cluster, &ListOptions::default())
+            .await
+            .unwrap_err()
+            .status_code(),
+        Some(403)
+    );
+    assert_eq!(
+        lb.delete_typed::<SaObj>(
+            &sa_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "default",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+    assert_eq!(
+        lb.create_typed(
+            &sa_ctx,
+            &sample_pod("default", "sa-denied"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+
+    // 5. `system:rk-rbac-syncer` is read-only on RBAC: cannot mutate ClusterRoles or read Secrets/Pods -> 403.
+    let syncer_ctx = RequestContext::new(rbac_syncer_identity());
+    assert_eq!(
+        lb.delete_typed::<CrObj>(
+            &syncer_ctx,
+            NamespaceScope::Cluster,
+            "view",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+    assert_eq!(
+        lb.get_typed::<SecretObj>(
+            &syncer_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unbound-secret",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+    assert_eq!(
+        lb.list_typed::<PodObj>(
+            &syncer_ctx,
+            NamespaceScope::Cluster,
+            &ListOptions::default()
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+
+    // 6. `system:rk-bootstrap` post-startup cannot mutate RBAC or read Secrets -> 403.
+    let boot_ctx = RequestContext::new(bootstrap_identity());
+    assert_eq!(
+        lb.delete_typed::<CrObj>(
+            &boot_ctx,
+            NamespaceScope::Cluster,
+            "view",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+    assert_eq!(
+        lb.get_typed::<SecretObj>(
+            &boot_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unbound-secret",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [P1-5] Production `RuntimeMode::Rt` constructs `HostVolumeManager` with
+/// memory-backed (`tmpfs`) pod volumes enabled (`memory_backed = true`).
+#[test]
+fn p1_5_rt_mode_enables_memory_backed_tmpfs_volumes() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::new(dir.path());
+    assert!(matches!(cfg.runtime, RuntimeMode::Rt { .. }));
+    let mgr = build_rt_volume_manager(&cfg);
+    let dbg = format!("{mgr:?}");
+    assert!(
+        dbg.contains("memory_backed: true"),
+        "production Rt HostVolumeManager must enable memory_backed (tmpfs) volumes, got: {dbg}"
+    );
+}
+
+/// [P1-6] State directories are `0700` and RaftStore checkpoint files containing
+/// Secrets are created with mode `0600` (even under ambient `umask 022`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_6_private_0700_state_dirs_and_0600_checkpoint_files() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().join("state-root");
+    let mut cfg = ServerConfig::for_tests(&data_dir);
+    cfg.storage = StorageMode::Durable;
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+
+    let mut sdata = BTreeMap::new();
+    sdata.insert("token".to_owned(), Some(b"super-secret-value".to_vec()));
+    let secret = SecretObj(Secret {
+        type_meta: Secret::type_meta(),
+        metadata: ObjectMeta {
+            name: "ckpt-secret".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(sdata),
+        ..Secret::default()
+    });
+    remote
+        .create_typed(&ctx, &secret, &CreateOptions::default())
+        .await
+        .unwrap();
+    let ckpt_idx = handle.store().checkpoint().await.unwrap();
+    assert!(ckpt_idx > 0, "checkpoint must publish a non-zero index");
+
+    for d in [
+        data_dir.clone(),
+        data_dir.join("pki"),
+        data_dir.join("store"),
+        data_dir.join("store/wal"),
+        data_dir.join("store/checkpoints"),
+    ] {
+        let mode = std::fs::symlink_metadata(&d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "state dir {} must be mode 0700", d.display());
+    }
+
+    let mut found_ckpt = false;
+    for entry in std::fs::read_dir(data_dir.join("store/checkpoints")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".chk") {
+            let mode = std::fs::symlink_metadata(entry.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "checkpoint file {} must be mode 0600",
+                entry.path().display()
+            );
+            found_ckpt = true;
+        }
+    }
+    assert!(found_ckpt, "expected at least one .chk checkpoint file");
+
+    for entry in std::fs::read_dir(data_dir.join("store/wal")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().ends_with(".wal") {
+            let mode = std::fs::symlink_metadata(entry.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "WAL segment {} must have no group/world permissions (got {:04o})",
+                entry.path().display(),
+                mode
+            );
+        }
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [P1-7] Reused PKI private keys and `admin.kubeconfig` validate permissions
+/// (`0600`) and file type (regular file, never symlink), removing the unvalidated
+/// byte-equality fast path.
+#[test]
+fn p1_7_validates_perms_and_file_type_on_pki_keys_and_kubeconfig() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::for_tests(dir.path());
+    let pki = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+    let pki_dir = cfg.pki_dir();
+
+    // 1. Group/world-readable `0644` private key MUST be rejected fail-closed.
+    for key_name in ["ca.key", "apiserver.key", "admin.key", "sa.key"] {
+        let key_path = pki_dir.join(key_name);
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = ClusterPki::load_or_bootstrap(&cfg).expect_err("0644 private key must fail");
+        assert_eq!(err.kind(), ErrorKind::Pki, "{key_name}: {err}");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 2. Symlink private key MUST be rejected fail-closed.
+    let decoy = dir.path().join("decoy.key");
+    std::fs::write(&decoy, std::fs::read(pki_dir.join("sa.key")).unwrap()).unwrap();
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(pki_dir.join("sa.key")).unwrap();
+    std::os::unix::fs::symlink(&decoy, pki_dir.join("sa.key")).unwrap();
+    let err = ClusterPki::load_or_bootstrap(&cfg).expect_err("symlink private key must fail");
+    assert_eq!(err.kind(), ErrorKind::Pki);
+    std::fs::remove_file(pki_dir.join("sa.key")).unwrap();
+    std::fs::copy(&decoy, pki_dir.join("sa.key")).unwrap();
+    std::fs::set_permissions(
+        pki_dir.join("sa.key"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    // 3. `0644` `admin.kubeconfig` with IDENTICAL YAML bytes must NOT be skipped;
+    // it must be atomically secured back to `0600`.
+    let kc_path = cfg.kubeconfig_path();
+    let url = "https://127.0.0.1:6443";
+    pki.write_admin_kubeconfig(&kc_path, url).unwrap();
+    std::fs::set_permissions(&kc_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    pki.write_admin_kubeconfig(&kc_path, url).unwrap();
+    let mode = std::fs::symlink_metadata(&kc_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "0644 admin.kubeconfig with identical bytes must be atomically secured to 0600"
+    );
+
+    // 4. Symlink `admin.kubeconfig` MUST be rejected fail-closed.
+    let target = dir.path().join("other.kubeconfig");
+    std::fs::write(&target, std::fs::read(&kc_path).unwrap()).unwrap();
+    std::fs::remove_file(&kc_path).unwrap();
+    std::os::unix::fs::symlink(&target, &kc_path).unwrap();
+    let err = pki
+        .write_admin_kubeconfig(&kc_path, url)
+        .expect_err("symlink admin.kubeconfig must fail");
+    assert_eq!(err.kind(), ErrorKind::Pki);
+}
+
+/// [P2-1] Full leaf cert validation (CA signature, key-pair match, SANs, admin
+/// CN/O identity) on PKI reuse, plus IPv6 bracketing for `--advertise-host`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_1_leaf_cert_san_keypair_identity_and_ipv6_url_validation() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.advertise_host = Some("127.0.0.1".to_owned());
+    let _pki1 = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+    let cert_v1 = std::fs::read(cfg.pki_dir().join("apiserver.crt")).unwrap();
+
+    // 1. Changing `--advertise-host` forces serving leaf regeneration with the new DNS SAN.
+    cfg.advertise_host = Some("api.cluster.local".to_owned());
+    let pki2 = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+    let cert_v2 = std::fs::read(cfg.pki_dir().join("apiserver.crt")).unwrap();
+    assert_ne!(
+        cert_v1, cert_v2,
+        "apiserver.crt must regenerate when required SANs change"
+    );
+    let cert_ders =
+        rk_authn::decode_pem_all(&String::from_utf8(cert_v2).unwrap(), "CERTIFICATE").unwrap();
+    let parsed = rk_authn::parse_certificate(&cert_ders[0]).unwrap();
+    assert!(
+        parsed.dns_names.iter().any(|d| d == "api.cluster.local"),
+        "regenerated apiserver.crt must include updated advertise_host SAN"
+    );
+
+    // 2. Mismatched `apiserver.key` triggers atomic leaf regeneration.
+    let rogue = pki2
+        .issue_client_cert("rogue", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let key_path = cfg.pki_dir().join("apiserver.key");
+    std::fs::write(&key_path, rogue.key_pem.as_bytes()).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cert_before_mismatch = std::fs::read(cfg.pki_dir().join("apiserver.crt")).unwrap();
+    let _pki3 = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+    let cert_after_mismatch = std::fs::read(cfg.pki_dir().join("apiserver.crt")).unwrap();
+    assert_ne!(
+        cert_before_mismatch, cert_after_mismatch,
+        "mismatched apiserver cert/key pair must be regenerated"
+    );
+
+    // 3. Reused `admin.crt`+`admin.key` with wrong CN/O (`CN=rogue`) must be rejected
+    // and regenerated as `CN=kubernetes-admin, O=system:masters`.
+    let admin_cert_path = cfg.pki_dir().join("admin.crt");
+    let admin_key_path = cfg.pki_dir().join("admin.key");
+    std::fs::write(&admin_cert_path, rogue.cert_pem.as_bytes()).unwrap();
+    std::fs::write(&admin_key_path, rogue.key_pem.as_bytes()).unwrap();
+    std::fs::set_permissions(&admin_key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let pki4 = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+    let kc = pki4.admin_kubeconfig("https://127.0.0.1:6443");
+    let verified = kc.verify(&rk_authn::SystemClock).unwrap();
+    assert_eq!(verified.username, "kubernetes-admin");
+    assert!(verified.groups.iter().any(|g| g == "system:masters"));
+
+    // 4. Bare IPv6 `--advertise-host ::1` is bracketed in `server_url()` and `admin.kubeconfig`.
+    let dir6 = TempDir::new().unwrap();
+    let mut cfg6 = ServerConfig::for_tests(dir6.path());
+    cfg6.storage = StorageMode::Ephemeral;
+    cfg6.advertise_host = Some("::1".to_owned());
+    let handle6 = SingleNodeServer::start(cfg6).await.unwrap();
+    let expected_url = format!("https://[::1]:{}", handle6.local_addr().port());
+    assert_eq!(handle6.server_url(), expected_url);
+    let kc_yaml = std::fs::read_to_string(handle6.kubeconfig_path()).unwrap();
+    let parsed_kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    assert_eq!(parsed_kc.server_url, expected_url);
+    handle6.shutdown().await.unwrap();
+}
+
+/// [P2-2] Concurrent PKI initialization is serialized via `.init.lock`, and an
+/// interrupted first CA bootstrap (`ca.key` without `ca.crt`) recovers cleanly
+/// while missing `ca.key` with existing `ca.crt` fails closed.
+#[test]
+fn p2_2_serialized_pki_init_and_interrupted_ca_recovery() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ServerConfig::for_tests(dir.path());
+
+    let mut threads = Vec::new();
+    for _ in 0..6 {
+        let c = cfg.clone();
+        threads.push(std::thread::spawn(move || {
+            let pki = ClusterPki::load_or_bootstrap(&c).unwrap();
+            (pki.ca_cert_der().to_vec(), pki.admin_cert_pem().to_owned())
+        }));
+    }
+    let results: Vec<(Vec<u8>, String)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    for (ca, admin) in &results[1..] {
+        assert_eq!(ca, &results[0].0, "concurrent PKI init must produce one CA");
+        assert_eq!(
+            admin, &results[0].1,
+            "concurrent PKI init must produce one admin cert"
+        );
+    }
+
+    let dir2 = TempDir::new().unwrap();
+    let cfg2 = ServerConfig::for_tests(dir2.path());
+    let pki_dir2 = cfg2.pki_dir();
+    std::fs::create_dir_all(&pki_dir2).unwrap();
+    std::fs::set_permissions(&pki_dir2, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let orphan_key = pki_dir2.join("ca.key");
+    std::fs::write(&orphan_key, b"orphan-interrupted-key").unwrap();
+    std::fs::set_permissions(&orphan_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let recovered = ClusterPki::load_or_bootstrap(&cfg2).unwrap();
+    assert!(!recovered.ca_cert_der().is_empty());
+
+    std::fs::remove_file(pki_dir2.join("ca.key")).unwrap();
+    let err =
+        ClusterPki::load_or_bootstrap(&cfg2).expect_err("ca.crt without ca.key must fail closed");
+    assert_eq!(err.kind(), ErrorKind::Pki);
+}
+
+/// [P2-3] Durable top-down ancestor directory creation for nested `--data-dir`
+/// and external `--kubeconfig` paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_3_durable_ancestor_dir_creation_for_data_and_kubeconfig() {
+    let dir = TempDir::new().unwrap();
+    let nested_data = dir.path().join("deep/a/b/data");
+    let nested_kc = dir.path().join("ext/x/y/admin.kubeconfig");
+
+    let mut cfg = ServerConfig::for_tests(&nested_data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.kubeconfig_out = Some(nested_kc.clone());
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    assert!(nested_kc.is_file());
+    for d in [
+        dir.path().join("deep"),
+        dir.path().join("deep/a"),
+        dir.path().join("deep/a/b"),
+        nested_data.clone(),
+        dir.path().join("ext"),
+        dir.path().join("ext/x"),
+        dir.path().join("ext/x/y"),
+    ] {
+        let mode = std::fs::symlink_metadata(&d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "ancestor dir {} must be 0700", d.display());
+    }
+    let kc_mode = std::fs::symlink_metadata(&nested_kc)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(kc_mode, 0o600);
+    handle.shutdown().await.unwrap();
+}
+
+/// [P2-4] Complete single-event request-outcome auditing (401, 405, 403, 413,
+/// admission-denied Loopback writes with separate authz decision vs outcome)
+/// and tracked audit-file write error reporting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_4_complete_request_outcome_auditing_metrics_and_write_error_tracking() {
+    let dir = TempDir::new().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.audit_log_path = Some(audit_path.clone());
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+
+    let alice = handle
+        .pki()
+        .issue_client_cert("alice", vec!["system:authenticated".to_owned()])
+        .unwrap();
+    let alice_creds = Some((alice.cert_pem.as_str(), alice.key_pem.as_str()));
+
+    let (code_401, _) = raw_https_get(handle.local_addr(), "/api/v1/nodes", &ca_pem, None).await;
+    assert_eq!(code_401, 401);
+
+    let (code_405, _) = raw_https_request(
+        handle.local_addr(),
+        "POST",
+        "/metrics",
+        &ca_pem,
+        admin_creds,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code_405, 405);
+
+    let (code_403, _) = raw_https_get(handle.local_addr(), "/metrics", &ca_pem, alice_creds).await;
+    assert_eq!(code_403, 403);
+
+    let (code_413, _) = raw_https_request(
+        handle.local_addr(),
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &ca_pem,
+        admin_creds,
+        &[("content-length", "10000000")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code_413, 413);
+
+    let lb = handle.loopback();
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+    let mut bad_sa_pod = sample_pod("default", "audit-admission-denied");
+    bad_sa_pod.0.spec.service_account_name = "missing-sa-for-audit".to_owned();
+    let adm_err = lb
+        .create_typed(&admin_ctx, &bad_sa_pod, &CreateOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(adm_err.status_code(), Some(403));
+
+    let records = handle.audit().snapshot();
+    assert!(
+        records.iter().any(|r| r.username == "system:anonymous"
+            && r.path == "/api/v1/nodes"
+            && r.decision == AuditDecision::NotEvaluated
+            && r.status_code == 401),
+        "anonymous 401 must be audited"
+    );
+    assert!(
+        records.iter().any(|r| r.path == "/metrics"
+            && r.decision == AuditDecision::NotEvaluated
+            && r.status_code == 405),
+        "/metrics 405 must be audited"
+    );
+    assert!(
+        records.iter().any(|r| r.username == "alice"
+            && r.path == "/metrics"
+            && r.decision == AuditDecision::Deny
+            && r.status_code == 403),
+        "unauthorized /metrics 403 must be audited"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.path == "/api/v1/namespaces/default/configmaps"
+                && r.decision == AuditDecision::NotEvaluated
+                && r.status_code == 413),
+        "oversized-body 413 must be audited"
+    );
+    assert!(
+        records.iter().any(|r| r.username == "system:apiserver"
+            && r.resource == "pods"
+            && r.verb == "create"
+            && r.decision == AuditDecision::Allow
+            && r.status_code == 403),
+        "admission-denied Loopback write must record authz Allow separately from outcome 403"
+    );
+
+    let ro_path = dir.path().join("readonly-audit.jsonl");
+    std::fs::write(&ro_path, b"").unwrap();
+    let ro_file = std::fs::File::open(&ro_path).unwrap();
+    let err_sink = AuditSink::with_file(16, ro_file);
+    assert_eq!(err_sink.write_errors(), 0);
+    err_sink.record_completion(AuditCompletion {
+        username: "test".to_owned(),
+        groups: Vec::new(),
+        verb: "get".to_owned(),
+        resource_request: false,
+        api_group: String::new(),
+        resource: String::new(),
+        subresource: String::new(),
+        namespace: String::new(),
+        name: String::new(),
+        path: "/healthz".to_owned(),
+        decision: AuditDecision::Allow,
+        status_code: 200,
+        duration: Duration::from_micros(42),
+        reason: String::new(),
+    });
+    assert_eq!(
+        err_sink.write_errors(),
+        1,
+        "audit file write errors must be counted and surfaced"
+    );
+    assert!(err_sink.last_write_error().is_some());
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [P2-5] `--service-cidr` must match `rk-apiserver`'s allocator range (`10.96.0.0/12`),
+/// and persisted `default/kubernetes` Service `clusterIP`, `port`, `targetPort`, and
+/// `protocol` are validated/reconciled on restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_5_service_cidr_validation_and_persisted_kubernetes_service_check() {
+    let dir = TempDir::new().unwrap();
+    let mut bad_cfg = ServerConfig::for_tests(dir.path());
+    bad_cfg.service_cidr = "10.100.0.0/16".parse().unwrap();
+    assert_eq!(
+        bad_cfg.validate().unwrap_err().kind(),
+        ErrorKind::Config,
+        "unsupported sub-CIDR must be rejected at config validation"
+    );
+
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+
+    let mut svc = remote1
+        .get_typed::<SvcObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    svc.0.spec.ports[0].port = 8443;
+    svc.0.spec.ports[0].protocol = "UDP".to_owned();
+    remote1
+        .update_typed(&ctx, &svc, &UpdateOptions::default())
+        .await
+        .unwrap();
+    handle1.shutdown().await.unwrap();
+
+    let mut cfg2 = ServerConfig::for_tests(dir.path());
+    cfg2.storage = StorageMode::Durable;
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let svc2 = remote2
+        .get_typed::<SvcObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svc2.0.spec.cluster_ip, "10.96.0.1");
+    assert_eq!(svc2.0.spec.ports[0].port, 443);
+    assert_eq!(svc2.0.spec.ports[0].protocol, "TCP");
+    assert_eq!(
+        svc2.0.spec.ports[0].target_port,
+        rk_api_meta::IntOrString::from_int(i32::from(handle2.local_addr().port()))
+    );
+
+    remote2
+        .delete_typed::<SvcObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut wrong_svc = svc2;
+    wrong_svc.0.metadata.resource_version.clear();
+    wrong_svc.0.metadata.uid.clear();
+    wrong_svc.0.spec.cluster_ip = "10.96.0.99".to_owned();
+    wrong_svc.0.spec.cluster_ips = vec!["10.96.0.99".to_owned()];
+    remote2
+        .create_typed(&ctx, &wrong_svc, &CreateOptions::default())
+        .await
+        .unwrap();
+    handle2.shutdown().await.unwrap();
+
+    let mut cfg3 = ServerConfig::for_tests(dir.path());
+    cfg3.storage = StorageMode::Durable;
+    let err = SingleNodeServer::start(cfg3)
+        .await
+        .expect_err("persisted default/kubernetes Service with wrong ClusterIP must fail closed");
+    assert_eq!(err.kind(), ErrorKind::Bootstrap);
+}
+
+/// [P2-6] Restarting with a different `--node-name` reconciles
+/// `ClusterRoleBinding/system:node` so stale previous node subjects are removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_6_reconciles_system_node_subject_on_node_name_change() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    cfg1.node_name = "node-alpha".to_owned();
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+    handle1.shutdown().await.unwrap();
+
+    let mut cfg2 = ServerConfig::for_tests(dir.path());
+    cfg2.storage = StorageMode::Durable;
+    cfg2.node_name = "node-beta".to_owned();
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    let crb = remote2
+        .get_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        crb.0
+            .subjects
+            .iter()
+            .any(|s| s.kind == "User" && s.name == "system:node:node-beta"),
+        "active node subject must be bound"
+    );
+    assert!(
+        !crb.0
+            .subjects
+            .iter()
+            .any(|s| s.kind == "User" && s.name == "system:node:node-alpha"),
+        "stale previous node subject must be removed on node-name change"
+    );
+
+    let stale_ctx = RequestContext::new(Identity::node("node-alpha").unwrap());
+    let err = handle2
+        .loopback()
+        .list_typed::<NodeObj>(&stale_ctx, NamespaceScope::Cluster, &ListOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), Some(403));
+
+    handle2.shutdown().await.unwrap();
+}
+
+/// [P2-7] Node controller reconciles `node.kubernetes.io/not-ready:NoSchedule`
+/// bidirectionally: adds when `Ready=False`/`Unknown` and removes when `Ready=True`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_7_bidirectional_not_ready_taint_reconciliation() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "taint-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+
+    let mut node = remote
+        .get_typed::<NodeObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "taint-node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(node_is_ready(&node.0));
+    assert!(
+        !rustkube_server_single::controllers::node_has_not_ready_taint(&node.0),
+        "Ready=True node must not carry not-ready taint"
+    );
+
+    for c in &mut node.0.status.conditions {
+        if c.type_ == "Ready" {
+            c.status = "False".to_owned();
+        }
+    }
+    let body = node.encode(ContentFormat::Protobuf).unwrap();
+    let node_ref = ObjectRef::new(NodeObj::gvr(), NamespaceScope::Cluster, "taint-node");
+    remote
+        .update_subresource(
+            &ctx,
+            &node_ref,
+            &Subresource::Status,
+            body,
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur = remote
+            .get_typed::<NodeObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                "taint-node",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        if rustkube_server_single::controllers::node_has_not_ready_taint(&cur.0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node controller did not add not-ready:NoSchedule taint when Ready=False"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let mut node_again = remote
+        .get_typed::<NodeObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "taint-node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    for c in &mut node_again.0.status.conditions {
+        if c.type_ == "Ready" {
+            c.status = "True".to_owned();
+        }
+    }
+    let body2 = node_again.encode(ContentFormat::Protobuf).unwrap();
+    remote
+        .update_subresource(
+            &ctx,
+            &node_ref,
+            &Subresource::Status,
+            body2,
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur = remote
+            .get_typed::<NodeObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                "taint-node",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        if !rustkube_server_single::controllers::node_has_not_ready_taint(&cur.0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node controller did not remove not-ready:NoSchedule taint when Ready=True"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [P2-8] Default ServiceAccount controller watches ServiceAccounts (recreating
+/// deleted `default` SA in an active namespace) AND retries failed creates with
+/// bounded exponential backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_8_default_sa_controller_recreates_deleted_sa_and_retries_backoff() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+
+    let ns1 = NsObj(Namespace {
+        type_meta: Namespace::type_meta(),
+        metadata: ObjectMeta {
+            name: "sa-watch-ns".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Namespace::default()
+    });
+    remote
+        .create_typed(&ctx, &ns1, &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let orig_uid = loop {
+        if let Ok(sa) = remote
+            .get_typed::<SaObj>(
+                &ctx,
+                NamespaceScope::Namespaced("sa-watch-ns".to_owned()),
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+        {
+            break sa.0.metadata.uid;
+        }
+        assert!(Instant::now() < deadline, "initial default SA not created");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+
+    remote
+        .delete_typed::<SaObj>(
+            &ctx,
+            NamespaceScope::Namespaced("sa-watch-ns".to_owned()),
+            "default",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(sa) = remote
+            .get_typed::<SaObj>(
+                &ctx,
+                NamespaceScope::Namespaced("sa-watch-ns".to_owned()),
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+        {
+            if sa.0.metadata.uid != orig_uid {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "default SA controller did not recreate deleted default ServiceAccount"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let orig_cr = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "system:controller:serviceaccount-controller",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut restricted_cr = orig_cr.clone();
+    if let Some(rules) = &mut restricted_cr.0.rules {
+        for r in rules.iter_mut() {
+            if let Some(verbs) = &mut r.verbs {
+                verbs.retain(|v| v != "create");
+            }
+        }
+    }
+    remote
+        .update_typed(&ctx, &restricted_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    let sa_ctrl_ctx = RequestContext::new(serviceaccount_controller_identity());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let probe = SaObj(ServiceAccount {
+            type_meta: ServiceAccount::type_meta(),
+            metadata: ObjectMeta {
+                name: "probe-sa".to_owned(),
+                namespace: "default".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..ServiceAccount::default()
+        });
+        if handle
+            .loopback()
+            .create_typed(&sa_ctrl_ctx, &probe, &CreateOptions::default())
+            .await
+            .is_err_and(|e| e.status_code() == Some(403))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SA controller create revoke did not sync"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let ns2 = NsObj(Namespace {
+        type_meta: Namespace::type_meta(),
+        metadata: ObjectMeta {
+            name: "sa-retry-ns".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Namespace::default()
+    });
+    remote
+        .create_typed(&ctx, &ns2, &CreateOptions::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        remote
+            .get_typed::<SaObj>(
+                &ctx,
+                NamespaceScope::Namespaced("sa-retry-ns".to_owned()),
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+            .is_err(),
+        "default SA should not exist while create is denied"
+    );
+
+    let mut restored_cr = remote
+        .get_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "system:controller:serviceaccount-controller",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    restored_cr.0.rules = orig_cr.0.rules;
+    remote
+        .update_typed(&ctx, &restored_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if remote
+            .get_typed::<SaObj>(
+                &ctx,
+                NamespaceScope::Namespaced("sa-retry-ns".to_owned()),
+                "default",
+                &GetOptions::default(),
+            )
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "default SA controller backoff retry did not create sa-retry-ns/default after error cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [P2-9] Startup honors early shutdown/SIGTERM cancellation via `ShutdownSignal`,
+/// aborting startup waits promptly, draining partially started components, and
+/// closing `RaftStore` (releasing the WAL flock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_9_cancellable_startup_drains_and_releases_wal_lock() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Durable;
+    cfg.runtime = RuntimeMode::Rt {
+        socket: dir.path().join("missing-rt.sock"),
+    };
+    cfg.startup_timeout = Duration::from_secs(30);
+
+    let ctl = ShutdownController::new();
+    let cancel_ctl = ctl.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel_ctl.shutdown();
+    });
+
+    let started = Instant::now();
+    let err = SingleNodeServer::start_with_shutdown(cfg, ctl.signal())
+        .await
+        .expect_err("cancelled startup must return Err");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        err.kind(),
+        ErrorKind::Cancelled,
+        "expected Cancelled error, got {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "cancelled startup took {elapsed:?} (should abort promptly instead of waiting 30s)"
+    );
+
+    let mut ok_cfg = ServerConfig::for_tests(dir.path());
+    ok_cfg.storage = StorageMode::Durable;
+    let handle = SingleNodeServer::start(ok_cfg).await.unwrap();
     handle.shutdown().await.unwrap();
 }

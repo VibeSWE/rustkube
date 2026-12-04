@@ -460,12 +460,26 @@ impl CheckpointStore for DirCheckpointStore {
 
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
         let tmp = self.path(index, true);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let mut f = File::create(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
         }
-        fs::rename(&tmp, self.path(index, false))?;
+        let write_res = (|| -> io::Result<()> {
+            let mut f = opts.open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res {
+            drop(fs::remove_file(&tmp));
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, self.path(index, false)) {
+            drop(fs::remove_file(&tmp));
+            return Err(e);
+        }
         self.sync_dir()
     }
 

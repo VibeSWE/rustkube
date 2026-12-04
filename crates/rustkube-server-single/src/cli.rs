@@ -38,7 +38,7 @@ Options:
   --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
   --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
-  --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube-rt/rt.sock)
+  --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock)
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
   --audit-log <PATH>           Append JSON-lines audit log to PATH
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)

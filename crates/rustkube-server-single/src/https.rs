@@ -2,15 +2,17 @@
 //! (`--bind-addr`) and optional dedicated metrics listener (`--metrics-bind-addr`).
 //!
 //! Both listeners enforce the exact same [`Authenticator`] (X.509 mTLS, SA JWT,
-//! and bootstrap tokens; anonymous denied), impersonation checks, and
-//! [`Authorizer`] (RBAC and structured audit) including `/metrics`.
+//! and bootstrap tokens; anonymous denied), impersonation checks,
+//! [`Authorizer`] (RBAC + node-scoped graph), `/readyz` `503` readiness gating,
+//! RBAC-authoritative gating, and complete single-event request-outcome auditing.
 
 use core::convert::Infallible;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant as StdInstant};
 
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
@@ -28,6 +30,7 @@ use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, Credentials, Decision,
     ImpersonationRequest, RestReply, RestRequest, RestResponse, TlsConfig, WatchOut,
 };
+use rk_client_api::Identity;
 use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
 use rk_store_api::KvStore;
 use rk_wire::{EventType, Method, WireFormat};
@@ -37,6 +40,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::audit::{AuditCompletion, AuditDecision, AuditSink, scope_audit_capture};
 use crate::error::{ServerError, err_server};
 
 const WATCH_BUFFER: usize = 64;
@@ -80,6 +84,8 @@ struct Shared<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
     authz: Arc<dyn Authorizer>,
+    audit: Arc<AuditSink>,
+    rbac_authoritative: Arc<AtomicBool>,
     metrics_only: bool,
     stop: watch::Receiver<Option<Instant>>,
 }
@@ -116,18 +122,31 @@ impl Drop for HttpsHandle {
     }
 }
 
-/// Binds an HTTPS (HTTP/2 + HTTP/1.1 + mTLS) listener on `addr`.
-///
-/// When `metrics_only` is `false`, serves the full `ApiPipeline` REST API plus
-/// `/healthz`, `/livez`, `/readyz`, and `/metrics`.
-/// When `metrics_only` is `true`, serves `/metrics`, `/healthz`, `/livez`, and
-/// `/readyz` only.
-pub(crate) async fn bind_https<S>(
+/// Reserves a TCP listener on `addr` without starting to accept connections yet
+/// so startup can obtain the ephemeral port before RBAC is authoritative.
+pub(crate) async fn bind_tcp_listener(
     addr: SocketAddr,
+) -> Result<(TcpListener, SocketAddr), ServerError> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| err_server(format!("bind {addr}: {e}")))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| err_server(format!("local_addr {addr}: {e}")))?;
+    Ok((listener, local_addr))
+}
+
+/// Starts serving HTTPS (HTTP/2 + HTTP/1.1 + mTLS) on an already-bound `listener`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_https<S>(
+    listener: TcpListener,
+    local_addr: SocketAddr,
     tls: TlsConfig,
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
     authz: Arc<dyn Authorizer>,
+    audit: Arc<AuditSink>,
+    rbac_authoritative: Arc<AtomicBool>,
     metrics_only: bool,
 ) -> Result<HttpsHandle, ServerError>
 where
@@ -137,18 +156,14 @@ where
     let rustls_cfg = tls
         .into_rustls()
         .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| err_server(format!("bind {addr}: {e}")))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| err_server(format!("local_addr {addr}: {e}")))?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(None);
     let shared = Arc::new(Shared {
         pipeline,
         authn,
         authz,
+        audit,
+        rbac_authoritative,
         metrics_only,
         stop: stop_rx,
     });
@@ -344,21 +359,45 @@ fn is_health_path(path: &str) -> bool {
         || path.starts_with("/readyz/")
 }
 
+fn is_readyz_path(path: &str) -> bool {
+    path == "/readyz" || path.starts_with("/readyz/")
+}
+
+fn method_verb(method: Method) -> &'static str {
+    match method {
+        Method::Get | Method::Head | Method::Options => "get",
+        Method::Post => "create",
+        Method::Put => "update",
+        Method::Patch => "patch",
+        Method::Delete => "delete",
+        Method::Other => "other",
+    }
+}
+
+struct HandleOutcome {
+    response: Response<ResBody>,
+    identity: Option<Identity>,
+    status_code: u16,
+    reason: String,
+}
+
 fn handle_metrics(
     authz: &dyn Authorizer,
-    identity: &rk_client_api::Identity,
+    identity: &Identity,
     method: Method,
     accept: &str,
-) -> Response<ResBody> {
+) -> (Response<ResBody>, u16, String) {
     if method != Method::Get {
-        return full(error_response(
+        let msg = "only GET is allowed on /metrics".to_owned();
+        let resp = full(error_response(
             accept,
             &ApiError::from_status(rk_api_meta::Status::failure(
                 405,
                 "MethodNotAllowed",
-                "only GET is allowed on /metrics",
+                msg.clone(),
             )),
         ));
+        return (resp, 405, msg);
     }
     let attrs = AuthzAttributes {
         identity,
@@ -383,10 +422,11 @@ fn handle_metrics(
                 identity.username
             )
         };
-        return full(error_response(
+        let resp = full(error_response(
             accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg)),
+            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
         ));
+        return (resp, 403, msg);
     }
     let format = if accept.contains("application/openmetrics-text") {
         Format::OpenMetrics100
@@ -401,31 +441,96 @@ fn handle_metrics(
     } else {
         PROMETHEUS_CONTENT_TYPE
     };
-    full(RestResponse {
+    let resp = full(RestResponse {
         code: 200,
         content_type: ct,
         body: body.as_bytes().to_vec(),
         ..RestResponse::default()
-    })
+    });
+    (resp, 200, String::new())
 }
 
-async fn handle<S>(
-    shared: Arc<Shared<S>>,
-    certs: Arc<[Vec<u8>]>,
+fn handle_readyz_not_ready(
+    authz: &dyn Authorizer,
+    identity: &Identity,
+    method: Method,
+    path: &str,
+    accept: &str,
+) -> (Response<ResBody>, u16, String) {
+    let attrs = AuthzAttributes {
+        identity,
+        verb: method_verb(method),
+        resource_request: false,
+        api_group: "",
+        resource: "",
+        subresource: "",
+        namespace: "",
+        name: "",
+        path,
+    };
+    if let Decision::Deny(reason) = authz.authorize(&attrs) {
+        let msg = if reason.is_empty() {
+            format!(
+                "forbidden: User {:?} cannot {} path {:?}",
+                identity.username, attrs.verb, path
+            )
+        } else {
+            format!(
+                "forbidden: User {:?} cannot {} path {:?}: {reason}",
+                identity.username, attrs.verb, path
+            )
+        };
+        let resp = full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
+        ));
+        return (resp, 403, msg);
+    }
+    let body = "[-]startup failed: server not ready\nreadyz check failed\n";
+    let resp = full(RestResponse {
+        code: 503,
+        content_type: "text/plain; charset=utf-8",
+        body: body.as_bytes().to_vec(),
+        ..RestResponse::default()
+    });
+    (resp, 503, "server not ready".to_owned())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_inner<S>(
+    shared: &Arc<Shared<S>>,
+    certs: &Arc<[Vec<u8>]>,
     req: Request<Incoming>,
-) -> Response<ResBody>
+    method: Method,
+    target: &str,
+    path: &str,
+) -> HandleOutcome
 where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let method = Method::parse(req.method().as_str());
-    let target = req
-        .uri()
-        .path_and_query()
-        .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
-    let path = req.uri().path().to_owned();
     let accept = header(&req, http::header::ACCEPT).to_owned();
     let content_type = header(&req, CONTENT_TYPE).to_owned();
+
+    // Defense-in-depth: never serve external HTTPS traffic until persisted RBAC is authoritative.
+    if !shared.rbac_authoritative.load(Ordering::Acquire) {
+        let msg = "server RBAC policy not yet loaded".to_owned();
+        let resp = full(error_response(
+            &accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(
+                503,
+                "ServiceUnavailable",
+                msg.clone(),
+            )),
+        ));
+        return HandleOutcome {
+            response: resp,
+            identity: None,
+            status_code: 503,
+            reason: msg,
+        };
+    }
+
     let authorization = req
         .headers()
         .get(http::header::AUTHORIZATION)
@@ -439,10 +544,15 @@ where
             continue;
         }
         let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            return full(error_response(
-                &accept,
-                &ApiError::bad_request(format!("invalid {name} header value")),
-            ));
+            let err = ApiError::bad_request(format!("invalid {name} header value"));
+            let code = err.code();
+            let reason = err.status().message.clone();
+            return HandleOutcome {
+                response: full(error_response(&accept, &err)),
+                identity: None,
+                status_code: code,
+                reason,
+            };
         };
         imp.add_header(name, v);
     }
@@ -454,25 +564,77 @@ where
         Ok(i) if imp.is_empty() => i,
         Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
             Ok(i) => i,
-            Err(e) => return full(error_response(&accept, &e)),
+            Err(e) => {
+                let code = e.code();
+                let reason = e.status().message.clone();
+                return HandleOutcome {
+                    response: full(error_response(&accept, &e)),
+                    identity: Some(caller),
+                    status_code: code,
+                    reason,
+                };
+            }
         },
-        Err(e) => return full(error_response(&accept, &e)),
+        Err(e) => {
+            let code = e.code();
+            let reason = e.status().message.clone();
+            return HandleOutcome {
+                response: full(error_response(&accept, &e)),
+                identity: None,
+                status_code: code,
+                reason,
+            };
+        }
     };
 
     if path == "/metrics" {
-        return handle_metrics(&*shared.authz, &identity, method, &accept);
+        let (response, status_code, reason) =
+            handle_metrics(&*shared.authz, &identity, method, &accept);
+        return HandleOutcome {
+            response,
+            identity: Some(identity),
+            status_code,
+            reason,
+        };
     }
-    if shared.metrics_only && !is_health_path(&path) {
-        return full(error_response(&accept, &ApiError::route_not_found()));
+    if shared.metrics_only && !is_health_path(path) {
+        let err = ApiError::route_not_found();
+        let code = err.code();
+        let reason = err.status().message.clone();
+        return HandleOutcome {
+            response: full(error_response(&accept, &err)),
+            identity: Some(identity),
+            status_code: code,
+            reason,
+        };
+    }
+    if is_readyz_path(path) && !shared.pipeline.is_ready() {
+        let (response, status_code, reason) =
+            handle_readyz_not_ready(&*shared.authz, &identity, method, path, &accept);
+        return HandleOutcome {
+            response,
+            identity: Some(identity),
+            status_code,
+            reason,
+        };
     }
 
     let body = match read_body(req).await {
         Ok(b) => b,
-        Err(e) => return full(error_response(&accept, &e)),
+        Err(e) => {
+            let code = e.code();
+            let reason = e.status().message.clone();
+            return HandleOutcome {
+                response: full(error_response(&accept, &e)),
+                identity: Some(identity),
+                status_code: code,
+                reason,
+            };
+        }
     };
     let rest = RestRequest {
         method,
-        target: &target,
+        target,
         accept: &accept,
         content_type: &content_type,
         body: &body,
@@ -480,13 +642,130 @@ where
         raw_items: false,
     };
     match shared.pipeline.handle(&rest).await {
-        RestReply::Response(r) => full(r),
-        RestReply::List(_) => full(error_response(
-            &accept,
-            &ApiError::internal("unexpected raw list"),
-        )),
-        RestReply::Watch(w) => stream_watch(w, &shared),
+        RestReply::Response(r) => {
+            let code = r.code;
+            let reason = if code >= 400 && r.is_status {
+                extract_status_message(&r)
+            } else {
+                String::new()
+            };
+            HandleOutcome {
+                response: full(r),
+                identity: Some(identity),
+                status_code: code,
+                reason,
+            }
+        }
+        RestReply::List(_) => {
+            let err = ApiError::internal("unexpected raw list");
+            let code = err.code();
+            let reason = err.status().message.clone();
+            HandleOutcome {
+                response: full(error_response(&accept, &err)),
+                identity: Some(identity),
+                status_code: code,
+                reason,
+            }
+        }
+        RestReply::Watch(w) => HandleOutcome {
+            response: stream_watch(w, shared),
+            identity: Some(identity),
+            status_code: 200,
+            reason: String::new(),
+        },
     }
+}
+
+fn extract_status_message(r: &RestResponse) -> String {
+    let wf = if r.content_type.starts_with("application/json") {
+        WireFormat::Json
+    } else {
+        WireFormat::Protobuf
+    };
+    let mut warnings = Vec::new();
+    rk_wire::decode::<rk_api_meta::Status>(
+        &r.body,
+        wf,
+        &rk_wire::DecodeOptions::default(),
+        &mut warnings,
+    )
+    .map(|s| s.message)
+    .unwrap_or_default()
+}
+
+async fn handle<S>(
+    shared: Arc<Shared<S>>,
+    certs: Arc<[Vec<u8>]>,
+    req: Request<Incoming>,
+) -> Response<ResBody>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let started = StdInstant::now();
+    let method = Method::parse(req.method().as_str());
+    let target = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
+    let path = req.uri().path().to_owned();
+
+    let (outcome, captured) =
+        scope_audit_capture(handle_inner(&shared, &certs, req, method, &target, &path)).await;
+    let duration = started.elapsed();
+
+    let completion = match captured {
+        Some(c) => {
+            let reason = if !c.reason.is_empty() {
+                c.reason
+            } else {
+                outcome.reason
+            };
+            AuditCompletion {
+                username: c.username,
+                groups: c.groups,
+                verb: c.verb,
+                resource_request: c.resource_request,
+                api_group: c.api_group,
+                resource: c.resource,
+                subresource: c.subresource,
+                namespace: c.namespace,
+                name: c.name,
+                path: c.path,
+                decision: c.decision,
+                status_code: outcome.status_code,
+                duration,
+                reason,
+            }
+        }
+        None => {
+            let (username, groups) = match outcome.identity {
+                Some(id) => (id.username, id.groups),
+                None => (
+                    "system:anonymous".to_owned(),
+                    vec!["system:unauthenticated".to_owned()],
+                ),
+            };
+            AuditCompletion {
+                username,
+                groups,
+                verb: method_verb(method).to_owned(),
+                resource_request: false,
+                api_group: String::new(),
+                resource: String::new(),
+                subresource: String::new(),
+                namespace: String::new(),
+                name: String::new(),
+                path,
+                decision: AuditDecision::NotEvaluated,
+                status_code: outcome.status_code,
+                duration,
+                reason: outcome.reason,
+            }
+        }
+    };
+    shared.audit.record_completion(completion);
+    outcome.response
 }
 
 fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {

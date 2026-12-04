@@ -1,34 +1,43 @@
 //! Lightweight in-process single-node controllers, every one running over
-//! authenticated `Loopback` with its own least-privilege component identity:
+//! authenticated `Loopback` with its own least-privilege component identity
+//! (never `system:masters`):
 //!
-//! * **RBAC Snapshot Syncer** (`system:apiserver`): watches `ClusterRole`,
-//!   `ClusterRoleBinding`, `Role`, and `RoleBinding` and recompiles the live
-//!   [`rk_authz::SnapshotStore`] on every mutation.
+//! * **RBAC Snapshot Syncer** (`system:rk-rbac-syncer`): watches `ClusterRole`,
+//!   `ClusterRoleBinding`, `Role`, and `RoleBinding` and atomically recompiles
+//!   the live [`rk_authz::SnapshotStore`] from an empty cache at ONE consistent
+//!   `resourceVersion` on initial sync and on every mutation.
 //! * **Node Lifecycle / Taint Reconciler** (`system:controller:node-controller`):
-//!   reconciles `node.kubernetes.io/not-ready:NoSchedule` (added on Node create
-//!   by `TaintNodesByCondition`) once `Ready=True`, and assigns `spec.podCIDR`
-//!   from `--pod-cidr`.
-//! * **Default ServiceAccount Controller** (`system:kube-controller-manager`):
-//!   ensures every active `Namespace` has a `default` `ServiceAccount`.
+//!   bidirectionally reconciles `node.kubernetes.io/not-ready:NoSchedule`
+//!   (removing when `Ready=True`, adding when `Ready=False` or `Unknown`) and
+//!   assigns `spec.podCIDR` from `--pod-cidr`.
+//! * **Default ServiceAccount Controller** (`system:controller:serviceaccount-controller`):
+//!   watches BOTH `Namespaces` and `ServiceAccounts` (recreating `default` if
+//!   deleted in an active namespace) and retries failed creates with bounded
+//!   exponential backoff.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use rk_api_core::Node;
-use rk_authz::{RbacObjectCache, SnapshotStore};
+use rk_api_core::{Node, Taint};
+use rk_authz::SnapshotStore;
 use rk_client_api::{
-    CreateOptions, GROUP_SYSTEM_AUTHENTICATED, GetOptions, Identity, NamespaceScope,
-    RequestContext, RkClient, UpdateOptions,
+    CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
 };
 use rk_informer::{
     InformerConfig, InformerEvent, OverflowPolicy, SharedInformerFactory, ShutdownSignal,
     SubscriptionConfig,
 };
 use rk_kubelet::api::{NodeObj, Typed};
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 
-use crate::authz::USER_NODE_CONTROLLER;
+pub use crate::authz::{
+    node_controller_identity, rbac_syncer_identity, serviceaccount_controller_identity,
+};
 use crate::bootstrap::{
     ClusterRoleBindingObj, ClusterRoleObj, NamespaceObj, RoleBindingObj, RoleObj,
-    default_service_account,
+    ServiceAccountObj, default_service_account, refresh_rbac_snapshot_with_ctx,
 };
 use crate::config::Ipv4Cidr;
 
@@ -36,25 +45,30 @@ const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 const EFFECT_NO_SCHEDULE: &str = "NoSchedule";
 
-/// Identity of the in-process node-lifecycle controller.
-#[must_use]
-pub fn node_controller_identity() -> Identity {
-    Identity::new(USER_NODE_CONTROLLER).with_group(GROUP_SYSTEM_AUTHENTICATED)
-}
+const SA_RETRY_INITIAL: Duration = Duration::from_millis(50);
+const SA_RETRY_MAX: Duration = Duration::from_secs(2);
 
-/// Runs the live RBAC snapshot syncer (`system:apiserver`) until `shutdown`.
+/// Runs the live RBAC snapshot syncer (`system:rk-rbac-syncer`, read-only on
+/// `rbac.authorization.k8s.io`) until `shutdown`.
+///
+/// Builds every snapshot from an **empty** cache pinned at ONE single
+/// consistent `resourceVersion` across all four RBAC collections, ensuring
+/// deleted bootstrap bindings never survive and updates never combine an older
+/// Role with a newer Binding across inconsistent revisions.
+#[allow(clippy::cognitive_complexity)]
 pub async fn run_rbac_syncer<C>(
     client: C,
-    initial: RbacObjectCache,
     store: Arc<SnapshotStore>,
+    ready_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(Identity::apiserver());
+    let mut ready_tx = ready_tx;
+    let ctx = RequestContext::new(rbac_syncer_identity());
     let factory = SharedInformerFactory::with_default_config(
-        client,
-        InformerConfig::new().with_request_context(ctx),
+        client.clone(),
+        InformerConfig::new().with_request_context(ctx.clone()),
     );
     let sub = SubscriptionConfig::new(512)
         .with_overflow_policy(OverflowPolicy::Wait)
@@ -66,6 +80,9 @@ pub async fn run_rbac_syncer<C>(
         factory.informer::<RoleObj>(),
         factory.informer::<RoleBindingObj>(),
     ) else {
+        if let Some(tx) = ready_tx.take() {
+            let _sent = tx.send(false);
+        }
         return;
     };
     let (Ok(mut cr_sub), Ok(mut crb_sub), Ok(mut r_sub), Ok(mut rb_sub)) = (
@@ -74,9 +91,15 @@ pub async fn run_rbac_syncer<C>(
         r_inf.subscribe(sub),
         rb_inf.subscribe(sub),
     ) else {
+        if let Some(tx) = ready_tx.take() {
+            let _sent = tx.send(false);
+        }
         return;
     };
     let Ok(handle) = factory.start() else {
+        if let Some(tx) = ready_tx.take() {
+            let _sent = tx.send(false);
+        }
         return;
     };
     let synced = tokio::select! {
@@ -84,108 +107,49 @@ pub async fn run_rbac_syncer<C>(
         res = handle.wait_for_cache_sync() => res.is_ok(),
     };
     if !synced {
+        if let Some(tx) = ready_tx.take() {
+            let _sent = tx.send(false);
+        }
         handle.shutdown_and_join().await;
         return;
     }
 
-    let mut cache = initial;
-    // Re-seed from synced listers so nothing written between bootstrap and watch start is missed.
-    for o in cr_inf.lister().snapshot().list_all() {
-        cache.upsert_cluster_role(o.0.clone());
+    // Publish initial authoritative snapshot from an EMPTY cache at ONE consistent revision.
+    let initial_ok = tokio::select! {
+        () = shutdown.cancelled() => false,
+        res = refresh_rbac_snapshot_with_ctx(&client, &ctx, &store) => res.is_ok(),
+    };
+    if let Some(tx) = ready_tx.take() {
+        let _sent = tx.send(initial_ok);
     }
-    for o in crb_inf.lister().snapshot().list_all() {
-        cache.upsert_cluster_role_binding(o.0.clone());
+    if !initial_ok {
+        handle.shutdown_and_join().await;
+        return;
     }
-    for o in r_inf.lister().snapshot().list_all() {
-        cache.upsert_role(o.0.clone());
-    }
-    for o in rb_inf.lister().snapshot().list_all() {
-        cache.upsert_role_binding(o.0.clone());
-    }
-    store.store(cache.compile());
 
     loop {
-        let dirty = tokio::select! {
+        let triggered = tokio::select! {
             () = shutdown.cancelled() => break,
-            Some(ev) = cr_sub.recv() => apply_cr(&mut cache, ev),
-            Some(ev) = crb_sub.recv() => apply_crb(&mut cache, ev),
-            Some(ev) = r_sub.recv() => apply_role(&mut cache, ev),
-            Some(ev) = rb_sub.recv() => apply_rb(&mut cache, ev),
-            else => break,
+            ev = cr_sub.recv() => ev.is_some(),
+            ev = crb_sub.recv() => ev.is_some(),
+            ev = r_sub.recv() => ev.is_some(),
+            ev = rb_sub.recv() => ev.is_some(),
         };
-        if dirty {
-            store.store(cache.compile());
+        if !triggered {
+            break;
         }
+        // Coalesce any burst events already queued before taking one atomic snapshot.
+        while cr_sub.try_recv().is_ok() {}
+        while crb_sub.try_recv().is_ok() {}
+        while r_sub.try_recv().is_ok() {}
+        while rb_sub.try_recv().is_ok() {}
+
+        let _refreshed = tokio::select! {
+            () = shutdown.cancelled() => break,
+            res = refresh_rbac_snapshot_with_ctx(&client, &ctx, &store) => res.is_ok(),
+        };
     }
     handle.shutdown_and_join().await;
-}
-
-fn apply_cr(cache: &mut RbacObjectCache, ev: InformerEvent<ClusterRoleObj>) -> bool {
-    match ev {
-        InformerEvent::Added(o) | InformerEvent::Resync(o) => {
-            cache.upsert_cluster_role(o.0.clone());
-            true
-        }
-        InformerEvent::Modified { new, .. } => {
-            cache.upsert_cluster_role(new.0.clone());
-            true
-        }
-        InformerEvent::Deleted(o) => {
-            cache.remove_cluster_role(&o.0.metadata.name);
-            true
-        }
-    }
-}
-
-fn apply_crb(cache: &mut RbacObjectCache, ev: InformerEvent<ClusterRoleBindingObj>) -> bool {
-    match ev {
-        InformerEvent::Added(o) | InformerEvent::Resync(o) => {
-            cache.upsert_cluster_role_binding(o.0.clone());
-            true
-        }
-        InformerEvent::Modified { new, .. } => {
-            cache.upsert_cluster_role_binding(new.0.clone());
-            true
-        }
-        InformerEvent::Deleted(o) => {
-            cache.remove_cluster_role_binding(&o.0.metadata.name);
-            true
-        }
-    }
-}
-
-fn apply_role(cache: &mut RbacObjectCache, ev: InformerEvent<RoleObj>) -> bool {
-    match ev {
-        InformerEvent::Added(o) | InformerEvent::Resync(o) => {
-            cache.upsert_role(o.0.clone());
-            true
-        }
-        InformerEvent::Modified { new, .. } => {
-            cache.upsert_role(new.0.clone());
-            true
-        }
-        InformerEvent::Deleted(o) => {
-            cache.remove_role(&o.0.metadata.namespace, &o.0.metadata.name);
-            true
-        }
-    }
-}
-
-fn apply_rb(cache: &mut RbacObjectCache, ev: InformerEvent<RoleBindingObj>) -> bool {
-    match ev {
-        InformerEvent::Added(o) | InformerEvent::Resync(o) => {
-            cache.upsert_role_binding(o.0.clone());
-            true
-        }
-        InformerEvent::Modified { new, .. } => {
-            cache.upsert_role_binding(new.0.clone());
-            true
-        }
-        InformerEvent::Deleted(o) => {
-            cache.remove_role_binding(&o.0.metadata.namespace, &o.0.metadata.name);
-            true
-        }
-    }
 }
 
 /// Returns `true` when `node` reports condition `Ready=True`.
@@ -242,6 +206,16 @@ async fn reconcile_node<C: RkClient>(
             if node.0.spec.taints.len() != before {
                 changed = true;
             }
+        } else if !node_has_not_ready_taint(&node.0) {
+            // Bidirectional reconciliation: re-add `not-ready:NoSchedule` when
+            // Ready is False, Unknown, or absent so `rk-scheduler` stops binding pods.
+            node.0.spec.taints.push(Taint {
+                key: TAINT_NOT_READY.to_owned(),
+                value: String::new(),
+                effect: EFFECT_NO_SCHEDULE.to_owned(),
+                time_added: None,
+            });
+            changed = true;
         }
         if !changed {
             return;
@@ -257,7 +231,7 @@ async fn reconcile_node<C: RkClient>(
 }
 
 /// Runs the in-process node-lifecycle controller (`system:controller:node-controller`)
-/// reconciling `not-ready` taints and `spec.podCIDR` until `shutdown`.
+/// bidirectionally reconciling `not-ready` taints and `spec.podCIDR` until `shutdown`.
 pub async fn run_node_controller<C>(
     client: C,
     local_node_name: String,
@@ -322,12 +296,14 @@ pub async fn run_node_controller<C>(
 }
 
 /// Runs the in-process default-ServiceAccount controller
-/// (`system:kube-controller-manager`) until `shutdown`.
+/// (`system:controller:serviceaccount-controller`) watching BOTH `Namespaces`
+/// and `ServiceAccounts` with bounded exponential backoff retries until `shutdown`.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub async fn run_default_sa_controller<C>(client: C, automount: bool, mut shutdown: ShutdownSignal)
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let ctx = RequestContext::new(serviceaccount_controller_identity());
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
         InformerConfig::new().with_request_context(ctx.clone()),
@@ -336,10 +312,13 @@ where
         .with_overflow_policy(OverflowPolicy::Wait)
         .with_initial_snapshot(false);
 
-    let Ok(ns_inf) = factory.informer::<NamespaceObj>() else {
+    let (Ok(ns_inf), Ok(sa_inf)) = (
+        factory.informer::<NamespaceObj>(),
+        factory.informer::<ServiceAccountObj>(),
+    ) else {
         return;
     };
-    let Ok(mut ns_sub) = ns_inf.subscribe(sub) else {
+    let (Ok(mut ns_sub), Ok(mut sa_sub)) = (ns_inf.subscribe(sub), sa_inf.subscribe(sub)) else {
         return;
     };
     let Ok(handle) = factory.start() else {
@@ -354,45 +333,135 @@ where
         return;
     }
 
+    // `namespace -> (next_due, current_backoff)` for bounded exponential retry.
+    let mut retries: BTreeMap<String, (Instant, Duration)> = BTreeMap::new();
+
     for ns in ns_inf.lister().snapshot().list_all() {
         if ns.0.metadata.deletion_timestamp.is_none() {
-            ensure_default_sa(&client, &ctx, &ns.0.metadata.name, automount).await;
+            let ns_name = &ns.0.metadata.name;
+            let has_default = sa_inf.lister().snapshot().get(ns_name, "default").is_some();
+            if !has_default {
+                try_ensure_default_sa(&client, &ctx, ns_name, automount, &mut retries).await;
+            }
         }
     }
 
     loop {
-        let ns_name = tokio::select! {
-            () = shutdown.cancelled() => break,
-            Some(ev) = ns_sub.recv() => match ev {
-                InformerEvent::Added(n) | InformerEvent::Resync(n)
-                    if n.0.metadata.deletion_timestamp.is_none() =>
-                {
-                    Some(n.0.metadata.name.clone())
+        let next_due = retries.values().map(|(at, _)| *at).min();
+        enum Trigger {
+            Ns(String),
+            NsGone(String),
+            SaDeleted(String),
+            RetryDue,
+            Stop,
+        }
+        let trigger = tokio::select! {
+            () = shutdown.cancelled() => Trigger::Stop,
+            ev = ns_sub.recv() => match ev {
+                Some(InformerEvent::Added(n) | InformerEvent::Resync(n)) => {
+                    if n.0.metadata.deletion_timestamp.is_none() {
+                        Trigger::Ns(n.0.metadata.name.clone())
+                    } else {
+                        Trigger::NsGone(n.0.metadata.name.clone())
+                    }
                 }
-                InformerEvent::Modified { new, .. }
-                    if new.0.metadata.deletion_timestamp.is_none() =>
-                {
-                    Some(new.0.metadata.name.clone())
+                Some(InformerEvent::Modified { new, .. }) => {
+                    if new.0.metadata.deletion_timestamp.is_none() {
+                        Trigger::Ns(new.0.metadata.name.clone())
+                    } else {
+                        Trigger::NsGone(new.0.metadata.name.clone())
+                    }
                 }
-                _ => None,
+                Some(InformerEvent::Deleted(n)) => Trigger::NsGone(n.0.metadata.name.clone()),
+                None => Trigger::Stop,
             },
-            else => break,
+            ev = sa_sub.recv() => match ev {
+                Some(InformerEvent::Deleted(sa)) if sa.0.metadata.name == "default" => {
+                    Trigger::SaDeleted(sa.0.metadata.namespace.clone())
+                }
+                Some(_) => continue,
+                None => Trigger::Stop,
+            },
+            () = async {
+                match next_due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => core::future::pending::<()>().await,
+                }
+            } => Trigger::RetryDue,
         };
-        if let Some(ns_name) = ns_name {
-            ensure_default_sa(&client, &ctx, &ns_name, automount).await;
+
+        match trigger {
+            Trigger::Stop => break,
+            Trigger::NsGone(ns_name) => {
+                retries.remove(&ns_name);
+            }
+            Trigger::Ns(ns_name) => {
+                try_ensure_default_sa(&client, &ctx, &ns_name, automount, &mut retries).await;
+            }
+            Trigger::SaDeleted(ns_name) => {
+                let ns_active = ns_inf
+                    .lister()
+                    .snapshot()
+                    .get_cluster(&ns_name)
+                    .is_some_and(|n| n.0.metadata.deletion_timestamp.is_none());
+                if ns_active {
+                    try_ensure_default_sa(&client, &ctx, &ns_name, automount, &mut retries).await;
+                } else {
+                    retries.remove(&ns_name);
+                }
+            }
+            Trigger::RetryDue => {
+                let now = Instant::now();
+                let due: Vec<String> = retries
+                    .iter()
+                    .filter(|&(_, (at, _))| *at <= now)
+                    .map(|(ns, _)| ns.clone())
+                    .collect();
+                for ns_name in due {
+                    let ns_active = ns_inf
+                        .lister()
+                        .snapshot()
+                        .get_cluster(&ns_name)
+                        .is_some_and(|n| n.0.metadata.deletion_timestamp.is_none());
+                    if ns_active {
+                        try_ensure_default_sa(&client, &ctx, &ns_name, automount, &mut retries)
+                            .await;
+                    } else {
+                        retries.remove(&ns_name);
+                    }
+                }
+            }
         }
     }
     handle.shutdown_and_join().await;
 }
 
-async fn ensure_default_sa<C: RkClient>(
+async fn try_ensure_default_sa<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     namespace: &str,
     automount: bool,
+    retries: &mut BTreeMap<String, (Instant, Duration)>,
 ) {
     let sa = default_service_account(namespace, automount);
-    let _ignored = client
+    match client
         .create_typed(ctx, &sa, &CreateOptions::default())
-        .await;
+        .await
+    {
+        Ok(_) => {
+            retries.remove(namespace);
+        }
+        Err(e) if e.is_already_exists() || e.is_not_found() => {
+            retries.remove(namespace);
+        }
+        Err(_) => {
+            let next_backoff = retries
+                .get(namespace)
+                .map_or(SA_RETRY_INITIAL, |(_, cur)| (*cur * 2).min(SA_RETRY_MAX));
+            retries.insert(
+                namespace.to_owned(),
+                (Instant::now() + next_backoff, next_backoff),
+            );
+        }
+    }
 }

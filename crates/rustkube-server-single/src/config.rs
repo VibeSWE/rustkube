@@ -5,6 +5,7 @@ use core::fmt;
 use core::str::FromStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::error::{ServerError, err_config};
 
@@ -21,11 +22,14 @@ pub const DEFAULT_POD_CIDR: &str = "10.244.0.0/16";
 pub const DEFAULT_NODE_NAME: &str = "rustkube-node";
 /// Default `--data-dir`.
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/rustkube";
-/// Default `rustkube-rt` API socket (`--runtime-socket`).
-pub const DEFAULT_RUNTIME_SOCKET: &str = "/run/rustkube-rt/rt.sock";
+/// Default `rustkube-rt` API socket (`--runtime-socket`), aligned with
+/// `rustkube-kubelet-rt`'s `RtRuntimeConfig::default()`.
+pub const DEFAULT_RUNTIME_SOCKET: &str = "/run/rustkube/rt.sock";
+/// Default maximum wait for kubelet health and Node `Ready=True` during startup.
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// The ClusterIP range `rk-apiserver`'s allocator serves
-/// ([`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]); `--service-cidr` must lie
-/// inside it.
+/// ([`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]); `--service-cidr` must match
+/// it so `default/kubernetes` and auto-allocated Services agree.
 pub const APISERVER_SERVICE_RANGE: Ipv4Cidr = Ipv4Cidr {
     addr: rk_apiserver::alloc::DEFAULT_SERVICE_CIDR.0,
     prefix: rk_apiserver::alloc::DEFAULT_SERVICE_CIDR.1,
@@ -195,6 +199,9 @@ pub struct ServerConfig {
     /// serve the `serviceaccounts/token` (TokenRequest) subresource yet, so a
     /// projected token volume could never be materialised by the kubelet.
     pub automount_default_sa_token: bool,
+    /// Maximum time startup waits for kubelet health and Node `Ready=True`
+    /// (with `not-ready` taint cleared) before failing with a timeout error.
+    pub startup_timeout: Duration,
 }
 
 impl ServerConfig {
@@ -225,6 +232,7 @@ impl ServerConfig {
             audit_log_path: None,
             audit_capacity: 16_384,
             automount_default_sa_token: false,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
         }
     }
 
@@ -243,6 +251,7 @@ impl ServerConfig {
             sync: WalSync::Fdatasync,
             allow_volatile: true,
         };
+        c.startup_timeout = Duration::from_secs(5);
         c
     }
 
@@ -266,10 +275,14 @@ impl ServerConfig {
         self.data_dir.join("store")
     }
 
-    /// Host for the kubeconfig `server:` URL.
+    /// Host for the kubeconfig `server:` URL (bare IPv6 addresses are bracketed).
     #[must_use]
     pub fn advertise_host(&self) -> String {
         if let Some(h) = &self.advertise_host {
+            let stripped = h.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(IpAddr::V6(v6)) = stripped.parse::<IpAddr>() {
+                return format!("[{v6}]");
+            }
             return h.clone();
         }
         match self.bind_addr.ip() {
@@ -298,11 +311,14 @@ impl ServerConfig {
                 self.node_name
             )));
         }
-        if !APISERVER_SERVICE_RANGE.contains_cidr(self.service_cidr) {
+        if self.service_cidr != APISERVER_SERVICE_RANGE {
             return Err(err_config(format!(
-                "--service-cidr {} must lie inside the apiserver ClusterIP range {APISERVER_SERVICE_RANGE}",
+                "--service-cidr {} must match the apiserver ClusterIP allocator range {APISERVER_SERVICE_RANGE}",
                 self.service_cidr
             )));
+        }
+        if self.startup_timeout.is_zero() {
+            return Err(err_config("startup_timeout must be > 0"));
         }
         if self.service_cidr.prefix >= 31 {
             return Err(err_config("--service-cidr must hold at least two hosts"));
@@ -365,15 +381,27 @@ mod tests {
         c.node_name = "n1".into();
         c.service_cidr = "192.168.0.0/16".parse().unwrap();
         assert!(c.validate().is_err());
+        // Sub-range of 10.96.0.0/12 must also be rejected because rk-apiserver's
+        // allocator is fixed to 10.96.0.0/12.
+        c.service_cidr = "10.100.0.0/16".parse().unwrap();
+        assert!(c.validate().is_err());
     }
 
     #[test]
-    fn advertise_host_defaults() {
+    fn advertise_host_defaults_and_ipv6_bracketing() {
         let mut c = ServerConfig::new("/d");
         assert_eq!(c.advertise_host(), "127.0.0.1");
         c.bind_addr = "0.0.0.0:6443".parse().unwrap();
         assert_eq!(c.advertise_host(), "127.0.0.1");
         c.bind_addr = "[::1]:6443".parse().unwrap();
         assert_eq!(c.advertise_host(), "[::1]");
+        c.advertise_host = Some("::1".into());
+        assert_eq!(c.advertise_host(), "[::1]");
+        c.advertise_host = Some("[2001:db8::1]".into());
+        assert_eq!(c.advertise_host(), "[2001:db8::1]");
+        c.advertise_host = Some("2001:db8::2".into());
+        assert_eq!(c.advertise_host(), "[2001:db8::2]");
+        c.advertise_host = Some("api.example.test".into());
+        assert_eq!(c.advertise_host(), "api.example.test");
     }
 }

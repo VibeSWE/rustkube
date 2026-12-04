@@ -241,7 +241,13 @@ impl EffectiveNocow {
 /// Deployments that pre-provision the WAL directory must therefore ensure its immediate parent
 /// exists and grant the WAL process read (`r`) and search (`x`) on that parent.
 pub fn create_dir_durable(dir: &Path) -> Result<bool> {
-    let created = match fs::create_dir(dir) {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    let created = match builder.create(dir) {
         Ok(()) => true,
         Err(e)
             if e.kind() == io::ErrorKind::AlreadyExists

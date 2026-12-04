@@ -1,27 +1,43 @@
-//! In-process structured audit sink recording every API request (HTTPS and
-//! `Loopback`), including caller identity, verb, resource, and authz decision.
+//! In-process structured audit sink recording ONE complete request-outcome
+//! event per API request (HTTPS and `Loopback`), including caller identity,
+//! verb, resource, authorization decision, real HTTP status code, and elapsed
+//! duration, plus `rk-metrics` apiserver counters and file-write failure tracking.
 
+use core::future::Future;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rk_apiserver::{Authorizer, AuthzAttributes, Decision};
+use rk_apiserver::{Authorizer, AuthzAttributes, Decision, LoopbackClient, LoopbackWatch};
+use rk_client_api::{
+    ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
+    DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, ListOptions,
+    ListResult, MappedWatchStream, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RawObject,
+    RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions,
+    watch_typed_mapped,
+};
 use rk_metrics::{ApiRequestLabels, ApiVerb, HttpCode, RequestScope};
+use rk_raft_store::RaftStore;
 
 use crate::error::{ServerError, err_io};
+use crate::pki::create_dir_all_durable;
 
-/// Authorization outcome captured in an [`AuditRecord`].
+/// Authorization decision captured in an [`AuditRecord`], kept distinct from
+/// the final HTTP outcome (`status_code`, e.g. admission `403`/`422` after
+/// authz `Allow`, or pre-authz `401`/`405`/`413` with `NotEvaluated`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum AuditDecision {
-    /// Request was authorized.
+    /// Authorization allowed the request.
     Allow = 0,
-    /// Request was denied (`403 Forbidden`).
+    /// Authorization denied the request (`403 Forbidden`).
     Deny = 1,
+    /// Request terminated before authorization ran (e.g. `401`, `405`, `413`, `400`).
+    NotEvaluated = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditDecision>() == 1);
@@ -33,19 +49,20 @@ impl AuditDecision {
         match self {
             Self::Allow => "allow",
             Self::Deny => "deny",
+            Self::NotEvaluated => "not_evaluated",
         }
     }
 }
 
-/// One structured audit record captured for an API or non-resource request.
+/// One structured audit record captured on completion of an API or non-resource
+/// request (HTTPS or `Loopback`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuditRecord {
     /// Monotonic sequence number (`1..`).
     pub seq: u64,
-    /// Unix timestamp in milliseconds when the request was evaluated.
+    /// Unix timestamp in milliseconds when the request completed.
     pub timestamp_unix_ms: u64,
-    /// Authenticated caller username (e.g. `system:kube-scheduler`,
-    /// `system:node:<node-name>`, `system:apiserver`, `kubernetes-admin`).
+    /// Authenticated caller username (or `"system:anonymous"` on `401`).
     pub username: String,
     /// Authenticated caller groups.
     pub groups: Vec<String>,
@@ -65,9 +82,13 @@ pub struct AuditRecord {
     pub name: String,
     /// Request URL path.
     pub path: String,
-    /// Authorization decision.
+    /// Authorization decision (distinct from `status_code`).
     pub decision: AuditDecision,
-    /// Optional denial / decision reason.
+    /// Final HTTP response status code (`200`, `201`, `400`, `401`, `403`, `405`, `413`, `422`, `503`, …).
+    pub status_code: u16,
+    /// Request handling latency in microseconds.
+    pub duration_us: u64,
+    /// Optional denial or failure reason.
     pub reason: String,
 }
 
@@ -91,21 +112,116 @@ impl AuditRecord {
             "name": self.name,
             "path": self.path,
             "decision": self.decision.as_str(),
+            "statusCode": self.status_code,
+            "durationUs": self.duration_us,
             "reason": self.reason,
         });
         v.to_string()
     }
 }
 
+/// Completed request metadata handed to [`AuditSink::record_completion`].
+#[derive(Clone, Debug)]
+pub struct AuditCompletion {
+    /// Caller username.
+    pub username: String,
+    /// Caller groups.
+    pub groups: Vec<String>,
+    /// Kubernetes or HTTP verb.
+    pub verb: String,
+    /// `true` for resource requests.
+    pub resource_request: bool,
+    /// API group.
+    pub api_group: String,
+    /// Plural resource.
+    pub resource: String,
+    /// Optional subresource.
+    pub subresource: String,
+    /// Namespace.
+    pub namespace: String,
+    /// Object name.
+    pub name: String,
+    /// Request path.
+    pub path: String,
+    /// Authorization decision.
+    pub decision: AuditDecision,
+    /// Real final HTTP status code.
+    pub status_code: u16,
+    /// Real request duration.
+    pub duration: Duration,
+    /// Denial / error detail.
+    pub reason: String,
+}
+
+/// Captured authorization step within a tracked HTTPS or Loopback request.
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedAuthz {
+    pub(crate) username: String,
+    pub(crate) groups: Vec<String>,
+    pub(crate) verb: String,
+    pub(crate) resource_request: bool,
+    pub(crate) api_group: String,
+    pub(crate) resource: String,
+    pub(crate) subresource: String,
+    pub(crate) namespace: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) decision: AuditDecision,
+    pub(crate) reason: String,
+}
+
+tokio::task_local! {
+    static REQUEST_AUTHZ_CAPTURE: Arc<Mutex<Option<CapturedAuthz>>>;
+}
+
+/// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
+/// attaches its authorization decision to the caller's single completion record
+/// instead of emitting a duplicate pre-outcome event.
+pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, Option<CapturedAuthz>) {
+    let slot = Arc::new(Mutex::new(None));
+    let out = REQUEST_AUTHZ_CAPTURE.scope(Arc::clone(&slot), fut).await;
+    let captured = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    (out, captured)
+}
+
+fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> bool {
+    let (dec, reason) = match decision {
+        Decision::Allow => (AuditDecision::Allow, String::new()),
+        Decision::Deny(why) => (AuditDecision::Deny, why.clone()),
+    };
+    REQUEST_AUTHZ_CAPTURE
+        .try_with(|slot| {
+            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(CapturedAuthz {
+                username: attrs.identity.username.clone(),
+                groups: attrs.identity.groups.clone(),
+                verb: attrs.verb.to_owned(),
+                resource_request: attrs.resource_request,
+                api_group: attrs.api_group.to_owned(),
+                resource: attrs.resource.to_owned(),
+                subresource: attrs.subresource.to_owned(),
+                namespace: attrs.namespace.to_owned(),
+                name: attrs.name.to_owned(),
+                path: attrs.path.to_owned(),
+                decision: dec,
+                reason,
+            });
+        })
+        .is_ok()
+}
+
 struct SinkInner {
     ring: VecDeque<AuditRecord>,
     capacity: usize,
     file: Option<File>,
+    last_write_error: Option<String>,
 }
 
-/// Thread-safe bounded in-memory audit ring with optional JSON-lines file sink.
+/// Thread-safe bounded in-memory audit ring with optional JSON-lines file sink
+/// and tracked file-write error reporting.
 pub struct AuditSink {
     seq: AtomicU64,
+    write_errors: AtomicU64,
     inner: Mutex<SinkInner>,
 }
 
@@ -113,13 +229,14 @@ impl core::fmt::Debug for AuditSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AuditSink")
             .field("total_events", &self.total_events())
+            .field("write_errors", &self.write_errors())
             .finish_non_exhaustive()
     }
 }
 
 impl AuditSink {
     /// Creates an in-memory audit sink retaining the most recent `capacity`
-    /// events, optionally also appending JSON lines to `log_path`.
+    /// events, optionally also appending JSON lines to `log_path` (`0600`).
     ///
     /// # Errors
     /// [`ServerError`] if `log_path` cannot be opened for append.
@@ -129,17 +246,17 @@ impl AuditSink {
             Some(path) => {
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            err_io(format!(
-                                "create audit log parent dir {}: {e}",
-                                parent.display()
-                            ))
-                        })?;
+                        create_dir_all_durable(parent, 0o700)?;
                     }
                 }
-                let f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
+                let mut opts = OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.mode(0o600);
+                }
+                let f = opts
                     .open(path)
                     .map_err(|e| err_io(format!("open audit log {}: {e}", path.display())))?;
                 Some(f)
@@ -148,12 +265,31 @@ impl AuditSink {
         };
         Ok(Self {
             seq: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
             inner: Mutex::new(SinkInner {
                 ring: VecDeque::with_capacity(cap.min(1024)),
                 capacity: cap,
                 file,
+                last_write_error: None,
             }),
         })
+    }
+
+    /// Creates an [`AuditSink`] backed by an already-opened [`File`] handle
+    /// (useful for deterministic write-error testing).
+    #[must_use]
+    pub fn with_file(capacity: usize, file: File) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            seq: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+            inner: Mutex::new(SinkInner {
+                ring: VecDeque::with_capacity(cap.min(1024)),
+                capacity: cap,
+                file: Some(file),
+                last_write_error: None,
+            }),
+        }
     }
 
     /// Total audit events recorded since server start.
@@ -162,20 +298,103 @@ impl AuditSink {
         self.seq.load(Ordering::Acquire)
     }
 
-    /// Records one authorization evaluation from [`AuthzAttributes`] and its
-    /// [`Decision`].
-    pub fn record_authz(&self, attrs: &AuthzAttributes<'_>, decision: &Decision) {
+    /// Total audit-log file write failures observed (never silently discarded).
+    #[must_use]
+    pub fn write_errors(&self) -> u64 {
+        self.write_errors.load(Ordering::Acquire)
+    }
+
+    /// Most recent audit-log file write error, if any.
+    #[must_use]
+    pub fn last_write_error(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.last_write_error.clone()
+    }
+
+    /// Records one completed API / non-resource request and updates `rk-metrics`
+    /// with the real HTTP status code and real request latency.
+    pub fn record_completion(&self, item: AuditCompletion) {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         let timestamp_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let (dec, reason) = match decision {
-            Decision::Allow => (AuditDecision::Allow, String::new()),
-            Decision::Deny(why) => (AuditDecision::Deny, why.clone()),
+        let duration_us = u64::try_from(item.duration.as_micros()).unwrap_or(u64::MAX);
+
+        let scope = if !item.resource_request {
+            RequestScope::Cluster
+        } else if !item.name.is_empty() {
+            RequestScope::Resource
+        } else if !item.namespace.is_empty() {
+            RequestScope::Namespace
+        } else {
+            RequestScope::Cluster
         };
+        let labels = ApiRequestLabels::new(
+            map_verb(&item.verb),
+            &item.api_group,
+            if item.resource_request { "v1" } else { "" },
+            &item.resource,
+            scope,
+        )
+        .with_subresource(&item.subresource);
+        rk_metrics::global().apiserver().record_request(
+            labels,
+            HttpCode::from_u16(item.status_code),
+            item.duration,
+        );
+
         let rec = AuditRecord {
             seq,
             timestamp_unix_ms,
+            username: item.username,
+            groups: item.groups,
+            verb: item.verb,
+            resource_request: item.resource_request,
+            api_group: item.api_group,
+            resource: item.resource,
+            subresource: item.subresource,
+            namespace: item.namespace,
+            name: item.name,
+            path: item.path,
+            decision: item.decision,
+            status_code: item.status_code,
+            duration_us,
+            reason: item.reason,
+        };
+
+        let mut write_err_msg: Option<String> = None;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(f) = guard.file.as_mut() {
+                let line = rec.to_json_line();
+                if let Err(e) = writeln!(f, "{line}").and_then(|()| f.flush()) {
+                    let count = self.write_errors.fetch_add(1, Ordering::AcqRel) + 1;
+                    let msg = format!("audit log write failed (#{count}): {e}");
+                    guard.last_write_error = Some(msg.clone());
+                    if count == 1 || count.is_power_of_two() {
+                        write_err_msg = Some(msg);
+                    }
+                }
+            }
+            if guard.ring.len() >= guard.capacity {
+                guard.ring.pop_front();
+            }
+            guard.ring.push_back(rec);
+        }
+        if let Some(msg) = write_err_msg {
+            let mut stderr = io::stderr().lock();
+            let _ignored = writeln!(stderr, "warning: {msg}");
+        }
+    }
+
+    /// Records a standalone authorization evaluation (used when
+    /// [`AuditingAuthorizer`] is invoked outside a tracked HTTPS/Loopback scope).
+    pub fn record_authz(&self, attrs: &AuthzAttributes<'_>, decision: &Decision) {
+        let (dec, status_code, reason) = match decision {
+            Decision::Allow => (AuditDecision::Allow, 200, String::new()),
+            Decision::Deny(why) => (AuditDecision::Deny, 403, why.clone()),
+        };
+        self.record_completion(AuditCompletion {
             username: attrs.identity.username.clone(),
             groups: attrs.identity.groups.clone(),
             verb: attrs.verb.to_owned(),
@@ -187,17 +406,10 @@ impl AuditSink {
             name: attrs.name.to_owned(),
             path: attrs.path.to_owned(),
             decision: dec,
+            status_code,
+            duration: Duration::ZERO,
             reason,
-        };
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(f) = guard.file.as_mut() {
-            let line = rec.to_json_line();
-            let _ignored = writeln!(f, "{line}");
-        }
-        if guard.ring.len() >= guard.capacity {
-            guard.ring.pop_front();
-        }
-        guard.ring.push_back(rec);
+        });
     }
 
     /// Returns a cloned snapshot of all records currently in the ring buffer.
@@ -215,8 +427,9 @@ impl AuditSink {
     }
 }
 
-/// [`Authorizer`] decorator that records every authorization check (both HTTPS
-/// and `Loopback`) into [`AuditSink`] and bumps `rk-metrics` apiserver counters.
+/// [`Authorizer`] decorator that captures authorization decisions into the
+/// active HTTPS / `Loopback` request audit scope (or records directly into
+/// [`AuditSink`] when called outside a tracked scope).
 pub struct AuditingAuthorizer<A> {
     inner: A,
     sink: Arc<AuditSink>,
@@ -254,31 +467,405 @@ fn map_verb(verb: &str) -> ApiVerb {
 impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
         let decision = self.inner.authorize(attrs);
-        self.sink.record_authz(attrs, &decision);
-        let scope = if !attrs.resource_request {
-            RequestScope::Cluster
-        } else if !attrs.name.is_empty() {
-            RequestScope::Resource
-        } else if !attrs.namespace.is_empty() {
-            RequestScope::Namespace
-        } else {
-            RequestScope::Cluster
-        };
-        let code = match decision {
-            Decision::Allow => HttpCode::Ok,
-            Decision::Deny(_) => HttpCode::Forbidden,
-        };
-        let labels = ApiRequestLabels::new(
-            map_verb(attrs.verb),
-            attrs.api_group,
-            if attrs.resource_request { "v1" } else { "" },
-            attrs.resource,
-            scope,
-        )
-        .with_subresource(attrs.subresource);
-        rk_metrics::global()
-            .apiserver()
-            .record_request(labels, code, std::time::Duration::ZERO);
+        if !capture_authz_if_scoped(attrs, &decision) {
+            self.sink.record_authz(attrs, &decision);
+        }
         decision
+    }
+}
+
+/// Audited in-process `Loopback` [`RkClient`] wrapping `LoopbackClient<RaftStore>`.
+///
+/// Records ONE complete [`AuditRecord`] and `rk-metrics` observation per
+/// Loopback call with the real HTTP status code (including admission `400`/`403`/
+/// `404`/`422`), actual latency, and separate authorization decision vs outcome.
+#[derive(Clone)]
+pub struct AuditingLoopback {
+    inner: LoopbackClient<RaftStore>,
+    sink: Arc<AuditSink>,
+}
+
+impl core::fmt::Debug for AuditingLoopback {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuditingLoopback")
+            .field("inner", &self.inner)
+            .field("sink", &self.sink)
+            .finish()
+    }
+}
+
+impl AuditingLoopback {
+    /// Creates an audited loopback client wrapping `inner` and reporting to `sink`.
+    #[must_use]
+    pub fn new(inner: LoopbackClient<RaftStore>, sink: Arc<AuditSink>) -> Self {
+        Self { inner, sink }
+    }
+
+    /// Underlying unwrapped [`LoopbackClient`].
+    #[must_use]
+    pub fn inner(&self) -> &LoopbackClient<RaftStore> {
+        &self.inner
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_audited<T, F>(
+        &self,
+        ctx: &RequestContext,
+        verb: &str,
+        api_group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: &str,
+        name: &str,
+        ok_code: u16,
+        fut: F,
+    ) -> Result<T, ClientError>
+    where
+        F: Future<Output = Result<T, ClientError>>,
+    {
+        let started = Instant::now();
+        let (res, captured) = Box::pin(scope_audit_capture(Box::pin(fut))).await;
+        let duration = started.elapsed();
+
+        let (status_code, err_reason) = match &res {
+            Ok(_) => (ok_code, String::new()),
+            Err(e) => (
+                e.status_code()
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(500),
+                e.to_string(),
+            ),
+        };
+
+        let completion = match captured {
+            Some(c) => {
+                let reason = if !c.reason.is_empty() {
+                    c.reason
+                } else {
+                    err_reason
+                };
+                AuditCompletion {
+                    username: c.username,
+                    groups: c.groups,
+                    verb: c.verb,
+                    resource_request: c.resource_request,
+                    api_group: c.api_group,
+                    resource: c.resource,
+                    subresource: c.subresource,
+                    namespace: c.namespace,
+                    name: c.name,
+                    path: c.path,
+                    decision: c.decision,
+                    status_code,
+                    duration,
+                    reason,
+                }
+            }
+            None => {
+                let id = ctx.impersonate.as_ref().unwrap_or(&ctx.identity);
+                AuditCompletion {
+                    username: id.username.clone(),
+                    groups: id.groups.clone(),
+                    verb: verb.to_owned(),
+                    resource_request: true,
+                    api_group: api_group.to_owned(),
+                    resource: resource.to_owned(),
+                    subresource: subresource.to_owned(),
+                    namespace: namespace.to_owned(),
+                    name: name.to_owned(),
+                    path: String::new(),
+                    decision: AuditDecision::NotEvaluated,
+                    status_code,
+                    duration,
+                    reason: err_reason,
+                }
+            }
+        };
+        self.sink.record_completion(completion);
+        res
+    }
+}
+
+fn scope_ns(scope: &NamespaceScope) -> &str {
+    match scope {
+        NamespaceScope::Cluster => "",
+        NamespaceScope::Namespaced(ns) => ns.as_str(),
+    }
+}
+
+impl RkClient for AuditingLoopback {
+    type Watch = LoopbackWatch;
+    type TypedWatch<T: ResourceObject> = MappedWatchStream<LoopbackWatch, T>;
+
+    fn preferred_format(&self) -> ContentFormat {
+        self.inner.preferred_format()
+    }
+
+    async fn get(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &GetOptions,
+    ) -> Result<RawObject, ClientError> {
+        self.run_audited(
+            ctx,
+            "get",
+            &target.gvr.group,
+            &target.gvr.resource,
+            "",
+            scope_ns(&target.namespace),
+            &target.name,
+            200,
+            self.inner.get(ctx, target, opts),
+        )
+        .await
+    }
+
+    async fn list(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> Result<ListResult<RawObject>, ClientError> {
+        self.run_audited(
+            ctx,
+            "list",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            200,
+            self.inner.list(ctx, collection, opts),
+        )
+        .await
+    }
+
+    async fn create(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(self.run_audited(
+            ctx,
+            "create",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            201,
+            self.inner.create(ctx, collection, body, opts),
+        ))
+        .await
+    }
+
+    async fn update(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(self.run_audited(
+            ctx,
+            "update",
+            &target.gvr.group,
+            &target.gvr.resource,
+            "",
+            scope_ns(&target.namespace),
+            &target.name,
+            200,
+            self.inner.update(ctx, target, body, opts),
+        ))
+        .await
+    }
+
+    async fn patch(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(self.run_audited(
+            ctx,
+            "patch",
+            &target.gvr.group,
+            &target.gvr.resource,
+            "",
+            scope_ns(&target.namespace),
+            &target.name,
+            200,
+            self.inner.patch(ctx, target, patch, opts),
+        ))
+        .await
+    }
+
+    async fn delete(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+    ) -> Result<DeleteResult<RawObject>, ClientError> {
+        self.run_audited(
+            ctx,
+            "delete",
+            &target.gvr.group,
+            &target.gvr.resource,
+            "",
+            scope_ns(&target.namespace),
+            &target.name,
+            200,
+            self.inner.delete(ctx, target, opts),
+        )
+        .await
+    }
+
+    async fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> Result<DeleteCollectionResult, ClientError> {
+        self.run_audited(
+            ctx,
+            "deletecollection",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            200,
+            self.inner.delete_collection(ctx, collection, opts),
+        )
+        .await
+    }
+
+    async fn watch(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> Result<Self::Watch, ClientError> {
+        self.run_audited(
+            ctx,
+            "watch",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            200,
+            self.inner.watch(ctx, collection, opts),
+        )
+        .await
+    }
+
+    fn watch_typed<T: ResourceObject>(
+        &self,
+        ctx: &RequestContext,
+        namespace: NamespaceScope,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+        watch_typed_mapped(self, ctx, namespace, opts)
+    }
+
+    async fn get_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        opts: &GetOptions,
+    ) -> Result<RawObject, ClientError> {
+        self.run_audited(
+            ctx,
+            "get",
+            &target.gvr.group,
+            &target.gvr.resource,
+            subresource.as_str(),
+            scope_ns(&target.namespace),
+            &target.name,
+            200,
+            self.inner.get_subresource(ctx, target, subresource, opts),
+        )
+        .await
+    }
+
+    async fn update_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(
+            self.run_audited(
+                ctx,
+                "update",
+                &target.gvr.group,
+                &target.gvr.resource,
+                subresource.as_str(),
+                scope_ns(&target.namespace),
+                &target.name,
+                200,
+                self.inner
+                    .update_subresource(ctx, target, subresource, body, opts),
+            ),
+        )
+        .await
+    }
+
+    async fn patch_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(
+            self.run_audited(
+                ctx,
+                "patch",
+                &target.gvr.group,
+                &target.gvr.resource,
+                subresource.as_str(),
+                scope_ns(&target.namespace),
+                &target.name,
+                200,
+                self.inner
+                    .patch_subresource(ctx, target, subresource, patch, opts),
+            ),
+        )
+        .await
+    }
+
+    async fn create_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(
+            self.run_audited(
+                ctx,
+                "create",
+                &target.gvr.group,
+                &target.gvr.resource,
+                subresource.as_str(),
+                scope_ns(&target.namespace),
+                &target.name,
+                201,
+                self.inner
+                    .create_subresource(ctx, target, subresource, body, opts),
+            ),
+        )
+        .await
     }
 }

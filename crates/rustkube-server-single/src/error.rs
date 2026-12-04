@@ -24,6 +24,8 @@ pub enum ErrorKind {
     Scheduler = 7,
     /// HTTPS listener / server error.
     Server = 8,
+    /// Startup was cancelled by shutdown signal before becoming ready.
+    Cancelled = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<ErrorKind>() == 1);
@@ -131,4 +133,11 @@ pub(crate) fn err_scheduler(msg: impl Into<String>) -> ServerError {
 #[inline(never)]
 pub(crate) fn err_server(msg: impl Into<String>) -> ServerError {
     make_err(ErrorKind::Server, msg.into())
+}
+
+/// Startup cancelled error.
+#[cold]
+#[inline(never)]
+pub(crate) fn err_cancelled(msg: impl Into<String>) -> ServerError {
+    make_err(ErrorKind::Cancelled, msg.into())
 }

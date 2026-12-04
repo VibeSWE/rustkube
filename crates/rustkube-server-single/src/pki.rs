@@ -1,6 +1,6 @@
 //! Persistent single-node cluster PKI and atomic `admin.kubeconfig` generation.
 //!
-//! Layout under `<data-dir>/pki/`:
+//! Layout under `<data-dir>/pki/` (mode `0700`):
 //! * `ca.crt` (`0644`) / `ca.key` (`0600`) — self-signed ECDSA P-256 Cluster Root CA
 //! * `apiserver.crt` (`0644`) / `apiserver.key` (`0600`) — serving leaf cert with
 //!   SANs covering loopback, `localhost`, `--advertise-host`, `--node-ip`, the
@@ -9,23 +9,31 @@
 //!   (`CN=kubernetes-admin`, `O=system:masters`)
 //! * `sa.key` (`0600`) — ServiceAccount JWT ES256 signing key
 //!
-//! All files are reused across restarts so the CA and admin credentials stay
-//! stable and existing kubeconfigs remain valid.
+//! All files are reused across restarts once validated (file type, `0600`
+//! permissions on secrets, CA signature, key-pair match, validity window, EKU,
+//! SANs / subject identity), serialized under an exclusive `<data-dir>/.init.lock`.
 
-use std::fs;
+use std::collections::BTreeSet;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use rk_apiserver::TlsConfig;
 use rk_authn::{
     AdminKubeconfig, AuthenticatorChain, BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle,
-    ClusterCa, LeafCertSpec, ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing,
-    SystemClock, X509Authenticator, decode_pem_all, decode_pem_single_secret, parse_certificate,
-    write_public_file_atomic, write_secret_file_atomic,
+    Clock as _, ClusterCa, LeafCertSpec, ServiceAccountTokenAuthenticator, SigningKey,
+    SigningKeyRing, SystemClock, X509Authenticator, decode_pem_all, decode_pem_single_secret,
+    parse_certificate, write_public_file_atomic, write_secret_file_atomic,
 };
 use rk_client_api::GROUP_SYSTEM_MASTERS;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use zeroize::Zeroizing;
 
 use crate::config::ServerConfig;
@@ -39,6 +47,229 @@ pub const CLUSTER_NAME: &str = "rustkube";
 pub const CONTEXT_NAME: &str = "kubernetes-admin@rustkube";
 /// ServiceAccount JWT issuer URL.
 pub const SA_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
+
+/// Exclusive file lock guarding `<data-dir>` PKI initialization and storage opening.
+pub(crate) struct InitLockGuard {
+    _file: File,
+}
+
+/// Acquires an exclusive `flock` on `<data-dir>/.init.lock` (`0600`, no symlink
+/// traversal) after creating `<data-dir>` durably with mode `0700`.
+pub(crate) fn acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, ServerError> {
+    ensure_private_dir(data_dir)?;
+    let lock_path = data_dir.join(".init.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(err_pki(format!(
+                "init lock path {} must be a regular file (not a symlink or directory)",
+                lock_path.display()
+            )));
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            &lock_path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+        let file = File::from(fd);
+        loop {
+            match rustix::fs::flock(&file, FlockOperation::LockExclusive) {
+                Ok(()) => return Ok(InitLockGuard { _file: file }),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => {
+                    return Err(err_io(format!(
+                        "acquire exclusive flock on {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+        Ok(InitLockGuard { _file: file })
+    }
+}
+
+/// Creates `path` and every missing ancestor top-down with `mode`, `fsync`ing
+/// each parent directory after creating its child. Rejects symlink components
+/// along the created suffix and the target itself.
+pub(crate) fn create_dir_all_durable(path: &Path, mode: u32) -> Result<(), ServerError> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(err_io(format!(
+                        "directory path {} exists and is not a real directory (symlink or file)",
+                        cur.display()
+                    )));
+                }
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur.clone());
+                match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() && p != cur => {
+                        cur = p.to_path_buf();
+                    }
+                    _ => break,
+                }
+            }
+            Err(e) => {
+                return Err(err_io(format!("stat directory {}: {e}", cur.display())));
+            }
+        }
+    }
+
+    for dir in missing.into_iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&dir)
+                    .map_err(|se| err_io(format!("stat directory {}: {se}", dir.display())))?;
+                if !meta.file_type().is_dir() {
+                    return Err(err_io(format!(
+                        "directory path {} is not a real directory",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(err_io(format!("create directory {}: {e}", dir.display())));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
+                .map_err(|e| err_io(format!("chmod {:04o} {}: {e}", mode, dir.display())))?;
+        }
+        sync_parent_dir(&dir)?;
+    }
+
+    // Re-fsync the target's immediate parent even if the directory already existed
+    // (an earlier run may have crashed between mkdir and parent fsync).
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Ensures `path` exists as a private `0700` non-symlink directory, durably
+/// `fsync`ing every created ancestor.
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), ServerError> {
+    create_dir_all_durable(path, 0o700)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| err_io(format!("stat private dir {}: {e}", path.display())))?;
+        if !meta.file_type().is_dir() {
+            return Err(err_io(format!(
+                "private dir {} is not a real directory",
+                path.display()
+            )));
+        }
+        if (meta.permissions().mode() & 0o777) != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .map_err(|e| err_io(format!("chmod 0700 {}: {e}", path.display())))?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_dir_path(dir: &Path) -> Result<(), ServerError> {
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| err_io(format!("fsync directory {}: {e}", dir.display())))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), ServerError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            if path.is_absolute() {
+                Path::new("/")
+            } else {
+                Path::new(".")
+            }
+        });
+    sync_dir_path(parent)
+}
+
+/// Verifies `path` is a regular file (NOT a symlink) with no group/world
+/// permissions (`(mode & 0o077) == 0`). Fails closed on any violation.
+pub(crate) fn validate_secret_file(path: &Path) -> Result<(), ServerError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| err_io(format!("stat secret file {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(err_pki(format!(
+            "secret file {} must be a regular file (symlinks and non-regular files are forbidden)",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(err_pki(format!(
+                "secret file {} has insecure permissions {:04o} (must have no group/world access, e.g. 0600)",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `path` is a regular file (NOT a symlink).
+fn validate_public_file(path: &Path) -> Result<(), ServerError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| err_io(format!("stat certificate file {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(err_pki(format!(
+            "certificate file {} must be a regular file (symlinks are forbidden)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
 
 /// Loaded / bootstrapped cluster PKI material.
 pub struct ClusterPki {
@@ -62,18 +293,23 @@ impl core::fmt::Debug for ClusterPki {
 
 impl ClusterPki {
     /// Loads existing PKI from `config.pki_dir()`, generating and atomically
-    /// persisting any missing material.
+    /// persisting any missing material under an exclusive `<data-dir>/.init.lock`.
     ///
     /// # Errors
-    /// [`ServerError`] on filesystem or cryptographic failure.
+    /// [`ServerError`] on filesystem, permission, or cryptographic failure.
     pub fn load_or_bootstrap(config: &ServerConfig) -> Result<Self, ServerError> {
+        let _lock = acquire_init_lock(&config.data_dir)?;
+        Self::load_or_bootstrap_locked(config)
+    }
+
+    /// Same as [`Self::load_or_bootstrap`], assuming the caller already holds
+    /// [`InitLockGuard`] for `config.data_dir`.
+    pub(crate) fn load_or_bootstrap_locked(config: &ServerConfig) -> Result<Self, ServerError> {
         let dir = config.pki_dir();
-        fs::create_dir_all(&dir)
-            .map_err(|e| err_io(format!("create pki dir {}: {e}", dir.display())))?;
+        ensure_private_dir(&dir)?;
         let clock = SystemClock;
 
-        let ca = ClusterCa::load_or_bootstrap(&dir, &CaBootstrapConfig::default(), &clock)
-            .map_err(|e| err_pki(format!("cluster CA: {e}")))?;
+        let ca = load_or_bootstrap_ca(&dir, clock)?;
 
         let (dns_sans, ip_sans) = apiserver_sans(config);
         let (apiserver_cert_der, apiserver_key_pkcs8_der) =
@@ -171,11 +407,16 @@ impl ClusterPki {
         }
     }
 
-    /// Atomically writes `admin.kubeconfig` (`0600`) to `path`. If `path`
-    /// already contains identical YAML bytes, it is left untouched.
+    /// Atomically writes `admin.kubeconfig` (`0600`) to `path`.
+    ///
+    /// Always checks file type (rejecting symlinks/non-regular files) and mode
+    /// (`(mode & 0o077) == 0`). If an existing regular file already has secure
+    /// permissions AND identical YAML bytes, it is left untouched; if its mode
+    /// is overly permissive (e.g. `0644`) or its contents differ, it is
+    /// atomically replaced with a fresh `0600` file.
     ///
     /// # Errors
-    /// [`ServerError`] on encoding or filesystem failure.
+    /// [`ServerError`] on encoding, symlink/non-regular target, or filesystem failure.
     pub fn write_admin_kubeconfig(
         &self,
         path: &Path,
@@ -185,19 +426,46 @@ impl ClusterPki {
         let yaml = kc
             .to_yaml()
             .map_err(|e| err_pki(format!("encode admin kubeconfig: {e}")))?;
-        if let Ok(existing) = fs::read(path) {
-            if existing == yaml.as_bytes() {
-                return Ok(kc);
+
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(err_pki(format!(
+                        "admin kubeconfig path {} must be a regular file (symlinks are forbidden)",
+                        path.display()
+                    )));
+                }
+                let perms_ok = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        (meta.permissions().mode() & 0o077) == 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                };
+                if perms_ok {
+                    if let Ok(existing) = fs::read(path) {
+                        if existing == yaml.as_bytes() {
+                            return Ok(kc);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(err_io(format!(
+                    "stat admin kubeconfig {}: {e}",
+                    path.display()
+                )));
             }
         }
+
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    err_io(format!(
-                        "create kubeconfig parent dir {}: {e}",
-                        parent.display()
-                    ))
-                })?;
+                create_dir_all_durable(parent, 0o700)?;
             }
         }
         write_secret_file_atomic(path, yaml.as_bytes())
@@ -219,6 +487,52 @@ impl ClusterPki {
         self.ca
             .sign_leaf(&spec, &SystemClock)
             .map_err(|e| err_pki(format!("sign client cert for {common_name:?}: {e}")))
+    }
+}
+
+fn path_entry_exists(path: &Path) -> Result<bool, ServerError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(err_io(format!("stat {}: {e}", path.display()))),
+    }
+}
+
+/// Loads an existing CA (validating regular files & `0600` key perms) or
+/// bootstraps a fresh one. Recovers cleanly from an interrupted first CA
+/// bootstrap where `ca.key` was written before a crash prevented `ca.crt` from
+/// being published, while failing closed if `ca.crt` exists without `ca.key` or
+/// if an existing valid pair is malformed/insecure.
+fn load_or_bootstrap_ca(dir: &Path, clock: SystemClock) -> Result<ClusterCa, ServerError> {
+    let cert_path = dir.join("ca.crt");
+    let key_path = dir.join("ca.key");
+    let cert_exists = path_entry_exists(&cert_path)?;
+    let key_exists = path_entry_exists(&key_path)?;
+
+    match (cert_exists, key_exists) {
+        (true, true) => {
+            validate_public_file(&cert_path)?;
+            validate_secret_file(&key_path)?;
+            ClusterCa::load_or_bootstrap(dir, &CaBootstrapConfig::default(), &clock)
+                .map_err(|e| err_pki(format!("load cluster CA: {e}")))
+        }
+        (false, true) => {
+            // Interrupted first CA initialization (`ca.key` is always written before
+            // `ca.crt`): verify `ca.key` is not a symlink, clean up the orphan, and
+            // bootstrap a fresh CA pair.
+            validate_secret_file(&key_path)?;
+            fs::remove_file(&key_path)
+                .map_err(|e| err_io(format!("remove orphan {}: {e}", key_path.display())))?;
+            sync_dir_path(dir)?;
+            ClusterCa::load_or_bootstrap(dir, &CaBootstrapConfig::default(), &clock)
+                .map_err(|e| err_pki(format!("bootstrap cluster CA after recovery: {e}")))
+        }
+        (true, false) => Err(err_pki(format!(
+            "incomplete CA state in {}: ca.crt exists without ca.key",
+            dir.display()
+        ))),
+        (false, false) => ClusterCa::load_or_bootstrap(dir, &CaBootstrapConfig::default(), &clock)
+            .map_err(|e| err_pki(format!("bootstrap cluster CA: {e}"))),
     }
 }
 
@@ -255,6 +569,71 @@ fn apiserver_sans(config: &ServerConfig) -> (Vec<String>, Vec<IpAddr>) {
     (dns, ips)
 }
 
+fn verify_ecdsa_key_matches_cert(key_der: &[u8], subject_public_key: &[u8]) -> bool {
+    let rng = SystemRandom::new();
+    let Ok(kp) = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key_der, &rng) else {
+        return false;
+    };
+    kp.public_key().as_ref() == subject_public_key
+}
+
+fn verify_server_cert_against_ca(
+    leaf_der: &[u8],
+    key_der: &[u8],
+    ca: &ClusterCa,
+    required_dns: &[String],
+    required_ips: &[IpAddr],
+    clock: SystemClock,
+) -> bool {
+    let Ok(parsed) = parse_certificate(leaf_der) else {
+        return false;
+    };
+    let now = clock.now_unix_secs();
+    if now < 0 || parsed.not_before_unix > now || now >= parsed.not_after_unix {
+        return false;
+    }
+    if parsed.is_ca() || !parsed.has_eku_extension() || !parsed.has_server_auth_eku() {
+        return false;
+    }
+    if !verify_ecdsa_key_matches_cert(key_der, &parsed.subject_public_key) {
+        return false;
+    }
+
+    // Verify exact required DNS and IP SAN sets (regenerate if advertised host/IPs changed).
+    let got_dns: BTreeSet<&str> = parsed.dns_names.iter().map(String::as_str).collect();
+    let want_dns: BTreeSet<&str> = required_dns.iter().map(String::as_str).collect();
+    if got_dns != want_dns {
+        return false;
+    }
+    let got_ips: BTreeSet<IpAddr> = parsed.ip_addresses.iter().copied().collect();
+    let want_ips: BTreeSet<IpAddr> = required_ips.iter().copied().collect();
+    if got_ips != want_ips {
+        return false;
+    }
+
+    // Cryptographically verify CA signature and RFC 5280 serverAuth usage.
+    let ca_cert = CertificateDer::from(ca.cert_der());
+    let Ok(anchor) = webpki::anchor_from_trusted_cert(&ca_cert) else {
+        return false;
+    };
+    let leaf_cert = CertificateDer::from(leaf_der);
+    let Ok(end_entity) = webpki::EndEntityCert::try_from(&leaf_cert) else {
+        return false;
+    };
+    let now_time = UnixTime::since_unix_epoch(Duration::from_secs(now.unsigned_abs()));
+    end_entity
+        .verify_for_usage(
+            rk_authn::x509::SUPPORTED_X509_ALGS,
+            &[anchor],
+            &[],
+            now_time,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .is_ok()
+}
+
 fn load_or_issue_apiserver(
     dir: &Path,
     ca: &ClusterCa,
@@ -265,22 +644,29 @@ fn load_or_issue_apiserver(
     let cert_path = dir.join("apiserver.crt");
     let key_path = dir.join("apiserver.key");
 
-    if cert_path.exists() && key_path.exists() {
-        if let (Ok(cert_pem), Ok(key_pem)) = (
-            fs::read_to_string(&cert_path),
-            fs::read_to_string(&key_path),
+    let cert_exists = path_entry_exists(&cert_path)?;
+    let key_exists = path_entry_exists(&key_path)?;
+    if key_exists {
+        validate_secret_file(&key_path)?;
+    }
+    if cert_exists {
+        validate_public_file(&cert_path)?;
+    }
+
+    if cert_exists && key_exists {
+        let cert_pem = fs::read_to_string(&cert_path)
+            .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+        let key_pem = Zeroizing::new(
+            fs::read_to_string(&key_path)
+                .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+        );
+        if let (Ok(certs), Ok(key_der)) = (
+            decode_pem_all(&cert_pem, "CERTIFICATE"),
+            decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
         ) {
-            if let (Ok(certs), Ok(key_der)) = (
-                decode_pem_all(&cert_pem, "CERTIFICATE"),
-                decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
-            ) {
-                if let Some(leaf) = certs.into_iter().next() {
-                    if let Ok(parsed) = parse_certificate(&leaf) {
-                        let now = rk_authn::Clock::now_unix_secs(&clock);
-                        if parsed.not_before_unix <= now && now < parsed.not_after_unix {
-                            return Ok((leaf, key_der));
-                        }
-                    }
+            if let Some(leaf) = certs.into_iter().next() {
+                if verify_server_cert_against_ca(&leaf, &key_der, ca, dns_sans, ip_sans, clock) {
+                    return Ok((leaf, key_der));
                 }
             }
         }
@@ -290,10 +676,11 @@ fn load_or_issue_apiserver(
     let signed = ca
         .sign_leaf(&spec, &clock)
         .map_err(|e| err_pki(format!("sign apiserver serving cert: {e}")))?;
-    write_public_file_atomic(&cert_path, signed.cert_pem.as_bytes())
-        .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
+    // Publish key (0600) first, then cert (0644), under `.init.lock`.
     write_secret_file_atomic(&key_path, signed.key_pem.as_bytes())
         .map_err(|e| err_pki(format!("write {}: {e}", key_path.display())))?;
+    write_public_file_atomic(&cert_path, signed.cert_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
     Ok((signed.cert_der, signed.key_pkcs8_der))
 }
 
@@ -305,21 +692,40 @@ fn load_or_issue_admin(
     let cert_path = dir.join("admin.crt");
     let key_path = dir.join("admin.key");
 
-    if cert_path.exists() && key_path.exists() {
+    let cert_exists = path_entry_exists(&cert_path)?;
+    let key_exists = path_entry_exists(&key_path)?;
+    if key_exists {
+        validate_secret_file(&key_path)?;
+    }
+    if cert_exists {
+        validate_public_file(&cert_path)?;
+    }
+
+    if cert_exists && key_exists {
         let cert_pem = fs::read_to_string(&cert_path)
             .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
         let key_pem = Zeroizing::new(
             fs::read_to_string(&key_path)
                 .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
         );
-        // Validate the persisted client cert against the active CA.
-        let bundle = CaBundle::from_single_der(ca.cert_der())
-            .map_err(|e| err_pki(format!("CA bundle: {e}")))?;
-        let x509 = X509Authenticator::new(bundle);
-        if x509.authenticate_pem_chain(&cert_pem, &clock).is_ok()
-            && decode_pem_single_secret(&key_pem, "PRIVATE KEY").is_ok()
-        {
-            return Ok((cert_pem, key_pem));
+        // Reuse rk-authn's full cryptographic verifier (CA signature + validity +
+        // clientAuth EKU + private-key/public-key pair match), then assert the
+        // exact expected admin identity (`CN=kubernetes-admin`, `O=system:masters`).
+        let probe = AdminKubeconfig {
+            cluster_name: CLUSTER_NAME.to_owned(),
+            server_url: "https://127.0.0.1:6443".to_owned(),
+            context_name: CONTEXT_NAME.to_owned(),
+            user_name: ADMIN_COMMON_NAME.to_owned(),
+            ca_cert_pem: ca.cert_pem().to_owned(),
+            client_cert_pem: cert_pem.clone(),
+            client_key_pem: key_pem.clone(),
+        };
+        if let Ok(identity) = probe.verify(&clock) {
+            if identity.username == ADMIN_COMMON_NAME
+                && identity.groups.iter().any(|g| g == GROUP_SYSTEM_MASTERS)
+            {
+                return Ok((cert_pem, key_pem));
+            }
         }
     }
 
@@ -327,16 +733,17 @@ fn load_or_issue_admin(
     let signed = ca
         .sign_leaf(&spec, &clock)
         .map_err(|e| err_pki(format!("sign admin client cert: {e}")))?;
-    write_public_file_atomic(&cert_path, signed.cert_pem.as_bytes())
-        .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
     write_secret_file_atomic(&key_path, signed.key_pem.as_bytes())
         .map_err(|e| err_pki(format!("write {}: {e}", key_path.display())))?;
+    write_public_file_atomic(&cert_path, signed.cert_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
     Ok((signed.cert_pem, signed.key_pem))
 }
 
 fn load_or_create_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
     let path = dir.join("sa.key");
-    if path.exists() {
+    if path_entry_exists(&path)? {
+        validate_secret_file(&path)?;
         let pem = Zeroizing::new(
             fs::read_to_string(&path)
                 .map_err(|e| err_io(format!("read {}: {e}", path.display())))?,

@@ -3,16 +3,17 @@
 //! Wires `rk-apiserver` (backed by durable `rk-raft-store` or ephemeral
 //! in-memory storage), persistent ECDSA P-256 PKI + atomic `admin.kubeconfig`,
 //! full `AuthenticatorChain` (mTLS X.509 + SA JWT + bootstrap tokens, anonymous
-//! denied), live `rk-authz` RBAC `AuthorizerChain`, compiled-in `rk-admission`
-//! plugins, structured in-process audit sink, idempotent cluster bootstrap,
-//! `rk-scheduler`, and `rk-kubelet` inside one process over the authenticated
-//! `RkClient` `Loopback` transport.
+//! denied), live `rk-authz` RBAC + node-scoped `AuthorizerChain`, compiled-in
+//! `rk-admission` plugins, complete request-outcome in-process audit sink,
+//! idempotent cluster bootstrap, `rk-scheduler`, and `rk-kubelet` inside one
+//! process over the authenticated `RkClient` `AuditingLoopback` transport.
 //!
-//! Every `Loopback` write — from bootstrap (`system:apiserver`), controllers
-//! (`system:controller:node-controller`, `system:kube-controller-manager`),
-//! scheduler (`system:kube-scheduler`), and kubelet (`system:node:<node-name>`)
-//! — passes through the full apiserver authz, admission, validation, and audit
-//! pipeline.
+//! Every `Loopback` write — from bootstrap (`system:rk-bootstrap`), RBAC syncer
+//! (`system:rk-rbac-syncer`), controllers (`system:controller:node-controller`,
+//! `system:controller:serviceaccount-controller`), scheduler
+//! (`system:kube-scheduler`), and kubelet (`system:node:<node-name>`) — passes
+//! through the full apiserver authz, admission, validation, and audit pipeline
+//! with zero `system:masters` bypass.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -37,15 +38,17 @@ mod https;
 pub mod pki;
 pub mod server;
 
-pub use audit::{AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer};
+pub use audit::{
+    AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer, AuditingLoopback,
+};
 pub use config::{
     APISERVER_SERVICE_RANGE, DEFAULT_BIND_ADDR, DEFAULT_DATA_DIR, DEFAULT_METRICS_BIND_ADDR,
-    DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_RUNTIME_SOCKET, DEFAULT_SERVICE_CIDR, Ipv4Cidr,
-    RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
+    DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_RUNTIME_SOCKET, DEFAULT_SERVICE_CIDR,
+    DEFAULT_STARTUP_TIMEOUT, Ipv4Cidr, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
 pub use error::{ErrorKind, ServerError};
 pub use pki::ClusterPki;
 pub use server::{
     FakeKubeletEnv, FakeKubeletHandles, RtKubeletEnv, ServerHandle, SingleNodeLoopback,
-    SingleNodeServer,
+    SingleNodeServer, build_rt_volume_manager,
 };
