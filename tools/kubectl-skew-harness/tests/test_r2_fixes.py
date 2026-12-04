@@ -11,6 +11,7 @@
 7. `diff` client validation against the pinned matrix and documented exit codes
 """
 
+import importlib.util
 import io
 import json
 import os
@@ -950,6 +951,73 @@ class DiffExitCodes(unittest.TestCase):
         self.assertEqual(diff_rc(str(self.exp), str(self.act), "--client", "helm-4"), 2)  # pinned, but no transcripts
         self.assertEqual(diff_rc(str(self.exp)), 2)  # argparse: missing positional
         self.assertEqual(diff_rc(str(self.exp), str(self.act), "--max-lines", "many"), 2)
+
+
+# ---- 8. kubectl-watch: strict LIST-before-WATCH request ordering ---------------------------
+
+def _load_test_watch():
+    path = HERE.parent / "kubectl-watch" / "test_watch.py"
+    spec = importlib.util.spec_from_file_location("rk_test_watch_r3", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class StrictListBeforeWatchOrder(unittest.TestCase):
+    COLLECTION = "/api/v1/namespaces/watch-1-37/configmaps"
+    ITEM = "/api/v1/namespaces/watch-1-37/configmaps/res-auto"
+    SELECTOR = "res=auto"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tw = _load_test_watch()
+
+    def _req(self, target: str, *, method: str = "GET", status: int = 200) -> dict:
+        return {"method": method, "status": status, "target": target}
+
+    def test_accepts_list_then_watch_with_exact_path_and_selector(self):
+        list_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto")
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        self.assertEqual(
+            self.tw._find_list_before_watch([list_req, watch_req], self.COLLECTION, self.SELECTOR),
+            (list_req, watch_req),
+        )
+        # Explicit watch=false on LIST is also accepted.
+        list_false = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&watch=false")
+        self.assertEqual(
+            self.tw._find_list_before_watch([list_false, watch_req], self.COLLECTION, self.SELECTOR),
+            (list_false, watch_req),
+        )
+
+    def test_rejects_watch_before_list(self):
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        list_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto")
+        self.assertIsNone(
+            self.tw._find_list_before_watch([watch_req, list_req], self.COLLECTION, self.SELECTOR)
+        )
+        # Even if a second WATCH appears after the trailing LIST, the first matching WATCH had no prior LIST.
+        self.assertIsNone(
+            self.tw._find_list_before_watch([watch_req, list_req, watch_req], self.COLLECTION, self.SELECTOR)
+        )
+
+    def test_rejects_item_get_instead_of_collection_list(self):
+        item_get = self._req(f"{self.ITEM}?labelSelector=res%3Dauto")
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        self.assertIsNone(
+            self.tw._find_list_before_watch([item_get, watch_req], self.COLLECTION, self.SELECTOR)
+        )
+        # Also reject non-200 LIST, wrong selector, or missing selector.
+        for bad_list in (
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto", status=500),
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dother"),
+            self._req(f"{self.COLLECTION}"),
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&watch="),
+        ):
+            self.assertIsNone(
+                self.tw._find_list_before_watch([bad_list, watch_req], self.COLLECTION, self.SELECTOR),
+                bad_list,
+            )
 
 
 if __name__ == "__main__":

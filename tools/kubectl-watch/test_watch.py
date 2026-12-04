@@ -598,6 +598,44 @@ def _strictly_increasing_rvs(events: list[dict]) -> list[int]:
     return rvs
 
 
+def _find_list_before_watch(
+    reqs: list[dict],
+    collection_path: str,
+    label_selector: str,
+) -> tuple[dict, dict] | None:
+    """Return `(list_req, watch_req)` when `reqs` contains an HTTP 200 non-watch
+    collection LIST `GET` strictly before the first matching HTTP 200 `WATCH`
+    `GET` on exact `collection_path` with `labelSelector == [label_selector]`."""
+    watch_idx: int | None = None
+    for idx, q in enumerate(reqs):
+        if q.get("method") != "GET" or q.get("status") != 200:
+            continue
+        u = urlsplit(q.get("target", ""))
+        if u.path != collection_path:
+            continue
+        qs = parse_qs(u.query, keep_blank_values=True)
+        if qs.get("labelSelector") != [label_selector]:
+            continue
+        if any(v.lower() in ("1", "true") for v in (qs.get("watch") or [])):
+            watch_idx = idx
+            break
+    if watch_idx is None:
+        return None
+    for q in reqs[:watch_idx]:
+        if q.get("method") != "GET" or q.get("status") != 200:
+            continue
+        u = urlsplit(q.get("target", ""))
+        if u.path != collection_path:
+            continue
+        qs = parse_qs(u.query, keep_blank_values=True)
+        watch_vals = qs.get("watch")
+        if watch_vals and not all(v.lower() in ("0", "false") for v in watch_vals):
+            continue
+        if qs.get("labelSelector") == [label_selector]:
+            return q, reqs[watch_idx]
+    return None
+
+
 class Runner:
     """Executes targeted Phase-1 watch & wait E2E checks for one pinned kubectl slot."""
 
@@ -1005,16 +1043,19 @@ class Runner:
             "-o",
             "json",
         ) as bg:
-            watch_req = self.server.wait_for_watch_request(f"/api/v1/namespaces/{self.ns}/configmaps")
-            reqs_auto = self.server.get_requests()
-            list_seen = any(
-                q.get("method") == "GET"
-                and q.get("status") == 200
-                and f"/api/v1/namespaces/{self.ns}/configmaps" in urlsplit(q["target"]).path
-                and not any(v.lower() in ("1", "true") for v in (parse_qs(urlsplit(q["target"]).query).get("watch") or []))
-                for q in reqs_auto
+            collection_path = f"/api/v1/namespaces/{self.ns}/configmaps"
+            self.server.wait_for_watch_request(
+                collection_path,
+                query_contains={"labelSelector": "res=auto"},
             )
-            expect(list_seen, f"expected initial LIST GET before WATCH in /requests, got: {reqs_auto}")
+            reqs_auto = self.server.get_requests()
+            matched = _find_list_before_watch(reqs_auto, collection_path, "res=auto")
+            if matched is None:
+                raise AssertionError(
+                    f"expected HTTP 200 collection LIST (labelSelector=res=auto) strictly before WATCH "
+                    f"on {collection_path} in /requests, got: {reqs_auto}"
+                )
+            _, watch_req = matched
             watch_rv = (parse_qs(urlsplit(watch_req["target"]).query).get("resourceVersion") or [""])[0]
             expect(
                 watch_rv == expected_collection_rv and watch_rv != res_auto_rv and int(watch_rv) > int(res_auto_rv),
