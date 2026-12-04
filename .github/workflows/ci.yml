@@ -46,6 +46,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
+        id: rust-cache
         uses: Swatinem/rust-cache@v2
 
       - name: Run Tier-1 PR gate
@@ -55,7 +56,7 @@ jobs:
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
           CI_TIER1_MAX_SECS: "90"
-          CI_ENFORCE_BUDGET: "1"
+          CI_ENFORCE_BUDGET: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: ./scripts/ci-tier1.sh
 
   # MSRV — Minimum Supported Rust Version (1.85.0)
