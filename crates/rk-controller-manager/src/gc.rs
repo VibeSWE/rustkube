@@ -1711,15 +1711,21 @@ impl GcState {
         if !deleted && meta.uid.is_empty() {
             // Generations FIRST, live lookup second, both under
             // `typed_uidless`: a stale replay (startup queue seeding /
-            // resync) of a UID-less object the live cache no longer holds
-            // (absent, or replaced by a UID-bearing object) never raises a
-            // gate, and a gate raised here always carries a
-            // `raised_relist_gen` older than any relist that already dropped
-            // the object, so the next reconciliation can clear it.
+            // resync) of a UID-less object skips raising a gate ONLY on
+            // fresh superseding evidence for `meta`'s own revision
+            // ([`typed_gate_clears`] against a candidate gate built from
+            // `meta`): a UID-bearing live object at a superseding RV, or a
+            // full relist at a superseding RV that omitted the coordinate.
+            // Mere absence (e.g. a stale watch `Deleted` at RV `10` removing
+            // a UID-less RV `20`) or a stale UID-bearing replacement always
+            // raises. A gate raised here carries a `raised_relist_gen` older
+            // than any later relist dropping the object, so reconciliation
+            // can clear it.
             let gens = cache_handle.as_ref().map(|h| (h.generations)());
-            if cache_handle.as_ref().is_some_and(|h| {
-                (h.get)(&meta.namespace, &meta.name).is_none_or(|cur| !cur.uid.is_empty())
-            }) {
+            if cache_handle
+                .as_ref()
+                .is_some_and(|h| uidless_replay_superseded(h, meta))
+            {
                 return Vec::new();
             }
             let pre_gate_rv = self.pre_gate_rv_for(informer_id, api_version, kind, meta, old);
@@ -2801,6 +2807,32 @@ impl GcState {
             }
             out
         })
+    }
+}
+
+/// `true` when typed cache `h` holds FRESH evidence that the UID-less
+/// delivery `meta` (a startup-seed / resync replay) is already superseded,
+/// judged by [`typed_gate_clears`] against the candidate gate `meta` would
+/// raise (numeric RV `g` needs evidence `>= g`; an opaque RV needs a
+/// different non-empty RV): either a UID-bearing live object at a
+/// superseding RV, or a full relist at a superseding RV omitting the
+/// coordinate. Absence alone (a stale watch `Deleted`) is never evidence.
+fn uidless_replay_superseded(h: &TypedCacheHandle, meta: &ObjectMeta) -> bool {
+    let rv = meta.resource_version.as_str();
+    let gate_rv = rv.parse::<u64>().ok();
+    let candidate = TypedGate {
+        gate_rv,
+        pre_gate_rv: gate_rv.is_none().then(|| rv.to_owned()),
+        ..TypedGate::default()
+    };
+    match (h.get)(&meta.namespace, &meta.name) {
+        Some(cur) if cur.uid.is_empty() => false,
+        Some(cur) if typed_gate_clears(&candidate, &cur.resource_version) => true,
+        _ => (h.snapshot)().is_some_and(|s| {
+            s.relist_generation > 0
+                && typed_gate_clears(&candidate, &s.last_relist_rv)
+                && !s.last_relist_contains(&meta.namespace, &meta.name)
+        }),
     }
 }
 

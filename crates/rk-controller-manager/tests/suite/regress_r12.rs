@@ -35,7 +35,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rk_api_core::ConfigMap;
 use rk_api_meta::{DeleteOptions, ListMeta};
@@ -904,6 +904,156 @@ async fn r14_p1_mixed_relist_raises_uidless_gate_before_dropping_old_blocker() {
     .await;
     consistently(
         "b-new is the foreground owner's only blocker; finalizer never removed",
+        Duration::from_millis(300),
+        || {
+            rig.state.monitors_synced()
+                && rig.blockers("uid-owner") == ["uid-b"]
+                && rig.finalizers_removed() == 0
+        },
+    )
+    .await;
+
+    rig.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// R15 P1: startup replay of a UID-less blocker after a stale watch delete
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r15_p1_startup_replay_uidless_after_stale_watch_delete_still_raises_gate() {
+    let ns = "r15p1";
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let (w1, w1_stream) = MockWatchStream::pair();
+    let (_w2, w2_stream) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_stream);
+    mock.enqueue_watch(w2_stream);
+
+    // Warm informer: foreground-deleting `a-owner` blocked ONLY by UID-less
+    // `b-blk@20` (never placeable in the graph). Key order `a-owner` <
+    // `b-blk`: the startup seed maps `a-owner` first.
+    seed_cm(&mock, &fg_deleting_cm(ns, "a-owner", "uid-owner", "5"));
+    seed_cm(&mock, &dep_of(ns, "b-blk", "", "20", true));
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let armed = Arc::new(AtomicBool::new(true));
+    let hook_armed = Arc::clone(&armed);
+    let rig = Rig::start(
+        &mock,
+        "r15-p1-gc",
+        |inf, state| {
+            // A watch write lands after the initial LIST, so the store's last
+            // write is no longer a relist and the seed never ingests the
+            // relist snapshot (which still held `b-blk`) wholesale.
+            w1.push_event(ClientWatchEvent::Modified(raw_cm(&fg_deleting_cm(
+                ns,
+                "a-owner",
+                "uid-owner",
+                "6",
+            ))));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while inf
+                .lister()
+                .get(ns, "a-owner")
+                .is_none_or(|o| o.metadata().resource_version != "6")
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "a-owner@6 never reached the store"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Hold the graph lock: the startup seed snapshots the warm cache
+            // (still holding `b-blk@20`), then stalls mapping `a-owner`.
+            let graph = Arc::clone(&state.graph);
+            std::thread::spawn(move || {
+                let _g = graph.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                let Ok(()) = release_rx.recv() else { return };
+            });
+            locked_rx.recv().unwrap();
+            // Registered BEFORE the collector's handler: delays its
+            // `Deleted(b-blk@10)` callback until the seed mapped `b-blk`.
+            let state = state.clone();
+            vec![inf.add_sync_handler(move |ev| {
+                if matches!(ev, InformerEvent::Deleted(o) if o.metadata().name == "b-blk")
+                    && hook_armed.swap(false, Ordering::SeqCst)
+                {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while state.stats.integrity_violations.load(Ordering::SeqCst) == 0
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            })]
+        },
+        |_, _| Vec::new(),
+    )
+    .await;
+
+    // Std-thread waits only while tokio workers may be parked on the graph.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        rig.state.stats.integrity_violations.load(Ordering::SeqCst),
+        0,
+        "precondition: the seed must not have mapped b-blk before the stale delete"
+    );
+    w1.push_event(ClientWatchEvent::Deleted(raw_cm(&dep_of(
+        ns, "b-blk", "", "10", true,
+    ))));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.informer.lister().get(ns, "b-blk").is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "stale Deleted(b-blk@10) never reached the informer store"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    release_tx.send(()).unwrap();
+
+    until("startup seed raised the UID-less gate for b-blk@20", || {
+        rig.state.stats.integrity_violations.load(Ordering::SeqCst) >= 1
+            && !rig.state.monitors_synced()
+    })
+    .await;
+    assert!(
+        !armed.load(Ordering::SeqCst),
+        "Deleted(b-blk) hook never ran"
+    );
+    consistently(
+        "stale Deleted(b-blk@10) keeps the gate shut; owner never finalized",
+        Duration::from_millis(300),
+        || !rig.state.monitors_synced() && rig.finalizers_removed() == 0,
+    )
+    .await;
+
+    // The gate sits at RV 20: a UID-bearing `b-blk@15` never clears it ...
+    w1.push_event(ClientWatchEvent::Added(raw_cm(&dep_of(
+        ns, "b-blk", "uid-b", "15", true,
+    ))));
+    until("b-blk@15 reached the informer store", || {
+        rig.informer.lister().get(ns, "b-blk").is_some()
+    })
+    .await;
+    consistently(
+        "UID-bearing b-blk@15 below gate RV 20 keeps the gate shut",
+        Duration::from_millis(300),
+        || !rig.state.monitors_synced() && rig.finalizers_removed() == 0,
+    )
+    .await;
+
+    // ... while `b-blk@21` clears it and installs `uid-b` as the blocker.
+    w1.push_event(ClientWatchEvent::Modified(raw_cm(&dep_of(
+        ns, "b-blk", "uid-b", "21", true,
+    ))));
+    until("b-blk@21 clears the gate and blocks the owner", || {
+        rig.state.monitors_synced() && rig.blockers("uid-owner") == ["uid-b"]
+    })
+    .await;
+    consistently(
+        "b-blk is the foreground owner's only blocker; finalizer never removed",
         Duration::from_millis(300),
         || {
             rig.state.monitors_synced()
