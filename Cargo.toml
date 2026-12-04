@@ -79,6 +79,7 @@ members = [
     "crates/rk-informer",
     "crates/rk-workqueue",
     "crates/rk-controller-runtime",
+    "crates/rk-client-remote",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-apigen-spike",
@@ -132,6 +133,7 @@ default-members = [
     "crates/rk-informer",
     "crates/rk-workqueue",
     "crates/rk-controller-runtime",
+    "crates/rk-client-remote",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-spike",
@@ -160,6 +162,7 @@ rk-api-core = { path = "crates/rk-api-core" }
 rk-api-apps = { path = "crates/rk-api-apps" }
 rk-api-authentication = { path = "crates/rk-api-authentication" }
 rk-api-authorization = { path = "crates/rk-api-authorization" }
+rk-api-autoscaling = { path = "crates/rk-api-autoscaling" }
 rk-api-coordination = { path = "crates/rk-api-coordination" }
 rk-api-discovery = { path = "crates/rk-api-discovery" }
 rk-api-events = { path = "crates/rk-api-events" }
@@ -169,6 +172,7 @@ rk-admission = { path = "crates/rk-admission" }
 rk-authn = { path = "crates/rk-authn" }
 rk-authz-eval = { path = "crates/rk-authz-eval" }
 rk-authz = { path = "crates/rk-authz" }
+rk-client-remote = { path = "crates/rk-client-remote" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-wal = { path = "crates/rk-wal" }
 rk-raft-store = { path = "crates/rk-raft-store" }

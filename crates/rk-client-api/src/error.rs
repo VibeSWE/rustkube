@@ -192,13 +192,15 @@ impl ClientError {
     /// Attaches an out-of-band retry delay (for example from an HTTP
     /// `Retry-After` response header) without mutating any stored [`Status`].
     ///
-    /// A value of `0` clears any stored override (matching Kubernetes'
-    /// positive-only `retryAfterSeconds` semantics).
+    /// Preserves explicit `0` (such as `Retry-After: 0` or a past RFC 7231
+    /// HTTP-date) as `Some(0)` so callers can distinguish an immediate-retry
+    /// directive from an absent header (`None`) and avoid falling back to a
+    /// larger `StatusDetails.retryAfterSeconds` body value.
     #[cold]
     #[inline(never)]
     #[must_use]
     pub fn with_retry_after_seconds(mut self, seconds: u32) -> Self {
-        self.0.retry_after_seconds = (seconds > 0).then_some(seconds);
+        self.0.retry_after_seconds = Some(seconds);
         self
     }
 
@@ -355,11 +357,11 @@ impl ClientError {
             || self.is_timeout()
     }
 
-    /// Server-suggested retry delay in seconds, if positive.
+    /// Server-suggested retry delay in seconds, if specified.
     ///
     /// Checks any transport-supplied header override (attached via
-    /// [`Self::with_retry_after_seconds`]) first, then falls back to
-    /// `StatusDetails.retryAfterSeconds`.
+    /// [`Self::with_retry_after_seconds`], including explicit `Some(0)`) first,
+    /// then falls back to positive `StatusDetails.retryAfterSeconds`.
     #[inline]
     #[must_use]
     pub fn retry_after_seconds(&self) -> Option<u32> {

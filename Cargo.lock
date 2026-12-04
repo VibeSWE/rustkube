@@ -1524,6 +1524,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-client-remote"
+version = "0.0.1"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rk-api-apps",
+ "rk-api-authentication",
+ "rk-api-autoscaling",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-api-policy",
+ "rk-authn",
+ "rk-client-api",
+ "rk-wire",
+ "rustls",
+ "rustls-pki-types",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "rk-cni"
 version = "0.0.1"
 dependencies = [
@@ -1857,6 +1887,7 @@ version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",

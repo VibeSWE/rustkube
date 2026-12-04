@@ -1396,6 +1396,15 @@ mod tests {
         assert_eq!(with_hdr.status(), Some(&base_status));
         assert!(with_hdr.status().expect("status").details.is_none());
 
+        // Explicit Retry-After: 0 must be preserved as Some(0) (not None and
+        // never falling back to a larger StatusDetails.retryAfterSeconds).
+        let with_zero = ClientError::from_status(Status::too_many_requests("throttled", 30))
+            .with_retry_after_seconds(0);
+        assert_eq!(with_zero.retry_after_seconds(), Some(0));
+        let without_hdr_zero_body =
+            ClientError::from_status(Status::too_many_requests("throttled", 0));
+        assert_eq!(without_hdr_zero_body.retry_after_seconds(), None);
+
         // StreamClosed and 500 InternalError are retryable; 410 Expired is NOT blindly retryable.
         assert!(ClientError::stream_closed("eof").is_retryable());
         assert!(ClientError::from_status(Status::internal_error("panic")).is_retryable());
