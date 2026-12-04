@@ -164,10 +164,41 @@ impl Body for ResBody {
     }
 }
 
+/// HTTP metadata recorded for one handled request when a request observer is
+/// installed via [`ApiServer::with_request_observer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedRequest {
+    /// HTTP method (`GET`, `HEAD`, `POST`, ...).
+    pub method: String,
+    /// Request target (`/path?query`).
+    pub target: String,
+    /// Combined `Accept` request header value.
+    pub accept: String,
+    /// Combined `If-None-Match` request header value.
+    pub if_none_match: String,
+    /// Combined `Accept-Encoding` request header value.
+    pub accept_encoding: String,
+    /// HTTP response status code (`200`, `304`, `404`, ...).
+    pub status: u16,
+    /// Response `Content-Type` header (`""` when absent, e.g. `304`).
+    pub content_type: String,
+    /// Response `ETag` header (`""` when absent).
+    pub etag: String,
+    /// Response `Content-Encoding` header (`""` when absent).
+    pub content_encoding: String,
+    /// Response `Cache-Control` header (`""` when absent).
+    pub cache_control: String,
+}
+
+/// Callback invoked once per handled HTTP request when configured on
+/// [`ApiServer`].
+pub type RequestObserver = Arc<dyn Fn(&ObservedRequest) + Send + Sync>;
+
 struct Shared<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
     bookmark_interval: Duration,
+    observer: Option<RequestObserver>,
     /// `Some(drain deadline)` once shutdown started.
     stop: watch::Receiver<Option<Instant>>,
 }
@@ -178,6 +209,7 @@ pub struct ApiServer<S: KvStore> {
     authn: Arc<dyn Authenticator>,
     tls: Option<Arc<rustls::ServerConfig>>,
     bookmark_interval: Duration,
+    observer: Option<RequestObserver>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
@@ -234,6 +266,7 @@ where
             authn: Arc::new(AnonymousAuthenticator),
             tls: None,
             bookmark_interval: BOOKMARK_INTERVAL,
+            observer: None,
         }
     }
 
@@ -257,6 +290,17 @@ where
         self
     }
 
+    /// Installs an optional per-request observer (for access logging or
+    /// harness assertions on wire headers / status codes such as `304`).
+    #[must_use]
+    pub fn with_request_observer(
+        mut self,
+        observer: impl Fn(&ObservedRequest) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
+    }
+
     /// Binds `addr` and serves.
     pub async fn bind(self, addr: SocketAddr) -> std::io::Result<ServerHandle> {
         let l = TcpListener::bind(addr).await?;
@@ -272,6 +316,7 @@ where
             pipeline: Arc::clone(&self.pipeline),
             authn: self.authn,
             bookmark_interval: self.bookmark_interval,
+            observer: self.observer,
             stop: stop_rx,
         });
         let acceptor = self.tls.map(tokio_rustls::TlsAcceptor::from);
@@ -513,6 +558,25 @@ fn too_large() -> ApiError {
 /// `-Extra-*`) starts with this (lower-cased) prefix.
 const IMPERSONATE_PREFIX: &str = "impersonate-";
 
+fn resp_header(resp: &Response<ResBody>, name: http::header::HeaderName) -> String {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned()
+}
+
+struct RequestMeta<'a> {
+    method: Method,
+    head: bool,
+    target: &'a str,
+    accept: &'a str,
+    content_type: &'a str,
+    user_agent: &'a str,
+    if_none_match: &'a str,
+    accept_encoding: &'a str,
+}
+
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     certs: Arc<[Vec<u8>]>,
@@ -522,7 +586,8 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let method = Method::parse(req.method().as_str());
+    let method_str = req.method().as_str().to_owned();
+    let method = Method::parse(&method_str);
     let target = req
         .uri()
         .path_and_query()
@@ -533,6 +598,44 @@ where
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
     let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
     let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
+    let meta = RequestMeta {
+        method,
+        head,
+        target: &target,
+        accept: &accept,
+        content_type: &content_type,
+        user_agent: &user_agent,
+        if_none_match: &if_none_match,
+        accept_encoding: &accept_encoding,
+    };
+    let resp = handle_request(&shared, &certs, req, &meta).await;
+    if let Some(obs) = &shared.observer {
+        obs(&ObservedRequest {
+            method: method_str,
+            target,
+            accept,
+            if_none_match,
+            accept_encoding,
+            status: resp.status().as_u16(),
+            content_type: resp_header(&resp, CONTENT_TYPE),
+            etag: resp_header(&resp, http::header::ETAG),
+            content_encoding: resp_header(&resp, http::header::CONTENT_ENCODING),
+            cache_control: resp_header(&resp, http::header::CACHE_CONTROL),
+        });
+    }
+    resp
+}
+
+async fn handle_request<S>(
+    shared: &Arc<Shared<S>>,
+    certs: &[Vec<u8>],
+    req: Request<Incoming>,
+    meta: &RequestMeta<'_>,
+) -> Response<ResBody>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     let authorization = req
         .headers()
         .get(http::header::AUTHORIZATION)
@@ -552,10 +655,10 @@ where
         let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
             return build(
                 error_response(
-                    &accept,
+                    meta.accept,
                     &ApiError::bad_request(format!("invalid {name} header value")),
                 ),
-                head,
+                meta.head,
             );
         };
         imp.add_header(name, v);
@@ -568,36 +671,36 @@ where
         Ok(i) if imp.is_empty() => i,
         Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
             Ok(i) => i,
-            Err(e) => return build(error_response(&accept, &e), head),
+            Err(e) => return build(error_response(meta.accept, &e), meta.head),
         },
-        Err(e) => return build(error_response(&accept, &e), head),
+        Err(e) => return build(error_response(meta.accept, &e), meta.head),
     };
     let body = match read_body(req).await {
         Ok(b) => b,
-        Err(e) => return build(error_response(&accept, &e), head),
+        Err(e) => return build(error_response(meta.accept, &e), meta.head),
     };
     let rest = RestRequest {
-        method,
-        target: &target,
-        accept: &accept,
-        content_type: &content_type,
+        method: meta.method,
+        target: meta.target,
+        accept: meta.accept,
+        content_type: meta.content_type,
         body: &body,
         identity: &identity,
-        user_agent: &user_agent,
+        user_agent: meta.user_agent,
         raw_items: false,
-        if_none_match: &if_none_match,
-        accept_encoding: &accept_encoding,
+        if_none_match: meta.if_none_match,
+        accept_encoding: meta.accept_encoding,
     };
     match shared.pipeline.handle(&rest).await {
-        RestReply::Response(r) => build(r, head),
+        RestReply::Response(r) => build(r, meta.head),
         RestReply::List(_) => build(
-            error_response(&accept, &ApiError::internal("unexpected raw list")),
-            head,
+            error_response(meta.accept, &ApiError::internal("unexpected raw list")),
+            meta.head,
         ),
         // `HEAD` never streams: the watch is dropped (cancelling it) and
         // only its headers are sent, so no DATA frame is ever emitted.
-        RestReply::Watch(w) if head => watch_headers(w.content_type, ResBody::Empty),
-        RestReply::Watch(w) => stream_watch(w, &shared),
+        RestReply::Watch(w) if meta.head => watch_headers(w.content_type, ResBody::Empty),
+        RestReply::Watch(w) => stream_watch(w, shared),
     }
 }
 

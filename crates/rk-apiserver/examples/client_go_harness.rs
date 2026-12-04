@@ -16,15 +16,20 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rk_api_core::Namespace;
 use rk_api_meta::ObjectMeta;
-use rk_apiserver::{ApiPipeline, ApiServer, ChainAuthenticator, TlsConfig, WriteOpts};
+use rk_apiserver::catalog::{group_priority, storage_version_hash};
+use rk_apiserver::{
+    ApiPipeline, ApiServer, ChainAuthenticator, ObservedRequest, ResourceInfo, TlsConfig,
+    VersionInfo, WriteOpts,
+};
 use rk_authn::{
     AdminKubeconfig, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
     CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, SystemClock, X509Authenticator,
@@ -38,6 +43,53 @@ use tokio::net::{TcpListener, TcpStream};
 
 const BOOTSTRAP_ID: &str = "rktest";
 const BOOTSTRAP_SECRET: &str = "0123456789abcdef";
+const MAX_OBSERVED_REQUESTS: usize = 4096;
+const DEMO_GROUP: &str = "discovery-demo.rustkube.dev";
+
+type RequestLog = Arc<Mutex<VecDeque<ObservedRequest>>>;
+
+fn demo_version_info() -> VersionInfo {
+    VersionInfo {
+        version: "v1".to_owned(),
+        resources: vec![ResourceInfo {
+            resource: "widgets".to_owned(),
+            singular: "widget".to_owned(),
+            kind: "Widget".to_owned(),
+            list_kind: "WidgetList".to_owned(),
+            namespaced: true,
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            short_names: vec!["wdg".to_owned()],
+            categories: Vec::new(),
+            storage_version_hash: storage_version_hash(DEMO_GROUP, "v1", "Widget"),
+            subresources: Vec::new(),
+            delete_returns_object: false,
+            schema: Some(Arc::new(serde_json::json!({
+                "description": "Widget is a synthetic discovery demo resource.",
+                "type": "object",
+                "properties": {
+                    "spec": {
+                        "description": "Desired widget state.",
+                        "type": "object",
+                        "properties": {
+                            "color": { "description": "Widget color.", "type": "string" }
+                        }
+                    }
+                }
+            }))),
+        }],
+    }
+}
 
 struct Args {
     kubeconfig: PathBuf,
@@ -179,7 +231,11 @@ async fn seed_namespaces(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), Strin
     Ok(())
 }
 
-async fn handle_admin_conn(mut stream: TcpStream, pipeline: &ApiPipeline<MvccCacher>) -> bool {
+async fn handle_admin_conn(
+    mut stream: TcpStream,
+    pipeline: &ApiPipeline<MvccCacher>,
+    requests: &RequestLog,
+) -> bool {
     let mut buf = vec![0_u8; 4096];
     let n = match stream.read(&mut buf).await {
         Ok(0) | Err(_) => return false,
@@ -216,6 +272,72 @@ async fn handle_admin_conn(mut stream: TcpStream, pipeline: &ApiPipeline<MvccCac
             })
             .to_string();
             ("200 OK", json, false)
+        }
+        ("GET", "/requests") => {
+            let entries: Vec<serde_json::Value> = {
+                let guard = requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "method": r.method,
+                            "target": r.target,
+                            "accept": r.accept,
+                            "if_none_match": r.if_none_match,
+                            "accept_encoding": r.accept_encoding,
+                            "status": r.status,
+                            "content_type": r.content_type,
+                            "etag": r.etag,
+                            "content_encoding": r.content_encoding,
+                            "cache_control": r.cache_control,
+                        })
+                    })
+                    .collect()
+            };
+            (
+                "200 OK",
+                serde_json::Value::Array(entries).to_string(),
+                false,
+            )
+        }
+        ("DELETE", "/requests") => {
+            let cleared = {
+                let mut guard = requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let n = guard.len();
+                guard.clear();
+                n
+            };
+            (
+                "200 OK",
+                serde_json::json!({ "cleared": cleared }).to_string(),
+                false,
+            )
+        }
+        ("POST", "/catalog/install-demo") => {
+            pipeline.catalog().install(
+                DEMO_GROUP,
+                group_priority(DEMO_GROUP),
+                &demo_version_info(),
+            );
+            let generation = pipeline.catalog().generation();
+            (
+                "200 OK",
+                serde_json::json!({ "group": DEMO_GROUP, "generation": generation }).to_string(),
+                false,
+            )
+        }
+        ("POST", "/catalog/uninstall-demo") => {
+            let removed = pipeline.catalog().uninstall(DEMO_GROUP, "v1");
+            let generation = pipeline.catalog().generation();
+            (
+                "200 OK",
+                serde_json::json!({ "removed": removed, "generation": generation }).to_string(),
+                false,
+            )
         }
         ("POST", "/shutdown") => ("200 OK", r#"{"ok":true}"#.to_owned(), true),
         _ => (
@@ -279,11 +401,22 @@ fn main() -> Result<(), String> {
         let admin_listener =
             TcpListener::from_std(admin_std).map_err(|e| format!("tokio admin listener: {e}"))?;
 
+        let requests: RequestLog = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+        let obs_log = Arc::clone(&requests);
         let server = ApiServer::new(Arc::clone(&pipeline))
             .with_authenticator(authn)
             .with_tls(material.tls)
             .map_err(|e| format!("configure TLS: {e}"))?
             .with_bookmark_interval(Duration::from_millis(args.bookmark_interval_ms))
+            .with_request_observer(move |rec| {
+                let mut guard = obs_log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.len() >= MAX_OBSERVED_REQUESTS {
+                    guard.pop_front();
+                }
+                guard.push_back(rec.clone());
+            })
             .serve(api_listener)
             .map_err(|e| format!("serve API server: {e}"))?;
 
@@ -299,7 +432,7 @@ fn main() -> Result<(), String> {
         drop(out);
 
         while let Ok((stream, _)) = admin_listener.accept().await {
-            if handle_admin_conn(stream, &pipeline).await {
+            if handle_admin_conn(stream, &pipeline, &requests).await {
                 break;
             }
         }
