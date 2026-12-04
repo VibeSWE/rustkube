@@ -75,6 +75,18 @@ members = [
     "crates/rk-api-policy",
     "crates/rk-api-rbac",
     "crates/rk-api-scheduling",
+    "crates/rk-api-batch",
+    "crates/rk-api-storage",
+    "crates/rk-api-node",
+    "crates/rk-api-certificates",
+    "crates/rk-api-admissionregistration",
+    "crates/rk-api-flowcontrol",
+    "crates/rk-api-internal",
+    "crates/rk-api-lifecycle",
+    "crates/rk-api-resource",
+    "crates/rk-api-storagemigration",
+    "crates/rk-api-apiextensions",
+    "crates/rk-api-apiregistration",
     "crates/rk-admission",
     "crates/rk-authz-eval",
     "crates/rk-authz",
@@ -137,6 +149,18 @@ default-members = [
     "crates/rk-api-policy",
     "crates/rk-api-rbac",
     "crates/rk-api-scheduling",
+    "crates/rk-api-batch",
+    "crates/rk-api-storage",
+    "crates/rk-api-node",
+    "crates/rk-api-certificates",
+    "crates/rk-api-admissionregistration",
+    "crates/rk-api-flowcontrol",
+    "crates/rk-api-internal",
+    "crates/rk-api-lifecycle",
+    "crates/rk-api-resource",
+    "crates/rk-api-storagemigration",
+    "crates/rk-api-apiextensions",
+    "crates/rk-api-apiregistration",
     "crates/rk-admission",
     "crates/rk-authz-eval",
     "crates/rk-authz",
@@ -190,13 +214,25 @@ rk-api-apps = { path = "crates/rk-api-apps" }
 rk-api-authentication = { path = "crates/rk-api-authentication" }
 rk-api-authorization = { path = "crates/rk-api-authorization" }
 rk-api-autoscaling = { path = "crates/rk-api-autoscaling" }
-rk-api-networking = { path = "crates/rk-api-networking" }
 rk-api-coordination = { path = "crates/rk-api-coordination" }
 rk-api-discovery = { path = "crates/rk-api-discovery" }
 rk-api-events = { path = "crates/rk-api-events" }
+rk-api-networking = { path = "crates/rk-api-networking" }
 rk-api-policy = { path = "crates/rk-api-policy" }
 rk-api-rbac = { path = "crates/rk-api-rbac" }
 rk-api-scheduling = { path = "crates/rk-api-scheduling" }
+rk-api-batch = { path = "crates/rk-api-batch" }
+rk-api-storage = { path = "crates/rk-api-storage" }
+rk-api-node = { path = "crates/rk-api-node" }
+rk-api-certificates = { path = "crates/rk-api-certificates" }
+rk-api-admissionregistration = { path = "crates/rk-api-admissionregistration" }
+rk-api-flowcontrol = { path = "crates/rk-api-flowcontrol" }
+rk-api-internal = { path = "crates/rk-api-internal" }
+rk-api-lifecycle = { path = "crates/rk-api-lifecycle" }
+rk-api-resource = { path = "crates/rk-api-resource" }
+rk-api-storagemigration = { path = "crates/rk-api-storagemigration" }
+rk-api-apiextensions = { path = "crates/rk-api-apiextensions" }
+rk-api-apiregistration = { path = "crates/rk-api-apiregistration" }
 rk-admission = { path = "crates/rk-admission" }
 rk-authn = { path = "crates/rk-authn" }
 rk-authz-eval = { path = "crates/rk-authz-eval" }

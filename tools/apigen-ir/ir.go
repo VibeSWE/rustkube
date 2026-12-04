@@ -65,6 +65,10 @@ type irMsg struct {
 	Object bool `json:"object,omitempty"`
 	// JSONOnly: no protobuf representation (`+protobuf=false`, e.g. Table).
 	JSONOnly bool `json:"json_only,omitempty"`
+	// JSONUnion names a polymorphic JSON encoding over a regular protobuf struct
+	// (e.g. `schema_or_bool`, `schema_or_array`, `schema_or_string_array` in
+	// apiextensions/v1).
+	JSONUnion string `json:"json_union,omitempty"`
 	// StructType is the `+structType` marker (x-kubernetes-map-type).
 	StructType string `json:"struct_type,omitempty"`
 	// Custom lists hand-written marshaling methods; always empty for a

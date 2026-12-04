@@ -19,9 +19,28 @@ rk-api-rbac = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
-# `events.k8s.io/v1` `Event`: GVK verification of a kind whose name collides
-# with core `v1/Event` (dev-only; `dep-lint` ignores dev-dependencies).
+# All remaining built-in Kubernetes v1.37.3 API group crates (dev-only;
+# `dep-lint` ignores dev-dependencies) for full-corpus JSON + Protobuf
+# round-trip, `Message::GVK`, and K3s/v1.37 discovery verification.
+rk-api-admissionregistration = { workspace = true }
+rk-api-apiextensions = { workspace = true }
+rk-api-apiregistration = { workspace = true }
+rk-api-authentication = { workspace = true }
+rk-api-authorization = { workspace = true }
+rk-api-autoscaling = { workspace = true }
+rk-api-batch = { workspace = true }
+rk-api-certificates = { workspace = true }
 rk-api-events = { workspace = true }
+rk-api-flowcontrol = { workspace = true }
+rk-api-internal = { workspace = true }
+rk-api-lifecycle = { workspace = true }
+rk-api-networking = { workspace = true }
+rk-api-node = { workspace = true }
+rk-api-policy = { workspace = true }
+rk-api-resource = { workspace = true }
+rk-api-scheduling = { workspace = true }
+rk-api-storage = { workspace = true }
+rk-api-storagemigration = { workspace = true }
 
 # Mirror workspace lints with `unsafe_code = "deny"` at package level so `src/lib.rs`
 # strictly enforces `#![forbid(unsafe_code)]` while `tests/alloc.rs` can install a

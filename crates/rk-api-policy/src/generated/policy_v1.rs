@@ -19,7 +19,7 @@ use rk_api_meta::wellknown as wk;
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 393;
+pub const MSG_BASE: MsgId = 427;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 5;
@@ -43,7 +43,7 @@ pub struct Eviction {
 
 impl Eviction {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 393;
+    pub const MSG: MsgId = 427;
 }
 
 impl Value for Eviction {
@@ -58,7 +58,7 @@ impl Value for Eviction {
 }
 
 impl Message for Eviction {
-    const MSG: MsgId = 393;
+    const MSG: MsgId = 427;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -102,7 +102,7 @@ pub struct PodDisruptionBudget {
 
 impl PodDisruptionBudget {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 394;
+    pub const MSG: MsgId = 428;
 }
 
 impl Value for PodDisruptionBudget {
@@ -117,7 +117,7 @@ impl Value for PodDisruptionBudget {
 }
 
 impl Message for PodDisruptionBudget {
-    const MSG: MsgId = 394;
+    const MSG: MsgId = 428;
     const FIELD_COUNT: u8 = 4;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PodDisruptionBudget"));
 
@@ -162,7 +162,7 @@ pub struct PodDisruptionBudgetList {
 
 impl PodDisruptionBudgetList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 395;
+    pub const MSG: MsgId = 429;
 }
 
 impl Value for PodDisruptionBudgetList {
@@ -177,7 +177,7 @@ impl Value for PodDisruptionBudgetList {
 }
 
 impl Message for PodDisruptionBudgetList {
-    const MSG: MsgId = 395;
+    const MSG: MsgId = 429;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "PodDisruptionBudgetList"));
 
@@ -222,7 +222,7 @@ pub struct PodDisruptionBudgetSpec {
 
 impl PodDisruptionBudgetSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 396;
+    pub const MSG: MsgId = 430;
 }
 
 impl Value for PodDisruptionBudgetSpec {
@@ -237,7 +237,7 @@ impl Value for PodDisruptionBudgetSpec {
 }
 
 impl Message for PodDisruptionBudgetSpec {
-    const MSG: MsgId = 396;
+    const MSG: MsgId = 430;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -289,7 +289,7 @@ pub struct PodDisruptionBudgetStatus {
 
 impl PodDisruptionBudgetStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 397;
+    pub const MSG: MsgId = 431;
 }
 
 impl Value for PodDisruptionBudgetStatus {
@@ -304,7 +304,7 @@ impl Value for PodDisruptionBudgetStatus {
 }
 
 impl Message for PodDisruptionBudgetStatus {
-    const MSG: MsgId = 397;
+    const MSG: MsgId = 431;
     const FIELD_COUNT: u8 = 7;
 
     #[inline]
@@ -353,32 +353,32 @@ pub static NAMES: [u8; 328] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 5] = [
-    MessageDesc::new(0, 8, 0, 3, 0, 2, 0, 2, 1), // 393 Eviction
-    MessageDesc::new(29, 19, 3, 4, 2, 3, 3, 3, 1), // 394 PodDisruptionBudget
-    MessageDesc::new(58, 23, 7, 3, 5, 2, 7, 2, 1), // 395 PodDisruptionBudgetList
-    MessageDesc::new(86, 23, 10, 4, 7, 4, 10, 4, 0), // 396 PodDisruptionBudgetSpec
-    MessageDesc::new(169, 25, 14, 7, 11, 7, 15, 7, 0), // 397 PodDisruptionBudgetStatus
+    MessageDesc::new(0, 8, 0, 3, 0, 2, 0, 2, 1), // 427 Eviction
+    MessageDesc::new(29, 19, 3, 4, 2, 3, 3, 3, 1), // 428 PodDisruptionBudget
+    MessageDesc::new(58, 23, 7, 3, 5, 2, 7, 2, 1), // 429 PodDisruptionBudgetList
+    MessageDesc::new(86, 23, 10, 4, 7, 4, 10, 4, 0), // 430 PodDisruptionBudgetSpec
+    MessageDesc::new(169, 25, 14, 7, 11, 7, 15, 7, 0), // 431 PodDisruptionBudgetStatus
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
 #[rustfmt::skip]
 pub static FIELDS: [FieldDesc; 21] = [
     // Eviction
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 8, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 8, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
     FieldDesc::new(2, 16, 13, Kind::Msg, Shape::Opt, 8, 33), // deleteOptions
     // PodDisruptionBudget
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 8, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 48, 4, Kind::Msg, Shape::Value, 396, 33), // spec
-    FieldDesc::new(3, 52, 6, Kind::Msg, Shape::Value, 397, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 8, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 48, 4, Kind::Msg, Shape::Value, 430, 33), // spec
+    FieldDesc::new(3, 52, 6, Kind::Msg, Shape::Value, 431, 33), // status
     // PodDisruptionBudgetList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 8, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 81, 5, Kind::Msg, Shape::List, 394, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 8, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 81, 5, Kind::Msg, Shape::List, 428, 8), // items
     // PodDisruptionBudgetSpec
     FieldDesc::new(1, 109, 12, Kind::IntOrString, Shape::Opt, NO_MSG, 33), // minAvailable
-    FieldDesc::new(2, 121, 8, Kind::Msg, Shape::Opt, 12, 33), // selector
+    FieldDesc::new(2, 121, 8, Kind::Msg, Shape::Opt, 13, 33), // selector
     FieldDesc::new(3, 129, 14, Kind::IntOrString, Shape::Opt, NO_MSG, 33), // maxUnavailable
     FieldDesc::new(4, 143, 26, Kind::Str, Shape::Opt, NO_MSG, 33), // unhealthyPodEvictionPolicy
     // PodDisruptionBudgetStatus
@@ -434,9 +434,9 @@ pub static NAME_LISTS: [NameRef; 3] = [
 #[rustfmt::skip]
 pub static SMP: [SmpMeta; 2] = [
     // PodDisruptionBudgetSpec.selector merge-key="" keys=[]
-    SmpMeta::new(396, 1, 4, ListType::Unset, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(430, 1, 4, ListType::Unset, MapType::Unset, NameRef::NONE, 0, 0),
     // PodDisruptionBudgetStatus.conditions merge-key="type" keys=[type]
-    SmpMeta::new(397, 6, 1, ListType::Map, MapType::Unset, NameRef::new(293, 4), 0, 1),
+    SmpMeta::new(431, 6, 1, ListType::Map, MapType::Unset, NameRef::new(293, 4), 0, 1),
 ];
 
 /// Defaulting rules (`+default` markers and ported `SetDefaults_*`), sorted by
@@ -450,8 +450,8 @@ pub static DEFAULTS: [DefaultEntry; 0] = [
 pub static KINDS: [KindEntry; 1] = [
     // PodDisruptionBudget
     KindEntry {
-        msg: 394,
-        list_msg: 395,
+        msg: 428,
+        list_msg: 429,
         group: NameRef::new(297, 6),
         version: NameRef::new(303, 2),
         kind: NameRef::new(29, 19),

@@ -37,6 +37,8 @@ pub mod generated;
 pub use generated::coordination_v1;
 pub use generated::coordination_v1::{GROUP, VERSION};
 pub use generated::coordination_v1::{Lease, LeaseList, LeaseSpec};
+pub use generated::coordination_v1alpha2;
+pub use generated::coordination_v1beta1;
 
 /// `apiVersion` of every kind in this crate (`coordination.k8s.io/v1`).
 pub const API_VERSION: &str = "coordination.k8s.io/v1";
@@ -45,4 +47,28 @@ rk_api_meta::impl_kinds! {
     api_version: API_VERSION;
     table: coordination_v1;
     Lease => "leases", namespaced, list LeaseList;
+}
+
+mod kinds_v1beta1 {
+    #[cfg(test)]
+    use crate::coordination_v1beta1;
+    use crate::coordination_v1beta1::{LeaseCandidate, LeaseCandidateList};
+
+    rk_api_meta::impl_kinds! {
+        api_version: "coordination.k8s.io/v1beta1";
+        table: coordination_v1beta1;
+        LeaseCandidate => "leasecandidates", namespaced, list LeaseCandidateList;
+    }
+}
+
+mod kinds_v1alpha2 {
+    #[cfg(test)]
+    use crate::coordination_v1alpha2;
+    use crate::coordination_v1alpha2::{LeaseCandidate, LeaseCandidateList};
+
+    rk_api_meta::impl_kinds! {
+        api_version: "coordination.k8s.io/v1alpha2";
+        table: coordination_v1alpha2;
+        LeaseCandidate => "leasecandidates", namespaced, list LeaseCandidateList;
+    }
 }

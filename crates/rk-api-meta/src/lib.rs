@@ -54,7 +54,7 @@ pub use generated::schema;
 pub use selector::SelectorError;
 pub use status::GroupResource;
 pub use wellknown::{
-    Any, Duration, Error, ErrorKind, FieldsV1, Format, IntOrString, MicroTime, Quantity,
+    Any, Duration, Error, ErrorKind, FieldsV1, Format, IntOrString, Json, MicroTime, Quantity,
     QuantityError, RawExtension, Time, WellKnownMut, WellKnownRef, WireCodec, decode_json_string,
-    is_valid_json, is_valid_json_utf8, write_json_float, write_json_string,
+    is_valid_json, is_valid_json_utf8, scan_raw_field, write_json_float, write_json_string,
 };

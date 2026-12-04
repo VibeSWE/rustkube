@@ -1,0 +1,45 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "internal/v1alpha1",
+ "group": "internal.apiserver.k8s.io",
+ "version": "v1alpha1",
+ "go_package": "k8s.io/api/apiserverinternal/v1alpha1",
+ "proto_package": "k8s.io.api.apiserverinternal.v1alpha1",
+ "messages": [
+  {"name":"ServerStorageVersion","fields": [
+   {"go":"APIServerID","json":"apiServerID","tag":1,"proto_name":"apiServerID","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"EncodingVersion","json":"encodingVersion","tag":2,"proto_name":"encodingVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"DecodableVersions","json":"decodableVersions","tag":3,"proto_name":"decodableVersions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"list_type":"set"},
+   {"go":"ServedVersions","json":"servedVersions","tag":4,"proto_name":"servedVersions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"set"}
+  ]},
+  {"name":"StorageVersion","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"internal/v1alpha1.StorageVersionSpec"},"go_type":"v1alpha1.StorageVersionSpec","optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"internal/v1alpha1.StorageVersionStatus"},"go_type":"v1alpha1.StorageVersionStatus","optional":true}
+  ]},
+  {"name":"StorageVersionCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1alpha1.StorageVersionConditionType"},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1alpha1.ConditionStatus"},
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":3,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":4,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":5,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Message","json":"message","tag":6,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true}
+  ]},
+  {"name":"StorageVersionList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"internal/v1alpha1.StorageVersion"},"go_type":"[]v1alpha1.StorageVersion","nullable":true}
+  ]},
+  {"name":"StorageVersionSpec","fields": []},
+  {"name":"StorageVersionStatus","fields": [
+   {"go":"StorageVersions","json":"storageVersions","tag":1,"proto_name":"storageVersions","type":{"shape":"list","kind":"msg","msg":"internal/v1alpha1.ServerStorageVersion"},"go_type":"[]v1alpha1.ServerStorageVersion","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["apiServerID"]},
+   {"go":"CommonEncodingVersion","json":"commonEncodingVersion","tag":2,"proto_name":"commonEncodingVersion","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"Conditions","json":"conditions","tag":3,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"internal/v1alpha1.StorageVersionCondition"},"go_type":"[]v1alpha1.StorageVersionCondition","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["type"]}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"StorageVersion","msg":"internal/v1alpha1.StorageVersion","list_kind":"StorageVersionList","list_msg":"internal/v1alpha1.StorageVersionList","plural":"storageversions","singular":"storageversion","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]}
+ ],
+ "defaults": []
+}

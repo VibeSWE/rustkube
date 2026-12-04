@@ -233,6 +233,7 @@ pub(crate) const fn leaf_kind_name(k: Kind) -> &'static str {
         | Kind::IntOrString
         | Kind::FieldsV1
         | Kind::RawExtension
+        | Kind::Json
         | Kind::Msg => "struct",
     }
 }
@@ -333,6 +334,7 @@ const fn leaf_struct_name(k: Kind) -> Option<&'static str> {
         Kind::IntOrString => "IntOrString",
         Kind::FieldsV1 => "FieldsV1",
         Kind::RawExtension => "RawExtension",
+        Kind::Json => "JSON",
         _ => return None,
     })
 }

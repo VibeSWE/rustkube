@@ -1,0 +1,285 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "resource/v1beta1",
+ "group": "resource.k8s.io",
+ "version": "v1beta1",
+ "go_package": "k8s.io/api/resource/v1beta1",
+ "proto_package": "k8s.io.api.resource.v1beta1",
+ "messages": [
+  {"name":"AllocatedDeviceStatus","fields": [
+   {"go":"Driver","json":"driver","tag":1,"proto_name":"driver","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Pool","json":"pool","tag":2,"proto_name":"pool","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Device","json":"device","tag":3,"proto_name":"device","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ShareID","json":"shareID","tag":7,"proto_name":"shareID","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"Conditions","json":"conditions","tag":4,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","nullable":true,"optional":true,"list_type":"map","list_map_keys":["type"]},
+   {"go":"Data","json":"data","tag":5,"proto_name":"data","type":{"shape":"ptr","kind":"raw_extension"},"go_type":"*runtime.RawExtension","omit_empty":true,"optional":true},
+   {"go":"NetworkData","json":"networkData","tag":6,"proto_name":"networkData","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.NetworkDeviceData"},"go_type":"*v1beta1.NetworkDeviceData","omit_empty":true,"optional":true}
+  ]},
+  {"name":"AllocationResult","fields": [
+   {"go":"Devices","json":"devices","tag":1,"proto_name":"devices","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.DeviceAllocationResult"},"go_type":"v1beta1.DeviceAllocationResult","omit_empty":true,"optional":true},
+   {"go":"NodeSelector","json":"nodeSelector","tag":3,"proto_name":"nodeSelector","type":{"shape":"ptr","kind":"msg","msg":"core/v1.NodeSelector"},"go_type":"*v1.NodeSelector","omit_empty":true,"optional":true},
+   {"go":"AllocationTimestamp","json":"allocationTimestamp","tag":5,"proto_name":"allocationTimestamp","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true}
+  ]},
+  {"name":"BasicDevice","fields": [
+   {"go":"Attributes","json":"attributes","tag":1,"proto_name":"attributes","type":{"shape":"map","kind":"msg","msg":"resource/v1beta1.DeviceAttribute"},"go_type":"map[v1beta1.QualifiedName]v1beta1.DeviceAttribute","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"Capacity","json":"capacity","tag":2,"proto_name":"capacity","type":{"shape":"map","kind":"msg","msg":"resource/v1beta1.DeviceCapacity"},"go_type":"map[v1beta1.QualifiedName]v1beta1.DeviceCapacity","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"ConsumesCounters","json":"consumesCounters","tag":3,"proto_name":"consumesCounters","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceCounterConsumption"},"go_type":"[]v1beta1.DeviceCounterConsumption","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"NodeName","json":"nodeName","tag":4,"proto_name":"nodeName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"NodeSelector","json":"nodeSelector","tag":5,"proto_name":"nodeSelector","type":{"shape":"ptr","kind":"msg","msg":"core/v1.NodeSelector"},"go_type":"*v1.NodeSelector","omit_empty":true,"optional":true},
+   {"go":"AllNodes","json":"allNodes","tag":6,"proto_name":"allNodes","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"Taints","json":"taints","tag":7,"proto_name":"taints","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceTaint"},"go_type":"[]v1beta1.DeviceTaint","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"BindsToNode","json":"bindsToNode","tag":8,"proto_name":"bindsToNode","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"BindingConditions","json":"bindingConditions","tag":9,"proto_name":"bindingConditions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"BindingFailureConditions","json":"bindingFailureConditions","tag":10,"proto_name":"bindingFailureConditions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"AllowMultipleAllocations","json":"allowMultipleAllocations","tag":11,"proto_name":"allowMultipleAllocations","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"NodeAllocatableResources","json":"nodeAllocatableResources","tag":14,"proto_name":"nodeAllocatableResources","type":{"shape":"map","kind":"msg","msg":"resource/v1beta1.NodeAllocatableResource"},"go_type":"map[v1.ResourceName]v1beta1.NodeAllocatableResource","omit_empty":true,"nullable":true,"optional":true}
+  ]},
+  {"name":"CELDeviceSelector","fields": [
+   {"go":"Expression","json":"expression","tag":1,"proto_name":"expression","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"CapacityRequestPolicy","fields": [
+   {"go":"Default","json":"default","tag":1,"proto_name":"default","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","optional":true},
+   {"go":"ValidValues","json":"validValues","tag":3,"proto_name":"validValues","type":{"shape":"list","kind":"quantity"},"go_type":"[]resource.Quantity","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"ValidRange","json":"validRange","tag":4,"proto_name":"validRange","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.CapacityRequestPolicyRange"},"go_type":"*v1beta1.CapacityRequestPolicyRange","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CapacityRequestPolicyRange","fields": [
+   {"go":"Min","json":"min","tag":1,"proto_name":"min","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true},
+   {"go":"Max","json":"max","tag":2,"proto_name":"max","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true},
+   {"go":"Step","json":"step","tag":3,"proto_name":"step","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CapacityRequirements","fields": [
+   {"go":"Requests","json":"requests","tag":1,"proto_name":"requests","type":{"shape":"map","kind":"quantity"},"go_type":"map[v1beta1.QualifiedName]resource.Quantity","omit_empty":true,"nullable":true,"optional":true}
+  ]},
+  {"name":"Counter","fields": [
+   {"go":"Value","json":"value","tag":1,"proto_name":"value","type":{"shape":"value","kind":"quantity"},"go_type":"resource.Quantity"}
+  ]},
+  {"name":"CounterSet","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Counters","json":"counters","tag":2,"proto_name":"counters","type":{"shape":"map","kind":"msg","msg":"resource/v1beta1.Counter"},"go_type":"map[string]v1beta1.Counter","omit_empty":true,"nullable":true}
+  ]},
+  {"name":"Device","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Basic","json":"basic","tag":2,"proto_name":"basic","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.BasicDevice"},"go_type":"*v1beta1.BasicDevice","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceAllocationConfiguration","fields": [
+   {"go":"Source","json":"source","tag":1,"proto_name":"source","type":{"shape":"value","kind":"str"},"go_type":"v1beta1.AllocationConfigSource"},
+   {"go":"Requests","json":"requests","tag":2,"proto_name":"requests","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"DeviceConfiguration","tag":3,"proto_name":"deviceConfiguration","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.DeviceConfiguration"},"go_type":"v1beta1.DeviceConfiguration","inline":true}
+  ]},
+  {"name":"DeviceAllocationResult","fields": [
+   {"go":"Results","json":"results","tag":1,"proto_name":"results","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceRequestAllocationResult"},"go_type":"[]v1beta1.DeviceRequestAllocationResult","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Config","json":"config","tag":2,"proto_name":"config","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceAllocationConfiguration"},"go_type":"[]v1beta1.DeviceAllocationConfiguration","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"DeviceAttribute","fields": [
+   {"go":"IntValue","json":"int","tag":2,"proto_name":"int","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"BoolValue","json":"bool","tag":3,"proto_name":"bool","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"StringValue","json":"string","tag":4,"proto_name":"string","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"VersionValue","json":"version","tag":5,"proto_name":"version","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"IntValues","json":"ints","tag":6,"proto_name":"ints","type":{"shape":"list","kind":"i64"},"go_type":"[]int64","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"BoolValues","json":"bools","tag":7,"proto_name":"bools","type":{"shape":"list","kind":"bool"},"go_type":"[]bool","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"StringValues","json":"strings","tag":8,"proto_name":"strings","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"VersionValues","json":"versions","tag":9,"proto_name":"versions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"DeviceCapacity","fields": [
+   {"go":"Value","json":"value","tag":1,"proto_name":"value","type":{"shape":"value","kind":"quantity"},"go_type":"resource.Quantity"},
+   {"go":"RequestPolicy","json":"requestPolicy","tag":2,"proto_name":"requestPolicy","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.CapacityRequestPolicy"},"go_type":"*v1beta1.CapacityRequestPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceClaim","fields": [
+   {"go":"Requests","json":"requests","tag":1,"proto_name":"requests","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceRequest"},"go_type":"[]v1beta1.DeviceRequest","nullable":true,"optional":true,"list_type":"atomic"},
+   {"go":"Constraints","json":"constraints","tag":2,"proto_name":"constraints","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceConstraint"},"go_type":"[]v1beta1.DeviceConstraint","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Config","json":"config","tag":3,"proto_name":"config","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceClaimConfiguration"},"go_type":"[]v1beta1.DeviceClaimConfiguration","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"DeviceClaimConfiguration","fields": [
+   {"go":"Requests","json":"requests","tag":1,"proto_name":"requests","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"DeviceConfiguration","tag":2,"proto_name":"deviceConfiguration","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.DeviceConfiguration"},"go_type":"v1beta1.DeviceConfiguration","inline":true}
+  ]},
+  {"name":"DeviceClass","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.DeviceClassSpec"},"go_type":"v1beta1.DeviceClassSpec","optional":true}
+  ]},
+  {"name":"DeviceClassConfiguration","fields": [
+   {"go":"DeviceConfiguration","tag":1,"proto_name":"deviceConfiguration","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.DeviceConfiguration"},"go_type":"v1beta1.DeviceConfiguration","inline":true}
+  ]},
+  {"name":"DeviceClassList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceClass"},"go_type":"[]v1beta1.DeviceClass","nullable":true}
+  ]},
+  {"name":"DeviceClassSpec","fields": [
+   {"go":"Selectors","json":"selectors","tag":1,"proto_name":"selectors","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceSelector"},"go_type":"[]v1beta1.DeviceSelector","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Config","json":"config","tag":2,"proto_name":"config","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceClassConfiguration"},"go_type":"[]v1beta1.DeviceClassConfiguration","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"ExtendedResourceName","json":"extendedResourceName","tag":4,"proto_name":"extendedResourceName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceConfiguration","fields": [
+   {"go":"Opaque","json":"opaque","tag":1,"proto_name":"opaque","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.OpaqueDeviceConfiguration"},"go_type":"*v1beta1.OpaqueDeviceConfiguration","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceConstraint","fields": [
+   {"go":"Requests","json":"requests","tag":1,"proto_name":"requests","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"MatchAttribute","json":"matchAttribute","tag":2,"proto_name":"matchAttribute","type":{"shape":"ptr","kind":"str"},"go_type":"*v1beta1.FullyQualifiedName","omit_empty":true,"optional":true},
+   {"go":"DistinctAttribute","json":"distinctAttribute","tag":3,"proto_name":"distinctAttribute","type":{"shape":"ptr","kind":"str"},"go_type":"*v1beta1.FullyQualifiedName","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceCounterConsumption","fields": [
+   {"go":"CounterSet","json":"counterSet","tag":1,"proto_name":"counterSet","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Counters","json":"counters","tag":2,"proto_name":"counters","type":{"shape":"map","kind":"msg","msg":"resource/v1beta1.Counter"},"go_type":"map[string]v1beta1.Counter","omit_empty":true,"nullable":true},
+   {"go":"CompatibilityGroups","json":"compatibilityGroups","tag":3,"proto_name":"compatibilityGroups","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"DeviceDerivedAttribute","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"v1beta1.FullyQualifiedName"},
+   {"go":"Expression","json":"expression","tag":2,"proto_name":"expression","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"DeviceRequest","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"DeviceClassName","json":"deviceClassName","tag":2,"proto_name":"deviceClassName","type":{"shape":"value","kind":"str"},"go_type":"string","optional":true},
+   {"go":"Selectors","json":"selectors","tag":3,"proto_name":"selectors","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceSelector"},"go_type":"[]v1beta1.DeviceSelector","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"AllocationMode","json":"allocationMode","tag":4,"proto_name":"allocationMode","type":{"shape":"value","kind":"str"},"go_type":"v1beta1.DeviceAllocationMode","omit_empty":true,"optional":true},
+   {"go":"Count","json":"count","tag":5,"proto_name":"count","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"AdminAccess","json":"adminAccess","tag":6,"proto_name":"adminAccess","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"FirstAvailable","json":"firstAvailable","tag":7,"proto_name":"firstAvailable","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceSubRequest"},"go_type":"[]v1beta1.DeviceSubRequest","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Tolerations","json":"tolerations","tag":8,"proto_name":"tolerations","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceToleration"},"go_type":"[]v1beta1.DeviceToleration","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Capacity","json":"capacity","tag":9,"proto_name":"capacity","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.CapacityRequirements"},"go_type":"*v1beta1.CapacityRequirements","omit_empty":true,"optional":true},
+   {"go":"DerivedAttributes","json":"derivedAttributes","tag":10,"proto_name":"derivedAttributes","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceDerivedAttribute"},"go_type":"[]v1beta1.DeviceDerivedAttribute","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"DeviceRequestAllocationResult","fields": [
+   {"go":"Request","json":"request","tag":1,"proto_name":"request","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Driver","json":"driver","tag":2,"proto_name":"driver","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Pool","json":"pool","tag":3,"proto_name":"pool","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Device","json":"device","tag":4,"proto_name":"device","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"AdminAccess","json":"adminAccess","tag":5,"proto_name":"adminAccess","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"Tolerations","json":"tolerations","tag":6,"proto_name":"tolerations","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceToleration"},"go_type":"[]v1beta1.DeviceToleration","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"BindingConditions","json":"bindingConditions","tag":7,"proto_name":"bindingConditions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"BindingFailureConditions","json":"bindingFailureConditions","tag":8,"proto_name":"bindingFailureConditions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"ShareID","json":"shareID","tag":9,"proto_name":"shareID","type":{"shape":"ptr","kind":"str"},"go_type":"*types.UID","omit_empty":true,"optional":true},
+   {"go":"ConsumedCapacity","json":"consumedCapacity","tag":10,"proto_name":"consumedCapacity","type":{"shape":"map","kind":"quantity"},"go_type":"map[v1beta1.QualifiedName]resource.Quantity","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"SkipNodeOperations","json":"skipNodeOperations","tag":11,"proto_name":"skipNodeOperations","type":{"shape":"list","kind":"str"},"go_type":"[]v1beta1.SkipNodeOperation","omit_empty":true,"optional":true,"list_type":"set"}
+  ]},
+  {"name":"DeviceSelector","fields": [
+   {"go":"CEL","json":"cel","tag":1,"proto_name":"cel","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.CELDeviceSelector"},"go_type":"*v1beta1.CELDeviceSelector","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceSubRequest","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"DeviceClassName","json":"deviceClassName","tag":2,"proto_name":"deviceClassName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Selectors","json":"selectors","tag":3,"proto_name":"selectors","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceSelector"},"go_type":"[]v1beta1.DeviceSelector","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"AllocationMode","json":"allocationMode","tag":4,"proto_name":"allocationMode","type":{"shape":"value","kind":"str"},"go_type":"v1beta1.DeviceAllocationMode","omit_empty":true,"optional":true},
+   {"go":"Count","json":"count","tag":5,"proto_name":"count","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"Tolerations","json":"tolerations","tag":7,"proto_name":"tolerations","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceToleration"},"go_type":"[]v1beta1.DeviceToleration","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Capacity","json":"capacity","tag":8,"proto_name":"capacity","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.CapacityRequirements"},"go_type":"*v1beta1.CapacityRequirements","omit_empty":true,"optional":true},
+   {"go":"DerivedAttributes","json":"derivedAttributes","tag":9,"proto_name":"derivedAttributes","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.DeviceDerivedAttribute"},"go_type":"[]v1beta1.DeviceDerivedAttribute","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"DeviceTaint","fields": [
+   {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Value","json":"value","tag":2,"proto_name":"value","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Effect","json":"effect","tag":3,"proto_name":"effect","type":{"shape":"value","kind":"str"},"go_type":"v1beta1.DeviceTaintEffect"},
+   {"go":"TimeAdded","json":"timeAdded","tag":4,"proto_name":"timeAdded","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeviceToleration","fields": [
+   {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Operator","json":"operator","tag":2,"proto_name":"operator","type":{"shape":"value","kind":"str"},"go_type":"v1beta1.DeviceTolerationOperator","omit_empty":true,"optional":true},
+   {"go":"Value","json":"value","tag":3,"proto_name":"value","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Effect","json":"effect","tag":4,"proto_name":"effect","type":{"shape":"value","kind":"str"},"go_type":"v1beta1.DeviceTaintEffect","omit_empty":true,"optional":true},
+   {"go":"TolerationSeconds","json":"tolerationSeconds","tag":5,"proto_name":"tolerationSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NetworkDeviceData","fields": [
+   {"go":"InterfaceName","json":"interfaceName","tag":1,"proto_name":"interfaceName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"IPs","json":"ips","tag":2,"proto_name":"ips","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"HardwareAddress","json":"hardwareAddress","tag":3,"proto_name":"hardwareAddress","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NodeAllocatableMapping","fields": [
+   {"go":"CapacityKey","json":"capacityKey","tag":1,"proto_name":"capacityKey","type":{"shape":"ptr","kind":"str"},"go_type":"*v1beta1.QualifiedName","omit_empty":true,"optional":true},
+   {"go":"CapacityMultiplier","json":"capacityMultiplier","tag":2,"proto_name":"capacityMultiplier","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true},
+   {"go":"DeviceMultiplier","json":"deviceMultiplier","tag":3,"proto_name":"deviceMultiplier","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NodeAllocatableOverhead","fields": [
+   {"go":"PerPod","json":"perPod","tag":1,"proto_name":"perPod","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true},
+   {"go":"PerContainer","json":"perContainer","tag":2,"proto_name":"perContainer","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NodeAllocatableResource","fields": [
+   {"go":"Mapping","json":"mapping","tag":3,"proto_name":"mapping","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.NodeAllocatableMapping"},"go_type":"*v1beta1.NodeAllocatableMapping","omit_empty":true,"optional":true},
+   {"go":"Overhead","json":"overhead","tag":4,"proto_name":"overhead","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.NodeAllocatableOverhead"},"go_type":"*v1beta1.NodeAllocatableOverhead","omit_empty":true,"optional":true}
+  ]},
+  {"name":"OpaqueDeviceConfiguration","fields": [
+   {"go":"Driver","json":"driver","tag":1,"proto_name":"driver","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Parameters","json":"parameters","tag":2,"proto_name":"parameters","type":{"shape":"value","kind":"raw_extension"},"go_type":"runtime.RawExtension"}
+  ]},
+  {"name":"ResourceClaim","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.ResourceClaimSpec"},"go_type":"v1beta1.ResourceClaimSpec","optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.ResourceClaimStatus"},"go_type":"v1beta1.ResourceClaimStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ResourceClaimConsumerReference","fields": [
+   {"go":"APIGroup","json":"apiGroup","tag":1,"proto_name":"apiGroup","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Resource","json":"resource","tag":3,"proto_name":"resource","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Name","json":"name","tag":4,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"UID","json":"uid","tag":5,"proto_name":"uid","type":{"shape":"value","kind":"str"},"go_type":"types.UID"}
+  ]},
+  {"name":"ResourceClaimList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.ResourceClaim"},"go_type":"[]v1beta1.ResourceClaim","nullable":true}
+  ]},
+  {"name":"ResourceClaimSpec","fields": [
+   {"go":"Devices","json":"devices","tag":1,"proto_name":"devices","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.DeviceClaim"},"go_type":"v1beta1.DeviceClaim","optional":true}
+  ]},
+  {"name":"ResourceClaimStatus","fields": [
+   {"go":"Allocation","json":"allocation","tag":1,"proto_name":"allocation","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta1.AllocationResult"},"go_type":"*v1beta1.AllocationResult","omit_empty":true,"optional":true},
+   {"go":"ReservedFor","json":"reservedFor","tag":2,"proto_name":"reservedFor","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.ResourceClaimConsumerReference"},"go_type":"[]v1beta1.ResourceClaimConsumerReference","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"uid","list_type":"map","list_map_keys":["uid"]},
+   {"go":"Devices","json":"devices","tag":4,"proto_name":"devices","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.AllocatedDeviceStatus"},"go_type":"[]v1beta1.AllocatedDeviceStatus","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["driver","device","pool","shareID"]}
+  ]},
+  {"name":"ResourceClaimTemplate","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.ResourceClaimTemplateSpec"},"go_type":"v1beta1.ResourceClaimTemplateSpec","optional":true}
+  ]},
+  {"name":"ResourceClaimTemplateList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.ResourceClaimTemplate"},"go_type":"[]v1beta1.ResourceClaimTemplate","nullable":true}
+  ]},
+  {"name":"ResourceClaimTemplateSpec","fields": [
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.ResourceClaimSpec"},"go_type":"v1beta1.ResourceClaimSpec","optional":true}
+  ]},
+  {"name":"ResourcePool","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Generation","json":"generation","tag":2,"proto_name":"generation","type":{"shape":"value","kind":"i64"},"go_type":"int64"},
+   {"go":"ResourceSliceCount","json":"resourceSliceCount","tag":3,"proto_name":"resourceSliceCount","type":{"shape":"value","kind":"i64"},"go_type":"int64"}
+  ]},
+  {"name":"ResourceSlice","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.ResourceSliceSpec"},"go_type":"v1beta1.ResourceSliceSpec"}
+  ]},
+  {"name":"ResourceSliceList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.ResourceSlice"},"go_type":"[]v1beta1.ResourceSlice","nullable":true}
+  ]},
+  {"name":"ResourceSliceSpec","fields": [
+   {"go":"Driver","json":"driver","tag":1,"proto_name":"driver","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Pool","json":"pool","tag":2,"proto_name":"pool","type":{"shape":"value","kind":"msg","msg":"resource/v1beta1.ResourcePool"},"go_type":"v1beta1.ResourcePool"},
+   {"go":"NodeName","json":"nodeName","tag":3,"proto_name":"nodeName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"NodeSelector","json":"nodeSelector","tag":4,"proto_name":"nodeSelector","type":{"shape":"ptr","kind":"msg","msg":"core/v1.NodeSelector"},"go_type":"*v1.NodeSelector","omit_empty":true,"optional":true},
+   {"go":"AllNodes","json":"allNodes","tag":5,"proto_name":"allNodes","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"Devices","json":"devices","tag":6,"proto_name":"devices","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.Device"},"go_type":"[]v1beta1.Device","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"PerDeviceNodeSelection","json":"perDeviceNodeSelection","tag":7,"proto_name":"perDeviceNodeSelection","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"SharedCounters","json":"sharedCounters","tag":8,"proto_name":"sharedCounters","type":{"shape":"list","kind":"msg","msg":"resource/v1beta1.CounterSet"},"go_type":"[]v1beta1.CounterSet","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"PartitionTypeAttribute","json":"partitionTypeAttribute","tag":9,"proto_name":"partitionTypeAttribute","type":{"shape":"ptr","kind":"str"},"go_type":"*v1beta1.FullyQualifiedName","omit_empty":true,"optional":true},
+   {"go":"SkipNodeOperations","json":"skipNodeOperations","tag":10,"proto_name":"skipNodeOperations","type":{"shape":"list","kind":"str"},"go_type":"[]v1beta1.SkipNodeOperation","omit_empty":true,"optional":true,"list_type":"set"}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"DeviceClass","msg":"resource/v1beta1.DeviceClass","list_kind":"DeviceClassList","list_msg":"resource/v1beta1.DeviceClassList","plural":"deviceclasses","singular":"deviceclass","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"ResourceClaim","msg":"resource/v1beta1.ResourceClaim","list_kind":"ResourceClaimList","list_msg":"resource/v1beta1.ResourceClaimList","plural":"resourceclaims","singular":"resourceclaim","namespaced":true,"short_names":[],"categories":[],"subresources":["status"]},
+  {"kind":"ResourceClaimTemplate","msg":"resource/v1beta1.ResourceClaimTemplate","list_kind":"ResourceClaimTemplateList","list_msg":"resource/v1beta1.ResourceClaimTemplateList","plural":"resourceclaimtemplates","singular":"resourceclaimtemplate","namespaced":true,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"ResourceSlice","msg":"resource/v1beta1.ResourceSlice","list_kind":"ResourceSliceList","list_msg":"resource/v1beta1.ResourceSliceList","plural":"resourceslices","singular":"resourceslice","namespaced":false,"short_names":[],"categories":[],"subresources":[]}
+ ],
+ "defaults": [
+  {"msg":"resource/v1beta1.DeviceRequest","field":"allocationMode","op":"computed","value":"\"ExactCount\"","source":"set_defaults","func":"SetDefaults_DeviceRequest","rule":"resourceV1beta1.deviceRequestAllocationMode"},
+  {"msg":"resource/v1beta1.DeviceRequest","field":"count","op":"computed","value":"1","source":"set_defaults","func":"SetDefaults_DeviceRequest","rule":"resourceV1beta1.deviceRequestCount"},
+  {"msg":"resource/v1beta1.DeviceSubRequest","field":"allocationMode","op":"set_if_empty","value":"\"ExactCount\"","source":"set_defaults","func":"SetDefaults_DeviceSubRequest"},
+  {"msg":"resource/v1beta1.DeviceSubRequest","field":"count","op":"computed","value":"1","source":"set_defaults","func":"SetDefaults_DeviceSubRequest","rule":"resource.exactCountDefault"},
+  {"msg":"resource/v1beta1.DeviceTaint","field":"timeAdded","op":"computed","source":"set_defaults","func":"SetDefaults_DeviceTaint","rule":"resource.deviceTaintTimeAdded"},
+  {"msg":"resource/v1beta1.DeviceToleration","field":"operator","op":"set_if_empty","value":"\"Equal\"","source":"marker","func":"+default"}
+ ]
+}

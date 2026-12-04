@@ -115,6 +115,10 @@ pub struct IrMsg {
     /// No protobuf form.
     #[serde(default)]
     pub json_only: bool,
+    /// Polymorphic JSON union encoding (`schema_or_bool`, `schema_or_array`,
+    /// `schema_or_string_array` in `apiextensions/v1`).
+    #[serde(default)]
+    pub json_union: String,
     /// `+structType` marker.
     #[serde(default)]
     pub struct_type: String,

@@ -188,7 +188,7 @@ fn regeneration_is_deterministic() {
 #[test]
 fn every_crate_generates_into_its_own_src() {
     let dirs = out_dirs();
-    assert_eq!(dirs.len(), 13, "{dirs:?}");
+    assert_eq!(dirs.len(), 25, "{dirs:?}");
     for d in &dirs {
         let krate = d
             .strip_prefix("crates/")
@@ -572,16 +572,31 @@ fn every_per_group_crate_compiles_independently() {
         "rk-api-policy",
         "rk-api-rbac",
         "rk-api-scheduling",
+        "rk-api-batch",
+        "rk-api-storage",
+        "rk-api-node",
+        "rk-api-certificates",
+        "rk-api-admissionregistration",
+        "rk-api-flowcontrol",
+        "rk-api-resource",
+        "rk-api-storagemigration",
+        "rk-api-apiextensions",
+        "rk-api-apiregistration",
     ] {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
-    assert_eq!(m.crates.len(), 13);
+    assert_eq!(m.crates.len(), 25);
+    assert_eq!(m.groups.len(), 37);
     for c in &m.crates {
-        assert_eq!(c.groups.len(), 1, "{} holds one group", c.spec.name);
+        assert!(
+            !c.groups.is_empty(),
+            "{} holds at least one group",
+            c.spec.name
+        );
     }
     let t = Temp::new("rustc");
     let rlibs = compile_crates(&m, &t.root);
-    assert_eq!(rlibs.len(), 13);
+    assert_eq!(rlibs.len(), 25);
 }
 
 const SMOKE_MAIN: &str = r#"//! Runtime smoke test of the generated tables and accessors.

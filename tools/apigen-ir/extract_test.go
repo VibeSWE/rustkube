@@ -21,6 +21,7 @@ func newTestExtractor() *extractor {
 		byPkg:      map[string]*groupState{},
 		msgs:       map[reflect.Type]*msgState{},
 		wk:         map[reflect.Type]wellKnown{},
+		unions:     jsonUnionTypes(),
 		srcs:       map[string]*pkgSource{},
 		srcDirs:    map[string]string{},
 		quirksSeen: map[string]bool{},
@@ -134,6 +135,8 @@ type nullableHolder struct {
 	Items      []string              `json:"items"`
 	Omitted    []string              `json:"omitted,omitempty"`
 	StringData map[string]string     `json:"stringData"`
+	CABundle   []byte                `json:"caBundle,omitempty"`
+	RawBytes   []byte                `json:"rawBytes"`
 }
 
 func TestClassifyNullableMapsAndValues(t *testing.T) {
@@ -145,11 +148,13 @@ func TestClassifyNullableMapsAndValues(t *testing.T) {
 		"Items":      {true, false},
 		"Omitted":    {false, false},
 		"StringData": {true, false},
+		"CABundle":   {true, false},
+		"RawBytes":   {true, false},
 	}
 	typ := reflect.TypeOf(nullableHolder{})
 	for i := 0; i < typ.NumField(); i++ {
 		sf := typ.Field(i)
-		f, _, _, err := x.classify(sf)
+		f, _, _, err := x.classify(sf, false)
 		if err != nil {
 			t.Fatalf("%s: %v", sf.Name, err)
 		}

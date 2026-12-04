@@ -25,13 +25,14 @@
 //! "spec.bogus"` / `duplicate field "metadata.name"` warnings, or one
 //! `strict decoding error: ...` failure under `Strict`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::mem;
 
 use rk_api_meta::schema::{
-    FieldDesc, FieldVisitor, FieldVisitorMut, INLINE, Kind, Message, MsgId, OMIT_EMPTY, OMIT_ZERO,
-    Schema, Shape, Value, ValueVisitor, ValueVisitorMut, WellKnown,
+    FieldDesc, FieldVisitor, FieldVisitorMut, INLINE, Kind, MSG_JSON_SCHEMA_OR_ARRAY,
+    MSG_JSON_SCHEMA_OR_BOOL, MSG_JSON_SCHEMA_OR_STRING_ARRAY, MSG_JSON_UNION_MASK, Message, MsgId,
+    OMIT_EMPTY, OMIT_ZERO, Schema, Shape, Value, ValueVisitor, ValueVisitorMut, WellKnown,
 };
 use rk_api_meta::{
     WellKnownMut, WellKnownRef, decode_json_string, write_json_float, write_json_string,
@@ -75,10 +76,12 @@ pub struct DecodeOptions {
     /// memory, so `max_len` alone does not bound memory.
     pub max_elements: u32,
     /// Amplification budget (JSON and protobuf): the maximum in-memory bytes
-    /// the decoded repeated elements and map entries may claim
-    /// (`size_of::<T>()` per element; `size_of::<T>() + size_of::<String>()`
-    /// plus the entry's key / wire length per map entry). Nested objects are
-    /// stored inline in their parent, so they claim no extra bytes.
+    /// the decoded repeated elements, map entries, boxed nested messages
+    /// (`Option<Box<T>>`), and raw well-known payloads (`wk::Json`,
+    /// `RawExtension`, `FieldsV1`, `Any`) may claim (`size_of::<T>()` per
+    /// element / box; `size_of::<T>() + size_of::<String>()` plus the entry's
+    /// key / wire length per map entry; payload byte length for raw values).
+    /// Inline nested objects live in their parent and claim no extra bytes.
     pub max_decoded_bytes: u32,
 }
 
@@ -150,6 +153,31 @@ impl Budget {
             return Err(budget_err(codec, "memory", self.max_decoded_bytes));
         };
         self.elems_left -= 1;
+        self.bytes_left = left;
+        Ok(())
+    }
+
+    /// Remaining decoded-memory byte budget.
+    #[inline]
+    pub(crate) fn bytes_left(&self) -> usize {
+        self.bytes_left
+    }
+
+    /// Cold `TooLarge` (413) error for an exhausted decoded-memory budget.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn memory_exceeded(&self, codec: &str) -> WireError {
+        budget_err(codec, "memory", self.max_decoded_bytes)
+    }
+
+    /// Charges `bytes` in-memory bytes without consuming an element slot
+    /// (used before heap-allocating an `Option<Box<T>>` or copying raw
+    /// well-known payload bytes).
+    #[inline]
+    pub(crate) fn charge_bytes(&mut self, bytes: usize, codec: &str) -> Result<(), WireError> {
+        let Some(left) = self.bytes_left.checked_sub(bytes) else {
+            return Err(budget_err(codec, "memory", self.max_decoded_bytes));
+        };
         self.bytes_left = left;
         Ok(())
     }
@@ -335,10 +363,80 @@ pub fn encode_json_pretty<M: Message>(
 }
 
 pub(crate) fn write_message<M: Message>(w: &mut JsonWriter<'_>, m: &M) {
+    let Some(schema) = M::schema() else {
+        w.fail(no_schema(M::MSG));
+        return;
+    };
+    let union = schema.flags & MSG_JSON_UNION_MASK;
+    if union != 0 {
+        write_json_union(w, m, union);
+        return;
+    }
     w.out.push(b'{');
     let mut first = true;
-    write_fields(w, m, &mut first);
+    let mut fw = FieldWriter {
+        w,
+        schema,
+        first: &mut first,
+    };
+    m.visit_fields(&mut fw);
     w.out.push(b'}');
+}
+
+struct DirectWriter<'w, 'o>(&'w mut JsonWriter<'o>);
+
+impl FieldVisitor for DirectWriter<'_, '_> {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        value.accept(self.0);
+    }
+}
+
+struct UnionFieldPresent(bool);
+
+impl FieldVisitor for UnionFieldPresent {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        value.accept(self);
+    }
+}
+
+impl ValueVisitor for UnionFieldPresent {
+    fn bool(&mut self, v: bool) {
+        self.0 = v;
+    }
+    fn i32(&mut self, _: i32) {}
+    fn i64(&mut self, _: i64) {}
+    fn u32(&mut self, _: u32) {}
+    fn u64(&mut self, _: u64) {}
+    fn f64(&mut self, _: f64) {}
+    fn str(&mut self, _: &str) {}
+    fn bytes(&mut self, _: &[u8]) {}
+    fn well_known<W: WellKnown>(&mut self, _: &W) {}
+    fn message<M: Message>(&mut self, _: &M) {}
+    fn option<T: Value + Default>(&mut self, v: Option<&T>) {
+        self.0 = v.is_some();
+    }
+    fn list<T: Value + Default>(&mut self, v: &[T]) {
+        self.0 = !v.is_empty();
+    }
+    fn map<T: Value + Default>(&mut self, v: &BTreeMap<String, T>) {
+        self.0 = !v.is_empty();
+    }
+}
+
+fn write_json_union<M: Message>(w: &mut JsonWriter<'_>, m: &M, union: u8) {
+    let mut second_present = UnionFieldPresent(false);
+    m.visit_field(1, &mut second_present);
+    let mut dw = DirectWriter(w);
+    match union {
+        MSG_JSON_SCHEMA_OR_BOOL | MSG_JSON_SCHEMA_OR_ARRAY | MSG_JSON_SCHEMA_OR_STRING_ARRAY => {
+            if second_present.0 {
+                m.visit_field(1, &mut dw);
+            } else {
+                m.visit_field(0, &mut dw);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn write_fields<M: Message>(w: &mut JsonWriter<'_>, m: &M, first: &mut bool) {
@@ -1014,6 +1112,15 @@ pub fn decode_json_into<M: Message>(
     warnings: &mut Vec<String>,
 ) -> Result<(), WireError> {
     let mut r = Reader::new(raw, opts)?;
+    let union = M::schema().map_or(0, |s| s.flags & MSG_JSON_UNION_MASK);
+    if union != 0 {
+        let tmp = read_json_union_value(&mut r, union);
+        r.finish(warnings)?;
+        if let Some(tmp) = tmp {
+            *m = tmp;
+        }
+        return Ok(());
+    }
     read_message(&mut r, m);
     r.finish(warnings)
 }
@@ -1048,11 +1155,26 @@ impl<'a> Reader<'a> {
                 s.len(),
             ));
         }
+        let max_depth = opts.max_depth.min(MAX_DEPTH_LIMIT);
+        // Pre-validate JSON syntax, nesting depth, and trailing tokens in one
+        // zero-alloc O(N) pass (matching Go `encoding/json.Unmarshal`'s
+        // `checkValid`) so malformed delimiters anywhere in the document never
+        // mutate populated maps, optional nested messages, or sibling fields.
+        let end = skip_value(s, 0, usize::from(max_depth))
+            .map_err(|(e, at)| scan_error(e, at, usize::from(max_depth)))?;
+        let trail = skip_ws(s, end);
+        if trail != s.len() {
+            return Err(err_at(
+                WireErrorKind::Json,
+                "invalid character after top-level value",
+                trail,
+            ));
+        }
         Ok(Self {
             s,
             i: 0,
             depth: 0,
-            max_depth: opts.max_depth.min(MAX_DEPTH_LIMIT),
+            max_depth,
             validation: opts.validation,
             budget: Budget::new(opts),
             err: None,
@@ -1097,6 +1219,37 @@ impl<'a> Reader<'a> {
     fn peek(&mut self) -> Option<u8> {
         self.i = skip_ws(self.s, self.i);
         self.s.get(self.i).copied()
+    }
+
+    /// Validates (without consuming) that the next non-whitespace byte is a
+    /// legal delimiter for the enclosing context (`,` / `}` inside an object,
+    /// `,` / `]` inside an array, or EOF at top-level), failing with the
+    /// matching syntax error otherwise.
+    fn expect_enclosing_delimiter(&mut self) -> bool {
+        let next = self.peek();
+        match self.path.last() {
+            None => {
+                if next.is_some() {
+                    self.syntax("invalid character after top-level value");
+                    return false;
+                }
+                true
+            }
+            Some(Seg::Name(_) | Seg::Key(_, _)) => {
+                if !matches!(next, Some(b',' | b'}')) {
+                    self.syntax("expected ',' or '}' after object member");
+                    return false;
+                }
+                true
+            }
+            Some(Seg::Index(_)) => {
+                if !matches!(next, Some(b',' | b']')) {
+                    self.syntax("expected ',' or ']' after array element");
+                    return false;
+                }
+                true
+            }
+        }
     }
 
     /// Consumes a `null` literal if one is next.
@@ -1412,6 +1565,15 @@ pub(crate) fn read_message<M: Message>(r: &mut Reader<'_>, m: &mut M) {
         r.fail(no_schema(M::MSG));
         return;
     };
+    let union = schema.flags & MSG_JSON_UNION_MASK;
+    if union != 0 {
+        if let Some(tmp) = read_json_union_value(r, union) {
+            if r.expect_enclosing_delimiter() {
+                *m = tmp;
+            }
+        }
+        return;
+    }
     if r.take_null() {
         return;
     }
@@ -1467,6 +1629,9 @@ fn read_member<M: Message>(
 fn decode_field<M: Message>(r: &mut Reader<'_>, m: &mut M, idx: usize, name: &'static str) {
     r.path.push(Seg::Name(name));
     m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), r);
+    if r.ok() {
+        let _ = r.expect_enclosing_delimiter();
+    }
     r.path.pop();
 }
 
@@ -1508,7 +1673,18 @@ impl ValueVisitorMut for InlineProbe<'_, '_> {
         decode_field(self.r, v, idx, schema.json_name(idx).unwrap_or(""));
     }
     fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
-        v.get_or_insert_with(T::default).accept_mut(self);
+        if let Some(inner) = v.as_mut() {
+            inner.accept_mut(self);
+        } else {
+            if T::DEFAULT_HEAP_BYTES > 0 && !self.r.charge_bytes(T::DEFAULT_HEAP_BYTES) {
+                return;
+            }
+            let mut tmp = T::default();
+            tmp.accept_mut(self);
+            if self.found && self.r.ok() {
+                *v = Some(tmp);
+            }
+        }
     }
     fn list<T: Value + Default>(&mut self, _: &mut Vec<T>) {}
     fn map<T: Value + Default>(&mut self, _: &mut BTreeMap<String, T>) {}
@@ -1520,54 +1696,163 @@ impl FieldVisitorMut for Reader<'_> {
     }
 }
 
+struct SetBoolTrue;
+
+impl FieldVisitorMut for SetBoolTrue {
+    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
+        value.accept_mut(self);
+    }
+}
+
+impl ValueVisitorMut for SetBoolTrue {
+    fn bool(&mut self, v: &mut bool) {
+        *v = true;
+    }
+    fn i32(&mut self, _: &mut i32) {}
+    fn i64(&mut self, _: &mut i64) {}
+    fn u32(&mut self, _: &mut u32) {}
+    fn u64(&mut self, _: &mut u64) {}
+    fn f64(&mut self, _: &mut f64) {}
+    fn string(&mut self, _: &mut String) {}
+    fn bytes(&mut self, _: &mut Vec<u8>) {}
+    fn well_known<W: WellKnown>(&mut self, _: &mut W) {}
+    fn message<M: Message>(&mut self, _: &mut M) {}
+    fn option<T: Value + Default>(&mut self, _: &mut Option<T>) {}
+    fn list<T: Value + Default>(&mut self, _: &mut Vec<T>) {}
+    fn map<T: Value + Default>(&mut self, _: &mut BTreeMap<String, T>) {}
+}
+
+fn read_json_union_value<M: Message>(r: &mut Reader<'_>, union: u8) -> Option<M> {
+    // Match upstream `apiextensions/v1/marshal.go`:
+    // 1. Decode into a fresh temporary and return it ONLY on success so callers
+    //    (including top-level `decode_json_into`, which defers `*m = tmp` until
+    //    `r.finish()` succeeds) preserve `*m` on any error or trailing token.
+    // 2. Inner schema/array branches use ordinary case-sensitive `json.Unmarshal`
+    //    (accepting unknown/duplicate keys silently without triggering enclosing
+    //    `Strict`/`Warn` field diagnostics), while still sharing the enclosing
+    //    depth and decoded-element/memory `Budget`.
+    let mut tmp = M::default();
+    let saved_validation = r.validation;
+    r.validation = FieldValidation::Ignore;
+    match union {
+        MSG_JSON_SCHEMA_OR_BOOL => match r.peek() {
+            Some(b'{') => {
+                tmp.visit_field_mut(0, &mut SetBoolTrue);
+                tmp.visit_field_mut(1, r);
+            }
+            Some(b't' | b'f') => {
+                tmp.visit_field_mut(0, r);
+            }
+            _ => r.fail(err_at(
+                WireErrorKind::Json,
+                "boolean or JSON schema expected",
+                r.i,
+            )),
+        },
+        MSG_JSON_SCHEMA_OR_ARRAY | MSG_JSON_SCHEMA_OR_STRING_ARRAY => match r.peek() {
+            Some(b'{') => {
+                tmp.visit_field_mut(0, r);
+            }
+            Some(b'[') => {
+                tmp.visit_field_mut(1, r);
+            }
+            _ => {
+                let _ = r.value_span();
+            }
+        },
+        _ => {}
+    }
+    r.validation = saved_validation;
+    r.ok().then_some(tmp)
+}
+
 impl ValueVisitorMut for Reader<'_> {
     fn bool(&mut self, v: &mut bool) {
-        match self.peek() {
+        let val = match self.peek() {
             Some(b't') if self.s.get(self.i..self.i + 4) == Some(b"true") => {
                 self.i += 4;
-                *v = true;
+                true
             }
             Some(b'f') if self.s.get(self.i..self.i + 5) == Some(b"false") => {
                 self.i += 5;
-                *v = false;
+                false
             }
-            _ if self.take_null() => {}
-            _ => self.type_error("bool"),
+            _ if self.take_null() => {
+                let _ = self.expect_enclosing_delimiter();
+                return;
+            }
+            _ => {
+                self.type_error("bool");
+                return;
+            }
+        };
+        if self.expect_enclosing_delimiter() {
+            *v = val;
         }
     }
     fn i32(&mut self, v: &mut i32) {
         if let Some(x) = self.read_int(i64::from(i32::MIN), i64::from(i32::MAX), "int32") {
-            *v = i32::try_from(x).unwrap_or_default();
+            if self.expect_enclosing_delimiter() {
+                *v = i32::try_from(x).unwrap_or_default();
+            }
         }
     }
     fn i64(&mut self, v: &mut i64) {
         if let Some(x) = self.read_int(i64::MIN, i64::MAX, "int64") {
-            *v = x;
+            if self.expect_enclosing_delimiter() {
+                *v = x;
+            }
         }
     }
     fn u32(&mut self, v: &mut u32) {
         if let Some(x) = self.read_uint(u64::from(u32::MAX), "uint32") {
-            *v = u32::try_from(x).unwrap_or_default();
+            if self.expect_enclosing_delimiter() {
+                *v = u32::try_from(x).unwrap_or_default();
+            }
         }
     }
     fn u64(&mut self, v: &mut u64) {
         if let Some(x) = self.read_uint(u64::MAX, "uint64") {
-            *v = x;
+            if self.expect_enclosing_delimiter() {
+                *v = x;
+            }
         }
     }
     fn f64(&mut self, v: &mut f64) {
         if let Some(x) = self.read_f64() {
-            *v = x;
+            if self.expect_enclosing_delimiter() {
+                *v = x;
+            }
         }
     }
     fn string(&mut self, v: &mut String) {
-        if !self.take_null() {
-            self.read_str_into(v);
+        if self.take_null() {
+            let _ = self.expect_enclosing_delimiter();
+            return;
+        }
+        if self.peek() != Some(b'"') {
+            self.type_error("string");
+            return;
+        }
+        let start = self.i;
+        let Some(end) = scan_string(self.s, start) else {
+            self.syntax("invalid string literal");
+            return;
+        };
+        self.i = end;
+        if !self.expect_enclosing_delimiter() {
+            return;
+        }
+        v.clear();
+        if decode_json_string(self.s, start, v).is_err() {
+            self.syntax("invalid string literal");
         }
     }
     fn bytes(&mut self, v: &mut Vec<u8>) {
         if self.take_null() {
-            v.clear();
+            if self.expect_enclosing_delimiter() {
+                v.clear();
+            }
             return;
         }
         if self.peek() == Some(b'[') {
@@ -1577,10 +1862,12 @@ impl ValueVisitorMut for Reader<'_> {
             return;
         }
         let mut text = mem::take(&mut self.key);
-        if self.read_str_into(&mut text) {
-            v.clear();
-            if base64_decode(text.as_bytes(), v).is_none() {
+        if self.read_str_into(&mut text) && self.expect_enclosing_delimiter() {
+            let mut tmp = Vec::new();
+            if base64_decode(text.as_bytes(), &mut tmp).is_none() {
                 self.type_error("[]byte (base64)");
+            } else {
+                *v = tmp;
             }
         }
         self.key = text;
@@ -1589,11 +1876,39 @@ impl ValueVisitorMut for Reader<'_> {
         let Some((a, b)) = self.value_span() else {
             return;
         };
+        if !self.expect_enclosing_delimiter() {
+            return;
+        }
         let raw = self.s.get(a..b).unwrap_or_default();
-        let res = WellKnownMut::of(v).map(|w| w.codec().read_json(raw));
-        match res {
-            Some(Ok(())) => {}
-            Some(Err(e)) => self.well_known_error(&e, a),
+        match WellKnownMut::of(v) {
+            Some(WellKnownMut::Any(any)) => {
+                let mut tmp = rk_api_meta::Any::default();
+                match tmp.read_json_bounded(raw, self.budget.bytes_left()) {
+                    Ok(canon_len) => {
+                        if canon_len > 0 && !self.charge_bytes(canon_len) {
+                            return;
+                        }
+                        *any = tmp;
+                    }
+                    Err(e) if e.kind() == rk_api_meta::ErrorKind::BudgetExceeded => {
+                        self.fail(self.budget.memory_exceeded("JSON"));
+                    }
+                    Err(e) => {
+                        self.well_known_error(&e, a);
+                    }
+                }
+            }
+            Some(w) => {
+                if matches!(W::KIND, Kind::Json | Kind::RawExtension | Kind::FieldsV1)
+                    && raw != b"null"
+                    && !self.charge_bytes(raw.len())
+                {
+                    return;
+                }
+                if let Err(e) = w.codec().read_json(raw) {
+                    self.well_known_error(&e, a);
+                }
+            }
             None => self.fail(foreign_well_known(W::KIND)),
         }
     }
@@ -1602,47 +1917,66 @@ impl ValueVisitorMut for Reader<'_> {
     }
     fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
         if self.take_null() {
-            *v = None;
+            if self.expect_enclosing_delimiter() {
+                *v = None;
+            }
+        } else if let Some(inner) = v.as_mut() {
+            inner.accept_mut(self);
         } else {
-            v.get_or_insert_with(T::default).accept_mut(self);
+            if T::DEFAULT_HEAP_BYTES > 0 && !self.charge_bytes(T::DEFAULT_HEAP_BYTES) {
+                return;
+            }
+            let mut tmp = T::default();
+            tmp.accept_mut(self);
+            if self.ok() && self.expect_enclosing_delimiter() {
+                *v = Some(tmp);
+            }
         }
     }
     fn list<T: Value + Default>(&mut self, v: &mut Vec<T>) {
         if self.take_null() {
-            v.clear();
+            if self.expect_enclosing_delimiter() {
+                v.clear();
+            }
             return;
         }
         if !self.open(b'[', "array") {
             return;
         }
-        v.clear();
+        let mut tmp = Vec::new();
         let mut first = true;
         while self.next_elem(&mut first) {
             if !self.charge(core::mem::size_of::<T>()) {
                 return;
             }
             let mut item = T::default();
-            self.path.push(Seg::Index(v.len()));
+            self.path.push(Seg::Index(tmp.len()));
             item.accept_mut(self);
             self.path.pop();
             if !self.ok() {
                 return;
             }
-            v.push(item);
+            tmp.push(item);
+        }
+        if self.ok() && self.expect_enclosing_delimiter() {
+            *v = tmp;
         }
     }
     fn map<T: Value + Default>(&mut self, v: &mut BTreeMap<String, T>) {
         if self.take_null() {
-            v.clear();
+            if self.expect_enclosing_delimiter() {
+                v.clear();
+            }
             return;
         }
         if !self.open(b'{', "map") {
             return;
         }
-        // Duplicates are keys repeated *within this JSON object*: entries
-        // already in `v` (`decode_json_into` merging) are not duplicates.
-        // An initially empty map tracks them for free through `v` itself.
-        let mut seen: Option<BTreeSet<String>> = (!v.is_empty()).then(BTreeSet::new);
+        // Decode into a temporary map so syntax, type, budget, or enclosing
+        // delimiter errors leave `v` untouched. Duplicates are tracked within
+        // this JSON object only (`tmp.contains_key`), so existing keys in `v`
+        // (`decode_json_into` merging) are never flagged as duplicates.
+        let mut tmp = BTreeMap::new();
         let mut first = true;
         while let Some(tok) = self.next_member(&mut first) {
             let entry = core::mem::size_of::<T>() + core::mem::size_of::<String>();
@@ -1650,11 +1984,7 @@ impl ValueVisitorMut for Reader<'_> {
                 return;
             }
             let key = self.key_string(tok);
-            let dup = match seen.as_mut() {
-                Some(seen) => !seen.insert(key.clone()),
-                None => v.contains_key(&key),
-            };
-            if dup {
+            if tmp.contains_key(&key) {
                 self.issue("duplicate", tok);
             }
             let mut item = T::default();
@@ -1664,7 +1994,14 @@ impl ValueVisitorMut for Reader<'_> {
             if !self.ok() {
                 return;
             }
-            v.insert(key, item);
+            tmp.insert(key, item);
+        }
+        if self.ok() && self.expect_enclosing_delimiter() {
+            if v.is_empty() {
+                *v = tmp;
+            } else {
+                v.extend(tmp);
+            }
         }
     }
 }
@@ -1683,6 +2020,19 @@ impl Reader<'_> {
         }
     }
 
+    /// Charges `bytes` against the decoded-memory budget without consuming an
+    /// element slot (for `Option<Box<T>>` and raw well-known copies).
+    #[inline]
+    fn charge_bytes(&mut self, bytes: usize) -> bool {
+        match self.budget.charge_bytes(bytes, "JSON") {
+            Ok(()) => true,
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+
     /// `[]byte` from a JSON array of `0..=255` integers (`null` elements
     /// leave `0`, like `encoding/json`). Each element is charged one
     /// decoded element and one byte, like any other JSON array item.
@@ -1690,13 +2040,13 @@ impl Reader<'_> {
         if !self.open(b'[', "[]byte") {
             return;
         }
-        v.clear();
+        let mut tmp = Vec::new();
         let mut first = true;
         while self.next_elem(&mut first) {
             if !self.charge(core::mem::size_of::<u8>()) {
                 return;
             }
-            self.path.push(Seg::Index(v.len()));
+            self.path.push(Seg::Index(tmp.len()));
             let b = self
                 .read_uint(u64::from(u8::MAX), "uint8")
                 .and_then(|x| u8::try_from(x).ok())
@@ -1705,7 +2055,10 @@ impl Reader<'_> {
             if !self.ok() {
                 return;
             }
-            v.push(b);
+            tmp.push(b);
+        }
+        if self.ok() && self.expect_enclosing_delimiter() {
+            *v = tmp;
         }
     }
 }

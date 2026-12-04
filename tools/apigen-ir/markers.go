@@ -115,11 +115,19 @@ func (x *extractor) applyFieldMarkers(g *groupState, src *pkgSource, m *msgState
 		return fmt.Errorf("unknown map/struct type %q", f.MapType)
 	}
 	isList := f.Type.Shape == "list"
+	isBytesSlice := f.Type.Shape == "value" && f.Type.Kind == "bytes"
 	switch f.ListType {
 	case "":
 	case "atomic", "set":
-		if !isList {
-			return fmt.Errorf("+listType=%s on a non-list field", f.ListType)
+		if !isList && !(f.ListType == "atomic" && isBytesSlice) {
+			id := g.spec.key + "." + m.ir.Name + "." + f.Go
+			// Upstream k8s.io/api v0.37.3 typo: stray +listType=atomic comment on
+			// deprecated ValidatingWebhook.SideEffects (*SideEffectClass string ptr).
+			if id == "admissionregistration/v1beta1.ValidatingWebhook.SideEffects" && f.ListType == "atomic" {
+				f.ListType = ""
+			} else {
+				return fmt.Errorf("+listType=%s on a non-list field", f.ListType)
+			}
 		}
 	case "map":
 		if !isList || f.Type.Kind != "msg" || len(f.ListMapKeys) == 0 {

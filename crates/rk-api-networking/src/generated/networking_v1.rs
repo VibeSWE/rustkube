@@ -18,7 +18,7 @@ use rk_api_core::generated::core_v1;
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 358;
+pub const MSG_BASE: MsgId = 392;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 35;
@@ -42,7 +42,7 @@ pub struct HTTPIngressPath {
 
 impl HTTPIngressPath {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 358;
+    pub const MSG: MsgId = 392;
 }
 
 impl Value for HTTPIngressPath {
@@ -57,7 +57,7 @@ impl Value for HTTPIngressPath {
 }
 
 impl Message for HTTPIngressPath {
-    const MSG: MsgId = 358;
+    const MSG: MsgId = 392;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -95,7 +95,7 @@ pub struct HTTPIngressRuleValue {
 
 impl HTTPIngressRuleValue {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 359;
+    pub const MSG: MsgId = 393;
 }
 
 impl Value for HTTPIngressRuleValue {
@@ -110,7 +110,7 @@ impl Value for HTTPIngressRuleValue {
 }
 
 impl Message for HTTPIngressRuleValue {
-    const MSG: MsgId = 359;
+    const MSG: MsgId = 393;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -148,7 +148,7 @@ pub struct IPAddress {
 
 impl IPAddress {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 360;
+    pub const MSG: MsgId = 394;
 }
 
 impl Value for IPAddress {
@@ -163,7 +163,7 @@ impl Value for IPAddress {
 }
 
 impl Message for IPAddress {
-    const MSG: MsgId = 360;
+    const MSG: MsgId = 394;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IPAddress"));
 
@@ -206,7 +206,7 @@ pub struct IPAddressList {
 
 impl IPAddressList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 361;
+    pub const MSG: MsgId = 395;
 }
 
 impl Value for IPAddressList {
@@ -221,7 +221,7 @@ impl Value for IPAddressList {
 }
 
 impl Message for IPAddressList {
-    const MSG: MsgId = 361;
+    const MSG: MsgId = 395;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IPAddressList"));
 
@@ -260,7 +260,7 @@ pub struct IPAddressSpec {
 
 impl IPAddressSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 362;
+    pub const MSG: MsgId = 396;
 }
 
 impl Value for IPAddressSpec {
@@ -275,7 +275,7 @@ impl Value for IPAddressSpec {
 }
 
 impl Message for IPAddressSpec {
-    const MSG: MsgId = 362;
+    const MSG: MsgId = 396;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -311,7 +311,7 @@ pub struct IPBlock {
 
 impl IPBlock {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 363;
+    pub const MSG: MsgId = 397;
 }
 
 impl Value for IPBlock {
@@ -326,7 +326,7 @@ impl Value for IPBlock {
 }
 
 impl Message for IPBlock {
-    const MSG: MsgId = 363;
+    const MSG: MsgId = 397;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -368,7 +368,7 @@ pub struct Ingress {
 
 impl Ingress {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 364;
+    pub const MSG: MsgId = 398;
 }
 
 impl Value for Ingress {
@@ -383,7 +383,7 @@ impl Value for Ingress {
 }
 
 impl Message for Ingress {
-    const MSG: MsgId = 364;
+    const MSG: MsgId = 398;
     const FIELD_COUNT: u8 = 4;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "Ingress"));
 
@@ -426,7 +426,7 @@ pub struct IngressBackend {
 
 impl IngressBackend {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 365;
+    pub const MSG: MsgId = 399;
 }
 
 impl Value for IngressBackend {
@@ -441,7 +441,7 @@ impl Value for IngressBackend {
 }
 
 impl Message for IngressBackend {
-    const MSG: MsgId = 365;
+    const MSG: MsgId = 399;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -481,7 +481,7 @@ pub struct IngressClass {
 
 impl IngressClass {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 366;
+    pub const MSG: MsgId = 400;
 }
 
 impl Value for IngressClass {
@@ -496,7 +496,7 @@ impl Value for IngressClass {
 }
 
 impl Message for IngressClass {
-    const MSG: MsgId = 366;
+    const MSG: MsgId = 400;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IngressClass"));
 
@@ -539,7 +539,7 @@ pub struct IngressClassList {
 
 impl IngressClassList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 367;
+    pub const MSG: MsgId = 401;
 }
 
 impl Value for IngressClassList {
@@ -554,7 +554,7 @@ impl Value for IngressClassList {
 }
 
 impl Message for IngressClassList {
-    const MSG: MsgId = 367;
+    const MSG: MsgId = 401;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IngressClassList"));
 
@@ -601,7 +601,7 @@ pub struct IngressClassParametersReference {
 
 impl IngressClassParametersReference {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 368;
+    pub const MSG: MsgId = 402;
 }
 
 impl Value for IngressClassParametersReference {
@@ -616,7 +616,7 @@ impl Value for IngressClassParametersReference {
 }
 
 impl Message for IngressClassParametersReference {
-    const MSG: MsgId = 368;
+    const MSG: MsgId = 402;
     const FIELD_COUNT: u8 = 5;
 
     #[inline]
@@ -660,7 +660,7 @@ pub struct IngressClassSpec {
 
 impl IngressClassSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 369;
+    pub const MSG: MsgId = 403;
 }
 
 impl Value for IngressClassSpec {
@@ -675,7 +675,7 @@ impl Value for IngressClassSpec {
 }
 
 impl Message for IngressClassSpec {
-    const MSG: MsgId = 369;
+    const MSG: MsgId = 403;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -715,7 +715,7 @@ pub struct IngressList {
 
 impl IngressList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 370;
+    pub const MSG: MsgId = 404;
 }
 
 impl Value for IngressList {
@@ -730,7 +730,7 @@ impl Value for IngressList {
 }
 
 impl Message for IngressList {
-    const MSG: MsgId = 370;
+    const MSG: MsgId = 404;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "IngressList"));
 
@@ -773,7 +773,7 @@ pub struct IngressLoadBalancerIngress {
 
 impl IngressLoadBalancerIngress {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 371;
+    pub const MSG: MsgId = 405;
 }
 
 impl Value for IngressLoadBalancerIngress {
@@ -788,7 +788,7 @@ impl Value for IngressLoadBalancerIngress {
 }
 
 impl Message for IngressLoadBalancerIngress {
-    const MSG: MsgId = 371;
+    const MSG: MsgId = 405;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -826,7 +826,7 @@ pub struct IngressLoadBalancerStatus {
 
 impl IngressLoadBalancerStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 372;
+    pub const MSG: MsgId = 406;
 }
 
 impl Value for IngressLoadBalancerStatus {
@@ -841,7 +841,7 @@ impl Value for IngressLoadBalancerStatus {
 }
 
 impl Message for IngressLoadBalancerStatus {
-    const MSG: MsgId = 372;
+    const MSG: MsgId = 406;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -879,7 +879,7 @@ pub struct IngressPortStatus {
 
 impl IngressPortStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 373;
+    pub const MSG: MsgId = 407;
 }
 
 impl Value for IngressPortStatus {
@@ -894,7 +894,7 @@ impl Value for IngressPortStatus {
 }
 
 impl Message for IngressPortStatus {
-    const MSG: MsgId = 373;
+    const MSG: MsgId = 407;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -934,7 +934,7 @@ pub struct IngressRule {
 
 impl IngressRule {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 374;
+    pub const MSG: MsgId = 408;
 }
 
 impl Value for IngressRule {
@@ -949,7 +949,7 @@ impl Value for IngressRule {
 }
 
 impl Message for IngressRule {
-    const MSG: MsgId = 374;
+    const MSG: MsgId = 408;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -985,7 +985,7 @@ pub struct IngressRuleValue {
 
 impl IngressRuleValue {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 375;
+    pub const MSG: MsgId = 409;
 }
 
 impl Value for IngressRuleValue {
@@ -1000,7 +1000,7 @@ impl Value for IngressRuleValue {
 }
 
 impl Message for IngressRuleValue {
-    const MSG: MsgId = 375;
+    const MSG: MsgId = 409;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -1036,7 +1036,7 @@ pub struct IngressServiceBackend {
 
 impl IngressServiceBackend {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 376;
+    pub const MSG: MsgId = 410;
 }
 
 impl Value for IngressServiceBackend {
@@ -1051,7 +1051,7 @@ impl Value for IngressServiceBackend {
 }
 
 impl Message for IngressServiceBackend {
-    const MSG: MsgId = 376;
+    const MSG: MsgId = 410;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1093,7 +1093,7 @@ pub struct IngressSpec {
 
 impl IngressSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 377;
+    pub const MSG: MsgId = 411;
 }
 
 impl Value for IngressSpec {
@@ -1108,7 +1108,7 @@ impl Value for IngressSpec {
 }
 
 impl Message for IngressSpec {
-    const MSG: MsgId = 377;
+    const MSG: MsgId = 411;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -1148,7 +1148,7 @@ pub struct IngressStatus {
 
 impl IngressStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 378;
+    pub const MSG: MsgId = 412;
 }
 
 impl Value for IngressStatus {
@@ -1163,7 +1163,7 @@ impl Value for IngressStatus {
 }
 
 impl Message for IngressStatus {
-    const MSG: MsgId = 378;
+    const MSG: MsgId = 412;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -1199,7 +1199,7 @@ pub struct IngressTLS {
 
 impl IngressTLS {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 379;
+    pub const MSG: MsgId = 413;
 }
 
 impl Value for IngressTLS {
@@ -1214,7 +1214,7 @@ impl Value for IngressTLS {
 }
 
 impl Message for IngressTLS {
-    const MSG: MsgId = 379;
+    const MSG: MsgId = 413;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1254,7 +1254,7 @@ pub struct NetworkPolicy {
 
 impl NetworkPolicy {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 380;
+    pub const MSG: MsgId = 414;
 }
 
 impl Value for NetworkPolicy {
@@ -1269,7 +1269,7 @@ impl Value for NetworkPolicy {
 }
 
 impl Message for NetworkPolicy {
-    const MSG: MsgId = 380;
+    const MSG: MsgId = 414;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "NetworkPolicy"));
 
@@ -1310,7 +1310,7 @@ pub struct NetworkPolicyEgressRule {
 
 impl NetworkPolicyEgressRule {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 381;
+    pub const MSG: MsgId = 415;
 }
 
 impl Value for NetworkPolicyEgressRule {
@@ -1325,7 +1325,7 @@ impl Value for NetworkPolicyEgressRule {
 }
 
 impl Message for NetworkPolicyEgressRule {
-    const MSG: MsgId = 381;
+    const MSG: MsgId = 415;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1363,7 +1363,7 @@ pub struct NetworkPolicyIngressRule {
 
 impl NetworkPolicyIngressRule {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 382;
+    pub const MSG: MsgId = 416;
 }
 
 impl Value for NetworkPolicyIngressRule {
@@ -1378,7 +1378,7 @@ impl Value for NetworkPolicyIngressRule {
 }
 
 impl Message for NetworkPolicyIngressRule {
-    const MSG: MsgId = 382;
+    const MSG: MsgId = 416;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1418,7 +1418,7 @@ pub struct NetworkPolicyList {
 
 impl NetworkPolicyList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 383;
+    pub const MSG: MsgId = 417;
 }
 
 impl Value for NetworkPolicyList {
@@ -1433,7 +1433,7 @@ impl Value for NetworkPolicyList {
 }
 
 impl Message for NetworkPolicyList {
-    const MSG: MsgId = 383;
+    const MSG: MsgId = 417;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "NetworkPolicyList"));
 
@@ -1476,7 +1476,7 @@ pub struct NetworkPolicyPeer {
 
 impl NetworkPolicyPeer {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 384;
+    pub const MSG: MsgId = 418;
 }
 
 impl Value for NetworkPolicyPeer {
@@ -1491,7 +1491,7 @@ impl Value for NetworkPolicyPeer {
 }
 
 impl Message for NetworkPolicyPeer {
-    const MSG: MsgId = 384;
+    const MSG: MsgId = 418;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -1533,7 +1533,7 @@ pub struct NetworkPolicyPort {
 
 impl NetworkPolicyPort {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 385;
+    pub const MSG: MsgId = 419;
 }
 
 impl Value for NetworkPolicyPort {
@@ -1548,7 +1548,7 @@ impl Value for NetworkPolicyPort {
 }
 
 impl Message for NetworkPolicyPort {
-    const MSG: MsgId = 385;
+    const MSG: MsgId = 419;
     const FIELD_COUNT: u8 = 3;
 
     #[inline]
@@ -1592,7 +1592,7 @@ pub struct NetworkPolicySpec {
 
 impl NetworkPolicySpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 386;
+    pub const MSG: MsgId = 420;
 }
 
 impl Value for NetworkPolicySpec {
@@ -1607,7 +1607,7 @@ impl Value for NetworkPolicySpec {
 }
 
 impl Message for NetworkPolicySpec {
-    const MSG: MsgId = 386;
+    const MSG: MsgId = 420;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -1653,7 +1653,7 @@ pub struct ParentReference {
 
 impl ParentReference {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 387;
+    pub const MSG: MsgId = 421;
 }
 
 impl Value for ParentReference {
@@ -1668,7 +1668,7 @@ impl Value for ParentReference {
 }
 
 impl Message for ParentReference {
-    const MSG: MsgId = 387;
+    const MSG: MsgId = 421;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -1710,7 +1710,7 @@ pub struct ServiceBackendPort {
 
 impl ServiceBackendPort {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 388;
+    pub const MSG: MsgId = 422;
 }
 
 impl Value for ServiceBackendPort {
@@ -1725,7 +1725,7 @@ impl Value for ServiceBackendPort {
 }
 
 impl Message for ServiceBackendPort {
-    const MSG: MsgId = 388;
+    const MSG: MsgId = 422;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -1767,7 +1767,7 @@ pub struct ServiceCIDR {
 
 impl ServiceCIDR {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 389;
+    pub const MSG: MsgId = 423;
 }
 
 impl Value for ServiceCIDR {
@@ -1782,7 +1782,7 @@ impl Value for ServiceCIDR {
 }
 
 impl Message for ServiceCIDR {
-    const MSG: MsgId = 389;
+    const MSG: MsgId = 423;
     const FIELD_COUNT: u8 = 4;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ServiceCIDR"));
 
@@ -1827,7 +1827,7 @@ pub struct ServiceCIDRList {
 
 impl ServiceCIDRList {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 390;
+    pub const MSG: MsgId = 424;
 }
 
 impl Value for ServiceCIDRList {
@@ -1842,7 +1842,7 @@ impl Value for ServiceCIDRList {
 }
 
 impl Message for ServiceCIDRList {
-    const MSG: MsgId = 390;
+    const MSG: MsgId = 424;
     const FIELD_COUNT: u8 = 3;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "ServiceCIDRList"));
 
@@ -1881,7 +1881,7 @@ pub struct ServiceCIDRSpec {
 
 impl ServiceCIDRSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 391;
+    pub const MSG: MsgId = 425;
 }
 
 impl Value for ServiceCIDRSpec {
@@ -1896,7 +1896,7 @@ impl Value for ServiceCIDRSpec {
 }
 
 impl Message for ServiceCIDRSpec {
-    const MSG: MsgId = 391;
+    const MSG: MsgId = 425;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -1930,7 +1930,7 @@ pub struct ServiceCIDRStatus {
 
 impl ServiceCIDRStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 392;
+    pub const MSG: MsgId = 426;
 }
 
 impl Value for ServiceCIDRStatus {
@@ -1945,7 +1945,7 @@ impl Value for ServiceCIDRStatus {
 }
 
 impl Message for ServiceCIDRStatus {
-    const MSG: MsgId = 392;
+    const MSG: MsgId = 426;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -1990,41 +1990,41 @@ pub static NAMES: [u8; 1047] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 35] = [
-    MessageDesc::new(0, 15, 0, 3, 0, 3, 0, 3, 0), // 358 HTTPIngressPath
-    MessageDesc::new(34, 20, 3, 1, 3, 1, 4, 1, 0), // 359 HTTPIngressRuleValue
-    MessageDesc::new(59, 9, 4, 3, 4, 2, 6, 2, 1), // 360 IPAddress
-    MessageDesc::new(80, 13, 7, 3, 6, 2, 9, 2, 1), // 361 IPAddressList
-    MessageDesc::new(98, 13, 10, 1, 8, 1, 12, 1, 0), // 362 IPAddressSpec
-    MessageDesc::new(120, 7, 11, 2, 9, 2, 14, 2, 0), // 363 IPBlock
-    MessageDesc::new(4, 7, 13, 4, 11, 3, 17, 3, 1), // 364 Ingress
-    MessageDesc::new(143, 14, 17, 2, 14, 2, 21, 4, 0), // 365 IngressBackend
-    MessageDesc::new(172, 12, 19, 3, 16, 2, 26, 2, 1), // 366 IngressClass
-    MessageDesc::new(184, 16, 22, 3, 18, 2, 29, 2, 1), // 367 IngressClassList
-    MessageDesc::new(200, 31, 25, 5, 20, 5, 32, 5, 0), // 368 IngressClassParametersReference
-    MessageDesc::new(261, 16, 30, 2, 25, 2, 38, 2, 0), // 369 IngressClassSpec
-    MessageDesc::new(297, 11, 32, 3, 27, 2, 41, 2, 1), // 370 IngressList
-    MessageDesc::new(308, 26, 35, 3, 29, 3, 44, 4, 0), // 371 IngressLoadBalancerIngress
-    MessageDesc::new(349, 25, 38, 1, 32, 1, 49, 1, 0), // 372 IngressLoadBalancerStatus
-    MessageDesc::new(381, 17, 39, 3, 33, 3, 51, 3, 0), // 373 IngressPortStatus
-    MessageDesc::new(38, 11, 42, 2, 36, 2, 55, 2, 0), // 374 IngressRule
-    MessageDesc::new(38, 16, 44, 1, 38, 1, 58, 1, 0), // 375 IngressRuleValue
-    MessageDesc::new(415, 21, 45, 2, 39, 2, 60, 2, 0), // 376 IngressServiceBackend
-    MessageDesc::new(436, 11, 47, 4, 41, 4, 63, 4, 0), // 377 IngressSpec
-    MessageDesc::new(485, 13, 51, 1, 45, 1, 68, 1, 0), // 378 IngressStatus
-    MessageDesc::new(510, 10, 52, 2, 46, 2, 70, 2, 0), // 379 IngressTLS
-    MessageDesc::new(535, 13, 54, 3, 48, 2, 73, 2, 1), // 380 NetworkPolicy
-    MessageDesc::new(548, 23, 57, 2, 50, 2, 76, 2, 0), // 381 NetworkPolicyEgressRule
-    MessageDesc::new(571, 24, 59, 2, 52, 2, 79, 2, 0), // 382 NetworkPolicyIngressRule
-    MessageDesc::new(599, 17, 61, 3, 54, 2, 82, 2, 1), // 383 NetworkPolicyList
-    MessageDesc::new(616, 17, 64, 3, 56, 3, 85, 3, 0), // 384 NetworkPolicyPeer
-    MessageDesc::new(668, 17, 67, 3, 59, 3, 89, 3, 0), // 385 NetworkPolicyPort
-    MessageDesc::new(692, 17, 70, 4, 62, 4, 93, 4, 0), // 386 NetworkPolicySpec
-    MessageDesc::new(726, 15, 74, 4, 66, 4, 98, 4, 0), // 387 ParentReference
-    MessageDesc::new(746, 18, 78, 2, 70, 2, 103, 2, 4), // 388 ServiceBackendPort
-    MessageDesc::new(770, 11, 80, 4, 72, 3, 106, 3, 1), // 389 ServiceCIDR
-    MessageDesc::new(781, 15, 84, 3, 75, 2, 110, 2, 1), // 390 ServiceCIDRList
-    MessageDesc::new(796, 15, 87, 1, 77, 1, 113, 1, 0), // 391 ServiceCIDRSpec
-    MessageDesc::new(816, 17, 88, 1, 78, 1, 115, 1, 0), // 392 ServiceCIDRStatus
+    MessageDesc::new(0, 15, 0, 3, 0, 3, 0, 3, 0), // 392 HTTPIngressPath
+    MessageDesc::new(34, 20, 3, 1, 3, 1, 4, 1, 0), // 393 HTTPIngressRuleValue
+    MessageDesc::new(59, 9, 4, 3, 4, 2, 6, 2, 1), // 394 IPAddress
+    MessageDesc::new(80, 13, 7, 3, 6, 2, 9, 2, 1), // 395 IPAddressList
+    MessageDesc::new(98, 13, 10, 1, 8, 1, 12, 1, 0), // 396 IPAddressSpec
+    MessageDesc::new(120, 7, 11, 2, 9, 2, 14, 2, 0), // 397 IPBlock
+    MessageDesc::new(4, 7, 13, 4, 11, 3, 17, 3, 1), // 398 Ingress
+    MessageDesc::new(143, 14, 17, 2, 14, 2, 21, 4, 0), // 399 IngressBackend
+    MessageDesc::new(172, 12, 19, 3, 16, 2, 26, 2, 1), // 400 IngressClass
+    MessageDesc::new(184, 16, 22, 3, 18, 2, 29, 2, 1), // 401 IngressClassList
+    MessageDesc::new(200, 31, 25, 5, 20, 5, 32, 5, 0), // 402 IngressClassParametersReference
+    MessageDesc::new(261, 16, 30, 2, 25, 2, 38, 2, 0), // 403 IngressClassSpec
+    MessageDesc::new(297, 11, 32, 3, 27, 2, 41, 2, 1), // 404 IngressList
+    MessageDesc::new(308, 26, 35, 3, 29, 3, 44, 4, 0), // 405 IngressLoadBalancerIngress
+    MessageDesc::new(349, 25, 38, 1, 32, 1, 49, 1, 0), // 406 IngressLoadBalancerStatus
+    MessageDesc::new(381, 17, 39, 3, 33, 3, 51, 3, 0), // 407 IngressPortStatus
+    MessageDesc::new(38, 11, 42, 2, 36, 2, 55, 2, 0), // 408 IngressRule
+    MessageDesc::new(38, 16, 44, 1, 38, 1, 58, 1, 0), // 409 IngressRuleValue
+    MessageDesc::new(415, 21, 45, 2, 39, 2, 60, 2, 0), // 410 IngressServiceBackend
+    MessageDesc::new(436, 11, 47, 4, 41, 4, 63, 4, 0), // 411 IngressSpec
+    MessageDesc::new(485, 13, 51, 1, 45, 1, 68, 1, 0), // 412 IngressStatus
+    MessageDesc::new(510, 10, 52, 2, 46, 2, 70, 2, 0), // 413 IngressTLS
+    MessageDesc::new(535, 13, 54, 3, 48, 2, 73, 2, 1), // 414 NetworkPolicy
+    MessageDesc::new(548, 23, 57, 2, 50, 2, 76, 2, 0), // 415 NetworkPolicyEgressRule
+    MessageDesc::new(571, 24, 59, 2, 52, 2, 79, 2, 0), // 416 NetworkPolicyIngressRule
+    MessageDesc::new(599, 17, 61, 3, 54, 2, 82, 2, 1), // 417 NetworkPolicyList
+    MessageDesc::new(616, 17, 64, 3, 56, 3, 85, 3, 0), // 418 NetworkPolicyPeer
+    MessageDesc::new(668, 17, 67, 3, 59, 3, 89, 3, 0), // 419 NetworkPolicyPort
+    MessageDesc::new(692, 17, 70, 4, 62, 4, 93, 4, 0), // 420 NetworkPolicySpec
+    MessageDesc::new(726, 15, 74, 4, 66, 4, 98, 4, 0), // 421 ParentReference
+    MessageDesc::new(746, 18, 78, 2, 70, 2, 103, 2, 4), // 422 ServiceBackendPort
+    MessageDesc::new(770, 11, 80, 4, 72, 3, 106, 3, 1), // 423 ServiceCIDR
+    MessageDesc::new(781, 15, 84, 3, 75, 2, 110, 2, 1), // 424 ServiceCIDRList
+    MessageDesc::new(796, 15, 87, 1, 77, 1, 113, 1, 0), // 425 ServiceCIDRSpec
+    MessageDesc::new(816, 17, 88, 1, 78, 1, 115, 1, 0), // 426 ServiceCIDRStatus
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
@@ -2033,38 +2033,38 @@ pub static FIELDS: [FieldDesc; 89] = [
     // HTTPIngressPath
     FieldDesc::new(1, 15, 4, Kind::Str, Shape::Value, NO_MSG, 33), // path
     FieldDesc::new(3, 19, 8, Kind::Str, Shape::Opt, NO_MSG, 0), // pathType
-    FieldDesc::new(2, 27, 7, Kind::Msg, Shape::Value, 365, 0), // backend
+    FieldDesc::new(2, 27, 7, Kind::Msg, Shape::Value, 399, 0), // backend
     // HTTPIngressRuleValue
-    FieldDesc::new(1, 54, 5, Kind::Msg, Shape::List, 358, 8), // paths
+    FieldDesc::new(1, 54, 5, Kind::Msg, Shape::List, 392, 8), // paths
     // IPAddress
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 362, 1), // spec
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 396, 1), // spec
     // IPAddressList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 360, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 394, 8), // items
     // IPAddressSpec
-    FieldDesc::new(1, 111, 9, Kind::Msg, Shape::Opt, 387, 1), // parentRef
+    FieldDesc::new(1, 111, 9, Kind::Msg, Shape::Opt, 421, 1), // parentRef
     // IPBlock
     FieldDesc::new(1, 127, 4, Kind::Str, Shape::Value, NO_MSG, 0), // cidr
     FieldDesc::new(2, 131, 6, Kind::Str, Shape::List, NO_MSG, 33), // except
     // Ingress
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 377, 33), // spec
-    FieldDesc::new(3, 137, 6, Kind::Msg, Shape::Value, 378, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 411, 33), // spec
+    FieldDesc::new(3, 137, 6, Kind::Msg, Shape::Value, 412, 33), // status
     // IngressBackend
-    FieldDesc::new(4, 157, 7, Kind::Msg, Shape::Opt, 376, 33), // service
-    FieldDesc::new(3, 164, 8, Kind::Msg, Shape::Opt, 265, 33), // resource
+    FieldDesc::new(4, 157, 7, Kind::Msg, Shape::Opt, 410, 33), // service
+    FieldDesc::new(3, 164, 8, Kind::Msg, Shape::Opt, 266, 33), // resource
     // IngressClass
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 369, 33), // spec
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 403, 33), // spec
     // IngressClassList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 366, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 400, 8), // items
     // IngressClassParametersReference
     FieldDesc::new(1, 231, 8, Kind::Str, Shape::Opt, NO_MSG, 33), // apiGroup
     FieldDesc::new(2, 239, 4, Kind::Str, Shape::Value, NO_MSG, 0), // kind
@@ -2073,65 +2073,65 @@ pub static FIELDS: [FieldDesc; 89] = [
     FieldDesc::new(5, 252, 9, Kind::Str, Shape::Opt, NO_MSG, 33), // namespace
     // IngressClassSpec
     FieldDesc::new(1, 277, 10, Kind::Str, Shape::Value, NO_MSG, 1), // controller
-    FieldDesc::new(2, 287, 10, Kind::Msg, Shape::Opt, 368, 33), // parameters
+    FieldDesc::new(2, 287, 10, Kind::Msg, Shape::Opt, 402, 33), // parameters
     // IngressList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 364, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 398, 8), // items
     // IngressLoadBalancerIngress
     FieldDesc::new(1, 334, 2, Kind::Str, Shape::Value, NO_MSG, 33), // ip
     FieldDesc::new(2, 336, 8, Kind::Str, Shape::Value, NO_MSG, 33), // hostname
-    FieldDesc::new(4, 344, 5, Kind::Msg, Shape::List, 373, 33), // ports
+    FieldDesc::new(4, 344, 5, Kind::Msg, Shape::List, 407, 33), // ports
     // IngressLoadBalancerStatus
-    FieldDesc::new(1, 374, 7, Kind::Msg, Shape::List, 371, 33), // ingress
+    FieldDesc::new(1, 374, 7, Kind::Msg, Shape::List, 405, 33), // ingress
     // IngressPortStatus
     FieldDesc::new(1, 344, 4, Kind::I32, Shape::Value, NO_MSG, 0), // port
     FieldDesc::new(2, 398, 8, Kind::Str, Shape::Value, NO_MSG, 0), // protocol
     FieldDesc::new(3, 406, 5, Kind::Str, Shape::Opt, NO_MSG, 33), // error
     // IngressRule
     FieldDesc::new(1, 336, 4, Kind::Str, Shape::Value, NO_MSG, 33), // host
-    FieldDesc::new(2, 0, 0, Kind::Msg, Shape::Value, 375, 36), // IngressRuleValue
+    FieldDesc::new(2, 0, 0, Kind::Msg, Shape::Value, 409, 36), // IngressRuleValue
     // IngressRuleValue
-    FieldDesc::new(1, 411, 4, Kind::Msg, Shape::Opt, 359, 33), // http
+    FieldDesc::new(1, 411, 4, Kind::Msg, Shape::Opt, 393, 33), // http
     // IngressServiceBackend
     FieldDesc::new(1, 243, 4, Kind::Str, Shape::Value, NO_MSG, 0), // name
-    FieldDesc::new(2, 344, 4, Kind::Msg, Shape::Value, 388, 1), // port
+    FieldDesc::new(2, 344, 4, Kind::Msg, Shape::Value, 422, 1), // port
     // IngressSpec
     FieldDesc::new(4, 447, 16, Kind::Str, Shape::Opt, NO_MSG, 33), // ingressClassName
-    FieldDesc::new(1, 463, 14, Kind::Msg, Shape::Opt, 365, 33), // defaultBackend
-    FieldDesc::new(2, 477, 3, Kind::Msg, Shape::List, 379, 33), // tls
-    FieldDesc::new(3, 480, 5, Kind::Msg, Shape::List, 374, 33), // rules
+    FieldDesc::new(1, 463, 14, Kind::Msg, Shape::Opt, 399, 33), // defaultBackend
+    FieldDesc::new(2, 477, 3, Kind::Msg, Shape::List, 413, 33), // tls
+    FieldDesc::new(3, 480, 5, Kind::Msg, Shape::List, 408, 33), // rules
     // IngressStatus
-    FieldDesc::new(1, 498, 12, Kind::Msg, Shape::Value, 372, 33), // loadBalancer
+    FieldDesc::new(1, 498, 12, Kind::Msg, Shape::Value, 406, 33), // loadBalancer
     // IngressTLS
     FieldDesc::new(1, 520, 5, Kind::Str, Shape::List, NO_MSG, 33), // hosts
     FieldDesc::new(2, 525, 10, Kind::Str, Shape::Value, NO_MSG, 33), // secretName
     // NetworkPolicy
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 386, 33), // spec
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 420, 33), // spec
     // NetworkPolicyEgressRule
-    FieldDesc::new(1, 344, 5, Kind::Msg, Shape::List, 385, 33), // ports
-    FieldDesc::new(2, 401, 2, Kind::Msg, Shape::List, 384, 33), // to
+    FieldDesc::new(1, 344, 5, Kind::Msg, Shape::List, 419, 33), // ports
+    FieldDesc::new(2, 401, 2, Kind::Msg, Shape::List, 418, 33), // to
     // NetworkPolicyIngressRule
-    FieldDesc::new(1, 344, 5, Kind::Msg, Shape::List, 385, 33), // ports
-    FieldDesc::new(2, 595, 4, Kind::Msg, Shape::List, 384, 33), // from
+    FieldDesc::new(1, 344, 5, Kind::Msg, Shape::List, 419, 33), // ports
+    FieldDesc::new(2, 595, 4, Kind::Msg, Shape::List, 418, 33), // from
     // NetworkPolicyList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 380, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 414, 8), // items
     // NetworkPolicyPeer
-    FieldDesc::new(1, 633, 11, Kind::Msg, Shape::Opt, 12, 33), // podSelector
-    FieldDesc::new(2, 644, 17, Kind::Msg, Shape::Opt, 12, 33), // namespaceSelector
-    FieldDesc::new(3, 661, 7, Kind::Msg, Shape::Opt, 363, 33), // ipBlock
+    FieldDesc::new(1, 633, 11, Kind::Msg, Shape::Opt, 13, 33), // podSelector
+    FieldDesc::new(2, 644, 17, Kind::Msg, Shape::Opt, 13, 33), // namespaceSelector
+    FieldDesc::new(3, 661, 7, Kind::Msg, Shape::Opt, 397, 33), // ipBlock
     // NetworkPolicyPort
     FieldDesc::new(1, 398, 8, Kind::Str, Shape::Opt, NO_MSG, 33), // protocol
     FieldDesc::new(2, 344, 4, Kind::IntOrString, Shape::Opt, NO_MSG, 33), // port
     FieldDesc::new(3, 685, 7, Kind::I32, Shape::Opt, NO_MSG, 33), // endPort
     // NetworkPolicySpec
-    FieldDesc::new(1, 633, 11, Kind::Msg, Shape::Value, 12, 32), // podSelector
-    FieldDesc::new(2, 374, 7, Kind::Msg, Shape::List, 382, 33), // ingress
-    FieldDesc::new(3, 709, 6, Kind::Msg, Shape::List, 381, 33), // egress
+    FieldDesc::new(1, 633, 11, Kind::Msg, Shape::Value, 13, 32), // podSelector
+    FieldDesc::new(2, 374, 7, Kind::Msg, Shape::List, 416, 33), // ingress
+    FieldDesc::new(3, 709, 6, Kind::Msg, Shape::List, 415, 33), // egress
     FieldDesc::new(4, 715, 11, Kind::Str, Shape::List, NO_MSG, 33), // policyTypes
     // ParentReference
     FieldDesc::new(1, 741, 5, Kind::Str, Shape::Value, NO_MSG, 33), // group
@@ -2142,14 +2142,14 @@ pub static FIELDS: [FieldDesc; 89] = [
     FieldDesc::new(1, 243, 4, Kind::Str, Shape::Value, NO_MSG, 33), // name
     FieldDesc::new(2, 764, 6, Kind::I32, Shape::Value, NO_MSG, 33), // number
     // ServiceCIDR
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 391, 33), // spec
-    FieldDesc::new(3, 137, 6, Kind::Msg, Shape::Value, 392, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 76, 4, Kind::Msg, Shape::Value, 425, 33), // spec
+    FieldDesc::new(3, 137, 6, Kind::Msg, Shape::Value, 426, 33), // status
     // ServiceCIDRList
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 15, 33), // metadata
-    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 389, 8), // items
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 68, 8, Kind::Msg, Shape::Value, 16, 33), // metadata
+    FieldDesc::new(2, 93, 5, Kind::Msg, Shape::List, 423, 8), // items
     // ServiceCIDRSpec
     FieldDesc::new(1, 811, 5, Kind::Str, Shape::List, NO_MSG, 33), // cidrs
     // ServiceCIDRStatus
@@ -2322,37 +2322,37 @@ pub static NAME_LISTS: [NameRef; 6] = [
 #[rustfmt::skip]
 pub static SMP: [SmpMeta; 16] = [
     // HTTPIngressRuleValue.paths merge-key="" keys=[]
-    SmpMeta::new(359, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(393, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // IPBlock.except merge-key="" keys=[]
-    SmpMeta::new(363, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(397, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // IngressLoadBalancerIngress.ports merge-key="" keys=[]
-    SmpMeta::new(371, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(405, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // IngressLoadBalancerStatus.ingress merge-key="" keys=[]
-    SmpMeta::new(372, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(406, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // IngressSpec.tls merge-key="" keys=[]
-    SmpMeta::new(377, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(411, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // IngressSpec.rules merge-key="" keys=[]
-    SmpMeta::new(377, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(411, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // IngressTLS.hosts merge-key="" keys=[]
-    SmpMeta::new(379, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(413, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NetworkPolicyEgressRule.ports merge-key="" keys=[]
-    SmpMeta::new(381, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(415, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NetworkPolicyEgressRule.to merge-key="" keys=[]
-    SmpMeta::new(381, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(415, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NetworkPolicyIngressRule.ports merge-key="" keys=[]
-    SmpMeta::new(382, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(416, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NetworkPolicyIngressRule.from merge-key="" keys=[]
-    SmpMeta::new(382, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(416, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NetworkPolicySpec.ingress merge-key="" keys=[]
-    SmpMeta::new(386, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(420, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NetworkPolicySpec.egress merge-key="" keys=[]
-    SmpMeta::new(386, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(420, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NetworkPolicySpec.policyTypes merge-key="" keys=[]
-    SmpMeta::new(386, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(420, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // ServiceCIDRSpec.cidrs merge-key="" keys=[]
-    SmpMeta::new(391, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(425, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // ServiceCIDRStatus.conditions merge-key="type" keys=[type]
-    SmpMeta::new(392, 0, 1, ListType::Map, MapType::Unset, NameRef::new(843, 4), 0, 1),
+    SmpMeta::new(426, 0, 1, ListType::Map, MapType::Unset, NameRef::new(843, 4), 0, 1),
 ];
 
 /// Defaulting rules (`+default` markers and ported `SetDefaults_*`), sorted by
@@ -2361,7 +2361,7 @@ pub static SMP: [SmpMeta; 16] = [
 pub static DEFAULTS: [DefaultEntry; 3] = [
     // IngressClassParametersReference.scope = "Cluster" (SetDefaults_IngressClass)
     DefaultEntry {
-        msg: 368,
+        msg: 402,
         root: NO_MSG,
         value: NameRef::new(847, 9),
         func: NameRef::new(856, 24),
@@ -2374,7 +2374,7 @@ pub static DEFAULTS: [DefaultEntry; 3] = [
     },
     // NetworkPolicyPort.protocol = "TCP" (SetDefaults_NetworkPolicyPort)
     DefaultEntry {
-        msg: 385,
+        msg: 419,
         root: NO_MSG,
         value: NameRef::new(880, 5),
         func: NameRef::new(885, 29),
@@ -2387,7 +2387,7 @@ pub static DEFAULTS: [DefaultEntry; 3] = [
     },
     // NetworkPolicySpec.policyTypes [networkPolicy.policyTypesFromRules] (SetDefaults_NetworkPolicy)
     DefaultEntry {
-        msg: 386,
+        msg: 420,
         root: NO_MSG,
         value: NameRef::NONE,
         func: NameRef::new(885, 25),
@@ -2405,8 +2405,8 @@ pub static DEFAULTS: [DefaultEntry; 3] = [
 pub static KINDS: [KindEntry; 5] = [
     // IngressClass
     KindEntry {
-        msg: 366,
-        list_msg: 367,
+        msg: 400,
+        list_msg: 401,
         group: NameRef::new(948, 17),
         version: NameRef::new(965, 2),
         kind: NameRef::new(172, 12),
@@ -2423,8 +2423,8 @@ pub static KINDS: [KindEntry; 5] = [
     },
     // Ingress
     KindEntry {
-        msg: 364,
-        list_msg: 370,
+        msg: 398,
+        list_msg: 404,
         group: NameRef::new(948, 17),
         version: NameRef::new(965, 2),
         kind: NameRef::new(4, 7),
@@ -2441,8 +2441,8 @@ pub static KINDS: [KindEntry; 5] = [
     },
     // IPAddress
     KindEntry {
-        msg: 360,
-        list_msg: 361,
+        msg: 394,
+        list_msg: 395,
         group: NameRef::new(948, 17),
         version: NameRef::new(965, 2),
         kind: NameRef::new(59, 9),
@@ -2459,8 +2459,8 @@ pub static KINDS: [KindEntry; 5] = [
     },
     // NetworkPolicy
     KindEntry {
-        msg: 380,
-        list_msg: 383,
+        msg: 414,
+        list_msg: 417,
         group: NameRef::new(948, 17),
         version: NameRef::new(965, 2),
         kind: NameRef::new(535, 13),
@@ -2477,8 +2477,8 @@ pub static KINDS: [KindEntry; 5] = [
     },
     // ServiceCIDR
     KindEntry {
-        msg: 389,
-        list_msg: 390,
+        msg: 423,
+        list_msg: 424,
         group: NameRef::new(948, 17),
         version: NameRef::new(965, 2),
         kind: NameRef::new(770, 11),

@@ -1,0 +1,51 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "apiregistration/v1",
+ "group": "apiregistration.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1",
+ "proto_package": "k8s.io.kube_aggregator.pkg.apis.apiregistration.v1",
+ "messages": [
+  {"name":"APIService","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"apiregistration/v1.APIServiceSpec"},"go_type":"v1.APIServiceSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"apiregistration/v1.APIServiceStatus"},"go_type":"v1.APIServiceStatus","omit_empty":true}
+  ]},
+  {"name":"APIServiceCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.APIServiceConditionType"},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus"},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":3,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":4,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":5,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"APIServiceList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"apiregistration/v1.APIService"},"go_type":"[]v1.APIService","nullable":true}
+  ]},
+  {"name":"APIServiceSpec","fields": [
+   {"go":"Service","json":"service","tag":1,"proto_name":"service","type":{"shape":"ptr","kind":"msg","msg":"apiregistration/v1.ServiceReference"},"go_type":"*v1.ServiceReference","omit_empty":true,"optional":true},
+   {"go":"Group","json":"group","tag":2,"proto_name":"group","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Version","json":"version","tag":3,"proto_name":"version","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"InsecureSkipTLSVerify","json":"insecureSkipTLSVerify","tag":4,"proto_name":"insecureSkipTLSVerify","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true},
+   {"go":"CABundle","json":"caBundle","tag":5,"proto_name":"caBundle","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","omit_empty":true,"nullable":true,"optional":true,"list_type":"atomic"},
+   {"go":"GroupPriorityMinimum","json":"groupPriorityMinimum","tag":7,"proto_name":"groupPriorityMinimum","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"VersionPriority","json":"versionPriority","tag":8,"proto_name":"versionPriority","type":{"shape":"value","kind":"i32"},"go_type":"int32"}
+  ]},
+  {"name":"APIServiceStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"apiregistration/v1.APIServiceCondition"},"go_type":"[]v1.APIServiceCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]},
+  {"name":"ServiceReference","fields": [
+   {"go":"Namespace","json":"namespace","tag":1,"proto_name":"namespace","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Name","json":"name","tag":2,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Port","json":"port","tag":3,"proto_name":"port","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"APIService","msg":"apiregistration/v1.APIService","list_kind":"APIServiceList","list_msg":"apiregistration/v1.APIServiceList","plural":"apiservices","singular":"apiservice","namespaced":false,"short_names":[],"categories":["api-extensions"],"subresources":["status"]}
+ ],
+ "defaults": [
+  {"msg":"apiregistration/v1.ServiceReference","field":"port","op":"set_if_nil","value":"443","source":"set_defaults","func":"SetDefaults_ServiceReference"}
+ ]
+}

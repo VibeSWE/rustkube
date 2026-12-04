@@ -42,7 +42,7 @@ pub use self::error::{Error, ErrorKind};
 pub use self::intstr::IntOrString;
 pub use self::micro_time::MicroTime;
 pub use self::quantity::{Format, Quantity, QuantityError};
-pub use self::raw::{Any, FieldsV1, RawExtension};
+pub use self::raw::{Any, FieldsV1, Json, RawExtension, scan_raw_field};
 pub use self::time::{GO_ZERO_TIME_SECS, Time};
 
 use crate::generated::schema::{Kind, Value, ValueVisitor, ValueVisitorMut, WellKnown};
@@ -234,6 +234,7 @@ well_known!(
     IntOrString => fallible,
     FieldsV1 => fallible,
     RawExtension => fallible,
+    Json => fallible,
     Any => infallible,
 );
 

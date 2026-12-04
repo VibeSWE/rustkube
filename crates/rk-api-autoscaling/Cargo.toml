@@ -1,6 +1,6 @@
 [package]
 name = "rk-api-autoscaling"
-description = "Tier 0: generated autoscaling/v1 API types and descriptor tables plus upstream-exact defaulting (zero async, zero I/O)."
+description = "Tier 0: generated autoscaling/v1 and autoscaling/v2 API types and descriptor tables plus upstream-exact defaulting (zero async, zero I/O)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 # Tier 0: only the generated-group dependencies `apigen/manifest.json` declares
 # (`cargo xtask dep-lint`).
 [dependencies]
+rk-api-core = { workspace = true }
 rk-api-meta = { workspace = true }
 
 [dev-dependencies]

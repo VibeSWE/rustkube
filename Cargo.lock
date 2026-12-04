@@ -1366,6 +1366,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-api-admissionregistration"
+version = "0.0.1"
+dependencies = [
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-apiextensions"
+version = "0.0.1"
+dependencies = [
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-apiregistration"
+version = "0.0.1"
+dependencies = [
+ "rk-api-meta",
+]
+
+[[package]]
 name = "rk-api-apps"
 version = "0.0.1"
 dependencies = [
@@ -1395,6 +1416,24 @@ name = "rk-api-autoscaling"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-batch"
+version = "0.0.1"
+dependencies = [
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-api-scheduling",
+]
+
+[[package]]
+name = "rk-api-certificates"
+version = "0.0.1"
+dependencies = [
+ "rk-api-core",
  "rk-api-meta",
 ]
 
@@ -1433,6 +1472,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-api-flowcontrol"
+version = "0.0.1"
+dependencies = [
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-internal"
+version = "0.0.1"
+dependencies = [
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-lifecycle"
+version = "0.0.1"
+dependencies = [
+ "rk-api-meta",
+]
+
+[[package]]
 name = "rk-api-meta"
 version = "0.0.1"
 dependencies = [
@@ -1444,6 +1504,14 @@ name = "rk-api-networking"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-node"
+version = "0.0.1"
+dependencies = [
  "rk-api-core",
  "rk-api-meta",
 ]
@@ -1465,7 +1533,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-api-resource"
+version = "0.0.1"
+dependencies = [
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
 name = "rk-api-scheduling"
+version = "0.0.1"
+dependencies = [
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-storage"
+version = "0.0.1"
+dependencies = [
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-storagemigration"
 version = "0.0.1"
 dependencies = [
  "rk-api-meta",
@@ -1899,13 +1991,31 @@ name = "rk-wire"
 version = "0.0.1"
 dependencies = [
  "proptest",
+ "rk-api-admissionregistration",
+ "rk-api-apiextensions",
+ "rk-api-apiregistration",
  "rk-api-apps",
+ "rk-api-authentication",
+ "rk-api-authorization",
+ "rk-api-autoscaling",
+ "rk-api-batch",
+ "rk-api-certificates",
  "rk-api-coordination",
  "rk-api-core",
  "rk-api-discovery",
  "rk-api-events",
+ "rk-api-flowcontrol",
+ "rk-api-internal",
+ "rk-api-lifecycle",
  "rk-api-meta",
+ "rk-api-networking",
+ "rk-api-node",
+ "rk-api-policy",
  "rk-api-rbac",
+ "rk-api-resource",
+ "rk-api-scheduling",
+ "rk-api-storage",
+ "rk-api-storagemigration",
 ]
 
 [[package]]

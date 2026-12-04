@@ -1,0 +1,149 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "scheduling/v1beta1",
+ "group": "scheduling.k8s.io",
+ "version": "v1beta1",
+ "go_package": "k8s.io/api/scheduling/v1beta1",
+ "proto_package": "k8s.io.api.scheduling.v1beta1",
+ "messages": [
+  {"name":"AllCompositeDisruptionMode","fields": []},
+  {"name":"AllDisruptionMode","fields": []},
+  {"name":"BasicSchedulingPolicy","fields": []},
+  {"name":"CompositeBasicSchedulingPolicy","fields": []},
+  {"name":"CompositeDisruptionMode","fields": [
+   {"go":"Single","json":"single","tag":1,"proto_name":"single","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.SingleCompositeDisruptionMode"},"go_type":"*v1beta1.SingleCompositeDisruptionMode","omit_empty":true,"optional":true},
+   {"go":"All","json":"all","tag":2,"proto_name":"all","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.AllCompositeDisruptionMode"},"go_type":"*v1beta1.AllCompositeDisruptionMode","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CompositeGangSchedulingPolicy","fields": [
+   {"go":"MinGroupCount","json":"minGroupCount","tag":1,"proto_name":"minGroupCount","type":{"shape":"value","kind":"i32"},"go_type":"int32"}
+  ]},
+  {"name":"CompositePodGroupSchedulingConstraints","fields": [
+   {"go":"Topology","json":"topology","tag":1,"proto_name":"topology","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.TopologyConstraint"},"go_type":"[]v1beta1.TopologyConstraint","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"CompositePodGroupSchedulingPolicy","fields": [
+   {"go":"Basic","json":"basic","tag":1,"proto_name":"basic","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.CompositeBasicSchedulingPolicy"},"go_type":"*v1beta1.CompositeBasicSchedulingPolicy","omit_empty":true,"optional":true},
+   {"go":"Gang","json":"gang","tag":2,"proto_name":"gang","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.CompositeGangSchedulingPolicy"},"go_type":"*v1beta1.CompositeGangSchedulingPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CompositePodGroupTemplate","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"SchedulingPolicy","json":"schedulingPolicy","tag":2,"proto_name":"schedulingPolicy","type":{"shape":"value","kind":"msg","msg":"scheduling/v1beta1.CompositePodGroupSchedulingPolicy"},"go_type":"v1beta1.CompositePodGroupSchedulingPolicy"},
+   {"go":"SchedulingConstraints","json":"schedulingConstraints","tag":3,"proto_name":"schedulingConstraints","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.CompositePodGroupSchedulingConstraints"},"go_type":"*v1beta1.CompositePodGroupSchedulingConstraints","omit_empty":true,"optional":true},
+   {"go":"DisruptionMode","json":"disruptionMode","tag":4,"proto_name":"disruptionMode","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.CompositeDisruptionMode"},"go_type":"*v1beta1.CompositeDisruptionMode","omit_empty":true,"optional":true},
+   {"go":"PriorityClassName","json":"priorityClassName","tag":5,"proto_name":"priorityClassName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Priority","json":"priority","tag":6,"proto_name":"priority","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"PreemptionPolicy","json":"preemptionPolicy","tag":7,"proto_name":"preemptionPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1beta1.PreemptionPolicy","omit_empty":true,"optional":true},
+   {"go":"PodGroupTemplates","json":"podGroupTemplates","tag":8,"proto_name":"podGroupTemplates","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.PodGroupTemplate"},"go_type":"[]v1beta1.PodGroupTemplate","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["name"]},
+   {"go":"CompositePodGroupTemplates","json":"compositePodGroupTemplates","tag":9,"proto_name":"compositePodGroupTemplates","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.CompositePodGroupTemplate"},"go_type":"[]v1beta1.CompositePodGroupTemplate","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["name"]}
+  ]},
+  {"name":"DisruptionMode","fields": [
+   {"go":"Single","json":"single","tag":1,"proto_name":"single","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.SingleDisruptionMode"},"go_type":"*v1beta1.SingleDisruptionMode","omit_empty":true,"optional":true},
+   {"go":"All","json":"all","tag":2,"proto_name":"all","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.AllDisruptionMode"},"go_type":"*v1beta1.AllDisruptionMode","omit_empty":true,"optional":true}
+  ]},
+  {"name":"GangSchedulingPolicy","fields": [
+   {"go":"MinCount","json":"minCount","tag":1,"proto_name":"minCount","type":{"shape":"value","kind":"i32"},"go_type":"int32"}
+  ]},
+  {"name":"PodGroup","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"scheduling/v1beta1.PodGroupSpec"},"go_type":"v1beta1.PodGroupSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"scheduling/v1beta1.PodGroupStatus"},"go_type":"v1beta1.PodGroupStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodGroupList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.PodGroup"},"go_type":"[]v1beta1.PodGroup","nullable":true}
+  ]},
+  {"name":"PodGroupResourceClaim","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ResourceClaimName","json":"resourceClaimName","tag":2,"proto_name":"resourceClaimName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"ResourceClaimTemplateName","json":"resourceClaimTemplateName","tag":3,"proto_name":"resourceClaimTemplateName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodGroupResourceClaimStatus","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ResourceClaimName","json":"resourceClaimName","tag":2,"proto_name":"resourceClaimName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodGroupSchedulingConstraints","fields": [
+   {"go":"Topology","json":"topology","tag":1,"proto_name":"topology","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.TopologyConstraint"},"go_type":"[]v1beta1.TopologyConstraint","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"PodGroupSchedulingPolicy","fields": [
+   {"go":"Basic","json":"basic","tag":1,"proto_name":"basic","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.BasicSchedulingPolicy"},"go_type":"*v1beta1.BasicSchedulingPolicy","omit_empty":true,"optional":true},
+   {"go":"Gang","json":"gang","tag":2,"proto_name":"gang","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.GangSchedulingPolicy"},"go_type":"*v1beta1.GangSchedulingPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodGroupSpec","fields": [
+   {"go":"ParentCompositePodGroupName","json":"parentCompositePodGroupName","tag":1,"proto_name":"parentCompositePodGroupName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"WorkloadRef","json":"workloadRef","tag":2,"proto_name":"workloadRef","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.WorkloadReference"},"go_type":"*v1beta1.WorkloadReference","omit_empty":true,"optional":true},
+   {"go":"SchedulingPolicy","json":"schedulingPolicy","tag":3,"proto_name":"schedulingPolicy","type":{"shape":"value","kind":"msg","msg":"scheduling/v1beta1.PodGroupSchedulingPolicy"},"go_type":"v1beta1.PodGroupSchedulingPolicy"},
+   {"go":"SchedulingConstraints","json":"schedulingConstraints","tag":4,"proto_name":"schedulingConstraints","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.PodGroupSchedulingConstraints"},"go_type":"*v1beta1.PodGroupSchedulingConstraints","omit_empty":true,"optional":true},
+   {"go":"ResourceClaims","json":"resourceClaims","tag":5,"proto_name":"resourceClaims","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.PodGroupResourceClaim"},"go_type":"[]v1beta1.PodGroupResourceClaim","omit_empty":true,"optional":true,"patch_strategy":"merge,retainKeys","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]},
+   {"go":"DisruptionMode","json":"disruptionMode","tag":6,"proto_name":"disruptionMode","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.DisruptionMode"},"go_type":"*v1beta1.DisruptionMode","omit_empty":true,"optional":true},
+   {"go":"PriorityClassName","json":"priorityClassName","tag":7,"proto_name":"priorityClassName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Priority","json":"priority","tag":8,"proto_name":"priority","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"PreemptionPolicy","json":"preemptionPolicy","tag":9,"proto_name":"preemptionPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1beta1.PreemptionPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PodGroupStatus","fields": [
+   {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]},
+   {"go":"ResourceClaimStatuses","json":"resourceClaimStatuses","tag":2,"proto_name":"resourceClaimStatuses","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.PodGroupResourceClaimStatus"},"go_type":"[]v1beta1.PodGroupResourceClaimStatus","omit_empty":true,"optional":true,"patch_strategy":"merge,retainKeys","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
+  ]},
+  {"name":"PodGroupTemplate","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"SchedulingPolicy","json":"schedulingPolicy","tag":2,"proto_name":"schedulingPolicy","type":{"shape":"value","kind":"msg","msg":"scheduling/v1beta1.PodGroupSchedulingPolicy"},"go_type":"v1beta1.PodGroupSchedulingPolicy"},
+   {"go":"SchedulingConstraints","json":"schedulingConstraints","tag":3,"proto_name":"schedulingConstraints","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.PodGroupSchedulingConstraints"},"go_type":"*v1beta1.PodGroupSchedulingConstraints","optional":true},
+   {"go":"ResourceClaims","json":"resourceClaims","tag":4,"proto_name":"resourceClaims","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.PodGroupResourceClaim"},"go_type":"[]v1beta1.PodGroupResourceClaim","omit_empty":true,"optional":true,"patch_strategy":"merge,retainKeys","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]},
+   {"go":"DisruptionMode","json":"disruptionMode","tag":5,"proto_name":"disruptionMode","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.DisruptionMode"},"go_type":"*v1beta1.DisruptionMode","omit_empty":true,"optional":true},
+   {"go":"PriorityClassName","json":"priorityClassName","tag":6,"proto_name":"priorityClassName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Priority","json":"priority","tag":7,"proto_name":"priority","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"PreemptionPolicy","json":"preemptionPolicy","tag":8,"proto_name":"preemptionPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1beta1.PreemptionPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PriorityClass","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Value","json":"value","tag":2,"proto_name":"value","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"GlobalDefault","json":"globalDefault","tag":3,"proto_name":"globalDefault","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"Description","json":"description","tag":4,"proto_name":"description","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"PreemptionPolicy","json":"preemptionPolicy","tag":5,"proto_name":"preemptionPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.PreemptionPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PriorityClassList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.PriorityClass"},"go_type":"[]v1beta1.PriorityClass","nullable":true}
+  ]},
+  {"name":"SingleCompositeDisruptionMode","fields": []},
+  {"name":"SingleDisruptionMode","fields": []},
+  {"name":"TopologyConstraint","fields": [
+   {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"TypedLocalObjectReference","fields": [
+   {"go":"APIGroup","json":"apiGroup","tag":1,"proto_name":"apiGroup","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Kind","json":"kind","tag":2,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Name","json":"name","tag":3,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"Workload","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"scheduling/v1beta1.WorkloadSpec"},"go_type":"v1beta1.WorkloadSpec"}
+  ]},
+  {"name":"WorkloadList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.Workload"},"go_type":"[]v1beta1.Workload","nullable":true}
+  ]},
+  {"name":"WorkloadReference","fields": [
+   {"go":"WorkloadName","json":"workloadName","tag":1,"proto_name":"workloadName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"TemplateName","json":"templateName","tag":2,"proto_name":"templateName","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"WorkloadSpec","fields": [
+   {"go":"ControllerRef","json":"controllerRef","tag":1,"proto_name":"controllerRef","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1beta1.TypedLocalObjectReference"},"go_type":"*v1beta1.TypedLocalObjectReference","omit_empty":true,"optional":true},
+   {"go":"PodGroupTemplates","json":"podGroupTemplates","tag":2,"proto_name":"podGroupTemplates","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.PodGroupTemplate"},"go_type":"[]v1beta1.PodGroupTemplate","nullable":true,"optional":true,"list_type":"map","list_map_keys":["name"]},
+   {"go":"CompositePodGroupTemplates","json":"compositePodGroupTemplates","tag":3,"proto_name":"compositePodGroupTemplates","type":{"shape":"list","kind":"msg","msg":"scheduling/v1beta1.CompositePodGroupTemplate"},"go_type":"[]v1beta1.CompositePodGroupTemplate","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["name"]}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"PodGroup","msg":"scheduling/v1beta1.PodGroup","list_kind":"PodGroupList","list_msg":"scheduling/v1beta1.PodGroupList","plural":"podgroups","singular":"podgroup","namespaced":true,"short_names":[],"categories":[],"subresources":["status"]},
+  {"kind":"Workload","msg":"scheduling/v1beta1.Workload","list_kind":"WorkloadList","list_msg":"scheduling/v1beta1.WorkloadList","plural":"workloads","singular":"workload","namespaced":true,"short_names":[],"categories":[],"subresources":[]}
+ ],
+ "defaults": [
+  {"msg":"scheduling/v1beta1.PodGroupSpec","field":"disruptionMode","op":"set_if_nil","value":"{\"single\":{}}","source":"marker","func":"+default"},
+  {"msg":"scheduling/v1beta1.PodGroupSpec","field":"preemptionPolicy","op":"set_if_nil","value":"\"PreemptLowerPriority\"","source":"set_defaults","func":"SetDefaults_PodGroup","gate":"PodGroupPreemptionPolicy"},
+  {"msg":"scheduling/v1beta1.PriorityClass","field":"preemptionPolicy","op":"set_if_nil","value":"\"PreemptLowerPriority\"","source":"set_defaults","func":"SetDefaults_PriorityClass"}
+ ]
+}

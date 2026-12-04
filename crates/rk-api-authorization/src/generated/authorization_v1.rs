@@ -18,7 +18,7 @@ use rk_api_meta::generated::schema::{
 use rk_api_meta::generated::meta_v1;
 
 /// Global id of this group's first message.
-pub const MSG_BASE: MsgId = 321;
+pub const MSG_BASE: MsgId = 322;
 
 /// Number of messages in this group.
 pub const MSG_COUNT: u16 = 15;
@@ -40,7 +40,7 @@ pub struct FieldSelectorAttributes {
 
 impl FieldSelectorAttributes {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 321;
+    pub const MSG: MsgId = 322;
 }
 
 impl Value for FieldSelectorAttributes {
@@ -55,7 +55,7 @@ impl Value for FieldSelectorAttributes {
 }
 
 impl Message for FieldSelectorAttributes {
-    const MSG: MsgId = 321;
+    const MSG: MsgId = 322;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -93,7 +93,7 @@ pub struct LabelSelectorAttributes {
 
 impl LabelSelectorAttributes {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 322;
+    pub const MSG: MsgId = 323;
 }
 
 impl Value for LabelSelectorAttributes {
@@ -108,7 +108,7 @@ impl Value for LabelSelectorAttributes {
 }
 
 impl Message for LabelSelectorAttributes {
-    const MSG: MsgId = 322;
+    const MSG: MsgId = 323;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -150,7 +150,7 @@ pub struct LocalSubjectAccessReview {
 
 impl LocalSubjectAccessReview {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 323;
+    pub const MSG: MsgId = 324;
 }
 
 impl Value for LocalSubjectAccessReview {
@@ -165,7 +165,7 @@ impl Value for LocalSubjectAccessReview {
 }
 
 impl Message for LocalSubjectAccessReview {
-    const MSG: MsgId = 323;
+    const MSG: MsgId = 324;
     const FIELD_COUNT: u8 = 4;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "LocalSubjectAccessReview"));
 
@@ -208,7 +208,7 @@ pub struct NonResourceAttributes {
 
 impl NonResourceAttributes {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 324;
+    pub const MSG: MsgId = 325;
 }
 
 impl Value for NonResourceAttributes {
@@ -223,7 +223,7 @@ impl Value for NonResourceAttributes {
 }
 
 impl Message for NonResourceAttributes {
-    const MSG: MsgId = 324;
+    const MSG: MsgId = 325;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -261,7 +261,7 @@ pub struct NonResourceRule {
 
 impl NonResourceRule {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 325;
+    pub const MSG: MsgId = 326;
 }
 
 impl Value for NonResourceRule {
@@ -276,7 +276,7 @@ impl Value for NonResourceRule {
 }
 
 impl Message for NonResourceRule {
-    const MSG: MsgId = 325;
+    const MSG: MsgId = 326;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -328,7 +328,7 @@ pub struct ResourceAttributes {
 
 impl ResourceAttributes {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 326;
+    pub const MSG: MsgId = 327;
 }
 
 impl Value for ResourceAttributes {
@@ -343,7 +343,7 @@ impl Value for ResourceAttributes {
 }
 
 impl Message for ResourceAttributes {
-    const MSG: MsgId = 326;
+    const MSG: MsgId = 327;
     const FIELD_COUNT: u8 = 9;
 
     #[inline]
@@ -399,7 +399,7 @@ pub struct ResourceRule {
 
 impl ResourceRule {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 327;
+    pub const MSG: MsgId = 328;
 }
 
 impl Value for ResourceRule {
@@ -414,7 +414,7 @@ impl Value for ResourceRule {
 }
 
 impl Message for ResourceRule {
-    const MSG: MsgId = 327;
+    const MSG: MsgId = 328;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -460,7 +460,7 @@ pub struct SelfSubjectAccessReview {
 
 impl SelfSubjectAccessReview {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 328;
+    pub const MSG: MsgId = 329;
 }
 
 impl Value for SelfSubjectAccessReview {
@@ -475,7 +475,7 @@ impl Value for SelfSubjectAccessReview {
 }
 
 impl Message for SelfSubjectAccessReview {
-    const MSG: MsgId = 328;
+    const MSG: MsgId = 329;
     const FIELD_COUNT: u8 = 4;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SelfSubjectAccessReview"));
 
@@ -518,7 +518,7 @@ pub struct SelfSubjectAccessReviewSpec {
 
 impl SelfSubjectAccessReviewSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 329;
+    pub const MSG: MsgId = 330;
 }
 
 impl Value for SelfSubjectAccessReviewSpec {
@@ -533,7 +533,7 @@ impl Value for SelfSubjectAccessReviewSpec {
 }
 
 impl Message for SelfSubjectAccessReviewSpec {
-    const MSG: MsgId = 329;
+    const MSG: MsgId = 330;
     const FIELD_COUNT: u8 = 2;
 
     #[inline]
@@ -575,7 +575,7 @@ pub struct SelfSubjectRulesReview {
 
 impl SelfSubjectRulesReview {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 330;
+    pub const MSG: MsgId = 331;
 }
 
 impl Value for SelfSubjectRulesReview {
@@ -590,7 +590,7 @@ impl Value for SelfSubjectRulesReview {
 }
 
 impl Message for SelfSubjectRulesReview {
-    const MSG: MsgId = 330;
+    const MSG: MsgId = 331;
     const FIELD_COUNT: u8 = 4;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SelfSubjectRulesReview"));
 
@@ -631,7 +631,7 @@ pub struct SelfSubjectRulesReviewSpec {
 
 impl SelfSubjectRulesReviewSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 331;
+    pub const MSG: MsgId = 332;
 }
 
 impl Value for SelfSubjectRulesReviewSpec {
@@ -646,7 +646,7 @@ impl Value for SelfSubjectRulesReviewSpec {
 }
 
 impl Message for SelfSubjectRulesReviewSpec {
-    const MSG: MsgId = 331;
+    const MSG: MsgId = 332;
     const FIELD_COUNT: u8 = 1;
 
     #[inline]
@@ -686,7 +686,7 @@ pub struct SubjectAccessReview {
 
 impl SubjectAccessReview {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 332;
+    pub const MSG: MsgId = 333;
 }
 
 impl Value for SubjectAccessReview {
@@ -701,7 +701,7 @@ impl Value for SubjectAccessReview {
 }
 
 impl Message for SubjectAccessReview {
-    const MSG: MsgId = 332;
+    const MSG: MsgId = 333;
     const FIELD_COUNT: u8 = 4;
     const GVK: Option<Gvk> = Some(Gvk::new(GROUP, VERSION, "SubjectAccessReview"));
 
@@ -752,7 +752,7 @@ pub struct SubjectAccessReviewSpec {
 
 impl SubjectAccessReviewSpec {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 333;
+    pub const MSG: MsgId = 334;
 }
 
 impl Value for SubjectAccessReviewSpec {
@@ -767,7 +767,7 @@ impl Value for SubjectAccessReviewSpec {
 }
 
 impl Message for SubjectAccessReviewSpec {
-    const MSG: MsgId = 333;
+    const MSG: MsgId = 334;
     const FIELD_COUNT: u8 = 6;
 
     #[inline]
@@ -817,7 +817,7 @@ pub struct SubjectAccessReviewStatus {
 
 impl SubjectAccessReviewStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 334;
+    pub const MSG: MsgId = 335;
 }
 
 impl Value for SubjectAccessReviewStatus {
@@ -832,7 +832,7 @@ impl Value for SubjectAccessReviewStatus {
 }
 
 impl Message for SubjectAccessReviewStatus {
-    const MSG: MsgId = 334;
+    const MSG: MsgId = 335;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -878,7 +878,7 @@ pub struct SubjectRulesReviewStatus {
 
 impl SubjectRulesReviewStatus {
     /// Global message id (`MSG_BASE` + local index).
-    pub const MSG: MsgId = 335;
+    pub const MSG: MsgId = 336;
 }
 
 impl Value for SubjectRulesReviewStatus {
@@ -893,7 +893,7 @@ impl Value for SubjectRulesReviewStatus {
 }
 
 impl Message for SubjectRulesReviewStatus {
-    const MSG: MsgId = 335;
+    const MSG: MsgId = 336;
     const FIELD_COUNT: u8 = 4;
 
     #[inline]
@@ -939,21 +939,21 @@ pub static NAMES: [u8; 634] = *b"\
 /// Message descriptors (local index = id - [`MSG_BASE`]).
 #[rustfmt::skip]
 pub static MESSAGES: [MessageDesc; 15] = [
-    MessageDesc::new(0, 23, 0, 2, 0, 2, 0, 2, 0), // 321 FieldSelectorAttributes
-    MessageDesc::new(46, 23, 2, 2, 2, 2, 3, 2, 0), // 322 LabelSelectorAttributes
-    MessageDesc::new(69, 24, 4, 4, 4, 3, 6, 3, 1), // 323 LocalSubjectAccessReview
-    MessageDesc::new(111, 21, 8, 2, 7, 2, 10, 2, 0), // 324 NonResourceAttributes
-    MessageDesc::new(140, 15, 10, 2, 9, 2, 13, 2, 0), // 325 NonResourceRule
-    MessageDesc::new(114, 18, 12, 9, 11, 9, 16, 9, 0), // 326 ResourceAttributes
-    MessageDesc::new(143, 12, 21, 4, 20, 4, 26, 4, 0), // 327 ResourceRule
-    MessageDesc::new(263, 23, 25, 4, 24, 3, 31, 3, 1), // 328 SelfSubjectAccessReview
-    MessageDesc::new(286, 27, 29, 2, 27, 2, 35, 2, 0), // 329 SelfSubjectAccessReviewSpec
-    MessageDesc::new(352, 22, 31, 4, 29, 3, 38, 3, 1), // 330 SelfSubjectRulesReview
-    MessageDesc::new(374, 26, 35, 1, 32, 1, 42, 1, 0), // 331 SelfSubjectRulesReviewSpec
-    MessageDesc::new(74, 19, 36, 4, 33, 3, 44, 3, 1), // 332 SubjectAccessReview
-    MessageDesc::new(290, 23, 40, 6, 36, 6, 48, 6, 0), // 333 SubjectAccessReviewSpec
-    MessageDesc::new(418, 25, 46, 4, 42, 4, 55, 4, 0), // 334 SubjectAccessReviewStatus
-    MessageDesc::new(477, 24, 50, 4, 46, 4, 60, 4, 0), // 335 SubjectRulesReviewStatus
+    MessageDesc::new(0, 23, 0, 2, 0, 2, 0, 2, 0), // 322 FieldSelectorAttributes
+    MessageDesc::new(46, 23, 2, 2, 2, 2, 3, 2, 0), // 323 LabelSelectorAttributes
+    MessageDesc::new(69, 24, 4, 4, 4, 3, 6, 3, 1), // 324 LocalSubjectAccessReview
+    MessageDesc::new(111, 21, 8, 2, 7, 2, 10, 2, 0), // 325 NonResourceAttributes
+    MessageDesc::new(140, 15, 10, 2, 9, 2, 13, 2, 0), // 326 NonResourceRule
+    MessageDesc::new(114, 18, 12, 9, 11, 9, 16, 9, 0), // 327 ResourceAttributes
+    MessageDesc::new(143, 12, 21, 4, 20, 4, 26, 4, 0), // 328 ResourceRule
+    MessageDesc::new(263, 23, 25, 4, 24, 3, 31, 3, 1), // 329 SelfSubjectAccessReview
+    MessageDesc::new(286, 27, 29, 2, 27, 2, 35, 2, 0), // 330 SelfSubjectAccessReviewSpec
+    MessageDesc::new(352, 22, 31, 4, 29, 3, 38, 3, 1), // 331 SelfSubjectRulesReview
+    MessageDesc::new(374, 26, 35, 1, 32, 1, 42, 1, 0), // 332 SelfSubjectRulesReviewSpec
+    MessageDesc::new(74, 19, 36, 4, 33, 3, 44, 3, 1), // 333 SubjectAccessReview
+    MessageDesc::new(290, 23, 40, 6, 36, 6, 48, 6, 0), // 334 SubjectAccessReviewSpec
+    MessageDesc::new(418, 25, 46, 4, 42, 4, 55, 4, 0), // 335 SubjectAccessReviewStatus
+    MessageDesc::new(477, 24, 50, 4, 46, 4, 60, 4, 0), // 336 SubjectRulesReviewStatus
 ];
 
 /// Field descriptors in Go declaration order (= JSON emission order).
@@ -964,12 +964,12 @@ pub static FIELDS: [FieldDesc; 54] = [
     FieldDesc::new(2, 34, 12, Kind::Msg, Shape::List, 9, 33), // requirements
     // LabelSelectorAttributes
     FieldDesc::new(1, 23, 11, Kind::Str, Shape::Value, NO_MSG, 33), // rawSelector
-    FieldDesc::new(2, 34, 12, Kind::Msg, Shape::List, 13, 33), // requirements
+    FieldDesc::new(2, 34, 12, Kind::Msg, Shape::List, 14, 33), // requirements
     // LocalSubjectAccessReview
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 93, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 101, 4, Kind::Msg, Shape::Value, 333, 0), // spec
-    FieldDesc::new(3, 105, 6, Kind::Msg, Shape::Value, 334, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 93, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 101, 4, Kind::Msg, Shape::Value, 334, 0), // spec
+    FieldDesc::new(3, 105, 6, Kind::Msg, Shape::Value, 335, 33), // status
     // NonResourceAttributes
     FieldDesc::new(1, 132, 4, Kind::Str, Shape::Value, NO_MSG, 33), // path
     FieldDesc::new(2, 136, 4, Kind::Str, Shape::Value, NO_MSG, 33), // verb
@@ -984,36 +984,36 @@ pub static FIELDS: [FieldDesc; 54] = [
     FieldDesc::new(5, 196, 8, Kind::Str, Shape::Value, NO_MSG, 33), // resource
     FieldDesc::new(6, 204, 11, Kind::Str, Shape::Value, NO_MSG, 33), // subresource
     FieldDesc::new(7, 175, 4, Kind::Str, Shape::Value, NO_MSG, 33), // name
-    FieldDesc::new(8, 215, 13, Kind::Msg, Shape::Opt, 321, 33), // fieldSelector
-    FieldDesc::new(9, 228, 13, Kind::Msg, Shape::Opt, 322, 33), // labelSelector
+    FieldDesc::new(8, 215, 13, Kind::Msg, Shape::Opt, 322, 33), // fieldSelector
+    FieldDesc::new(9, 228, 13, Kind::Msg, Shape::Opt, 323, 33), // labelSelector
     // ResourceRule
     FieldDesc::new(1, 155, 5, Kind::Str, Shape::List, NO_MSG, 8), // verbs
     FieldDesc::new(2, 241, 9, Kind::Str, Shape::List, NO_MSG, 33), // apiGroups
     FieldDesc::new(3, 196, 9, Kind::Str, Shape::List, NO_MSG, 33), // resources
     FieldDesc::new(4, 250, 13, Kind::Str, Shape::List, NO_MSG, 33), // resourceNames
     // SelfSubjectAccessReview
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 93, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 101, 4, Kind::Msg, Shape::Value, 329, 0), // spec
-    FieldDesc::new(3, 105, 6, Kind::Msg, Shape::Value, 334, 33), // status
-    // SelfSubjectAccessReviewSpec
-    FieldDesc::new(1, 313, 18, Kind::Msg, Shape::Opt, 326, 33), // resourceAttributes
-    FieldDesc::new(2, 331, 21, Kind::Msg, Shape::Opt, 324, 33), // nonResourceAttributes
-    // SelfSubjectRulesReview
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 93, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 101, 4, Kind::Msg, Shape::Value, 331, 0), // spec
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 93, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 101, 4, Kind::Msg, Shape::Value, 330, 0), // spec
     FieldDesc::new(3, 105, 6, Kind::Msg, Shape::Value, 335, 33), // status
+    // SelfSubjectAccessReviewSpec
+    FieldDesc::new(1, 313, 18, Kind::Msg, Shape::Opt, 327, 33), // resourceAttributes
+    FieldDesc::new(2, 331, 21, Kind::Msg, Shape::Opt, 325, 33), // nonResourceAttributes
+    // SelfSubjectRulesReview
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 93, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 101, 4, Kind::Msg, Shape::Value, 332, 0), // spec
+    FieldDesc::new(3, 105, 6, Kind::Msg, Shape::Value, 336, 33), // status
     // SelfSubjectRulesReviewSpec
     FieldDesc::new(1, 175, 9, Kind::Str, Shape::Value, NO_MSG, 1), // namespace
     // SubjectAccessReview
-    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 35, 4), // TypeMeta
-    FieldDesc::new(1, 93, 8, Kind::Msg, Shape::Value, 18, 33), // metadata
-    FieldDesc::new(2, 101, 4, Kind::Msg, Shape::Value, 333, 0), // spec
-    FieldDesc::new(3, 105, 6, Kind::Msg, Shape::Value, 334, 33), // status
+    FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta
+    FieldDesc::new(1, 93, 8, Kind::Msg, Shape::Value, 19, 33), // metadata
+    FieldDesc::new(2, 101, 4, Kind::Msg, Shape::Value, 334, 0), // spec
+    FieldDesc::new(3, 105, 6, Kind::Msg, Shape::Value, 335, 33), // status
     // SubjectAccessReviewSpec
-    FieldDesc::new(1, 313, 18, Kind::Msg, Shape::Opt, 326, 33), // resourceAttributes
-    FieldDesc::new(2, 331, 21, Kind::Msg, Shape::Opt, 324, 33), // nonResourceAttributes
+    FieldDesc::new(1, 313, 18, Kind::Msg, Shape::Opt, 327, 33), // resourceAttributes
+    FieldDesc::new(2, 331, 21, Kind::Msg, Shape::Opt, 325, 33), // nonResourceAttributes
     FieldDesc::new(3, 400, 4, Kind::Str, Shape::Value, NO_MSG, 33), // user
     FieldDesc::new(4, 404, 6, Kind::Str, Shape::List, NO_MSG, 33), // groups
     FieldDesc::new(5, 410, 5, Kind::Str, Shape::MapList, NO_MSG, 121), // extra
@@ -1024,8 +1024,8 @@ pub static FIELDS: [FieldDesc; 54] = [
     FieldDesc::new(2, 456, 6, Kind::Str, Shape::Value, NO_MSG, 33), // reason
     FieldDesc::new(3, 462, 15, Kind::Str, Shape::Value, NO_MSG, 33), // evaluationError
     // SubjectRulesReviewStatus
-    FieldDesc::new(1, 501, 13, Kind::Msg, Shape::List, 327, 8), // resourceRules
-    FieldDesc::new(2, 514, 16, Kind::Msg, Shape::List, 325, 8), // nonResourceRules
+    FieldDesc::new(1, 501, 13, Kind::Msg, Shape::List, 328, 8), // resourceRules
+    FieldDesc::new(2, 514, 16, Kind::Msg, Shape::List, 326, 8), // nonResourceRules
     FieldDesc::new(3, 530, 10, Kind::Bool, Shape::Value, NO_MSG, 0), // incomplete
     FieldDesc::new(4, 462, 15, Kind::Str, Shape::Value, NO_MSG, 33), // evaluationError
 ];
@@ -1110,27 +1110,27 @@ pub static NAME_LISTS: [NameRef; 0] = [
 #[rustfmt::skip]
 pub static SMP: [SmpMeta; 11] = [
     // FieldSelectorAttributes.requirements merge-key="" keys=[]
-    SmpMeta::new(321, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
-    // LabelSelectorAttributes.requirements merge-key="" keys=[]
     SmpMeta::new(322, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    // LabelSelectorAttributes.requirements merge-key="" keys=[]
+    SmpMeta::new(323, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NonResourceRule.verbs merge-key="" keys=[]
-    SmpMeta::new(325, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(326, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // NonResourceRule.nonResourceURLs merge-key="" keys=[]
-    SmpMeta::new(325, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(326, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // ResourceRule.verbs merge-key="" keys=[]
-    SmpMeta::new(327, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(328, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // ResourceRule.apiGroups merge-key="" keys=[]
-    SmpMeta::new(327, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(328, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // ResourceRule.resources merge-key="" keys=[]
-    SmpMeta::new(327, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(328, 2, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // ResourceRule.resourceNames merge-key="" keys=[]
-    SmpMeta::new(327, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(328, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // SubjectAccessReviewSpec.groups merge-key="" keys=[]
-    SmpMeta::new(333, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(334, 3, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // SubjectRulesReviewStatus.resourceRules merge-key="" keys=[]
-    SmpMeta::new(335, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(336, 0, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
     // SubjectRulesReviewStatus.nonResourceRules merge-key="" keys=[]
-    SmpMeta::new(335, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
+    SmpMeta::new(336, 1, 0, ListType::Atomic, MapType::Unset, NameRef::NONE, 0, 0),
 ];
 
 /// Defaulting rules (`+default` markers and ported `SetDefaults_*`), sorted by
@@ -1144,7 +1144,7 @@ pub static DEFAULTS: [DefaultEntry; 0] = [
 pub static KINDS: [KindEntry; 4] = [
     // LocalSubjectAccessReview
     KindEntry {
-        msg: 323,
+        msg: 324,
         list_msg: NO_MSG,
         group: NameRef::new(540, 20),
         version: NameRef::new(560, 2),
@@ -1162,7 +1162,7 @@ pub static KINDS: [KindEntry; 4] = [
     },
     // SelfSubjectAccessReview
     KindEntry {
-        msg: 328,
+        msg: 329,
         list_msg: NO_MSG,
         group: NameRef::new(540, 20),
         version: NameRef::new(560, 2),
@@ -1180,7 +1180,7 @@ pub static KINDS: [KindEntry; 4] = [
     },
     // SelfSubjectRulesReview
     KindEntry {
-        msg: 330,
+        msg: 331,
         list_msg: NO_MSG,
         group: NameRef::new(540, 20),
         version: NameRef::new(560, 2),
@@ -1198,7 +1198,7 @@ pub static KINDS: [KindEntry; 4] = [
     },
     // SubjectAccessReview
     KindEntry {
-        msg: 332,
+        msg: 333,
         list_msg: NO_MSG,
         group: NameRef::new(540, 20),
         version: NameRef::new(560, 2),

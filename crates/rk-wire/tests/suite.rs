@@ -2116,3 +2116,2833 @@ fn events_v1_event_gvk_is_verified_defaulted_and_stamped() {
     let back: EventsEvent = decode_json(&raw, &DecodeOptions::default(), &mut w).unwrap();
     assert_eq!(back.type_meta, EventsEvent::type_meta());
 }
+
+/// Round-trips one generated object (and verifies its `Message::GVK`,
+/// strict JSON round-trip, `k8s\0` protobuf round-trip, empty-envelope GVK
+/// defaulting, and foreign-GVK rejection).
+fn assert_object_roundtrip<M>(
+    obj: &M,
+    group: &'static str,
+    version: &'static str,
+    kind: &'static str,
+) where
+    M: rk_api_meta::schema::Message + Clone + PartialEq + std::fmt::Debug,
+{
+    use rk_api_meta::schema::Gvk;
+    use rk_wire::protobuf::registered_gvk;
+
+    let want_gvk = Gvk::new(group, version, kind);
+    assert_eq!(
+        registered_gvk::<M>(),
+        Some(want_gvk),
+        "{group}/{version} {kind} Message::GVK"
+    );
+
+    let strict = DecodeOptions {
+        validation: FieldValidation::Strict,
+        ..DecodeOptions::default()
+    };
+
+    // JSON round-trip (Strict mode, zero warnings).
+    let mut json_buf = Vec::new();
+    rk_wire::encode_json(obj, &mut json_buf).unwrap();
+    let mut warnings = Vec::new();
+    let from_json: M = decode_json(&json_buf, &strict, &mut warnings).unwrap();
+    assert!(
+        warnings.is_empty(),
+        "{group}/{version} {kind}: unexpected JSON warnings: {warnings:?}"
+    );
+    assert_eq!(
+        &from_json, obj,
+        "{group}/{version} {kind}: JSON round-trip mismatch"
+    );
+
+    // Protobuf round-trip with k8s\0 magic envelope.
+    let mut pb_buf = Vec::new();
+    rk_wire::encode_protobuf(obj, &mut pb_buf).unwrap();
+    assert!(
+        pb_buf.starts_with(b"k8s\0"),
+        "{group}/{version} {kind}: missing k8s\\0 magic"
+    );
+    let from_pb: M = rk_wire::decode_protobuf(&pb_buf, &strict).unwrap();
+    assert_eq!(
+        &from_pb, obj,
+        "{group}/{version} {kind}: Protobuf round-trip mismatch"
+    );
+
+    // Empty envelope defaults to the type's own `Message::GVK`.
+    pb_buf.clear();
+    rk_wire::encode_protobuf_as(obj, "", "", &mut pb_buf).unwrap();
+    let defaulted: M = rk_wire::decode_protobuf(&pb_buf, &strict).unwrap();
+    assert_eq!(
+        &defaulted, obj,
+        "{group}/{version} {kind}: empty-envelope defaulting mismatch"
+    );
+
+    // Foreign GVK envelope must be rejected.
+    pb_buf.clear();
+    rk_wire::encode_protobuf_as(obj, "foreign.example.com/v99", "WrongKind", &mut pb_buf).unwrap();
+    let err = rk_wire::decode_protobuf::<M>(&pb_buf, &strict).unwrap_err();
+    assert_eq!(
+        err.kind(),
+        WireErrorKind::Protobuf,
+        "{group}/{version} {kind}: expected Protobuf GVK error, got {err}"
+    );
+}
+
+/// Helper for building a minimal `ObjectMeta` with name and optional namespace.
+fn corpus_meta(name: &str, namespace: Option<&str>) -> ObjectMeta {
+    ObjectMeta {
+        name: name.into(),
+        namespace: namespace.unwrap_or_default().into(),
+        labels: Some(BTreeMap::from([("app".into(), "corpus".into())])),
+        ..ObjectMeta::default()
+    }
+}
+
+/// Extended corpus round-trip across EVERY built-in Kubernetes v1.37.3 API
+/// group-version (Phase-1 + Phase-2 `rk-api-groups-rest`): JSON (Strict) +
+/// `k8s\0` Protobuf round-trip + `Message::GVK` verification for representative
+/// objects from all 28 served group-versions.
+#[test]
+fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
+    use rk_api_meta::Quantity;
+    use rk_api_meta::schema::Gvk;
+    use rk_wire::protobuf::registered_gvk;
+
+    // 1. core/v1
+    let cm = rk_api_core::ConfigMap {
+        type_meta: rk_api_core::ConfigMap::type_meta(),
+        metadata: corpus_meta("cm-1", Some("default")),
+        data: Some(BTreeMap::from([("k".into(), "v".into())])),
+        ..rk_api_core::ConfigMap::default()
+    };
+    assert_object_roundtrip(&cm, "", "v1", "ConfigMap");
+
+    // 2. apps/v1
+    let dep = rk_api_apps::Deployment {
+        type_meta: rk_api_apps::Deployment::type_meta(),
+        metadata: corpus_meta("web", Some("default")),
+        spec: rk_api_apps::DeploymentSpec {
+            replicas: Some(3),
+            ..rk_api_apps::DeploymentSpec::default()
+        },
+        ..rk_api_apps::Deployment::default()
+    };
+    assert_object_roundtrip(&dep, "apps", "v1", "Deployment");
+
+    // 3. authentication.k8s.io/v1
+    let tr = rk_api_authentication::TokenReview {
+        type_meta: rk_api_authentication::TokenReview::type_meta(),
+        metadata: corpus_meta("tr-1", None),
+        spec: rk_api_authentication::TokenReviewSpec {
+            token: "eyJhbGciOi".into(),
+            audiences: vec!["https://kubernetes.default.svc".into()],
+        },
+        ..rk_api_authentication::TokenReview::default()
+    };
+    assert_object_roundtrip(&tr, "authentication.k8s.io", "v1", "TokenReview");
+
+    // 4. authorization.k8s.io/v1
+    let sar = rk_api_authorization::SubjectAccessReview {
+        type_meta: rk_api_authorization::SubjectAccessReview::type_meta(),
+        metadata: corpus_meta("sar-1", None),
+        spec: rk_api_authorization::SubjectAccessReviewSpec {
+            user: "system:admin".into(),
+            groups: vec!["system:masters".into()],
+            ..rk_api_authorization::SubjectAccessReviewSpec::default()
+        },
+        ..rk_api_authorization::SubjectAccessReview::default()
+    };
+    assert_object_roundtrip(&sar, "authorization.k8s.io", "v1", "SubjectAccessReview");
+
+    // 5. autoscaling/v1 & autoscaling/v2
+    let hpa_v1 = rk_api_autoscaling::HorizontalPodAutoscaler {
+        type_meta: rk_api_autoscaling::HorizontalPodAutoscaler::type_meta(),
+        metadata: corpus_meta("web-hpa", Some("default")),
+        spec: rk_api_autoscaling::HorizontalPodAutoscalerSpec {
+            scale_target_ref: rk_api_autoscaling::CrossVersionObjectReference {
+                kind: "Deployment".into(),
+                name: "web".into(),
+                api_version: "apps/v1".into(),
+            },
+            min_replicas: Some(2),
+            max_replicas: 10,
+            target_cpu_utilization_percentage: Some(80),
+        },
+        ..rk_api_autoscaling::HorizontalPodAutoscaler::default()
+    };
+    assert_object_roundtrip(&hpa_v1, "autoscaling", "v1", "HorizontalPodAutoscaler");
+
+    let hpa_v2 = rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler {
+        type_meta: rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler::type_meta(),
+        metadata: corpus_meta("web-hpa-v2", Some("default")),
+        spec: rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscalerSpec {
+            scale_target_ref: rk_api_autoscaling::autoscaling_v2::CrossVersionObjectReference {
+                kind: "Deployment".into(),
+                name: "web".into(),
+                api_version: "apps/v1".into(),
+            },
+            min_replicas: Some(1),
+            max_replicas: 8,
+            metrics: vec![rk_api_autoscaling::autoscaling_v2::MetricSpec {
+                type_: "Resource".into(),
+                resource: Some(Box::new(
+                    rk_api_autoscaling::autoscaling_v2::ResourceMetricSource {
+                        name: "cpu".into(),
+                        target: rk_api_autoscaling::autoscaling_v2::MetricTarget {
+                            type_: "Utilization".into(),
+                            average_utilization: Some(75),
+                            ..rk_api_autoscaling::autoscaling_v2::MetricTarget::default()
+                        },
+                    },
+                )),
+                ..rk_api_autoscaling::autoscaling_v2::MetricSpec::default()
+            }],
+            behavior: None,
+        },
+        ..rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler::default()
+    };
+    assert_object_roundtrip(&hpa_v2, "autoscaling", "v2", "HorizontalPodAutoscaler");
+
+    // 6. coordination.k8s.io/v1
+    let lease = rk_api_coordination::Lease {
+        type_meta: rk_api_coordination::Lease::type_meta(),
+        metadata: corpus_meta("kube-scheduler", Some("kube-system")),
+        spec: rk_api_coordination::LeaseSpec {
+            holder_identity: Some("node-a".into()),
+            lease_duration_seconds: Some(15),
+            ..rk_api_coordination::LeaseSpec::default()
+        },
+    };
+    assert_object_roundtrip(&lease, "coordination.k8s.io", "v1", "Lease");
+
+    // 7. discovery.k8s.io/v1
+    let es = rk_api_discovery::EndpointSlice {
+        type_meta: rk_api_discovery::EndpointSlice::type_meta(),
+        metadata: corpus_meta("svc-abc", Some("default")),
+        address_type: "IPv4".into(),
+        endpoints: Some(vec![rk_api_discovery::Endpoint {
+            addresses: Some(vec!["10.42.0.9".into()]),
+            ..rk_api_discovery::Endpoint::default()
+        }]),
+        ports: Some(vec![rk_api_discovery::EndpointPort {
+            name: Some("http".into()),
+            protocol: Some("TCP".into()),
+            port: Some(80),
+            app_protocol: None,
+        }]),
+    };
+    assert_object_roundtrip(&es, "discovery.k8s.io", "v1", "EndpointSlice");
+
+    // 8. events.k8s.io/v1
+    let ev = rk_api_events::Event {
+        type_meta: rk_api_events::Event::type_meta(),
+        metadata: corpus_meta("ev-1", Some("default")),
+        reason: "Scheduled".into(),
+        note: "Assigned pod".into(),
+        type_: "Normal".into(),
+        ..rk_api_events::Event::default()
+    };
+    assert_object_roundtrip(&ev, "events.k8s.io", "v1", "Event");
+
+    // 9. networking.k8s.io/v1
+    let np = rk_api_networking::NetworkPolicy {
+        type_meta: rk_api_networking::NetworkPolicy::type_meta(),
+        metadata: corpus_meta("deny-all", Some("default")),
+        spec: rk_api_networking::NetworkPolicySpec {
+            policy_types: vec!["Ingress".into()],
+            ..rk_api_networking::NetworkPolicySpec::default()
+        },
+    };
+    assert_object_roundtrip(&np, "networking.k8s.io", "v1", "NetworkPolicy");
+
+    // 10. policy/v1
+    let pdb = rk_api_policy::PodDisruptionBudget {
+        type_meta: rk_api_policy::PodDisruptionBudget::type_meta(),
+        metadata: corpus_meta("web-pdb", Some("default")),
+        spec: rk_api_policy::PodDisruptionBudgetSpec {
+            min_available: Some(rk_api_meta::IntOrString::from(1)),
+            ..rk_api_policy::PodDisruptionBudgetSpec::default()
+        },
+        ..rk_api_policy::PodDisruptionBudget::default()
+    };
+    assert_object_roundtrip(&pdb, "policy", "v1", "PodDisruptionBudget");
+
+    // 11. rbac.authorization.k8s.io/v1
+    let cr = rk_api_rbac::ClusterRole {
+        type_meta: rk_api_rbac::ClusterRole::type_meta(),
+        metadata: corpus_meta("reader", None),
+        rules: Some(vec![rk_api_rbac::PolicyRule {
+            verbs: Some(vec!["get".into(), "list".into()]),
+            api_groups: vec![String::new()],
+            resources: vec!["pods".into()],
+            ..rk_api_rbac::PolicyRule::default()
+        }]),
+        aggregation_rule: None,
+    };
+    assert_object_roundtrip(&cr, "rbac.authorization.k8s.io", "v1", "ClusterRole");
+
+    // 12. scheduling.k8s.io/v1 & v1alpha3
+    let pc = rk_api_scheduling::PriorityClass {
+        type_meta: rk_api_scheduling::PriorityClass::type_meta(),
+        metadata: corpus_meta("high-priority", None),
+        value: 1_000_000,
+        global_default: false,
+        description: "High priority workloads".into(),
+        preemption_policy: Some("PreemptLowerPriority".into()),
+    };
+    assert_object_roundtrip(&pc, "scheduling.k8s.io", "v1", "PriorityClass");
+
+    let wl = rk_api_scheduling::scheduling_v1alpha3::Workload {
+        type_meta: rk_api_scheduling::scheduling_v1alpha3::Workload::type_meta(),
+        metadata: corpus_meta("train-job", Some("ml")),
+        spec: rk_api_scheduling::scheduling_v1alpha3::WorkloadSpec::default(),
+    };
+    assert_object_roundtrip(&wl, "scheduling.k8s.io", "v1alpha3", "Workload");
+
+    // 13. batch/v1 (including cross-group reference into scheduling/v1alpha3)
+    let job = rk_api_batch::Job {
+        type_meta: rk_api_batch::Job::type_meta(),
+        metadata: corpus_meta("pi", Some("default")),
+        spec: rk_api_batch::JobSpec {
+            parallelism: Some(2),
+            completions: Some(4),
+            backoff_limit: Some(6),
+            scheduling: Some(Box::new(rk_api_batch::JobSchedulingConfiguration {
+                scheduling_policy: Some(Box::new(
+                    rk_api_scheduling::scheduling_v1alpha3::WorkloadPodGroupSchedulingPolicy {
+                        gang: Some(Box::new(
+                            rk_api_scheduling::scheduling_v1alpha3::WorkloadPodGroupGangSchedulingPolicy {
+                                min_count: Some(2),
+                            },
+                        )),
+                        basic: None,
+                    },
+                )),
+                ..rk_api_batch::JobSchedulingConfiguration::default()
+            })),
+            ..rk_api_batch::JobSpec::default()
+        },
+        ..rk_api_batch::Job::default()
+    };
+    assert_object_roundtrip(&job, "batch", "v1", "Job");
+
+    let cj = rk_api_batch::CronJob {
+        type_meta: rk_api_batch::CronJob::type_meta(),
+        metadata: corpus_meta("nightly", Some("default")),
+        spec: rk_api_batch::CronJobSpec {
+            schedule: "0 2 * * *".into(),
+            concurrency_policy: "Forbid".into(),
+            successful_jobs_history_limit: Some(3),
+            failed_jobs_history_limit: Some(1),
+            ..rk_api_batch::CronJobSpec::default()
+        },
+        ..rk_api_batch::CronJob::default()
+    };
+    assert_object_roundtrip(&cj, "batch", "v1", "CronJob");
+
+    // 14. storage.k8s.io/v1 (including cross-group core/v1 TopologySelectorTerm)
+    let sc = rk_api_storage::StorageClass {
+        type_meta: rk_api_storage::StorageClass::type_meta(),
+        metadata: corpus_meta("local-nvme", None),
+        provisioner: "local.csi.rustkube.io".into(),
+        parameters: Some(BTreeMap::from([("fsType".into(), "ext4".into())])),
+        reclaim_policy: Some("Delete".into()),
+        mount_options: vec!["noatime".into()],
+        allow_volume_expansion: Some(true),
+        volume_binding_mode: Some("WaitForFirstConsumer".into()),
+        allowed_topologies: vec![rk_api_core::TopologySelectorTerm {
+            match_label_expressions: vec![rk_api_core::TopologySelectorLabelRequirement {
+                key: "topology.kubernetes.io/zone".into(),
+                values: Some(vec!["zone-a".into()]),
+            }],
+        }],
+    };
+    assert_object_roundtrip(&sc, "storage.k8s.io", "v1", "StorageClass");
+
+    let csi = rk_api_storage::CSIDriver {
+        type_meta: rk_api_storage::CSIDriver::type_meta(),
+        metadata: corpus_meta("local.csi.rustkube.io", None),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(false),
+            pod_info_on_mount: Some(true),
+            volume_lifecycle_modes: vec!["Persistent".into()],
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+    };
+    assert_object_roundtrip(&csi, "storage.k8s.io", "v1", "CSIDriver");
+
+    // 15. node.k8s.io/v1
+    let rc = rk_api_node::RuntimeClass {
+        type_meta: rk_api_node::RuntimeClass::type_meta(),
+        metadata: corpus_meta("gvisor", None),
+        handler: "runsc".into(),
+        overhead: Some(Box::new(rk_api_node::Overhead {
+            pod_fixed: Some(BTreeMap::from([(
+                "memory".into(),
+                Quantity::parse("64Mi").unwrap(),
+            )])),
+        })),
+        scheduling: Some(Box::new(rk_api_node::Scheduling {
+            node_selector: Some(BTreeMap::from([("sandbox".into(), "true".into())])),
+            tolerations: Vec::new(),
+        })),
+    };
+    assert_object_roundtrip(&rc, "node.k8s.io", "v1", "RuntimeClass");
+
+    // 16. certificates.k8s.io/v1
+    let csr = rk_api_certificates::CertificateSigningRequest {
+        type_meta: rk_api_certificates::CertificateSigningRequest::type_meta(),
+        metadata: corpus_meta("node-csr-1", None),
+        spec: rk_api_certificates::CertificateSigningRequestSpec {
+            request: Some(b"-----BEGIN CERTIFICATE REQUEST-----\n".to_vec()),
+            signer_name: "kubernetes.io/kubelet-serving".into(),
+            expiration_seconds: Some(86_400),
+            usages: vec!["digital signature".into(), "server auth".into()],
+            ..rk_api_certificates::CertificateSigningRequestSpec::default()
+        },
+        ..rk_api_certificates::CertificateSigningRequest::default()
+    };
+    assert_object_roundtrip(
+        &csr,
+        "certificates.k8s.io",
+        "v1",
+        "CertificateSigningRequest",
+    );
+
+    // 17. admissionregistration.k8s.io/v1, v1beta1, v1alpha1
+    let vwc = rk_api_admissionregistration::ValidatingWebhookConfiguration {
+        type_meta: rk_api_admissionregistration::ValidatingWebhookConfiguration::type_meta(),
+        metadata: corpus_meta("policy-check", None),
+        webhooks: vec![rk_api_admissionregistration::ValidatingWebhook {
+            name: "check.example.com".into(),
+            admission_review_versions: Some(vec!["v1".into()]),
+            timeout_seconds: Some(10),
+            ..rk_api_admissionregistration::ValidatingWebhook::default()
+        }],
+    };
+    assert_object_roundtrip(
+        &vwc,
+        "admissionregistration.k8s.io",
+        "v1",
+        "ValidatingWebhookConfiguration",
+    );
+
+    let map_v1beta1 =
+        rk_api_admissionregistration::admissionregistration_v1beta1::MutatingAdmissionPolicy {
+            type_meta: rk_api_admissionregistration::admissionregistration_v1beta1::MutatingAdmissionPolicy::type_meta(),
+            metadata: corpus_meta("inject-label", None),
+            spec: rk_api_admissionregistration::admissionregistration_v1beta1::MutatingAdmissionPolicySpec::default(),
+        };
+    assert_object_roundtrip(
+        &map_v1beta1,
+        "admissionregistration.k8s.io",
+        "v1beta1",
+        "MutatingAdmissionPolicy",
+    );
+
+    let mapb_v1alpha1 =
+        rk_api_admissionregistration::admissionregistration_v1alpha1::MutatingAdmissionPolicyBinding {
+            type_meta: rk_api_admissionregistration::admissionregistration_v1alpha1::MutatingAdmissionPolicyBinding::type_meta(),
+            metadata: corpus_meta("inject-label-binding", None),
+            spec: rk_api_admissionregistration::admissionregistration_v1alpha1::MutatingAdmissionPolicyBindingSpec {
+                policy_name: "inject-label".into(),
+                ..rk_api_admissionregistration::admissionregistration_v1alpha1::MutatingAdmissionPolicyBindingSpec::default()
+            },
+        };
+    assert_object_roundtrip(
+        &mapb_v1alpha1,
+        "admissionregistration.k8s.io",
+        "v1alpha1",
+        "MutatingAdmissionPolicyBinding",
+    );
+
+    // 18. flowcontrol.apiserver.k8s.io/v1
+    let fs = rk_api_flowcontrol::FlowSchema {
+        type_meta: rk_api_flowcontrol::FlowSchema::type_meta(),
+        metadata: corpus_meta("system-leader-election", None),
+        spec: rk_api_flowcontrol::FlowSchemaSpec {
+            priority_level_configuration: rk_api_flowcontrol::PriorityLevelConfigurationReference {
+                name: "leader-election".into(),
+            },
+            matching_precedence: 100,
+            ..rk_api_flowcontrol::FlowSchemaSpec::default()
+        },
+        ..rk_api_flowcontrol::FlowSchema::default()
+    };
+    assert_object_roundtrip(&fs, "flowcontrol.apiserver.k8s.io", "v1", "FlowSchema");
+
+    let plc = rk_api_flowcontrol::PriorityLevelConfiguration {
+        type_meta: rk_api_flowcontrol::PriorityLevelConfiguration::type_meta(),
+        metadata: corpus_meta("leader-election", None),
+        spec: rk_api_flowcontrol::PriorityLevelConfigurationSpec {
+            type_: "Limited".into(),
+            limited: Some(Box::new(
+                rk_api_flowcontrol::LimitedPriorityLevelConfiguration {
+                    nominal_concurrency_shares: Some(10),
+                    lendable_percent: Some(0),
+                    ..rk_api_flowcontrol::LimitedPriorityLevelConfiguration::default()
+                },
+            )),
+            exempt: None,
+        },
+        ..rk_api_flowcontrol::PriorityLevelConfiguration::default()
+    };
+    assert_object_roundtrip(
+        &plc,
+        "flowcontrol.apiserver.k8s.io",
+        "v1",
+        "PriorityLevelConfiguration",
+    );
+
+    // 19. resource.k8s.io/v1, v1beta2, v1beta1
+    let dc = rk_api_resource::DeviceClass {
+        type_meta: rk_api_resource::DeviceClass::type_meta(),
+        metadata: corpus_meta("gpu.example.com", None),
+        spec: rk_api_resource::DeviceClassSpec::default(),
+    };
+    assert_object_roundtrip(&dc, "resource.k8s.io", "v1", "DeviceClass");
+
+    let claim_v1 = rk_api_resource::ResourceClaim {
+        type_meta: rk_api_resource::ResourceClaim::type_meta(),
+        metadata: corpus_meta("gpu-claim", Some("default")),
+        spec: rk_api_resource::ResourceClaimSpec {
+            devices: rk_api_resource::DeviceClaim {
+                requests: Some(vec![rk_api_resource::DeviceRequest {
+                    name: "gpu".into(),
+                    exactly: Some(Box::new(rk_api_resource::ExactDeviceRequest {
+                        device_class_name: "gpu.example.com".into(),
+                        allocation_mode: "ExactCount".into(),
+                        count: 1,
+                        ..rk_api_resource::ExactDeviceRequest::default()
+                    })),
+                    first_available: Vec::new(),
+                }]),
+                ..rk_api_resource::DeviceClaim::default()
+            },
+        },
+        ..rk_api_resource::ResourceClaim::default()
+    };
+    assert_object_roundtrip(&claim_v1, "resource.k8s.io", "v1", "ResourceClaim");
+
+    let claim_v1beta2 = rk_api_resource::resource_v1beta2::ResourceClaim {
+        type_meta: rk_api_resource::resource_v1beta2::ResourceClaim::type_meta(),
+        metadata: corpus_meta("gpu-claim-b2", Some("default")),
+        spec: rk_api_resource::resource_v1beta2::ResourceClaimSpec::default(),
+        status: rk_api_resource::resource_v1beta2::ResourceClaimStatus::default(),
+    };
+    assert_object_roundtrip(
+        &claim_v1beta2,
+        "resource.k8s.io",
+        "v1beta2",
+        "ResourceClaim",
+    );
+
+    let claim_v1beta1 = rk_api_resource::resource_v1beta1::ResourceClaim {
+        type_meta: rk_api_resource::resource_v1beta1::ResourceClaim::type_meta(),
+        metadata: corpus_meta("gpu-claim-b1", Some("default")),
+        spec: rk_api_resource::resource_v1beta1::ResourceClaimSpec::default(),
+        status: rk_api_resource::resource_v1beta1::ResourceClaimStatus::default(),
+    };
+    assert_object_roundtrip(
+        &claim_v1beta1,
+        "resource.k8s.io",
+        "v1beta1",
+        "ResourceClaim",
+    );
+
+    // 20. storagemigration.k8s.io/v1
+    let svm = rk_api_storagemigration::StorageVersionMigration {
+        type_meta: rk_api_storagemigration::StorageVersionMigration::type_meta(),
+        metadata: corpus_meta("migrate-secrets", None),
+        spec: rk_api_storagemigration::StorageVersionMigrationSpec {
+            resource: rk_api_meta::meta_v1::GroupResource {
+                group: String::new(),
+                resource: "secrets".into(),
+            },
+        },
+        ..rk_api_storagemigration::StorageVersionMigration::default()
+    };
+    assert_object_roundtrip(
+        &svm,
+        "storagemigration.k8s.io",
+        "v1",
+        "StorageVersionMigration",
+    );
+
+    // 21. apiextensions.k8s.io/v1 (exercises JSONSchemaProps, $schema/$ref,
+    //     x-kubernetes-*, wk::Json, and all 3 polymorphic JSON unions!)
+    let crd = rk_api_apiextensions::CustomResourceDefinition {
+        type_meta: rk_api_apiextensions::CustomResourceDefinition::type_meta(),
+        metadata: corpus_meta("widgets.example.com", None),
+        spec: rk_api_apiextensions::CustomResourceDefinitionSpec {
+            group: "example.com".into(),
+            names: rk_api_apiextensions::CustomResourceDefinitionNames {
+                plural: "widgets".into(),
+                singular: "widget".into(),
+                short_names: vec!["wdg".into()],
+                kind: "Widget".into(),
+                list_kind: "WidgetList".into(),
+                categories: vec!["all".into()],
+            },
+            scope: "Namespaced".into(),
+            versions: Some(vec![rk_api_apiextensions::CustomResourceDefinitionVersion {
+                name: "v1".into(),
+                served: true,
+                storage: true,
+                schema: Some(Box::new(rk_api_apiextensions::CustomResourceValidation {
+                    open_api_v3_schema: Some(Box::new(rk_api_apiextensions::JSONSchemaProps {
+                        schema: "https://json-schema.org/draft/2020-12/schema".into(),
+                        ref_: Some("#/definitions/WidgetRoot".into()),
+                        type_: "object".into(),
+                        x_preserve_unknown_fields: Some(false),
+                        x_validations: vec![rk_api_apiextensions::ValidationRule {
+                            rule: "self.spec.replicas >= 0".into(),
+                            message: "replicas must be non-negative".into(),
+                            ..rk_api_apiextensions::ValidationRule::default()
+                        }],
+                        properties: Some(BTreeMap::from([
+                            (
+                                "spec".into(),
+                                rk_api_apiextensions::JSONSchemaProps {
+                                    type_: "object".into(),
+                                    default: Some(rk_api_meta::Json::new(
+                                        br#"{"replicas":1}"#.to_vec(),
+                                    )),
+                                    additional_properties: Some(Box::new(
+                                        rk_api_apiextensions::JSONSchemaPropsOrBool {
+                                            allows: false,
+                                            schema: None,
+                                        },
+                                    )),
+                                    properties: Some(BTreeMap::from([
+                                        (
+                                            "tags".into(),
+                                            rk_api_apiextensions::JSONSchemaProps {
+                                                type_: "array".into(),
+                                                items: Some(Box::new(
+                                                    rk_api_apiextensions::JSONSchemaPropsOrArray {
+                                                        schema: Some(Box::new(
+                                                            rk_api_apiextensions::JSONSchemaProps {
+                                                                type_: "string".into(),
+                                                                enum_: vec![
+                                                                    rk_api_meta::Json::new(
+                                                                        br#""alpha""#.to_vec(),
+                                                                    ),
+                                                                    rk_api_meta::Json::new(
+                                                                        br#""beta""#.to_vec(),
+                                                                    ),
+                                                                ],
+                                                                ..rk_api_apiextensions::JSONSchemaProps::default()
+                                                            },
+                                                        )),
+                                                        json_schemas: Vec::new(),
+                                                    },
+                                                )),
+                                                ..rk_api_apiextensions::JSONSchemaProps::default()
+                                            },
+                                        ),
+                                        (
+                                            "tuple".into(),
+                                            rk_api_apiextensions::JSONSchemaProps {
+                                                type_: "array".into(),
+                                                items: Some(Box::new(
+                                                    rk_api_apiextensions::JSONSchemaPropsOrArray {
+                                                        schema: None,
+                                                        json_schemas: vec![
+                                                            rk_api_apiextensions::JSONSchemaProps {
+                                                                type_: "string".into(),
+                                                                ..rk_api_apiextensions::JSONSchemaProps::default()
+                                                            },
+                                                            rk_api_apiextensions::JSONSchemaProps {
+                                                                type_: "integer".into(),
+                                                                ..rk_api_apiextensions::JSONSchemaProps::default()
+                                                            },
+                                                        ],
+                                                    },
+                                                )),
+                                                ..rk_api_apiextensions::JSONSchemaProps::default()
+                                            },
+                                        ),
+                                        (
+                                            "labels".into(),
+                                            rk_api_apiextensions::JSONSchemaProps {
+                                                type_: "object".into(),
+                                                additional_properties: Some(Box::new(
+                                                    rk_api_apiextensions::JSONSchemaPropsOrBool {
+                                                        allows: true,
+                                                        schema: Some(Box::new(
+                                                            rk_api_apiextensions::JSONSchemaProps {
+                                                                type_: "string".into(),
+                                                                ..rk_api_apiextensions::JSONSchemaProps::default()
+                                                            },
+                                                        )),
+                                                    },
+                                                )),
+                                                dependencies: Some(BTreeMap::from([
+                                                    (
+                                                        "a".into(),
+                                                        rk_api_apiextensions::JSONSchemaPropsOrStringArray {
+                                                            schema: None,
+                                                            property: vec!["b".into()],
+                                                        },
+                                                    ),
+                                                    (
+                                                        "c".into(),
+                                                        rk_api_apiextensions::JSONSchemaPropsOrStringArray {
+                                                            schema: Some(Box::new(
+                                                                rk_api_apiextensions::JSONSchemaProps {
+                                                                    required: vec!["d".into()],
+                                                                    ..rk_api_apiextensions::JSONSchemaProps::default()
+                                                                },
+                                                            )),
+                                                            property: Vec::new(),
+                                                        },
+                                                    ),
+                                                ])),
+                                                ..rk_api_apiextensions::JSONSchemaProps::default()
+                                            },
+                                        ),
+                                    ])),
+                                    ..rk_api_apiextensions::JSONSchemaProps::default()
+                                },
+                            ),
+                        ])),
+                        ..rk_api_apiextensions::JSONSchemaProps::default()
+                    })),
+                })),
+                ..rk_api_apiextensions::CustomResourceDefinitionVersion::default()
+            }]),
+            ..rk_api_apiextensions::CustomResourceDefinitionSpec::default()
+        },
+        ..rk_api_apiextensions::CustomResourceDefinition::default()
+    };
+    assert_object_roundtrip(
+        &crd,
+        "apiextensions.k8s.io",
+        "v1",
+        "CustomResourceDefinition",
+    );
+    // Verify the wire JSON uses exact upstream OpenAPI keys & union syntax.
+    let mut crd_json = Vec::new();
+    rk_wire::encode_json(&crd, &mut crd_json).unwrap();
+    let crd_str = std::str::from_utf8(&crd_json).unwrap();
+    assert!(crd_str.contains(r#""$schema":"https://json-schema.org/draft/2020-12/schema""#));
+    assert!(crd_str.contains(r##""$ref":"#/definitions/WidgetRoot""##));
+    assert!(crd_str.contains(r#""x-kubernetes-preserve-unknown-fields":false"#));
+    assert!(
+        crd_str.contains(r#""x-kubernetes-validations":[{"rule":"self.spec.replicas \u003e= 0""#)
+    );
+    assert!(crd_str.contains(r#""additionalProperties":false"#));
+    assert!(crd_str.contains(r#""additionalProperties":{"type":"string"}"#));
+    assert!(crd_str.contains(r#""items":[{"type":"string"},{"type":"integer"}]"#));
+    assert!(crd_str.contains(r#""dependencies":{"a":["b"],"c":{"required":["d"]}}"#));
+    assert!(crd_str.contains(r#""default":{"replicas":1}"#));
+    assert!(crd_str.contains(r#""enum":["alpha","beta"]"#));
+
+    // Exercise the remaining JSON union branches in BOTH JSON and Protobuf:
+    // JSONSchemaPropsOrArray as two-schema array, JSONSchemaPropsOrStringArray
+    // as schema object, literal `$ref`, and invalid input rejection on
+    // JSONSchemaPropsOrBool.
+    let multi_items = rk_api_apiextensions::JSONSchemaProps {
+        ref_: Some("#/definitions/Tuple".into()),
+        type_: "array".into(),
+        items: Some(Box::new(rk_api_apiextensions::JSONSchemaPropsOrArray {
+            schema: None,
+            json_schemas: vec![
+                rk_api_apiextensions::JSONSchemaProps {
+                    type_: "string".into(),
+                    ..rk_api_apiextensions::JSONSchemaProps::default()
+                },
+                rk_api_apiextensions::JSONSchemaProps {
+                    type_: "integer".into(),
+                    ..rk_api_apiextensions::JSONSchemaProps::default()
+                },
+            ],
+        })),
+        dependencies: Some(BTreeMap::from([(
+            "x".into(),
+            rk_api_apiextensions::JSONSchemaPropsOrStringArray {
+                schema: Some(Box::new(rk_api_apiextensions::JSONSchemaProps {
+                    required: vec!["y".into()],
+                    ..rk_api_apiextensions::JSONSchemaProps::default()
+                })),
+                property: Vec::new(),
+            },
+        )])),
+        ..rk_api_apiextensions::JSONSchemaProps::default()
+    };
+    let mut ubuf = Vec::new();
+    rk_wire::encode_json(&multi_items, &mut ubuf).unwrap();
+    let ustr = std::str::from_utf8(&ubuf).unwrap();
+    assert!(ustr.contains(r##""$ref":"#/definitions/Tuple""##));
+    assert!(ustr.contains(r#""items":[{"type":"string"},{"type":"integer"}]"#));
+    assert!(ustr.contains(r#""dependencies":{"x":{"required":["y"]}}"#));
+    let mut uw = Vec::new();
+    let uback: rk_api_apiextensions::JSONSchemaProps =
+        decode_json(&ubuf, &DecodeOptions::default(), &mut uw).unwrap();
+    assert_eq!(uback, multi_items);
+    // Protobuf round-trip of two-schema `items` array + schema-valued `dependencies` + `$ref`.
+    let mut upb = Vec::new();
+    encode_protobuf_body(&multi_items, &mut upb).unwrap();
+    let upb_back: rk_api_apiextensions::JSONSchemaProps =
+        rk_wire::protobuf::decode_protobuf_body(&upb, &DecodeOptions::default()).unwrap();
+    assert_eq!(upb_back, multi_items);
+    let mut bad_w = Vec::new();
+    let bad = decode_json::<rk_api_apiextensions::JSONSchemaPropsOrBool>(
+        b"123",
+        &DecodeOptions::default(),
+        &mut bad_w,
+    )
+    .unwrap_err();
+    assert_eq!(bad.kind(), WireErrorKind::Json);
+
+    // 22. apiregistration.k8s.io/v1
+    let apisvc = rk_api_apiregistration::APIService {
+        type_meta: rk_api_apiregistration::APIService::type_meta(),
+        metadata: corpus_meta("v1beta1.metrics.k8s.io", None),
+        spec: rk_api_apiregistration::APIServiceSpec {
+            service: Some(Box::new(rk_api_apiregistration::ServiceReference {
+                namespace: "kube-system".into(),
+                name: "metrics-server".into(),
+                port: Some(443),
+            })),
+            group: "metrics.k8s.io".into(),
+            version: "v1beta1".into(),
+            insecure_skip_tls_verify: false,
+            ca_bundle: Some(b"-----BEGIN CERTIFICATE-----\n".to_vec()),
+            group_priority_minimum: 100,
+            version_priority: 100,
+        },
+        ..rk_api_apiregistration::APIService::default()
+    };
+    assert_object_roundtrip(&apisvc, "apiregistration.k8s.io", "v1", "APIService");
+
+    // 23-30. Remaining 8 group-versions from Kubernetes v1.37.3 discovery
+    // (complete 36/36 coverage).
+    let ctb_beta = rk_api_certificates::certificates_v1beta1::ClusterTrustBundle {
+        type_meta: rk_api_certificates::certificates_v1beta1::ClusterTrustBundle::type_meta(),
+        metadata: corpus_meta("example.com:beta-root", None),
+        spec: rk_api_certificates::certificates_v1beta1::ClusterTrustBundleSpec {
+            signer_name: "example.com/signer".into(),
+            trust_bundle: "-----BEGIN CERTIFICATE-----\n".into(),
+        },
+    };
+    assert_object_roundtrip(
+        &ctb_beta,
+        "certificates.k8s.io",
+        "v1beta1",
+        "ClusterTrustBundle",
+    );
+
+    let lc_beta = rk_api_coordination::coordination_v1beta1::LeaseCandidate {
+        type_meta: rk_api_coordination::coordination_v1beta1::LeaseCandidate::type_meta(),
+        metadata: corpus_meta("node-1", Some("kube-system")),
+        spec: rk_api_coordination::coordination_v1beta1::LeaseCandidateSpec {
+            lease_name: "kube-controller-manager".into(),
+            binary_version: "1.37.3".into(),
+            strategy: "OldestEmulationVersion".into(),
+            ..rk_api_coordination::coordination_v1beta1::LeaseCandidateSpec::default()
+        },
+    };
+    assert_object_roundtrip(&lc_beta, "coordination.k8s.io", "v1beta1", "LeaseCandidate");
+
+    let lc_alpha = rk_api_coordination::coordination_v1alpha2::LeaseCandidate {
+        type_meta: rk_api_coordination::coordination_v1alpha2::LeaseCandidate::type_meta(),
+        metadata: corpus_meta("node-2", Some("kube-system")),
+        spec: rk_api_coordination::coordination_v1alpha2::LeaseCandidateSpec {
+            lease_name: "kube-scheduler".into(),
+            binary_version: "1.37.3".into(),
+            strategy: "OldestEmulationVersion".into(),
+            ..rk_api_coordination::coordination_v1alpha2::LeaseCandidateSpec::default()
+        },
+    };
+    assert_object_roundtrip(
+        &lc_alpha,
+        "coordination.k8s.io",
+        "v1alpha2",
+        "LeaseCandidate",
+    );
+
+    let sv = rk_api_internal::StorageVersion {
+        type_meta: rk_api_internal::StorageVersion::type_meta(),
+        metadata: corpus_meta("core.pods", None),
+        ..rk_api_internal::StorageVersion::default()
+    };
+    assert_object_roundtrip(
+        &sv,
+        "internal.apiserver.k8s.io",
+        "v1alpha1",
+        "StorageVersion",
+    );
+
+    let ev_req = rk_api_lifecycle::EvictionRequest {
+        type_meta: rk_api_lifecycle::EvictionRequest::type_meta(),
+        metadata: corpus_meta("drain-web-0", Some("default")),
+        spec: rk_api_lifecycle::EvictionRequestSpec {
+            requester: "drain-controller".into(),
+            intent: "node-upgrade".into(),
+            ..rk_api_lifecycle::EvictionRequestSpec::default()
+        },
+        ..rk_api_lifecycle::EvictionRequest::default()
+    };
+    assert_object_roundtrip(&ev_req, "lifecycle.k8s.io", "v1alpha1", "EvictionRequest");
+
+    let rpsr = rk_api_resource::resource_v1alpha3::ResourcePoolStatusRequest {
+        type_meta: rk_api_resource::resource_v1alpha3::ResourcePoolStatusRequest::type_meta(),
+        metadata: corpus_meta("gpu-pool-status", None),
+        spec: rk_api_resource::resource_v1alpha3::ResourcePoolStatusRequestSpec {
+            driver: "gpu.example.com".into(),
+            limit: Some(50),
+            ..rk_api_resource::resource_v1alpha3::ResourcePoolStatusRequestSpec::default()
+        },
+        ..rk_api_resource::resource_v1alpha3::ResourcePoolStatusRequest::default()
+    };
+    assert_object_roundtrip(
+        &rpsr,
+        "resource.k8s.io",
+        "v1alpha3",
+        "ResourcePoolStatusRequest",
+    );
+
+    let wl_beta = rk_api_scheduling::scheduling_v1beta1::Workload {
+        type_meta: rk_api_scheduling::scheduling_v1beta1::Workload::type_meta(),
+        metadata: corpus_meta("train-beta", Some("ml")),
+        ..rk_api_scheduling::scheduling_v1beta1::Workload::default()
+    };
+    assert_object_roundtrip(&wl_beta, "scheduling.k8s.io", "v1beta1", "Workload");
+
+    let svm_beta = rk_api_storagemigration::storagemigration_v1beta1::StorageVersionMigration {
+        type_meta:
+            rk_api_storagemigration::storagemigration_v1beta1::StorageVersionMigration::type_meta(),
+        metadata: corpus_meta("migrate-beta", None),
+        spec: rk_api_storagemigration::storagemigration_v1beta1::StorageVersionMigrationSpec {
+            resource: rk_api_meta::meta_v1::GroupResource {
+                group: String::new(),
+                resource: "configmaps".into(),
+            },
+        },
+        ..rk_api_storagemigration::storagemigration_v1beta1::StorageVersionMigration::default()
+    };
+    assert_object_roundtrip(
+        &svm_beta,
+        "storagemigration.k8s.io",
+        "v1beta1",
+        "StorageVersionMigration",
+    );
+
+    // Verify List types across new groups also carry `Message::GVK`.
+    assert_eq!(
+        registered_gvk::<rk_api_batch::JobList>(),
+        Some(Gvk::new("batch", "v1", "JobList"))
+    );
+    assert_eq!(
+        registered_gvk::<rk_api_storage::StorageClassList>(),
+        Some(Gvk::new("storage.k8s.io", "v1", "StorageClassList"))
+    );
+    assert_eq!(
+        registered_gvk::<rk_api_apiextensions::CustomResourceDefinitionList>(),
+        Some(Gvk::new(
+            "apiextensions.k8s.io",
+            "v1",
+            "CustomResourceDefinitionList"
+        ))
+    );
+    assert_eq!(
+        registered_gvk::<rk_api_apiregistration::APIServiceList>(),
+        Some(Gvk::new("apiregistration.k8s.io", "v1", "APIServiceList"))
+    );
+    assert_eq!(
+        registered_gvk::<rk_api_resource::ResourceClaimList>(),
+        Some(Gvk::new("resource.k8s.io", "v1", "ResourceClaimList"))
+    );
+}
+
+/// Parses a Kubernetes API version string (`v2`, `v1`, `v1beta2`, `v1alpha3`)
+/// into a sortable priority key matching `apimachinery/pkg/version`
+/// `CompareKubeAwareVersionStrings` (higher GA > lower GA > beta > alpha).
+fn kube_version_rank(v: &str) -> (u8, u32, u8, u32) {
+    let rest = v.strip_prefix('v').unwrap_or(v);
+    if let Some((maj, min)) = rest.split_once("alpha") {
+        (
+            0,
+            maj.parse::<u32>().unwrap_or(0),
+            0,
+            min.parse::<u32>().unwrap_or(0),
+        )
+    } else if let Some((maj, min)) = rest.split_once("beta") {
+        (
+            1,
+            maj.parse::<u32>().unwrap_or(0),
+            1,
+            min.parse::<u32>().unwrap_or(0),
+        )
+    } else {
+        (2, rest.parse::<u32>().unwrap_or(0), 2, 0)
+    }
+}
+
+/// Extracts the `"stdout"` JSON object from a step in the kubectl-skew-harness
+/// golden file without pulling `serde_json` into `rk-wire`.
+fn extract_golden_step_stdout_object<'a>(doc: &'a str, step_id: &str) -> &'a str {
+    let needle = format!(r#""id": "{step_id}""#);
+    let at = doc
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing golden step {step_id}"));
+    let after = &doc[at..];
+    let stdout_key = after
+        .find(r#""stdout": {"#)
+        .unwrap_or_else(|| panic!("missing stdout object for step {step_id}"));
+    let obj_start = at + stdout_key + r#""stdout": "#.len();
+    let bytes = doc.as_bytes();
+    let mut depth = 0_usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (off, &c) in bytes[obj_start..].iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &doc[obj_start..=obj_start + off];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated stdout object for step {step_id}");
+}
+
+/// Discovery group/version catalog built from every generated `rk-api-*` crate
+/// matches:
+/// 1. ALL 36/36 group-versions (35 named + core `v1`) and 100 served kinds in
+///    pinned Kubernetes v1.37.3 `api/discovery/apis.json`, with exact upstream
+///    version priority order and `preferredVersion` per group; AND
+/// 2. The exact K3s v1.37.3 default-served `/apis` `APIGroupList` golden
+///    (`tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster/discovery/kubectl-1.37.json`),
+///    group list, group order, version order (including `autoscaling/v2` before
+///    `autoscaling/v1`), and `preferredVersion` per group.
+#[test]
+fn discovery_group_versions_match_k8s_v137_and_k3s() {
+    use rk_api_meta::schema::KindEntry;
+    use std::collections::BTreeSet;
+
+    let tables: &[(&str, &str, &[KindEntry], &[u8])] = &[
+        (
+            rk_api_core::GROUP,
+            rk_api_core::VERSION,
+            &rk_api_core::core_v1::KINDS,
+            &rk_api_core::core_v1::NAMES,
+        ),
+        (
+            rk_api_apps::GROUP,
+            rk_api_apps::VERSION,
+            &rk_api_apps::apps_v1::KINDS,
+            &rk_api_apps::apps_v1::NAMES,
+        ),
+        (
+            rk_api_authentication::GROUP,
+            rk_api_authentication::VERSION,
+            &rk_api_authentication::authentication_v1::KINDS,
+            &rk_api_authentication::authentication_v1::NAMES,
+        ),
+        (
+            rk_api_authorization::GROUP,
+            rk_api_authorization::VERSION,
+            &rk_api_authorization::authorization_v1::KINDS,
+            &rk_api_authorization::authorization_v1::NAMES,
+        ),
+        (
+            rk_api_autoscaling::autoscaling_v2::GROUP,
+            rk_api_autoscaling::autoscaling_v2::VERSION,
+            &rk_api_autoscaling::autoscaling_v2::KINDS,
+            &rk_api_autoscaling::autoscaling_v2::NAMES,
+        ),
+        (
+            rk_api_autoscaling::autoscaling_v1::GROUP,
+            rk_api_autoscaling::autoscaling_v1::VERSION,
+            &rk_api_autoscaling::autoscaling_v1::KINDS,
+            &rk_api_autoscaling::autoscaling_v1::NAMES,
+        ),
+        (
+            rk_api_coordination::coordination_v1::GROUP,
+            rk_api_coordination::coordination_v1::VERSION,
+            &rk_api_coordination::coordination_v1::KINDS,
+            &rk_api_coordination::coordination_v1::NAMES,
+        ),
+        (
+            rk_api_coordination::coordination_v1beta1::GROUP,
+            rk_api_coordination::coordination_v1beta1::VERSION,
+            &rk_api_coordination::coordination_v1beta1::KINDS,
+            &rk_api_coordination::coordination_v1beta1::NAMES,
+        ),
+        (
+            rk_api_coordination::coordination_v1alpha2::GROUP,
+            rk_api_coordination::coordination_v1alpha2::VERSION,
+            &rk_api_coordination::coordination_v1alpha2::KINDS,
+            &rk_api_coordination::coordination_v1alpha2::NAMES,
+        ),
+        (
+            rk_api_discovery::GROUP,
+            rk_api_discovery::VERSION,
+            &rk_api_discovery::discovery_v1::KINDS,
+            &rk_api_discovery::discovery_v1::NAMES,
+        ),
+        (
+            rk_api_events::GROUP,
+            rk_api_events::VERSION,
+            &rk_api_events::events_v1::KINDS,
+            &rk_api_events::events_v1::NAMES,
+        ),
+        (
+            rk_api_networking::GROUP,
+            rk_api_networking::VERSION,
+            &rk_api_networking::networking_v1::KINDS,
+            &rk_api_networking::networking_v1::NAMES,
+        ),
+        (
+            rk_api_policy::GROUP,
+            rk_api_policy::VERSION,
+            &rk_api_policy::policy_v1::KINDS,
+            &rk_api_policy::policy_v1::NAMES,
+        ),
+        (
+            rk_api_rbac::GROUP,
+            rk_api_rbac::VERSION,
+            &rk_api_rbac::rbac_v1::KINDS,
+            &rk_api_rbac::rbac_v1::NAMES,
+        ),
+        (
+            rk_api_scheduling::scheduling_v1::GROUP,
+            rk_api_scheduling::scheduling_v1::VERSION,
+            &rk_api_scheduling::scheduling_v1::KINDS,
+            &rk_api_scheduling::scheduling_v1::NAMES,
+        ),
+        (
+            rk_api_scheduling::scheduling_v1beta1::GROUP,
+            rk_api_scheduling::scheduling_v1beta1::VERSION,
+            &rk_api_scheduling::scheduling_v1beta1::KINDS,
+            &rk_api_scheduling::scheduling_v1beta1::NAMES,
+        ),
+        (
+            rk_api_scheduling::scheduling_v1alpha3::GROUP,
+            rk_api_scheduling::scheduling_v1alpha3::VERSION,
+            &rk_api_scheduling::scheduling_v1alpha3::KINDS,
+            &rk_api_scheduling::scheduling_v1alpha3::NAMES,
+        ),
+        (
+            rk_api_batch::GROUP,
+            rk_api_batch::VERSION,
+            &rk_api_batch::batch_v1::KINDS,
+            &rk_api_batch::batch_v1::NAMES,
+        ),
+        (
+            rk_api_storage::GROUP,
+            rk_api_storage::VERSION,
+            &rk_api_storage::storage_v1::KINDS,
+            &rk_api_storage::storage_v1::NAMES,
+        ),
+        (
+            rk_api_node::GROUP,
+            rk_api_node::VERSION,
+            &rk_api_node::node_v1::KINDS,
+            &rk_api_node::node_v1::NAMES,
+        ),
+        (
+            rk_api_certificates::certificates_v1::GROUP,
+            rk_api_certificates::certificates_v1::VERSION,
+            &rk_api_certificates::certificates_v1::KINDS,
+            &rk_api_certificates::certificates_v1::NAMES,
+        ),
+        (
+            rk_api_certificates::certificates_v1beta1::GROUP,
+            rk_api_certificates::certificates_v1beta1::VERSION,
+            &rk_api_certificates::certificates_v1beta1::KINDS,
+            &rk_api_certificates::certificates_v1beta1::NAMES,
+        ),
+        (
+            rk_api_admissionregistration::admissionregistration_v1::GROUP,
+            rk_api_admissionregistration::admissionregistration_v1::VERSION,
+            &rk_api_admissionregistration::admissionregistration_v1::KINDS,
+            &rk_api_admissionregistration::admissionregistration_v1::NAMES,
+        ),
+        (
+            rk_api_admissionregistration::admissionregistration_v1beta1::GROUP,
+            rk_api_admissionregistration::admissionregistration_v1beta1::VERSION,
+            &rk_api_admissionregistration::admissionregistration_v1beta1::KINDS,
+            &rk_api_admissionregistration::admissionregistration_v1beta1::NAMES,
+        ),
+        (
+            rk_api_admissionregistration::admissionregistration_v1alpha1::GROUP,
+            rk_api_admissionregistration::admissionregistration_v1alpha1::VERSION,
+            &rk_api_admissionregistration::admissionregistration_v1alpha1::KINDS,
+            &rk_api_admissionregistration::admissionregistration_v1alpha1::NAMES,
+        ),
+        (
+            rk_api_flowcontrol::GROUP,
+            rk_api_flowcontrol::VERSION,
+            &rk_api_flowcontrol::flowcontrol_v1::KINDS,
+            &rk_api_flowcontrol::flowcontrol_v1::NAMES,
+        ),
+        (
+            rk_api_internal::GROUP,
+            rk_api_internal::VERSION,
+            &rk_api_internal::internal_v1alpha1::KINDS,
+            &rk_api_internal::internal_v1alpha1::NAMES,
+        ),
+        (
+            rk_api_lifecycle::GROUP,
+            rk_api_lifecycle::VERSION,
+            &rk_api_lifecycle::lifecycle_v1alpha1::KINDS,
+            &rk_api_lifecycle::lifecycle_v1alpha1::NAMES,
+        ),
+        (
+            rk_api_resource::resource_v1::GROUP,
+            rk_api_resource::resource_v1::VERSION,
+            &rk_api_resource::resource_v1::KINDS,
+            &rk_api_resource::resource_v1::NAMES,
+        ),
+        (
+            rk_api_resource::resource_v1beta2::GROUP,
+            rk_api_resource::resource_v1beta2::VERSION,
+            &rk_api_resource::resource_v1beta2::KINDS,
+            &rk_api_resource::resource_v1beta2::NAMES,
+        ),
+        (
+            rk_api_resource::resource_v1beta1::GROUP,
+            rk_api_resource::resource_v1beta1::VERSION,
+            &rk_api_resource::resource_v1beta1::KINDS,
+            &rk_api_resource::resource_v1beta1::NAMES,
+        ),
+        (
+            rk_api_resource::resource_v1alpha3::GROUP,
+            rk_api_resource::resource_v1alpha3::VERSION,
+            &rk_api_resource::resource_v1alpha3::KINDS,
+            &rk_api_resource::resource_v1alpha3::NAMES,
+        ),
+        (
+            rk_api_storagemigration::storagemigration_v1::GROUP,
+            rk_api_storagemigration::storagemigration_v1::VERSION,
+            &rk_api_storagemigration::storagemigration_v1::KINDS,
+            &rk_api_storagemigration::storagemigration_v1::NAMES,
+        ),
+        (
+            rk_api_storagemigration::storagemigration_v1beta1::GROUP,
+            rk_api_storagemigration::storagemigration_v1beta1::VERSION,
+            &rk_api_storagemigration::storagemigration_v1beta1::KINDS,
+            &rk_api_storagemigration::storagemigration_v1beta1::NAMES,
+        ),
+        (
+            rk_api_apiextensions::GROUP,
+            rk_api_apiextensions::VERSION,
+            &rk_api_apiextensions::apiextensions_v1::KINDS,
+            &rk_api_apiextensions::apiextensions_v1::NAMES,
+        ),
+        (
+            rk_api_apiregistration::GROUP,
+            rk_api_apiregistration::VERSION,
+            &rk_api_apiregistration::apiregistration_v1::KINDS,
+            &rk_api_apiregistration::apiregistration_v1::NAMES,
+        ),
+    ];
+
+    let mut gvs = BTreeSet::new();
+    let mut plurals = BTreeSet::new();
+    let mut total_kinds = 0_usize;
+    for &(group, version, kinds, names) in tables {
+        let gv = if group.is_empty() {
+            version.to_owned()
+        } else {
+            format!("{group}/{version}")
+        };
+        assert!(gvs.insert(gv.clone()), "duplicate group/version {gv}");
+        assert!(!kinds.is_empty(), "{gv} must serve at least one kind");
+        for k in kinds {
+            let plural = k.plural.resolve(names).unwrap();
+            let kind = k.kind.resolve(names).unwrap();
+            assert!(!plural.is_empty() && !kind.is_empty());
+            assert!(
+                plurals.insert((gv.clone(), plural.to_owned())),
+                "duplicate resource {gv}/{plural}"
+            );
+            total_kinds += 1;
+        }
+    }
+
+    // Exact 36/36 group-versions from pinned Kubernetes v1.37.3
+    // `api/discovery/apis.json` (+ core `v1`).
+    let k8s_v137_all_gvs: BTreeSet<String> = [
+        "admissionregistration.k8s.io/v1",
+        "admissionregistration.k8s.io/v1alpha1",
+        "admissionregistration.k8s.io/v1beta1",
+        "apiextensions.k8s.io/v1",
+        "apiregistration.k8s.io/v1",
+        "apps/v1",
+        "authentication.k8s.io/v1",
+        "authorization.k8s.io/v1",
+        "autoscaling/v1",
+        "autoscaling/v2",
+        "batch/v1",
+        "certificates.k8s.io/v1",
+        "certificates.k8s.io/v1beta1",
+        "coordination.k8s.io/v1",
+        "coordination.k8s.io/v1alpha2",
+        "coordination.k8s.io/v1beta1",
+        "discovery.k8s.io/v1",
+        "events.k8s.io/v1",
+        "flowcontrol.apiserver.k8s.io/v1",
+        "internal.apiserver.k8s.io/v1alpha1",
+        "lifecycle.k8s.io/v1alpha1",
+        "networking.k8s.io/v1",
+        "node.k8s.io/v1",
+        "policy/v1",
+        "rbac.authorization.k8s.io/v1",
+        "resource.k8s.io/v1",
+        "resource.k8s.io/v1alpha3",
+        "resource.k8s.io/v1beta1",
+        "resource.k8s.io/v1beta2",
+        "scheduling.k8s.io/v1",
+        "scheduling.k8s.io/v1alpha3",
+        "scheduling.k8s.io/v1beta1",
+        "storage.k8s.io/v1",
+        "storagemigration.k8s.io/v1",
+        "storagemigration.k8s.io/v1beta1",
+        "v1",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    assert_eq!(
+        gvs, k8s_v137_all_gvs,
+        "generated group-versions must match all 36/36 pinned Kubernetes v1.37.3 discovery GVs"
+    );
+    assert_eq!(total_kinds, 100, "expected all 100 served built-in kinds");
+
+    // Build the full 36-GV discovery catalog with upstream version priority
+    // ordering (highest GA > beta > alpha) and verify every multi-version group.
+    let mut by_group: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &(group, version, _, _) in tables {
+        if !group.is_empty() {
+            by_group.entry(group).or_default().push(version);
+        }
+    }
+    for versions in by_group.values_mut() {
+        versions.sort_by_key(|a| std::cmp::Reverse(kube_version_rank(a)));
+    }
+    assert_eq!(by_group["autoscaling"], vec!["v2", "v1"]);
+    assert_eq!(
+        by_group["admissionregistration.k8s.io"],
+        vec!["v1", "v1beta1", "v1alpha1"]
+    );
+    assert_eq!(by_group["certificates.k8s.io"], vec!["v1", "v1beta1"]);
+    assert_eq!(
+        by_group["coordination.k8s.io"],
+        vec!["v1", "v1beta1", "v1alpha2"]
+    );
+    assert_eq!(
+        by_group["resource.k8s.io"],
+        vec!["v1", "v1beta2", "v1beta1", "v1alpha3"]
+    );
+    assert_eq!(
+        by_group["scheduling.k8s.io"],
+        vec!["v1", "v1beta1", "v1alpha3"]
+    );
+    assert_eq!(by_group["storagemigration.k8s.io"], vec!["v1", "v1beta1"]);
+
+    // Verify the generated default-served `/apis` discovery document matches
+    // K3s v1.37.3 `kubectl get --raw /apis` golden verbatim (group list,
+    // group order, version order, AND preferredVersion per group!).
+    let k3s_golden_file = include_str!(
+        "../../../tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster/discovery/kubectl-1.37.json"
+    );
+    let raw_apis_json = extract_golden_step_stdout_object(k3s_golden_file, "raw-apis");
+    let mut gw = Vec::new();
+    let k3s_golden_doc: rk_api_meta::APIGroupList = decode_json(
+        raw_apis_json.as_bytes(),
+        &DecodeOptions::with_validation(FieldValidation::Strict),
+        &mut gw,
+    )
+    .unwrap();
+    assert!(gw.is_empty());
+
+    // Upstream Kubernetes default-served group order (k8s.io/kubernetes
+    // `pkg/controlplane/apiserver` + kube-aggregator + apiextensions).
+    let k3s_default_group_order = [
+        "apiregistration.k8s.io",
+        "apps",
+        "events.k8s.io",
+        "authentication.k8s.io",
+        "authorization.k8s.io",
+        "autoscaling",
+        "batch",
+        "certificates.k8s.io",
+        "networking.k8s.io",
+        "policy",
+        "rbac.authorization.k8s.io",
+        "storage.k8s.io",
+        "admissionregistration.k8s.io",
+        "apiextensions.k8s.io",
+        "scheduling.k8s.io",
+        "coordination.k8s.io",
+        "node.k8s.io",
+        "discovery.k8s.io",
+        "flowcontrol.apiserver.k8s.io",
+    ];
+    let default_groups: Vec<rk_api_meta::APIGroup> = k3s_default_group_order
+        .iter()
+        .map(|&name| {
+            // Default-served versions are the GA versions (`!alpha && !beta`).
+            let versions: Vec<&str> = by_group[name]
+                .iter()
+                .copied()
+                .filter(|v| !v.contains("alpha") && !v.contains("beta"))
+                .collect();
+            let preferred = *versions.first().unwrap();
+            let gv_entries = versions
+                .iter()
+                .map(|v| rk_api_meta::GroupVersionForDiscovery {
+                    group_version: format!("{name}/{v}"),
+                    version: (*v).to_owned(),
+                })
+                .collect();
+            rk_api_meta::APIGroup {
+                name: name.to_owned(),
+                versions: Some(gv_entries),
+                preferred_version: rk_api_meta::GroupVersionForDiscovery {
+                    group_version: format!("{name}/{preferred}"),
+                    version: preferred.to_owned(),
+                },
+                ..rk_api_meta::APIGroup::default()
+            }
+        })
+        .collect();
+    let default_doc = rk_api_meta::APIGroupList {
+        type_meta: TypeMeta::new("v1", "APIGroupList"),
+        groups: Some(default_groups),
+    };
+    assert_eq!(
+        default_doc, k3s_golden_doc,
+        "generated default discovery APIGroupList must match K3s v1.37.3 golden verbatim"
+    );
+
+    // Round-trip the full 36-GV `APIGroupList` (all 23 named groups).
+    let full_groups: Vec<rk_api_meta::APIGroup> = by_group
+        .into_iter()
+        .map(|(name, versions)| {
+            let preferred = *versions.first().unwrap();
+            let gv_entries = versions
+                .iter()
+                .map(|v| rk_api_meta::GroupVersionForDiscovery {
+                    group_version: format!("{name}/{v}"),
+                    version: (*v).to_owned(),
+                })
+                .collect();
+            rk_api_meta::APIGroup {
+                name: name.to_owned(),
+                versions: Some(gv_entries),
+                preferred_version: rk_api_meta::GroupVersionForDiscovery {
+                    group_version: format!("{name}/{preferred}"),
+                    version: preferred.to_owned(),
+                },
+                ..rk_api_meta::APIGroup::default()
+            }
+        })
+        .collect();
+    let doc = rk_api_meta::APIGroupList {
+        type_meta: TypeMeta::new("v1", "APIGroupList"),
+        groups: Some(full_groups),
+    };
+    let mut out = Vec::new();
+    rk_wire::encode_json(&doc, &mut out).unwrap();
+    let mut w = Vec::new();
+    let back: rk_api_meta::APIGroupList =
+        decode_json(&out, &DecodeOptions::default(), &mut w).unwrap();
+    assert_eq!(back, doc);
+}
+
+/// Regression (P1.2): `max_decoded_bytes` is enforced BEFORE allocating boxed
+/// nested messages (`Option<Box<T>>` / JSON unions) AND before copying raw
+/// `wk::Json` payloads in BOTH JSON and Protobuf.
+#[test]
+fn decoded_memory_budget_enforced_for_boxed_messages_and_wk_json() {
+    use rk_api_apiextensions::{JSONSchemaProps, JSONSchemaPropsOrArray, JSONSchemaPropsOrBool};
+
+    let at_bytes = |max_decoded_bytes| DecodeOptions {
+        max_decoded_bytes,
+        ..DecodeOptions::default()
+    };
+
+    // 1. Boxed nested message inside union: `{"items":{"type":"string"}}`.
+    let items_json = br#"{"items":{"type":"string"}}"#;
+    let items_val = JSONSchemaProps {
+        items: Some(Box::new(JSONSchemaPropsOrArray {
+            schema: Some(Box::new(JSONSchemaProps {
+                type_: "string".into(),
+                ..JSONSchemaProps::default()
+            })),
+            json_schemas: Vec::new(),
+        })),
+        ..JSONSchemaProps::default()
+    };
+    let mut items_pb = Vec::new();
+    encode_protobuf_body(&items_val, &mut items_pb).unwrap();
+    let items_needed = u32::try_from(
+        core::mem::size_of::<JSONSchemaPropsOrArray>() + core::mem::size_of::<JSONSchemaProps>(),
+    )
+    .unwrap();
+
+    for limit in [0, items_needed - 1] {
+        let mut w = Vec::new();
+        let e = decode_json::<JSONSchemaProps>(items_json, &at_bytes(limit), &mut w).unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::TooLarge, "{e}");
+        assert_eq!(e.http_status(), 413);
+        assert!(e.detail().contains("JSON decoded-memory budget"), "{e}");
+
+        let pe =
+            rk_wire::protobuf::decode_protobuf_body::<JSONSchemaProps>(&items_pb, &at_bytes(limit))
+                .unwrap_err();
+        assert_eq!(pe.kind(), WireErrorKind::TooLarge, "{pe}");
+        assert_eq!(pe.http_status(), 413);
+        assert!(
+            pe.detail().contains("protobuf decoded-memory budget"),
+            "{pe}"
+        );
+    }
+    let mut w = Vec::new();
+    assert_eq!(
+        decode_json::<JSONSchemaProps>(items_json, &at_bytes(items_needed), &mut w).unwrap(),
+        items_val
+    );
+    assert_eq!(
+        rk_wire::protobuf::decode_protobuf_body::<JSONSchemaProps>(
+            &items_pb,
+            &at_bytes(items_needed),
+        )
+        .unwrap(),
+        items_val
+    );
+
+    // 2. Boxed nested message in `additionalProperties`:
+    //    `{"additionalProperties":{"type":"string"}}`.
+    let ap_json = br#"{"additionalProperties":{"type":"string"}}"#;
+    let ap_val = JSONSchemaProps {
+        additional_properties: Some(Box::new(JSONSchemaPropsOrBool {
+            allows: true,
+            schema: Some(Box::new(JSONSchemaProps {
+                type_: "string".into(),
+                ..JSONSchemaProps::default()
+            })),
+        })),
+        ..JSONSchemaProps::default()
+    };
+    let mut ap_pb = Vec::new();
+    encode_protobuf_body(&ap_val, &mut ap_pb).unwrap();
+    let ap_needed = u32::try_from(
+        core::mem::size_of::<JSONSchemaPropsOrBool>() + core::mem::size_of::<JSONSchemaProps>(),
+    )
+    .unwrap();
+    for limit in [0, ap_needed - 1] {
+        let e =
+            decode_json::<JSONSchemaProps>(ap_json, &at_bytes(limit), &mut Vec::new()).unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::TooLarge, "{e}");
+        let pe =
+            rk_wire::protobuf::decode_protobuf_body::<JSONSchemaProps>(&ap_pb, &at_bytes(limit))
+                .unwrap_err();
+        assert_eq!(pe.kind(), WireErrorKind::TooLarge, "{pe}");
+    }
+    assert_eq!(
+        decode_json::<JSONSchemaProps>(ap_json, &at_bytes(ap_needed), &mut Vec::new()).unwrap(),
+        ap_val
+    );
+    assert_eq!(
+        rk_wire::protobuf::decode_protobuf_body::<JSONSchemaProps>(&ap_pb, &at_bytes(ap_needed))
+            .unwrap(),
+        ap_val
+    );
+
+    // 3. `wk::Json` raw payload copy: `{"default":{"k":"v"}}`.
+    let def_json = br#"{"default":{"k":"v"}}"#;
+    let def_raw = br#"{"k":"v"}"#;
+    let def_val = JSONSchemaProps {
+        default: Some(rk_api_meta::Json::new(def_raw.to_vec())),
+        ..JSONSchemaProps::default()
+    };
+    let mut def_pb = Vec::new();
+    encode_protobuf_body(&def_val, &mut def_pb).unwrap();
+    let def_needed = u32::try_from(def_raw.len()).unwrap();
+
+    for limit in [0, def_needed - 1] {
+        let e = decode_json::<JSONSchemaProps>(def_json, &at_bytes(limit), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::TooLarge, "{e}");
+        assert_eq!(e.http_status(), 413);
+        assert!(e.detail().contains("JSON decoded-memory budget"), "{e}");
+
+        let pe =
+            rk_wire::protobuf::decode_protobuf_body::<JSONSchemaProps>(&def_pb, &at_bytes(limit))
+                .unwrap_err();
+        assert_eq!(pe.kind(), WireErrorKind::TooLarge, "{pe}");
+        assert_eq!(pe.http_status(), 413);
+        assert!(
+            pe.detail().contains("protobuf decoded-memory budget"),
+            "{pe}"
+        );
+    }
+    assert_eq!(
+        decode_json::<JSONSchemaProps>(def_json, &at_bytes(def_needed), &mut Vec::new()).unwrap(),
+        def_val
+    );
+    assert_eq!(
+        rk_wire::protobuf::decode_protobuf_body::<JSONSchemaProps>(&def_pb, &at_bytes(def_needed))
+            .unwrap(),
+        def_val
+    );
+}
+
+/// Regression (P1.3): exact Go protobuf field presence parity for `wk::Json`
+/// (`0a 00` round-trips back to `0a 00`; `None` omits field 1) and `[]byte`
+/// fields (default `admissionregistration/v1.WebhookClientConfig` omits
+/// `caBundle` `12 00`, while `Some(vec![])` emits `12 00` and round-trips).
+#[test]
+fn protobuf_presence_parity_for_wk_json_and_bytes_fields() {
+    // (a) `wk::Json`: `0a 00` round-trips back to exact bytes `0a 00`.
+    let mut j = rk_api_meta::Json::default();
+    let mut empty_nil = Vec::new();
+    j.write_proto(&mut empty_nil);
+    assert!(empty_nil.is_empty(), "nil Json must emit empty proto body");
+
+    j.read_proto(&[0x0a, 0x00]).unwrap();
+    assert_eq!(j.raw(), Some(&b""[..]));
+    let mut round = Vec::new();
+    j.write_proto(&mut round);
+    assert_eq!(round, [0x0a, 0x00], "present-empty Json must emit 0a 00");
+
+    // Also inside a parent `JSONSchemaProps.default` (proto tag 8 => key 0x42):
+    // decoding `[0x42, 0x02, 0x0a, 0x00]` preserves `Some(Json::new(vec![]))`
+    // and re-encodes the exact `[0x42, 0x02, 0x0a, 0x00]` field (unlike
+    // `default: Some(Json::default())` which emits `[0x42, 0x00]`).
+    let sback: rk_api_apiextensions::JSONSchemaProps = rk_wire::protobuf::decode_protobuf_body(
+        &[0x42, 0x02, 0x0a, 0x00],
+        &DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(sback.default, Some(rk_api_meta::Json::new(Vec::new())));
+    let mut sre = Vec::new();
+    encode_protobuf_body(&sback, &mut sre).unwrap();
+    assert!(
+        sre.windows(4).any(|w| w == [0x42, 0x02, 0x0a, 0x00]),
+        "re-encoded JSONSchemaProps must preserve default 0a 00 bytes, got {sre:02x?}"
+    );
+    let schema_nil = rk_api_apiextensions::JSONSchemaProps {
+        default: Some(rk_api_meta::Json::default()),
+        ..rk_api_apiextensions::JSONSchemaProps::default()
+    };
+    let mut snil = Vec::new();
+    encode_protobuf_body(&schema_nil, &mut snil).unwrap();
+    assert!(
+        snil.windows(2).any(|w| w == [0x42, 0x00])
+            && !snil.windows(4).any(|w| w == [0x42, 0x02, 0x0a, 0x00]),
+        "nil Json default must emit empty message body [0x42, 0x00], got {snil:02x?}"
+    );
+
+    // (b) `admissionregistration/v1.WebhookClientConfig`: default omits `12 00`.
+    let default_cfg = rk_api_admissionregistration::WebhookClientConfig::default();
+    let mut cfg_pb = Vec::new();
+    encode_protobuf_body(&default_cfg, &mut cfg_pb).unwrap();
+    assert!(
+        cfg_pb.is_empty(),
+        "default WebhookClientConfig must omit caBundle 12 00, got {cfg_pb:02x?}"
+    );
+    let mut cfg_json = Vec::new();
+    rk_wire::encode_json(&default_cfg, &mut cfg_json).unwrap();
+    assert_eq!(cfg_json, b"{}");
+
+    // Non-nil empty `ca_bundle: Some(vec![])` emits `12 00` on protobuf, still
+    // omitted on JSON (`omitempty`).
+    let empty_ca = rk_api_admissionregistration::WebhookClientConfig {
+        ca_bundle: Some(Vec::new()),
+        ..rk_api_admissionregistration::WebhookClientConfig::default()
+    };
+    let mut empty_ca_pb = Vec::new();
+    encode_protobuf_body(&empty_ca, &mut empty_ca_pb).unwrap();
+    assert_eq!(empty_ca_pb, [0x12, 0x00]);
+    let back_ca: rk_api_admissionregistration::WebhookClientConfig =
+        rk_wire::protobuf::decode_protobuf_body(&empty_ca_pb, &DecodeOptions::default()).unwrap();
+    assert_eq!(back_ca, empty_ca);
+    let mut empty_ca_json = Vec::new();
+    rk_wire::encode_json(&empty_ca, &mut empty_ca_json).unwrap();
+    assert_eq!(empty_ca_json, b"{}");
+}
+
+/// Regression (P1.4 + P2.3): custom JSON unions match upstream
+/// `apiextensions/v1/marshal.go`:
+/// * inner schema branches accept unknown/duplicate keys without triggering
+///   enclosing `Strict` errors or `Warn` warnings, while still enforcing
+///   enclosing depth & memory/element budgets;
+/// * decoding errors leave the destination union untouched (atomic assignment).
+#[test]
+fn json_union_scoping_and_atomic_error_preservation() {
+    use rk_api_apiextensions::{JSONSchemaProps, JSONSchemaPropsOrBool};
+
+    // P1.4: unknown & duplicate keys inside union inner schema succeed under
+    // Strict and emit 0 warnings under Warn.
+    let input = br#"{"additionalProperties":{"unknown":1,"type":"string","type":"integer"}}"#;
+    let mut sw = Vec::new();
+    let strict_ok: JSONSchemaProps = decode_json(
+        input,
+        &DecodeOptions::with_validation(FieldValidation::Strict),
+        &mut sw,
+    )
+    .unwrap();
+    assert!(sw.is_empty());
+    let inner = strict_ok
+        .additional_properties
+        .as_ref()
+        .unwrap()
+        .schema
+        .as_ref()
+        .unwrap();
+    assert_eq!(inner.type_, "integer");
+
+    let mut ww = Vec::new();
+    let warn_ok: JSONSchemaProps = decode_json(
+        input,
+        &DecodeOptions::with_validation(FieldValidation::Warn),
+        &mut ww,
+    )
+    .unwrap();
+    assert!(ww.is_empty(), "expected 0 warnings, got {ww:?}");
+    assert_eq!(warn_ok, strict_ok);
+
+    // Enclosing unknown fields outside the union are still validated.
+    let outer_unknown = br#"{"bogusOuter":1,"additionalProperties":{"innerUnknown":1}}"#;
+    let mut ow = Vec::new();
+    let se = decode_json::<JSONSchemaProps>(
+        outer_unknown,
+        &DecodeOptions::with_validation(FieldValidation::Strict),
+        &mut ow,
+    )
+    .unwrap_err();
+    assert_eq!(se.kind(), WireErrorKind::StrictDecoding);
+    assert!(se.detail().contains("bogusOuter"), "{se}");
+    assert!(!se.detail().contains("innerUnknown"), "{se}");
+
+    let mut ow2 = Vec::new();
+    decode_json::<JSONSchemaProps>(
+        outer_unknown,
+        &DecodeOptions::with_validation(FieldValidation::Warn),
+        &mut ow2,
+    )
+    .unwrap();
+    assert_eq!(ow2, vec![r#"unknown field "bogusOuter""#.to_owned()]);
+
+    // Depth bomb inside union is still rejected.
+    let deep =
+        br#"{"additionalProperties":{"properties":{"a":{"properties":{"b":{"type":"string"}}}}}}"#;
+    let de = decode_json::<JSONSchemaProps>(
+        deep,
+        &DecodeOptions {
+            max_depth: 3,
+            ..DecodeOptions::with_validation(FieldValidation::Strict)
+        },
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(de.kind(), WireErrorKind::TooDeep, "{de}");
+
+    // Budget bomb inside union is still rejected.
+    let be = decode_json::<JSONSchemaProps>(
+        br#"{"additionalProperties":{"items":{"type":"string"}}}"#,
+        &DecodeOptions {
+            max_decoded_bytes: 16,
+            ..DecodeOptions::with_validation(FieldValidation::Strict)
+        },
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(be.kind(), WireErrorKind::TooLarge, "{be}");
+
+    // P2.3: atomic `read_json_union` preserves destination on error.
+    let original = JSONSchemaPropsOrBool {
+        allows: true,
+        schema: Some(Box::new(JSONSchemaProps {
+            type_: "string".into(),
+            ..JSONSchemaProps::default()
+        })),
+    };
+    let mut dest = original.clone();
+    let e1 = rk_wire::json::decode_json_into(
+        b"123",
+        &DecodeOptions::default(),
+        &mut dest,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e1.kind(), WireErrorKind::Json);
+    assert_eq!(
+        dest, original,
+        "invalid scalar 123 must not destroy populated JSONSchemaPropsOrBool"
+    );
+
+    let e2 = rk_wire::json::decode_json_into(
+        br#"{"type":123}"#,
+        &DecodeOptions::default(),
+        &mut dest,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e2.kind(), WireErrorKind::Json);
+    assert_eq!(
+        dest, original,
+        "invalid inner schema error must not destroy populated JSONSchemaPropsOrBool"
+    );
+
+    // P2.3 (R3): trailing tokens after a valid union value (`false true`) must
+    // fail in `Reader::finish()` WITHOUT clobbering the populated destination.
+    let e3 = rk_wire::json::decode_json_into(
+        b"false true",
+        &DecodeOptions::default(),
+        &mut dest,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e3.kind(), WireErrorKind::Json);
+    assert!(
+        e3.detail()
+            .contains("invalid character after top-level value"),
+        "{e3}"
+    );
+    assert_eq!(
+        dest, original,
+        "trailing token `false true` must not clobber populated JSONSchemaPropsOrBool"
+    );
+
+    let e4 = rk_wire::json::decode_json_into(
+        br#"{"type":"integer"} true"#,
+        &DecodeOptions::default(),
+        &mut dest,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e4.kind(), WireErrorKind::Json);
+    assert_eq!(
+        dest, original,
+        "trailing token after object union must not clobber populated JSONSchemaPropsOrBool"
+    );
+
+    let orig_arr = rk_api_apiextensions::JSONSchemaPropsOrArray {
+        schema: Some(Box::new(JSONSchemaProps {
+            type_: "string".into(),
+            ..JSONSchemaProps::default()
+        })),
+        json_schemas: Vec::new(),
+    };
+    let mut dest_arr = orig_arr.clone();
+    let e5 = rk_wire::json::decode_json_into(
+        b"[] []",
+        &DecodeOptions::default(),
+        &mut dest_arr,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e5.kind(), WireErrorKind::Json);
+    assert_eq!(
+        dest_arr, orig_arr,
+        "trailing token `[] []` must not clobber populated JSONSchemaPropsOrArray"
+    );
+}
+
+/// Regression (P1.2a R3): single-parser borrowed protobuf raw extraction via
+/// `scan_raw_field` (using `pb.rs`'s unknown-group wire-skipper) charges the
+/// exact winning field-1 slice length BEFORE copying — even when an unknown
+/// protobuf group precedes field 1 — and propagates malformed wire errors.
+#[test]
+fn protobuf_raw_wellknown_unknown_group_enforces_budget_and_propagates_errors() {
+    use rk_api_apiextensions::JSONSchemaProps;
+
+    let at_bytes = |max_decoded_bytes| DecodeOptions {
+        max_decoded_bytes,
+        ..DecodeOptions::default()
+    };
+
+    // Build an inner raw-field protobuf body:
+    //   1) unknown protobuf group field 5: start-group (5<<3|3 = 0x2b),
+    //      inner varint field 1 = 1 (0x08, 0x01), end-group (5<<3|4 = 0x2c)
+    //   2) field 1 (`bytes raw = 1`, key 0x0a) carrying a 16-byte JSON payload
+    let payload = br#"{"k":"01234567"}"#;
+    assert_eq!(payload.len(), 16);
+    let mut inner = vec![0x2b, 0x08, 0x01, 0x2c, 0x0a, 16];
+    inner.extend_from_slice(payload);
+
+    // (a) `wk::Json` inside `JSONSchemaProps.default` (proto tag 8 => key 0x42).
+    let mut schema_pb = vec![0x42, u8::try_from(inner.len()).unwrap()];
+    schema_pb.extend_from_slice(&inner);
+    for limit in [0, 15] {
+        let e = rk_wire::protobuf::decode_protobuf_body::<JSONSchemaProps>(
+            &schema_pb,
+            &at_bytes(limit),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::TooLarge, "{e}");
+        assert_eq!(e.http_status(), 413);
+        assert!(e.detail().contains("protobuf decoded-memory budget"), "{e}");
+    }
+    let ok_schema: JSONSchemaProps =
+        rk_wire::protobuf::decode_protobuf_body(&schema_pb, &at_bytes(16)).unwrap();
+    assert_eq!(
+        ok_schema.default,
+        Some(rk_api_meta::Json::new(payload.to_vec()))
+    );
+
+    // (b) `RawExtension` inside `WatchEvent.object` (proto tag 2 => key 0x12).
+    let mut watch_pb = vec![0x12, u8::try_from(inner.len()).unwrap()];
+    watch_pb.extend_from_slice(&inner);
+    for limit in [0, 15] {
+        let e = rk_wire::protobuf::decode_protobuf_body::<rk_api_meta::WatchEvent>(
+            &watch_pb,
+            &at_bytes(limit),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::TooLarge, "{e}");
+        assert_eq!(e.http_status(), 413);
+        assert!(e.detail().contains("protobuf decoded-memory budget"), "{e}");
+    }
+    let ok_ev: rk_api_meta::WatchEvent =
+        rk_wire::protobuf::decode_protobuf_body(&watch_pb, &at_bytes(16)).unwrap();
+    assert_eq!(ok_ev.object, RawExtension::new(payload.to_vec()));
+
+    // (c) Malformed unclosed group propagates a clean Protobuf error without
+    //     allocating or succeeding.
+    let bad_inner = [0x2b, 0x08, 0x01];
+    let mut bad_pb = vec![0x42, u8::try_from(bad_inner.len()).unwrap()];
+    bad_pb.extend_from_slice(&bad_inner);
+    let pe = rk_wire::protobuf::decode_protobuf_body::<JSONSchemaProps>(
+        &bad_pb,
+        &DecodeOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(pe.kind(), WireErrorKind::Protobuf, "{pe}");
+}
+
+/// Regression (P1.2b R3): `Any` charges the exact canonical JSON byte length
+/// (e.g. `"<"` expands from 3 input bytes to 8 canonical bytes `"\u003c"`)
+/// BEFORE allocating, and `Any` decoding `null` charges 0 bytes with
+/// `capacity == 0`.
+#[test]
+fn any_canonical_budget_expansion_and_zero_alloc_null() {
+    use rk_api_meta::schema::{
+        FieldDesc, FieldVisitor, FieldVisitorMut, Kind, Message, NO_FIELD, NO_MSG, Schema, Shape,
+        Value, ValueVisitor, ValueVisitorMut,
+    };
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct AnyCellMsg {
+        cell: rk_api_meta::Any,
+    }
+
+    static FIELDS: [FieldDesc; 1] = [FieldDesc::new(1, 0, 4, Kind::Any, Shape::Value, NO_MSG, 0)];
+    static PROTO_ORDER: [u8; 1] = [0];
+    static TAG_LUT: [u8; 2] = [NO_FIELD, 0];
+
+    impl Value for AnyCellMsg {
+        fn accept<V: ValueVisitor>(&self, v: &mut V) {
+            v.message(self);
+        }
+        fn accept_mut<V: ValueVisitorMut>(&mut self, v: &mut V) {
+            v.message(self);
+        }
+    }
+
+    impl Message for AnyCellMsg {
+        const MSG: u16 = 0xfff0;
+        const FIELD_COUNT: u8 = 1;
+
+        fn schema() -> Option<Schema> {
+            Some(Schema {
+                id: Self::MSG,
+                name: "AnyCellMsg",
+                fields: &FIELDS,
+                proto_order: &PROTO_ORDER,
+                tag_lut: &TAG_LUT,
+                names: b"cell",
+                flags: 0,
+            })
+        }
+
+        fn visit_field<V: FieldVisitor>(&self, idx: u8, v: &mut V) -> bool {
+            if idx == 0 {
+                v.field(0, &self.cell);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn visit_field_mut<V: FieldVisitorMut>(&mut self, idx: u8, v: &mut V) -> bool {
+            if idx == 0 {
+                v.field(0, &mut self.cell);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let at_bytes = |max_decoded_bytes| DecodeOptions {
+        max_decoded_bytes,
+        ..DecodeOptions::default()
+    };
+
+    // (a) Direct `Any` cell containing `"<"` (3 input bytes -> 8 canonical
+    //     bytes `"\u003c"`): fails at `max_decoded_bytes = 7`, succeeds at `8`
+    //     on BOTH JSON and Protobuf!
+    let json_lt = br#"{"cell":"<"}"#;
+    let err7 = decode_json::<AnyCellMsg>(json_lt, &at_bytes(7), &mut Vec::new()).unwrap_err();
+    assert_eq!(err7.kind(), WireErrorKind::TooLarge, "{err7}");
+    assert_eq!(err7.http_status(), 413);
+    assert!(
+        err7.detail().contains("JSON decoded-memory budget"),
+        "{err7}"
+    );
+
+    let ok8: AnyCellMsg = decode_json(json_lt, &at_bytes(8), &mut Vec::new()).unwrap();
+    assert_eq!(ok8.cell.as_json(), br#""\u003c""#);
+    assert_eq!(ok8.cell.as_json().len(), 8);
+
+    // Protobuf field 1 (key 0x0a) carrying inner field 1 (key 0x0a) = `"<"` (3 bytes).
+    let pb_lt = [0x0a, 0x05, 0x0a, 0x03, b'"', b'<', b'"'];
+    let perr7 =
+        rk_wire::protobuf::decode_protobuf_body::<AnyCellMsg>(&pb_lt, &at_bytes(7)).unwrap_err();
+    assert_eq!(perr7.kind(), WireErrorKind::TooLarge, "{perr7}");
+    assert_eq!(perr7.http_status(), 413);
+    assert!(
+        perr7.detail().contains("protobuf decoded-memory budget"),
+        "{perr7}"
+    );
+    let pok8: AnyCellMsg = rk_wire::protobuf::decode_protobuf_body(&pb_lt, &at_bytes(8)).unwrap();
+    assert_eq!(pok8.cell.as_json(), br#""\u003c""#);
+
+    // (b) `Any` decoding `null` succeeds at `max_decoded_bytes = 0` with
+    //     `capacity == 0` on BOTH JSON and Protobuf!
+    let ok_null: AnyCellMsg =
+        decode_json(br#"{"cell":null}"#, &at_bytes(0), &mut Vec::new()).unwrap();
+    assert!(ok_null.cell.is_zero());
+    assert_eq!(ok_null.cell.capacity(), 0);
+
+    let pb_null = [0x0a, 0x06, 0x0a, 0x04, b'n', b'u', b'l', b'l'];
+    let pok_null: AnyCellMsg =
+        rk_wire::protobuf::decode_protobuf_body(&pb_null, &at_bytes(0)).unwrap();
+    assert!(pok_null.cell.is_zero());
+    assert_eq!(pok_null.cell.capacity(), 0);
+
+    // (c) Real `metav1.TableRow` cell containing `"<"` and `null`.
+    let slot = u32::try_from(core::mem::size_of::<rk_api_meta::Any>()).unwrap();
+    let row_err = decode_json::<rk_api_meta::TableRow>(
+        br#"{"cells":["<"]}"#,
+        &at_bytes(slot + 7),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(row_err.kind(), WireErrorKind::TooLarge, "{row_err}");
+
+    let row_ok: rk_api_meta::TableRow =
+        decode_json(br#"{"cells":["<"]}"#, &at_bytes(slot + 8), &mut Vec::new()).unwrap();
+    assert_eq!(row_ok.cells.as_ref().unwrap()[0].as_json(), br#""\u003c""#);
+
+    let row_null: rk_api_meta::TableRow =
+        decode_json(br#"{"cells":[null]}"#, &at_bytes(slot), &mut Vec::new()).unwrap();
+    let null_cell = &row_null.cells.as_ref().unwrap()[0];
+    assert!(null_cell.is_zero());
+    assert_eq!(null_cell.capacity(), 0);
+}
+
+fn pb_any_cell_wire(raw: &[u8]) -> Vec<u8> {
+    fn push_varint(out: &mut Vec<u8>, mut n: usize) {
+        loop {
+            let mut b = u8::try_from(n & 0x7f).unwrap();
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    let mut inner = vec![0x0a];
+    push_varint(&mut inner, raw.len());
+    inner.extend_from_slice(raw);
+    let mut outer = vec![0x0a];
+    push_varint(&mut outer, inner.len());
+    outer.extend_from_slice(&inner);
+    outer
+}
+
+/// Regression (R4 P1 + P2 #1): duplicate object keys inside `Any` charge exact
+/// deduplicated length (`{"a":1,"a":2}` -> `{"a":2}` = 7 bytes), and massive
+/// interior whitespace (`[<10000 spaces>0]`) fits tight canonical budget (3 B)
+/// across JSON, Protobuf, and `metav1.TableRow.cells`.
+#[test]
+fn any_duplicate_keys_and_whitespace_budget_enforcement() {
+    use rk_api_meta::schema::{
+        FieldDesc, FieldVisitor, FieldVisitorMut, Kind, Message, NO_FIELD, NO_MSG, Schema, Shape,
+        Value, ValueVisitor, ValueVisitorMut,
+    };
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct AnyCellMsg {
+        cell: rk_api_meta::Any,
+    }
+
+    static FIELDS: [FieldDesc; 1] = [FieldDesc::new(1, 0, 4, Kind::Any, Shape::Value, NO_MSG, 0)];
+    static PROTO_ORDER: [u8; 1] = [0];
+    static TAG_LUT: [u8; 2] = [NO_FIELD, 0];
+
+    impl Value for AnyCellMsg {
+        fn accept<V: ValueVisitor>(&self, v: &mut V) {
+            v.message(self);
+        }
+        fn accept_mut<V: ValueVisitorMut>(&mut self, v: &mut V) {
+            v.message(self);
+        }
+    }
+
+    impl Message for AnyCellMsg {
+        const MSG: u16 = 0xfff1;
+        const FIELD_COUNT: u8 = 1;
+
+        fn schema() -> Option<Schema> {
+            Some(Schema {
+                id: Self::MSG,
+                name: "AnyCellMsg",
+                fields: &FIELDS,
+                proto_order: &PROTO_ORDER,
+                tag_lut: &TAG_LUT,
+                names: b"cell",
+                flags: 0,
+            })
+        }
+
+        fn visit_field<V: FieldVisitor>(&self, idx: u8, v: &mut V) -> bool {
+            if idx == 0 {
+                v.field(0, &self.cell);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn visit_field_mut<V: FieldVisitorMut>(&mut self, idx: u8, v: &mut V) -> bool {
+            if idx == 0 {
+                v.field(0, &mut self.cell);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let at_bytes = |max_decoded_bytes| DecodeOptions {
+        max_decoded_bytes,
+        ..DecodeOptions::default()
+    };
+    let slot = u32::try_from(core::mem::size_of::<rk_api_meta::Any>()).unwrap();
+
+    // (a) Duplicate object keys (`{"a":1,"a":2}` -> `{"a":2}` = 7 bytes).
+    let dup_json = br#"{"cell":{"a":1,"a":2}}"#;
+    let dup_err6 = decode_json::<AnyCellMsg>(dup_json, &at_bytes(6), &mut Vec::new()).unwrap_err();
+    assert_eq!(dup_err6.kind(), WireErrorKind::TooLarge, "{dup_err6}");
+    assert_eq!(dup_err6.http_status(), 413);
+    let dup_ok7: AnyCellMsg = decode_json(dup_json, &at_bytes(7), &mut Vec::new()).unwrap();
+    assert_eq!(dup_ok7.cell.as_json(), br#"{"a":2}"#);
+
+    let mut existing = AnyCellMsg {
+        cell: rk_api_meta::Any::from_json(b"true").unwrap(),
+    };
+    let into_err =
+        rk_wire::json::decode_json_into(dup_json, &at_bytes(6), &mut existing, &mut Vec::new())
+            .unwrap_err();
+    assert_eq!(into_err.kind(), WireErrorKind::TooLarge, "{into_err}");
+    assert_eq!(existing.cell.as_json(), b"true");
+
+    let pb_dup = pb_any_cell_wire(br#"{"a":1,"a":2}"#);
+    let pdup_err6 =
+        rk_wire::protobuf::decode_protobuf_body::<AnyCellMsg>(&pb_dup, &at_bytes(6)).unwrap_err();
+    assert_eq!(pdup_err6.kind(), WireErrorKind::TooLarge, "{pdup_err6}");
+    let pdup_ok7: AnyCellMsg =
+        rk_wire::protobuf::decode_protobuf_body(&pb_dup, &at_bytes(7)).unwrap();
+    assert_eq!(pdup_ok7.cell.as_json(), br#"{"a":2}"#);
+
+    let row_dup_err = decode_json::<rk_api_meta::TableRow>(
+        br#"{"cells":[{"a":1,"a":2}]}"#,
+        &at_bytes(slot + 6),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(row_dup_err.kind(), WireErrorKind::TooLarge, "{row_dup_err}");
+    let row_dup_ok: rk_api_meta::TableRow = decode_json(
+        br#"{"cells":[{"a":1,"a":2}]}"#,
+        &at_bytes(slot + 7),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        row_dup_ok.cells.as_ref().unwrap()[0].as_json(),
+        br#"{"a":2}"#
+    );
+
+    // (b) Nonempty `Any` container with massive interior whitespace
+    //     (`[<10000 spaces>0]`) succeeds at exact canonical budget 3 and fails
+    //     at budget 2 on both JSON and Protobuf (and `TableRow`).
+    let ws_raw = format!("[{}0]", " ".repeat(10_000));
+    let ws_json = format!(r#"{{"cell":{ws_raw}}}"#);
+    let ws_err2 =
+        decode_json::<AnyCellMsg>(ws_json.as_bytes(), &at_bytes(2), &mut Vec::new()).unwrap_err();
+    assert_eq!(ws_err2.kind(), WireErrorKind::TooLarge, "{ws_err2}");
+    let ws_ok3: AnyCellMsg =
+        decode_json(ws_json.as_bytes(), &at_bytes(3), &mut Vec::new()).unwrap();
+    assert_eq!(ws_ok3.cell.as_json(), b"[0]");
+    assert!(ws_ok3.cell.capacity() <= 3);
+
+    let ws_row_json = format!(r#"{{"cells":[{ws_raw}]}}"#);
+    let ws_row_ok: rk_api_meta::TableRow =
+        decode_json(ws_row_json.as_bytes(), &at_bytes(slot + 3), &mut Vec::new()).unwrap();
+    assert_eq!(ws_row_ok.cells.as_ref().unwrap()[0].as_json(), b"[0]");
+
+    let pb_ws = pb_any_cell_wire(ws_raw.as_bytes());
+    let pws_err2 =
+        rk_wire::protobuf::decode_protobuf_body::<AnyCellMsg>(&pb_ws, &at_bytes(2)).unwrap_err();
+    assert_eq!(pws_err2.kind(), WireErrorKind::TooLarge, "{pws_err2}");
+    let pws_ok3: AnyCellMsg =
+        rk_wire::protobuf::decode_protobuf_body(&pb_ws, &at_bytes(3)).unwrap();
+    assert_eq!(pws_ok3.cell.as_json(), b"[0]");
+    assert!(pws_ok3.cell.capacity() <= 3);
+}
+
+/// Regression (R4 P2 #2): nested JSON unions must validate their enclosing
+/// delimiter (`,` / `}` / `]`) BEFORE committing to the field, and decoding
+/// into an absent `Option<T>` field must leave it `None` on decode error.
+#[test]
+fn nested_union_delimiter_and_absent_optional_preserve_state_on_error() {
+    use rk_api_apiextensions::{
+        JSONSchemaProps, JSONSchemaPropsOrBool, JSONSchemaPropsOrStringArray,
+    };
+
+    // (a) Populated `Some(Bool(true))`: trailing token before object delimiter
+    //     (`{"additionalProperties":false true}`) must fail AND leave
+    //     `additionalProperties == Some(Bool(true))`.
+    let orig_bool = Some(Box::new(JSONSchemaPropsOrBool {
+        allows: true,
+        schema: None,
+    }));
+    let mut schema = JSONSchemaProps {
+        additional_properties: orig_bool.clone(),
+        ..JSONSchemaProps::default()
+    };
+    let e1 = rk_wire::json::decode_json_into(
+        br#"{"additionalProperties":false true}"#,
+        &DecodeOptions::default(),
+        &mut schema,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e1.kind(), WireErrorKind::Json, "{e1}");
+    assert_eq!(
+        schema.additional_properties, orig_bool,
+        "nested union trailing token must not overwrite existing Some(Bool(true))"
+    );
+
+    // Same for object-branch union and `null` followed by trailing token.
+    let e2 = rk_wire::json::decode_json_into(
+        br#"{"additionalProperties":{"type":"string"} true}"#,
+        &DecodeOptions::default(),
+        &mut schema,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e2.kind(), WireErrorKind::Json, "{e2}");
+    assert_eq!(schema.additional_properties, orig_bool);
+
+    let e3 = rk_wire::json::decode_json_into(
+        br#"{"additionalProperties":null true}"#,
+        &DecodeOptions::default(),
+        &mut schema,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e3.kind(), WireErrorKind::Json, "{e3}");
+    assert_eq!(schema.additional_properties, orig_bool);
+
+    // (b) Absent `None`: invalid type (`123`) or bad delimiter (`false true`)
+    //     must fail AND leave `additionalProperties == None` (never `Some(default)`).
+    let mut absent = JSONSchemaProps::default();
+    assert_eq!(absent.additional_properties, None);
+    let e4 = rk_wire::json::decode_json_into(
+        br#"{"additionalProperties":123}"#,
+        &DecodeOptions::default(),
+        &mut absent,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e4.kind(), WireErrorKind::Json, "{e4}");
+    assert_eq!(
+        absent.additional_properties, None,
+        "decode error on absent Option union must not insert Some(default)"
+    );
+
+    let e5 = rk_wire::json::decode_json_into(
+        br#"{"additionalProperties":false true}"#,
+        &DecodeOptions::default(),
+        &mut absent,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e5.kind(), WireErrorKind::Json, "{e5}");
+    assert_eq!(absent.additional_properties, None);
+
+    // (c) Union inside a map entry (`dependencies`) with bad delimiter preserves
+    //     the existing map entry.
+    let orig_dep = JSONSchemaPropsOrStringArray {
+        schema: None,
+        property: vec!["keep".into()],
+    };
+    let mut with_dep = JSONSchemaProps {
+        dependencies: Some(BTreeMap::from([("a".into(), orig_dep.clone())])),
+        ..JSONSchemaProps::default()
+    };
+    let e6 = rk_wire::json::decode_json_into(
+        br#"{"dependencies":{"a":["drop"] true}}"#,
+        &DecodeOptions::default(),
+        &mut with_dep,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e6.kind(), WireErrorKind::Json, "{e6}");
+    assert_eq!(
+        with_dep.dependencies.as_ref().unwrap().get("a"),
+        Some(&orig_dep)
+    );
+}
+
+/// Minimal protobuf-capable `TableRow.cells`-shaped message (`repeated Any`)
+/// for exercising `rk-wire`'s protobuf `WellKnownMut::Any` budget path
+/// (`metav1.TableRow` itself is JSON-only upstream).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PbAnyCells {
+    cells: Vec<rk_api_meta::Any>,
+}
+
+impl rk_api_meta::schema::Value for PbAnyCells {
+    fn accept<V: rk_api_meta::schema::ValueVisitor>(&self, v: &mut V) {
+        v.message(self);
+    }
+    fn accept_mut<V: rk_api_meta::schema::ValueVisitorMut>(&mut self, v: &mut V) {
+        v.message(self);
+    }
+}
+
+impl rk_api_meta::schema::Message for PbAnyCells {
+    const MSG: u16 = 0xfff2;
+    const FIELD_COUNT: u8 = 1;
+
+    fn schema() -> Option<rk_api_meta::schema::Schema> {
+        use rk_api_meta::schema::{FieldDesc, Kind, NO_FIELD, NO_MSG, Schema, Shape};
+        static FIELDS: [FieldDesc; 1] =
+            [FieldDesc::new(1, 0, 5, Kind::Any, Shape::List, NO_MSG, 0)];
+        static PROTO_ORDER: [u8; 1] = [0];
+        static TAG_LUT: [u8; 2] = [NO_FIELD, 0];
+        Some(Schema {
+            id: Self::MSG,
+            name: "PbAnyCells",
+            fields: &FIELDS,
+            proto_order: &PROTO_ORDER,
+            tag_lut: &TAG_LUT,
+            names: b"cells",
+            flags: 0,
+        })
+    }
+
+    fn visit_field<V: rk_api_meta::schema::FieldVisitor>(&self, idx: u8, v: &mut V) -> bool {
+        if idx == 0 {
+            v.field(0, &self.cells);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn visit_field_mut<V: rk_api_meta::schema::FieldVisitorMut>(
+        &mut self,
+        idx: u8,
+        v: &mut V,
+    ) -> bool {
+        if idx == 0 {
+            v.field(0, &mut self.cells);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Regression (R5 P2 #2): retained `Any` array capacity is exact across
+/// multiple `TableRow.cells` (`{"cells":[[0],[0]]}` with
+/// `2 * size_of::<Any>() + 6` retains exactly `3 + 3 == 6` bytes of payload
+/// capacity, zero slack).
+#[test]
+fn any_retained_capacity_exact_across_table_row_cells() {
+    let at_bytes = |max_decoded_bytes| DecodeOptions {
+        max_decoded_bytes,
+        ..DecodeOptions::default()
+    };
+    let slot = u32::try_from(core::mem::size_of::<rk_api_meta::Any>()).unwrap();
+
+    let two_cells = br#"{"cells":[[0],[0]]}"#;
+    let err_tight =
+        decode_json::<rk_api_meta::TableRow>(two_cells, &at_bytes(2 * slot + 5), &mut Vec::new())
+            .unwrap_err();
+    assert_eq!(err_tight.kind(), WireErrorKind::TooLarge, "{err_tight}");
+    assert_eq!(err_tight.http_status(), 413);
+
+    let row_ok: rk_api_meta::TableRow =
+        decode_json(two_cells, &at_bytes(2 * slot + 6), &mut Vec::new()).unwrap();
+    let cells = row_ok.cells.as_ref().unwrap();
+    assert_eq!(cells.len(), 2);
+    for (idx, cell) in cells.iter().enumerate() {
+        assert_eq!(cell.as_json(), b"[0]", "cell {idx}");
+        assert_eq!(
+            cell.capacity(),
+            3,
+            "cell {idx} retained slack capacity {}",
+            cell.capacity()
+        );
+    }
+    let total_cap: usize = cells.iter().map(rk_api_meta::Any::capacity).sum();
+    assert_eq!(total_cap, 6);
+
+    // Same exact-capacity guarantee on Protobuf repeated `Any` cells.
+    let mut row_pb = pb_any_cell_wire(b"[0]");
+    row_pb.extend_from_slice(&pb_any_cell_wire(b"[0]"));
+    let pb_err_tight =
+        rk_wire::protobuf::decode_protobuf_body::<PbAnyCells>(&row_pb, &at_bytes(2 * slot + 5))
+            .unwrap_err();
+    assert_eq!(
+        pb_err_tight.kind(),
+        WireErrorKind::TooLarge,
+        "{pb_err_tight}"
+    );
+    let pb_row_ok: PbAnyCells =
+        rk_wire::protobuf::decode_protobuf_body(&row_pb, &at_bytes(2 * slot + 6)).unwrap();
+    assert_eq!(pb_row_ok.cells.len(), 2);
+    assert_eq!(pb_row_ok.cells[0].as_json(), b"[0]");
+    assert_eq!(pb_row_ok.cells[0].capacity(), 3);
+    assert_eq!(pb_row_ok.cells[1].as_json(), b"[0]");
+    assert_eq!(pb_row_ok.cells[1].capacity(), 3);
+}
+
+/// Regression (R5 P2 #3): larger overwritten duplicate object values
+/// (`{"\u0061":10,"a":2}` and `{"\u0061":[1,2,3,4,5],"a":2}`) succeed at exact
+/// canonical budget `7` and fail 413 at `6` across direct `Any`, JSON
+/// `TableRow.cells`, and Protobuf repeated `Any` cells.
+#[test]
+fn any_overwritten_duplicate_exact_budget() {
+    let at_bytes = |max_decoded_bytes| DecodeOptions {
+        max_decoded_bytes,
+        ..DecodeOptions::default()
+    };
+    let slot = u32::try_from(core::mem::size_of::<rk_api_meta::Any>()).unwrap();
+
+    for raw in [
+        &br#"{"\u0061":10,"a":2}"#[..],
+        br#"{"\u0061":[1,2,3,4,5],"a":2}"#,
+    ] {
+        // Direct `Any`.
+        let mut direct = rk_api_meta::Any::from_json(b"true").unwrap();
+        let derr = direct.read_json_bounded(raw, 6).unwrap_err();
+        assert_eq!(derr.kind(), rk_api_meta::ErrorKind::BudgetExceeded);
+        assert_eq!(direct.as_json(), b"true");
+        assert_eq!(direct.read_json_bounded(raw, 7).unwrap(), 7);
+        assert_eq!(direct.as_json(), br#"{"a":2}"#);
+        assert_eq!(direct.capacity(), 7);
+
+        // JSON `TableRow.cells`.
+        let row_json = format!(r#"{{"cells":[{}]}}"#, std::str::from_utf8(raw).unwrap());
+        let jerr = decode_json::<rk_api_meta::TableRow>(
+            row_json.as_bytes(),
+            &at_bytes(slot + 6),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(jerr.kind(), WireErrorKind::TooLarge, "{jerr}");
+        assert_eq!(jerr.http_status(), 413);
+        let jok: rk_api_meta::TableRow =
+            decode_json(row_json.as_bytes(), &at_bytes(slot + 7), &mut Vec::new()).unwrap();
+        let jcell = &jok.cells.as_ref().unwrap()[0];
+        assert_eq!(jcell.as_json(), br#"{"a":2}"#);
+        assert_eq!(jcell.capacity(), 7);
+
+        // Protobuf repeated `Any` cells (field 1 = repeated Any, carrying raw uncanonical JSON).
+        let pb_row = pb_any_cell_wire(raw);
+        let perr =
+            rk_wire::protobuf::decode_protobuf_body::<PbAnyCells>(&pb_row, &at_bytes(slot + 6))
+                .unwrap_err();
+        assert_eq!(perr.kind(), WireErrorKind::TooLarge, "{perr}");
+        assert_eq!(perr.http_status(), 413);
+        let pok: PbAnyCells =
+            rk_wire::protobuf::decode_protobuf_body(&pb_row, &at_bytes(slot + 7)).unwrap();
+        let pcell = &pok.cells[0];
+        assert_eq!(pcell.as_json(), br#"{"a":2}"#);
+        assert_eq!(pcell.capacity(), 7);
+    }
+}
+
+/// Regression (R5 P2 #4): absent and populated `Option<T>` scalar fields
+/// (`{"maxLength":1 true}`) validate their enclosing delimiter before
+/// committing, leaving `max_length` untouched (`None` / `Some(9)`).
+#[test]
+fn option_scalar_delimiter_preserves_state_on_error() {
+    use rk_api_apiextensions::JSONSchemaProps;
+
+    let mut absent_schema = JSONSchemaProps::default();
+    let e_absent = rk_wire::json::decode_json_into(
+        br#"{"maxLength":1 true}"#,
+        &DecodeOptions::default(),
+        &mut absent_schema,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_absent.kind(), WireErrorKind::Json, "{e_absent}");
+    assert_eq!(
+        absent_schema.max_length, None,
+        "syntax error after scalar Option must not commit Some(1)"
+    );
+
+    let mut populated_schema = JSONSchemaProps {
+        max_length: Some(9),
+        ..JSONSchemaProps::default()
+    };
+    let e_pop = rk_wire::json::decode_json_into(
+        br#"{"maxLength":1 true}"#,
+        &DecodeOptions::default(),
+        &mut populated_schema,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_pop.kind(), WireErrorKind::Json, "{e_pop}");
+    assert_eq!(
+        populated_schema.max_length,
+        Some(9),
+        "syntax error after populated scalar Option must preserve Some(9)"
+    );
+
+    // Same for absent `Option<wk::Json>` (`default`) and `bool` (`nullable`).
+    let mut absent_wk = JSONSchemaProps::default();
+    let e_wk = rk_wire::json::decode_json_into(
+        br#"{"default":{"k":1} true}"#,
+        &DecodeOptions::default(),
+        &mut absent_wk,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_wk.kind(), WireErrorKind::Json, "{e_wk}");
+    assert_eq!(absent_wk.default, None);
+
+    let mut pop_bool = JSONSchemaProps {
+        nullable: true,
+        ..JSONSchemaProps::default()
+    };
+    let e_bool = rk_wire::json::decode_json_into(
+        br#"{"nullable":false true}"#,
+        &DecodeOptions::default(),
+        &mut pop_bool,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_bool.kind(), WireErrorKind::Json, "{e_bool}");
+    assert!(pop_bool.nullable);
+}
+
+/// Regression (R6 P2 #2): invalid immediately-following delimiter must NEVER
+/// mutate populated optional or leaf fields (`String`, `Bytes`, `Json`, `Any`,
+/// `Vec`).
+#[test]
+fn populated_string_bytes_and_wellknown_delimiter_error_preserves_state() {
+    use rk_api_apiextensions::JSONSchemaProps;
+
+    // Populated `Option<String>` (`$ref`): `{"$ref":"new" true}` preserves `Some("old")`.
+    let mut schema_str = JSONSchemaProps {
+        ref_: Some("old".into()),
+        ..JSONSchemaProps::default()
+    };
+    let e_str = rk_wire::json::decode_json_into(
+        br#"{"$ref":"new" true}"#,
+        &DecodeOptions::default(),
+        &mut schema_str,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_str.kind(), WireErrorKind::Json, "{e_str}");
+    assert_eq!(
+        schema_str.ref_.as_deref(),
+        Some("old"),
+        "delimiter error after populated Option<String> must preserve Some(\"old\")"
+    );
+
+    // Populated `Option<rk_api_meta::Json>` (`default`): `{"default":2 true}` preserves `Some(Json("1"))`.
+    let orig_json = Some(rk_api_meta::Json::new(b"1".to_vec()));
+    let mut schema_json = JSONSchemaProps {
+        default: orig_json.clone(),
+        ..JSONSchemaProps::default()
+    };
+    let e_json = rk_wire::json::decode_json_into(
+        br#"{"default":2 true}"#,
+        &DecodeOptions::default(),
+        &mut schema_json,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_json.kind(), WireErrorKind::Json, "{e_json}");
+    assert_eq!(
+        schema_json.default, orig_json,
+        "delimiter error after populated Option<Json> must preserve Some(Json(\"1\"))"
+    );
+
+    // Populated `Option<rk_api_meta::Any>`: `{"default":2 true}` preserves `Some(Any("1"))`.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct OptAnyMsg {
+        default: Option<rk_api_meta::Any>,
+    }
+    impl rk_api_meta::schema::Value for OptAnyMsg {
+        fn accept<V: rk_api_meta::schema::ValueVisitor>(&self, v: &mut V) {
+            v.message(self);
+        }
+        fn accept_mut<V: rk_api_meta::schema::ValueVisitorMut>(&mut self, v: &mut V) {
+            v.message(self);
+        }
+    }
+    impl rk_api_meta::schema::Message for OptAnyMsg {
+        const MSG: u16 = 0xfff3;
+        const FIELD_COUNT: u8 = 1;
+        fn schema() -> Option<rk_api_meta::schema::Schema> {
+            use rk_api_meta::schema::{FieldDesc, Kind, NO_FIELD, NO_MSG, Schema, Shape};
+            static FIELDS: [FieldDesc; 1] =
+                [FieldDesc::new(1, 0, 7, Kind::Any, Shape::Opt, NO_MSG, 0)];
+            static PROTO_ORDER: [u8; 1] = [0];
+            static TAG_LUT: [u8; 2] = [NO_FIELD, 0];
+            Some(Schema {
+                id: Self::MSG,
+                name: "OptAnyMsg",
+                fields: &FIELDS,
+                proto_order: &PROTO_ORDER,
+                tag_lut: &TAG_LUT,
+                names: b"default",
+                flags: 0,
+            })
+        }
+        fn visit_field<V: rk_api_meta::schema::FieldVisitor>(&self, idx: u8, v: &mut V) -> bool {
+            if idx == 0 {
+                v.field(0, &self.default);
+                true
+            } else {
+                false
+            }
+        }
+        fn visit_field_mut<V: rk_api_meta::schema::FieldVisitorMut>(
+            &mut self,
+            idx: u8,
+            v: &mut V,
+        ) -> bool {
+            if idx == 0 {
+                v.field(0, &mut self.default);
+                true
+            } else {
+                false
+            }
+        }
+    }
+    let orig_any = Some(rk_api_meta::Any::from_json(b"1").unwrap());
+    let mut any_msg = OptAnyMsg {
+        default: orig_any.clone(),
+    };
+    let e_any = rk_wire::json::decode_json_into(
+        br#"{"default":2 true}"#,
+        &DecodeOptions::default(),
+        &mut any_msg,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_any.kind(), WireErrorKind::Json, "{e_any}");
+    assert_eq!(
+        any_msg.default, orig_any,
+        "delimiter error after populated Option<Any> must preserve Some(Any(\"1\"))"
+    );
+
+    // Populated `Vec<String>` (`required`): `{"required":["new"] true}` and
+    // `{"required":null true}` preserve `vec!["old"]`.
+    let mut schema_list = JSONSchemaProps {
+        required: vec!["old".into()],
+        ..JSONSchemaProps::default()
+    };
+    for bad in [
+        &br#"{"required":["new"] true}"#[..],
+        br#"{"required":null true}"#,
+    ] {
+        let e = rk_wire::json::decode_json_into(
+            bad,
+            &DecodeOptions::default(),
+            &mut schema_list,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::Json, "{e}");
+        assert_eq!(schema_list.required, vec!["old".to_owned()]);
+    }
+
+    // Populated `Option<Vec<u8>>` (`WebhookClientConfig.caBundle`):
+    // base64, byte-array, and `null` followed by invalid delimiter all preserve existing bytes.
+    use rk_api_admissionregistration::WebhookClientConfig;
+    let mut cfg = WebhookClientConfig {
+        ca_bundle: Some(b"keep".to_vec()),
+        ..WebhookClientConfig::default()
+    };
+    for bad in [
+        &br#"{"caBundle":"bmV3" true}"#[..],
+        br#"{"caBundle":[1,2,3] true}"#,
+        br#"{"caBundle":null true}"#,
+    ] {
+        let e = rk_wire::json::decode_json_into(
+            bad,
+            &DecodeOptions::default(),
+            &mut cfg,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::Json, "{e}");
+        assert_eq!(cfg.ca_bundle.as_deref(), Some(&b"keep"[..]));
+    }
+}
+
+/// Regression (R7 P2 #2): malformed delimiters after populated maps
+/// (`Reader::map`), populated optional nested messages (`Reader::option`), and
+/// non-optional nested messages (`Reader::message`) must NEVER mutate existing
+/// state before returning the JSON syntax error.
+#[test]
+fn populated_map_and_nested_message_delimiter_error_preserves_state() {
+    use rk_api_apiextensions::{ExternalDocumentation, JSONSchemaProps};
+
+    // 1. Populated `Option<BTreeMap>` (`properties = Some(empty_map)`):
+    //    `{"properties":{"x":{}} true}` must NOT insert `"x"`.
+    let mut schema_empty_map = JSONSchemaProps {
+        properties: Some(BTreeMap::new()),
+        ..JSONSchemaProps::default()
+    };
+    let e_map = rk_wire::json::decode_json_into(
+        br#"{"properties":{"x":{}} true}"#,
+        &DecodeOptions::default(),
+        &mut schema_empty_map,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_map.kind(), WireErrorKind::Json, "{e_map}");
+    assert_eq!(
+        schema_empty_map.properties.as_ref().map(BTreeMap::len),
+        Some(0),
+        "delimiter error after populated empty map must not insert \"x\""
+    );
+
+    // Populated non-empty map also preserves existing entries on bad delimiter
+    // (both object and `null` branches).
+    let keep_prop = JSONSchemaProps {
+        type_: "string".into(),
+        ..JSONSchemaProps::default()
+    };
+    let mut schema_pop_map = JSONSchemaProps {
+        properties: Some(BTreeMap::from([("keep".into(), keep_prop.clone())])),
+        ..JSONSchemaProps::default()
+    };
+    for bad in [
+        &br#"{"properties":{"x":{}} true}"#[..],
+        br#"{"properties":null true}"#,
+    ] {
+        let e = rk_wire::json::decode_json_into(
+            bad,
+            &DecodeOptions::default(),
+            &mut schema_pop_map,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::Json, "{e}");
+        assert_eq!(
+            schema_pop_map.properties.as_ref(),
+            Some(&BTreeMap::from([("keep".to_owned(), keep_prop.clone())])),
+            "delimiter error must preserve existing map entries"
+        );
+    }
+
+    // 2. Populated `Option<ExternalDocumentation>` (`external_docs`):
+    //    `{"externalDocs":{"description":"new"} true}` must preserve `"old"`.
+    let orig_docs = ExternalDocumentation {
+        description: "old".into(),
+        url: "https://keep.example".into(),
+    };
+    let mut schema_docs = JSONSchemaProps {
+        title: "keep-title".into(),
+        external_docs: Some(Box::new(orig_docs.clone())),
+        ..JSONSchemaProps::default()
+    };
+    for bad in [
+        &br#"{"externalDocs":{"description":"new"} true}"#[..],
+        br#"{"externalDocs":null true}"#,
+        br#"{"title":"mutated","externalDocs":{"description":"new"} true}"#,
+    ] {
+        let e = rk_wire::json::decode_json_into(
+            bad,
+            &DecodeOptions::default(),
+            &mut schema_docs,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), WireErrorKind::Json, "{e}");
+        assert_eq!(schema_docs.title, "keep-title");
+        assert_eq!(
+            schema_docs.external_docs.as_deref(),
+            Some(&orig_docs),
+            "delimiter error after populated Option<ExternalDocumentation> must preserve \"old\""
+        );
+    }
+
+    // 3. Non-optional nested message (`Pod.metadata`):
+    //    `{"metadata":{"name":"mutated"} true}` must preserve `"keep"`.
+    let mut pod = Pod {
+        metadata: ObjectMeta {
+            name: "keep".into(),
+            ..ObjectMeta::default()
+        },
+        ..Pod::default()
+    };
+    let e_pod = rk_wire::json::decode_json_into(
+        br#"{"metadata":{"name":"mutated"} true}"#,
+        &DecodeOptions::default(),
+        &mut pod,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(e_pod.kind(), WireErrorKind::Json, "{e_pod}");
+    assert_eq!(
+        pod.metadata.name, "keep",
+        "delimiter error after non-optional nested message must preserve \"keep\""
+    );
+}

@@ -709,6 +709,18 @@ impl<'a> PbReader<'a> {
         }
     }
 
+    /// Charges `bytes` against the decoded-memory budget without consuming an
+    /// element slot (for `Option<Box<T>>` and raw well-known copies).
+    fn charge_bytes(&mut self, bytes: usize) -> bool {
+        match self.budget.charge_bytes(bytes, "protobuf") {
+            Ok(()) => true,
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+
     fn ok(&self) -> bool {
         self.err.is_none()
     }
@@ -953,9 +965,42 @@ impl ValueVisitorMut for PbReader<'_> {
     }
     fn well_known<W: WellKnown>(&mut self, v: &mut W) {
         let Some(b) = self.body() else { return };
-        match WellKnownMut::of(v).map(|w| w.codec().read_proto(b)) {
-            Some(Ok(())) => {}
-            Some(Err(e)) => self.fail(well_known_err(self.msg, self.desc, &e)),
+        match WellKnownMut::of(v) {
+            Some(WellKnownMut::Json(x)) => self.read_proto_raw(b, |raw| x.set_raw_bytes(raw)),
+            Some(WellKnownMut::RawExtension(x)) => {
+                self.read_proto_raw(b, |raw| x.set_raw_bytes(raw));
+            }
+            Some(WellKnownMut::FieldsV1(x)) => self.read_proto_raw(b, |raw| x.set_raw_bytes(raw)),
+            Some(WellKnownMut::Any(x)) => {
+                let raw = match rk_api_meta::scan_raw_field(b) {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return,
+                    Err(e) => {
+                        self.fail(well_known_err(self.msg, self.desc, &e));
+                        return;
+                    }
+                };
+                let mut tmp = rk_api_meta::Any::default();
+                match tmp.read_json_bounded(raw, self.budget.bytes_left()) {
+                    Ok(canon_len) => {
+                        if canon_len > 0 && !self.charge_bytes(canon_len) {
+                            return;
+                        }
+                        *x = tmp;
+                    }
+                    Err(e) if e.kind() == rk_api_meta::ErrorKind::BudgetExceeded => {
+                        self.fail(self.budget.memory_exceeded("protobuf"));
+                    }
+                    Err(e) => {
+                        self.fail(well_known_err(self.msg, self.desc, &e));
+                    }
+                }
+            }
+            Some(w) => {
+                if let Err(e) = w.codec().read_proto(b) {
+                    self.fail(well_known_err(self.msg, self.desc, &e));
+                }
+            }
             None => self.fail(pb_err("unsupported well-known type")),
         }
     }
@@ -971,7 +1016,18 @@ impl ValueVisitorMut for PbReader<'_> {
         }
     }
     fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
-        v.get_or_insert_with(T::default).accept_mut(self);
+        if let Some(inner) = v.as_mut() {
+            inner.accept_mut(self);
+        } else {
+            if T::DEFAULT_HEAP_BYTES > 0 && !self.charge_bytes(T::DEFAULT_HEAP_BYTES) {
+                return;
+            }
+            let mut tmp = T::default();
+            tmp.accept_mut(self);
+            if self.ok() {
+                *v = Some(tmp);
+            }
+        }
     }
     fn list<T: Value + Default>(&mut self, v: &mut Vec<T>) {
         match (self.val, packed_width(self.desc)) {
@@ -983,6 +1039,32 @@ impl ValueVisitorMut for PbReader<'_> {
     fn map<T: Value + Default>(&mut self, v: &mut BTreeMap<String, T>) {
         if let Some(b) = self.body() {
             self.read_entry(b, v);
+        }
+    }
+}
+
+impl PbReader<'_> {
+    /// Extracts the winning borrowed field-1 slice via the single `pb.rs`
+    /// wire-skipper (`scan_raw_field`), charges its exact byte length to the
+    /// decoded-memory budget BEFORE copying, and propagates wire errors.
+    fn read_proto_raw(
+        &mut self,
+        body: &[u8],
+        set: impl FnOnce(&[u8]) -> Result<(), rk_api_meta::Error>,
+    ) {
+        let raw = match rk_api_meta::scan_raw_field(body) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return,
+            Err(e) => {
+                self.fail(well_known_err(self.msg, self.desc, &e));
+                return;
+            }
+        };
+        if !raw.is_empty() && !self.charge_bytes(raw.len()) {
+            return;
+        }
+        if let Err(e) = set(raw) {
+            self.fail(well_known_err(self.msg, self.desc, &e));
         }
     }
 }

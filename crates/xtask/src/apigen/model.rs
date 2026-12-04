@@ -52,6 +52,8 @@ pub enum Kind {
     FieldsV1,
     /// `runtime.RawExtension`.
     RawExtension,
+    /// `apiextensions/v1.JSON`.
+    Json,
     /// `interface{}` (preserve-unknown JSON value).
     Any,
     /// Generated message.
@@ -76,6 +78,7 @@ impl Kind {
             "int_or_string" => Self::IntOrString,
             "fields_v1" => Self::FieldsV1,
             "raw_extension" => Self::RawExtension,
+            "json" => Self::Json,
             "any" => Self::Any,
             "msg" => Self::Msg,
             _ => return None,
@@ -100,6 +103,7 @@ impl Kind {
             Self::IntOrString => "IntOrString",
             Self::FieldsV1 => "FieldsV1",
             Self::RawExtension => "RawExtension",
+            Self::Json => "Json",
             Self::Any => "Any",
             Self::Msg => "Msg",
         }
@@ -115,6 +119,7 @@ impl Kind {
             Self::IntOrString => Some("IntOrString"),
             Self::FieldsV1 => Some("FieldsV1"),
             Self::RawExtension => Some("RawExtension"),
+            Self::Json => Some("Json"),
             Self::Any => Some("Any"),
             _ => None,
         }
@@ -188,6 +193,12 @@ pub mod msg_flag {
     pub const STRUCT_ATOMIC: u8 = 4;
     /// `+structType=granular`.
     pub const STRUCT_GRANULAR: u8 = 8;
+    /// Polymorphic JSON union: `JSONSchemaPropsOrBool`.
+    pub const JSON_SCHEMA_OR_BOOL: u8 = 16;
+    /// Polymorphic JSON union: `JSONSchemaPropsOrArray`.
+    pub const JSON_SCHEMA_OR_ARRAY: u8 = 32;
+    /// Polymorphic JSON union: `JSONSchemaPropsOrStringArray`.
+    pub const JSON_SCHEMA_OR_STRING_ARRAY: u8 = 64;
 }
 
 /// `SmpMeta.strategy` bits (mirrors the generated contract).
@@ -792,12 +803,22 @@ fn lower_message(
         if !f.inline && f.json.is_empty() {
             return Err(err(format!("{qual}.{}: field without a JSON name", f.go)));
         }
-        let ident = rust_field_ident(if f.inline { &f.go } else { &f.json }).map_err(|bad| {
-            ApigenError::IdentCollision {
-                scope: format!("struct {qual}"),
-                ident: bad,
-                detail: format!("field {} is not a valid Rust identifier", f.go),
-            }
+        // Non-identifier JSON names from OpenAPI JSONSchemaProps (`$schema`,
+        // `$ref`, and `x-kubernetes-*` extensions) derive their Rust field name
+        // from the Go field name while preserving the exact JSON wire name in
+        // `NAMES`. All other non-identifier JSON names are still rejected.
+        let ident_src = if f.inline
+            || matches!(f.json.as_str(), "$schema" | "$ref")
+            || f.json.starts_with("x-kubernetes-")
+        {
+            &f.go
+        } else {
+            &f.json
+        };
+        let ident = rust_field_ident(ident_src).map_err(|bad| ApigenError::IdentCollision {
+            scope: format!("struct {qual}"),
+            ident: bad,
+            detail: format!("field {} is not a valid Rust identifier", f.go),
         })?;
         if let Some(prev) = idents.insert(ident.clone(), f.go.clone()) {
             return Err(ApigenError::IdentCollision {
@@ -972,6 +993,49 @@ fn message_flags(qual: &str, m: &IrMsg) -> Result<u8, ApigenError> {
         "granular" => msg_flags |= msg_flag::STRUCT_GRANULAR,
         other => return Err(err(format!("{qual}: unknown +structType {other:?}"))),
     }
+    match m.json_union.as_str() {
+        "" => {}
+        "schema_or_bool" => {
+            if m.fields.len() != 2
+                || m.fields[0].ty.shape != "value"
+                || m.fields[0].ty.kind != "bool"
+                || m.fields[1].ty.shape != "ptr"
+                || m.fields[1].ty.kind != "msg"
+            {
+                return Err(err(format!(
+                    "{qual}: json_union schema_or_bool requires (value/bool, ptr/msg)"
+                )));
+            }
+            msg_flags |= msg_flag::JSON_SCHEMA_OR_BOOL;
+        }
+        "schema_or_array" => {
+            if m.fields.len() != 2
+                || m.fields[0].ty.shape != "ptr"
+                || m.fields[0].ty.kind != "msg"
+                || m.fields[1].ty.shape != "list"
+                || m.fields[1].ty.kind != "msg"
+            {
+                return Err(err(format!(
+                    "{qual}: json_union schema_or_array requires (ptr/msg, list/msg)"
+                )));
+            }
+            msg_flags |= msg_flag::JSON_SCHEMA_OR_ARRAY;
+        }
+        "schema_or_string_array" => {
+            if m.fields.len() != 2
+                || m.fields[0].ty.shape != "ptr"
+                || m.fields[0].ty.kind != "msg"
+                || m.fields[1].ty.shape != "list"
+                || m.fields[1].ty.kind != "str"
+            {
+                return Err(err(format!(
+                    "{qual}: json_union schema_or_string_array requires (ptr/msg, list/str)"
+                )));
+            }
+            msg_flags |= msg_flag::JSON_SCHEMA_OR_STRING_ARRAY;
+        }
+        other => return Err(err(format!("{qual}: unknown json_union {other:?}"))),
+    }
     Ok(msg_flags)
 }
 
@@ -1140,7 +1204,12 @@ fn lower_smp(groups: &[GroupModel], gi: usize) -> Result<Vec<SmpRow>, ApigenErro
                 "granular" => MapType::Granular,
                 other => return Err(err(format!("{label}: unknown mapType {other:?}"))),
             };
-            if list_type != ListType::Unset && f.shape != Shape::List {
+            if list_type != ListType::Unset
+                && f.shape != Shape::List
+                && !(list_type == ListType::Atomic
+                    && f.shape == Shape::Value
+                    && f.kind == Kind::Bytes)
+            {
                 return Err(err(format!("{label}: listType on a non-list field")));
             }
             if (list_type == ListType::Map) == ir.list_map_keys.is_empty() {
@@ -1428,6 +1497,7 @@ mod tests {
             name: name.into(),
             object: false,
             json_only: false,
+            json_union: String::new(),
             struct_type: String::new(),
             custom: Vec::new(),
             fields,

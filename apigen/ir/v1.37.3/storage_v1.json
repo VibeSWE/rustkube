@@ -1,0 +1,166 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "storage/v1",
+ "group": "storage.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/storage/v1",
+ "proto_package": "k8s.io.api.storage.v1",
+ "messages": [
+  {"name":"CSIDriver","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"storage/v1.CSIDriverSpec"},"go_type":"v1.CSIDriverSpec"}
+  ]},
+  {"name":"CSIDriverList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"storage/v1.CSIDriver"},"go_type":"[]v1.CSIDriver","nullable":true}
+  ]},
+  {"name":"CSIDriverSpec","fields": [
+   {"go":"AttachRequired","json":"attachRequired","tag":1,"proto_name":"attachRequired","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"PodInfoOnMount","json":"podInfoOnMount","tag":2,"proto_name":"podInfoOnMount","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"VolumeLifecycleModes","json":"volumeLifecycleModes","tag":3,"proto_name":"volumeLifecycleModes","type":{"shape":"list","kind":"str"},"go_type":"[]v1.VolumeLifecycleMode","omit_empty":true,"optional":true,"list_type":"set"},
+   {"go":"StorageCapacity","json":"storageCapacity","tag":4,"proto_name":"storageCapacity","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"FSGroupPolicy","json":"fsGroupPolicy","tag":5,"proto_name":"fsGroupPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.FSGroupPolicy","omit_empty":true,"optional":true},
+   {"go":"TokenRequests","json":"tokenRequests","tag":6,"proto_name":"tokenRequests","type":{"shape":"list","kind":"msg","msg":"storage/v1.TokenRequest"},"go_type":"[]v1.TokenRequest","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"RequiresRepublish","json":"requiresRepublish","tag":7,"proto_name":"requiresRepublish","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"SELinuxMount","json":"seLinuxMount","tag":8,"proto_name":"seLinuxMount","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"NodeAllocatableUpdatePeriodSeconds","json":"nodeAllocatableUpdatePeriodSeconds","tag":9,"proto_name":"nodeAllocatableUpdatePeriodSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"ServiceAccountTokenInSecrets","json":"serviceAccountTokenInSecrets","tag":10,"proto_name":"serviceAccountTokenInSecrets","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"PreventPodSchedulingIfMissing","json":"preventPodSchedulingIfMissing","tag":11,"proto_name":"preventPodSchedulingIfMissing","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CSINode","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"storage/v1.CSINodeSpec"},"go_type":"v1.CSINodeSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"storage/v1.CSINodeStatus"},"go_type":"v1.CSINodeStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CSINodeDriver","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"NodeID","json":"nodeID","tag":2,"proto_name":"nodeID","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"TopologyKeys","json":"topologyKeys","tag":3,"proto_name":"topologyKeys","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"optional":true,"list_type":"atomic"},
+   {"go":"Allocatable","json":"allocatable","tag":4,"proto_name":"allocatable","type":{"shape":"ptr","kind":"msg","msg":"storage/v1.VolumeNodeResources"},"go_type":"*v1.VolumeNodeResources","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CSINodeList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"storage/v1.CSINode"},"go_type":"[]v1.CSINode","nullable":true}
+  ]},
+  {"name":"CSINodeSpec","fields": [
+   {"go":"Drivers","json":"drivers","tag":1,"proto_name":"drivers","type":{"shape":"list","kind":"msg","msg":"storage/v1.CSINodeDriver"},"go_type":"[]v1.CSINodeDriver","nullable":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
+  ]},
+  {"name":"CSINodeStatus","fields": [
+   {"go":"StorageHealth","json":"storageHealth","tag":1,"proto_name":"storageHealth","type":{"shape":"list","kind":"msg","msg":"storage/v1.StorageHealth"},"go_type":"[]v1.StorageHealth","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
+  ]},
+  {"name":"CSIStorageCapacity","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"NodeTopology","json":"nodeTopology","tag":2,"proto_name":"nodeTopology","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector","omit_empty":true,"optional":true},
+   {"go":"StorageClassName","json":"storageClassName","tag":3,"proto_name":"storageClassName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Capacity","json":"capacity","tag":4,"proto_name":"capacity","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true},
+   {"go":"MaximumVolumeSize","json":"maximumVolumeSize","tag":5,"proto_name":"maximumVolumeSize","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CSIStorageCapacityList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"storage/v1.CSIStorageCapacity"},"go_type":"[]v1.CSIStorageCapacity","nullable":true}
+  ]},
+  {"name":"StorageClass","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Provisioner","json":"provisioner","tag":2,"proto_name":"provisioner","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Parameters","json":"parameters","tag":3,"proto_name":"parameters","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"ReclaimPolicy","json":"reclaimPolicy","tag":4,"proto_name":"reclaimPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.PersistentVolumeReclaimPolicy","omit_empty":true,"optional":true},
+   {"go":"MountOptions","json":"mountOptions","tag":5,"proto_name":"mountOptions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"AllowVolumeExpansion","json":"allowVolumeExpansion","tag":6,"proto_name":"allowVolumeExpansion","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"VolumeBindingMode","json":"volumeBindingMode","tag":7,"proto_name":"volumeBindingMode","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.VolumeBindingMode","omit_empty":true,"optional":true},
+   {"go":"AllowedTopologies","json":"allowedTopologies","tag":8,"proto_name":"allowedTopologies","type":{"shape":"list","kind":"msg","msg":"core/v1.TopologySelectorTerm"},"go_type":"[]v1.TopologySelectorTerm","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"StorageClassList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"storage/v1.StorageClass"},"go_type":"[]v1.StorageClass","nullable":true}
+  ]},
+  {"name":"StorageHealth","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"HealthConditions","json":"healthConditions","tag":2,"proto_name":"healthConditions","type":{"shape":"list","kind":"msg","msg":"storage/v1.StorageHealthCondition"},"go_type":"[]v1.StorageHealthCondition","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"StorageHealthCondition","fields": [
+   {"go":"Status","json":"status","tag":1,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.StorageHealthStatusType"},
+   {"go":"Reason","json":"reason","tag":2,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Message","json":"message","tag":3,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"AccessMode","json":"accessMode","tag":4,"proto_name":"accessMode","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.PersistentVolumeAccessMode","omit_empty":true,"optional":true},
+   {"go":"VolumeMode","json":"volumeMode","tag":5,"proto_name":"volumeMode","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.PersistentVolumeMode","omit_empty":true,"optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":6,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true}
+  ]},
+  {"name":"TokenRequest","fields": [
+   {"go":"Audience","json":"audience","tag":1,"proto_name":"audience","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ExpirationSeconds","json":"expirationSeconds","tag":2,"proto_name":"expirationSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true}
+  ]},
+  {"name":"VolumeAttachment","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"storage/v1.VolumeAttachmentSpec"},"go_type":"v1.VolumeAttachmentSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"storage/v1.VolumeAttachmentStatus"},"go_type":"v1.VolumeAttachmentStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"VolumeAttachmentList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"storage/v1.VolumeAttachment"},"go_type":"[]v1.VolumeAttachment","nullable":true}
+  ]},
+  {"name":"VolumeAttachmentSource","fields": [
+   {"go":"PersistentVolumeName","json":"persistentVolumeName","tag":1,"proto_name":"persistentVolumeName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"InlineVolumeSpec","json":"inlineVolumeSpec","tag":2,"proto_name":"inlineVolumeSpec","type":{"shape":"ptr","kind":"msg","msg":"core/v1.PersistentVolumeSpec"},"go_type":"*v1.PersistentVolumeSpec","omit_empty":true,"optional":true}
+  ]},
+  {"name":"VolumeAttachmentSpec","fields": [
+   {"go":"Attacher","json":"attacher","tag":1,"proto_name":"attacher","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Source","json":"source","tag":2,"proto_name":"source","type":{"shape":"value","kind":"msg","msg":"storage/v1.VolumeAttachmentSource"},"go_type":"v1.VolumeAttachmentSource"},
+   {"go":"NodeName","json":"nodeName","tag":3,"proto_name":"nodeName","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"VolumeAttachmentStatus","fields": [
+   {"go":"Attached","json":"attached","tag":1,"proto_name":"attached","type":{"shape":"value","kind":"bool"},"go_type":"bool"},
+   {"go":"AttachmentMetadata","json":"attachmentMetadata","tag":2,"proto_name":"attachmentMetadata","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"AttachError","json":"attachError","tag":3,"proto_name":"attachError","type":{"shape":"ptr","kind":"msg","msg":"storage/v1.VolumeError"},"go_type":"*v1.VolumeError","omit_empty":true,"optional":true},
+   {"go":"DetachError","json":"detachError","tag":4,"proto_name":"detachError","type":{"shape":"ptr","kind":"msg","msg":"storage/v1.VolumeError"},"go_type":"*v1.VolumeError","omit_empty":true,"optional":true}
+  ]},
+  {"name":"VolumeAttributesClass","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"DriverName","json":"driverName","tag":2,"proto_name":"driverName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Parameters","json":"parameters","tag":3,"proto_name":"parameters","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true}
+  ]},
+  {"name":"VolumeAttributesClassList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"storage/v1.VolumeAttributesClass"},"go_type":"[]v1.VolumeAttributesClass","nullable":true}
+  ]},
+  {"name":"VolumeError","fields": [
+   {"go":"Time","json":"time","tag":1,"proto_name":"time","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":2,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"ErrorCode","json":"errorCode","tag":3,"proto_name":"errorCode","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"VolumeNodeResources","fields": [
+   {"go":"Count","json":"count","tag":1,"proto_name":"count","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"CSIDriver","msg":"storage/v1.CSIDriver","list_kind":"CSIDriverList","list_msg":"storage/v1.CSIDriverList","plural":"csidrivers","singular":"csidriver","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"CSINode","msg":"storage/v1.CSINode","list_kind":"CSINodeList","list_msg":"storage/v1.CSINodeList","plural":"csinodes","singular":"csinode","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]},
+  {"kind":"CSIStorageCapacity","msg":"storage/v1.CSIStorageCapacity","list_kind":"CSIStorageCapacityList","list_msg":"storage/v1.CSIStorageCapacityList","plural":"csistoragecapacities","singular":"csistoragecapacity","namespaced":true,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"StorageClass","msg":"storage/v1.StorageClass","list_kind":"StorageClassList","list_msg":"storage/v1.StorageClassList","plural":"storageclasses","singular":"storageclass","namespaced":false,"short_names":["sc"],"categories":[],"subresources":[]},
+  {"kind":"VolumeAttachment","msg":"storage/v1.VolumeAttachment","list_kind":"VolumeAttachmentList","list_msg":"storage/v1.VolumeAttachmentList","plural":"volumeattachments","singular":"volumeattachment","namespaced":false,"short_names":[],"categories":[],"subresources":["status"]},
+  {"kind":"VolumeAttributesClass","msg":"storage/v1.VolumeAttributesClass","list_kind":"VolumeAttributesClassList","list_msg":"storage/v1.VolumeAttributesClassList","plural":"volumeattributesclasses","singular":"volumeattributesclass","namespaced":false,"short_names":["vac"],"categories":[],"subresources":[]}
+ ],
+ "defaults": [
+  {"msg":"storage/v1.CSIDriverSpec","field":"attachRequired","op":"set_if_nil","value":"true","source":"set_defaults","func":"SetDefaults_CSIDriver"},
+  {"msg":"storage/v1.CSIDriverSpec","field":"fsGroupPolicy","op":"set_if_nil","value":"\"ReadWriteOnceWithFSType\"","source":"set_defaults","func":"SetDefaults_CSIDriver"},
+  {"msg":"storage/v1.CSIDriverSpec","field":"podInfoOnMount","op":"set_if_nil","value":"false","source":"set_defaults","func":"SetDefaults_CSIDriver"},
+  {"msg":"storage/v1.CSIDriverSpec","field":"preventPodSchedulingIfMissing","op":"set_if_nil","value":"false","source":"set_defaults","func":"SetDefaults_CSIDriver","gate":"VolumeLimitScaling"},
+  {"msg":"storage/v1.CSIDriverSpec","field":"requiresRepublish","op":"set_if_nil","value":"false","source":"set_defaults","func":"SetDefaults_CSIDriver"},
+  {"msg":"storage/v1.CSIDriverSpec","field":"seLinuxMount","op":"set_if_nil","value":"false","source":"set_defaults","func":"SetDefaults_CSIDriver","gate":"SELinuxMountReadWriteOncePod"},
+  {"msg":"storage/v1.CSIDriverSpec","field":"storageCapacity","op":"set_if_nil","value":"false","source":"set_defaults","func":"SetDefaults_CSIDriver"},
+  {"msg":"storage/v1.CSIDriverSpec","field":"volumeLifecycleModes","op":"computed","value":"[\"Persistent\"]","source":"set_defaults","func":"SetDefaults_CSIDriver","rule":"csiDriver.defaultVolumeLifecycleModes"},
+  {"msg":"storage/v1.StorageClass","field":"reclaimPolicy","op":"set_if_nil","value":"\"Delete\"","source":"set_defaults","func":"SetDefaults_StorageClass"},
+  {"msg":"storage/v1.StorageClass","field":"volumeBindingMode","op":"set_if_nil","value":"\"Immediate\"","source":"set_defaults","func":"SetDefaults_StorageClass"}
+ ]
+}
