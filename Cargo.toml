@@ -5,9 +5,13 @@
 #     crates/rk-store-api   KvStore trait, Revision, TxnRequest, WatchEvent, StoreError, Clock
 #     crates/rk-meta-soa    SymId interner, 64-byte HotMetaRow SoA table, label Bloom + selectors
 #     crates/rk-api-meta    generated meta/v1 types + Quantity/Time/MicroTime/Duration/IntOrString codecs
+#                           + shared field-error / name validation primitives
 #     crates/rk-client-api  RkClient RPITIT trait, Identity, Subresource, WatchStream, ClientError, TransportClient
 #     crates/rk-dyndoc      arena-backed dynamic JSON document (DynDoc) with iterative parser & canonical encoder
 #     crates/rk-schema      compiled OpenAPI v3 structural schema IR (fused decode+prune, defaulting, validation+ratcheting)
+#     crates/rk-api-<group> generated Phase-1 API groups (core, apps, authentication, authorization,
+#                           autoscaling, coordination, discovery, events, networking, policy, rbac)
+#                           + upstream defaulting & validation ports
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
 #   Tier 1 (storage hot kernel, zero async runtime, rustix-only I/O):
@@ -37,6 +41,17 @@ members = [
     "crates/rk-client-api",
     "crates/rk-dyndoc",
     "crates/rk-schema",
+    "crates/rk-api-core",
+    "crates/rk-api-apps",
+    "crates/rk-api-authentication",
+    "crates/rk-api-authorization",
+    "crates/rk-api-autoscaling",
+    "crates/rk-api-coordination",
+    "crates/rk-api-discovery",
+    "crates/rk-api-events",
+    "crates/rk-api-networking",
+    "crates/rk-api-policy",
+    "crates/rk-api-rbac",
     "crates/rk-mvcc-cacher",
     "crates/rk-wal",
     "crates/rk-mount",
@@ -69,6 +84,17 @@ default-members = [
     "crates/rk-client-api",
     "crates/rk-dyndoc",
     "crates/rk-schema",
+    "crates/rk-api-core",
+    "crates/rk-api-apps",
+    "crates/rk-api-authentication",
+    "crates/rk-api-authorization",
+    "crates/rk-api-autoscaling",
+    "crates/rk-api-coordination",
+    "crates/rk-api-discovery",
+    "crates/rk-api-events",
+    "crates/rk-api-networking",
+    "crates/rk-api-policy",
+    "crates/rk-api-rbac",
     "crates/rk-mvcc-cacher",
     "crates/rk-wal",
     "crates/rk-mount",
@@ -99,6 +125,7 @@ rk-api-meta = { path = "crates/rk-api-meta" }
 rk-client-api = { path = "crates/rk-client-api" }
 rk-dyndoc = { path = "crates/rk-dyndoc" }
 rk-schema = { path = "crates/rk-schema" }
+rk-api-core = { path = "crates/rk-api-core" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }

@@ -10100,6 +10100,7 @@ impl Message for PodSpec {
         schema(Self::MSG)
     }
 
+    // PERF-ALLOW(large-generic-fn): generated descriptor dispatch, one arm per field
     fn visit_field<V: FieldVisitor>(&self, idx: u8, v: &mut V) -> bool {
         match idx {
             0 => v.field(0, &self.volumes),
@@ -10150,6 +10151,7 @@ impl Message for PodSpec {
         true
     }
 
+    // PERF-ALLOW(large-generic-fn): generated descriptor dispatch, one arm per field
     fn visit_field_mut<V: FieldVisitorMut>(&mut self, idx: u8, v: &mut V) -> bool {
         match idx {
             0 => v.field(0, &mut self.volumes),

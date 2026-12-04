@@ -1352,10 +1352,102 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-api-apps"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-authentication"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-authorization"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-autoscaling"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-coordination"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-core"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-discovery"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-events"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
 name = "rk-api-meta"
 version = "0.0.1"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "rk-api-networking"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-policy"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-api-rbac"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
 ]
 
 [[package]]

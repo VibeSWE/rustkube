@@ -532,6 +532,11 @@ fn message_type(out: &mut Out, ctx: &mut Ctx<'_>, g: &GroupModel, m: &MsgModel) 
     message_impls(out, m);
 }
 
+/// `perf-lint` `large-generic-fn` threshold (generic fn span in lines).
+const PERF_LINT_LARGE_GENERIC_FN_LINES: usize = 40;
+/// Lines of a generated `visit_field{,_mut}` besides its per-field match arms.
+const VISIT_FN_OVERHEAD_LINES: usize = 6;
+
 /// `Value` + `Message` impls: the index-based typed field accessor.
 fn message_impls(out: &mut Out, m: &MsgModel) {
     o!(out, "impl Value for {} {{", m.name);
@@ -566,6 +571,11 @@ fn message_impls(out: &mut Out, m: &MsgModel) {
             out.line("        false");
             out.line("    }");
             continue;
+        }
+        if m.fields.len() + VISIT_FN_OVERHEAD_LINES > PERF_LINT_LARGE_GENERIC_FN_LINES {
+            out.line(
+                "    // PERF-ALLOW(large-generic-fn): generated descriptor dispatch, one arm per field",
+            );
         }
         o!(out, "    {sig}idx: u8, v: &mut V) -> bool {{");
         out.line("        match idx {");

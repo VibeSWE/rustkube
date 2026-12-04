@@ -29,8 +29,7 @@
 //! generated.proto, Go markers ───────┼─ tools/apigen-ir (Go, by hand) ─▶ apigen/ir/v1.37.3/*.json
 //! OpenAPI v3 (11 docs, sha256-pinned)┘                                   │ (checked in, sha256 per file)
 //!                                                                        ▼
-//! apigen/manifest.json ──────── cargo xtask apigen (pure Rust, offline) ─▶ apigen/out/rk-api-<group>/ (×11)
-//!                                                                          crates/rk-api-meta/src/generated/
+//! apigen/manifest.json ──────── cargo xtask apigen (pure Rust, offline) ─▶ crates/rk-api-<group>/src/generated/ (×12)
 //! ```
 //!
 //! * IR extraction (`tools/apigen-ir`, see its package documentation) is
@@ -46,9 +45,9 @@
 //!   against `index.json`, `model.rs` lowers it and enforces every invariant,
 //!   `emit.rs` prints one module per group plus a crate `mod.rs`.
 //!   `schema.rs.in` (the shared descriptor contract) is emitted once into
-//!   `rk-api-meta`, whose output lives inside the real crate
-//!   (`crates/rk-api-meta/src/generated`, compiled against the hand-written
-//!   `rk_api_meta::wellknown`). There is one crate per group; each depends only on
+//!   `rk-api-meta`. Every output lives inside its real crate
+//!   (`crates/rk-api-<group>/src/generated`; `rk-api-meta` compiles against
+//!   the hand-written `rk_api_meta::wellknown`). There is one crate per group; each depends only on
 //!   `rk-api-meta`, or also on `rk-api-core`, and the integration tests
 //!   compile each alone under `rustc -D warnings`.
 //! * Path confinement: manifest `ir` / `out_dir` paths are plain relative

@@ -152,6 +152,86 @@ impl ListMeta {
     }
 }
 
+/// Adds group/version/kind constants and a `type_meta()` constructor to the
+/// served kinds of a generated API group crate (the Rust counterpart of
+/// `schema.GroupVersionKind` + `SetGroupVersionKind`).
+///
+/// ```ignore
+/// rk_api_meta::impl_kinds! {
+///     api_version: "apps/v1";
+///     table: apps_v1;
+///     Deployment => "deployments", namespaced, list DeploymentList;
+/// }
+/// ```
+///
+/// Each kind gets `API_VERSION`, `KIND`, `PLURAL`, `NAMESPACED` and
+/// `type_meta()`; its list kind gets `API_VERSION`, `KIND` and `type_meta()`.
+/// The generated crates cross-check every invocation against their `KINDS`
+/// descriptor table in tests.
+#[macro_export]
+macro_rules! impl_kinds {
+    (
+        api_version: $av:expr;
+        table: $tbl:ident;
+        $($kind:ident => $plural:literal, $scope:ident $(, list $list:ident)?;)*
+    ) => {$(
+        impl $kind {
+            /// `apiVersion` (`group/version`, or `v1` for the legacy core group).
+            pub const API_VERSION: &'static str = $av;
+            /// `kind`.
+            pub const KIND: &'static str = stringify!($kind);
+            /// Resource (plural) name served under `API_VERSION`.
+            pub const PLURAL: &'static str = $plural;
+            /// Whether the resource is namespace-scoped.
+            pub const NAMESPACED: bool = $crate::impl_kinds!(@scope $scope);
+
+            /// A `TypeMeta` carrying `API_VERSION` and `KIND`.
+            #[must_use]
+            pub fn type_meta() -> $crate::TypeMeta {
+                $crate::TypeMeta::new(Self::API_VERSION, Self::KIND)
+            }
+        }
+        $(
+            impl $list {
+                /// `apiVersion` (`group/version`, or `v1` for the legacy core group).
+                pub const API_VERSION: &'static str = $av;
+                /// `kind`.
+                pub const KIND: &'static str = stringify!($list);
+
+                /// A `TypeMeta` carrying `API_VERSION` and `KIND`.
+                #[must_use]
+                pub fn type_meta() -> $crate::TypeMeta {
+                    $crate::TypeMeta::new(Self::API_VERSION, Self::KIND)
+                }
+            }
+        )?
+    )*
+
+        /// Every `impl_kinds!` row agrees with the generated `KINDS` table
+        /// (kind name, message ids, scope) and the table has no extra rows.
+        #[cfg(test)]
+        #[test]
+        fn impl_kinds_match_generated_kinds_table() {
+            use $crate::schema::{Message as _, KIND_NAMESPACED};
+            let mut rows = 0_usize;
+            $(
+                rows += 1;
+                let e = $tbl::kind_by_plural($plural).expect($plural);
+                assert_eq!($tbl::name(e.kind), Some(stringify!($kind)));
+                assert_eq!(e.msg, <$kind>::MSG);
+                assert_eq!(e.flags & KIND_NAMESPACED != 0, <$kind>::NAMESPACED);
+                $(
+                    assert_eq!(e.list_msg, <$list>::MSG);
+                    assert_eq!($tbl::name(e.list_kind), Some(stringify!($list)));
+                )?
+            )*
+            assert_eq!(rows, $tbl::KINDS.len());
+        }
+    };
+    (@scope namespaced) => { true };
+    (@scope cluster) => { false };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

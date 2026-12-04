@@ -2,6 +2,10 @@
 //! (graph.yaml `rk-api-meta` exit criteria: Quantity round-trip property tests,
 //! metav1.Time/MicroTime formatting).
 
+// The no-panic properties call decoders on arbitrary bytes and deliberately
+// discard the `Result`: only the absence of a panic is asserted.
+#![allow(clippy::let_underscore_must_use)]
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 

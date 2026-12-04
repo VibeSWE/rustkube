@@ -1,0 +1,724 @@
+//! Validation for the smaller core kinds: ConfigMap, Secret, Namespace,
+//! Node, Endpoints, Binding, ServiceAccount, plus tolerations / taints.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+use rk_api_meta::validation::{
+    BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_config_map_key,
+    is_dns1123_subdomain, is_qualified_name, is_valid_cidr, is_valid_ip, is_valid_label_value,
+    is_valid_port_num, json_quote, name_is_dns_label, name_is_dns_subdomain, validate_annotations,
+    validate_dns1123_label, validate_immutable_field, validate_label_name, validate_labels,
+    validate_object_meta, validate_object_meta_update, validate_qualified_name,
+};
+
+use super::{MAX_SECRET_SIZE, validate_non_special_ip, validate_protocol};
+use crate::core_v1::{
+    Binding, ConfigMap, EndpointAddress, EndpointPort, Endpoints, Namespace, Node, Secret,
+    ServiceAccount, Taint, Toleration,
+};
+
+const TAINT_EFFECTS: [&str; 3] = ["NoSchedule", "PreferNoSchedule", "NoExecute"];
+const IMMUTABLE_WHEN_SET: &str = "field is immutable when `immutable` is set";
+
+fn metadata_path() -> FieldPath {
+    FieldPath::new("metadata")
+}
+
+/// Go `%q` for the ASCII strings these values hold.
+fn go_quote(s: &str) -> String {
+    format!("{s:?}")
+}
+
+// ---------------------------------------------------------------------------
+// Tolerations / taints.
+// ---------------------------------------------------------------------------
+
+/// `validateTaintEffect(effect, allowEmpty, path)`.
+#[must_use]
+pub fn validate_taint_effect(effect: &str, allow_empty: bool, path: &FieldPath) -> ErrorList {
+    if effect.is_empty() && !allow_empty {
+        return FieldError::required(path, "").into();
+    }
+    if TAINT_EFFECTS.contains(&effect) {
+        ErrorList::new()
+    } else {
+        FieldError::not_supported(path, effect, &TAINT_EFFECTS).into()
+    }
+}
+
+/// `%#v` of a `core.Toleration` (a set `tolerationSeconds` pointer has no
+/// stable rendering, so the value is omitted then).
+fn toleration_go_syntax(t: &Toleration) -> BadValue {
+    if t.toleration_seconds.is_some() {
+        return BadValue::Omitted;
+    }
+    BadValue::GoSyntax(format!(
+        "core.Toleration{{Key:{}, Operator:{}, Value:{}, Effect:{}, TolerationSeconds:(*int64)(nil)}}",
+        go_quote(&t.key),
+        go_quote(&t.operator),
+        go_quote(&t.value),
+        go_quote(&t.effect)
+    ))
+}
+
+fn validate_toleration(t: &Toleration, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let op_path = path.child("operator");
+    if !t.key.is_empty() {
+        errs.append(validate_label_name(&t.key, &path.child("key")));
+    }
+    if t.key.is_empty() && t.operator != "Exists" {
+        errs.push(FieldError::invalid(
+            &op_path,
+            &t.operator,
+            "operator must be Exists when `key` is empty, which means \"match all values and all keys\"",
+        ));
+    }
+    if t.toleration_seconds.is_some() && t.effect != "NoExecute" {
+        errs.push(FieldError::invalid(
+            &path.child("effect"),
+            &t.effect,
+            "effect must be 'NoExecute' when `tolerationSeconds` is set",
+        ));
+    }
+    match t.operator.as_str() {
+        "Equal" | "" => errs.append(invalid_each(
+            &op_path,
+            &t.value,
+            is_valid_label_value(&t.value),
+        )),
+        "Exists" => {
+            if !t.value.is_empty() {
+                errs.push(FieldError::invalid(
+                    &op_path,
+                    toleration_go_syntax(t),
+                    "value must be empty when `operator` is 'Exists'",
+                ));
+            }
+        }
+        other => errs.push(FieldError::not_supported(
+            &op_path,
+            other,
+            &["Equal", "Exists"],
+        )),
+    }
+    if !t.effect.is_empty() {
+        errs.append(validate_taint_effect(
+            &t.effect,
+            true,
+            &path.child("effect"),
+        ));
+    }
+    errs
+}
+
+/// `ValidateTolerations`.
+#[must_use]
+pub fn validate_tolerations(tolerations: &[Toleration], path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    for (i, t) in tolerations.iter().enumerate() {
+        errs.append(validate_toleration(t, &path.index(i)));
+    }
+    errs
+}
+
+/// `%#v` of a `core.Taint` (value omitted when `timeAdded` is set).
+fn taint_go_syntax(t: &Taint) -> BadValue {
+    if t.time_added.is_some() {
+        return BadValue::Omitted;
+    }
+    BadValue::GoSyntax(format!(
+        "core.Taint{{Key:{}, Value:{}, Effect:{}, TimeAdded:(*v1.Time)(nil)}}",
+        go_quote(&t.key),
+        go_quote(&t.value),
+        go_quote(&t.effect)
+    ))
+}
+
+/// `validateNodeTaints` (reported under `metadata.taints`, like upstream).
+fn validate_node_taints(taints: &[Taint], path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let mut seen = BTreeSet::new();
+    for (i, t) in taints.iter().enumerate() {
+        let ip = path.index(i);
+        errs.append(validate_label_name(&t.key, &ip.child("key")));
+        let msgs = is_valid_label_value(&t.value);
+        if !msgs.is_empty() {
+            errs.push(FieldError::invalid(
+                &ip.child("value"),
+                &t.value,
+                msgs.join(";"),
+            ));
+        }
+        errs.append(validate_taint_effect(&t.effect, false, &ip.child("effect")));
+        if !seen.insert((t.effect.as_str(), t.key.as_str())) {
+            let mut dup = FieldError::duplicate(&ip, taint_go_syntax(t));
+            dup.detail = "taints must be unique by key and effect pair".to_owned();
+            errs.push(dup);
+        }
+    }
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// ConfigMap / Secret.
+// ---------------------------------------------------------------------------
+
+type Bytes = BTreeMap<String, Option<Vec<u8>>>;
+
+fn bytes_len(v: Option<&Vec<u8>>) -> usize {
+    v.map_or(0, Vec::len)
+}
+
+/// `ValidateConfigMap`: DNS-subdomain name, valid and disjoint keys in
+/// `data` / `binaryData`, and at most 1 MiB of payload.
+#[must_use]
+pub fn validate_config_map(cm: &ConfigMap) -> ErrorList {
+    let mut errs =
+        validate_object_meta(&cm.metadata, true, name_is_dns_subdomain, &metadata_path());
+    let (data_path, bin_path) = (FieldPath::new("data"), FieldPath::new("binaryData"));
+    let empty = Bytes::new();
+    let binary = cm.binary_data.as_ref().unwrap_or(&empty);
+    let mut total = 0_usize;
+    for (k, v) in cm.data.iter().flatten() {
+        let kp = data_path.key(k);
+        errs.append(invalid_each(&kp, k, is_config_map_key(k)));
+        if binary.contains_key(k) {
+            errs.push(FieldError::invalid(
+                &kp,
+                k,
+                "duplicate of key present in binaryData",
+            ));
+        }
+        total = total.saturating_add(v.len());
+    }
+    for (k, v) in binary {
+        errs.append(invalid_each(&bin_path.key(k), k, is_config_map_key(k)));
+        total = total.saturating_add(bytes_len(v.as_ref()));
+    }
+    if total > MAX_SECRET_SIZE {
+        errs.push(FieldError::too_long(
+            &FieldPath::new(""),
+            max_secret_size_i64(),
+        ));
+    }
+    errs
+}
+
+fn max_secret_size_i64() -> i64 {
+    i64::try_from(MAX_SECRET_SIZE).unwrap_or(i64::MAX)
+}
+
+/// Forbidden errors for an `immutable: true` object whose flag or payload
+/// changed.
+fn immutable_payload_errors(
+    old_immutable: Option<bool>,
+    new_immutable: Option<bool>,
+    changed: &[(&str, bool)],
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if old_immutable != Some(true) {
+        return errs;
+    }
+    if new_immutable != Some(true) {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new("immutable"),
+            IMMUTABLE_WHEN_SET,
+        ));
+    }
+    for (field, _) in changed.iter().filter(|(_, c)| *c) {
+        errs.push(FieldError::forbidden(
+            &FieldPath::new(field),
+            IMMUTABLE_WHEN_SET,
+        ));
+    }
+    errs
+}
+
+/// `ValidateConfigMapUpdate`: metadata update rules, `immutable`
+/// configmaps keep their payload, then [`validate_config_map`].
+#[must_use]
+pub fn validate_config_map_update(new: &ConfigMap, old: &ConfigMap) -> ErrorList {
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(immutable_payload_errors(
+        old.immutable,
+        new.immutable,
+        &[
+            ("data", new.data != old.data),
+            ("binaryData", new.binary_data != old.binary_data),
+        ],
+    ));
+    errs.append(validate_config_map(new));
+    errs
+}
+
+/// Internal-API view of `data`: `stringData` entries are merged over `data`
+/// (what v1 → internal conversion does before validation).
+fn merged_secret_data(s: &Secret) -> BTreeMap<&str, &[u8]> {
+    let mut out: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for (k, v) in s.data.iter().flatten() {
+        out.insert(k, v.as_deref().unwrap_or_default());
+    }
+    for (k, v) in s.string_data.iter().flatten() {
+        out.insert(k, v.as_bytes());
+    }
+    out
+}
+
+/// Upstream's redacted bad value for docker config payloads.
+const SECRET_REDACTED: &str = "<secret contents redacted>";
+
+/// The `json.Unmarshal(data, &map[string]interface{}{})` error detail for a
+/// payload that is not a JSON object (`null` decodes into a nil map and is
+/// accepted, like upstream). Returns `None` when the payload is accepted.
+///
+/// Well-formedness uses [`rk_api_meta::is_valid_json_utf8`]; the detail
+/// reproduces Go's message for empty input, a bad first byte and the
+/// non-object value kinds, and is `invalid JSON` otherwise.
+fn docker_config_json_error(raw: &[u8]) -> Option<String> {
+    const MAP: &str = "Go value of type map[string]interface {}";
+    let first = raw
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    if !rk_api_meta::is_valid_json_utf8(raw) {
+        let starts_value = |c: u8| {
+            matches!(
+                c,
+                b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
+            )
+        };
+        return Some(match first {
+            None => "unexpected end of JSON input".to_owned(),
+            Some(c) if !starts_value(c) && c.is_ascii_graphic() && c != b'\'' => format!(
+                "invalid character '{}' looking for beginning of value",
+                char::from(c)
+            ),
+            Some(_) => "invalid JSON".to_owned(),
+        });
+    }
+    let kind = match first {
+        Some(b'{' | b'n') | None => return None,
+        Some(b'[') => "array",
+        Some(b'"') => "string",
+        Some(b't' | b'f') => "bool",
+        Some(_) => "number",
+    };
+    Some(format!("json: cannot unmarshal {kind} into {MAP}"))
+}
+
+/// `.dockercfg` / `.dockerconfigjson`: the key is required and its payload
+/// must decode as a JSON object; failures report the redacted value
+/// `"<secret contents redacted>"`, never the payload.
+fn validate_docker_config(
+    data: &BTreeMap<&str, &[u8]>,
+    key: &str,
+    data_path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let Some(raw) = data.get(key) else {
+        errs.push(FieldError::required(&data_path.key(key), ""));
+        return;
+    };
+    if let Some(detail) = docker_config_json_error(raw) {
+        errs.push(FieldError::invalid(
+            &data_path.key(key),
+            SECRET_REDACTED,
+            detail,
+        ));
+    }
+}
+
+/// Keys each well-known secret type requires.
+fn validate_secret_type(
+    s: &Secret,
+    data: &BTreeMap<&str, &[u8]>,
+    data_path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let require = |key: &str, errs: &mut ErrorList| {
+        if !data.contains_key(key) {
+            errs.push(FieldError::required(&data_path.key(key), ""));
+        }
+    };
+    match s.type_.as_str() {
+        "kubernetes.io/service-account-token" => {
+            const KEY: &str = "kubernetes.io/service-account.name";
+            let name = s.metadata.annotations.as_ref().and_then(|a| a.get(KEY));
+            if name.is_none_or(String::is_empty) {
+                errs.push(FieldError::required(
+                    &metadata_path().child("annotations").key(KEY),
+                    "",
+                ));
+            }
+        }
+        "kubernetes.io/dockercfg" => {
+            validate_docker_config(data, ".dockercfg", data_path, &mut errs);
+        }
+        "kubernetes.io/dockerconfigjson" => {
+            validate_docker_config(data, ".dockerconfigjson", data_path, &mut errs);
+        }
+        "kubernetes.io/basic-auth" => {
+            if !data.contains_key("username") && !data.contains_key("password") {
+                require("username", &mut errs);
+                require("password", &mut errs);
+            }
+        }
+        "kubernetes.io/ssh-auth" => {
+            if data.get("ssh-privatekey").is_none_or(|v| v.is_empty()) {
+                errs.push(FieldError::required(&data_path.key("ssh-privatekey"), ""));
+            }
+        }
+        "kubernetes.io/tls" => {
+            require("tls.crt", &mut errs);
+            require("tls.key", &mut errs);
+        }
+        _ => {}
+    }
+    errs
+}
+
+/// `ValidateSecret`: DNS-subdomain name, valid keys (`stringData` merged
+/// into `data`), at most 1 MiB, the keys each built-in type requires, and
+/// JSON-object `.dockercfg` / `.dockerconfigjson` payloads (reported with
+/// the redacted value `"<secret contents redacted>"`).
+#[must_use]
+pub fn validate_secret(s: &Secret) -> ErrorList {
+    let mut errs = validate_object_meta(&s.metadata, true, name_is_dns_subdomain, &metadata_path());
+    let data_path = FieldPath::new("data");
+    let data = merged_secret_data(s);
+    let mut total = 0_usize;
+    for (k, v) in &data {
+        errs.append(invalid_each(&data_path.key(k), *k, is_config_map_key(k)));
+        total = total.saturating_add(v.len());
+    }
+    if total > MAX_SECRET_SIZE {
+        errs.push(FieldError::too_long(&data_path, max_secret_size_i64()));
+    }
+    errs.append(validate_secret_type(s, &data, &data_path));
+    errs
+}
+
+/// `ValidateSecretUpdate`: metadata update rules, immutable `type`,
+/// `immutable` secrets keep their data, then [`validate_secret`].
+#[must_use]
+pub fn validate_secret_update(new: &Secret, old: &Secret) -> ErrorList {
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(validate_immutable_field(
+        &new.type_,
+        &old.type_,
+        &FieldPath::new("type"),
+        || BadValue::from(&new.type_),
+    ));
+    let data_changed = merged_secret_data(new) != merged_secret_data(old);
+    errs.append(immutable_payload_errors(
+        old.immutable,
+        new.immutable,
+        &[("data", data_changed)],
+    ));
+    errs.append(validate_secret(new));
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// Namespace.
+// ---------------------------------------------------------------------------
+
+/// `helper.IsStandardFinalizerName`.
+const STANDARD_FINALIZERS: [&str; 3] = ["kubernetes", "orphan", "foregroundDeletion"];
+
+/// `ValidateNamespace`: DNS-1123 label name, not namespaced, and every
+/// `spec.finalizers` entry qualified (or a standard finalizer).
+#[must_use]
+pub fn validate_namespace(ns: &Namespace) -> ErrorList {
+    let mut errs = validate_object_meta(&ns.metadata, false, name_is_dns_label, &metadata_path());
+    let path = FieldPath::new("spec").child("finalizers");
+    for f in &ns.spec.finalizers {
+        errs.append(invalid_each(&path, f, is_qualified_name(f)));
+        if !f.contains('/') && !STANDARD_FINALIZERS.contains(&f.as_str()) {
+            errs.push(FieldError::invalid(
+                &path,
+                f,
+                "name is neither a standard finalizer name nor is it fully qualified",
+            ));
+        }
+    }
+    errs
+}
+
+/// Strategy-level namespace update: [`validate_namespace`] then
+/// `ValidateNamespaceUpdate` (metadata update rules).
+#[must_use]
+pub fn validate_namespace_update(new: &Namespace, old: &Namespace) -> ErrorList {
+    let mut errs = validate_namespace(new);
+    errs.append(validate_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &metadata_path(),
+    ));
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// Node.
+// ---------------------------------------------------------------------------
+
+fn cidr_is_v6(cidr: &str) -> bool {
+    let ip = cidr.split_once('/').map_or(cidr, |(ip, _)| ip);
+    matches!(ip.parse::<IpAddr>(), Ok(IpAddr::V6(_)))
+}
+
+fn validate_pod_cidrs(cidrs: &[String]) -> ErrorList {
+    let path = FieldPath::new("spec").child("podCIDRs");
+    let mut errs = ErrorList::new();
+    for (i, c) in cidrs.iter().enumerate() {
+        errs.append(invalid_each(&path.index(i), c, is_valid_cidr(c)));
+    }
+    if cidrs.len() > 1 {
+        let dual = matches!(cidrs, [a, b] if cidr_is_v6(a) != cidr_is_v6(b));
+        if !dual {
+            errs.push(FieldError::invalid(
+                &path,
+                BadValue::string_list(Some(cidrs)),
+                "may specify no more than one CIDR for each IP family",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for (i, c) in cidrs.iter().enumerate() {
+            if !seen.insert(c.as_str()) {
+                errs.push(FieldError::duplicate(&path.index(i), c));
+            }
+        }
+    }
+    errs
+}
+
+/// `ValidateNode`: DNS-subdomain name, cluster-scoped, taints (reported
+/// under `metadata.taints`, like upstream) and `podCIDRs`.
+///
+/// Deviation: node status resource lists are not validated here.
+#[must_use]
+pub fn validate_node(node: &Node) -> ErrorList {
+    let mp = metadata_path();
+    let mut errs = validate_object_meta(&node.metadata, false, name_is_dns_subdomain, &mp);
+    if !node.spec.taints.is_empty() {
+        errs.append(validate_node_taints(&node.spec.taints, &mp.child("taints")));
+    }
+    if !node.spec.pod_cidrs.is_empty() {
+        errs.append(validate_pod_cidrs(&node.spec.pod_cidrs));
+    }
+    errs
+}
+
+/// Strategy-level node update: [`validate_node`] then `ValidateNodeUpdate`
+/// (`podCIDRs` / `providerID` set-once, `externalID` immutable, unique
+/// status addresses, taints).
+#[must_use]
+pub fn validate_node_update(new: &Node, old: &Node) -> ErrorList {
+    const CIDR_MSG: &str = "node updates may not change podCIDR except from \"\" to valid";
+    let mp = metadata_path();
+    let sp = FieldPath::new("spec");
+    let mut errs = validate_node(new);
+    errs.append(validate_object_meta_update(
+        &new.metadata,
+        &old.metadata,
+        &mp,
+    ));
+    let mut seen = Vec::new();
+    let ap = FieldPath::new("status").child("addresses");
+    for (i, a) in new.status.addresses.iter().enumerate() {
+        if seen.contains(&a) {
+            // `json.Marshal(core.NodeAddress)`: internal type, Go field names.
+            errs.push(FieldError::duplicate(
+                &ap.index(i),
+                BadValue::GoSyntax(format!(
+                    "{{\"Type\":{},\"Address\":{}}}",
+                    json_quote(&a.type_),
+                    json_quote(&a.address)
+                )),
+            ));
+        }
+        seen.push(a);
+    }
+    let (o, n) = (&old.spec.pod_cidrs, &new.spec.pod_cidrs);
+    if !o.is_empty() {
+        if o.len() == n.len() {
+            for _ in o.iter().zip(n).filter(|(a, b)| a != b) {
+                errs.push(FieldError::forbidden(&sp.child("podCIDRs"), CIDR_MSG));
+            }
+        } else {
+            errs.push(FieldError::forbidden(&sp.child("podCIDRs"), CIDR_MSG));
+        }
+    }
+    if !old.spec.provider_id.is_empty() {
+        let detail = if new.spec.provider_id.is_empty() {
+            Some("field cannot be cleared once set")
+        } else if new.spec.provider_id != old.spec.provider_id {
+            Some("field cannot be modified once set")
+        } else {
+            None
+        };
+        if let Some(d) = detail {
+            errs.push(FieldError::invalid(
+                &sp.child("providerID"),
+                BadValue::Null,
+                d,
+            ));
+        }
+    }
+    if !new.spec.taints.is_empty() {
+        errs.append(validate_node_taints(&new.spec.taints, &mp.child("taints")));
+    }
+    if new.spec.external_id != old.spec.external_id {
+        errs.push(FieldError::forbidden(
+            &sp.child("externalID"),
+            "may not be updated",
+        ));
+    }
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// Endpoints.
+// ---------------------------------------------------------------------------
+
+fn validate_endpoint_address(a: &EndpointAddress, path: &FieldPath) -> ErrorList {
+    let ip_path = path.child("ip");
+    let mut errs = invalid_each(&ip_path, &a.ip, is_valid_ip(&a.ip));
+    if !a.hostname.is_empty() {
+        errs.append(validate_dns1123_label(&a.hostname, &path.child("hostname")));
+    }
+    if let Some(n) = a.node_name.as_deref() {
+        errs.append(invalid_each(
+            &path.child("nodeName"),
+            n,
+            is_dns1123_subdomain(n),
+        ));
+    }
+    errs.append(validate_non_special_ip(&a.ip, &ip_path));
+    errs
+}
+
+fn validate_endpoint_port(p: &EndpointPort, require_name: bool, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if require_name && p.name.is_empty() {
+        errs.push(FieldError::required(&path.child("name"), ""));
+    } else if !p.name.is_empty() {
+        errs.append(validate_dns1123_label(&p.name, &path.child("name")));
+    }
+    let port = i64::from(p.port);
+    errs.append(invalid_each(
+        &path.child("port"),
+        port,
+        is_valid_port_num(port),
+    ));
+    errs.append(validate_protocol(&p.protocol, &path.child("protocol")));
+    if let Some(ap) = p.app_protocol.as_deref() {
+        errs.append(validate_qualified_name(ap, &path.child("appProtocol")));
+    }
+    errs
+}
+
+/// `ValidateEndpoints`: DNS-subdomain name; each subset has addresses, valid
+/// non-special IPs and valid ports (named when there are several).
+#[must_use]
+pub fn validate_endpoints(ep: &Endpoints) -> ErrorList {
+    let mut errs =
+        validate_object_meta(&ep.metadata, true, name_is_dns_subdomain, &metadata_path());
+    let path = FieldPath::new("subsets");
+    for (i, ss) in ep.subsets.iter().enumerate() {
+        let ip = path.index(i);
+        if ss.addresses.is_empty() && ss.not_ready_addresses.is_empty() {
+            errs.push(FieldError::required(
+                &ip,
+                "must specify `addresses` or `notReadyAddresses`",
+            ));
+        }
+        for (j, a) in ss.addresses.iter().enumerate() {
+            errs.append(validate_endpoint_address(
+                a,
+                &ip.child("addresses").index(j),
+            ));
+        }
+        for (j, a) in ss.not_ready_addresses.iter().enumerate() {
+            errs.append(validate_endpoint_address(
+                a,
+                &ip.child("notReadyAddresses").index(j),
+            ));
+        }
+        let multi = ss.ports.len() > 1;
+        for (j, p) in ss.ports.iter().enumerate() {
+            errs.append(validate_endpoint_port(
+                p,
+                multi,
+                &ip.child("ports").index(j),
+            ));
+        }
+    }
+    errs
+}
+
+/// Strategy-level endpoints update: metadata update rules plus
+/// [`validate_endpoints`] of the new object.
+#[must_use]
+pub fn validate_endpoints_update(new: &Endpoints, old: &Endpoints) -> ErrorList {
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(validate_endpoints(new));
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// Binding / ServiceAccount.
+// ---------------------------------------------------------------------------
+
+/// `ValidatePodBinding`: the target is a `Node` (or kind-less) whose name
+/// is a valid node name (DNS subdomain), plus the binding's own labels and
+/// annotations.
+#[must_use]
+pub fn validate_binding(b: &Binding) -> ErrorList {
+    let tp = FieldPath::new("target");
+    let mut errs = ErrorList::new();
+    let node_kind = b.target.kind.is_empty() || b.target.kind == "Node";
+    if !node_kind {
+        errs.push(FieldError::not_supported(
+            &tp.child("kind"),
+            &b.target.kind,
+            &["Node", "<empty>"],
+        ));
+    }
+    let np = tp.child("name");
+    if b.target.name.is_empty() {
+        errs.push(FieldError::required(&np, ""));
+    } else if node_kind {
+        errs.append(invalid_each(
+            &np,
+            &b.target.name,
+            name_is_dns_subdomain(&b.target.name, false),
+        ));
+    }
+    let mp = metadata_path();
+    errs.append(validate_annotations(
+        b.metadata.annotations.as_ref(),
+        &mp.child("annotations"),
+    ));
+    errs.append(validate_labels(
+        b.metadata.labels.as_ref(),
+        &mp.child("labels"),
+    ));
+    errs
+}
+
+/// `ValidateServiceAccount`: namespaced, DNS-subdomain name.
+#[must_use]
+pub fn validate_service_account(sa: &ServiceAccount) -> ErrorList {
+    validate_object_meta(&sa.metadata, true, name_is_dns_subdomain, &metadata_path())
+}
+
+/// `ValidateServiceAccountUpdate`.
+#[must_use]
+pub fn validate_service_account_update(new: &ServiceAccount, old: &ServiceAccount) -> ErrorList {
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(validate_service_account(new));
+    errs
+}

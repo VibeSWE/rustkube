@@ -115,7 +115,7 @@ fn go_quote(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut q = String::with_capacity(s.len() + 2);
     go_quote(s, &mut q);
     q

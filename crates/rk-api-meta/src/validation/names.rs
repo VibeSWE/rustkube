@@ -1,0 +1,505 @@
+//! `k8s.io/apimachinery/pkg/util/validation` string validators and the
+//! `api/validation/path` + `api/validation` name functions.
+//!
+//! Each `is_*` function returns upstream's list of human-readable messages
+//! (empty = valid); the regular expressions are hand-written byte matchers
+//! (no `regex` dependency) equivalent to the anchored upstream patterns.
+
+use std::net::IpAddr;
+
+/// `validation.DNS1123LabelMaxLength`.
+pub const DNS1123_LABEL_MAX_LENGTH: usize = 63;
+/// `validation.DNS1123SubdomainMaxLength`.
+pub const DNS1123_SUBDOMAIN_MAX_LENGTH: usize = 253;
+/// `validation.DNS1035LabelMaxLength`.
+pub const DNS1035_LABEL_MAX_LENGTH: usize = 63;
+/// `validation.LabelValueMaxLength`.
+pub const LABEL_VALUE_MAX_LENGTH: usize = 63;
+/// `qualifiedNameMaxLength` (name part of a qualified name).
+pub const QUALIFIED_NAME_MAX_LENGTH: usize = 63;
+/// `apimachineryvalidation.TotalAnnotationSizeLimitB` (256 KiB).
+pub const TOTAL_ANNOTATION_SIZE_LIMIT: usize = 256 * 1024;
+
+/// `ValidateNameFunc`: `(name, prefix) -> messages`; `prefix` is true when
+/// validating a `generateName` prefix.
+pub type ValidateNameFn = fn(&str, bool) -> Vec<String>;
+
+const DNS1123_LABEL_FMT: &str = "[a-z0-9]([-a-z0-9]*[a-z0-9])?";
+const DNS1123_LABEL_ERR: &str = "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character";
+const DNS1123_SUBDOMAIN_FMT: &str =
+    "[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*";
+const DNS1123_SUBDOMAIN_ERR: &str = "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character";
+const DNS1035_LABEL_FMT: &str = "[a-z]([-a-z0-9]*[a-z0-9])?";
+const DNS1035_LABEL_ERR: &str = "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character";
+const QUALIFIED_NAME_FMT: &str = "([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]";
+const QUALIFIED_NAME_ERR: &str = "must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character";
+const LABEL_VALUE_FMT: &str = "(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?";
+const LABEL_VALUE_ERR: &str = "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character";
+const CONFIG_MAP_KEY_FMT: &str = "[-._a-zA-Z0-9]+";
+const CONFIG_MAP_KEY_ERR: &str =
+    "a valid config key must consist of alphanumeric characters, '-', '_' or '.'";
+const PERCENT_FMT: &str = "[0-9]+%";
+const PERCENT_ERR: &str =
+    "a valid percent string must be a numeric string followed by an ending '%'";
+const RELAXED_ENV_VAR_ERR: &str = "a valid environment variable name must consist only of printable ASCII characters other than '='";
+
+/// `validation.MaxLenError`.
+#[must_use]
+pub fn max_len_error(length: usize) -> String {
+    format!("must be no more than {length} characters")
+}
+
+/// `validation.InclusiveRangeError`.
+#[must_use]
+pub fn inclusive_range_error(lo: i64, hi: i64) -> String {
+    format!("must be between {lo} and {hi}, inclusive")
+}
+
+/// `validation.RegexError`.
+fn regex_error(msg: &str, fmt: &str, examples: &[&str]) -> String {
+    let mut s = String::from(msg);
+    if examples.is_empty() {
+        s.push_str(" (regex used for validation is '");
+    } else {
+        s.push_str(" (e.g. ");
+        for (i, e) in examples.iter().enumerate() {
+            if i > 0 {
+                s.push_str(" or ");
+            }
+            s.push('\'');
+            s.push_str(e);
+            s.push_str("', ");
+        }
+        s.push_str("regex used for validation is '");
+    }
+    s.push_str(fmt);
+    s.push_str("')");
+    s
+}
+
+const fn is_lower_alnum(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+/// `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`.
+fn matches_dns1123_label(s: &[u8]) -> bool {
+    match (s.first(), s.last()) {
+        (Some(&f), Some(&l)) => {
+            is_lower_alnum(f)
+                && is_lower_alnum(l)
+                && s.iter().all(|&b| is_lower_alnum(b) || b == b'-')
+        }
+        _ => false,
+    }
+}
+
+/// `^<label>(\.<label>)*$`.
+fn matches_dns1123_subdomain(s: &[u8]) -> bool {
+    !s.is_empty() && s.split(|&b| b == b'.').all(matches_dns1123_label)
+}
+
+/// `^[a-z]([-a-z0-9]*[a-z0-9])?$`.
+fn matches_dns1035_label(s: &[u8]) -> bool {
+    matches!(s.first(), Some(f) if f.is_ascii_lowercase()) && matches_dns1123_label(s)
+}
+
+/// `^([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]$`.
+fn matches_qualified_name(s: &[u8]) -> bool {
+    match (s.first(), s.last()) {
+        (Some(f), Some(l)) => {
+            f.is_ascii_alphanumeric()
+                && l.is_ascii_alphanumeric()
+                && s.iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        }
+        _ => false,
+    }
+}
+
+/// `validation.IsDNS1123Label`.
+#[must_use]
+pub fn is_dns1123_label(value: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if value.len() > DNS1123_LABEL_MAX_LENGTH {
+        errs.push(max_len_error(DNS1123_LABEL_MAX_LENGTH));
+    }
+    if !matches_dns1123_label(value.as_bytes()) {
+        if matches_dns1123_subdomain(value.as_bytes()) {
+            errs.push("must not contain dots".to_owned());
+        } else {
+            errs.push(regex_error(
+                DNS1123_LABEL_ERR,
+                DNS1123_LABEL_FMT,
+                &["my-name", "123-abc"],
+            ));
+        }
+    }
+    errs
+}
+
+/// `validation.IsDNS1123Subdomain`.
+#[must_use]
+pub fn is_dns1123_subdomain(value: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if value.len() > DNS1123_SUBDOMAIN_MAX_LENGTH {
+        errs.push(max_len_error(DNS1123_SUBDOMAIN_MAX_LENGTH));
+    }
+    if !matches_dns1123_subdomain(value.as_bytes()) {
+        errs.push(regex_error(
+            DNS1123_SUBDOMAIN_ERR,
+            DNS1123_SUBDOMAIN_FMT,
+            &["example.com"],
+        ));
+    }
+    errs
+}
+
+/// `validation.IsDNS1035Label`.
+#[must_use]
+pub fn is_dns1035_label(value: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if value.len() > DNS1035_LABEL_MAX_LENGTH {
+        errs.push(max_len_error(DNS1035_LABEL_MAX_LENGTH));
+    }
+    if !matches_dns1035_label(value.as_bytes()) {
+        errs.push(regex_error(
+            DNS1035_LABEL_ERR,
+            DNS1035_LABEL_FMT,
+            &["my-name", "abc-123"],
+        ));
+    }
+    errs
+}
+
+/// `validation.IsQualifiedName` (label keys, annotation keys, finalizers).
+#[must_use]
+pub fn is_qualified_name(value: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut parts = value.split('/');
+    let (first, second, third) = (parts.next(), parts.next(), parts.next());
+    let name = match (first, second, third) {
+        (Some(name), None, _) => name,
+        (Some(prefix), Some(name), None) => {
+            if prefix.is_empty() {
+                errs.push("prefix part must be non-empty".to_owned());
+            } else {
+                errs.extend(
+                    is_dns1123_subdomain(prefix)
+                        .into_iter()
+                        .map(|m| format!("prefix part {m}")),
+                );
+            }
+            name
+        }
+        _ => {
+            errs.push(format!(
+                "a qualified name {} with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')",
+                regex_error(
+                    QUALIFIED_NAME_ERR,
+                    QUALIFIED_NAME_FMT,
+                    &["MyName", "my.name", "123-abc"]
+                )
+            ));
+            return errs;
+        }
+    };
+    if name.is_empty() {
+        errs.push("name part must be non-empty".to_owned());
+    } else if name.len() > QUALIFIED_NAME_MAX_LENGTH {
+        errs.push(format!(
+            "name part {}",
+            max_len_error(QUALIFIED_NAME_MAX_LENGTH)
+        ));
+    }
+    if !matches_qualified_name(name.as_bytes()) {
+        errs.push(format!(
+            "name part {}",
+            regex_error(
+                QUALIFIED_NAME_ERR,
+                QUALIFIED_NAME_FMT,
+                &["MyName", "my.name", "123-abc"]
+            )
+        ));
+    }
+    errs
+}
+
+/// `validation.IsValidLabelValue`.
+#[must_use]
+pub fn is_valid_label_value(value: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if value.len() > LABEL_VALUE_MAX_LENGTH {
+        errs.push(max_len_error(LABEL_VALUE_MAX_LENGTH));
+    }
+    if !(value.is_empty() || matches_qualified_name(value.as_bytes())) {
+        errs.push(regex_error(
+            LABEL_VALUE_ERR,
+            LABEL_VALUE_FMT,
+            &["MyValue", "my_value", "12345"],
+        ));
+    }
+    errs
+}
+
+/// `validation.IsConfigMapKey` (ConfigMap / Secret data keys).
+#[must_use]
+pub fn is_config_map_key(value: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if value.len() > DNS1123_SUBDOMAIN_MAX_LENGTH {
+        errs.push(max_len_error(DNS1123_SUBDOMAIN_MAX_LENGTH));
+    }
+    let ok = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+    if !ok {
+        errs.push(regex_error(
+            CONFIG_MAP_KEY_ERR,
+            CONFIG_MAP_KEY_FMT,
+            &["key.name", "KEY_NAME", "key-name"],
+        ));
+    }
+    if value == "." {
+        errs.push("must not be '.'".to_owned());
+    } else if value == ".." {
+        errs.push("must not be '..'".to_owned());
+    } else if value.starts_with("..") {
+        errs.push("must not start with '..'".to_owned());
+    }
+    errs
+}
+
+/// `validation.IsRelaxedEnvVarName` (the only env-var rule since
+/// `RelaxedEnvironmentVariableValidation` went GA).
+#[must_use]
+pub fn is_env_var_name(value: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if value.is_empty() {
+        errs.push("environment variable name must be non-empty".to_owned());
+    }
+    if value.chars().any(|c| !(' '..='~').contains(&c) || c == '=') {
+        errs.push(RELAXED_ENV_VAR_ERR.to_owned());
+    }
+    errs
+}
+
+/// `validation.IsValidPortNum`.
+#[must_use]
+pub fn is_valid_port_num(port: i64) -> Vec<String> {
+    if (1..=65535).contains(&port) {
+        Vec::new()
+    } else {
+        vec![inclusive_range_error(1, 65535)]
+    }
+}
+
+/// `validation.IsValidPortName` (IANA_SVC_NAME).
+#[must_use]
+pub fn is_valid_port_name(port: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let b = port.as_bytes();
+    if b.len() > 15 {
+        errs.push(max_len_error(15));
+    }
+    if b.is_empty() || !b.iter().all(|&c| is_lower_alnum(c) || c == b'-') {
+        errs.push(
+            "must contain only alpha-numeric characters (a-z, 0-9), and hyphens (-)".to_owned(),
+        );
+    }
+    if !b.iter().any(u8::is_ascii_lowercase) {
+        errs.push("must contain at least one letter (a-z)".to_owned());
+    }
+    if port.contains("--") {
+        errs.push("must not contain consecutive hyphens".to_owned());
+    }
+    if b.first() == Some(&b'-') || b.last() == Some(&b'-') {
+        errs.push("must not begin or end with a hyphen".to_owned());
+    }
+    errs
+}
+
+/// `validation.IsValidPercent`.
+#[must_use]
+pub fn is_valid_percent(percent: &str) -> Vec<String> {
+    let ok = percent
+        .strip_suffix('%')
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    if ok {
+        Vec::new()
+    } else {
+        vec![regex_error(PERCENT_ERR, PERCENT_FMT, &["1%", "93%"])]
+    }
+}
+
+/// `path.IsValidPathSegmentName`.
+#[must_use]
+pub fn is_valid_path_segment_name(name: &str) -> Vec<String> {
+    if name == "." || name == ".." {
+        return vec![format!("may not be '{name}'")];
+    }
+    path_segment_contains(name)
+}
+
+fn path_segment_contains(name: &str) -> Vec<String> {
+    ["/", "%"]
+        .iter()
+        .filter(|bad| name.contains(**bad))
+        .map(|bad| format!("may not contain '{bad}'"))
+        .collect()
+}
+
+/// `path.ValidatePathSegmentName` (RBAC object names).
+#[must_use]
+pub fn validate_path_segment_name(name: &str, prefix: bool) -> Vec<String> {
+    if prefix {
+        path_segment_contains(name)
+    } else {
+        is_valid_path_segment_name(name)
+    }
+}
+
+/// `netutils.ParseIPSloppy`-free strict IP check (`IsValidIP`): the message
+/// list is empty for a valid IPv4 / IPv6 literal.
+#[must_use]
+pub fn is_valid_ip(value: &str) -> Vec<String> {
+    if value.parse::<IpAddr>().is_ok() {
+        Vec::new()
+    } else {
+        vec!["must be a valid IP address, (e.g. 10.9.8.7 or 2001:db8::ffff)".to_owned()]
+    }
+}
+
+/// `IsValidCIDR`: `<ip>/<prefix>` with the prefix in range for the family.
+#[must_use]
+pub fn is_valid_cidr(value: &str) -> Vec<String> {
+    let ok = value.split_once('/').is_some_and(|(ip, bits)| {
+        let max = match ip.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => 32,
+            Ok(IpAddr::V6(_)) => 128,
+            Err(_) => return false,
+        };
+        !bits.is_empty()
+            && bits.len() <= 3
+            && bits.bytes().all(|b| b.is_ascii_digit())
+            && !(bits.len() > 1 && bits.starts_with('0'))
+            && bits.parse::<u32>().is_ok_and(|n| n <= max)
+    });
+    if ok {
+        Vec::new()
+    } else {
+        vec!["must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)".to_owned()]
+    }
+}
+
+/// `maskTrailingDash`: a `generateName` prefix may end in `-`.
+fn mask_trailing_dash(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_suffix('-') {
+        Some(head) if name.len() > 1 => std::borrow::Cow::Owned(format!("{head}a")),
+        _ => std::borrow::Cow::Borrowed(name),
+    }
+}
+
+/// `apimachineryvalidation.NameIsDNSSubdomain`.
+#[must_use]
+pub fn name_is_dns_subdomain(name: &str, prefix: bool) -> Vec<String> {
+    if prefix {
+        is_dns1123_subdomain(&mask_trailing_dash(name))
+    } else {
+        is_dns1123_subdomain(name)
+    }
+}
+
+/// `apimachineryvalidation.NameIsDNSLabel`.
+#[must_use]
+pub fn name_is_dns_label(name: &str, prefix: bool) -> Vec<String> {
+    if prefix {
+        is_dns1123_label(&mask_trailing_dash(name))
+    } else {
+        is_dns1123_label(name)
+    }
+}
+
+/// `apimachineryvalidation.NameIsDNS1035Label`.
+#[must_use]
+pub fn name_is_dns1035_label(name: &str, prefix: bool) -> Vec<String> {
+    if prefix {
+        is_dns1035_label(&mask_trailing_dash(name))
+    } else {
+        is_dns1035_label(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_labels() {
+        assert!(is_dns1123_label("my-name").is_empty());
+        assert!(is_dns1123_label("123-abc").is_empty());
+        assert_eq!(
+            is_dns1123_label("a.b"),
+            vec!["must not contain dots".to_owned()]
+        );
+        assert_eq!(
+            is_dns1123_label("Ab"),
+            vec!["a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')".to_owned()]
+        );
+        assert_eq!(
+            is_dns1123_label(&"a".repeat(64))
+                .first()
+                .map(String::as_str),
+            Some("must be no more than 63 characters")
+        );
+        assert!(is_dns1123_subdomain("example.com").is_empty());
+        assert!(!is_dns1123_subdomain("example..com").is_empty());
+        assert!(!is_dns1123_subdomain("-a").is_empty());
+        assert!(is_dns1035_label("abc-123").is_empty());
+        assert!(!is_dns1035_label("1abc").is_empty());
+        assert!(name_is_dns_subdomain("foo-", true).is_empty());
+        assert!(!name_is_dns_subdomain("foo-", false).is_empty());
+    }
+
+    #[test]
+    fn qualified_names_and_label_values() {
+        assert!(is_qualified_name("example.com/MyName").is_empty());
+        assert!(is_qualified_name("app.kubernetes.io/name").is_empty());
+        assert_eq!(
+            is_qualified_name("/a"),
+            vec!["prefix part must be non-empty".to_owned()]
+        );
+        assert_eq!(is_qualified_name("a/").len(), 2);
+        assert_eq!(is_qualified_name("a/b/c").len(), 1);
+        assert!(is_valid_label_value("").is_empty());
+        assert!(is_valid_label_value("my_value").is_empty());
+        assert!(!is_valid_label_value("-x").is_empty());
+    }
+
+    #[test]
+    fn misc() {
+        assert!(is_config_map_key("key.name").is_empty());
+        assert_eq!(
+            is_config_map_key("..a"),
+            vec!["must not start with '..'".to_owned()]
+        );
+        assert_eq!(is_config_map_key(".").len(), 1);
+        assert!(!is_config_map_key("a/b").is_empty());
+        assert!(is_env_var_name("A B").is_empty());
+        assert!(!is_env_var_name("A=B").is_empty());
+        assert!(is_valid_port_num(65535).is_empty());
+        assert!(!is_valid_port_num(0).is_empty());
+        assert!(is_valid_port_name("http").is_empty());
+        assert_eq!(is_valid_port_name("80").len(), 1);
+        assert!(is_valid_percent("25%").is_empty());
+        assert!(!is_valid_percent("%").is_empty());
+        assert_eq!(
+            is_valid_path_segment_name(".."),
+            vec!["may not be '..'".to_owned()]
+        );
+        assert_eq!(is_valid_path_segment_name("a/%").len(), 2);
+        assert!(is_valid_cidr("10.0.0.0/8").is_empty());
+        assert!(!is_valid_cidr("10.0.0.0/33").is_empty());
+        assert!(is_valid_ip("2001:db8::ffff").is_empty());
+        assert!(!is_valid_ip("10.0.0").is_empty());
+    }
+}

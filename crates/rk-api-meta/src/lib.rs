@@ -9,7 +9,13 @@
 //!   byte (verified differentially against Go).
 //! * [`status`]: `apierrors`-style [`Status`] constructors.
 //! * [`selector`]: [`LabelSelector`] evaluation (`LabelSelectorAsSelector`).
-//! * [`meta`]: [`ObjectMeta`] / [`TypeMeta`] / [`ListMeta`] accessors.
+//! * [`meta`]: [`ObjectMeta`] / [`TypeMeta`] / [`ListMeta`] accessors and the
+//!   [`impl_kinds!`] group/version/kind helper for generated group crates.
+//! * [`validation`]: `k8s.io/apimachinery` `util/validation` (+ `field`) and
+//!   `api/validation` ports shared by every group crate: [`validation::FieldPath`],
+//!   [`validation::FieldError`], [`validation::ErrorList`] (→ HTTP 422 [`Status`]),
+//!   DNS-1123 / DNS-1035 / qualified-name / label validators and `ObjectMeta`
+//!   create/update validation.
 //!
 //! Zero async, zero I/O, zero dependencies, zero `unsafe`.
 
@@ -31,6 +37,7 @@ mod go_isprint;
 pub mod meta;
 pub mod selector;
 pub mod status;
+pub mod validation;
 pub mod wellknown;
 
 pub use generated::meta_v1;

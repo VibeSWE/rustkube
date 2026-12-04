@@ -12,7 +12,7 @@
     },
     {
       "name": "rk-api-core",
-      "out_dir": "apigen/out/rk-api-core",
+      "out_dir": "crates/rk-api-core/src/generated",
       "rust_path": "rk_api_core::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -21,7 +21,7 @@
     },
     {
       "name": "rk-api-apps",
-      "out_dir": "apigen/out/rk-api-apps",
+      "out_dir": "crates/rk-api-apps/src/generated",
       "rust_path": "rk_api_apps::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -30,7 +30,7 @@
     },
     {
       "name": "rk-api-authentication",
-      "out_dir": "apigen/out/rk-api-authentication",
+      "out_dir": "crates/rk-api-authentication/src/generated",
       "rust_path": "rk_api_authentication::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -39,7 +39,7 @@
     },
     {
       "name": "rk-api-authorization",
-      "out_dir": "apigen/out/rk-api-authorization",
+      "out_dir": "crates/rk-api-authorization/src/generated",
       "rust_path": "rk_api_authorization::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -48,7 +48,7 @@
     },
     {
       "name": "rk-api-autoscaling",
-      "out_dir": "apigen/out/rk-api-autoscaling",
+      "out_dir": "crates/rk-api-autoscaling/src/generated",
       "rust_path": "rk_api_autoscaling::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -57,7 +57,7 @@
     },
     {
       "name": "rk-api-coordination",
-      "out_dir": "apigen/out/rk-api-coordination",
+      "out_dir": "crates/rk-api-coordination/src/generated",
       "rust_path": "rk_api_coordination::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -66,7 +66,7 @@
     },
     {
       "name": "rk-api-discovery",
-      "out_dir": "apigen/out/rk-api-discovery",
+      "out_dir": "crates/rk-api-discovery/src/generated",
       "rust_path": "rk_api_discovery::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -75,7 +75,7 @@
     },
     {
       "name": "rk-api-events",
-      "out_dir": "apigen/out/rk-api-events",
+      "out_dir": "crates/rk-api-events/src/generated",
       "rust_path": "rk_api_events::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -84,7 +84,7 @@
     },
     {
       "name": "rk-api-networking",
-      "out_dir": "apigen/out/rk-api-networking",
+      "out_dir": "crates/rk-api-networking/src/generated",
       "rust_path": "rk_api_networking::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -93,7 +93,7 @@
     },
     {
       "name": "rk-api-policy",
-      "out_dir": "apigen/out/rk-api-policy",
+      "out_dir": "crates/rk-api-policy/src/generated",
       "rust_path": "rk_api_policy::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",
@@ -102,7 +102,7 @@
     },
     {
       "name": "rk-api-rbac",
-      "out_dir": "apigen/out/rk-api-rbac",
+      "out_dir": "crates/rk-api-rbac/src/generated",
       "rust_path": "rk_api_rbac::generated",
       "schema_path": "rk_api_meta::generated::schema",
       "wellknown_path": "rk_api_meta::wellknown",

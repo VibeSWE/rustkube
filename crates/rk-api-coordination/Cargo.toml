@@ -1,0 +1,19 @@
+[package]
+name = "rk-api-coordination"
+description = "Tier 0: generated coordination/v1 API types and descriptor tables plus upstream-exact defaulting and validation (zero async, zero I/O)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 0: only the generated-group dependencies `apigen/manifest.json` declares
+# (`cargo xtask dep-lint`).
+[dependencies]
+rk-api-meta = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
