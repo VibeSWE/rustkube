@@ -100,7 +100,9 @@ impl Revision {
     /// Stamp this 13-digit ASCII `resourceVersion` in place at `offset..offset + 13`
     /// inside an already-encoded canonical Protobuf/JSON buffer (ADR-013).
     pub fn patch_fixed_ascii(self, buf: &mut [u8], offset: usize) -> Result<(), RevisionError> {
-        let end = offset.checked_add(REVISION_DIGITS).ok_or(RevisionError::BadWidth(0))?;
+        let end = offset
+            .checked_add(REVISION_DIGITS)
+            .ok_or(RevisionError::BadWidth(0))?;
         if end > buf.len() {
             return Err(RevisionError::BadWidth(buf.len().saturating_sub(offset)));
         }
@@ -150,7 +152,9 @@ pub enum RevisionError {
 impl fmt::Display for RevisionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RevisionError::BadWidth(n) => write!(f, "revision must be {REVISION_DIGITS} digits, got {n}"),
+            RevisionError::BadWidth(n) => {
+                write!(f, "revision must be {REVISION_DIGITS} digits, got {n}")
+            }
             RevisionError::NotDigit(b) => write!(f, "revision contains non-digit byte 0x{b:02x}"),
             RevisionError::OutOfRange(v) => write!(f, "revision {v} outside fixed-width range"),
         }
@@ -184,7 +188,10 @@ pub struct TxnReturnFlags {
 
 impl Default for TxnReturnFlags {
     fn default() -> Self {
-        TxnReturnFlags { return_prev: true, return_current: true }
+        TxnReturnFlags {
+            return_prev: true,
+            return_current: true,
+        }
     }
 }
 
@@ -224,7 +231,11 @@ impl TxnRequest {
         TxnRequest {
             key: key.into(),
             expect: ExpectRev::Absent,
-            op: WriteOp::Put { value: value.into(), ttl_secs: None, rv_offset: None },
+            op: WriteOp::Put {
+                value: value.into(),
+                ttl_secs: None,
+                rv_offset: None,
+            },
             return_flags: TxnReturnFlags::default(),
         }
     }
@@ -234,7 +245,11 @@ impl TxnRequest {
         TxnRequest {
             key: key.into(),
             expect: ExpectRev::Exact(expect),
-            op: WriteOp::Put { value: value.into(), ttl_secs: None, rv_offset: None },
+            op: WriteOp::Put {
+                value: value.into(),
+                ttl_secs: None,
+                rv_offset: None,
+            },
             return_flags: TxnReturnFlags::default(),
         }
     }
@@ -244,7 +259,11 @@ impl TxnRequest {
         TxnRequest {
             key: key.into(),
             expect: ExpectRev::Any,
-            op: WriteOp::Put { value: value.into(), ttl_secs: None, rv_offset: None },
+            op: WriteOp::Put {
+                value: value.into(),
+                ttl_secs: None,
+                rv_offset: None,
+            },
             return_flags: TxnReturnFlags::default(),
         }
     }
@@ -452,8 +471,14 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Conflict { current } => write!(f, "conflict (current={current:?})"),
-            StoreError::Compacted { requested, compacted } => {
-                write!(f, "required revision {requested} has been compacted (floor {compacted})")
+            StoreError::Compacted {
+                requested,
+                compacted,
+            } => {
+                write!(
+                    f,
+                    "required revision {requested} has been compacted (floor {compacted})"
+                )
             }
             StoreError::NotFound => f.write_str("not found"),
             StoreError::Transient(why) => write!(f, "transient: {why}"),
@@ -490,7 +515,11 @@ pub trait WatchCursor: Send {
 
     /// Non-blocking batch pull: drains up to `max_events` ready events into `out`
     /// without blocking, amortizing cursor/lock overhead across bursts.
-    fn try_next_batch(&mut self, out: &mut Vec<WatchEvent>, max_events: usize) -> Result<usize, StoreError> {
+    fn try_next_batch(
+        &mut self,
+        out: &mut Vec<WatchEvent>,
+        max_events: usize,
+    ) -> Result<usize, StoreError> {
         let mut count = 0;
         let mut cx = Context::from_waker(Waker::noop());
         while count < max_events {
@@ -584,8 +613,14 @@ mod tests {
         assert_eq!(&ascii, b"1000000000000");
         assert_eq!(Revision::parse_fixed(&ascii).unwrap(), r);
         assert_eq!(Revision::MAX.next(), None);
-        assert_eq!(Revision(42).to_fixed_ascii(), Err(RevisionError::OutOfRange(42)));
-        assert_eq!(Revision::parse_fixed(b"123"), Err(RevisionError::BadWidth(3)));
+        assert_eq!(
+            Revision(42).to_fixed_ascii(),
+            Err(RevisionError::OutOfRange(42))
+        );
+        assert_eq!(
+            Revision::parse_fixed(b"123"),
+            Err(RevisionError::BadWidth(3))
+        );
         assert_eq!(r.to_string().len(), REVISION_DIGITS);
     }
 
@@ -593,7 +628,10 @@ mod tests {
     fn error_http_mapping() {
         assert_eq!(StoreError::NotFound.http_status(), 404);
         assert_eq!(StoreError::Conflict { current: None }.http_status(), 409);
-        let gone = StoreError::Compacted { requested: Revision(1), compacted: Revision(2) };
+        let gone = StoreError::Compacted {
+            requested: Revision(1),
+            compacted: Revision(2),
+        };
         assert_eq!((gone.http_status(), gone.reason()), (410, "Expired"));
         assert!(StoreError::Transient("x").is_retryable());
         assert!(!StoreError::UncertainWrite.is_retryable());

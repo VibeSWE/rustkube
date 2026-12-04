@@ -52,14 +52,26 @@ pub struct SimNetwork<M> {
 
 impl<M> Clone for SimNetwork<M> {
     fn clone(&self) -> Self {
-        SimNetwork { inner: self.inner.clone() }
+        SimNetwork {
+            inner: self.inner.clone(),
+        }
     }
 }
 
 impl<M: std::fmt::Debug> SimNetwork<M> {
     /// Network of `nodes` endpoints with delays in `[min_delay, max_delay]` ticks.
-    pub fn new(nodes: usize, min_delay: u64, max_delay: u64, rng: DstRng, trace: Trace, faults: FaultPlan) -> Self {
-        assert!(min_delay >= 1 && min_delay <= max_delay, "delays must satisfy 1 <= min <= max");
+    pub fn new(
+        nodes: usize,
+        min_delay: u64,
+        max_delay: u64,
+        rng: DstRng,
+        trace: Trace,
+        faults: FaultPlan,
+    ) -> Self {
+        assert!(
+            min_delay >= 1 && min_delay <= max_delay,
+            "delays must satisfy 1 <= min <= max"
+        );
         SimNetwork {
             inner: Arc::new(Mutex::new(NetInner {
                 nodes,
@@ -79,7 +91,9 @@ impl<M: std::fmt::Debug> SimNetwork<M> {
     }
 
     fn lock(&self) -> MutexGuard<'_, NetInner<M>> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Current network time.
@@ -103,25 +117,38 @@ impl<M: std::fmt::Debug> SimNetwork<M> {
                 extra = g.max_delay * 2;
                 g.trace.count("packet_reorder");
             }
-            Some(Fault::NetworkPartition { from: a, to: b, ticks }) => {
+            Some(Fault::NetworkPartition {
+                from: a,
+                to: b,
+                ticks,
+            }) => {
                 g.blocked.insert((a, b));
                 let until = g.now + u64::from(ticks);
                 g.timed_heals.push((until, a, b));
                 g.trace.count("network_partition");
-                g.trace.push(format!("FAULT partition {a}->{b} for {ticks} ticks"));
+                g.trace
+                    .push(format!("FAULT partition {a}->{b} for {ticks} ticks"));
             }
             _ => {}
         }
         if g.blocked.contains(&(from, to)) {
             g.trace.count("partition_drops");
-            g.trace.push(format!("net {from}->{to} PARTITIONED {msg:?}"));
+            g.trace
+                .push(format!("net {from}->{to} PARTITIONED {msg:?}"));
             return;
         }
         let delay = g.rng.gen_range(g.min_delay..g.max_delay + 1) + extra;
         g.seq += 1;
         let (seq, deliver_at) = (g.seq, g.now + delay);
-        g.trace.push(format!("net {from}->{to} send #{seq} eta={delay} {msg:?}"));
-        g.in_flight.push(InFlight { from, to, deliver_at, seq, msg });
+        g.trace
+            .push(format!("net {from}->{to} send #{seq} eta={delay} {msg:?}"));
+        g.in_flight.push(InFlight {
+            from,
+            to,
+            deliver_at,
+            seq,
+            msg,
+        });
     }
 
     /// Advance one tick: expire timed partitions and deliver due messages in
@@ -213,7 +240,8 @@ mod tests {
 
     #[test]
     fn delivery_partition_and_reorder() {
-        let net: SimNetwork<u32> = SimNetwork::new(3, 1, 4, DstRng::new(5), Trace::new(), FaultPlan::none());
+        let net: SimNetwork<u32> =
+            SimNetwork::new(3, 1, 4, DstRng::new(5), Trace::new(), FaultPlan::none());
         net.partition(0, 1);
         net.send(0, 1, 1);
         net.send(1, 0, 2);

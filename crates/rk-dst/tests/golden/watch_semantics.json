@@ -28,9 +28,9 @@
           "metadata": {
             "name": "a",
             "namespace": "team-a",
-            "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
-            "resourceVersion": "83",
-            "creationTimestamp": "2026-12-03T17:35:28Z",
+            "uid": "a1a754a6-6c1d-41c8-befc-308bd92848fd",
+            "resourceVersion": "68",
+            "creationTimestamp": "2026-12-03T19:14:40Z",
             "labels": {
               "tier": "fe"
             },
@@ -39,7 +39,7 @@
                 "manager": "Python-urllib",
                 "operation": "Update",
                 "apiVersion": "v1",
-                "time": "2026-12-03T17:35:28Z",
+                "time": "2026-12-03T19:14:40Z",
                 "fieldsType": "FieldsV1",
                 "fieldsV1": {
                   "f:data": {
@@ -87,9 +87,9 @@
           "metadata": {
             "name": "b",
             "namespace": "team-a",
-            "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d",
-            "resourceVersion": "84",
-            "creationTimestamp": "2026-12-03T17:35:28Z",
+            "uid": "04880d1e-91c9-49b6-aef7-257d5fd4b140",
+            "resourceVersion": "69",
+            "creationTimestamp": "2026-12-03T19:14:40Z",
             "labels": {
               "tier": "be"
             },
@@ -98,7 +98,7 @@
                 "manager": "Python-urllib",
                 "operation": "Update",
                 "apiVersion": "v1",
-                "time": "2026-12-03T17:35:28Z",
+                "time": "2026-12-03T19:14:40Z",
                 "fieldsType": "FieldsV1",
                 "fieldsV1": {
                   "f:data": {
@@ -141,9 +141,9 @@
               "metadata": {
                 "name": "b",
                 "namespace": "team-a",
-                "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d",
-                "resourceVersion": "84",
-                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "uid": "04880d1e-91c9-49b6-aef7-257d5fd4b140",
+                "resourceVersion": "69",
+                "creationTimestamp": "2026-12-03T19:14:40Z",
                 "labels": {
                   "tier": "be"
                 },
@@ -152,7 +152,7 @@
                     "manager": "Python-urllib",
                     "operation": "Update",
                     "apiVersion": "v1",
-                    "time": "2026-12-03T17:35:28Z",
+                    "time": "2026-12-03T19:14:40Z",
                     "fieldsType": "FieldsV1",
                     "fieldsV1": {
                       "f:data": {
@@ -205,9 +205,9 @@
           "metadata": {
             "name": "a",
             "namespace": "team-a",
-            "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
-            "resourceVersion": "88",
-            "creationTimestamp": "2026-12-03T17:35:28Z",
+            "uid": "a1a754a6-6c1d-41c8-befc-308bd92848fd",
+            "resourceVersion": "75",
+            "creationTimestamp": "2026-12-03T19:14:40Z",
             "labels": {
               "tier": "be"
             },
@@ -216,7 +216,7 @@
                 "manager": "Python-urllib",
                 "operation": "Update",
                 "apiVersion": "v1",
-                "time": "2026-12-03T17:35:30Z",
+                "time": "2026-12-03T19:14:41Z",
                 "fieldsType": "FieldsV1",
                 "fieldsV1": {
                   "f:data": {
@@ -260,9 +260,9 @@
               "metadata": {
                 "name": "a",
                 "namespace": "team-a",
-                "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
-                "resourceVersion": "88",
-                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "uid": "a1a754a6-6c1d-41c8-befc-308bd92848fd",
+                "resourceVersion": "75",
+                "creationTimestamp": "2026-12-03T19:14:40Z",
                 "labels": {
                   "tier": "fe"
                 },
@@ -271,7 +271,7 @@
                     "manager": "Python-urllib",
                     "operation": "Update",
                     "apiVersion": "v1",
-                    "time": "2026-12-03T17:35:28Z",
+                    "time": "2026-12-03T19:14:40Z",
                     "fieldsType": "FieldsV1",
                     "fieldsV1": {
                       "f:data": {
@@ -317,9 +317,9 @@
               "metadata": {
                 "name": "a",
                 "namespace": "team-a",
-                "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
-                "resourceVersion": "88",
-                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "uid": "a1a754a6-6c1d-41c8-befc-308bd92848fd",
+                "resourceVersion": "75",
+                "creationTimestamp": "2026-12-03T19:14:40Z",
                 "labels": {
                   "tier": "be"
                 },
@@ -328,7 +328,7 @@
                     "manager": "Python-urllib",
                     "operation": "Update",
                     "apiVersion": "v1",
-                    "time": "2026-12-03T17:35:30Z",
+                    "time": "2026-12-03T19:14:41Z",
                     "fieldsType": "FieldsV1",
                     "fieldsV1": {
                       "f:data": {
@@ -374,9 +374,9 @@
               "metadata": {
                 "name": "a",
                 "namespace": "team-a",
-                "uid": "8927f4d7-4033-4480-83a4-c2e565d87395",
-                "resourceVersion": "88",
-                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "uid": "a1a754a6-6c1d-41c8-befc-308bd92848fd",
+                "resourceVersion": "75",
+                "creationTimestamp": "2026-12-03T19:14:40Z",
                 "labels": {
                   "tier": "be"
                 },
@@ -385,7 +385,7 @@
                     "manager": "Python-urllib",
                     "operation": "Update",
                     "apiVersion": "v1",
-                    "time": "2026-12-03T17:35:30Z",
+                    "time": "2026-12-03T19:14:41Z",
                     "fieldsType": "FieldsV1",
                     "fieldsV1": {
                       "f:data": {
@@ -415,9 +415,9 @@
               "metadata": {
                 "name": "b",
                 "namespace": "team-a",
-                "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d",
-                "resourceVersion": "84",
-                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "uid": "04880d1e-91c9-49b6-aef7-257d5fd4b140",
+                "resourceVersion": "69",
+                "creationTimestamp": "2026-12-03T19:14:40Z",
                 "labels": {
                   "tier": "be"
                 },
@@ -426,7 +426,7 @@
                     "manager": "Python-urllib",
                     "operation": "Update",
                     "apiVersion": "v1",
-                    "time": "2026-12-03T17:35:28Z",
+                    "time": "2026-12-03T19:14:40Z",
                     "fieldsType": "FieldsV1",
                     "fieldsV1": {
                       "f:data": {
@@ -454,7 +454,7 @@
               "kind": "ConfigMap",
               "apiVersion": "v1",
               "metadata": {
-                "resourceVersion": "88",
+                "resourceVersion": "75",
                 "annotations": {
                   "k8s.io/initial-events-end": "true"
                 }
@@ -518,18 +518,18 @@
           "details": {
             "name": "b",
             "kind": "configmaps",
-            "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d"
+            "uid": "04880d1e-91c9-49b6-aef7-257d5fd4b140"
           }
         }
       }
     },
     {
-      "note": "resume after the update: DELETED b carries the last object at the deletion RV",
+      "note": "resume from WatchList bookmark RV / compaction floor ($rv:6:event:2): DELETED b carries the last object at the deletion RV",
       "request": {
         "verb": "watch",
         "resource": "configmaps",
         "namespace": "team-a",
-        "resource_version": "$rv:3"
+        "resource_version": "$rv:6:event:2"
       },
       "response": {
         "code": 200,
@@ -543,9 +543,9 @@
               "metadata": {
                 "name": "b",
                 "namespace": "team-a",
-                "uid": "d4feb0fc-b224-441c-ba30-ecf30fd7b40d",
-                "resourceVersion": "89",
-                "creationTimestamp": "2026-12-03T17:35:28Z",
+                "uid": "04880d1e-91c9-49b6-aef7-257d5fd4b140",
+                "resourceVersion": "76",
+                "creationTimestamp": "2026-12-03T19:14:40Z",
                 "labels": {
                   "tier": "be"
                 },
@@ -554,7 +554,7 @@
                     "manager": "Python-urllib",
                     "operation": "Update",
                     "apiVersion": "v1",
-                    "time": "2026-12-03T17:35:28Z",
+                    "time": "2026-12-03T19:14:40Z",
                     "fieldsType": "FieldsV1",
                     "fieldsV1": {
                       "f:data": {

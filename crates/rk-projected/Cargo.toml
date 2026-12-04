@@ -1,0 +1,15 @@
+[package]
+name = "rk-projected"
+description = "Track 09: atomic ..data writer for ConfigMap/Secret/DownwardAPI/SA-token/Projected volumes, emptyDir and hostPath."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-mount.workspace = true
+rustix.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "rk-mvcc-cacher"
+description = "Unified in-memory MVCC store + watch cache (ADR-013): CoW B+tree KvStore, DeltaRing history, scoped bounded watch hub, WatchList, pinned pagination, SoA label index."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-store-api.workspace = true
+rk-meta-soa.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+rk-dst.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

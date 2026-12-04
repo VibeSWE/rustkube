@@ -20,8 +20,8 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use rk_store_api::{
-    ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, MAX_REVISION, Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor,
-    WatchEvent, WriteOp,
+    ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, MAX_REVISION, Revision, StoreError,
+    TxnOutcome, TxnRequest, WatchCursor, WatchEvent, WriteOp,
 };
 
 use crate::faults::{Fault, FaultPlan, FaultPoint};
@@ -51,19 +51,29 @@ fn show(key: &[u8]) -> String {
 
 impl Inner {
     fn live(&self, key: &[u8]) -> Option<&KvEntry> {
-        self.versions.get(key).and_then(|v| v.last()).and_then(|(_, e)| e.as_ref())
+        self.versions
+            .get(key)
+            .and_then(|v| v.last())
+            .and_then(|(_, e)| e.as_ref())
     }
 
     fn at(&self, key: &[u8], at: u64) -> Option<&KvEntry> {
         let chain = self.versions.get(key)?;
         let idx = chain.partition_point(|(r, _)| *r <= at);
-        if idx == 0 { None } else { chain[idx - 1].1.as_ref() }
+        if idx == 0 {
+            None
+        } else {
+            chain[idx - 1].1.as_ref()
+        }
     }
 
     fn check_read_rev(&self, at: Option<Revision>) -> Result<u64, StoreError> {
         let at = at.map_or(self.rev, Revision::get);
         if at < self.compacted {
-            return Err(StoreError::Compacted { requested: Revision(at), compacted: Revision(self.compacted) });
+            return Err(StoreError::Compacted {
+                requested: Revision(at),
+                compacted: Revision(self.compacted),
+            });
         }
         if at > self.rev {
             return Err(StoreError::Transient("requested revision is in the future"));
@@ -98,14 +108,19 @@ impl Inner {
             let floor = self.rev;
             self.compact_to(floor);
             self.trace.count(f.name());
-            self.trace.push(format!("FAULT compaction_jump floor={floor}"));
+            self.trace
+                .push(format!("FAULT compaction_jump floor={floor}"));
             return None;
         }
         Some(f)
     }
 
     fn latency(&mut self) -> u32 {
-        if self.max_latency == 0 { 0 } else { self.rng.gen_range(0..u64::from(self.max_latency) + 1) as u32 }
+        if self.max_latency == 0 {
+            0
+        } else {
+            self.rng.gen_range(0..u64::from(self.max_latency) + 1) as u32
+        }
     }
 }
 
@@ -151,7 +166,9 @@ impl SimKvStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn pre_latency(&self) -> u32 {
@@ -161,7 +178,15 @@ impl SimKvStore {
     /// Live key/value snapshot (oracle helper; no latency, no faults).
     pub fn snapshot_live(&self) -> BTreeMap<Bytes, KvEntry> {
         let g = self.lock();
-        g.versions.iter().filter_map(|(k, chain)| chain.last().and_then(|(_, e)| e.clone()).map(|e| (k.clone(), e))).collect()
+        g.versions
+            .iter()
+            .filter_map(|(k, chain)| {
+                chain
+                    .last()
+                    .and_then(|(_, e)| e.clone())
+                    .map(|e| (k.clone(), e))
+            })
+            .collect()
     }
 
     /// Every committed event ever, ignoring compaction (oracle helper).
@@ -177,11 +202,20 @@ impl SimKvStore {
             ExpectRev::Exact(r) => prev.as_ref().is_some_and(|p| p.mod_rev == r),
         };
         if !ok {
-            g.trace.push(format!("txn {} expect={:?} -> 409 (current={:?})", show(&req.key), req.expect, prev.as_ref().map(|p| p.mod_rev.0)));
-            return Ok(TxnOutcome::Conflict { rev: Revision(g.rev), current: prev });
+            g.trace.push(format!(
+                "txn {} expect={:?} -> 409 (current={:?})",
+                show(&req.key),
+                req.expect,
+                prev.as_ref().map(|p| p.mod_rev.0)
+            ));
+            return Ok(TxnOutcome::Conflict {
+                rev: Revision(g.rev),
+                current: prev,
+            });
         }
         if matches!(req.op, WriteOp::Delete) && prev.is_none() {
-            g.trace.push(format!("txn delete {} -> 404", show(&req.key)));
+            g.trace
+                .push(format!("txn delete {} -> 404", show(&req.key)));
             return Err(StoreError::NotFound);
         }
         if g.rev >= MAX_REVISION {
@@ -190,7 +224,9 @@ impl SimKvStore {
         g.rev += 1;
         let rev = Revision(g.rev);
         let (current, ev) = match &req.op {
-            WriteOp::Put { value, rv_offset, .. } => {
+            WriteOp::Put {
+                value, rv_offset, ..
+            } => {
                 let stored_val = match rv_offset {
                     Some(off) => {
                         let mut buf = value.to_vec();
@@ -208,14 +244,28 @@ impl SimKvStore {
                     version: prev.as_ref().map_or(1, |p| p.version + 1),
                 };
                 let ev = match &prev {
-                    Some(p) => WatchEvent::Modified { entry: entry.clone(), prev: p.clone() },
-                    None => WatchEvent::Added { entry: entry.clone() },
+                    Some(p) => WatchEvent::Modified {
+                        entry: entry.clone(),
+                        prev: p.clone(),
+                    },
+                    None => WatchEvent::Added {
+                        entry: entry.clone(),
+                    },
                 };
                 (Some(entry), ev)
             }
-            WriteOp::Delete => (None, WatchEvent::Deleted { prev: prev.clone().expect("checked above"), rev }),
+            WriteOp::Delete => (
+                None,
+                WatchEvent::Deleted {
+                    prev: prev.clone().expect("checked above"),
+                    rev,
+                },
+            ),
         };
-        g.versions.entry(req.key.clone()).or_default().push((rev.get(), current.clone()));
+        g.versions
+            .entry(req.key.clone())
+            .or_default()
+            .push((rev.get(), current.clone()));
         g.history.push(ev.clone());
         g.audit.push(ev);
         g.trace.push(format!(
@@ -227,8 +277,16 @@ impl SimKvStore {
         ));
         Ok(TxnOutcome::Committed {
             rev,
-            prev: if req.return_flags.return_prev { prev } else { None },
-            current: if req.return_flags.return_current { current } else { None },
+            prev: if req.return_flags.return_prev {
+                prev
+            } else {
+                None
+            },
+            current: if req.return_flags.return_current {
+                current
+            } else {
+                None
+            },
         })
     }
 }
@@ -255,12 +313,17 @@ impl KvStore for SimKvStore {
         Ok(Revision(g.rev))
     }
 
-    async fn get(&self, key: &[u8], at: Option<Revision>) -> Result<(Option<KvEntry>, Revision), StoreError> {
+    async fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> Result<(Option<KvEntry>, Revision), StoreError> {
         yield_ticks(self.pre_latency()).await;
         let mut g = self.lock();
         if let Some(f) = g.fault(FaultPoint::Read, Some(key)) {
             g.trace.count(f.name());
-            g.trace.push(format!("get {} -> FAULT {}", show(key), f.name()));
+            g.trace
+                .push(format!("get {} -> FAULT {}", show(key), f.name()));
             return Err(StoreError::Transient("injected read failure"));
         }
         let at = match g.check_read_rev(at) {
@@ -271,16 +334,27 @@ impl KvStore for SimKvStore {
             }
         };
         let entry = g.at(key, at).cloned();
-        g.trace.push(format!("get {}@{at} -> {:?}", show(key), entry.as_ref().map(|e| e.mod_rev.0)));
+        g.trace.push(format!(
+            "get {}@{at} -> {:?}",
+            show(key),
+            entry.as_ref().map(|e| e.mod_rev.0)
+        ));
         Ok((entry, Revision(at)))
     }
 
-    async fn list_page(&self, prefix: &[u8], start_after: Option<&[u8]>, limit: usize, at: Option<Revision>) -> Result<ListPage, StoreError> {
+    async fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> Result<ListPage, StoreError> {
         yield_ticks(self.pre_latency()).await;
         let mut g = self.lock();
         if let Some(f) = g.fault(FaultPoint::Read, Some(prefix)) {
             g.trace.count(f.name());
-            g.trace.push(format!("list {} -> FAULT {}", show(prefix), f.name()));
+            g.trace
+                .push(format!("list {} -> FAULT {}", show(prefix), f.name()));
             return Err(StoreError::Transient("injected read failure"));
         }
         let at = g.check_read_rev(at)?;
@@ -303,8 +377,17 @@ impl KvStore for SimKvStore {
                 entries.push(e.clone());
             }
         }
-        g.trace.push(format!("list {}@{at} -> {} entries more={}", show(prefix), entries.len(), continue_after.is_some()));
-        Ok(ListPage { entries, rev: Revision(at), continue_after })
+        g.trace.push(format!(
+            "list {}@{at} -> {} entries more={}",
+            show(prefix),
+            entries.len(),
+            continue_after.is_some()
+        ));
+        Ok(ListPage {
+            entries,
+            rev: Revision(at),
+            continue_after,
+        })
     }
 
     async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
@@ -314,7 +397,10 @@ impl KvStore for SimKvStore {
             let fault = g.fault(FaultPoint::Write, Some(&req.key));
             if fault == Some(Fault::WriteNotCommitted) {
                 g.trace.count("write_not_committed");
-                g.trace.push(format!("txn {} -> FAULT write_not_committed", show(&req.key)));
+                g.trace.push(format!(
+                    "txn {} -> FAULT write_not_committed",
+                    show(&req.key)
+                ));
                 return Err(StoreError::Transient("injected: write not committed"));
             }
             let mut result = Self::commit(&mut g, &req);
@@ -322,7 +408,10 @@ impl KvStore for SimKvStore {
                 if matches!(result, Ok(TxnOutcome::Committed { .. })) {
                     // Count only when a commit really happened before the error.
                     g.trace.count("committed_then_error");
-                    g.trace.push(format!("txn {} -> FAULT committed_then_error", show(&req.key)));
+                    g.trace.push(format!(
+                        "txn {} -> FAULT committed_then_error",
+                        show(&req.key)
+                    ));
                 } else {
                     g.trace.count("uncertain_not_committed");
                 }
@@ -346,11 +435,21 @@ impl KvStore for SimKvStore {
     fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<SimWatch, StoreError> {
         let g = self.lock();
         if from_rev.get() < g.compacted {
-            g.trace.push(format!("watch {} from={from_rev} -> 410", show(prefix)));
-            return Err(StoreError::Compacted { requested: from_rev, compacted: Revision(g.compacted) });
+            g.trace
+                .push(format!("watch {} from={from_rev} -> 410", show(prefix)));
+            return Err(StoreError::Compacted {
+                requested: from_rev,
+                compacted: Revision(g.compacted),
+            });
         }
-        g.trace.push(format!("watch {} from={from_rev}", show(prefix)));
-        Ok(SimWatch { inner: self.inner.clone(), prefix: Bytes::copy_from_slice(prefix), after: from_rev.get(), pending: VecDeque::new() })
+        g.trace
+            .push(format!("watch {} from={from_rev}", show(prefix)));
+        Ok(SimWatch {
+            inner: self.inner.clone(),
+            prefix: Bytes::copy_from_slice(prefix),
+            after: from_rev.get(),
+            pending: VecDeque::new(),
+        })
     }
 
     fn watch_list(&self, prefix: &[u8]) -> Result<SimWatch, StoreError> {
@@ -364,9 +463,22 @@ impl KvStore for SimKvStore {
                 pending.push_back(WatchEvent::Added { entry: e.clone() });
             }
         }
-        pending.push_back(WatchEvent::Bookmark { rev: Revision(g.rev), initial_events_end: true });
-        g.trace.push(format!("watch_list {} -> {} initial events @ {}", show(prefix), pending.len() - 1, g.rev));
-        Ok(SimWatch { inner: self.inner.clone(), prefix: Bytes::copy_from_slice(prefix), after: g.rev, pending })
+        pending.push_back(WatchEvent::Bookmark {
+            rev: Revision(g.rev),
+            initial_events_end: true,
+        });
+        g.trace.push(format!(
+            "watch_list {} -> {} initial events @ {}",
+            show(prefix),
+            pending.len() - 1,
+            g.rev
+        ));
+        Ok(SimWatch {
+            inner: self.inner.clone(),
+            prefix: Bytes::copy_from_slice(prefix),
+            after: g.rev,
+            pending,
+        })
     }
 }
 
@@ -391,12 +503,21 @@ impl WatchCursor for SimWatch {
         if let Some(ev) = self.pending.pop_front() {
             return Poll::Ready(Ok(ev));
         }
-        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.after < g.compacted {
-            return Poll::Ready(Err(StoreError::Compacted { requested: Revision(self.after), compacted: Revision(g.compacted) }));
+            return Poll::Ready(Err(StoreError::Compacted {
+                requested: Revision(self.after),
+                compacted: Revision(g.compacted),
+            }));
         }
         let start = g.history.partition_point(|e| e.rev().get() <= self.after);
-        if let Some(ev) = g.history[start..].iter().find(|e| e.key().is_some_and(|k| k.starts_with(&self.prefix))) {
+        if let Some(ev) = g.history[start..]
+            .iter()
+            .find(|e| e.key().is_some_and(|k| k.starts_with(&self.prefix)))
+        {
             self.after = ev.rev().get();
             return Poll::Ready(Ok(ev.clone()));
         }
@@ -418,26 +539,65 @@ mod tests {
         let c = block_on(s.txn(TxnRequest::create("/r/a", "v1"))).unwrap();
         let r1 = c.committed_rev().unwrap();
         assert_eq!(r1, Revision(INITIAL_REVISION + 1));
-        assert!(matches!(block_on(s.txn(TxnRequest::create("/r/a", "dup"))).unwrap(), TxnOutcome::Conflict { .. }));
-        let r2 = block_on(s.txn(TxnRequest::update("/r/a", r1, "v2"))).unwrap().committed_rev().unwrap();
-        assert!(matches!(block_on(s.txn(TxnRequest::update("/r/a", r1, "v3"))).unwrap(), TxnOutcome::Conflict { .. }));
+        assert!(matches!(
+            block_on(s.txn(TxnRequest::create("/r/a", "dup"))).unwrap(),
+            TxnOutcome::Conflict { .. }
+        ));
+        let r2 = block_on(s.txn(TxnRequest::update("/r/a", r1, "v2")))
+            .unwrap()
+            .committed_rev()
+            .unwrap();
+        assert!(matches!(
+            block_on(s.txn(TxnRequest::update("/r/a", r1, "v3"))).unwrap(),
+            TxnOutcome::Conflict { .. }
+        ));
         let (old, _) = block_on(s.get(b"/r/a", Some(r1))).unwrap();
         assert_eq!(old.unwrap().value, Bytes::from_static(b"v1"));
         let mut w = s.subscribe(b"/r/", Revision::INITIAL).unwrap();
-        assert!(matches!(w.try_next().unwrap(), Some(WatchEvent::Added { .. })));
+        assert!(matches!(
+            w.try_next().unwrap(),
+            Some(WatchEvent::Added { .. })
+        ));
         match w.try_next().unwrap() {
-            Some(WatchEvent::Modified { entry, prev }) => assert_eq!((entry.mod_rev, prev.mod_rev), (r2, r1)),
+            Some(WatchEvent::Modified { entry, prev }) => {
+                assert_eq!((entry.mod_rev, prev.mod_rev), (r2, r1));
+            }
             other => panic!("{other:?}"),
         }
         assert_eq!(w.try_next().unwrap(), None);
         block_on(s.compact(r2)).unwrap();
-        assert!(matches!(s.subscribe(b"/r/", r1), Err(StoreError::Compacted { .. })));
-        assert!(matches!(block_on(s.get(b"/r/a", Some(r1))), Err(StoreError::Compacted { .. })));
-        assert_eq!(block_on(s.get(b"/r/a", Some(r2))).unwrap().0.unwrap().version, 2);
+        assert!(matches!(
+            s.subscribe(b"/r/", r1),
+            Err(StoreError::Compacted { .. })
+        ));
+        assert!(matches!(
+            block_on(s.get(b"/r/a", Some(r1))),
+            Err(StoreError::Compacted { .. })
+        ));
+        assert_eq!(
+            block_on(s.get(b"/r/a", Some(r2)))
+                .unwrap()
+                .0
+                .unwrap()
+                .version,
+            2
+        );
         let mut wl = s.watch_list(b"/r/").unwrap();
-        assert!(matches!(wl.try_next().unwrap(), Some(WatchEvent::Added { .. })));
-        assert_eq!(wl.try_next().unwrap(), Some(WatchEvent::Bookmark { rev: r2, initial_events_end: true }));
-        assert_eq!(block_on(s.txn(TxnRequest::delete("/r/zz", None))), Err(StoreError::NotFound));
+        assert!(matches!(
+            wl.try_next().unwrap(),
+            Some(WatchEvent::Added { .. })
+        ));
+        assert_eq!(
+            wl.try_next().unwrap(),
+            Some(WatchEvent::Bookmark {
+                rev: r2,
+                initial_events_end: true
+            })
+        );
+        assert_eq!(
+            block_on(s.txn(TxnRequest::delete("/r/zz", None))),
+            Err(StoreError::NotFound)
+        );
     }
 
     #[test]
@@ -448,8 +608,13 @@ mod tests {
         }
         let p1 = block_on(s.list_page(b"/p/", None, 2, None)).unwrap();
         block_on(s.txn(TxnRequest::create("/p/9", "late"))).unwrap();
-        let p2 = block_on(s.list_page(b"/p/", p1.continue_after.as_deref(), 10, Some(p1.rev))).unwrap();
-        assert_eq!(p1.entries.len() + p2.entries.len(), 5, "pinned snapshot excludes the late write");
+        let p2 =
+            block_on(s.list_page(b"/p/", p1.continue_after.as_deref(), 10, Some(p1.rev))).unwrap();
+        assert_eq!(
+            p1.entries.len() + p2.entries.len(),
+            5,
+            "pinned snapshot excludes the late write"
+        );
         assert!(p2.continue_after.is_none());
     }
 }

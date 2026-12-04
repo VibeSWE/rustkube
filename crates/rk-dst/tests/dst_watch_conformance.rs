@@ -15,13 +15,15 @@
 //! resumes (checked against the store's full commit log), `prev` consistency, exact
 //! selector-transition semantics, and final cache convergence to the store.
 
+#![allow(clippy::panic, clippy::unreachable)]
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use rk_dst::oracle::FilteredEvent;
 use rk_dst::{
-    DstCtx, DstRng, Fault, FaultPlan, SelectorWatchFilter, SimKvStore, SimWatch, Sweep, dst_always, dst_sometimes, dst_unreachable,
-    yield_now, yield_ticks,
+    DstCtx, DstRng, Fault, FaultPlan, SelectorWatchFilter, SimKvStore, SimWatch, Sweep, dst_always,
+    dst_sometimes, dst_unreachable, yield_now, yield_ticks,
 };
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{Bytes, KvStore, Revision, StoreError, TxnRequest, WatchCursor, WatchEvent};
@@ -39,7 +41,12 @@ struct Informer {
 
 impl Informer {
     fn new(filter: Option<SelectorWatchFilter>) -> Self {
-        Informer { filter, state: BTreeMap::new(), last_rev: Revision(0), segments: Vec::new() }
+        Informer {
+            filter,
+            state: BTreeMap::new(),
+            last_rev: Revision(0),
+            segments: Vec::new(),
+        }
     }
 
     fn passes(&self, raw: &[u8]) -> bool {
@@ -51,11 +58,17 @@ impl Informer {
             Some(f) => f.apply(ev),
             None => {
                 let object = match ev {
-                    WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => Some(entry.clone()),
+                    WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => {
+                        Some(entry.clone())
+                    }
                     WatchEvent::Deleted { prev, .. } => Some(prev.clone()),
                     WatchEvent::Bookmark { .. } => None,
                 };
-                Some(FilteredEvent { kind: ev.type_str(), object, rev: ev.rev() })
+                Some(FilteredEvent {
+                    kind: ev.type_str(),
+                    object,
+                    rev: ev.rev(),
+                })
             }
         }
     }
@@ -73,28 +86,46 @@ impl Informer {
                         self.state.insert(entry.key, (entry.value, entry.mod_rev));
                     }
                 }
-                Some(WatchEvent::Bookmark { rev, initial_events_end: true }) => {
-                    dst_always!(rev >= max_initial, "initial-events-end bookmark covers the snapshot");
+                Some(WatchEvent::Bookmark {
+                    rev,
+                    initial_events_end: true,
+                }) => {
+                    dst_always!(
+                        rev >= max_initial,
+                        "initial-events-end bookmark covers the snapshot"
+                    );
                     dst_sometimes!(true, "watchlist initial-events-end bookmark delivered");
                     self.last_rev = rev;
                     self.segments.push((rev, Vec::new()));
                     return w;
                 }
-                other => dst_unreachable!("unexpected event during WatchList initial events", "{other:?}"),
+                other => dst_unreachable!(
+                    "unexpected event during WatchList initial events",
+                    "{other:?}"
+                ),
             }
         }
     }
 
     fn apply(&mut self, ev: &WatchEvent) {
         let Some(fe) = self.map(ev) else { return };
-        dst_always!(fe.rev > self.last_rev, "watch events strictly increase after resume point", "{} <= {}", fe.rev, self.last_rev);
+        dst_always!(
+            fe.rev > self.last_rev,
+            "watch events strictly increase after resume point",
+            "{} <= {}",
+            fe.rev,
+            self.last_rev
+        );
         self.last_rev = fe.rev;
         self.segments.last_mut().expect("segment").1.push(fe.rev);
         let obj = fe.object.expect("no bookmarks after initial events");
         let raw_modified = matches!(ev, WatchEvent::Modified { .. });
         match fe.kind {
             "ADDED" => {
-                dst_always!(!self.state.contains_key(&obj.key), "ADDED only for objects absent from the cache");
+                dst_always!(
+                    !self.state.contains_key(&obj.key),
+                    "ADDED only for objects absent from the cache"
+                );
                 if raw_modified {
                     dst_sometimes!(true, "selector enter synthesized ADDED");
                 }
@@ -106,12 +137,19 @@ impl Informer {
                     _ => unreachable!(),
                 };
                 let cached = self.state.get(&obj.key).map(|v| v.1);
-                dst_always!(cached == Some(prev), "MODIFIED prev matches the informer cache", "{cached:?} vs {prev}");
+                dst_always!(
+                    cached == Some(prev),
+                    "MODIFIED prev matches the informer cache",
+                    "{cached:?} vs {prev}"
+                );
                 self.state.insert(obj.key, (obj.value, fe.rev));
             }
             "DELETED" => {
                 let cached = self.state.remove(&obj.key);
-                dst_always!(cached.is_some_and(|c| c.1 == obj.mod_rev), "DELETED carries the cached previous object");
+                dst_always!(
+                    cached.is_some_and(|c| c.1 == obj.mod_rev),
+                    "DELETED carries the cached previous object"
+                );
                 if raw_modified {
                     dst_sometimes!(true, "selector exit synthesized DELETED");
                 }
@@ -121,7 +159,13 @@ impl Informer {
     }
 }
 
-async fn run_informer(store: SimKvStore, mut inf: Informer, mut rng: DstRng, done: &Cell<usize>, producers: usize) -> Informer {
+async fn run_informer(
+    store: SimKvStore,
+    mut inf: Informer,
+    mut rng: DstRng,
+    done: &Cell<usize>,
+    producers: usize,
+) -> Informer {
     let mut w = inf.relist(&store);
     loop {
         if rng.chance(1, 5) {
@@ -163,7 +207,9 @@ async fn writer(store: SimKvStore, mut rng: DstRng, ops: usize, done: &Cell<usiz
             Err(e) => panic!("{e}"),
         };
         let app = if rng.gen_bool() { "web" } else { "db" };
-        let value = serde_json::to_vec(&json!({"metadata": {"labels": {"app": app}}, "gen": generation})).expect("json");
+        let value =
+            serde_json::to_vec(&json!({"metadata": {"labels": {"app": app}}, "gen": generation}))
+                .expect("json");
         let req = match current {
             None => TxnRequest::create(key, value),
             Some(cur) if rng.chance(1, 4) => TxnRequest::delete(key, Some(cur.mod_rev)),
@@ -194,7 +240,11 @@ fn check_segments(name: &str, inf: &Informer, audit: &[WatchEvent]) {
         let Some(end) = revs.last() else { continue };
         let expected: Vec<Revision> = audit
             .iter()
-            .filter(|e| e.rev() > *start && e.rev() <= *end && e.key().is_some_and(|k| k.starts_with(PREFIX)))
+            .filter(|e| {
+                e.rev() > *start
+                    && e.rev() <= *end
+                    && e.key().is_some_and(|k| k.starts_with(PREFIX))
+            })
             .filter(|e| inf.map(e).is_some())
             .map(WatchEvent::rev)
             .collect();
@@ -207,7 +257,10 @@ fn check_segments(name: &str, inf: &Informer, audit: &[WatchEvent]) {
 }
 
 fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
-    let plan = FaultPlan::none().rate(Fault::TransientRead, 1, 10).rate(Fault::CompactionJump, 1, 40);
+    let plan =
+        FaultPlan::none()
+            .rate(Fault::TransientRead, 1, 10)
+            .rate(Fault::CompactionJump, 1, 40);
     let store = SimKvStore::new(ctx.fork_rng(1), ctx.trace.clone(), plan);
     let writers = 2;
     let producers = writers + 1;
@@ -217,16 +270,24 @@ fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
     let mut sched = ctx.scheduler().max_rounds(100_000);
     for i in 0..writers {
         let ops = 10 + ctx.rng.gen_index(10);
-        sched.spawn(format!("writer{i}"), writer(store.clone(), ctx.fork_rng(10 + i as u64), ops, &done));
+        sched.spawn(
+            format!("writer{i}"),
+            writer(store.clone(), ctx.fork_rng(10 + i as u64), ops, &done),
+        );
     }
-    sched.spawn("compactor", compactor(store.clone(), ctx.fork_rng(20), &done, writers));
+    sched.spawn(
+        "compactor",
+        compactor(store.clone(), ctx.fork_rng(20), &done, writers),
+    );
     let (s1, r1, d1, all_ref) = (store.clone(), ctx.fork_rng(30), &done, &all);
     sched.spawn("informer-all", async move {
-        *all_ref.borrow_mut() = Some(run_informer(s1, Informer::new(None), r1, d1, producers).await);
+        *all_ref.borrow_mut() =
+            Some(run_informer(s1, Informer::new(None), r1, d1, producers).await);
     });
     let (s2, r2, d2, web_ref) = (store.clone(), ctx.fork_rng(31), &done, &web);
     sched.spawn("informer-app=web", async move {
-        *web_ref.borrow_mut() = Some(run_informer(s2, Informer::new(Some(selector)), r2, d2, producers).await);
+        *web_ref.borrow_mut() =
+            Some(run_informer(s2, Informer::new(Some(selector)), r2, d2, producers).await);
     });
     sched.run().map_err(|l| format!("livelock: {l:?}"))?;
 
@@ -235,9 +296,18 @@ fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
     for (name, cell) in [("informer-all", &all), ("informer-app=web", &web)] {
         let inf = cell.borrow_mut().take().expect("informer finished");
         check_segments(name, &inf, &audit);
-        let expected: BTreeMap<Bytes, (Bytes, Revision)> =
-            live.iter().filter(|(_, e)| inf.passes(&e.value)).map(|(k, e)| (k.clone(), (e.value.clone(), e.mod_rev))).collect();
-        dst_always!(inf.state == expected, "informer cache converges to the store", "{name}: {:?} vs {:?}", inf.state.keys(), expected.keys());
+        let expected: BTreeMap<Bytes, (Bytes, Revision)> = live
+            .iter()
+            .filter(|(_, e)| inf.passes(&e.value))
+            .map(|(k, e)| (k.clone(), (e.value.clone(), e.mod_rev)))
+            .collect();
+        dst_always!(
+            inf.state == expected,
+            "informer cache converges to the store",
+            "{name}: {:?} vs {:?}",
+            inf.state.keys(),
+            expected.keys()
+        );
     }
     Ok(())
 }

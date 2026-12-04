@@ -29,7 +29,10 @@ impl DstRng {
 
     /// Uniform value in `range` (Lemire multiply-shift; `range` must be non-empty).
     pub fn gen_range(&mut self, range: Range<u64>) -> u64 {
-        assert!(range.start < range.end, "gen_range on empty range {range:?}");
+        assert!(
+            range.start < range.end,
+            "gen_range on empty range {range:?}"
+        );
         let span = range.end - range.start;
         range.start + ((u128::from(self.gen_u64()) * u128::from(span)) >> 64) as u64
     }
@@ -60,7 +63,11 @@ impl DstRng {
 
     /// Pick one element.
     pub fn choose<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
-        if items.is_empty() { None } else { Some(&items[self.gen_index(items.len())]) }
+        if items.is_empty() {
+            None
+        } else {
+            Some(&items[self.gen_index(items.len())])
+        }
     }
 
     /// Derive an independent child stream (stable for a given `salt`).

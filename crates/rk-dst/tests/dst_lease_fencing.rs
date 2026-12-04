@@ -23,11 +23,14 @@
 //! leadership changes, gate step-downs, stale-write fencing, ambiguous-write
 //! resolution and dangerous NTP jumps all actually happened.
 
+#![allow(clippy::panic, clippy::too_many_lines)]
+
 use std::cell::{Cell, RefCell};
 
 use rk_dst::oracle::Tenure;
 use rk_dst::{
-    DstCtx, DstRng, Fault, FaultPlan, LeaseModel, SimClock, SimKvStore, SimNetwork, Sweep, TICK_NS, Trace, dst_always, dst_sometimes, yield_now, yield_ticks,
+    DstCtx, DstRng, Fault, FaultPlan, LeaseModel, SimClock, SimKvStore, SimNetwork, Sweep, TICK_NS,
+    Trace, dst_always, dst_sometimes, yield_now, yield_ticks,
 };
 use rk_store_api::{Clock, KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 use serde::{Deserialize, Serialize};
@@ -60,19 +63,42 @@ enum CasResult {
 
 #[derive(Clone, Debug)]
 enum Msg {
-    GetLease { req: u64 },
-    CasLease { req: u64, expect: Option<Revision>, record: LeaseRecord },
-    FencedWrite { req: u64, token: u64, holder: usize },
-    LeaseResp { req: u64, lease: Option<Option<(LeaseRecord, Revision)>> },
-    CasResp { req: u64, result: CasResult },
-    WriteResp { req: u64, accepted: bool },
+    GetLease {
+        req: u64,
+    },
+    CasLease {
+        req: u64,
+        expect: Option<Revision>,
+        record: LeaseRecord,
+    },
+    FencedWrite {
+        req: u64,
+        token: u64,
+        holder: usize,
+    },
+    LeaseResp {
+        req: u64,
+        lease: Option<Option<(LeaseRecord, Revision)>>,
+    },
+    CasResp {
+        req: u64,
+        result: CasResult,
+    },
+    WriteResp {
+        req: u64,
+        accepted: bool,
+    },
 }
 
 impl Msg {
     fn req(&self) -> u64 {
         match self {
-            Msg::GetLease { req } | Msg::CasLease { req, .. } | Msg::FencedWrite { req, .. } => *req,
-            Msg::LeaseResp { req, .. } | Msg::CasResp { req, .. } | Msg::WriteResp { req, .. } => *req,
+            Msg::GetLease { req }
+            | Msg::CasLease { req, .. }
+            | Msg::FencedWrite { req, .. }
+            | Msg::LeaseResp { req, .. }
+            | Msg::CasResp { req, .. }
+            | Msg::WriteResp { req, .. } => *req,
         }
     }
 }
@@ -119,7 +145,11 @@ async fn server(w: &World) {
                     };
                     Msg::LeaseResp { req, lease }
                 }
-                Msg::CasLease { req, expect, record } => {
+                Msg::CasLease {
+                    req,
+                    expect,
+                    record,
+                } => {
                     let value = serde_json::to_vec(&record).expect("json");
                     let txn = match expect {
                         None => TxnRequest::create(LEASE_KEY, value),
@@ -139,7 +169,10 @@ async fn server(w: &World) {
                         Ok((Some(e), _)) => {
                             let rec = decode(&e.value);
                             let ok = rec.lease_transitions == token && rec.holder == holder;
-                            dst_sometimes!(!ok && token < rec.lease_transitions, "stale leader write rejected by fencing token");
+                            dst_sometimes!(
+                                !ok && token < rec.lease_transitions,
+                                "stale leader write rejected by fencing token"
+                            );
                             ok
                         }
                         _ => false,
@@ -147,9 +180,17 @@ async fn server(w: &World) {
                     if accepted {
                         let mut acc = w.accepted.borrow_mut();
                         let max = acc.iter().map(|a| a.0).max().unwrap_or(0);
-                        dst_always!(token >= max, "accepted fencing tokens never go backwards", "{token} < {max}");
-                        let same: Vec<usize> = acc.iter().filter(|a| a.0 == token).map(|a| a.1).collect();
-                        dst_always!(same.iter().all(|h| *h == holder), "one holder per fencing token");
+                        dst_always!(
+                            token >= max,
+                            "accepted fencing tokens never go backwards",
+                            "{token} < {max}"
+                        );
+                        let same: Vec<usize> =
+                            acc.iter().filter(|a| a.0 == token).map(|a| a.1).collect();
+                        dst_always!(
+                            same.iter().all(|h| *h == holder),
+                            "one holder per fencing token"
+                        );
                         acc.push((token, holder));
                     }
                     Msg::WriteResp { req, accepted }
@@ -207,18 +248,32 @@ async fn candidate(w: &World, me: usize, mut rng: DstRng) {
             } else if rng.chance(1, 2) {
                 let at = w.global.get();
                 let check = w.model.borrow().check_write(me, token, at);
-                dst_always!(check.is_ok(), "fenced write issued only inside tenure", "{check:?}");
+                dst_always!(
+                    check.is_ok(),
+                    "fenced write issued only inside tenure",
+                    "{check:?}"
+                );
                 // Stop-the-world pause (GC, CPU starvation, VM steal) *after* the gate
                 // check and before the write leaves: exactly the hazard that only a
                 // fencing token — not a clock check — can neutralise.
                 if rng.chance(1, 6) {
                     let pause = rng.gen_range(LEASE_TICKS / 2..3 * LEASE_TICKS) as u32;
                     w.trace.count("process_pause");
-                    w.trace.push(format!("node{me} paused {pause} ticks holding token {token}"));
+                    w.trace.push(format!(
+                        "node{me} paused {pause} ticks holding token {token}"
+                    ));
                     yield_ticks(pause).await;
                 }
                 let id = w.req_id();
-                w.net.send(me, SERVER, Msg::FencedWrite { req: id, token, holder: me });
+                w.net.send(
+                    me,
+                    SERVER,
+                    Msg::FencedWrite {
+                        req: id,
+                        token,
+                        holder: me,
+                    },
+                );
             }
         }
         if now < next_try {
@@ -227,14 +282,17 @@ async fn candidate(w: &World, me: usize, mut rng: DstRng) {
         }
         next_try = now + RETRY_TICKS;
 
-        let Some(current) = get_lease(w, me).await else { continue };
+        let Some(current) = get_lease(w, me).await else {
+            continue;
+        };
         let now = w.mono_ticks(me);
         if let Some((rec, rev)) = &current {
             if observed.as_ref().is_none_or(|o| o.1 != *rev) {
                 observed = Some((rec.clone(), *rev, now));
             }
             let mono_expired = now >= observed.as_ref().expect("set").2 + rec.lease_duration_ticks;
-            let wall_expired = w.clocks[me].now_wall_ns() > rec.renew_wall_ns + rec.lease_duration_ticks * TICK_NS;
+            let wall_expired =
+                w.clocks[me].now_wall_ns() > rec.renew_wall_ns + rec.lease_duration_ticks * TICK_NS;
             dst_sometimes!(
                 rec.holder != me && wall_expired && !mono_expired,
                 "NTP jump would have caused wall-clock split brain"
@@ -261,15 +319,37 @@ async fn candidate(w: &World, me: usize, mut rng: DstRng) {
         };
         let sent_at = w.mono_ticks(me);
         let id = w.req_id();
-        let outcome = rpc(w, me, Msg::CasLease { req: id, expect, record: record.clone() }).await;
+        let outcome = rpc(
+            w,
+            me,
+            Msg::CasLease {
+                req: id,
+                expect,
+                record: record.clone(),
+            },
+        )
+        .await;
         let committed = match outcome {
-            Some(Msg::CasResp { result: CasResult::Committed(rev), .. }) => Some(rev),
-            Some(Msg::CasResp { result: CasResult::Conflict, .. }) => {
+            Some(Msg::CasResp {
+                result: CasResult::Committed(rev),
+                ..
+            }) => Some(rev),
+            Some(Msg::CasResp {
+                result: CasResult::Conflict,
+                ..
+            }) => {
                 dst_sometimes!(true, "lease CAS conflict (409)");
                 None
             }
-            Some(Msg::CasResp { result: CasResult::Unavailable, .. }) => None,
-            Some(Msg::CasResp { result: CasResult::Uncertain, .. }) | None => {
+            Some(Msg::CasResp {
+                result: CasResult::Unavailable,
+                ..
+            }) => None,
+            Some(Msg::CasResp {
+                result: CasResult::Uncertain,
+                ..
+            })
+            | None => {
                 // Ambiguous: the CAS may have committed. Resolve by re-reading our nonce.
                 dst_sometimes!(true, "ambiguous lease write");
                 match get_lease(w, me).await {
@@ -292,10 +372,23 @@ async fn candidate(w: &World, me: usize, mut rng: DstRng) {
         let end = w.to_global(me, until);
         if renewing {
             let r = w.model.borrow_mut().extend(me, transitions, end);
-            dst_always!(r.is_ok(), "no split brain: leadership tenures never overlap", "{r:?}");
+            dst_always!(
+                r.is_ok(),
+                "no split brain: leadership tenures never overlap",
+                "{r:?}"
+            );
         } else {
-            let r = w.model.borrow_mut().begin(Tenure { holder: me, token: transitions, start: w.global.get(), end });
-            dst_always!(r.is_ok(), "no split brain: leadership tenures never overlap", "{r:?}");
+            let r = w.model.borrow_mut().begin(Tenure {
+                holder: me,
+                token: transitions,
+                start: w.global.get(),
+                end,
+            });
+            dst_always!(
+                r.is_ok(),
+                "no split brain: leadership tenures never overlap",
+                "{r:?}"
+            );
         }
         leading = Some((transitions, until));
     }
@@ -305,7 +398,9 @@ fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
     let store = SimKvStore::new(
         ctx.fork_rng(1),
         ctx.trace.clone(),
-        FaultPlan::none().rate(Fault::CommittedThenError, 1, 6).rate(Fault::TransientRead, 1, 12),
+        FaultPlan::none()
+            .rate(Fault::CommittedThenError, 1, 6)
+            .rate(Fault::TransientRead, 1, 12),
     );
     let net = SimNetwork::new(
         NODES + 1,
@@ -313,11 +408,17 @@ fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
         4,
         ctx.fork_rng(2),
         ctx.trace.clone(),
-        FaultPlan::none().rate(Fault::PacketReorder, 1, 12).rate(Fault::PacketDrop, 1, 40),
+        FaultPlan::none()
+            .rate(Fault::PacketReorder, 1, 12)
+            .rate(Fault::PacketDrop, 1, 40),
     );
-    let mono_offset: Vec<u64> = (0..NODES).map(|_| ctx.rng.gen_range(1_000..100_000)).collect();
-    let clocks: Vec<SimClock> =
-        mono_offset.iter().map(|&o| SimClock::new(o * TICK_NS, 1_800_000_000_000_000_000 + o * 7_919 * TICK_NS)).collect();
+    let mono_offset: Vec<u64> = (0..NODES)
+        .map(|_| ctx.rng.gen_range(1_000..100_000))
+        .collect();
+    let clocks: Vec<SimClock> = mono_offset
+        .iter()
+        .map(|&o| SimClock::new(o * TICK_NS, 1_800_000_000_000_000_000 + o * 7_919 * TICK_NS))
+        .collect();
     let world = World {
         store,
         net,
@@ -347,7 +448,10 @@ fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
             let signed = if chaos.gen_bool() { mag } else { -mag };
             w.clocks[node].jump_wall(signed);
             w.trace.count("ntp_jumps");
-            w.trace.push(format!("NTP step node{node} wall {:+}ms", signed / 1_000_000));
+            w.trace.push(format!(
+                "NTP step node{node} wall {:+}ms",
+                signed / 1_000_000
+            ));
         }
         // Partition schedule: every 60 ticks pick a disruption.
         if round % 60 == 20 {
@@ -366,7 +470,10 @@ fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
     });
     sched.spawn("apiserver", server(w));
     for n in 0..NODES {
-        sched.spawn(format!("node{n}"), candidate(w, n, ctx.rng.fork(100 + n as u64)));
+        sched.spawn(
+            format!("node{n}"),
+            candidate(w, n, ctx.rng.fork(100 + n as u64)),
+        );
     }
     sched.run_for(END_TICK);
 

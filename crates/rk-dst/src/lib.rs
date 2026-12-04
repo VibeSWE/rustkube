@@ -34,7 +34,10 @@ pub mod trace;
 pub use assertions::{AssertKind, AssertionRegistry};
 pub use clock::{SimClock, TICK_NS};
 pub use faults::{Fault, FaultPlan, FaultPoint};
-pub use oracle::{ApiHandler, ApiRequest, ApiResponse, GoldenTranscript, K8sModelOracle, LeaseModel, SelectorWatchFilter, StoreBackedApi};
+pub use oracle::{
+    ApiHandler, ApiRequest, ApiResponse, GoldenTranscript, K8sModelOracle, LeaseModel,
+    SelectorWatchFilter, StoreBackedApi,
+};
 pub use rng::DstRng;
 pub use runner::{DstConfig, DstCtx, Sweep, SweepReport, run_seeded};
 pub use scheduler::{ActorScheduler, SchedStats, block_on, yield_now, yield_ticks};

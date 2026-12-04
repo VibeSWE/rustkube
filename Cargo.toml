@@ -1,16 +1,33 @@
 # RustKube workspace — strict 4-tier Cargo DAG (zero `common` crate, see Track 10 §2.1).
 #
 #   Tier 0 (pure data & contracts, zero async runtime / zero I/O):
+#     crates/rk-metrics     packed 8B atomic counters, sparse non-cumulative histograms, /metrics encoder
 #     crates/rk-store-api   KvStore trait, Revision, TxnRequest, WatchEvent, StoreError, Clock
 #     crates/rk-meta-soa    SymId interner, 64-byte HotMetaRow SoA table, label Bloom + selectors
+#   Tier 1 (in-memory state, no I/O):
+#     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
+#   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
+#     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
+#     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
+#   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
+#     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
+#   Tier 3 (binaries & tooling):
+#     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #   Test tooling (dev-only, never linked into shipped binaries):
 #     crates/rk-dst         deterministic simulation + Kubernetes compatibility property harness
 [workspace]
 resolver = "3"
 members = [
+    "crates/rk-metrics",
     "crates/rk-store-api",
     "crates/rk-meta-soa",
+    "crates/rk-mvcc-cacher",
+    "crates/rk-mount",
+    "crates/rk-projected",
     "crates/rk-dst",
+    "crates/rk-stream",
+    "crates/xtask",
+    "crates/rk-cni",
 ]
 
 [workspace.package]
@@ -22,18 +39,34 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates.
+rk-metrics = { path = "crates/rk-metrics" }
 rk-store-api = { path = "crates/rk-store-api" }
 rk-meta-soa = { path = "crates/rk-meta-soa" }
+rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
+rk-dst = { path = "crates/rk-dst" }
+rk-cni = { path = "crates/rk-cni" }
+rk-mount = { path = "crates/rk-mount" }
+rk-projected = { path = "crates/rk-projected" }
+rk-stream = { path = "crates/rk-stream" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
+# Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)
+# so node crates keep `#![forbid(unsafe_code)]` (Track 08/09: rk-cni, rk-mount, rk-projected).
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process", "rand", "thread"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+# rk-stream: pure-Rust raw inflate for SPDY preset-dictionary header blocks
+# (outbound header blocks are stored-block zlib, so no deflate state at all).
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# Library code only needs I/O traits + bounded channels; runtimes are chosen by binaries.
+tokio = { version = "1.48", default-features = false }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 # Track 10: futures are polled inline on 2–4 Tokio workers with 512 KiB stacks.
@@ -42,7 +75,53 @@ large_stack_arrays = "deny"
 result_large_err = "warn"
 dbg_macro = "deny"
 todo = "deny"
+
+# Optimization & memory.
+perf = { level = "deny", priority = -1 }
+large_types_passed_by_value = "deny"
+trivially_copy_pass_by_ref = "warn"
+inefficient_to_string = "deny"
+unnecessary_to_owned = "deny"
+cloned_instead_of_copied = "deny"
+needless_collect = "deny"
+needless_pass_by_value = "warn"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_allocation = "deny"
+zero_sized_map_values = "deny"
+format_push_string = "deny"
+format_collect = "deny"
+
+# Correctness, concurrency & panic-safety (`panic = "abort"`).
+unwrap_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "warn"
 await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+fallible_impl_from = "deny"
+mem_forget = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+# Readability & tight boundaries.
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+manual_let_else = "warn"
+unnested_or_patterns = "warn"
+semicolon_if_nothing_returned = "warn"
+match_same_arms = "warn"
+flat_map_option = "warn"
+map_unwrap_or = "warn"
+redundant_closure_for_method_calls = "warn"
+explicit_iter_loop = "warn"
+explicit_into_iter_loop = "warn"
+undocumented_unsafe_blocks = "deny"
 
 [profile.dev]
 debug = "line-tables-only"
@@ -63,10 +142,16 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+[profile.release.package.rk-metrics]
+opt-level = 3
+
 [profile.release.package.rk-meta-soa]
 opt-level = 3
 
 [profile.release.package.rk-store-api]
+opt-level = 3
+
+[profile.release.package.rk-mvcc-cacher]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).

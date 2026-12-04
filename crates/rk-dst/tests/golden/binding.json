@@ -1,0 +1,351 @@
+{
+  "name": "pods-binding-subresource",
+  "source": "kube-apiserver Kubernetes v1.37.3 (etcd Version: 3.7.3, --disable-admission-plugins=ServiceAccount, live recording on gboat)",
+  "description": "Pod /binding subresource: POST /binding assigns spec.nodeName and PodScheduled=True condition, re-binding an already bound pod is rejected, and binding a missing pod returns 404 NotFound. Recorded verbatim from upstream kube-apiserver.",
+  "steps": [
+    {
+      "note": "create unbound pod",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-binding",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "bind-demo",
+            "labels": {
+              "app": "sched"
+            }
+          },
+          "spec": {
+            "automountServiceAccountToken": false,
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10"
+              }
+            ]
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "Pod",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "bind-demo",
+            "namespace": "subres-binding",
+            "uid": "ecd4a5c8-3cc4-4186-9d6c-fff2c41c9a82",
+            "resourceVersion": "68",
+            "generation": 1,
+            "creationTimestamp": "2026-12-03T19:16:21Z",
+            "labels": {
+              "app": "sched"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:16:21Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  },
+                  "f:spec": {
+                    "f:automountServiceAccountToken": {},
+                    "f:containers": {
+                      "k:{\"name\":\"app\"}": {
+                        ".": {},
+                        "f:image": {},
+                        "f:imagePullPolicy": {},
+                        "f:name": {},
+                        "f:resources": {},
+                        "f:terminationMessagePath": {},
+                        "f:terminationMessagePolicy": {}
+                      }
+                    },
+                    "f:dnsPolicy": {},
+                    "f:enableServiceLinks": {},
+                    "f:restartPolicy": {},
+                    "f:schedulerName": {},
+                    "f:securityContext": {},
+                    "f:terminationGracePeriodSeconds": {}
+                  }
+                }
+              }
+            ]
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10",
+                "resources": {},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "imagePullPolicy": "IfNotPresent"
+              }
+            ],
+            "restartPolicy": "Always",
+            "terminationGracePeriodSeconds": 30,
+            "dnsPolicy": "ClusterFirst",
+            "automountServiceAccountToken": false,
+            "securityContext": {},
+            "schedulerName": "default-scheduler",
+            "tolerations": [
+              {
+                "key": "node.kubernetes.io/not-ready",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              },
+              {
+                "key": "node.kubernetes.io/unreachable",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              }
+            ],
+            "priority": 0,
+            "enableServiceLinks": true,
+            "preemptionPolicy": "PreemptLowerPriority"
+          },
+          "status": {
+            "phase": "Pending",
+            "qosClass": "BestEffort"
+          }
+        }
+      }
+    },
+    {
+      "note": "POST pods/binding assigns pod to worker-1 -> 201 Status Success",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-binding",
+        "name": "bind-demo",
+        "subresource": "binding",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Binding",
+          "metadata": {
+            "name": "bind-demo",
+            "namespace": "subres-binding"
+          },
+          "target": {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "name": "worker-1"
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Success",
+          "code": 201
+        }
+      }
+    },
+    {
+      "note": "GET bound pod shows spec.nodeName=worker-1 and PodScheduled=True",
+      "request": {
+        "verb": "get",
+        "resource": "pods",
+        "namespace": "subres-binding",
+        "name": "bind-demo"
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "Pod",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "bind-demo",
+            "namespace": "subres-binding",
+            "uid": "ecd4a5c8-3cc4-4186-9d6c-fff2c41c9a82",
+            "resourceVersion": "69",
+            "generation": 1,
+            "creationTimestamp": "2026-12-03T19:16:21Z",
+            "labels": {
+              "app": "sched"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:16:21Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  },
+                  "f:spec": {
+                    "f:automountServiceAccountToken": {},
+                    "f:containers": {
+                      "k:{\"name\":\"app\"}": {
+                        ".": {},
+                        "f:image": {},
+                        "f:imagePullPolicy": {},
+                        "f:name": {},
+                        "f:resources": {},
+                        "f:terminationMessagePath": {},
+                        "f:terminationMessagePolicy": {}
+                      }
+                    },
+                    "f:dnsPolicy": {},
+                    "f:enableServiceLinks": {},
+                    "f:restartPolicy": {},
+                    "f:schedulerName": {},
+                    "f:securityContext": {},
+                    "f:terminationGracePeriodSeconds": {}
+                  }
+                }
+              }
+            ]
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10",
+                "resources": {},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "imagePullPolicy": "IfNotPresent"
+              }
+            ],
+            "restartPolicy": "Always",
+            "terminationGracePeriodSeconds": 30,
+            "dnsPolicy": "ClusterFirst",
+            "automountServiceAccountToken": false,
+            "nodeName": "worker-1",
+            "securityContext": {},
+            "schedulerName": "default-scheduler",
+            "tolerations": [
+              {
+                "key": "node.kubernetes.io/not-ready",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              },
+              {
+                "key": "node.kubernetes.io/unreachable",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              }
+            ],
+            "priority": 0,
+            "enableServiceLinks": true,
+            "preemptionPolicy": "PreemptLowerPriority"
+          },
+          "status": {
+            "phase": "Pending",
+            "conditions": [
+              {
+                "type": "PodScheduled",
+                "status": "True",
+                "lastProbeTime": null,
+                "lastTransitionTime": "2026-12-03T19:16:21Z"
+              }
+            ],
+            "qosClass": "BestEffort"
+          }
+        }
+      }
+    },
+    {
+      "note": "re-bind already bound pod -> 409 Conflict",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-binding",
+        "name": "bind-demo",
+        "subresource": "binding",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Binding",
+          "metadata": {
+            "name": "bind-demo",
+            "namespace": "subres-binding"
+          },
+          "target": {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "name": "worker-2"
+          }
+        }
+      },
+      "response": {
+        "code": 409,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "Operation cannot be fulfilled on pods/binding \"bind-demo\": pod bind-demo is already assigned to node \"worker-1\"",
+          "reason": "Conflict",
+          "details": {
+            "name": "bind-demo",
+            "kind": "pods/binding"
+          },
+          "code": 409
+        }
+      }
+    },
+    {
+      "note": "bind missing pod -> 404 NotFound",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-binding",
+        "name": "no-such-pod",
+        "subresource": "binding",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Binding",
+          "metadata": {
+            "name": "no-such-pod",
+            "namespace": "subres-binding"
+          },
+          "target": {
+            "apiVersion": "v1",
+            "kind": "Node",
+            "name": "worker-1"
+          }
+        }
+      },
+      "response": {
+        "code": 404,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "pods \"no-such-pod\" not found",
+          "reason": "NotFound",
+          "details": {
+            "name": "no-such-pod",
+            "kind": "pods"
+          },
+          "code": 404
+        }
+      }
+    }
+  ]
+}

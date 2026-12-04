@@ -52,7 +52,9 @@ impl SimClock {
 
     /// NTP step: move wall time by `delta_ns` (may be negative). Monotonic time is untouched.
     pub fn jump_wall(&self, delta_ns: i64) {
-        self.state.wall_offset_ns.fetch_add(delta_ns, Ordering::SeqCst);
+        self.state
+            .wall_offset_ns
+            .fetch_add(delta_ns, Ordering::SeqCst);
     }
 
     /// Set wall-clock frequency error (slew/skew) in ppm.

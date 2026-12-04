@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      conformance_report:
+        description: "Optional Ginkgo JSON or JUnit XML conformance report path to verify against conformance/ledger.toml"
+        required: false
+        type: string
+        default: ""
+      conformance_scoped:
+        description: "Set to true to pass --scoped when verifying a partial-focus conformance report"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Tier 1 — PR Fast Gate (< 90s, Track 10 §3)
+  tier1-pr-gate:
+    name: Tier-1 PR Gate (< 90s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Tier-1 PR gate
+        env:
+          CI_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+          CI_CONFORMANCE_REPORT: ${{ inputs.conformance_report || vars.CI_CONFORMANCE_REPORT || '' }}
+          CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
+          CI_CHECK_FMT: "1"
+          CI_TIER1_MAX_SECS: "90"
+          CI_ENFORCE_BUDGET: "1"
+        run: ./scripts/ci-tier1.sh
+
+  # MSRV — Minimum Supported Rust Version (1.85.0)
+  msrv-1-85:
+    name: MSRV 1.85.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@1.85.0
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: msrv-1.85.0
+
+      - name: Check workspace on MSRV 1.85.0
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Test rk-metrics and xtask on MSRV 1.85.0
+        run: cargo test --locked -p rk-metrics -p xtask
+
+  # Tier 2 — Privileged Linux kernel + Go spdystream interop
+  tier2-privileged-interop:
+    name: Tier-2 Privileged & Interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: tier2-priv
+
+      - name: Install Go 1.24.x
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: crates/rk-stream/tests/interop_go/go.sum
+
+      - name: Install pinned stock CNI plugins v1.6.2
+        run: |
+          set -euo pipefail
+          CNI_VERSION="v1.6.2"
+          CNI_TARBALL="cni-plugins-linux-amd64-${CNI_VERSION}.tgz"
+          CNI_SHA256="b8e811578fb66023f90d2e238d80cec3bdfca4b44049af74c374d4fae0f9c090"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "${tmp_dir}/${CNI_TARBALL}" \
+            "https://github.com/containernetworking/plugins/releases/download/${CNI_VERSION}/${CNI_TARBALL}"
+          echo "${CNI_SHA256}  ${tmp_dir}/${CNI_TARBALL}" | sha256sum -c -
+          sudo mkdir -p /opt/cni/bin
+          sudo tar -C /opt/cni/bin -xzf "${tmp_dir}/${CNI_TARBALL}"
+          ls -la /opt/cni/bin
+
+      - name: Run Go spdystream interop tests (rk-stream)
+        run: RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream --test go_interop
+
+      - name: Pre-compile privileged test binaries as runner user
+        run: cargo test --locked --no-run -p rk-cni --test cni_e2e -p rk-mount -p rk-projected
+
+      - name: Run privileged CNI e2e tests (rk-cni)
+        run: |
+          sudo -E env \
+            "PATH=$PATH" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_CNI_REQUIRE_E2E=1 \
+            cargo test --locked -p rk-cni --test cni_e2e
+
+      - name: Run privileged mount & projected volume tests (rk-mount, rk-projected)
+        run: |
+          sudo -E env \
+            "PATH=$PATH" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_REQUIRE_PRIVILEGED=1 \
+            unshare -m --propagation private \
+            cargo test --locked -p rk-mount -p rk-projected
+
+      - name: Restore target ownership for rust-cache
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null || true

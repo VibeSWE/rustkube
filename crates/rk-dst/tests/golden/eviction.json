@@ -1,0 +1,861 @@
+{
+  "name": "pods-eviction-subresource",
+  "source": "kube-apiserver Kubernetes v1.37.3 (etcd Version: 3.7.3, --disable-admission-plugins=ServiceAccount, live recording on gboat)",
+  "description": "Pod /eviction subresource (policy/v1): successful eviction deletes an unprotected pod, missing-pod eviction returns 404 NotFound, and eviction blocked by a policy/v1 PodDisruptionBudget with disruptionsAllowed=0 returns 429 TooManyRequests. Recorded verbatim from upstream kube-apiserver.",
+  "steps": [
+    {
+      "note": "create unprotected pod",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-eviction",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "evict-free",
+            "labels": {
+              "app": "free"
+            }
+          },
+          "spec": {
+            "automountServiceAccountToken": false,
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10"
+              }
+            ]
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "Pod",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "evict-free",
+            "namespace": "subres-eviction",
+            "uid": "37e304bb-f167-4127-bbb9-d53d22f70014",
+            "resourceVersion": "68",
+            "generation": 1,
+            "creationTimestamp": "2026-12-03T19:15:10Z",
+            "labels": {
+              "app": "free"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  },
+                  "f:spec": {
+                    "f:automountServiceAccountToken": {},
+                    "f:containers": {
+                      "k:{\"name\":\"app\"}": {
+                        ".": {},
+                        "f:image": {},
+                        "f:imagePullPolicy": {},
+                        "f:name": {},
+                        "f:resources": {},
+                        "f:terminationMessagePath": {},
+                        "f:terminationMessagePolicy": {}
+                      }
+                    },
+                    "f:dnsPolicy": {},
+                    "f:enableServiceLinks": {},
+                    "f:restartPolicy": {},
+                    "f:schedulerName": {},
+                    "f:securityContext": {},
+                    "f:terminationGracePeriodSeconds": {}
+                  }
+                }
+              }
+            ]
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10",
+                "resources": {},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "imagePullPolicy": "IfNotPresent"
+              }
+            ],
+            "restartPolicy": "Always",
+            "terminationGracePeriodSeconds": 30,
+            "dnsPolicy": "ClusterFirst",
+            "automountServiceAccountToken": false,
+            "securityContext": {},
+            "schedulerName": "default-scheduler",
+            "tolerations": [
+              {
+                "key": "node.kubernetes.io/not-ready",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              },
+              {
+                "key": "node.kubernetes.io/unreachable",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              }
+            ],
+            "priority": 0,
+            "enableServiceLinks": true,
+            "preemptionPolicy": "PreemptLowerPriority"
+          },
+          "status": {
+            "phase": "Pending",
+            "qosClass": "BestEffort"
+          }
+        }
+      }
+    },
+    {
+      "note": "POST pods/eviction on unprotected pod -> 201 Status Success",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-eviction",
+        "name": "evict-free",
+        "subresource": "eviction",
+        "body": {
+          "apiVersion": "policy/v1",
+          "kind": "Eviction",
+          "metadata": {
+            "name": "evict-free",
+            "namespace": "subres-eviction"
+          },
+          "deleteOptions": {
+            "gracePeriodSeconds": 0
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Success",
+          "code": 201
+        }
+      }
+    },
+    {
+      "note": "GET evicted pod -> 404 NotFound",
+      "request": {
+        "verb": "get",
+        "resource": "pods",
+        "namespace": "subres-eviction",
+        "name": "evict-free"
+      },
+      "response": {
+        "code": 404,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "pods \"evict-free\" not found",
+          "reason": "NotFound",
+          "details": {
+            "name": "evict-free",
+            "kind": "pods"
+          },
+          "code": 404
+        }
+      }
+    },
+    {
+      "note": "POST pods/eviction on already-gone pod -> 404 NotFound",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-eviction",
+        "name": "evict-free",
+        "subresource": "eviction",
+        "body": {
+          "apiVersion": "policy/v1",
+          "kind": "Eviction",
+          "metadata": {
+            "name": "evict-free",
+            "namespace": "subres-eviction"
+          }
+        }
+      },
+      "response": {
+        "code": 404,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "pods \"evict-free\" not found",
+          "reason": "NotFound",
+          "details": {
+            "name": "evict-free",
+            "kind": "pods"
+          },
+          "code": 404
+        }
+      }
+    },
+    {
+      "note": "create PDB-protected pod",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-eviction",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "evict-guarded",
+            "labels": {
+              "app": "guarded"
+            }
+          },
+          "spec": {
+            "automountServiceAccountToken": false,
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10"
+              }
+            ]
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "Pod",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "evict-guarded",
+            "namespace": "subres-eviction",
+            "uid": "1e72d65d-9d97-444c-b76c-067d2dfb177a",
+            "resourceVersion": "72",
+            "generation": 1,
+            "creationTimestamp": "2026-12-03T19:15:10Z",
+            "labels": {
+              "app": "guarded"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  },
+                  "f:spec": {
+                    "f:automountServiceAccountToken": {},
+                    "f:containers": {
+                      "k:{\"name\":\"app\"}": {
+                        ".": {},
+                        "f:image": {},
+                        "f:imagePullPolicy": {},
+                        "f:name": {},
+                        "f:resources": {},
+                        "f:terminationMessagePath": {},
+                        "f:terminationMessagePolicy": {}
+                      }
+                    },
+                    "f:dnsPolicy": {},
+                    "f:enableServiceLinks": {},
+                    "f:restartPolicy": {},
+                    "f:schedulerName": {},
+                    "f:securityContext": {},
+                    "f:terminationGracePeriodSeconds": {}
+                  }
+                }
+              }
+            ]
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10",
+                "resources": {},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "imagePullPolicy": "IfNotPresent"
+              }
+            ],
+            "restartPolicy": "Always",
+            "terminationGracePeriodSeconds": 30,
+            "dnsPolicy": "ClusterFirst",
+            "automountServiceAccountToken": false,
+            "securityContext": {},
+            "schedulerName": "default-scheduler",
+            "tolerations": [
+              {
+                "key": "node.kubernetes.io/not-ready",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              },
+              {
+                "key": "node.kubernetes.io/unreachable",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              }
+            ],
+            "priority": 0,
+            "enableServiceLinks": true,
+            "preemptionPolicy": "PreemptLowerPriority"
+          },
+          "status": {
+            "phase": "Pending",
+            "qosClass": "BestEffort"
+          }
+        }
+      }
+    },
+    {
+      "note": "mark guarded pod Running+Ready via pods/status so PDB applies",
+      "request": {
+        "verb": "update",
+        "resource": "pods",
+        "namespace": "subres-eviction",
+        "name": "evict-guarded",
+        "subresource": "status",
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "evict-guarded",
+            "namespace": "subres-eviction",
+            "resourceVersion": "$rv:4",
+            "labels": {
+              "app": "guarded"
+            }
+          },
+          "status": {
+            "phase": "Running",
+            "podIP": "10.42.0.20",
+            "podIPs": [
+              {
+                "ip": "10.42.0.20"
+              }
+            ],
+            "qosClass": "BestEffort",
+            "conditions": [
+              {
+                "type": "Ready",
+                "status": "True",
+                "lastProbeTime": null,
+                "lastTransitionTime": "2026-01-01T00:00:00Z"
+              }
+            ]
+          }
+        }
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "Pod",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "evict-guarded",
+            "namespace": "subres-eviction",
+            "uid": "1e72d65d-9d97-444c-b76c-067d2dfb177a",
+            "resourceVersion": "73",
+            "generation": 1,
+            "creationTimestamp": "2026-12-03T19:15:10Z",
+            "labels": {
+              "app": "guarded"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  },
+                  "f:spec": {
+                    "f:automountServiceAccountToken": {},
+                    "f:containers": {
+                      "k:{\"name\":\"app\"}": {
+                        ".": {},
+                        "f:image": {},
+                        "f:imagePullPolicy": {},
+                        "f:name": {},
+                        "f:resources": {},
+                        "f:terminationMessagePath": {},
+                        "f:terminationMessagePolicy": {}
+                      }
+                    },
+                    "f:dnsPolicy": {},
+                    "f:enableServiceLinks": {},
+                    "f:restartPolicy": {},
+                    "f:schedulerName": {},
+                    "f:securityContext": {},
+                    "f:terminationGracePeriodSeconds": {}
+                  }
+                }
+              },
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:status": {
+                    "f:conditions": {
+                      ".": {},
+                      "k:{\"type\":\"Ready\"}": {
+                        ".": {},
+                        "f:lastProbeTime": {},
+                        "f:lastTransitionTime": {},
+                        "f:status": {},
+                        "f:type": {}
+                      }
+                    },
+                    "f:phase": {},
+                    "f:podIP": {},
+                    "f:podIPs": {
+                      ".": {},
+                      "k:{\"ip\":\"10.42.0.20\"}": {
+                        ".": {},
+                        "f:ip": {}
+                      }
+                    }
+                  }
+                },
+                "subresource": "status"
+              }
+            ]
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10",
+                "resources": {},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "imagePullPolicy": "IfNotPresent"
+              }
+            ],
+            "restartPolicy": "Always",
+            "terminationGracePeriodSeconds": 30,
+            "dnsPolicy": "ClusterFirst",
+            "automountServiceAccountToken": false,
+            "securityContext": {},
+            "schedulerName": "default-scheduler",
+            "tolerations": [
+              {
+                "key": "node.kubernetes.io/not-ready",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              },
+              {
+                "key": "node.kubernetes.io/unreachable",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              }
+            ],
+            "priority": 0,
+            "enableServiceLinks": true,
+            "preemptionPolicy": "PreemptLowerPriority"
+          },
+          "status": {
+            "phase": "Running",
+            "conditions": [
+              {
+                "type": "Ready",
+                "status": "True",
+                "lastProbeTime": null,
+                "lastTransitionTime": "2026-01-01T00:00:00Z"
+              }
+            ],
+            "podIP": "10.42.0.20",
+            "podIPs": [
+              {
+                "ip": "10.42.0.20"
+              }
+            ],
+            "qosClass": "BestEffort"
+          }
+        }
+      }
+    },
+    {
+      "note": "create policy/v1 PodDisruptionBudget for app=guarded",
+      "request": {
+        "verb": "create",
+        "api_group": "policy/v1",
+        "resource": "poddisruptionbudgets",
+        "namespace": "subres-eviction",
+        "body": {
+          "apiVersion": "policy/v1",
+          "kind": "PodDisruptionBudget",
+          "metadata": {
+            "name": "guarded-pdb",
+            "namespace": "subres-eviction"
+          },
+          "spec": {
+            "minAvailable": 1,
+            "selector": {
+              "matchLabels": {
+                "app": "guarded"
+              }
+            }
+          }
+        }
+      },
+      "response": {
+        "code": 201,
+        "body": {
+          "kind": "PodDisruptionBudget",
+          "apiVersion": "policy/v1",
+          "metadata": {
+            "name": "guarded-pdb",
+            "namespace": "subres-eviction",
+            "uid": "10e0618b-e818-4136-bc4f-ca8b014870b9",
+            "resourceVersion": "74",
+            "generation": 1,
+            "creationTimestamp": "2026-12-03T19:15:10Z",
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "policy/v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:spec": {
+                    "f:minAvailable": {},
+                    "f:selector": {}
+                  }
+                }
+              }
+            ]
+          },
+          "spec": {
+            "minAvailable": 1,
+            "selector": {
+              "matchLabels": {
+                "app": "guarded"
+              }
+            }
+          },
+          "status": {
+            "disruptionsAllowed": 0,
+            "currentHealthy": 0,
+            "desiredHealthy": 0,
+            "expectedPods": 0
+          }
+        }
+      }
+    },
+    {
+      "note": "update PDB status to observedGeneration=1, disruptionsAllowed=0",
+      "request": {
+        "verb": "update",
+        "api_group": "policy/v1",
+        "resource": "poddisruptionbudgets",
+        "namespace": "subres-eviction",
+        "name": "guarded-pdb",
+        "subresource": "status",
+        "body": {
+          "apiVersion": "policy/v1",
+          "kind": "PodDisruptionBudget",
+          "metadata": {
+            "name": "guarded-pdb",
+            "namespace": "subres-eviction",
+            "resourceVersion": "$rv:6"
+          },
+          "status": {
+            "observedGeneration": 1,
+            "disruptionsAllowed": 0,
+            "currentHealthy": 1,
+            "desiredHealthy": 1,
+            "expectedPods": 1
+          }
+        }
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "PodDisruptionBudget",
+          "apiVersion": "policy/v1",
+          "metadata": {
+            "name": "guarded-pdb",
+            "namespace": "subres-eviction",
+            "uid": "10e0618b-e818-4136-bc4f-ca8b014870b9",
+            "resourceVersion": "77",
+            "generation": 1,
+            "creationTimestamp": "2026-12-03T19:15:10Z",
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "policy/v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:spec": {
+                    "f:minAvailable": {},
+                    "f:selector": {}
+                  }
+                }
+              },
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "policy/v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:status": {
+                    "f:currentHealthy": {},
+                    "f:desiredHealthy": {},
+                    "f:expectedPods": {},
+                    "f:observedGeneration": {}
+                  }
+                },
+                "subresource": "status"
+              }
+            ]
+          },
+          "spec": {
+            "minAvailable": 1,
+            "selector": {
+              "matchLabels": {
+                "app": "guarded"
+              }
+            }
+          },
+          "status": {
+            "observedGeneration": 1,
+            "disruptionsAllowed": 0,
+            "currentHealthy": 1,
+            "desiredHealthy": 1,
+            "expectedPods": 1
+          }
+        }
+      }
+    },
+    {
+      "note": "POST pods/eviction blocked by PDB -> 429 TooManyRequests",
+      "request": {
+        "verb": "create",
+        "resource": "pods",
+        "namespace": "subres-eviction",
+        "name": "evict-guarded",
+        "subresource": "eviction",
+        "body": {
+          "apiVersion": "policy/v1",
+          "kind": "Eviction",
+          "metadata": {
+            "name": "evict-guarded",
+            "namespace": "subres-eviction"
+          }
+        }
+      },
+      "response": {
+        "code": 429,
+        "body": {
+          "kind": "Status",
+          "apiVersion": "v1",
+          "metadata": {},
+          "status": "Failure",
+          "message": "Cannot evict pod as it would violate the pod's disruption budget.",
+          "reason": "TooManyRequests",
+          "details": {
+            "causes": [
+              {
+                "reason": "DisruptionBudget",
+                "message": "The disruption budget guarded-pdb needs 1 healthy pods and has 1 currently"
+              }
+            ]
+          },
+          "code": 429
+        }
+      }
+    },
+    {
+      "note": "GET guarded pod confirms it was NOT deleted when PDB blocked eviction",
+      "request": {
+        "verb": "get",
+        "resource": "pods",
+        "namespace": "subres-eviction",
+        "name": "evict-guarded"
+      },
+      "response": {
+        "code": 200,
+        "body": {
+          "kind": "Pod",
+          "apiVersion": "v1",
+          "metadata": {
+            "name": "evict-guarded",
+            "namespace": "subres-eviction",
+            "uid": "1e72d65d-9d97-444c-b76c-067d2dfb177a",
+            "resourceVersion": "73",
+            "generation": 1,
+            "creationTimestamp": "2026-12-03T19:15:10Z",
+            "labels": {
+              "app": "guarded"
+            },
+            "managedFields": [
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:metadata": {
+                    "f:labels": {
+                      ".": {},
+                      "f:app": {}
+                    }
+                  },
+                  "f:spec": {
+                    "f:automountServiceAccountToken": {},
+                    "f:containers": {
+                      "k:{\"name\":\"app\"}": {
+                        ".": {},
+                        "f:image": {},
+                        "f:imagePullPolicy": {},
+                        "f:name": {},
+                        "f:resources": {},
+                        "f:terminationMessagePath": {},
+                        "f:terminationMessagePolicy": {}
+                      }
+                    },
+                    "f:dnsPolicy": {},
+                    "f:enableServiceLinks": {},
+                    "f:restartPolicy": {},
+                    "f:schedulerName": {},
+                    "f:securityContext": {},
+                    "f:terminationGracePeriodSeconds": {}
+                  }
+                }
+              },
+              {
+                "manager": "Python-urllib",
+                "operation": "Update",
+                "apiVersion": "v1",
+                "time": "2026-12-03T19:15:10Z",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {
+                  "f:status": {
+                    "f:conditions": {
+                      ".": {},
+                      "k:{\"type\":\"Ready\"}": {
+                        ".": {},
+                        "f:lastProbeTime": {},
+                        "f:lastTransitionTime": {},
+                        "f:status": {},
+                        "f:type": {}
+                      }
+                    },
+                    "f:phase": {},
+                    "f:podIP": {},
+                    "f:podIPs": {
+                      ".": {},
+                      "k:{\"ip\":\"10.42.0.20\"}": {
+                        ".": {},
+                        "f:ip": {}
+                      }
+                    }
+                  }
+                },
+                "subresource": "status"
+              }
+            ]
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "app",
+                "image": "registry.k8s.io/pause:3.10",
+                "resources": {},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "imagePullPolicy": "IfNotPresent"
+              }
+            ],
+            "restartPolicy": "Always",
+            "terminationGracePeriodSeconds": 30,
+            "dnsPolicy": "ClusterFirst",
+            "automountServiceAccountToken": false,
+            "securityContext": {},
+            "schedulerName": "default-scheduler",
+            "tolerations": [
+              {
+                "key": "node.kubernetes.io/not-ready",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              },
+              {
+                "key": "node.kubernetes.io/unreachable",
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": 300
+              }
+            ],
+            "priority": 0,
+            "enableServiceLinks": true,
+            "preemptionPolicy": "PreemptLowerPriority"
+          },
+          "status": {
+            "phase": "Running",
+            "conditions": [
+              {
+                "type": "Ready",
+                "status": "True",
+                "lastProbeTime": null,
+                "lastTransitionTime": "2026-01-01T00:00:00Z"
+              }
+            ],
+            "podIP": "10.42.0.20",
+            "podIPs": [
+              {
+                "ip": "10.42.0.20"
+              }
+            ],
+            "qosClass": "BestEffort"
+          }
+        }
+      }
+    }
+  ]
+}

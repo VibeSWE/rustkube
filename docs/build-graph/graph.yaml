@@ -44,7 +44,7 @@
   title: Re-runnable K3s/RustKube measurement harness
   phase: 0
   track: '10'
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: One script set capturing PSS/RSS per process, per-pod shim RAM, API and etcd p50/p95, alloc churn, PLEG RPC rate and idle CPU into
@@ -59,6 +59,10 @@
   - fable
   - neon
   notes: Built once here so the Phase 3 comparison is apples-to-apples instead of re-deriving the overview.md numbers.
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit df159d7 (tools/baseline-harness + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: python3 -m unittest -v tools/baseline-harness/test_measure.py 27/27 pass (incl. HA merge coverage, legacy provenance, complete cgroup v2 & eBPF memlock accounting, local-node shim denominator, URL query credential redaction, continuous perf coverage, CoreDNS/aux_system isolation)'
 - id: k3s-baseline-captured
   kind: milestone
   title: K3s baseline captured and backup in place
@@ -127,7 +131,7 @@
   title: 4-tier workspace skeleton, dep-lint, CI tiers, empty ledger
   phase: 0
   track: '10'
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: '`cargo xtask dep-lint`, Tier-1 PR gate wiring and an empty conformance/ledger.toml.'
@@ -141,12 +145,17 @@
   - fable
   - neon
   - astra
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit c1b32ff (merged 13e03e2 + review hardening)
+  - 'gboat rustkube-dev-v2: CI_ENFORCE_BUDGET=1 ./scripts/ci-tier1.sh PASS (<90s budget, clippy -D warnings clean, all 69 workspace tests pass)'
+  - Verified by Astra 6.2 review + 2x DeepSeek 1017 bug/compat audits
 - id: tool-kubectl-skew-harness
   kind: tooling
   title: Pinned client-tool test harness (kubectl 1.36/1.37/1.38, helm, client libs)
   phase: 0
   track: test
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after:
   - ops-k3s-etcd-backup
@@ -163,6 +172,7 @@
   - astra
   notes: Writing the suites against K3s first proves the tests are valid before RustKube can run any of them, and makes each later gate a pure
     diff.
+  owner: opus-5.5 (wave-1)
 - id: spike-nvme-wal
   kind: spike
   title: NOCOW + O_DIRECT/O_DSYNC WAL latency on btrfs-on-LUKS NVMe
@@ -212,7 +222,7 @@
   title: Codegen and k8s protobuf wire spike
   phase: 0
   track: '03'
-  status: todo
+  status: in-progress
   depends_on: []
   soft_after:
   - ops-k3s-corpus-and-census
@@ -229,6 +239,7 @@
   - neon
   - astra
   notes: On the critical path; start first.
+  owner: opus-5.5 (wave-1)
 - id: spike-runtime-3proc
   kind: spike
   title: anchor + rt + libcontainer crash-survival spike
@@ -383,7 +394,7 @@
   title: Re-runnable golden-transcript recorder against pinned kube-apiserver
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-dst
   soft_after:
@@ -402,12 +413,16 @@
   notes: 'Two fixtures were recorded by hand on 2026-12-03 (commit b4268f4) and caught a real quirk: a failed DELETE precondition returns the
     singular Kind in Status.details.kind. That recorder script was not saved, so this node rebuilds it; the recording setup is described in dst-and-property-testing.md
     §7.2.'
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 0039f6c (scripts/record-golden.{py,sh}, 7 v1.37.3 fixtures, rk-dst oracle + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: cargo test --locked -p rk-dst 52/52 pass (22 unit + 25 compat_golden_oracle incl. all 7 v1.37.3 fixtures, PDB eviction budget consumption, Binding name check, caller timestamp preservation + 5 DST suites), py_compile + bash -n OK, clippy --locked -D warnings clean, dep-lint OK'
 - id: rk-metrics
   kind: crate
   title: Zero-dep atomic counters and histograms
   phase: 1
   track: '10'
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: Tier-0 metrics crate emitting upstream canonical metric names.
@@ -420,6 +435,11 @@
   proposed_by:
   - fable
   - neon
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 70d2307 (rk-metrics + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat: cargo tree -p rk-metrics (0 deps), 20/20 tests debug+release+MSRV 1.85.0 incl. CountingAlloc 0-alloc gate, prometheus_client.openmetrics.parser
+    27/27 strict pass, CI_ENFORCE_BUDGET=1 ./scripts/ci-tier1.sh PASS'
 - id: xtask-apigen
   kind: tooling
   title: Offline API type and FieldDesc codegen
@@ -684,7 +704,7 @@
   title: fd-only mounts, subPath, and atomic projected volumes
   phase: 1
   track: 09
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: rk-mount + rk-projected covering emptyDir, hostPath, ConfigMap, Secret, downwardAPI and bound SA token volumes with atomic `..data`
@@ -699,12 +719,18 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 0455cab (rk-mount + rk-projected + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat privileged unshare: RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private cargo test --locked --workspace 100% green across all
+    8 crates (70+ mount/projected tests incl. RESOLVE_BENEATH & ELOOP procfs magic-link fail-closed, MS_NOSYMFOLLOW/ro/noexec inheritance, atomic
+    ..data token rotation, fsGroup & 0o600 SA token mode), clippy -D warnings clean, dep-lint 8/8 crates OK'
 - id: rk-cni
   kind: crate
   title: CNI 1.0/1.1 plugin runner with netns management and journal
   phase: 1
   track: 08
-  status: todo
+  status: done
   depends_on: []
   soft_after:
   - spike-tailscale-hybrid-proxy
@@ -719,6 +745,11 @@
   - fable
   - neon
   - astra
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 9db5e86 (rk-cni + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat rustkube-dev-v2: cargo test --locked -p rk-cni 41/41 pass (23 unit + 18 real /opt/cni/bin CNI 1.0/1.1 E2E incl. crash IPAM zero-leak,
+    GC reclaim, tailscale0 RTAX_MTU=1280, flannel host-gw reject), clippy -D warnings clean, dep-lint 6/6 crates OK'
 - id: rk-kubelet-core
   kind: crate
   title: Kubelet core (register, lease, pod workers, probes, status)
@@ -779,7 +810,7 @@
   title: SPDY/3.1 and WebSocket v5 channel streaming
   phase: 1
   track: '02'
-  status: todo
+  status: done
   depends_on: []
   soft_after: []
   deliverable: Client and server halves of SPDY/3.1 and v5.channel.k8s.io WebSocket multiplexing including resize, status and half-close.
@@ -793,6 +824,10 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 5c22ea4 (rk-stream + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat rustkube-dev-v2 (Go 1.24.3): RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream 70/70 pass (43 unit + 15 hardening + 10 loopback + 2 bidirectional Go spdystream interop tests), clippy --locked -D warnings clean, fmt clean, dep-lint 9/9 crates OK'
 - id: rk-kubelet-streaming
   kind: crate
   title: Kubelet HTTPS API (logs, exec, attach, port-forward, stats)
@@ -956,7 +991,7 @@
   title: Unified MVCC store and watch cache (ADR-013)
   phase: 1
   track: '02'
-  status: todo
+  status: done
   depends_on:
   - rk-store-api
   - rk-meta-soa
@@ -975,6 +1010,10 @@
   - neon
   - astra
   notes: rk-mvcc and rk-cacher merged per ADR-013. Needs no WAL to be useful, which is what takes durable storage off the first-pod path.
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 878e92a (rk-mvcc-cacher + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: DST_ITERS=64 cargo test --locked -p rk-mvcc-cacher 44/44 pass (35 unit + 5 compat_golden_swapped + 2 concurrency_stress + dst_mvcc_cas_swapped + dst_watch_conformance_swapped), unpaginated head lists bypass PinTable mutex, cargo +1.85 check OK, clippy --locked -D warnings clean, fmt clean, dep-lint OK'
 - id: rk-wal
   kind: crate
   title: Group-commit NOCOW WAL
@@ -1024,7 +1063,7 @@
   title: Thin etcd v3 gRPC shim over KvStore (test oracle and migration tool)
   phase: 1
   track: '01'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-store-api
   - rk-mvcc-cacher
@@ -1044,6 +1083,7 @@
   notes: Already planned in 01-storage-and-consensus.md §2 as a differential conformance oracle and backup/migration tool; this gives it a place
     in the order. etcd Lease, Maintenance and Cluster RPCs (absent from rk-store-api) and any etcd flags the robustness harness expects are synthesised
     inside the shim.
+  owner: neon-4 (wave-2)
 - id: test-k8s-storage-correctness
   kind: test-gate
   title: Upstream k8s storage correctness suite (Porcupine) against RustKube storage
@@ -2410,7 +2450,7 @@
   title: Conformance ledger ratchet and sonobuoy/e2e.test runner
   phase: 2
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - workspace-ci-guardrails
   soft_after: []
@@ -2425,6 +2465,10 @@
   - fable
   - neon
   - astra
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit e273b51 (xtask conformance-ratchet + 462/462 v1.37.3 [Conformance] ledger + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: cargo test --locked -p xtask 46/46 pass on rustc 1.100.1 & MSRV 1.85.0 (incl. 20-way locked concurrent promotions, Sonobuoy flag/help hardening, E2E_PARALLEL=y, strict JUnit truncation & multi-report merge, dry-run rejection, RAII archive cleanup), CI_ENFORCE_BUDGET=1 ./scripts/ci-tier1.sh PASS in 33s (budget <90s), clippy --locked -D warnings & fmt clean'
 - id: test-sonobuoy-quick
   kind: test-gate
   title: sonobuoy quick mode passes

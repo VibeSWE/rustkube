@@ -42,6 +42,7 @@ pub struct DstConfig {
 
 impl DstConfig {
     /// Read `DST_SEED`, `DST_ITERS`, `DST_REQUIRE_COVERAGE`.
+    #[allow(clippy::panic)]
     pub fn from_env() -> Self {
         fn var<T: std::str::FromStr>(name: &str) -> Option<T> {
             let raw = std::env::var(name).ok()?;
@@ -57,7 +58,11 @@ impl DstConfig {
             Some("0" | "false") => false,
             _ => iters >= DST_MIN_COVERAGE_ITERS,
         };
-        DstConfig { first_seed, iters, require_coverage }
+        DstConfig {
+            first_seed,
+            iters,
+            require_coverage,
+        }
     }
 }
 
@@ -77,7 +82,12 @@ pub struct DstCtx {
 impl DstCtx {
     /// New context for `seed`.
     pub fn new(scenario: &'static str, seed: u64) -> Self {
-        DstCtx { scenario, seed, rng: DstRng::new(seed), trace: Trace::new() }
+        DstCtx {
+            scenario,
+            seed,
+            rng: DstRng::new(seed),
+            trace: Trace::new(),
+        }
     }
 
     /// A scheduler with an independent seeded stream, recording into this trace.
@@ -108,7 +118,11 @@ impl SweepReport {
     /// Render the `DST_COVERAGE` summary + property table.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        let _ = write!(out, "DST_COVERAGE scenario={} first_seed={} iters={}", self.scenario, self.config.first_seed, self.config.iters);
+        let _ = write!(
+            out,
+            "DST_COVERAGE scenario={} first_seed={} iters={}",
+            self.scenario, self.config.first_seed, self.config.iters
+        );
         for (k, v) in &self.counters {
             let _ = write!(out, " {k}={v}");
         }
@@ -129,7 +143,11 @@ pub struct Sweep {
 impl Sweep {
     /// Sweep configured from the environment.
     pub fn new(scenario: &'static str) -> Self {
-        Sweep { scenario, config: DstConfig::from_env(), declared: Vec::new() }
+        Sweep {
+            scenario,
+            config: DstConfig::from_env(),
+            declared: Vec::new(),
+        }
     }
 
     /// Override the configuration (tests of the runner itself).
@@ -141,28 +159,35 @@ impl Sweep {
     /// Pre-declare `sometimes` properties so a property that is never even
     /// evaluated is still reported as uncovered.
     pub fn expect_sometimes(mut self, names: &[&'static str]) -> Self {
-        self.declared.extend(names.iter().map(|n| (AssertKind::Sometimes, *n)));
+        self.declared
+            .extend(names.iter().map(|n| (AssertKind::Sometimes, *n)));
         self
     }
 
     /// Pre-declare `reachable` points.
     pub fn expect_reachable(mut self, names: &[&'static str]) -> Self {
-        self.declared.extend(names.iter().map(|n| (AssertKind::Reachable, *n)));
+        self.declared
+            .extend(names.iter().map(|n| (AssertKind::Reachable, *n)));
         self
     }
 
     /// Pre-declare `always` properties that must be evaluated at least once.
     pub fn expect_always(mut self, names: &[&'static str]) -> Self {
-        self.declared.extend(names.iter().map(|n| (AssertKind::Always, *n)));
+        self.declared
+            .extend(names.iter().map(|n| (AssertKind::Always, *n)));
         self
     }
 
     fn replay_cmd(&self, seed: u64) -> String {
-        format!("DST_SEED={seed} DST_ITERS=1 cargo test -p rk-dst {} -- --nocapture", self.scenario)
+        format!(
+            "DST_SEED={seed} DST_ITERS=1 cargo test -p rk-dst {} -- --nocapture",
+            self.scenario
+        )
     }
 
     /// Run the sweep; panics with a full failure dump on the first failing seed or
     /// on a coverage-gate violation.
+    #[allow(clippy::panic, clippy::print_stdout, clippy::print_stderr)]
     pub fn run<F>(self, mut scenario: F) -> SweepReport
     where
         F: FnMut(&mut DstCtx) -> Result<(), String>,
@@ -192,23 +217,39 @@ impl Sweep {
             };
             if let Some(error) = error {
                 let mut dump = String::new();
-                let _ = writeln!(dump, "\n==================== DST FAILURE ====================");
+                let _ = writeln!(
+                    dump,
+                    "\n==================== DST FAILURE ===================="
+                );
                 let _ = writeln!(dump, "scenario : {}", self.scenario);
-                let _ = writeln!(dump, "seed     : {seed} (sweep first_seed={} iters={}, failing iteration {i})", cfg.first_seed, cfg.iters);
+                let _ = writeln!(
+                    dump,
+                    "seed     : {seed} (sweep first_seed={} iters={}, failing iteration {i})",
+                    cfg.first_seed, cfg.iters
+                );
                 let _ = writeln!(dump, "error    : {error}");
                 let _ = writeln!(dump, "replay   : {}", self.replay_cmd(seed));
                 let _ = writeln!(dump, "counters : {:?}", ctx.trace.counts());
                 dump.push_str(&ctx.trace.render_tail());
                 dump.push_str("=====================================================");
                 eprintln!("{dump}");
-                panic!("DST scenario {} failed at seed {seed}: {error}\nreplay: {}", self.scenario, self.replay_cmd(seed));
+                panic!(
+                    "DST scenario {} failed at seed {seed}: {error}\nreplay: {}",
+                    self.scenario,
+                    self.replay_cmd(seed)
+                );
             }
             sweep_reg.merge_seed(&seed_reg);
             for (k, v) in ctx.trace.counts() {
                 *counters.entry(k).or_default() += v;
             }
         }
-        let report = SweepReport { scenario: self.scenario, config: cfg.clone(), registry: sweep_reg, counters };
+        let report = SweepReport {
+            scenario: self.scenario,
+            config: cfg.clone(),
+            registry: sweep_reg,
+            counters,
+        };
         println!("{}", report.render());
         let coverage = report.registry.coverage_violations();
         if !coverage.is_empty() {
@@ -246,7 +287,11 @@ mod tests {
     use super::*;
 
     fn cfg(iters: usize, require: bool) -> DstConfig {
-        DstConfig { first_seed: 100, iters, require_coverage: require }
+        DstConfig {
+            first_seed: 100,
+            iters,
+            require_coverage: require,
+        }
     }
 
     #[test]
@@ -258,14 +303,24 @@ mod tests {
             Ok(())
         });
         assert_eq!(report.counters["ops"], 16);
-        assert_eq!(report.registry.get("seed in range").unwrap().evaluations, 16);
-        assert!(report.render().starts_with("DST_COVERAGE scenario=unit_ok first_seed=100 iters=16 ops=16"));
+        assert_eq!(
+            report.registry.get("seed in range").unwrap().evaluations,
+            16
+        );
+        assert!(
+            report
+                .render()
+                .starts_with("DST_COVERAGE scenario=unit_ok first_seed=100 iters=16 ops=16")
+        );
     }
 
     #[test]
     fn vacuous_sweep_fails_the_gate() {
         let r = catch_unwind(|| {
-            Sweep::new("unit_vacuous").config(cfg(8, true)).expect_sometimes(&["never declared+never hit"]).run(|_| Ok(()))
+            Sweep::new("unit_vacuous")
+                .config(cfg(8, true))
+                .expect_sometimes(&["never declared+never hit"])
+                .run(|_| Ok(()))
         });
         let msg = r.unwrap_err().downcast::<String>().unwrap();
         assert!(msg.contains("coverage gate failed"), "{msg}");
@@ -274,9 +329,18 @@ mod tests {
     #[test]
     fn failing_seed_reports_replay() {
         let r = catch_unwind(|| {
-            Sweep::new("unit_fail").config(cfg(8, false)).run(|ctx| if ctx.seed == 103 { Err("boom".into()) } else { Ok(()) })
+            Sweep::new("unit_fail").config(cfg(8, false)).run(|ctx| {
+                if ctx.seed == 103 {
+                    Err("boom".into())
+                } else {
+                    Ok(())
+                }
+            })
         });
         let msg = r.unwrap_err().downcast::<String>().unwrap();
-        assert!(msg.contains("seed 103") && msg.contains("DST_SEED=103 DST_ITERS=1"), "{msg}");
+        assert!(
+            msg.contains("seed 103") && msg.contains("DST_SEED=103 DST_ITERS=1"),
+            "{msg}"
+        );
     }
 }
