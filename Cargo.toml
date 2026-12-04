@@ -40,6 +40,7 @@ members = [
     "crates/rk-etcd-shim",
     "crates/rk-raft-spike",
     "crates/rk-wal-spike",
+    "crates/rustkube-oci",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim) and `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`) out of
@@ -59,6 +60,7 @@ default-members = [
     "crates/rk-proxy-spike",
     "crates/rk-runtime-spike",
     "crates/rk-wal-spike",
+    "crates/rustkube-oci",
 ]
 
 [workspace.package]
