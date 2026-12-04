@@ -2052,3 +2052,94 @@ fn embedded_resources_get_type_and_object_meta() {
     assert!(d3["open"]["properties"]["kind"].is_object());
     assert_eq!(get(&api, "/openapi/v2", MIME_V2_PB, "").code, 200);
 }
+
+/// R3 P2-5: commas inside a quoted `Accept` parameter value separate
+/// nothing — `text/html;note="a, application/json, b"` is only `text/html`.
+#[test]
+fn quoted_accept_parameters_split_nothing() {
+    let api = api();
+    let quoted = r#"text/html;note="a, application/json, b""#;
+    for target in [
+        "/openapi/v3",
+        "/openapi/v2",
+        "/openapi/v3/apis/apps/v1",
+        "/apis",
+    ] {
+        assert_eq!(get(&api, target, quoted, "").code, 406, "{target}");
+        assert_eq!(
+            get(&api, target, &format!("{quoted}, application/json"), "").code,
+            200,
+            "{target}"
+        );
+    }
+}
+
+/// R3 P2-7: `HEAD` on a watch is headers-only — never a DATA frame (HTTP/2)
+/// or a streamed body (HTTP/1.1) — while `GET` still streams events.
+#[test]
+fn http_head_watch_streams_nothing() {
+    let api = api();
+    let body = serde_json::to_vec(&json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "a" }, "data": { "k": "v" }
+    }))
+    .unwrap();
+    let req = RestRequest {
+        method: Method::Post,
+        target: "/api/v1/namespaces/ns/configmaps",
+        accept: "application/json",
+        content_type: "application/json",
+        body: &body,
+        identity: &admin(),
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    };
+    match block_on(api.handle(&req)) {
+        RestReply::Response(r) => assert_eq!(r.code, 201),
+        _ => panic!("unexpected stream reply"),
+    }
+    rt().block_on(async {
+        let srv = ApiServer::new(Arc::new(api))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        let accept = [("accept", "application/json")];
+        // Control: `GET` streams the initial ADDED event until the timeout.
+        let (c, _, b) = timeout(
+            Duration::from_secs(10),
+            send_raw(
+                addr,
+                true,
+                "GET",
+                "/api/v1/configmaps?watch=true&timeoutSeconds=1",
+                &accept,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c, 200);
+        assert!(!b.is_empty());
+        for h2 in [true, false] {
+            for path in [
+                "/api/v1/watch/pods",
+                "/api/v1/pods?watch=true",
+                "/api/v1/watch/configmaps",
+                "/api/v1/configmaps?watch=true",
+                "/api/v1/namespaces/ns/configmaps?watch=1",
+            ] {
+                let (c, h, b) = timeout(
+                    Duration::from_secs(5),
+                    send_raw(addr, h2, "HEAD", path, &accept),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{path} h2={h2}: HEAD watch kept streaming"));
+                assert_eq!(c, 200, "{path} h2={h2}");
+                assert!(b.is_empty(), "{path} h2={h2}: {} bytes", b.len());
+                assert_eq!(h["content-type"], "application/json", "{path} h2={h2}");
+            }
+        }
+        srv.shutdown().await;
+    });
+}

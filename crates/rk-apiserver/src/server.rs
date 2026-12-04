@@ -591,6 +591,9 @@ where
             error_response(&accept, &ApiError::internal("unexpected raw list")),
             head,
         ),
+        // `HEAD` never streams: the watch is dropped (cancelling it) and
+        // only its headers are sent, so no DATA frame is ever emitted.
+        RestReply::Watch(w) if head => watch_headers(w.content_type, ResBody::Empty),
         RestReply::Watch(w) => stream_watch(w, &shared),
     }
 }
@@ -599,7 +602,13 @@ fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<Re
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
     tokio::spawn(pump(w, tx, shared.bookmark_interval, shared.stop.clone()));
-    let mut resp = Response::new(ResBody::Stream(rx));
+    watch_headers(ct, ResBody::Stream(rx))
+}
+
+/// A `200` watch response carrying `body` (the event stream, or nothing
+/// for `HEAD`).
+fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
+    let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
     resp.headers_mut().insert(

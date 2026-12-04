@@ -284,12 +284,53 @@ impl AcceptClause<'_> {
     }
 }
 
+/// Splits `s` on `sep` bytes **outside** RFC 9110 §5.6.4 quoted strings
+/// (`"…"`, with `\"` / `\\` quoted-pairs), so a parameter value such as
+/// `note="a, b;c"` never splits a list member or a parameter.
+fn split_unquoted(s: &str, sep: u8) -> impl Iterator<Item = &str> {
+    let mut rest = Some(s);
+    core::iter::from_fn(move || {
+        let cur = rest?;
+        let (mut quoted, mut escaped) = (false, false);
+        let end = cur.bytes().position(|b| {
+            if escaped {
+                escaped = false;
+            } else if quoted && b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                quoted = !quoted;
+            } else if !quoted && b == sep {
+                return true;
+            }
+            false
+        });
+        match end {
+            Some(i) => {
+                rest = cur.get(i + 1..);
+                cur.get(..i)
+            }
+            None => {
+                rest = None;
+                Some(cur)
+            }
+        }
+    })
+}
+
+/// A parameter value without its surrounding quotes (`"x"` → `x`).
+fn unquote(v: &str) -> &str {
+    v.strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(v)
+}
+
 /// The non-empty comma-separated members of an `Accept` value: RFC 9110
-/// §5.6.1.2 empty list elements (`text/html,`, `, ,`) do not count. A value
-/// with no member at all (absent, empty or only commas) is `*/*`.
+/// §5.6.1.2 empty list elements (`text/html,`, `, ,`) do not count, and a
+/// comma inside a quoted parameter value (`;note="a, b"`) separates
+/// nothing. A value with no member at all (absent, empty or only commas)
+/// is `*/*`.
 pub fn accept_members(header: &str) -> impl Iterator<Item = &str> {
-    let mut members = header
-        .split(',')
+    let mut members = split_unquoted(header, b',')
         .filter(|m| !m.trim().is_empty())
         .peekable();
     let none = members.peek().is_none();
@@ -303,7 +344,7 @@ pub fn accept_members(header: &str) -> impl Iterator<Item = &str> {
 pub fn accept_clauses(header: &str) -> Vec<AcceptClause<'_>> {
     let mut out: Vec<AcceptClause<'_>> = Vec::new();
     for raw in accept_members(header) {
-        let mut parts = raw.split(';');
+        let mut parts = split_unquoted(raw, b';');
         let range = parts.next().unwrap_or("").trim();
         let (ty, subtype) = match range.split_once('/') {
             Some((t, s)) => (t.trim(), s.trim()),
@@ -323,7 +364,7 @@ pub fn accept_clauses(header: &str) -> Vec<AcceptClause<'_>> {
             let Some((k, v)) = p.split_once('=') else {
                 continue;
             };
-            let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+            let (k, v) = (k.trim(), unquote(v.trim()));
             if k.eq_ignore_ascii_case("q") {
                 c.q = v.parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0);
             } else {
@@ -480,6 +521,34 @@ mod tests {
         assert_eq!(c[2].ty, "*");
         let c = accept_clauses("");
         assert!(c[0].matches("application", "json"));
+    }
+
+    /// Commas / semicolons inside RFC 9110 quoted strings (with `\"` and
+    /// `\\` quoted-pairs) split nothing.
+    #[test]
+    fn accept_quoted_strings_split_nothing() {
+        let c = accept_clauses(r#"text/html;note="a, application/json, b""#);
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].ty, c[0].subtype), ("text", "html"));
+        assert_eq!(c[0].param("note"), "a, application/json, b");
+        let c = accept_clauses(r#"text/html;n="x\";q=0.1, application/json";q=0.5, image/png"#);
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].ty, c[0].subtype), ("image", "png"));
+        assert_eq!(c[1].param("n"), r#"x\";q=0.1, application/json"#);
+        assert!((c[1].q - 0.5).abs() < f32::EPSILON);
+        let c = accept_clauses(r#"text/html;n="a\\", application/json"#);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[1].subtype, "json");
+        let json = Offer {
+            ty: "application",
+            subtype: "json",
+            params: &[],
+            alias: false,
+        };
+        assert_eq!(
+            negotiate(r#"text/html;note="a, application/json, b""#, &[json]),
+            None
+        );
     }
 
     #[test]

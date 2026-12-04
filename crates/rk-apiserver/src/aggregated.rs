@@ -120,8 +120,10 @@ fn clause_target(c: &httpcache::AcceptClause<'_>) -> Option<bool> {
 /// for it (upstream `acceptMediaTypeOptions` with the discovery endpoint
 /// restrictions): its range covers the candidate, it addresses the
 /// candidate's kind of document, and its parameters are acceptable — a
-/// `stream` other than `watch` (`;stream=invalid`) rejects the clause for
-/// both kinds, unknown parameters are ignored like upstream. A legacy
+/// `stream` other than `watch` (`;stream=invalid`) or any non-empty `sv`
+/// (`AllowsServerVersion` is always `false`) rejects the clause for both
+/// kinds; `export` / `pretty` / `profile` and unrecognized parameters are
+/// ignored like upstream. A legacy
 /// clause is checked by the legacy negotiator against the concrete
 /// candidate type, so `pretty=1` / `stream=watch` survive.
 fn usable(c: &httpcache::AcceptClause<'_>, cand: Candidate) -> Option<RootChoice> {
@@ -131,6 +133,12 @@ fn usable(c: &httpcache::AcceptClause<'_>, cand: Candidate) -> Option<RootChoice
     }
     let stream = c.param("stream");
     if !stream.is_empty() && stream != "watch" {
+        return None;
+    }
+    // `AllowsServerVersion` is `false` for every discovery endpoint
+    // (aggregated and default restrictions alike): any non-empty `sv`
+    // rejects the clause.
+    if !c.param("sv").is_empty() {
         return None;
     }
     if aggregated {
@@ -653,6 +661,30 @@ mod tests {
         );
         assert_eq!(
             negotiate_root(&format!("{AGGREGATED_JSON};pretty=1")).unwrap(),
+            RootChoice::AggregatedJson
+        );
+        // A non-empty `sv` is never allowed (`AllowsServerVersion`), on
+        // either kind of clause; an empty one is.
+        assert_eq!(
+            negotiate_root(&format!("{AGGREGATED_JSON};sv=v9, application/json;q=0.8")).unwrap(),
+            RootChoice::Legacy(Negotiated::default())
+        );
+        assert_eq!(
+            negotiate_root(&format!("{AGGREGATED_JSON};sv=v9"))
+                .unwrap_err()
+                .code(),
+            406
+        );
+        assert_eq!(
+            negotiate_root(&format!("{AGGREGATED_JSON};sv=")).unwrap(),
+            RootChoice::AggregatedJson
+        );
+        assert_eq!(
+            legacy_format("application/json;sv=v1, application/vnd.kubernetes.protobuf;q=0.5"),
+            WireFormat::Protobuf
+        );
+        assert_eq!(
+            negotiate_root(&format!("{AGGREGATED_JSON};profile=nopeer;foo=bar")).unwrap(),
             RootChoice::AggregatedJson
         );
     }
