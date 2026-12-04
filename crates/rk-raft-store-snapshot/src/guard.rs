@@ -89,7 +89,7 @@ fn header(raw: &[u8]) -> Option<CheckpointMeta> {
     })
 }
 
-fn sha256(raw: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(raw: &[u8]) -> [u8; 32] {
     let d = ring::digest::digest(&ring::digest::SHA256, raw);
     let mut out = [0u8; 32];
     for (o, b) in out.iter_mut().zip(d.as_ref()) {

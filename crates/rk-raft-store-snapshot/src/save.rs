@@ -477,6 +477,9 @@ fn restored_manifest(src: &SourceDir) -> Result<Option<ClusterManifest>> {
 /// (bounded by `max_checkpoint_bytes`). Never writes into the data dir, so it is safe
 /// next to a running store; it captures the state **at that checkpoint** (trigger one
 /// first, e.g. `RaftStore::checkpoint`, to bound how much of the WAL tail is left out).
+/// In a restored data dir the selected checkpoint must continue the manifest that names
+/// the archive identity (`continues_manifest`, incl. `bootstrap_checkpoint_sha256` at the
+/// restore index); otherwise it fails closed with [`ErrorKind::Corrupt`] before writing.
 pub fn save_checkpoint_only(
     data_dir: &Path,
     path: &Path,
@@ -490,7 +493,9 @@ pub fn save_checkpoint_only(
     let ckpt_dir = data_dir.join(CHECKPOINT_SUBDIR);
     let ckpt_fd = src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?;
     out.refuse_inside(&src)?;
-    let identity = identity_for(restored_manifest(&src)?.as_ref(), opts);
+    // One manifest read: it names the archive identity *and* binds the exported checkpoint.
+    let manifest = restored_manifest(&src)?;
+    let identity = identity_for(manifest.as_ref(), opts);
     crate::fsx::fault::hit("save:after-identity", data_dir)?;
     let mut indexes: Vec<(u64, String)> = list_names(ckpt_fd.as_fd(), &ckpt_dir)?
         .into_iter()
@@ -515,6 +520,14 @@ pub fn save_checkpoint_only(
         };
         if c.meta.applied_index != index {
             continue;
+        }
+        // Astra 6.2 R6 P1: a restored dir's checkpoint must continue its manifest (the
+        // exact `bootstrap_checkpoint_sha256` at the restore index) — fail closed before
+        // any archive byte, never a foreign checkpoint under this cluster's identity.
+        if let Some(m) = manifest.as_ref() {
+            let sha = (index == m.restore_index).then(|| crate::guard::sha256(&raw));
+            crate::restore::continues_manifest(index, &c.meta, sha.as_ref(), m)
+                .map_err(|why| crate::restore::not_restored(&ckpt_dir.join(&name), &why))?;
         }
         drop(raw);
         let meta = CaptureMeta {

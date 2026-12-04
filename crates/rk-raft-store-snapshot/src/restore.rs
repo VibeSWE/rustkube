@@ -1044,7 +1044,7 @@ pub(crate) fn continues_manifest(
 
 #[cold]
 #[inline(never)]
-fn not_restored(path: &Path, why: &str) -> crate::Error {
+pub(crate) fn not_restored(path: &Path, why: &str) -> crate::Error {
     err(
         ErrorKind::Corrupt,
         format!(
@@ -2340,6 +2340,49 @@ mod tests {
         assert!(continues_manifest(0, &later(floor), None, &m).is_err());
         assert!(continues_manifest(RESTORE_INDEX, &manifest_meta(&m), Some(&[0; 32]), &m).is_err());
         assert!(continues_manifest(RESTORE_INDEX, &manifest_meta(&m), None, &m).is_err());
+    }
+
+    /// Astra 6.2 R6 P1: a valid **empty** checkpoint with the manifest's exact restore
+    /// header is swapped in at the restore index of a nonempty restored dir. It passes the
+    /// decoder and the file-name check, but the read-only checkpoint save binds it to the
+    /// manifest it read for the identity (`bootstrap_checkpoint_sha256`): refused, and no
+    /// archive (nor temp file) is written — never an empty archive under this cluster.
+    #[test]
+    fn a_checkpoint_only_save_refuses_a_swapped_empty_bootstrap_checkpoint() {
+        use rk_raft_store::checkpoint::encode_checkpoint;
+
+        use crate::save::{SaveOptions, save_checkpoint_only};
+        let dir = scratch("ckpt-only-swap");
+        let s = snap(&dir);
+        let one = parse_initial_cluster("a=http://a:1").unwrap();
+        let (d, out_dir) = (dir.join("d"), dir.join("out"));
+        fs::create_dir(&out_dir).unwrap();
+        restore(&s, &one, &[target("a", &d)], &RestoreOptions::default()).unwrap();
+        let m = ClusterManifest::load(&d).unwrap();
+        // Control: the genuine restore checkpoint exports its three keys.
+        let good = out_dir.join("good.rksnap");
+        save_checkpoint_only(&d, &good, 1 << 20, &SaveOptions::default()).unwrap();
+        assert_eq!(load_verified(&good).unwrap().entries.len(), 3);
+        fs::remove_file(&good).unwrap();
+        // Swap in a valid empty checkpoint with the identical restore header.
+        let mut raw = Vec::new();
+        encode_checkpoint(
+            &manifest_meta(&m),
+            &mut core::iter::empty::<&KvEntry>(),
+            &mut raw,
+        )
+        .unwrap();
+        rk_raft_store::checkpoint::decode_checkpoint(&raw).unwrap();
+        fs::write(ckpt_path_in(&d), &raw).unwrap();
+        let out = out_dir.join("out.rksnap");
+        let e = save_checkpoint_only(&d, &out, 1 << 20, &SaveOptions::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        assert!(e.detail().contains("bootstrap_checkpoint_sha256"), "{e}");
+        assert!(
+            names(&out_dir).is_empty(),
+            "no archive or temp file written"
+        );
+        drop(fs::remove_dir_all(&dir));
     }
 
     /// Astra 6.2 R4 P1-2: voter A is opened through a symlink alias that is re-pointed
