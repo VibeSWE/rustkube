@@ -1,0 +1,705 @@
+//! Authenticated kubelet `:10250` HTTPS server (TLS 1.2/1.3 via `rustls` + `ring`,
+//! HTTP/1.1 with upgrades via `hyper`).
+//!
+//! There is no unauthenticated `:10255` read-only listener: every connection runs over
+//! TLS and every HTTP request passes [`KubeletAuthenticator`] (`401` on failure or
+//! anonymous identity) and [`KubeletAuthorizer`] (`403` on denial) before dispatching
+//! to `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics/resource`, or
+//! `/healthz`.
+
+use core::convert::Infallible;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use http::header::AUTHORIZATION;
+use http::{Request, Response, StatusCode};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rk_metrics::PROMETHEUS_CONTENT_TYPE;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio_rustls::TlsAcceptor;
+
+use crate::auth::{
+    Credentials, KubeletAuthenticator, KubeletAuthorizer, authorize_route,
+    is_unauthenticated_identity,
+};
+use crate::backend::{ContainerRef, PodRef, StreamingBackend};
+use crate::body::{self, ResBody};
+use crate::error::BackendError;
+use crate::exec;
+use crate::logs::{self, DEFAULT_FOLLOW_POLL, DEFAULT_MAX_TAIL_BYTES, LogOptions};
+use crate::portforward::{self, BackendDialer, NetnsDialer};
+use crate::route::{self, Query, Route};
+use crate::stats::{self, ResourceStatsSource, StaticStatsSource};
+
+/// TLS certificate, private key, and optional client CA bundle for the `:10250` server.
+#[derive(Debug)]
+pub struct TlsMaterial {
+    /// Serving certificate chain (leaf first).
+    pub cert_chain: Vec<CertificateDer<'static>>,
+    /// Serving private key.
+    pub key: PrivateKeyDer<'static>,
+    /// Client CA certificates for optional mTLS. When non-empty, clients presenting a
+    /// verified certificate authenticate via X.509; clients without a certificate may
+    /// still present a `Bearer` token.
+    pub client_ca: Vec<CertificateDer<'static>>,
+}
+
+impl TlsMaterial {
+    /// Build a `rustls::ServerConfig` using the workspace `ring` crypto provider and
+    /// `http/1.1` ALPN (required for HTTP/1.1 WebSocket and SPDY/3.1 upgrades).
+    ///
+    /// # Errors
+    /// Invalid certificates, private key, or client CA bundle.
+    pub fn into_rustls(self) -> Result<rustls::ServerConfig, BackendError> {
+        let tls_err = |e: &dyn core::fmt::Display| BackendError::bad_request(format!("tls: {e}"));
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| tls_err(&e))?;
+        let builder = if self.client_ca.is_empty() {
+            builder.with_no_client_auth()
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in self.client_ca {
+                roots.add(cert).map_err(|e| tls_err(&e))?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| tls_err(&e))?;
+            builder.with_client_cert_verifier(verifier)
+        };
+        let mut cfg = builder
+            .with_single_cert(self.cert_chain, self.key)
+            .map_err(|e| tls_err(&e))?;
+        // Upgrades (WebSocket / SPDY/3.1) run on HTTP/1.1.
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(cfg)
+    }
+}
+
+/// Resource and concurrency caps enforced by [`KubeletServer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerLimits {
+    /// Maximum concurrent TLS TCP connections (including upgraded tunnels).
+    pub max_connections: usize,
+    /// Maximum concurrent long-lived streams (`/containerLogs`, `/exec`, `/attach`, `/portForward`).
+    pub max_concurrent_streams: usize,
+    /// Timeout for the TLS handshake on each accepted connection.
+    pub tls_handshake_timeout: Duration,
+    /// Timeout for reading HTTP/1.1 request headers.
+    pub header_read_timeout: Duration,
+    /// Largest WebSocket message accepted on exec/attach/port-forward streams.
+    pub max_ws_message: usize,
+    /// Server-side byte budget for historical `tailLines` collection.
+    pub max_tail_bytes: usize,
+    /// Poll interval at EOF for `follow=true` log streams.
+    pub log_poll_interval: Duration,
+    /// Graceful shutdown drain window before aborting remaining connections/tunnels.
+    pub drain_timeout: Duration,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 1024,
+            max_concurrent_streams: 256,
+            tls_handshake_timeout: Duration::from_secs(10),
+            header_read_timeout: Duration::from_secs(30),
+            max_ws_message: 1024 * 1024,
+            max_tail_bytes: DEFAULT_MAX_TAIL_BYTES,
+            log_poll_interval: DEFAULT_FOLLOW_POLL,
+            drain_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+struct TaskGuard {
+    tracker: Arc<TaskTracker>,
+    id: u64,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        {
+            let mut map = match self.tracker.handles.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.remove(&self.id);
+        }
+        if self.tracker.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.tracker.notify.notify_waiters();
+        }
+    }
+}
+
+/// Tracks all background tasks spawned by the server (upgraded exec/attach/portForward
+/// sessions and streaming log pumps) so `shutdown().await` waits for clean teardown and
+/// can abort stragglers after `drain_timeout`.
+struct TaskTracker {
+    active: AtomicUsize,
+    next_id: AtomicU64,
+    notify: Notify,
+    handles: Mutex<BTreeMap<u64, AbortHandle>>,
+}
+
+impl TaskTracker {
+    fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            notify: Notify::new(),
+            handles: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn guard(self: &Arc<Self>) -> TaskGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        TaskGuard {
+            tracker: Arc::clone(self),
+            id,
+            done: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn spawn<F>(self: &Arc<Self>, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        // Construct the RAII decrement guard BEFORE `tokio::spawn` and move it into the
+        // spawned future so aborting/dropping an unpolled task still decrements `active`.
+        let guard = self.guard();
+        let id = guard.id;
+        let done = Arc::clone(&guard.done);
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            fut.await;
+        });
+        let mut map = match self.handles.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !done.load(Ordering::Acquire) && !handle.is_finished() {
+            map.insert(id, handle.abort_handle());
+        }
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn abort_all(&self) {
+        let map = match self.handles.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for handle in map.values() {
+            handle.abort();
+        }
+    }
+}
+
+struct SharedState {
+    node_name: String,
+    authn: Arc<dyn KubeletAuthenticator>,
+    authz: Arc<dyn KubeletAuthorizer>,
+    backend: Arc<dyn StreamingBackend>,
+    dialer: Arc<dyn NetnsDialer>,
+    stats: Arc<dyn ResourceStatsSource>,
+    limits: ServerLimits,
+    stream_permits: Arc<Semaphore>,
+    shutdown: watch::Receiver<bool>,
+    tasks: Arc<TaskTracker>,
+}
+
+/// Authenticated kubelet `:10250` HTTPS server builder.
+pub struct KubeletServer {
+    node_name: String,
+    tls: Arc<rustls::ServerConfig>,
+    authn: Arc<dyn KubeletAuthenticator>,
+    authz: Arc<dyn KubeletAuthorizer>,
+    backend: Arc<dyn StreamingBackend>,
+    dialer: Option<Arc<dyn NetnsDialer>>,
+    stats: Arc<dyn ResourceStatsSource>,
+    limits: ServerLimits,
+}
+
+impl core::fmt::Debug for KubeletServer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KubeletServer")
+            .field("node_name", &self.node_name)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KubeletServer {
+    /// Construct a new TLS-only kubelet streaming server for `node_name`.
+    ///
+    /// # Errors
+    /// Invalid [`TlsMaterial`].
+    pub fn new(
+        node_name: impl Into<String>,
+        tls: TlsMaterial,
+        authn: Arc<dyn KubeletAuthenticator>,
+        authz: Arc<dyn KubeletAuthorizer>,
+        backend: Arc<dyn StreamingBackend>,
+    ) -> Result<Self, BackendError> {
+        let cfg = tls.into_rustls()?;
+        Ok(Self {
+            node_name: node_name.into(),
+            tls: Arc::new(cfg),
+            authn,
+            authz,
+            backend,
+            dialer: None,
+            stats: Arc::new(StaticStatsSource::default()),
+            limits: ServerLimits::default(),
+        })
+    }
+
+    /// Supply a custom [`NetnsDialer`] for `/portForward` (defaults to calling
+    /// [`StreamingBackend::dial`]).
+    #[must_use]
+    pub fn with_dialer(mut self, dialer: Arc<dyn NetnsDialer>) -> Self {
+        self.dialer = Some(dialer);
+        self
+    }
+
+    /// Supply the [`ResourceStatsSource`] backing `/metrics/resource`.
+    #[must_use]
+    pub fn with_stats(mut self, stats: Arc<dyn ResourceStatsSource>) -> Self {
+        self.stats = stats;
+        self
+    }
+
+    /// Override default [`ServerLimits`].
+    #[must_use]
+    pub const fn with_limits(mut self, limits: ServerLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Bind a new TCP listener on `addr` and start serving HTTPS.
+    ///
+    /// # Errors
+    /// TCP bind failure.
+    pub async fn bind(self, addr: SocketAddr) -> io::Result<ServerHandle> {
+        let listener = TcpListener::bind(addr).await?;
+        self.serve_on(listener)
+    }
+
+    /// Start serving HTTPS on an already-bound `listener`.
+    ///
+    /// # Errors
+    /// Reading `listener.local_addr()`.
+    pub fn serve_on(self, listener: TcpListener) -> io::Result<ServerHandle> {
+        let addr = listener.local_addr()?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let dialer = self
+            .dialer
+            .unwrap_or_else(|| Arc::new(BackendDialer::new(Arc::clone(&self.backend))));
+        let state = Arc::new(SharedState {
+            node_name: self.node_name,
+            authn: self.authn,
+            authz: self.authz,
+            backend: self.backend,
+            dialer,
+            stats: self.stats,
+            limits: self.limits,
+            stream_permits: Arc::new(Semaphore::new(self.limits.max_concurrent_streams.max(1))),
+            shutdown: stop_rx.clone(),
+            tasks: Arc::new(TaskTracker::new()),
+        });
+        let acceptor = TlsAcceptor::from(self.tls);
+        let task = tokio::spawn(accept_loop(listener, acceptor, state, stop_rx));
+        Ok(ServerHandle {
+            addr,
+            shutdown: Some(stop_tx),
+            task,
+        })
+    }
+}
+
+/// Handle to a running [`KubeletServer`].
+#[derive(Debug)]
+pub struct ServerHandle {
+    addr: SocketAddr,
+    shutdown: Option<watch::Sender<bool>>,
+    task: JoinHandle<()>,
+}
+
+impl ServerHandle {
+    /// Bound socket address (typically `:10250` in production, ephemeral in tests).
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stop accepting new connections and drain active connections, log streams, and
+    /// upgraded tunnels up to [`ServerLimits::drain_timeout`].
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _sent = tx.send(true);
+        }
+        drop((&mut self.task).await);
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    state: Arc<SharedState>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let conn_permits = Arc::new(Semaphore::new(state.limits.max_connections.max(1)));
+    let mut conns = JoinSet::new();
+
+    loop {
+        while conns.try_join_next().is_some() {}
+        let tcp = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            res = listener.accept() => match res {
+                Ok((stream, _peer)) => stream,
+                Err(_) => continue,
+            },
+        };
+        let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
+        let acc = acceptor.clone();
+        let st = Arc::clone(&state);
+        let conn_permit = Arc::new(permit);
+        conns.spawn(async move {
+            Box::pin(serve_connection(tcp, acc, st, conn_permit)).await;
+        });
+    }
+
+    let drain = state.limits.drain_timeout;
+    let _drained = tokio::time::timeout(drain, async {
+        while conns.join_next().await.is_some() {}
+        state.tasks.wait().await;
+    })
+    .await;
+    conns.abort_all();
+    state.tasks.abort_all();
+    while conns.join_next().await.is_some() {}
+    state.tasks.wait().await;
+}
+
+async fn serve_connection(
+    tcp: TcpStream,
+    acceptor: TlsAcceptor,
+    state: Arc<SharedState>,
+    conn_permit: Arc<OwnedSemaphorePermit>,
+) {
+    drop(tcp.set_nodelay(true));
+    let Ok(Ok(tls_stream)) =
+        tokio::time::timeout(state.limits.tls_handshake_timeout, acceptor.accept(tcp)).await
+    else {
+        return;
+    };
+
+    let peer_certs: Arc<Vec<Vec<u8>>> = Arc::new(
+        tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect())
+            .unwrap_or_default(),
+    );
+
+    let io = TokioIo::new(tls_stream);
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(state.limits.header_read_timeout);
+
+    let mut stop = state.shutdown.clone();
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&state);
+        let certs = Arc::clone(&peer_certs);
+        let permit = Arc::clone(&conn_permit);
+        async move { Ok::<_, Infallible>(handle_request(req, &certs, st, permit).await) }
+    });
+
+    let conn = builder.serve_connection(io, svc).with_upgrades();
+    tokio::pin!(conn);
+    if *stop.borrow() {
+        conn.as_mut().graceful_shutdown();
+    }
+    tokio::select! {
+        res = &mut conn => {
+            drop(res);
+        }
+        _ = stop.changed() => {
+            conn.as_mut().graceful_shutdown();
+            drop(conn.await);
+        }
+    }
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    peer_certs: &[Vec<u8>],
+    state: Arc<SharedState>,
+    conn_permit: Arc<OwnedSemaphorePermit>,
+) -> Response<ResBody> {
+    // 1. Zero-trust authentication (mTLS peer cert or Bearer token; anonymous always 401).
+    let cert_slices: Vec<&[u8]> = peer_certs.iter().map(Vec::as_slice).collect();
+    let auth_header = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let creds = Credentials {
+        client_cert_chain: &cert_slices,
+        authorization_header: auth_header,
+    };
+    let identity = match state.authn.authenticate(&creds) {
+        Ok(id) if !is_unauthenticated_identity(&id) => id,
+        Ok(_) => return body::unauthorized("anonymous requests are disallowed on kubelet"),
+        Err(reason) => return body::unauthorized(&reason),
+    };
+
+    // 2. Strict path routing (rejects traversal, percent-encoding, bad K8s names).
+    let route = match route::parse_route(req.uri().path()) {
+        Ok(r) => r,
+        Err(err) => return body::from_route_error(&err),
+    };
+
+    // 3. HTTP method check (`405 Method Not Allowed` with `Allow`).
+    let allowed = route.methods();
+    if !allowed.allows(req.method()) {
+        return body::method_not_allowed(allowed);
+    }
+
+    // 4. Kubelet `nodes/<subresource>` authorization (`403 Forbidden`).
+    if !authorize_route(
+        &*state.authz,
+        &identity,
+        &route,
+        req.method(),
+        &state.node_name,
+    ) {
+        return body::forbidden("not authorized for kubelet endpoint");
+    }
+
+    // 5. Bounded query parsing.
+    let query = match Query::parse(req.uri().query().unwrap_or("")) {
+        Ok(q) => q,
+        Err(err) => return body::from_route_error(&err),
+    };
+
+    // 6. Concurrent stream permit for streaming endpoints.
+    let permit = if route.is_streaming() {
+        match Arc::clone(&state.stream_permits).try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return body::text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "too many concurrent kubelet streams\n",
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    // 7. Dispatch.
+    match route {
+        Route::Healthz => body::text(StatusCode::OK, "ok"),
+        Route::MetricsResource => handle_metrics_resource(state).await,
+        Route::ContainerLogs(target) => handle_container_logs(target, &query, state, permit).await,
+        Route::Exec(target) => {
+            handle_exec_or_attach(req, target, &query, true, state, permit, conn_permit).await
+        }
+        Route::Attach(target) => {
+            handle_exec_or_attach(req, target, &query, false, state, permit, conn_permit).await
+        }
+        Route::PortForward(pod) => {
+            handle_port_forward(req, pod, &query, state, permit, conn_permit).await
+        }
+    }
+}
+
+async fn handle_metrics_resource(state: Arc<SharedState>) -> Response<ResBody> {
+    let stats = Arc::clone(&state.stats);
+    let encoded = tokio::task::spawn_blocking(move || {
+        let snap = stats.snapshot();
+        let mut out = String::new();
+        stats::encode(&snap, &mut out);
+        out
+    })
+    .await;
+    match encoded {
+        Ok(text) => body::bytes_with_type(StatusCode::OK, PROMETHEUS_CONTENT_TYPE, text),
+        Err(e) => body::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("stats task failed: {e}\n"),
+        ),
+    }
+}
+
+async fn handle_container_logs(
+    target: ContainerRef,
+    query: &Query,
+    state: Arc<SharedState>,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Response<ResBody> {
+    let opts = match LogOptions::from_query(query) {
+        Ok(o) => o,
+        Err(err) => return body::from_route_error(&err),
+    };
+    let tasks = Arc::clone(&state.tasks);
+    match logs::prepare_log_stream(
+        Arc::clone(&state.backend),
+        target,
+        opts,
+        state.limits.max_tail_bytes,
+        state.limits.log_poll_interval,
+        state.shutdown.clone(),
+        permit,
+    )
+    .await
+    {
+        Ok((rx, driver)) => {
+            tasks.spawn(driver);
+            body::stream(StatusCode::OK, "text/plain; charset=utf-8", rx)
+        }
+        Err(err) => body::from_backend_error(&err),
+    }
+}
+
+async fn handle_exec_or_attach(
+    req: Request<Incoming>,
+    target: ContainerRef,
+    query: &Query,
+    is_exec: bool,
+    state: Arc<SharedState>,
+    permit: Option<OwnedSemaphorePermit>,
+    conn_permit: Arc<OwnedSemaphorePermit>,
+) -> Response<ResBody> {
+    let stream_req = match route::stream_request(query, is_exec) {
+        Ok(r) => r,
+        Err(err) => return body::from_route_error(&err),
+    };
+    let upgrade = match exec::negotiate_upgrade(req.version(), req.method(), req.headers()) {
+        Ok(u) => u,
+        Err(err) => return exec::upgrade_error_response(&err),
+    };
+    let proc_io = if is_exec {
+        state.backend.exec(&target, &stream_req).await
+    } else {
+        state.backend.attach(&target, &stream_req).await
+    };
+    let proc_io = match proc_io {
+        Ok(io) => io,
+        Err(err) => return body::from_backend_error(&err),
+    };
+
+    let resp = exec::upgrade_response(&upgrade);
+    let opts = stream_req.options();
+    let max_ws = state.limits.max_ws_message;
+    let mut shutdown = state.shutdown.clone();
+    let on_upgrade = hyper::upgrade::on(req);
+    state.tasks.spawn(async move {
+        // Hold BOTH the connection permit and stream permit for the full lifetime of the
+        // upgraded session so max_connections / max_concurrent_streams remain accurate.
+        let _conn_permit = conn_permit;
+        let _stream_permit = permit;
+        let upgraded = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            res = on_upgrade => match res {
+                Ok(u) => u,
+                Err(_) => return,
+            },
+        };
+        let io = TokioIo::new(upgraded);
+        drop(
+            exec::serve_upgraded_with_shutdown(io, upgrade, opts, proc_io, max_ws, shutdown).await,
+        );
+    });
+    resp
+}
+
+async fn handle_port_forward(
+    req: Request<Incoming>,
+    pod: PodRef,
+    query: &Query,
+    state: Arc<SharedState>,
+    permit: Option<OwnedSemaphorePermit>,
+    conn_permit: Arc<OwnedSemaphorePermit>,
+) -> Response<ResBody> {
+    let upgrade =
+        match portforward::negotiate_upgrade(req.version(), req.method(), req.headers(), query) {
+            Ok(u) => u,
+            Err(err) => return exec::upgrade_error_response(&err),
+        };
+    let resp = portforward::upgrade_response(&upgrade);
+    let dialer = Arc::clone(&state.dialer);
+    let max_ws = state.limits.max_ws_message;
+    let mut shutdown = state.shutdown.clone();
+    let on_upgrade = hyper::upgrade::on(req);
+    state.tasks.spawn(async move {
+        let _conn_permit = conn_permit;
+        let _stream_permit = permit;
+        let upgraded = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            res = on_upgrade => match res {
+                Ok(u) => u,
+                Err(_) => return,
+            },
+        };
+        let io = TokioIo::new(upgraded);
+        drop(
+            portforward::serve_upgraded_with_shutdown(io, upgrade, pod, dialer, max_ws, shutdown)
+                .await,
+        );
+    });
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn task_tracker_abort_before_first_poll_completes_wait() {
+        let tracker = Arc::new(TaskTracker::new());
+        tracker.spawn(std::future::pending::<()>());
+        // Abort immediately WITHOUT yielding so the spawned future is never polled.
+        tracker.abort_all();
+        tokio::time::timeout(Duration::from_secs(1), tracker.wait())
+            .await
+            .expect("TaskTracker::wait hung after aborting an unpolled task");
+    }
+}

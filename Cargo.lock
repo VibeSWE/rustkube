@@ -1860,6 +1860,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-kubelet-streaming"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rk-authn",
+ "rk-authz",
+ "rk-client-api",
+ "rk-metrics",
+ "rk-stream",
+ "rustix 1.1.6",
+ "rustls",
+ "rustls-pki-types",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "rk-meta-soa"
 version = "0.0.1"
 

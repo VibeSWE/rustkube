@@ -12,7 +12,7 @@
 use std::future::{Future, poll_fn};
 
 use bytes::{Buf, BytesMut};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::frame::rst;
 use super::headers::Headers;
@@ -155,6 +155,24 @@ impl ExecStreams {
     /// independent: a reset of one stream (e.g. the client resetting stdout) never stops
     /// stdin or resize forwarding.
     pub async fn serve(self, set: ChannelSet) -> Result<()> {
+        self.serve_inner(set, None).await
+    }
+
+    /// Like [`ExecStreams::serve`], delivering decoded [`TerminalSize`] resize events
+    /// out-of-band on `resize_tx` so terminal resizes preempt backpressured stdin.
+    pub async fn serve_with_resize(
+        self,
+        set: ChannelSet,
+        resize_tx: watch::Sender<Option<TerminalSize>>,
+    ) -> Result<()> {
+        self.serve_inner(set, Some(resize_tx)).await
+    }
+
+    async fn serve_inner(
+        self,
+        set: ChannelSet,
+        resize_tx: Option<watch::Sender<Option<TerminalSize>>>,
+    ) -> Result<()> {
         let Self {
             stdin,
             stdout,
@@ -200,7 +218,7 @@ impl ExecStreams {
         let inbound = join2(
             Box::pin(join2(
                 Box::pin(independent(pump_data_in(stdin, Channel::Stdin, tx.clone()))),
-                Box::pin(independent(pump_resize_in(resize, tx))),
+                Box::pin(independent(pump_resize_in(resize, tx, resize_tx))),
             )),
             Box::pin(join2(
                 Box::pin(join2(
@@ -365,7 +383,11 @@ async fn pump_data_in(
 }
 
 /// Decode the resize stream's concatenated JSON objects into `Resize` events.
-async fn pump_resize_in(stream: Option<SpdyStream>, tx: mpsc::Sender<ChannelMsg>) -> Result<()> {
+async fn pump_resize_in(
+    stream: Option<SpdyStream>,
+    tx: mpsc::Sender<ChannelMsg>,
+    resize_tx: Option<watch::Sender<Option<TerminalSize>>>,
+) -> Result<()> {
     let Some(mut stream) = stream else {
         return Ok(());
     };
@@ -378,7 +400,9 @@ async fn pump_resize_in(stream: Option<SpdyStream>, tx: mpsc::Sender<ChannelMsg>
             return Err(Error::Json);
         }
         for size in sizes {
-            if tx.send(ChannelMsg::Resize(size)).await.is_err() {
+            if let Some(ref rtx) = resize_tx {
+                rtx.send_replace(Some(size));
+            } else if tx.send(ChannelMsg::Resize(size)).await.is_err() {
                 return Ok(());
             }
         }

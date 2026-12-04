@@ -1,0 +1,42 @@
+[package]
+name = "rk-kubelet-streaming"
+description = "Tier 2: authenticated kubelet :10250 HTTPS server (build-graph node rk-kubelet-streaming) - /containerLogs with CRI P/F reassembly and rotation-safe follow, /exec and /attach (WebSocket v1-v5 + SPDY/3.1 via rk-stream, PTY resize, exit-code Status), /portForward inside the pod netns, and /metrics/resource from cgroup v2, backed by SCM_RIGHTS fd passing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 2 subsystem service (`cargo xtask dep-lint`): Tier-0/1 libraries only
+# (`rk-stream` framing, `rk-authn` / `rk-authz` policy, `rk-metrics` encoder). The
+# container runtime is reached exclusively through the `StreamingBackend` seam or the
+# `SCM_RIGHTS` helper socket (`scm`), never by linking a Tier-3 runtime crate.
+[dependencies]
+bytes.workspace = true
+http = "1"
+http-body = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rk-authn.workspace = true
+rk-authz.workspace = true
+rk-client-api.workspace = true
+rk-metrics.workspace = true
+rk-stream.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "pipe", "pty", "termios", "thread"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+tempfile = "3.27"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "suite"
+path = "tests/suite/main.rs"
+
+[lints]
+workspace = true

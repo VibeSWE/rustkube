@@ -22,6 +22,8 @@
 //! ## Efficiency rules
 //!
 //! * Runtime-agnostic: only `tokio`'s I/O traits and bounded `mpsc`; nothing is spawned.
+//!   WebSocket exec arms Tokio timers only for backpressure probes, Pong/write deadlines
+//!   and a full writer queue: ordinary traffic and an ordinary Close need no time driver.
 //! * Bounded memory everywhere: one in-flight frame per reader, per-stream receive
 //!   buffers capped at the advertised window, a capped shared write buffer, capped header
 //!   blocks and WebSocket messages, and `mpsc` capacities on every [`ChannelSet`].

@@ -42,6 +42,9 @@
 #                           zero-alloc schedule_pod via reusable ScheduleScratch (Track 05)
 #     crates/rk-scheduler   event-driven activeQ/backoffQ/unschedulableQ, informer-fed snapshot,
 #                           optimistic async pods/binding over RkClient (Track 05)
+#     crates/rk-kubelet-streaming authenticated kubelet :10250 HTTPS server: /containerLogs
+#                           (CRI P/F, rotation-safe follow), /exec + /attach (WS v1-v5, SPDY/3.1),
+#                           /portForward (pod netns via SCM_RIGHTS), /metrics/resource (cgroup v2)
 #   Tier 3 (binaries & tooling):
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #   Test tooling (dev-only, never linked into shipped binaries):
@@ -124,6 +127,7 @@ members = [
     "crates/rustkube-oci",
     "crates/rk-kubelet",
     "crates/rustkube-kubelet-rt",
+    "crates/rk-kubelet-streaming",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
@@ -196,6 +200,7 @@ default-members = [
     "crates/rustkube-rt",
     "crates/rk-kubelet",
     "crates/rustkube-kubelet-rt",
+    "crates/rk-kubelet-streaming",
 ]
 
 [workspace.package]
@@ -268,6 +273,7 @@ rustkube-anchor = { path = "crates/rustkube-anchor" }
 rustkube-oci = { path = "crates/rustkube-oci" }
 rustkube-rt = { path = "crates/rustkube-rt" }
 rk-kubelet = { path = "crates/rk-kubelet" }
+rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)

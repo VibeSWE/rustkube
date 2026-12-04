@@ -1,0 +1,1224 @@
+//! `/exec/{ns}/{pod}[/{uid}]/{c}` and `/attach/{ns}/{pod}[/{uid}]/{c}` over WebSocket
+//! (`v5.channel.k8s.io` down to `v1`) and SPDY/3.1 (`v4.channel.k8s.io` down to `v1`) via
+//! [`rk_stream`].
+//!
+//! Bridges the protocol-neutral [`ChannelSet`] onto a [`ProcessIo`] (PTY master or
+//! separate stdin/stdout/stderr pipes received over `SCM_RIGHTS`):
+//! * Channel `0` stdin — driven independently of stdout/stderr reads (zero full-duplex
+//!   deadlock). v5 `[255, 0]` / SPDY `FLAG_FIN` half-close drops the stdin pipe write
+//!   end, or on a canonical-mode PTY sends the terminal `VEOF` byte(s) so programs
+//!   reading stdin see EOF.
+//! * Channel `1` stdout & channel `2` stderr (drained to EOF before reporting exit).
+//! * Channel `3` error (`metav1.Status` JSON on v4+ with `Success` or `NonZeroExitCode`,
+//!   plain text on v1–v3 via [`rk_stream::channel::status`]).
+//! * Channel `4` TTY resize (`{"Width":W,"Height":H}` → `TIOCSWINSZ` via `rustix`).
+
+use core::fmt;
+use std::collections::VecDeque;
+use std::io;
+use std::os::fd::AsFd;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{ALLOW, CONNECTION, HOST, HeaderMap, HeaderName, HeaderValue, UPGRADE};
+use http::{Method, Response, StatusCode, Version};
+use rk_stream::spdy::exec::ExecStreams;
+use rk_stream::spdy::session::{Session, SessionConfig};
+use rk_stream::ws::channel::{
+    ExecCodec, ExecWsConfig, ExecWsOptions, serve_exec_with_options as ws_serve_exec_with_options,
+};
+use rk_stream::ws::handshake::{SEC_WEBSOCKET_PROTOCOL, accept_key};
+use rk_stream::{
+    Channel, ChannelMsg, ChannelSet, Role, StreamOptions, StreamProtocol, TerminalSize,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Notify, mpsc, watch};
+
+use crate::backend::{ProcessIo, ProcessStdio};
+use crate::body::{self, ResBody};
+use crate::fdio::FdIo;
+
+const CHANNEL_CAPACITY: usize = 32;
+const IO_CHUNK_BYTES: usize = 8 * 1024;
+/// Maximum slice size pushed into the PTY stdin queue so oversized frames (up to 1 MiB+)
+/// stream smoothly into the PTY writer task with zero silent drops.
+const PTY_STDIN_SLICE_BYTES: usize = 64 * 1024;
+/// Minimum queued client->PTY stdin buffer before exerting async backpressure.
+const PTY_STDIN_MIN_QUEUE_BYTES: usize = 1024 * 1024;
+/// Liveness WebSocket Ping cadence while stdin writes are stalled in backpressure.
+const STALLED_STDIN_PING_INTERVAL: Duration = Duration::from_millis(120);
+const HEADER_STREAM_PROTOCOL: &str = "x-stream-protocol-version";
+const HEADER_WS_KEY: &str = "sec-websocket-key";
+const HEADER_WS_VERSION: &str = "sec-websocket-version";
+const HEADER_WS_ACCEPT: &str = "sec-websocket-accept";
+
+/// Rejection reason during HTTP upgrade negotiation (`400 Bad Request` or
+/// `405 Method Not Allowed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeError {
+    /// HTTP status code (`400` or `405`).
+    pub status: StatusCode,
+    /// Optional `Allow` header value (for `405`).
+    pub allow: Option<&'static str>,
+    /// Human-readable reason.
+    pub reason: String,
+}
+
+impl UpgradeError {
+    /// `400 Bad Request` upgrade rejection.
+    #[cold]
+    pub fn bad_request(reason: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            allow: None,
+            reason: reason.into(),
+        }
+    }
+
+    /// `405 Method Not Allowed` upgrade rejection with `Allow` header.
+    #[cold]
+    pub fn method_not_allowed(allow: &'static str, reason: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            allow: Some(allow),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for UpgradeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for UpgradeError {}
+
+/// Negotiated transport for an `/exec` or `/attach` upgrade request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecUpgrade {
+    /// RFC 6455 WebSocket (`v1`–`v5.channel.k8s.io`).
+    WebSocket {
+        /// Negotiated Kubernetes channel protocol.
+        protocol: StreamProtocol,
+        /// Exact client-offered `Sec-WebSocket-Protocol` token echoed verbatim.
+        wire_protocol: &'static str,
+        /// `Sec-WebSocket-Accept` response header value.
+        accept: String,
+    },
+    /// SPDY/3.1 (`v1`–`v4.channel.k8s.io`).
+    Spdy {
+        /// Negotiated Kubernetes channel protocol.
+        protocol: StreamProtocol,
+        /// Exact client-offered `X-Stream-Protocol-Version` token echoed verbatim.
+        wire_protocol: &'static str,
+    },
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Strictly validate an RFC 6455 §4.1 `Sec-WebSocket-Key`: canonical standard base64
+/// decoding to exactly 16 bytes (22 base64 chars with zero trailing padding bits + `==`).
+#[must_use]
+pub fn is_valid_ws_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    if b.len() != 24 {
+        return false;
+    }
+    if b.get(22..24) != Some(b"==") {
+        return false;
+    }
+    let Some(data) = b.get(..22) else {
+        return false;
+    };
+    let mut last_val = 0u8;
+    for &ch in data {
+        let Some(v) = b64_val(ch) else {
+            return false;
+        };
+        last_val = v;
+    }
+    // 16 bytes = 128 bits; 22 base64 chars = 132 bits -> lower 4 bits of char 21 must be 0.
+    (last_val & 0x0f) == 0
+}
+
+/// Read a header that must appear at most once and return its trimmed ASCII value.
+fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a str>, UpgradeError> {
+    let mut it = headers.get_all(name).iter();
+    let Some(first) = it.next() else {
+        return Ok(None);
+    };
+    if it.next().is_some() {
+        return Err(UpgradeError::bad_request(format!(
+            "duplicate {name} header"
+        )));
+    }
+    let val = first
+        .to_str()
+        .map_err(|_e| UpgradeError::bad_request(format!("non-ASCII {name} header")))?;
+    Ok(Some(val.trim()))
+}
+
+/// Validate that an HTTP upgrade request (WebSocket or raw SPDY/3.1) uses `HTTP/1.1`
+/// and carries a single non-empty ASCII `Host` header (RFC 9110 §7.2 / RFC 6455 §4.2.1).
+pub(crate) fn validate_http11_host(
+    version: Version,
+    headers: &HeaderMap,
+) -> Result<(), UpgradeError> {
+    if version != Version::HTTP_11 {
+        return Err(UpgradeError::bad_request(
+            "protocol upgrade requires HTTP/1.1",
+        ));
+    }
+    let _host = single_header(headers, HOST.as_str())?
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| UpgradeError::bad_request("missing or empty Host header"))?;
+    Ok(())
+}
+
+/// Validate RFC 6455 §4.1 / §4.2.1 WebSocket opening handshake version (`HTTP/1.1`),
+/// HTTP method (`GET`), non-empty `Host` header, and WebSocket headers, returning the
+/// computed `Sec-WebSocket-Accept` value.
+pub(crate) fn validate_ws_handshake(
+    version: Version,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<String, UpgradeError> {
+    validate_http11_host(version, headers)?;
+    if *method != Method::GET {
+        return Err(UpgradeError::method_not_allowed(
+            "GET",
+            "WebSocket upgrade requires HTTP GET",
+        ));
+    }
+    let ver = single_header(headers, HEADER_WS_VERSION)?;
+    if ver != Some("13") {
+        return Err(UpgradeError::bad_request(
+            "unsupported or missing Sec-WebSocket-Version (expected 13)",
+        ));
+    }
+    let key = single_header(headers, HEADER_WS_KEY)?
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| UpgradeError::bad_request("missing Sec-WebSocket-Key header"))?;
+    if !is_valid_ws_key(key) {
+        return Err(UpgradeError::bad_request(
+            "invalid Sec-WebSocket-Key (must be base64 of 16 bytes)",
+        ));
+    }
+    Ok(accept_key(key))
+}
+
+fn match_stream_protocol_token(token: &str) -> Option<(StreamProtocol, &'static str)> {
+    match token.trim() {
+        "v5.channel.k8s.io" => Some((StreamProtocol::V5, "v5.channel.k8s.io")),
+        "v4.channel.k8s.io" => Some((StreamProtocol::V4, "v4.channel.k8s.io")),
+        "v3.channel.k8s.io" => Some((StreamProtocol::V3, "v3.channel.k8s.io")),
+        "v2.channel.k8s.io" => Some((StreamProtocol::V2, "v2.channel.k8s.io")),
+        "v1.channel.k8s.io" => Some((StreamProtocol::V1, "v1.channel.k8s.io")),
+        "channel.k8s.io" => Some((StreamProtocol::V1, "channel.k8s.io")),
+        _ => None,
+    }
+}
+
+fn negotiate_stream_protocol(
+    headers: &HeaderMap,
+    header_name: &str,
+    supported: &[StreamProtocol],
+) -> Option<(StreamProtocol, &'static str)> {
+    headers
+        .get_all(header_name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(match_stream_protocol_token)
+        .find(|(proto, _wire)| supported.contains(proto))
+}
+
+/// Inspect HTTP version, method, and upgrade headers and negotiate either WebSocket or
+/// SPDY/3.1 for `/exec` or `/attach`.
+///
+/// # Errors
+/// [`UpgradeError`] (`405` if a WebSocket upgrade is attempted with non-`GET`; `400`
+/// when HTTP version is not HTTP/1.1, `Host` is missing/empty, or upgrade headers,
+/// `Sec-WebSocket-Key`, version, or subprotocols are invalid).
+pub fn negotiate_upgrade(
+    version: Version,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<ExecUpgrade, UpgradeError> {
+    validate_http11_host(version, headers)?;
+    if !header_contains_token(headers, &CONNECTION, "upgrade") {
+        return Err(UpgradeError::bad_request(
+            "missing Connection: Upgrade header",
+        ));
+    }
+    let upgrade = headers
+        .get(&UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .ok_or_else(|| UpgradeError::bad_request("missing Upgrade header"))?;
+
+    if upgrade.eq_ignore_ascii_case("websocket") {
+        let accept = validate_ws_handshake(version, method, headers)?;
+        let (protocol, wire_protocol) = negotiate_stream_protocol(
+            headers,
+            SEC_WEBSOCKET_PROTOCOL,
+            &StreamProtocol::WEBSOCKET_PREFERENCE,
+        )
+        .ok_or_else(|| UpgradeError::bad_request("unsupported Sec-WebSocket-Protocol"))?;
+        Ok(ExecUpgrade::WebSocket {
+            protocol,
+            wire_protocol,
+            accept,
+        })
+    } else if upgrade.eq_ignore_ascii_case("spdy/3.1") {
+        let (protocol, wire_protocol) = negotiate_stream_protocol(
+            headers,
+            HEADER_STREAM_PROTOCOL,
+            &StreamProtocol::SPDY_PREFERENCE,
+        )
+        .ok_or_else(|| UpgradeError::bad_request("unsupported X-Stream-Protocol-Version"))?;
+        Ok(ExecUpgrade::Spdy {
+            protocol,
+            wire_protocol,
+        })
+    } else {
+        Err(UpgradeError::bad_request(format!(
+            "unsupported Upgrade protocol {upgrade:?}"
+        )))
+    }
+}
+
+/// Build the `101 Switching Protocols` response for a negotiated [`ExecUpgrade`].
+pub(crate) fn upgrade_response(upgrade: &ExecUpgrade) -> Response<ResBody> {
+    let mut resp = Response::new(ResBody::empty());
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = resp.headers_mut();
+    headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    match upgrade {
+        ExecUpgrade::WebSocket {
+            wire_protocol,
+            accept,
+            ..
+        } => {
+            headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+            if let Ok(v) = HeaderValue::from_str(accept) {
+                headers.insert(HeaderName::from_static(HEADER_WS_ACCEPT), v);
+            }
+            headers.insert(
+                HeaderName::from_static("sec-websocket-protocol"),
+                HeaderValue::from_static(wire_protocol),
+            );
+        }
+        ExecUpgrade::Spdy { wire_protocol, .. } => {
+            headers.insert(UPGRADE, HeaderValue::from_static("SPDY/3.1"));
+            headers.insert(
+                HeaderName::from_static(HEADER_STREAM_PROTOCOL),
+                HeaderValue::from_static(wire_protocol),
+            );
+        }
+    }
+    resp
+}
+
+pub(crate) fn header_contains_token(headers: &HeaderMap, name: &HeaderName, token: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+/// Apply a Kubernetes terminal resize event (`TIOCSWINSZ`) to a PTY master fd.
+///
+/// # Errors
+/// Underlying `ioctl(TIOCSWINSZ)` failure.
+pub fn set_tty_size<Fd: AsFd>(fd: Fd, size: TerminalSize) -> io::Result<()> {
+    let ws = rustix::termios::Winsize {
+        ws_row: size.height,
+        ws_col: size.width,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    rustix::termios::tcsetwinsize(fd, ws).map_err(io::Error::from)
+}
+
+/// Serve a WebSocket exec/attach connection (`v1`–`v5.channel.k8s.io`) backed by `proc_io`.
+///
+/// # Errors
+/// Transport or protocol errors from [`rk_stream`].
+pub async fn serve_websocket<T>(
+    io: T,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_io: ProcessIo,
+    max_ws_message: usize,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (_tx, rx) = watch::channel(false);
+    serve_websocket_with_shutdown(io, protocol, opts, proc_io, max_ws_message, rx).await
+}
+
+/// Serve a WebSocket exec/attach connection with graceful shutdown propagation and
+/// immediate process/fd cleanup on client disconnect.
+///
+/// # Errors
+/// Transport or protocol errors from [`rk_stream`].
+pub async fn serve_websocket_with_shutdown<T>(
+    io: T,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_io: ProcessIo,
+    max_ws_message: usize,
+    mut shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let (wire_set, proc_set) = ChannelSet::pair(CHANNEL_CAPACITY);
+    let (stdin_stalled_tx, mut stdin_stalled_rx) = watch::channel(false);
+    let (ping_tx, ping_rx) = mpsc::channel::<()>(2);
+    let (resize_tx, resize_rx) = watch::channel::<Option<TerminalSize>>(None);
+    let codec = ExecCodec::new(protocol, Role::Server);
+    let ws_opts = ExecWsOptions {
+        config: ExecWsConfig {
+            max_pending_bytes: max_ws_message.max(PTY_STDIN_MIN_QUEUE_BYTES),
+            ..ExecWsConfig::default()
+        },
+        ping_rx: Some(ping_rx),
+        resize_tx: Some(resize_tx),
+        // On Close/EOF hand the child only the stdin that fits right now: a client that
+        // closed with stdin still queued for a child that never reads it must not hang
+        // this session (and its connection/stream permits) on `set.tx`.
+        drain_inbound_on_close: false,
+    };
+    let mut wire = Box::pin(ws_serve_exec_with_options(
+        io,
+        Role::Server,
+        codec,
+        wire_set,
+        Some(opts),
+        max_ws_message,
+        ws_opts,
+    ));
+    let mut process = Box::pin(pump_process(
+        proc_io,
+        opts,
+        proc_set,
+        Some(stdin_stalled_tx),
+        Some(resize_rx),
+        max_ws_message,
+    ));
+    // While stdin is stalled in backpressure against a non-reading child, send periodic
+    // WebSocket Ping liveness probes so an abruptly dropped peer with unread stdin frames
+    // still in the TCP receive buffer triggers TCP RST / EPIPE promptly without dropping
+    // any stdin bytes for legitimate slow consumers.
+    let mut pinger = Box::pin(async move {
+        loop {
+            while !*stdin_stalled_rx.borrow() {
+                if stdin_stalled_rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            tokio::select! {
+                biased;
+                res = stdin_stalled_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(STALLED_STDIN_PING_INTERVAL) => {
+                    if ping_tx.is_closed() {
+                        return;
+                    }
+                    let _sent = ping_tx.try_send(());
+                }
+            }
+        }
+    });
+    let mut pinger_active = true;
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            wire_res = &mut wire => return wire_res,
+            () = &mut process => {
+                // Process finished and queued Status; let the wire side flush Status & Close.
+                return tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => Ok(()),
+                    wire_res = &mut wire => wire_res,
+                };
+            }
+            () = &mut pinger, if pinger_active => {
+                pinger_active = false;
+            }
+        }
+    }
+}
+
+/// Serve a SPDY/3.1 exec/attach connection (`v1`–`v4.channel.k8s.io`) backed by `proc_io`.
+///
+/// # Errors
+/// Transport or protocol errors from [`rk_stream`].
+pub async fn serve_spdy<T>(
+    io: T,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_io: ProcessIo,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (_tx, rx) = watch::channel(false);
+    serve_spdy_with_shutdown(io, protocol, opts, proc_io, rx).await
+}
+
+/// Serve a SPDY/3.1 exec/attach connection with graceful shutdown propagation and
+/// immediate process/fd cleanup on client disconnect.
+///
+/// # Errors
+/// Transport or protocol errors from [`rk_stream`].
+pub async fn serve_spdy_with_shutdown<T>(
+    io: T,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_io: ProcessIo,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let (session, conn) = Session::new(io, Role::Server, SessionConfig::default());
+    drive_spdy_exec(session, Box::pin(conn), protocol, opts, proc_io, shutdown).await
+}
+
+async fn drive_spdy_exec(
+    session: Session,
+    mut conn_fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = rk_stream::Result<()>> + Send>,
+    >,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_io: ProcessIo,
+    mut shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()> {
+    let (wire_set, proc_set) = ChannelSet::pair(CHANNEL_CAPACITY);
+    let (resize_tx, resize_rx) = watch::channel::<Option<TerminalSize>>(None);
+    let session_work = session.clone();
+    let mut work_fut = Box::pin(async move {
+        let streams = ExecStreams::accept(&session_work, opts, protocol).await?;
+        let mut serve_fut = Box::pin(streams.serve_with_resize(wire_set, resize_tx));
+        let mut proc_fut = Box::pin(pump_process(
+            proc_io,
+            opts,
+            proc_set,
+            None,
+            Some(resize_rx),
+            PTY_STDIN_MIN_QUEUE_BYTES,
+        ));
+        let serve_res = tokio::select! {
+            res = &mut serve_fut => res,
+            () = &mut proc_fut => serve_fut.await,
+        };
+        session_work.close();
+        serve_res
+    });
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => {
+            session.close();
+            Ok(())
+        }
+        conn_res = &mut conn_fut => conn_res,
+        work_res = &mut work_fut => {
+            let conn_res = tokio::select! {
+                biased;
+                _ = shutdown.changed() => Ok(()),
+                res = &mut conn_fut => res,
+            };
+            work_res.and(conn_res)
+        }
+    }
+}
+
+/// Dispatch an already-upgraded transport to either [`serve_websocket`] or [`serve_spdy`].
+///
+/// # Errors
+/// Transport or protocol errors.
+pub async fn serve_upgraded<T>(
+    io: T,
+    upgrade: ExecUpgrade,
+    opts: StreamOptions,
+    proc_io: ProcessIo,
+    max_ws_message: usize,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (_tx, rx) = watch::channel(false);
+    serve_upgraded_with_shutdown(io, upgrade, opts, proc_io, max_ws_message, rx).await
+}
+
+/// Dispatch an already-upgraded transport with shutdown propagation.
+///
+/// # Errors
+/// Transport or protocol errors.
+pub async fn serve_upgraded_with_shutdown<T>(
+    io: T,
+    upgrade: ExecUpgrade,
+    opts: StreamOptions,
+    proc_io: ProcessIo,
+    max_ws_message: usize,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match upgrade {
+        ExecUpgrade::WebSocket { protocol, .. } => {
+            serve_websocket_with_shutdown(io, protocol, opts, proc_io, max_ws_message, shutdown)
+                .await
+        }
+        ExecUpgrade::Spdy { protocol, .. } => {
+            serve_spdy_with_shutdown(io, protocol, opts, proc_io, shutdown).await
+        }
+    }
+}
+
+/// Pump a [`ProcessIo`] against one side of a [`ChannelSet`], finishing with the exit
+/// [`rk_stream::channel::status`] message on channel 3.
+async fn pump_process(
+    proc_io: ProcessIo,
+    opts: StreamOptions,
+    set: ChannelSet,
+    stdin_stalled: Option<watch::Sender<bool>>,
+    resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
+    max_ws_message: usize,
+) {
+    let ProcessIo { stdio, exit } = proc_io;
+    let ChannelSet { tx, rx } = set;
+    let exit_res = match stdio {
+        ProcessStdio::Pty { master } => {
+            pump_pty(
+                master,
+                opts,
+                exit,
+                &tx,
+                rx,
+                stdin_stalled,
+                resize_rx,
+                max_ws_message,
+            )
+            .await
+        }
+        ProcessStdio::Pipes {
+            stdin,
+            stdout,
+            stderr,
+        } => pump_pipes(stdin, stdout, stderr, opts, exit, &tx, rx, stdin_stalled).await,
+    };
+
+    let status_bytes = match exit_res {
+        Ok(0) => rk_stream::channel::status::success(),
+        Ok(code) => rk_stream::channel::status::exit_code(code),
+        Err(err) => rk_stream::channel::status::failure(err.message()),
+    };
+    drop(tx.send(ChannelMsg::Status(status_bytes)).await);
+}
+
+struct PtyStdinInner {
+    chunks: VecDeque<Bytes>,
+    queued_bytes: usize,
+    eof_requested: bool,
+    input_done: bool,
+    writer_closed: bool,
+}
+
+/// Bounded backpressured stdin queue for PTY sessions: splits large incoming frames into
+/// 64 KiB slices and awaits capacity rather than ever silently dropping stdin bytes, while
+/// `TIOCSWINSZ` resize events run on an independent out-of-band control channel.
+struct PtyStdinQueue {
+    inner: Mutex<PtyStdinInner>,
+    max_bytes: usize,
+    data_notify: Notify,
+    space_notify: Notify,
+}
+
+impl PtyStdinQueue {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(PtyStdinInner {
+                chunks: VecDeque::new(),
+                queued_bytes: 0,
+                eof_requested: false,
+                input_done: false,
+                writer_closed: false,
+            }),
+            max_bytes: max_bytes.max(PTY_STDIN_MIN_QUEUE_BYTES),
+            data_notify: Notify::new(),
+            space_notify: Notify::new(),
+        }
+    }
+
+    async fn push(&self, mut data: Bytes, stdin_stalled: Option<&watch::Sender<bool>>) {
+        while !data.is_empty() {
+            let take = data.len().min(PTY_STDIN_SLICE_BYTES);
+            let slice = data.split_to(take);
+            loop {
+                let notified = self.space_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let mut g = match self.inner.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if g.eof_requested || g.input_done || g.writer_closed {
+                        if let Some(flag) = stdin_stalled {
+                            flag.send_replace(false);
+                        }
+                        return;
+                    }
+                    if g.chunks.is_empty()
+                        || g.queued_bytes.saturating_add(slice.len()) <= self.max_bytes
+                    {
+                        g.queued_bytes = g.queued_bytes.saturating_add(slice.len());
+                        g.chunks.push_back(slice);
+                        drop(g);
+                        if let Some(flag) = stdin_stalled {
+                            flag.send_replace(false);
+                        }
+                        self.data_notify.notify_one();
+                        break;
+                    }
+                }
+                if let Some(flag) = stdin_stalled {
+                    flag.send_replace(true);
+                }
+                notified.await;
+            }
+        }
+    }
+
+    fn request_eof(&self) {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.eof_requested = true;
+        drop(g);
+        self.data_notify.notify_one();
+    }
+
+    fn finish_input(&self) {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.input_done = true;
+        drop(g);
+        self.data_notify.notify_one();
+    }
+
+    fn close_writer(&self) {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.writer_closed = true;
+        drop(g);
+        self.space_notify.notify_one();
+    }
+
+    async fn next(&self) -> Option<PtyStdinMsg> {
+        loop {
+            let notified = self.data_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = match self.inner.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if let Some(chunk) = g.chunks.pop_front() {
+                    g.queued_bytes = g.queued_bytes.saturating_sub(chunk.len());
+                    drop(g);
+                    self.space_notify.notify_one();
+                    return Some(PtyStdinMsg::Data(chunk));
+                }
+                if g.eof_requested {
+                    g.eof_requested = false;
+                    g.input_done = true;
+                    return Some(PtyStdinMsg::Close);
+                }
+                if g.input_done {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+enum PtyStdinMsg {
+    Data(Bytes),
+    Close,
+}
+
+async fn send_pty_eof_if_canonical(master_io: &FdIo, at_line_start: bool) {
+    let Ok(termios) = rustix::termios::tcgetattr(master_io.fd()) else {
+        return;
+    };
+    if !termios
+        .local_modes
+        .contains(rustix::termios::LocalModes::ICANON)
+    {
+        return;
+    }
+    let eof_byte = termios.special_codes[rustix::termios::SpecialCodeIndex::VEOF];
+    if eof_byte == 0 {
+        return;
+    }
+    if at_line_start {
+        drop(master_io.write_all(&[eof_byte]).await);
+    } else {
+        // Mid-line without a trailing newline: first VEOF flushes the buffered partial
+        // line to the reader, second VEOF on the now-empty canonical line delivers EOF.
+        drop(master_io.write_all(&[eof_byte, eof_byte]).await);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_pty(
+    master: std::os::fd::OwnedFd,
+    opts: StreamOptions,
+    exit: crate::backend::ExitFuture,
+    tx: &mpsc::Sender<ChannelMsg>,
+    mut rx: mpsc::Receiver<ChannelMsg>,
+    stdin_stalled: Option<watch::Sender<bool>>,
+    mut resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
+    max_ws_message: usize,
+) -> Result<i32, crate::error::BackendError> {
+    let master_io = match FdIo::new(master) {
+        Ok(io) => Arc::new(io),
+        Err(e) => return Err(crate::error::BackendError::from(e)),
+    };
+    let reader_io = Arc::clone(&master_io);
+    let out_tx = tx.clone();
+    let done_fut = async move {
+        let out_fut = async move {
+            if opts.stdout {
+                pump_fd_out(&reader_io, Channel::Stdout, &out_tx).await;
+            }
+        };
+        let ((), exit_res) = tokio::join!(out_fut, exit);
+        exit_res
+    };
+
+    let stdin_queue = Arc::new(PtyStdinQueue::new(max_ws_message));
+    let ctrl_queue = Arc::clone(&stdin_queue);
+    let ctrl_io = Arc::clone(&master_io);
+    let ctrl_fut = async move {
+        let mut stdin_open = opts.stdin;
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdin, data) if stdin_open => {
+                    ctrl_queue.push(data, stdin_stalled.as_ref()).await;
+                }
+                ChannelMsg::Resize(size) => {
+                    drop(set_tty_size(ctrl_io.fd(), size));
+                }
+                ChannelMsg::Close(Channel::Stdin) if stdin_open => {
+                    stdin_open = false;
+                    ctrl_queue.request_eof();
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref flag) = stdin_stalled {
+            flag.send_replace(false);
+        }
+        ctrl_queue.finish_input();
+    };
+
+    // Out-of-band resize channel: TIOCSWINSZ preempts full stdin without ever dropping
+    // a single byte of client stdin.
+    let resize_io = Arc::clone(&master_io);
+    let resize_fut = async move {
+        let Some(ref mut rrx) = resize_rx else {
+            return;
+        };
+        if let Some(size) = *rrx.borrow_and_update() {
+            drop(set_tty_size(resize_io.fd(), size));
+        }
+        while rrx.changed().await.is_ok() {
+            if let Some(size) = *rrx.borrow_and_update() {
+                drop(set_tty_size(resize_io.fd(), size));
+            }
+        }
+    };
+
+    let writer_io = Arc::clone(&master_io);
+    let writer_fut = async move {
+        let mut at_line_start = true;
+        while let Some(msg) = stdin_queue.next().await {
+            match msg {
+                PtyStdinMsg::Data(data) => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if writer_io.write_all(&data).await.is_err() {
+                        break;
+                    }
+                    at_line_start = data
+                        .last()
+                        .copied()
+                        .is_some_and(|b| b == b'\n' || b == b'\r');
+                }
+                PtyStdinMsg::Close => {
+                    send_pty_eof_if_canonical(&writer_io, at_line_start).await;
+                    break;
+                }
+            }
+        }
+        stdin_queue.close_writer();
+    };
+
+    tokio::pin!(done_fut);
+    tokio::pin!(ctrl_fut);
+    tokio::pin!(resize_fut);
+    tokio::pin!(writer_fut);
+
+    let mut ctrl_active = true;
+    let mut resize_active = true;
+    let mut writer_active = opts.stdin;
+    loop {
+        tokio::select! {
+            exit_res = &mut done_fut => return exit_res,
+            () = &mut resize_fut, if resize_active => {
+                resize_active = false;
+            }
+            () = &mut ctrl_fut, if ctrl_active => {
+                ctrl_active = false;
+            }
+            () = &mut writer_fut, if writer_active => {
+                writer_active = false;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_pipes(
+    stdin: Option<std::os::fd::OwnedFd>,
+    stdout: Option<std::os::fd::OwnedFd>,
+    stderr: Option<std::os::fd::OwnedFd>,
+    opts: StreamOptions,
+    exit: crate::backend::ExitFuture,
+    tx: &mpsc::Sender<ChannelMsg>,
+    mut rx: mpsc::Receiver<ChannelMsg>,
+    stdin_stalled: Option<watch::Sender<bool>>,
+) -> Result<i32, crate::error::BackendError> {
+    let stdin_io = if opts.stdin {
+        stdin
+            .map(FdIo::new)
+            .transpose()
+            .map_err(crate::error::BackendError::from)?
+    } else {
+        None
+    };
+    let stdout_io = if opts.stdout {
+        stdout
+            .map(FdIo::new)
+            .transpose()
+            .map_err(crate::error::BackendError::from)?
+    } else {
+        None
+    };
+    let stderr_io = if opts.stderr {
+        stderr
+            .map(FdIo::new)
+            .transpose()
+            .map_err(crate::error::BackendError::from)?
+    } else {
+        None
+    };
+
+    let out_tx = tx.clone();
+    let err_tx = tx.clone();
+    let done_fut = async move {
+        let out_fut = async move {
+            if let Some(fd) = stdout_io {
+                pump_fd_out(&fd, Channel::Stdout, &out_tx).await;
+            }
+        };
+        let err_fut = async move {
+            if let Some(fd) = stderr_io {
+                pump_fd_out(&fd, Channel::Stderr, &err_tx).await;
+            }
+        };
+        let ((), (), exit_res) = tokio::join!(out_fut, err_fut, exit);
+        exit_res
+    };
+
+    // Drive stdin writes independently of stdout/stderr reads so a blocked stdin pipe
+    // never stalls stdout/stderr draining (zero full-duplex deadlock).
+    let stdin_fut = async move {
+        let mut stdin_io = stdin_io;
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdin, data) => {
+                    if let Some(ref s) = stdin_io {
+                        if let Some(ref flag) = stdin_stalled {
+                            flag.send_replace(true);
+                        }
+                        let write_res = s.write_all(&data).await;
+                        if let Some(ref flag) = stdin_stalled {
+                            flag.send_replace(false);
+                        }
+                        if write_res.is_err() {
+                            stdin_io = None;
+                        }
+                    }
+                }
+                ChannelMsg::Close(Channel::Stdin) => {
+                    // Drop write end immediately so the process receives EOF on stdin.
+                    stdin_io = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref flag) = stdin_stalled {
+            flag.send_replace(false);
+        }
+        drop(stdin_io);
+    };
+
+    tokio::pin!(done_fut);
+    tokio::pin!(stdin_fut);
+
+    let mut stdin_active = true;
+    loop {
+        tokio::select! {
+            exit_res = &mut done_fut => return exit_res,
+            () = &mut stdin_fut, if stdin_active => {
+                stdin_active = false;
+            }
+        }
+    }
+}
+
+async fn pump_fd_out(fd: &FdIo, channel: Channel, tx: &mpsc::Sender<ChannelMsg>) {
+    let mut buf = vec![0u8; IO_CHUNK_BYTES];
+    loop {
+        match fd.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let slice = buf.get(..n).unwrap_or_default();
+                if tx
+                    .send(ChannelMsg::Data(channel, Bytes::copy_from_slice(slice)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn upgrade_error_response(err: &UpgradeError) -> Response<ResBody> {
+    let mut resp = body::text(err.status, format!("{}\n", err.reason));
+    if let Some(allow) = err.allow {
+        resp.headers_mut()
+            .insert(ALLOW, HeaderValue::from_static(allow));
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_ws_key_validation() {
+        assert!(is_valid_ws_key("dGhlIHNhbXBsZSBub25jZQ=="));
+        assert!(is_valid_ws_key("AAAAAAAAAAAAAAAAAAAAAA=="));
+        assert!(is_valid_ws_key("/////////////////////w=="));
+        // Wrong length
+        assert!(!is_valid_ws_key(""));
+        assert!(!is_valid_ws_key("short"));
+        assert!(!is_valid_ws_key("dGhlIHNhbXBsZSBub25jZQ==="));
+        // Missing padding
+        assert!(!is_valid_ws_key("dGhlIHNhbXBsZSBub25jZQAA"));
+        // Invalid base64 char
+        assert!(!is_valid_ws_key("dGhlIHNhbXBsZSBub25j!Q=="));
+        // Non-zero trailing padding bits ('R' has value 17 -> 17 & 0x0f != 0)
+        assert!(!is_valid_ws_key("dGhlIHNhbXBsZSBub25jZR=="));
+    }
+
+    #[test]
+    fn upgrade_negotiation_ws_spdy_method_and_exact_protocol_echo() {
+        let mut h = HeaderMap::new();
+        h.insert(HOST, HeaderValue::from_static("localhost:10250"));
+        h.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        h.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert(
+            HeaderName::from_static(HEADER_WS_VERSION),
+            HeaderValue::from_static("13"),
+        );
+        h.insert(
+            HeaderName::from_static(HEADER_WS_KEY),
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
+        h.insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            HeaderValue::from_static("v5.channel.k8s.io, v4.channel.k8s.io"),
+        );
+        let up = negotiate_upgrade(Version::HTTP_11, &Method::GET, &h).unwrap();
+        assert_eq!(
+            up,
+            ExecUpgrade::WebSocket {
+                protocol: StreamProtocol::V5,
+                wire_protocol: "v5.channel.k8s.io",
+                accept: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".into(),
+            }
+        );
+
+        // HTTP/1.0 WebSocket upgrade rejected with 400 (RFC 6455 §4.2.1).
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_10, &Method::GET, &h)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Missing or empty Host header rejected with 400 (RFC 6455 §4.2.1).
+        let mut no_host = h.clone();
+        no_host.remove(HOST);
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::GET, &no_host)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        no_host.insert(HOST, HeaderValue::from_static("   "));
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::GET, &no_host)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+
+        // POST with Upgrade: websocket must be rejected with 405 Method Not Allowed.
+        let err = negotiate_upgrade(Version::HTTP_11, &Method::POST, &h).unwrap_err();
+        assert_eq!(err.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(err.allow, Some("GET"));
+
+        // Exact client-offered token `v1.channel.k8s.io` must be echoed verbatim (not rewritten to `channel.k8s.io`).
+        h.insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            HeaderValue::from_static("v1.channel.k8s.io"),
+        );
+        let up_v1 = negotiate_upgrade(Version::HTTP_11, &Method::GET, &h).unwrap();
+        assert_eq!(
+            up_v1,
+            ExecUpgrade::WebSocket {
+                protocol: StreamProtocol::V1,
+                wire_protocol: "v1.channel.k8s.io",
+                accept: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".into(),
+            }
+        );
+        let resp = upgrade_response(&up_v1);
+        assert_eq!(
+            resp.headers().get("sec-websocket-protocol").unwrap(),
+            "v1.channel.k8s.io"
+        );
+
+        // Invalid Sec-WebSocket-Key rejected with 400.
+        h.insert(
+            HeaderName::from_static(HEADER_WS_KEY),
+            HeaderValue::from_static("not-16-bytes"),
+        );
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::GET, &h)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Non-upgrade rejected.
+        assert!(negotiate_upgrade(Version::HTTP_11, &Method::GET, &HeaderMap::new()).is_err());
+    }
+
+    #[test]
+    fn spdy_upgrade_requires_http11_and_single_non_empty_host() {
+        let mut spdy = HeaderMap::new();
+        spdy.insert(HOST, HeaderValue::from_static("localhost:10250"));
+        spdy.insert(CONNECTION, HeaderValue::from_static("keep-alive, Upgrade"));
+        spdy.insert(UPGRADE, HeaderValue::from_static("SPDY/3.1"));
+        spdy.insert(
+            HeaderName::from_static(HEADER_STREAM_PROTOCOL),
+            HeaderValue::from_static("v5.channel.k8s.io, v4.channel.k8s.io"),
+        );
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::POST, &spdy).unwrap(),
+            ExecUpgrade::Spdy {
+                protocol: StreamProtocol::V4,
+                wire_protocol: "v4.channel.k8s.io",
+            }
+        );
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_10, &Method::POST, &spdy)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        let mut spdy_no_host = spdy.clone();
+        spdy_no_host.remove(HOST);
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::POST, &spdy_no_host)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        spdy_no_host.insert(HOST, HeaderValue::from_static("   "));
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::POST, &spdy_no_host)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        let mut spdy_dup_host = spdy.clone();
+        spdy_dup_host.append(HOST, HeaderValue::from_static("other:10250"));
+        assert_eq!(
+            negotiate_upgrade(Version::HTTP_11, &Method::POST, &spdy_dup_host)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}

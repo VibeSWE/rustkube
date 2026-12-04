@@ -14,10 +14,14 @@
 //! naming a nonexistent channel) is fatal.
 
 use bytes::{Buf, Bytes, BytesMut};
-use std::future::poll_fn;
+use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
 use std::task::Poll;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use super::frame::{CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec, opcode};
 use crate::Role;
@@ -208,15 +212,95 @@ impl ExecCodec {
     }
 }
 
+/// Backpressure and liveness tuning for [`serve_exec_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecWsConfig {
+    /// Maximum decoded inbound events queued while `set.tx` is full. Default: `16`.
+    pub max_pending_events: usize,
+    /// Maximum aggregate payload bytes queued while `set.tx` is full, enforced strictly
+    /// (`queued + next <= max`; an empty queue still admits one frame larger than a tiny
+    /// cap). One further decoded data frame may be parked; only then do socket reads
+    /// pause. Default: `1 MiB`.
+    pub max_pending_bytes: usize,
+    /// Cadence of unsolicited WebSocket `Ping` probes while inbound backpressure is
+    /// active (only with a `pong_timeout`: a probe nobody times out detects nothing).
+    /// Default: `5s`.
+    pub backpressure_ping_interval: Duration,
+    /// Maximum time to wait for a `Pong` after a liveness `Ping` is requested, also
+    /// bounding every socket write/flush/shutdown issued meanwhile and every write left
+    /// once socket reads are over. The Pong wait (never an in-progress write) is suspended
+    /// while socket reads are paused by a parked data frame (a Pong could not be observed).
+    ///
+    /// `None` disables every liveness timer — Pong and write deadlines, backpressure probes
+    /// and the `close_send_timeout` bound — so the pump never touches the Tokio time driver
+    /// (what plain [`serve_exec`] uses). Default: `Some(10s)`.
+    pub pong_timeout: Option<Duration>,
+    /// Bound on waiting for writer-queue room for a `Close` reply when that queue is full
+    /// (an expired wait is an error). An ordinary close never waits. Applies only with a
+    /// `pong_timeout`. Default: `2s`.
+    pub close_send_timeout: Duration,
+}
+
+impl Default for ExecWsConfig {
+    fn default() -> Self {
+        Self {
+            max_pending_events: 16,
+            max_pending_bytes: 1024 * 1024,
+            backpressure_ping_interval: Duration::from_secs(5),
+            pong_timeout: Some(Duration::from_secs(10)),
+            close_send_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Optional hooks and tuning passed to [`serve_exec_with_options`].
+#[derive(Debug)]
+pub struct ExecWsOptions {
+    /// Backpressure and Pong-timeout configuration.
+    pub config: ExecWsConfig,
+    /// Optional external trigger for unsolicited WebSocket `Ping` frames (e.g. when a
+    /// downstream pipe write is stalled).
+    pub ping_rx: Option<mpsc::Receiver<()>>,
+    /// Optional out-of-band resize channel (`latest-wins`, O(1) memory) so `Resize`
+    /// events preempt backpressured stdin without touching `set.tx`.
+    pub resize_tx: Option<watch::Sender<Option<TerminalSize>>>,
+    /// After the peer's Close (or EOF), wait for the consumer to take every
+    /// already-decoded event before `set.tx` drops (default `true`: a WebSocket client
+    /// still receives every buffered stdout frame and the final `Status`, in order).
+    ///
+    /// With `false` (kubelet server side) the Close is echoed, queued events are handed
+    /// over only while `set.tx` has room (`try_send`, FIFO, stopping at the first that does
+    /// not fit) and `set.tx` then drops at once, so unread stdin for a child that never
+    /// reads it can neither hang the session nor pin its permits.
+    pub drain_inbound_on_close: bool,
+}
+
+impl Default for ExecWsOptions {
+    fn default() -> Self {
+        Self {
+            config: ExecWsConfig::default(),
+            ping_rx: None,
+            resize_tx: None,
+            drain_inbound_on_close: true,
+        }
+    }
+}
+
 /// Pump a WebSocket exec/attach transport ⇄ a [`ChannelSet`] until the closing handshake
 /// completes.
 ///
-/// Decoded client/server messages go to `set.tx` (awaiting capacity, so a slow consumer
-/// pauses socket reads); messages from `set.rx` are encoded to the socket. When `set.rx`
-/// ends, a normal Close frame is sent; the pump returns once the peer's Close (or EOF)
-/// arrives. Pings are answered. With `ready` (server side), the codec is restricted to
-/// the request's channels and the ready signal is sent first. `codec` must have been
-/// built for `role`.
+/// Decoded client/server messages go to `set.tx` through a strictly bounded queue (a slow
+/// consumer eventually pauses socket reads; control frames are serviced until then);
+/// messages from `set.rx` are encoded to the socket. When `set.rx` ends, a normal Close
+/// frame is sent. When the peer's Close (or EOF) arrives it is echoed at once, and every
+/// already-decoded event is still delivered to `set.tx` before the pump returns. Pings are
+/// answered. With `ready` (server side), the codec is restricted to the request's channels
+/// and the ready signal is sent first. `codec` must have been built for `role`.
+///
+/// No liveness deadlines are enforced (`pong_timeout: None`; see
+/// [`serve_exec_with_options`] for them), so the pump never creates a Tokio timer and runs
+/// on a runtime without a time driver — even when the transport's Close write, flush or
+/// shutdown returns `Poll::Pending`.
 pub async fn serve_exec<T>(
     io: T,
     role: Role,
@@ -224,6 +308,70 @@ pub async fn serve_exec<T>(
     set: ChannelSet,
     ready: Option<StreamOptions>,
     max_message: usize,
+) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite,
+{
+    serve_exec_with_options(
+        io,
+        role,
+        codec,
+        set,
+        ready,
+        max_message,
+        ExecWsOptions {
+            config: ExecWsConfig {
+                pong_timeout: None,
+                ..ExecWsConfig::default()
+            },
+            ..ExecWsOptions::default()
+        },
+    )
+    .await
+}
+
+/// Like [`serve_exec`], with an optional channel triggering unsolicited WebSocket `Ping`
+/// frames (e.g. for peer-liveness detection while inbound backpressure is active).
+pub async fn serve_exec_with_ping<T>(
+    io: T,
+    role: Role,
+    codec: ExecCodec,
+    set: ChannelSet,
+    ready: Option<StreamOptions>,
+    max_message: usize,
+    ping_rx: mpsc::Receiver<()>,
+) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite,
+{
+    serve_exec_with_options(
+        io,
+        role,
+        codec,
+        set,
+        ready,
+        max_message,
+        ExecWsOptions {
+            ping_rx: Some(ping_rx),
+            ..ExecWsOptions::default()
+        },
+    )
+    .await
+}
+
+/// Like [`serve_exec`], with explicit backpressure/liveness configuration (Pong and write
+/// deadlines by default), unsolicited `Ping` trigger, optional out-of-band resize delivery
+/// and Close-drain policy. Timers are created lazily — only once a deadline is armed *and*
+/// an operation is actually pending, a backpressure probe is due or the writer queue is
+/// full — so ordinary traffic and an ordinary close need no Tokio time driver.
+pub async fn serve_exec_with_options<T>(
+    io: T,
+    role: Role,
+    codec: ExecCodec,
+    set: ChannelSet,
+    ready: Option<StreamOptions>,
+    max_message: usize,
+    options: ExecWsOptions,
 ) -> Result<()>
 where
     T: AsyncRead + AsyncWrite,
@@ -237,115 +385,793 @@ where
     };
     let (rd, wr) = tokio::io::split(io);
     let ChannelSet { tx, rx } = set;
+    let config = options.config;
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(4);
-    let reader = exec_read_loop(rd, role, codec.clone(), tx, ctrl_tx, max_message);
-    let writer = exec_write_loop(wr, role, codec, rx, ctrl_rx, ready);
+    let (liveness_ping_tx, liveness_ping_rx) = mpsc::channel::<()>(2);
+    let (pong_tx, pong_rx) = watch::channel::<u64>(0);
+    let (paused_tx, paused_rx) = watch::channel(false);
+    let mut inbound = Inbound::new(
+        codec.clone(),
+        tx,
+        ctrl_tx,
+        pong_tx,
+        options.resize_tx,
+        config,
+    );
+    inbound.drain_on_close = options.drain_inbound_on_close;
+    let reader = exec_read_loop(
+        rd,
+        role,
+        inbound,
+        liveness_ping_tx,
+        paused_tx,
+        max_message,
+        config,
+    );
+    let live = Liveness::new(
+        config.pong_timeout,
+        pong_rx,
+        paused_rx,
+        options.ping_rx,
+        liveness_ping_rx,
+    );
+    let writer = exec_write_loop(wr, role, codec, rx, ctrl_rx, live, ready);
     // A reader failure queues `Close(1002)` for the writer: let the writer put it on the
-    // wire (and flush) before the reader's error is reported.
+    // wire (and flush, bounded by `pong_timeout`) before the reader's error is reported.
+    // A writer error (Pong timeout, stalled write, EPIPE) cancels the reader immediately.
     join2_drain(Box::pin(reader), Box::pin(writer)).await
 }
 
+fn msg_payload_len(msg: &ChannelMsg) -> usize {
+    match msg {
+        ChannelMsg::Data(_, b) | ChannelMsg::Status(b) => b.len(),
+        ChannelMsg::Close(_) | ChannelMsg::Resize(_) => 0,
+    }
+}
+
+/// `now + d`, saturating far in the future instead of panicking on overflow.
+fn instant_after(d: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(d)
+        .or_else(|| now.checked_add(Duration::from_secs(1 << 30)))
+        .unwrap_or(now)
+}
+
+/// Strictly bounded FIFO of decoded inbound events waiting for `set.tx` capacity, plus an
+/// O(1) latest-wins `Resize` slot (used only without an out-of-band `resize_tx`).
+///
+/// Admission is strict: an event is queued only while `len < max_pending_events` **and**
+/// `bytes + payload <= max_pending_bytes`. The single exception is an *empty* FIFO, which
+/// always admits one event so a frame (itself capped by `max_message`) larger than a tiny
+/// custom `max_pending_bytes` cannot wedge the stream. Hence queued bytes never exceed
+/// `max(max_pending_bytes, largest single frame)`, and never exceed `max_pending_bytes`
+/// whenever each frame fits it (two 600 KiB frames never share a 1 MiB FIFO).
+#[derive(Debug)]
+struct PendingInbound {
+    data: VecDeque<ChannelMsg>,
+    bytes: usize,
+    resize: Option<TerminalSize>,
+    max_events: usize,
+    max_bytes: usize,
+}
+
+impl PendingInbound {
+    fn new(config: ExecWsConfig) -> Self {
+        Self {
+            data: VecDeque::new(),
+            bytes: 0,
+            resize: None,
+            max_events: config.max_pending_events.max(1),
+            max_bytes: config.max_pending_bytes.max(1),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.data.is_empty() && self.resize.is_none()
+    }
+
+    /// Queue `msg`, or hand it back when it does not fit (the caller parks it and pauses
+    /// socket reads). A `Resize` always fits: it overwrites the latest-wins slot.
+    fn offer(&mut self, msg: ChannelMsg) -> Option<ChannelMsg> {
+        if let ChannelMsg::Resize(size) = msg {
+            self.resize = Some(size);
+            return None;
+        }
+        let len = msg_payload_len(&msg);
+        let fits = self.data.is_empty()
+            || (self.data.len() < self.max_events
+                && self.bytes.saturating_add(len) <= self.max_bytes);
+        if !fits {
+            return Some(msg);
+        }
+        self.bytes = self.bytes.saturating_add(len);
+        self.data.push_back(msg);
+        None
+    }
+
+    /// Next event to deliver. The latest `Resize` preempts queued data; because every
+    /// `Resize` overwrites the slot, an older size is never delivered after a newer one.
+    fn pop_next(&mut self) -> Option<ChannelMsg> {
+        if let Some(size) = self.resize.take() {
+            return Some(ChannelMsg::Resize(size));
+        }
+        let ev = self.data.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(msg_payload_len(&ev));
+        Some(ev)
+    }
+
+    fn clear(&mut self) {
+        self.data.clear();
+        self.bytes = 0;
+        self.resize = None;
+    }
+}
+
+/// What one decoded WebSocket message asks the reader to do next.
+enum Flow {
+    Continue,
+    Close(Option<(u16, Bytes)>),
+    Fail(Error),
+}
+
+/// What [`Inbound::wait`] woke up for.
+enum ReadStep {
+    Permit(std::result::Result<mpsc::OwnedPermit<ChannelMsg>, mpsc::error::SendError<()>>),
+    PongPermit(std::result::Result<mpsc::OwnedPermit<Message>, mpsc::error::SendError<()>>),
+    Read(std::io::Result<usize>),
+    PingTick,
+}
+
+/// Reader-side state of [`exec_read_loop`].
+struct Inbound {
+    codec: ExecCodec,
+    tx: mpsc::Sender<ChannelMsg>,
+    ctrl: mpsc::Sender<Message>,
+    pong_tx: watch::Sender<u64>,
+    resize_tx: Option<watch::Sender<Option<TerminalSize>>>,
+    pending: PendingInbound,
+    /// One decoded data event that did not fit `pending`: socket reads pause (and only
+    /// then) until the consumer frees enough room for it.
+    stalled: Option<ChannelMsg>,
+    /// Latest `Ping` payload not yet answered because `ctrl` was full (RFC 6455 §5.5.3:
+    /// answering the most recent Ping suffices).
+    pong_due: Option<Bytes>,
+    /// [`ExecWsOptions::drain_inbound_on_close`].
+    drain_on_close: bool,
+}
+
+impl Inbound {
+    fn new(
+        codec: ExecCodec,
+        tx: mpsc::Sender<ChannelMsg>,
+        ctrl: mpsc::Sender<Message>,
+        pong_tx: watch::Sender<u64>,
+        resize_tx: Option<watch::Sender<Option<TerminalSize>>>,
+        config: ExecWsConfig,
+    ) -> Self {
+        Self {
+            codec,
+            tx,
+            ctrl,
+            pong_tx,
+            resize_tx,
+            pending: PendingInbound::new(config),
+            stalled: None,
+            pong_due: None,
+            drain_on_close: true,
+        }
+    }
+
+    fn on_message(&mut self, msg: Message) -> Flow {
+        match msg {
+            Message::Binary(payload) => match self.codec.decode(payload) {
+                Ok(Some(ev)) => {
+                    self.on_event(ev);
+                    Flow::Continue
+                }
+                Ok(None) => Flow::Continue,
+                Err(err) => Flow::Fail(err),
+            },
+            Message::Text(_) => {
+                Flow::Fail(Error::Protocol("text message on a binary channel protocol"))
+            }
+            Message::Ping(data) => {
+                if self.pong_due.is_some() {
+                    self.pong_due = Some(data);
+                } else if let Err(mpsc::error::TrySendError::Full(Message::Pong(data))) =
+                    self.ctrl.try_send(Message::Pong(data))
+                {
+                    self.pong_due = Some(data);
+                }
+                Flow::Continue
+            }
+            Message::Pong(_) => {
+                self.pong_tx.send_modify(|n| *n = n.wrapping_add(1));
+                Flow::Continue
+            }
+            Message::Close(reason) => Flow::Close(reason.map(|(code, _)| (code, Bytes::new()))),
+        }
+    }
+
+    /// Route one decoded event: `Resize` out-of-band when possible, otherwise straight to
+    /// `set.tx` when nothing is queued ahead of it, otherwise into the bounded FIFO — or
+    /// park it in `stalled` when it does not fit.
+    fn on_event(&mut self, ev: ChannelMsg) {
+        if let (ChannelMsg::Resize(size), Some(rtx)) = (&ev, &self.resize_tx) {
+            rtx.send_replace(Some(*size));
+            return;
+        }
+        let ev = if self.pending.is_empty() {
+            match self.tx.try_send(ev) {
+                Err(mpsc::error::TrySendError::Full(ev)) => ev,
+                // Delivered, or the consumer is gone (dropped, as upstream does).
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+            }
+        } else {
+            ev
+        };
+        self.stalled = self.pending.offer(ev);
+    }
+
+    fn on_permit(
+        &mut self,
+        permit: std::result::Result<mpsc::OwnedPermit<ChannelMsg>, mpsc::error::SendError<()>>,
+    ) {
+        let Ok(permit) = permit else {
+            // The consumer is gone: nothing queued can ever be delivered.
+            self.pending.clear();
+            self.stalled = None;
+            return;
+        };
+        if let Some(ev) = self.pending.pop_next() {
+            permit.send(ev);
+        }
+        if let Some(ev) = self.stalled.take() {
+            self.stalled = self.pending.offer(ev);
+        }
+    }
+
+    fn on_pong_permit(
+        &mut self,
+        permit: std::result::Result<mpsc::OwnedPermit<Message>, mpsc::error::SendError<()>>,
+    ) {
+        if let (Ok(permit), Some(data)) = (permit, self.pong_due.take()) {
+            permit.send(Message::Pong(data));
+        }
+    }
+
+    /// Wait for consumer capacity (while events are queued), `ctrl` capacity (while a Pong
+    /// is owed), more socket bytes (unless a frame is parked) or the next liveness tick.
+    async fn wait<R: AsyncRead + Unpin>(
+        &self,
+        rd: &mut R,
+        buf: &mut BytesMut,
+        tick: Option<Instant>,
+    ) -> ReadStep {
+        let mut reserve = pin!((!self.pending.is_empty()).then(|| self.tx.clone().reserve_owned()));
+        let mut pong = pin!(
+            self.pong_due
+                .is_some()
+                .then(|| self.ctrl.clone().reserve_owned())
+        );
+        let mut read = pin!(if self.stalled.is_none() {
+            Some(rd.read_buf(buf))
+        } else {
+            None
+        });
+        let mut tick = pin!(tick.map(tokio::time::sleep_until));
+        poll_fn(|cx| {
+            if let Some(Poll::Ready(res)) = reserve.as_mut().as_pin_mut().map(|f| f.poll(cx)) {
+                return Poll::Ready(ReadStep::Permit(res));
+            }
+            if let Some(Poll::Ready(res)) = pong.as_mut().as_pin_mut().map(|f| f.poll(cx)) {
+                return Poll::Ready(ReadStep::PongPermit(res));
+            }
+            if let Some(Poll::Ready(res)) = read.as_mut().as_pin_mut().map(|f| f.poll(cx)) {
+                return Poll::Ready(ReadStep::Read(res));
+            }
+            if let Some(Poll::Ready(())) = tick.as_mut().as_pin_mut().map(|f| f.poll(cx)) {
+                return Poll::Ready(ReadStep::PingTick);
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// The peer closed (`close` holds the echo) or hit EOF (`None`): echo the Close at
+    /// once, then hand over every already-decoded event — coalesced `Resize`, the FIFO, the
+    /// parked frame — in order before `set.tx` drops. With `drain_on_close`, waits for the consumer
+    /// (stopping early only if it dropped its receiver); without, hands over only what
+    /// fits right now, so a consumer that never reads cannot hang the close. A Close echo
+    /// that could not be queued is reported as an error.
+    async fn finish(
+        mut self,
+        close: Option<Option<(u16, Bytes)>>,
+        close_send_timeout: Option<Duration>,
+    ) -> Result<()> {
+        let reply = match close {
+            Some(echo) => send_close_reply(&self.ctrl, echo, close_send_timeout).await,
+            None => Ok(()),
+        };
+        while let Some(ev) = self.pending.pop_next().or_else(|| self.stalled.take()) {
+            let delivered = if self.drain_on_close {
+                self.tx.send(ev).await.is_ok()
+            } else {
+                self.tx.try_send(ev).is_ok()
+            };
+            if !delivered {
+                break;
+            }
+        }
+        reply
+    }
+}
+
+/// Inbound pump: socket → `set.tx`.
+///
+/// While no frame is parked, socket reads never stop, so `Ping` (→ `Pong`), `Pong`
+/// (→ liveness), `Resize` (→ out-of-band / latest-wins slot) and `Close` are serviced even
+/// when [`PendingInbound`] is full. Only a data frame that does not fit is parked (one
+/// slot) and pauses reads until the consumer frees room; the pause is published on
+/// `paused_tx` so the writer never enforces a Pong deadline whose Pong it cannot see. On
+/// `Close` (or EOF) every already-decoded event is still handed over, in order (see
+/// [`ExecWsOptions::drain_inbound_on_close`]).
 async fn exec_read_loop<R: AsyncRead + Unpin>(
     mut rd: R,
     role: Role,
-    mut codec: ExecCodec,
-    tx: mpsc::Sender<ChannelMsg>,
-    ctrl: mpsc::Sender<Message>,
+    mut inb: Inbound,
+    liveness_ping_tx: mpsc::Sender<()>,
+    paused_tx: watch::Sender<bool>,
     max_message: usize,
+    config: ExecWsConfig,
 ) -> Result<()> {
+    // Every reader-side timer (Close-queue wait, backpressure probes) needs a Pong deadline.
+    let close_send_timeout = config.pong_timeout.map(|_| config.close_send_timeout);
     let mut ws = WsCodec::new(role, max_message);
     let mut buf = BytesMut::with_capacity(8 * 1024);
-    loop {
-        let msg = match ws.decode(&mut buf) {
-            Ok(Some(msg)) => msg,
-            Ok(None) => {
-                if rd.read_buf(&mut buf).await? == 0 {
-                    return Ok(());
+    let mut next_tick: Option<Instant> = None;
+    let close = 'pump: loop {
+        while inb.stalled.is_none() {
+            let flow = match ws.decode(&mut buf) {
+                Ok(Some(msg)) => inb.on_message(msg),
+                Ok(None) => break,
+                Err(err) => Flow::Fail(err),
+            };
+            match flow {
+                Flow::Continue => {}
+                Flow::Close(echo) => break 'pump Some(echo),
+                Flow::Fail(err) => {
+                    return close_with_protocol_error(&inb.ctrl, err, close_send_timeout).await;
                 }
-                continue;
             }
-            Err(err) => return close_with_protocol_error(&ctrl, err).await,
-        };
-        match msg {
-            Message::Binary(payload) => match codec.decode(payload) {
-                // The local consumer may have gone away; keep draining until Close.
-                Ok(Some(event)) => {
-                    drop(tx.send(event).await);
+        }
+        let paused = inb.stalled.is_some();
+        if *paused_tx.borrow() != paused {
+            paused_tx.send_replace(paused);
+        }
+        // Probe liveness periodically while inbound backpressure is active.
+        if inb.pending.is_empty() || config.pong_timeout.is_none() {
+            next_tick = None;
+        } else if next_tick.is_none() {
+            next_tick = Some(instant_after(config.backpressure_ping_interval));
+        }
+        match inb.wait(&mut rd, &mut buf, next_tick).await {
+            ReadStep::Permit(permit) => inb.on_permit(permit),
+            ReadStep::PongPermit(permit) => inb.on_pong_permit(permit),
+            ReadStep::Read(Ok(0)) => break 'pump None,
+            ReadStep::Read(Ok(_)) => {}
+            ReadStep::Read(Err(err)) => return Err(err.into()),
+            ReadStep::PingTick => {
+                let _sent = liveness_ping_tx.try_send(());
+                next_tick = Some(instant_after(config.backpressure_ping_interval));
+            }
+        }
+    };
+    // Socket reads are over: Pongs can no longer be observed.
+    paused_tx.send_replace(true);
+    inb.finish(close, close_send_timeout).await
+}
+
+/// Hand a `Close` reply to the writer task.
+///
+/// An ordinary close finds room in `ctrl` and completes synchronously via `try_send` —
+/// no timer, so it works without a Tokio time driver. Only when `ctrl` is full does it
+/// wait — bounded by `timeout` when one is configured, and an expired wait is an error
+/// (`TimedOut`), never a silent `Ok`. A writer that already exited needs no echo (`Ok`).
+async fn send_close_reply(
+    ctrl: &mpsc::Sender<Message>,
+    echo: Option<(u16, Bytes)>,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    let msg = match ctrl.try_send(Message::Close(echo)) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+        Err(mpsc::error::TrySendError::Full(msg)) => msg,
+    };
+    let Some(timeout) = timeout else {
+        // No timers configured: the writer drains `ctrl` (or exits, failing the send).
+        let _queued_or_writer_gone = ctrl.send(msg).await;
+        return Ok(());
+    };
+    match tokio::time::timeout(timeout, ctrl.send(msg)).await {
+        // Queued, or the writer exited meanwhile.
+        Ok(_queued_or_writer_gone) => Ok(()),
+        Err(_elapsed) => Err(close_reply_timed_out()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn close_reply_timed_out() -> Error {
+    Error::Io(std::io::ErrorKind::TimedOut)
+}
+
+/// Ask the writer to send `Close(1002)` and fail with `err`.
+async fn close_with_protocol_error(
+    ctrl: &mpsc::Sender<Message>,
+    err: Error,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    // This fails either way; the protocol violation (root cause) outranks a Close-queue
+    // timeout.
+    let _close_queued =
+        send_close_reply(ctrl, Some((CLOSE_PROTOCOL_ERROR, Bytes::new())), timeout).await;
+    Err(err)
+}
+
+/// A non-completion wake-up of [`Liveness::poll_once`].
+#[derive(Debug, Clone, Copy)]
+enum LiveEvent {
+    PingRequested,
+    PongSeen,
+    PauseChanged,
+    ReaderGone,
+    Timeout,
+}
+
+enum Polled<T> {
+    Done(T),
+    Live(LiveEvent),
+}
+
+/// Writer-side peer liveness.
+///
+/// A Ping request arms the Pong deadline *before* the Ping is written, and every socket
+/// write, flush and shutdown is raced against it, so neither a silent peer nor a stalled
+/// write can outlive `pong_timeout`. Two views of the one deadline are enforced:
+///
+/// * [`Liveness::effective_pong_deadline`] (idle wait for the next writer event) is
+///   suspended while the reader has paused socket reads (a parked data frame: a Pong could
+///   not be seen) and restarts in full when reads resume.
+/// * [`Liveness::effective_io_deadline`] (an in-progress write/flush/shutdown) is never
+///   suspended: a paused reader only extends it to a full `pong_timeout` from the start of
+///   that operation, so a parked frame plus a stalled socket write still terminates.
+///
+/// Once the reader is gone, remaining writes are bounded by `pong_timeout`. Without a
+/// `pong_timeout` no deadline is ever armed. Timers are created lazily — only once a
+/// deadline is armed *and* an operation is actually pending — so ordinary traffic and
+/// Close need no Tokio time driver.
+struct Liveness {
+    timeout: Option<Duration>,
+    pong_rx: watch::Receiver<u64>,
+    paused_rx: watch::Receiver<bool>,
+    ping_rx: Option<mpsc::Receiver<()>>,
+    liveness_rx: Option<mpsc::Receiver<()>>,
+    reader_alive: bool,
+    /// A Ping is outstanding (its deadline is running unless reads are paused).
+    awaiting: bool,
+    /// A requested Ping has not been encoded yet.
+    ping_due: bool,
+    /// Our Close went out: no further Pings.
+    closing: bool,
+    deadline: Option<Instant>,
+}
+
+impl Liveness {
+    fn new(
+        timeout: Option<Duration>,
+        pong_rx: watch::Receiver<u64>,
+        paused_rx: watch::Receiver<bool>,
+        ping_rx: Option<mpsc::Receiver<()>>,
+        liveness_rx: mpsc::Receiver<()>,
+    ) -> Self {
+        Self {
+            timeout,
+            pong_rx,
+            paused_rx,
+            ping_rx,
+            liveness_rx: Some(liveness_rx),
+            reader_alive: true,
+            awaiting: false,
+            ping_due: false,
+            closing: false,
+            deadline: None,
+        }
+    }
+
+    /// Start the Pong deadline (if no probe is outstanding). Only a Pong arriving after
+    /// this point clears it.
+    fn arm(&mut self) {
+        if !self.awaiting {
+            self.pong_rx.borrow_and_update();
+            self.awaiting = true;
+            if self.reader_alive {
+                self.deadline = self.timeout.map(instant_after);
+            }
+        }
+    }
+
+    /// Whether the reader has paused socket reads (a parked inbound data frame).
+    fn reads_paused(&self) -> bool {
+        self.reader_alive && *self.paused_rx.borrow()
+    }
+
+    /// Deadline enforced while idle (waiting for the Pong): none while socket reads are
+    /// paused, since the Pong could not be observed.
+    fn effective_pong_deadline(&self) -> Option<Instant> {
+        if self.reads_paused() {
+            None
+        } else {
+            self.deadline
+        }
+    }
+
+    /// Deadline enforced on an in-progress socket write/flush/shutdown: never disabled by
+    /// paused reads. While paused (the Pong wait is suspended, so `deadline` may be stale)
+    /// the operation still gets a full `pong_timeout` from its start, held in `op_floor`
+    /// (computed once per operation, lazily).
+    fn effective_io_deadline(&self, op_floor: &mut Option<Instant>) -> Option<Instant> {
+        let deadline = self.deadline?;
+        if !self.reads_paused() {
+            return Some(deadline);
+        }
+        let floor = *op_floor.get_or_insert_with(|| self.timeout.map_or(deadline, instant_after));
+        Some(deadline.max(floor))
+    }
+
+    /// Apply a liveness event. Returns `Ok(true)` when a new Ping was requested and
+    /// `Err(ConnectionClosed)` when the deadline expired.
+    fn apply(&mut self, ev: LiveEvent) -> Result<bool> {
+        match ev {
+            LiveEvent::PingRequested => {
+                if self.closing {
+                    return Ok(false);
                 }
-                Ok(None) => {}
-                Err(err) => return close_with_protocol_error(&ctrl, err).await,
-            },
-            Message::Text(_) => {
-                let err = Error::Protocol("text message on a binary channel protocol");
-                return close_with_protocol_error(&ctrl, err).await;
+                self.arm();
+                self.ping_due = true;
+                return Ok(true);
             }
-            Message::Ping(data) => {
-                // Writer task may already have exited.
-                drop(ctrl.send(Message::Pong(data)).await);
+            LiveEvent::PongSeen => {
+                self.awaiting = false;
+                if self.reader_alive {
+                    self.deadline = None;
+                }
             }
-            Message::Pong(_) => {}
-            Message::Close(reason) => {
-                let echo = reason.map(|(code, _)| (code, Bytes::new()));
-                // Writer task may already have exited.
-                drop(ctrl.send(Message::Close(echo)).await);
-                return Ok(());
+            LiveEvent::PauseChanged => {
+                if self.awaiting && !*self.paused_rx.borrow() {
+                    // Reads resumed: give the peer a full window to answer.
+                    self.deadline = self.timeout.map(instant_after);
+                }
+            }
+            LiveEvent::ReaderGone => {
+                self.reader_alive = false;
+                // Remaining writes are bounded — only when deadlines are configured, so
+                // a timer-free pump stays timer-free through its Close.
+                self.deadline = self.timeout.map(instant_after);
+            }
+            LiveEvent::Timeout => return Err(Error::ConnectionClosed),
+        }
+        Ok(false)
+    }
+
+    /// Poll `fut` (first, so a ready operation never creates a timer) and the liveness
+    /// inputs until one of them fires; `deadline` is the caller's view of the deadline.
+    async fn poll_once<F: Future>(
+        &mut self,
+        mut fut: Pin<&mut F>,
+        deadline: Option<Instant>,
+    ) -> Polled<F::Output> {
+        let reader_alive = self.reader_alive;
+        let awaiting = self.awaiting;
+        let Self {
+            pong_rx,
+            paused_rx,
+            ping_rx,
+            liveness_rx,
+            ..
+        } = self;
+        let mut pong_changed = pin!(if reader_alive && awaiting {
+            Some(pong_rx.changed())
+        } else {
+            None
+        });
+        let mut paused_changed = pin!(if reader_alive {
+            Some(paused_rx.changed())
+        } else {
+            None
+        });
+        let mut sleep = pin!(None::<tokio::time::Sleep>);
+        poll_fn(|cx| {
+            if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+                return Poll::Ready(Polled::Done(out));
+            }
+            if let Some(Poll::Ready(res)) = paused_changed.as_mut().as_pin_mut().map(|f| f.poll(cx))
+            {
+                return Poll::Ready(Polled::Live(if res.is_ok() {
+                    LiveEvent::PauseChanged
+                } else {
+                    LiveEvent::ReaderGone
+                }));
+            }
+            if let Some(Poll::Ready(res)) = pong_changed.as_mut().as_pin_mut().map(|f| f.poll(cx)) {
+                return Poll::Ready(Polled::Live(if res.is_ok() {
+                    LiveEvent::PongSeen
+                } else {
+                    LiveEvent::ReaderGone
+                }));
+            }
+            if poll_ping_request(ping_rx, cx) || poll_ping_request(liveness_rx, cx) {
+                return Poll::Ready(Polled::Live(LiveEvent::PingRequested));
+            }
+            if let Some(at) = deadline {
+                if sleep.is_none() {
+                    sleep.set(Some(tokio::time::sleep_until(at)));
+                }
+                if let Some(Poll::Ready(())) = sleep.as_mut().as_pin_mut().map(|s| s.poll(cx)) {
+                    return Poll::Ready(Polled::Live(LiveEvent::Timeout));
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Drive a socket operation to completion under the write deadline
+    /// ([`Liveness::effective_io_deadline`], enforced even while reads are paused). A Ping
+    /// requested meanwhile only sets `ping_due`: the caller sends it before idling.
+    async fn guard_io<F: Future>(&mut self, fut: F) -> Result<F::Output> {
+        let mut fut = pin!(fut);
+        let mut op_floor = None;
+        loop {
+            let deadline = self.effective_io_deadline(&mut op_floor);
+            match self.poll_once(fut.as_mut(), deadline).await {
+                Polled::Done(out) => return Ok(out),
+                Polled::Live(ev) => {
+                    self.apply(ev)?;
+                }
+            }
+        }
+    }
+
+    /// Wait for the next writer event; `Ok(None)` when a Ping was requested first.
+    async fn guard_idle<F: Future>(&mut self, fut: F) -> Result<Option<F::Output>> {
+        let mut fut = pin!(fut);
+        loop {
+            let deadline = self.effective_pong_deadline();
+            match self.poll_once(fut.as_mut(), deadline).await {
+                Polled::Done(out) => return Ok(Some(out)),
+                Polled::Live(ev) => {
+                    if self.apply(ev)? {
+                        return Ok(None);
+                    }
+                }
             }
         }
     }
 }
 
-/// Ask the writer to send `Close(1002)` and fail with `err`.
-async fn close_with_protocol_error(ctrl: &mpsc::Sender<Message>, err: Error) -> Result<()> {
-    // Best-effort protocol-error Close notification before returning `err`.
-    drop(
-        ctrl.send(Message::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new()))))
-            .await,
-    );
-    Err(err)
+/// `true` when a Ping request is ready on `rx`; a closed channel is retired.
+fn poll_ping_request(rx: &mut Option<mpsc::Receiver<()>>, cx: &mut std::task::Context<'_>) -> bool {
+    let Some(r) = rx else {
+        return false;
+    };
+    match r.poll_recv(cx) {
+        Poll::Ready(Some(())) => true,
+        Poll::Ready(None) => {
+            *rx = None;
+            false
+        }
+        Poll::Pending => false,
+    }
 }
 
+enum WriteNext {
+    Data(ChannelMsg),
+    Ctrl(Message),
+    LocalDone,
+    PeerDone,
+}
+
+async fn next_write_event(
+    rx: &mut mpsc::Receiver<ChannelMsg>,
+    ctrl: &mut mpsc::Receiver<Message>,
+    local_open: bool,
+) -> WriteNext {
+    poll_fn(|cx| {
+        if let Poll::Ready(msg) = ctrl.poll_recv(cx) {
+            return Poll::Ready(msg.map_or(WriteNext::PeerDone, WriteNext::Ctrl));
+        }
+        if local_open {
+            if let Poll::Ready(msg) = rx.poll_recv(cx) {
+                return Poll::Ready(msg.map_or(WriteNext::LocalDone, WriteNext::Data));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Write and flush `buf` under the liveness deadline; on expiry, shut the transport down
+/// (bounded) and fail with [`Error::ConnectionClosed`].
+async fn flush_guarded<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    buf: &[u8],
+    live: &mut Liveness,
+) -> Result<()> {
+    let res = live
+        .guard_io(async {
+            wr.write_all(buf).await?;
+            wr.flush().await
+        })
+        .await;
+    match res {
+        Ok(io) => io.map_err(Error::from),
+        Err(err) => Err(abort_transport(wr, err).await),
+    }
+}
+
+/// Best-effort transport shutdown, still bounded by the liveness deadline.
+async fn shutdown_guarded<W: AsyncWrite + Unpin>(wr: &mut W, live: &mut Liveness) {
+    let _shutdown = live.guard_io(wr.shutdown()).await;
+}
+
+async fn abort_transport<W: AsyncWrite + Unpin>(wr: &mut W, err: Error) -> Error {
+    // Timers exist here: a deadline just fired.
+    let _shutdown = tokio::time::timeout(Duration::from_millis(50), wr.shutdown()).await;
+    err
+}
+
+/// Outbound pump: `set.rx` + control replies + liveness Pings → socket.
 async fn exec_write_loop<W: AsyncWrite + Unpin>(
     mut wr: W,
     role: Role,
     codec: ExecCodec,
     mut rx: mpsc::Receiver<ChannelMsg>,
     mut ctrl: mpsc::Receiver<Message>,
+    mut live: Liveness,
     ready: Option<StreamOptions>,
 ) -> Result<()> {
-    enum Next {
-        Data(ChannelMsg),
-        Ctrl(Message),
-        LocalDone,
-        PeerDone,
-    }
     let mut ws = WsCodec::new(role, usize::MAX);
     let mut buf = BytesMut::with_capacity(8 * 1024);
     if let Some(opts) = ready {
         codec.encode_ready(opts, &mut ws, &mut buf);
     }
     let mut local_open = true;
-    let mut close_sent = false;
     loop {
-        if !buf.is_empty() {
-            wr.write_all(&buf).await?;
-            wr.flush().await?;
-            buf.clear();
+        // A Ping requested while a write was in flight (inside `guard_io`) is sent here,
+        // right after that write and BEFORE idling: its deadline is already running.
+        if live.ping_due && !live.closing {
+            live.ping_due = false;
+            // Normally already armed when requested: the deadline runs BEFORE the write.
+            live.arm();
+            ws.encode(&Message::Ping(Bytes::new()), &mut buf);
         }
-        let next = poll_fn(|cx| {
-            if let Poll::Ready(msg) = ctrl.poll_recv(cx) {
-                return Poll::Ready(msg.map_or(Next::PeerDone, Next::Ctrl));
-            }
-            if local_open {
-                if let Poll::Ready(msg) = rx.poll_recv(cx) {
-                    return Poll::Ready(msg.map_or(Next::LocalDone, Next::Data));
-                }
-            }
-            Poll::Pending
-        })
-        .await;
+        if !buf.is_empty() {
+            flush_guarded(&mut wr, &buf, &mut live).await?;
+            buf.clear();
+            // Re-check `ping_due` before `guard_idle`.
+            continue;
+        }
+        let next = match live
+            .guard_idle(next_write_event(&mut rx, &mut ctrl, local_open))
+            .await
+        {
+            Ok(Some(next)) => next,
+            Ok(None) => continue,
+            Err(err) => return Err(abort_transport(&mut wr, err).await),
+        };
         match next {
-            Next::Data(msg) => {
-                if !close_sent {
+            WriteNext::Data(msg) => {
+                if !live.closing {
                     match codec.encode(&msg, &mut ws, &mut buf) {
                         // A message this end may not send is dropped, not fatal.
                         Ok(()) | Err(Error::InvalidChannel(_)) => {}
@@ -353,29 +1179,26 @@ async fn exec_write_loop<W: AsyncWrite + Unpin>(
                     }
                 }
             }
-            Next::Ctrl(Message::Close(reason)) => {
-                if !close_sent {
+            WriteNext::Ctrl(Message::Close(reason)) => {
+                if !live.closing {
                     ws.encode(&Message::Close(reason), &mut buf);
                 }
-                wr.write_all(&buf).await?;
-                wr.flush().await?;
-                // Best-effort transport shutdown after flushing Close frame.
-                drop(wr.shutdown().await);
+                flush_guarded(&mut wr, &buf, &mut live).await?;
+                shutdown_guarded(&mut wr, &mut live).await;
                 return Ok(());
             }
-            Next::Ctrl(msg) => ws.encode(&msg, &mut buf),
-            Next::LocalDone => {
+            WriteNext::Ctrl(msg) => ws.encode(&msg, &mut buf),
+            WriteNext::LocalDone => {
                 local_open = false;
-                close_sent = true;
+                live.closing = true;
                 ws.encode(
                     &Message::Close(Some((CLOSE_NORMAL, Bytes::new()))),
                     &mut buf,
                 );
             }
-            Next::PeerDone => {
-                wr.write_all(&buf).await?;
-                // Best-effort transport shutdown after peer closed.
-                drop(wr.shutdown().await);
+            WriteNext::PeerDone => {
+                flush_guarded(&mut wr, &buf, &mut live).await?;
+                shutdown_guarded(&mut wr, &mut live).await;
                 return Ok(());
             }
         }
@@ -856,6 +1679,91 @@ mod tests {
             "{frames:?}"
         );
         drop(backend);
+    }
+
+    /// P2-5: admission is strict — `bytes + len <= max_pending_bytes` — so two 600 KiB
+    /// frames never share a 1 MiB queue; an empty queue still admits one oversized frame.
+    #[test]
+    fn pending_inbound_admission_is_strict() {
+        let frame =
+            |fill: u8, len: usize| ChannelMsg::Data(Channel::Stdin, Bytes::from(vec![fill; len]));
+        let cfg = ExecWsConfig {
+            max_pending_bytes: 1024 * 1024,
+            ..ExecWsConfig::default()
+        };
+        let mut q = PendingInbound::new(cfg);
+        assert!(q.offer(frame(1, 600 * 1024)).is_none());
+        let back = q.offer(frame(2, 600 * 1024));
+        assert!(matches!(&back, Some(ChannelMsg::Data(_, b)) if b[0] == 2));
+        assert_eq!(q.bytes, 600 * 1024);
+        assert!(q.bytes <= cfg.max_pending_bytes);
+        // Small frames fill up to (and exactly to) the cap, never past it.
+        let mut q = PendingInbound::new(cfg);
+        for i in 0..16u8 {
+            assert!(q.offer(frame(i, 64 * 1024)).is_none(), "{i}");
+        }
+        assert_eq!(q.bytes, 1024 * 1024);
+        assert!(q.offer(frame(99, 1)).is_some());
+        // A Resize never consumes the data budget and is delivered first.
+        assert!(q.offer(ChannelMsg::Resize(size(9, 9))).is_none());
+        assert_eq!(q.pop_next(), Some(ChannelMsg::Resize(size(9, 9))));
+        assert!(matches!(q.pop_next(), Some(ChannelMsg::Data(_, b)) if b[0] == 0));
+        assert_eq!(q.bytes, 15 * 64 * 1024);
+        // The event cap is strict too.
+        let mut q = PendingInbound::new(ExecWsConfig {
+            max_pending_events: 2,
+            ..cfg
+        });
+        assert!(q.offer(frame(1, 1)).is_none());
+        assert!(q.offer(frame(2, 1)).is_none());
+        assert!(q.offer(frame(3, 1)).is_some());
+        // Tiny custom cap: an empty queue admits exactly one larger frame.
+        let mut q = PendingInbound::new(ExecWsConfig {
+            max_pending_bytes: 1024,
+            ..cfg
+        });
+        assert!(q.offer(frame(1, 4096)).is_none());
+        assert!(q.offer(frame(2, 1)).is_some());
+    }
+
+    /// P1-3 / P2-6: with room in the writer queue a Close reply is queued synchronously —
+    /// no timer, so it works on a runtime without a time driver.
+    #[test]
+    fn close_reply_with_room_needs_no_time_driver() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (ctrl, mut ctrl_rx) = mpsc::channel::<Message>(1);
+        rt.block_on(async {
+            let echo = Some((CLOSE_NORMAL, Bytes::new()));
+            assert_eq!(
+                send_close_reply(&ctrl, echo.clone(), Some(Duration::from_secs(2))).await,
+                Ok(())
+            );
+            assert_eq!(ctrl_rx.recv().await, Some(Message::Close(echo)));
+        });
+        // A writer that already exited needs no echo.
+        drop(ctrl_rx);
+        assert_eq!(
+            rt.block_on(send_close_reply(&ctrl, None, Some(Duration::from_secs(2)))),
+            Ok(())
+        );
+    }
+
+    /// P1-3: a full writer queue that never drains makes the bounded Close reply fail
+    /// instead of silently reporting success.
+    #[tokio::test]
+    async fn close_reply_into_full_queue_times_out_with_error() {
+        let (ctrl, mut ctrl_rx) = mpsc::channel::<Message>(1);
+        ctrl.try_send(Message::Ping(Bytes::new())).unwrap();
+        let res = send_close_reply(&ctrl, None, Some(Duration::from_millis(50))).await;
+        assert_eq!(res, Err(Error::Io(std::io::ErrorKind::TimedOut)));
+        // Once the writer drains, the same reply goes through.
+        assert_eq!(ctrl_rx.recv().await, Some(Message::Ping(Bytes::new())));
+        assert_eq!(
+            send_close_reply(&ctrl, None, Some(Duration::from_millis(50))).await,
+            Ok(())
+        );
     }
 
     #[test]

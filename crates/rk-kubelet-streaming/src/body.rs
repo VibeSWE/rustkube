@@ -1,0 +1,156 @@
+//! Compact HTTP response body (static buffer or bounded streaming channel) and status
+//! response builders.
+
+use core::convert::Infallible;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+
+use bytes::Bytes;
+use http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
+use http::{Response, StatusCode};
+use http_body::{Body, Frame, SizeHint};
+use tokio::sync::mpsc;
+
+use crate::error::BackendError;
+use crate::route::{AllowedMethods, RouteError};
+
+/// Response body: either one pre-built buffer or a bounded byte-chunk stream.
+#[derive(Debug)]
+pub(crate) enum ResBody {
+    /// Complete payload (taken on first poll; `None` for empty bodies).
+    Full(Option<Bytes>),
+    /// Streaming payload with bounded channel backpressure.
+    Stream(mpsc::Receiver<Bytes>),
+}
+
+impl ResBody {
+    pub(crate) const fn empty() -> Self {
+        Self::Full(None)
+    }
+
+    pub(crate) fn full(bytes: impl Into<Bytes>) -> Self {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            Self::Full(None)
+        } else {
+            Self::Full(Some(bytes))
+        }
+    }
+
+    pub(crate) const fn stream(rx: mpsc::Receiver<Bytes>) -> Self {
+        Self::Stream(rx)
+    }
+}
+
+impl Body for ResBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match self.get_mut() {
+            Self::Full(slot) => Poll::Ready(slot.take().map(|b| Ok(Frame::data(b)))),
+            Self::Stream(rx) => rx.poll_recv(cx).map(|opt| opt.map(|b| Ok(Frame::data(b)))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(self, Self::Full(None))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
+            Self::Full(None) => SizeHint::with_exact(0),
+            Self::Stream(_) => SizeHint::default(),
+        }
+    }
+}
+
+/// Build a plain-text HTTP response with exact `Content-Length`.
+pub(crate) fn text(status: StatusCode, body: impl Into<Bytes>) -> Response<ResBody> {
+    let bytes = body.into();
+    let len = bytes.len();
+    let mut resp = Response::new(ResBody::full(bytes));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        resp.headers_mut().insert(CONTENT_LENGTH, v);
+    }
+    resp
+}
+
+/// Build a response with an explicit `Content-Type` and complete payload.
+pub(crate) fn bytes_with_type(
+    status: StatusCode,
+    content_type: &'static str,
+    body: impl Into<Bytes>,
+) -> Response<ResBody> {
+    let bytes = body.into();
+    let len = bytes.len();
+    let mut resp = Response::new(ResBody::full(bytes));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        resp.headers_mut().insert(CONTENT_LENGTH, v);
+    }
+    resp
+}
+
+/// Build a chunked streaming response backed by `rx`.
+pub(crate) fn stream(
+    status: StatusCode,
+    content_type: &'static str,
+    rx: mpsc::Receiver<Bytes>,
+) -> Response<ResBody> {
+    let mut resp = Response::new(ResBody::stream(rx));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp
+}
+
+/// `401 Unauthorized` with a `WWW-Authenticate` challenge.
+pub(crate) fn unauthorized(reason: &str) -> Response<ResBody> {
+    let mut resp = text(
+        StatusCode::UNAUTHORIZED,
+        format!("Unauthorized: {reason}\n"),
+    );
+    resp.headers_mut().insert(
+        WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"kubelet\""),
+    );
+    resp
+}
+
+/// `403 Forbidden`.
+pub(crate) fn forbidden(reason: &str) -> Response<ResBody> {
+    text(StatusCode::FORBIDDEN, format!("Forbidden: {reason}\n"))
+}
+
+/// `405 Method Not Allowed` with `Allow`.
+pub(crate) fn method_not_allowed(allowed: AllowedMethods) -> Response<ResBody> {
+    let mut resp = text(StatusCode::METHOD_NOT_ALLOWED, "405 method not allowed\n");
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static(allowed.header()));
+    resp
+}
+
+/// Map a [`RouteError`] to `400` / `404`.
+pub(crate) fn from_route_error(err: &RouteError) -> Response<ResBody> {
+    let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
+    text(status, format!("{err}\n"))
+}
+
+/// Map a [`BackendError`] to its HTTP status code.
+pub(crate) fn from_backend_error(err: &BackendError) -> Response<ResBody> {
+    let status =
+        StatusCode::from_u16(err.kind().http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    text(status, format!("{}\n", err.message()))
+}
