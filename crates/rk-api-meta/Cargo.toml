@@ -1,0 +1,17 @@
+[package]
+name = "rk-api-meta"
+description = "Tier 0: generated meta/v1 API types and descriptor tables plus upstream-exact Quantity, Time, MicroTime, Duration and IntOrString codecs (zero async, zero deps)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 0: pure `std`, zero runtime dependencies (`cargo xtask dep-lint`).
+[dependencies]
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

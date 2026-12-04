@@ -1,0 +1,682 @@
+//! On-disk format v2: a 4 KiB segment header block + epoch-tagged, 4 KiB-aligned CRC32C frames
+//! of typed, length-prefixed records. Pure functions over byte slices; zero heap allocations on
+//! encode/decode (`tests/alloc.rs`). Layout pinned by the `golden_bytes_v2` unit test.
+//!
+//! ```text
+//! segment (preallocated + zero-filled, recycled in place)
+//! ┌──────────── block 0: SegmentHeader (52 B used, rest zero) ────────────┐
+//! │ 0 magic "RKWS" │ 4 ver=2 │ 5 rsvd │ 6 hdr_len=52 │ 8 epoch u64       │
+//! │ 16 slot u32 │ 20 rsvd u32 │ 24 base_seq u64 │ 32 base_index u64        │
+//! │ 40 segment_len u64 │ 48 crc32c(0..48) u32                             │
+//! ├──────────── block 1..: frames, each a multiple of 4096 bytes ─────────┤
+//! │ 0 magic "RKWF" │ 4 ver=2 │ 5 flags=0 │ 6 hdr_len=48 │ 8 epoch u64      │
+//! │ 16 seq u64 │ 24 first_index u64 │ 32 payload_len u32 │ 36 records u32  │
+//! │ 40 frame_len u32 │ 44 crc32c(header[0..44] ++ payload) u32            │
+//! │ 48 payload: records = (prefix u32 LE = kind << 24 | len, bytes)*       │
+//! │    zero padding to the next 4 KiB boundary (not covered by the CRC)    │
+//! └───────────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! Invariants (each enforced by [`decode_frame`] and covered by unit / property tests):
+//! * **Alignment:** every frame starts and ends on a [`BLOCK`] boundary, so frames never share a
+//!   sector with another durable write and a torn write can only damage its own frame.
+//! * **Cap:** `frame_len <= MAX_FRAME_BYTES` (1 MiB) and `<= segment_len - BLOCK`.
+//! * **Epoch fence:** a frame is valid only under a segment header with the *same* `epoch`.
+//!   Epochs strictly increase across the whole WAL directory, so a recycled segment fences every
+//!   leftover frame of its previous life even though those frames keep a valid CRC.
+//! * **Gap-free chain:** `seq` (+1 per frame) and `first_index` (+`record_count` per frame) must
+//!   continue exactly; all arithmetic is checked.
+//! * **Torn-write detection:** the CRC sits in the first 512-byte sector and covers header +
+//!   payload, so any mix of old and new sectors fails the CRC or the epoch / seq / index checks.
+//! * **Typed records:** the prefix packs a [`WalRecordKind`] in the top 8 bits and the length in
+//!   the low 24 bits; an unknown kind or a length past the payload is `BadRecords`.
+
+use crate::crc32c::{crc32c, crc32c_append};
+
+/// Alignment and padding unit of every durable write (`O_DIRECT` logical block, LUKS2
+/// `--sector-size 4096`, NVMe 4Kn).
+pub const BLOCK: usize = 4096;
+/// [`BLOCK`] as `u64`.
+pub const BLOCK_U64: u64 = BLOCK as u64;
+/// Frame magic (`"RKWF"` little-endian).
+pub const FRAME_MAGIC: u32 = u32::from_le_bytes(*b"RKWF");
+/// Segment header magic (`"RKWS"` little-endian).
+pub const SEGMENT_MAGIC: u32 = u32::from_le_bytes(*b"RKWS");
+/// On-disk format version (v1 was the `rk-wal-spike` untyped-record format).
+pub const FORMAT_VERSION: u8 = 2;
+/// Bytes of frame header before the payload.
+pub const FRAME_HEADER_LEN: usize = 48;
+/// Bytes of block 0 that carry the segment header (the rest of the block is zero).
+pub const SEGMENT_HEADER_LEN: usize = 52;
+/// Per-record prefix (`kind << 24 | len`).
+pub const RECORD_PREFIX_LEN: usize = 4;
+/// Largest length the 24-bit record length field can carry.
+pub const RECORD_LEN_FIELD_MAX: usize = (1 << 24) - 1;
+/// Hard cap on one on-disk frame (header + payload + padding).
+pub const MAX_FRAME_BYTES: usize = 1 << 20;
+/// Largest accepted segment (keeps `frame_len` / buffers within `u32` / 32-bit `usize`).
+pub const MAX_SEGMENT_LEN: u64 = 1 << 30;
+/// Smallest accepted segment: the header block plus one frame block.
+pub const MIN_SEGMENT_LEN: u64 = 2 * BLOCK_U64;
+
+const _: () = assert!(MAX_FRAME_BYTES % BLOCK == 0 && MAX_FRAME_BYTES > FRAME_HEADER_LEN);
+const _: () =
+    assert!(MAX_FRAME_BYTES - FRAME_HEADER_LEN - RECORD_PREFIX_LEN <= RECORD_LEN_FIELD_MAX);
+const _: () = assert!(MAX_SEGMENT_LEN <= u32::MAX as u64);
+const _: () = assert!(SEGMENT_HEADER_LEN <= 512 && FRAME_HEADER_LEN <= 512);
+
+/// [`FRAME_HEADER_LEN`] as its on-disk `u16` header-length field.
+#[allow(clippy::cast_possible_truncation)] // 48 <= 512 (const-asserted above): lossless.
+const FRAME_HEADER_LEN_U16: u16 = FRAME_HEADER_LEN as u16;
+/// [`SEGMENT_HEADER_LEN`] as its on-disk `u16` header-length field.
+#[allow(clippy::cast_possible_truncation)] // 52 <= 512 (const-asserted above): lossless.
+const SEGMENT_HEADER_LEN_U16: u16 = SEGMENT_HEADER_LEN as u16;
+const _: () = assert!(FRAME_HEADER_LEN_U16 as usize == FRAME_HEADER_LEN);
+const _: () = assert!(SEGMENT_HEADER_LEN_U16 as usize == SEGMENT_HEADER_LEN);
+
+/// Kind of a WAL record (top 8 bits of the record prefix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum WalRecordKind {
+    /// A Raft log entry / MVCC mutation batch (opaque payload).
+    Entry = 1,
+    /// Raft `HardState` (term, vote, commit) — the latest one wins on replay.
+    HardState = 2,
+    /// Checkpoint / snapshot marker written by the store after a durable snapshot.
+    Checkpoint = 3,
+}
+
+impl WalRecordKind {
+    /// Every kind.
+    pub const ALL: [Self; 3] = [Self::Entry, Self::HardState, Self::Checkpoint];
+
+    /// Decodes the on-disk tag.
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Entry),
+            2 => Some(Self::HardState),
+            3 => Some(Self::Checkpoint),
+            _ => None,
+        }
+    }
+}
+
+/// One record as stored in a frame (borrowed from the frame buffer: zero-copy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordRef<'a> {
+    /// Global log index.
+    pub index: u64,
+    /// Record kind.
+    pub kind: WalRecordKind,
+    /// Payload bytes.
+    pub data: &'a [u8],
+}
+
+/// Decoded frame header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    /// Segment epoch this frame was written under.
+    pub epoch: u64,
+    /// Global gap-free frame sequence number.
+    pub seq: u64,
+    /// Global log index of the first record.
+    pub first_index: u64,
+    /// Bytes of record payload following the header.
+    pub payload_len: u32,
+    /// Number of records in the payload.
+    pub record_count: u32,
+    /// Total aligned frame length.
+    pub frame_len: u32,
+}
+
+/// Decoded segment header (block 0 of every activated segment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentHeader {
+    /// Activation epoch; strictly increasing across the WAL directory.
+    pub epoch: u64,
+    /// Ring slot of this segment file.
+    pub slot: u32,
+    /// `seq` of the first frame in this segment.
+    pub base_seq: u64,
+    /// `first_index` of the first frame in this segment.
+    pub base_index: u64,
+    /// Segment length in bytes.
+    pub segment_len: u64,
+}
+
+/// Expected position of the next frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expect {
+    /// Segment epoch.
+    pub epoch: u64,
+    /// Next frame sequence.
+    pub seq: u64,
+    /// Next record index.
+    pub index: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<FrameHeader>() <= 64);
+const _: () = assert!(core::mem::size_of::<SegmentHeader>() <= 64);
+const _: () = assert!(core::mem::size_of::<Expect>() <= 64);
+const _: () = assert!(core::mem::size_of::<RecordRef<'static>>() <= 32);
+const _: () = assert!(core::mem::size_of::<FrameError>() <= 24);
+const _: () = assert!(core::mem::size_of::<HeaderState>() <= 64);
+const _: () = assert!(core::mem::size_of::<Records<'static>>() <= 32);
+const _: () = assert!(core::mem::size_of::<BatchBuf>() <= 32);
+
+/// Why a frame at a given offset is not accepted. Every variant ends the log at that offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// Header block is all zero: the clean end of written data.
+    CleanEnd,
+    /// Wrong magic (garbage or a torn write that left the header sector unwritten).
+    BadMagic,
+    /// Unknown format version.
+    BadVersion(u8),
+    /// Inconsistent lengths (`frame_len` unaligned, too small, over the cap, flags set).
+    BadLength,
+    /// The frame claims more bytes than the segment holds from this offset.
+    Truncated,
+    /// CRC32C mismatch (torn multi-sector write or media corruption).
+    BadCrc,
+    /// Valid CRC, but written under another epoch: leftover of a recycled segment.
+    StaleEpoch,
+    /// Valid frame of the right epoch, but not the next sequence number.
+    SeqMismatch,
+    /// Valid frame, but its first index does not continue the log.
+    IndexMismatch,
+    /// CRC-valid payload whose record framing / kinds do not add up.
+    BadRecords,
+    /// `seq + 1` or `first_index + record_count` overflows `u64`.
+    Overflow,
+}
+
+#[inline]
+fn le_array<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    let mut a = [0u8; N];
+    if let Some(src) = at.checked_add(N).and_then(|end| b.get(at..end)) {
+        a.copy_from_slice(src);
+    }
+    a
+}
+#[inline]
+fn le_u16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(le_array(b, at))
+}
+#[inline]
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(le_array(b, at))
+}
+#[inline]
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(le_array(b, at))
+}
+
+/// Sequential little-endian writer over a fixed header array (no indexing, no allocation).
+struct Put<'a> {
+    buf: &'a mut [u8],
+    at: usize,
+}
+
+impl Put<'_> {
+    #[inline]
+    fn bytes(&mut self, b: &[u8]) {
+        let end = self.at.saturating_add(b.len());
+        if let Some(dst) = self.buf.get_mut(self.at..end) {
+            dst.copy_from_slice(b);
+        }
+        self.at = end;
+    }
+}
+
+/// Rounds `n` up to a multiple of [`BLOCK`]; `None` on overflow.
+#[must_use]
+#[inline]
+pub const fn align_up(n: usize) -> Option<usize> {
+    match n.checked_add(BLOCK - 1) {
+        Some(v) => Some(v / BLOCK * BLOCK),
+        None => None,
+    }
+}
+
+/// On-disk length of a frame carrying `payload_len` bytes; `None` on overflow.
+#[must_use]
+#[inline]
+pub const fn frame_len_for(payload_len: usize) -> Option<usize> {
+    match FRAME_HEADER_LEN.checked_add(payload_len) {
+        Some(n) => align_up(n),
+        None => None,
+    }
+}
+
+/// Largest frame for `segment_len`: `min(MAX_FRAME_BYTES, segment_len - BLOCK)`.
+#[must_use]
+pub const fn max_frame_len(segment_len: u64) -> u64 {
+    let room = segment_len.saturating_sub(BLOCK_U64);
+    if room < MAX_FRAME_BYTES as u64 {
+        room
+    } else {
+        MAX_FRAME_BYTES as u64
+    }
+}
+
+/// Largest record payload accepted for `segment_len` (alone in a maximal frame).
+#[must_use]
+pub const fn max_single_record_len(segment_len: u64) -> u64 {
+    max_frame_len(segment_len).saturating_sub((FRAME_HEADER_LEN + RECORD_PREFIX_LEN) as u64)
+}
+
+/// Payload budget of one frame for `segment_len` (`max_frame_len - FRAME_HEADER_LEN`).
+#[must_use]
+#[allow(clippy::cast_possible_truncation)] // <= MAX_FRAME_BYTES (1 MiB): lossless on 32-bit.
+pub const fn frame_payload_cap(segment_len: u64) -> usize {
+    max_frame_len(segment_len).saturating_sub(FRAME_HEADER_LEN as u64) as usize
+}
+
+/// Encodes a record prefix; `None` when `len` exceeds the 24-bit field.
+#[must_use]
+#[inline]
+pub const fn record_prefix(kind: WalRecordKind, len: usize) -> Option<[u8; 4]> {
+    if len > RECORD_LEN_FIELD_MAX {
+        return None;
+    }
+    // len <= RECORD_LEN_FIELD_MAX (24 bits), checked above: lossless.
+    #[allow(clippy::cast_possible_truncation)]
+    let len = len as u32;
+    Some((((kind as u32) << 24) | len).to_le_bytes())
+}
+
+/// Decodes a record prefix into `(kind, len)`.
+#[must_use]
+#[inline]
+pub fn parse_record_prefix(prefix: u32) -> Option<(WalRecordKind, usize)> {
+    let kind = WalRecordKind::from_u8(prefix.to_le_bytes()[3])?;
+    let len = usize::try_from(prefix & 0x00FF_FFFF).ok()?;
+    Some((kind, len))
+}
+
+/// Reusable group-commit payload builder (`AGENTS.md` template 4): records are appended as
+/// `(prefix, bytes)` and the buffer drops capacity above [`SCRATCH_KEEP`] on [`Self::reset`].
+#[derive(Debug, Default)]
+pub struct BatchBuf {
+    bytes: Vec<u8>,
+    records: u32,
+}
+
+/// Capacity an idle scratch buffer may keep (64 KiB).
+pub const SCRATCH_KEEP: usize = 64 << 10;
+
+impl BatchBuf {
+    /// Empty batch (no allocation until the first push).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            records: 0,
+        }
+    }
+
+    /// Pre-sized batch.
+    #[must_use]
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            records: 0,
+        }
+    }
+
+    /// Appends one record. `false` (nothing appended) when `data` does not fit the 24-bit
+    /// length field or the batch already holds `u32::MAX` records.
+    #[must_use]
+    pub fn push(&mut self, kind: WalRecordKind, data: &[u8]) -> bool {
+        let (Some(prefix), Some(n)) =
+            (record_prefix(kind, data.len()), self.records.checked_add(1))
+        else {
+            return false;
+        };
+        self.bytes.extend_from_slice(&prefix);
+        self.bytes.extend_from_slice(data);
+        self.records = n;
+        true
+    }
+
+    /// Encoded payload bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Number of records.
+    #[must_use]
+    pub fn records(&self) -> u32 {
+        self.records
+    }
+
+    /// `true` when no record is queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records == 0
+    }
+
+    /// Clears the batch; releases capacity above [`SCRATCH_KEEP`].
+    pub fn reset(&mut self) {
+        self.clear();
+        self.shrink_idle();
+    }
+
+    /// Clears the batch and keeps its capacity (the caller owns the retention policy, e.g.
+    /// [`crate::Wal`]'s idle-round hysteresis).
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.records = 0;
+    }
+
+    /// Releases capacity above [`SCRATCH_KEEP`] (template 4); contents are kept only when they
+    /// fit, so call it on an empty batch.
+    pub fn shrink_idle(&mut self) {
+        if self.bytes.capacity() > SCRATCH_KEEP && self.bytes.is_empty() {
+            self.bytes = Vec::new();
+        }
+    }
+
+    /// Rollback point: `(records, payload bytes)` (see [`Self::truncate`]).
+    #[must_use]
+    pub fn mark(&self) -> (u32, usize) {
+        (self.records, self.bytes.len())
+    }
+
+    /// Rolls the batch back to a [`Self::mark`] taken earlier (no-op for a later / foreign
+    /// mark that is not a prefix of the current contents).
+    pub fn truncate(&mut self, mark: (u32, usize)) {
+        let (records, bytes) = mark;
+        if records <= self.records && bytes <= self.bytes.len() {
+            self.bytes.truncate(bytes);
+            self.records = records;
+        }
+    }
+
+    /// Current capacity (scratch-retention tests).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+}
+
+/// Splits a batch payload at a record boundary: `(bytes, records)` of the longest prefix whose
+/// length is `<= cap`, but always at least one record. `None` for an empty or malformed payload.
+#[must_use]
+pub fn split_frame_payload(payload: &[u8], cap: usize) -> Option<(usize, u32)> {
+    let mut off = 0usize;
+    let mut n = 0u32;
+    while let Some(rest) = payload.get(off..).filter(|r| !r.is_empty()) {
+        let (_, len) = parse_record_prefix(le_u32(rest.get(..RECORD_PREFIX_LEN)?, 0))?;
+        let size = RECORD_PREFIX_LEN.checked_add(len)?;
+        if size > rest.len() {
+            return None;
+        }
+        let end = off.checked_add(size)?;
+        if n > 0 && end > cap {
+            break;
+        }
+        off = end;
+        n = n.checked_add(1)?;
+    }
+    (n > 0).then_some((off, n))
+}
+
+/// Encodes a frame into `out[..frame_len_for(payload.len())]`, zeroing the padding, and returns
+/// the frame length. `None` when `out` is too small or the payload is over the cap.
+#[must_use]
+pub fn encode_frame(
+    out: &mut [u8],
+    epoch: u64,
+    seq: u64,
+    first_index: u64,
+    record_count: u32,
+    payload: &[u8],
+) -> Option<usize> {
+    let len = frame_len_for(payload.len()).filter(|&l| l <= MAX_FRAME_BYTES)?;
+    let payload_len = u32::try_from(payload.len()).ok()?;
+    let frame_len = u32::try_from(len).ok()?;
+    let out = out.get_mut(..len)?;
+    let (hdr, rest) = out.split_at_mut(FRAME_HEADER_LEN);
+    let (body, pad) = rest.split_at_mut(payload.len());
+    let mut p = Put { buf: hdr, at: 0 };
+    p.bytes(&FRAME_MAGIC.to_le_bytes());
+    p.bytes(&[FORMAT_VERSION, 0]);
+    p.bytes(&FRAME_HEADER_LEN_U16.to_le_bytes());
+    p.bytes(&epoch.to_le_bytes());
+    p.bytes(&seq.to_le_bytes());
+    p.bytes(&first_index.to_le_bytes());
+    p.bytes(&payload_len.to_le_bytes());
+    p.bytes(&record_count.to_le_bytes());
+    p.bytes(&frame_len.to_le_bytes());
+    let crc = crc32c_append(crc32c(hdr.get(..44)?), payload);
+    hdr.get_mut(44..48)?.copy_from_slice(&crc.to_le_bytes());
+    body.copy_from_slice(payload);
+    pad.fill(0);
+    Some(len)
+}
+
+/// Validated `frame_len` announced by a frame header (structure only, no CRC), or `None` when
+/// the header is not a structurally valid v2 frame header.
+#[must_use]
+pub fn peek_frame_len(hdr: &[u8]) -> Option<usize> {
+    let hdr = hdr.get(..FRAME_HEADER_LEN)?;
+    if le_u32(hdr, 0) != FRAME_MAGIC
+        || hdr.get(4).copied() != Some(FORMAT_VERSION)
+        || hdr.get(5).copied() != Some(0)
+        || usize::from(le_u16(hdr, 6)) != FRAME_HEADER_LEN
+    {
+        return None;
+    }
+    let flen = usize::try_from(le_u32(hdr, 40)).ok()?;
+    let plen = usize::try_from(le_u32(hdr, 32)).ok()?;
+    (flen <= MAX_FRAME_BYTES && frame_len_for(plen) == Some(flen)).then_some(flen)
+}
+
+/// Decodes and fully validates the frame at the start of `buf` (the rest of the segment, or at
+/// least the announced frame).
+///
+/// Check order is deliberate: structure → CRC → epoch → seq → index → overflow → records, so a
+/// leftover frame of a recycled segment reports [`FrameError::StaleEpoch`] (valid CRC) while a
+/// torn write reports [`FrameError::BadCrc`].
+pub fn decode_frame(buf: &[u8], expect: Expect) -> Result<(FrameHeader, &[u8]), FrameError> {
+    let Some(hdr) = buf.get(..FRAME_HEADER_LEN) else {
+        return Err(FrameError::Truncated);
+    };
+    if le_u32(hdr, 0) != FRAME_MAGIC {
+        return Err(if hdr.iter().all(|&b| b == 0) {
+            FrameError::CleanEnd
+        } else {
+            FrameError::BadMagic
+        });
+    }
+    let version = hdr.get(4).copied().unwrap_or(0);
+    if version != FORMAT_VERSION {
+        return Err(FrameError::BadVersion(version));
+    }
+    let Some(flen) = peek_frame_len(hdr) else {
+        return Err(FrameError::BadLength);
+    };
+    let Some(frame) = buf.get(..flen) else {
+        return Err(FrameError::Truncated);
+    };
+    let h = FrameHeader {
+        epoch: le_u64(hdr, 8),
+        seq: le_u64(hdr, 16),
+        first_index: le_u64(hdr, 24),
+        payload_len: le_u32(hdr, 32),
+        record_count: le_u32(hdr, 36),
+        frame_len: le_u32(hdr, 40),
+    };
+    let plen = usize::try_from(h.payload_len).map_err(|_| FrameError::BadLength)?;
+    let Some(payload) = FRAME_HEADER_LEN
+        .checked_add(plen)
+        .and_then(|end| frame.get(FRAME_HEADER_LEN..end))
+    else {
+        return Err(FrameError::BadLength);
+    };
+    let computed = crc32c_append(crc32c(hdr.get(..44).unwrap_or_default()), payload);
+    if le_u32(hdr, 44) != computed {
+        return Err(FrameError::BadCrc);
+    }
+    if h.epoch != expect.epoch {
+        return Err(FrameError::StaleEpoch);
+    }
+    if h.seq != expect.seq {
+        return Err(FrameError::SeqMismatch);
+    }
+    if h.first_index != expect.index {
+        return Err(FrameError::IndexMismatch);
+    }
+    if h.seq.checked_add(1).is_none()
+        || h.first_index
+            .checked_add(u64::from(h.record_count))
+            .is_none()
+    {
+        return Err(FrameError::Overflow);
+    }
+    if Records::new(payload, h.first_index).count_checked() != Some(h.record_count) {
+        return Err(FrameError::BadRecords);
+    }
+    Ok((h, payload))
+}
+
+/// Zero-copy iterator over the typed records of a frame payload.
+#[derive(Clone, Debug)]
+pub struct Records<'a> {
+    rest: &'a [u8],
+    next_index: u64,
+    malformed: bool,
+}
+
+impl<'a> Records<'a> {
+    /// Iterates `payload`, numbering records from `first_index`.
+    #[must_use]
+    pub fn new(payload: &'a [u8], first_index: u64) -> Self {
+        Self {
+            rest: payload,
+            next_index: first_index,
+            malformed: false,
+        }
+    }
+
+    /// `true` once a malformed prefix (unknown kind, length past the payload) was hit.
+    #[must_use]
+    pub fn is_malformed(&self) -> bool {
+        self.malformed
+    }
+
+    fn count_checked(mut self) -> Option<u32> {
+        let mut n = 0u32;
+        while self.next().is_some() {
+            n = n.checked_add(1)?;
+        }
+        (!self.malformed).then_some(n)
+    }
+
+    fn fail(&mut self) -> Option<RecordRef<'a>> {
+        self.malformed = true;
+        None
+    }
+}
+
+impl<'a> Iterator for Records<'a> {
+    type Item = RecordRef<'a>;
+
+    fn next(&mut self) -> Option<RecordRef<'a>> {
+        if self.rest.is_empty() || self.malformed {
+            return None;
+        }
+        let Some((kind, len)) = self
+            .rest
+            .get(..RECORD_PREFIX_LEN)
+            .and_then(|p| parse_record_prefix(le_u32(p, 0)))
+        else {
+            return self.fail();
+        };
+        let Some((data, rest)) = RECORD_PREFIX_LEN.checked_add(len).and_then(|end| {
+            Some((
+                self.rest.get(RECORD_PREFIX_LEN..end)?,
+                self.rest.get(end..)?,
+            ))
+        }) else {
+            return self.fail();
+        };
+        let index = self.next_index;
+        self.next_index = index.saturating_add(1);
+        self.rest = rest;
+        Some(RecordRef { index, kind, data })
+    }
+}
+
+/// Encodes `h` into the first [`SEGMENT_HEADER_LEN`] bytes of `block` and zeroes the rest.
+pub fn encode_segment_header(block: &mut [u8], h: &SegmentHeader) {
+    block.fill(0);
+    let Some(hdr) = block.get_mut(..SEGMENT_HEADER_LEN) else {
+        return;
+    };
+    let mut p = Put { buf: hdr, at: 0 };
+    p.bytes(&SEGMENT_MAGIC.to_le_bytes());
+    p.bytes(&[FORMAT_VERSION, 0]);
+    p.bytes(&SEGMENT_HEADER_LEN_U16.to_le_bytes());
+    p.bytes(&h.epoch.to_le_bytes());
+    p.bytes(&h.slot.to_le_bytes());
+    p.bytes(&[0; 4]);
+    p.bytes(&h.base_seq.to_le_bytes());
+    p.bytes(&h.base_index.to_le_bytes());
+    p.bytes(&h.segment_len.to_le_bytes());
+    let crc = crc32c(hdr.get(..48).unwrap_or_default());
+    if let Some(dst) = hdr.get_mut(48..52) {
+        dst.copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// Decodes a segment header; `None` for a zero or corrupt header block. A CRC-valid header
+/// with `epoch`, `base_seq` or `base_index == 0` is corrupt (all three start at 1).
+#[must_use]
+pub fn decode_segment_header(block: &[u8]) -> Option<SegmentHeader> {
+    let b = block.get(..SEGMENT_HEADER_LEN)?;
+    if le_u32(b, 0) != SEGMENT_MAGIC
+        || b.get(4).copied() != Some(FORMAT_VERSION)
+        || usize::from(le_u16(b, 6)) != SEGMENT_HEADER_LEN
+        || le_u32(b, 48) != crc32c(b.get(..48)?)
+    {
+        return None;
+    }
+    let h = SegmentHeader {
+        epoch: le_u64(b, 8),
+        slot: le_u32(b, 16),
+        base_seq: le_u64(b, 24),
+        base_index: le_u64(b, 32),
+        segment_len: le_u64(b, 40),
+    };
+    (h.epoch >= 1 && h.base_seq >= 1 && h.base_index >= 1).then_some(h)
+}
+
+/// What block 0 of a segment holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderState {
+    /// All zero: a preallocated slot that was never activated (or was scrubbed).
+    Unused,
+    /// A valid header.
+    Valid(SegmentHeader),
+    /// Non-zero but not a valid header: media corruption (the 52-byte header sits in one
+    /// 512-byte sector, whose power-fail atomicity is the device assumption), never "unused".
+    Corrupt,
+}
+
+/// Classifies block 0 of a segment.
+#[must_use]
+pub fn classify_segment_header(block0: &[u8]) -> HeaderState {
+    let block0 = block0.get(..BLOCK).unwrap_or(block0);
+    if let Some(h) = decode_segment_header(block0) {
+        HeaderState::Valid(h)
+    } else if block0.iter().all(|&b| b == 0) {
+        HeaderState::Unused
+    } else {
+        HeaderState::Corrupt
+    }
+}

@@ -10,8 +10,10 @@
 #![allow(clippy::too_many_lines)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rk_metrics::{
@@ -24,16 +26,73 @@ use rk_metrics::{
 
 struct CountingAlloc;
 
-static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[derive(Clone, Copy)]
+struct ThreadAllocState {
+    tracking: bool,
+    calls: usize,
+    bytes: usize,
+}
+
+thread_local! {
+    /// Per-thread allocation counter using native `const`-initialized TLS (no
+    /// destructor, no lazy heap allocation) so concurrent allocations on other
+    /// threads (such as `libtest`'s coordinator thread) never contaminate
+    /// zero-allocation gates.
+    static THREAD_ALLOC: Cell<ThreadAllocState> = const {
+        Cell::new(ThreadAllocState {
+            tracking: false,
+            calls: 0,
+            bytes: 0,
+        })
+    };
+}
+
+#[inline]
+fn record_alloc(size: usize) {
+    if let Ok(()) = THREAD_ALLOC.try_with(|cell| {
+        let mut state = cell.get();
+        if state.tracking {
+            state.calls = state.calls.saturating_add(1);
+            state.bytes = state.bytes.saturating_add(size);
+            cell.set(state);
+        }
+    }) {}
+}
+
+struct TrackingGuard {
+    prev: bool,
+}
+
+impl TrackingGuard {
+    fn enter() -> Self {
+        let prev = THREAD_ALLOC.with(|cell| {
+            let mut state = cell.get();
+            let prev = state.tracking;
+            state.tracking = true;
+            cell.set(state);
+            prev
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for TrackingGuard {
+    fn drop(&mut self) {
+        if let Ok(()) = THREAD_ALLOC.try_with(|cell| {
+            let mut state = cell.get();
+            state.tracking = self.prev;
+            cell.set(state);
+        }) {}
+    }
+}
 
 // SAFETY: Delegates every allocator operation directly to `std::alloc::System`
-// while tracking call and byte counts with lock-free atomic increments.
+// while tracking only the active measuring thread's calls/bytes via `const`
+// native TLS (`!needs_drop`, zero heap allocation, safe during thread teardown).
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        record_alloc(layout.size());
         // SAFETY: Delegates directly to the standard `System` allocator.
         unsafe { System.alloc(layout) }
     }
@@ -44,15 +103,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        record_alloc(layout.size());
         // SAFETY: Delegates directly to the standard `System` allocator.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        record_alloc(new_size);
         // SAFETY: Delegates directly to the standard `System` allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -62,15 +119,15 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static ALLOC: CountingAlloc = CountingAlloc;
 
 fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
-    let calls_before = ALLOC_CALLS.load(Ordering::SeqCst);
-    let bytes_before = ALLOC_BYTES.load(Ordering::SeqCst);
+    let before = THREAD_ALLOC.with(Cell::get);
+    let guard = TrackingGuard::enter();
     let result = f();
-    let calls_after = ALLOC_CALLS.load(Ordering::SeqCst);
-    let bytes_after = ALLOC_BYTES.load(Ordering::SeqCst);
+    drop(guard);
+    let after = THREAD_ALLOC.with(Cell::get);
     (
         result,
-        calls_after.saturating_sub(calls_before),
-        bytes_after.saturating_sub(bytes_before),
+        after.calls.saturating_sub(before.calls),
+        after.bytes.saturating_sub(before.bytes),
     )
 }
 
@@ -87,8 +144,8 @@ fn assert_zero_allocs<R>(phase: &str, f: impl FnOnce() -> R) -> R {
     res
 }
 
-/// Single test entrypoint so libtest never runs sibling tests concurrently on other
-/// threads while global allocation deltas are being measured.
+/// Thread-isolated zero-allocation gate covering sparse init, hot-path
+/// observations, and Prometheus/OpenMetrics scrapes.
 #[test]
 fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
     // 0. Sanity-check that CountingAlloc genuinely counts heap allocations.
@@ -340,4 +397,48 @@ fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
             .expect("extreme float encode");
         assert!(n > 0);
     });
+}
+
+/// Proves that `CountingAlloc` isolates counts strictly to the measuring thread:
+/// a noisy sibling thread allocating continuously must never contaminate
+/// `assert_zero_allocs` on the test thread.
+#[test]
+fn thread_isolation_ignores_concurrent_thread_allocations() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let bg_allocs = Arc::new(AtomicUsize::new(0));
+    let bg_stop = Arc::clone(&stop);
+    let bg_count = Arc::clone(&bg_allocs);
+
+    let handle = std::thread::spawn(move || {
+        while !bg_stop.load(Ordering::Relaxed) {
+            let v = black_box(vec![7u8; 256]);
+            black_box(&v);
+            bg_count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    // Wait until the background thread has actually performed heap allocations.
+    while bg_allocs.load(Ordering::Relaxed) < 32 {
+        std::thread::yield_now();
+    }
+
+    let counter = Counter::new();
+    let hist = Histogram64::<23>::new();
+    let reg = MetricsRegistry::new();
+    reg.etcd().set_object_count("pods", 42);
+    let mut enc = MetricsEncoder::new().with_format(Format::PrometheusText004);
+    let mut slice_buf = vec![0u8; 16 * 1024];
+
+    assert_zero_allocs("hot path under concurrent cross-thread allocations", || {
+        for i in 1..=2_000u64 {
+            counter.inc();
+            hist.observe_duration(&APISERVER_DURATION_BUCKETS, Duration::from_micros(i * 10));
+            let n = enc.encode_to_slice(&reg, &mut slice_buf).expect("encode");
+            assert!(n > 0);
+        }
+    });
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().expect("background allocator thread");
+    assert!(bg_allocs.load(Ordering::Relaxed) >= 32);
 }

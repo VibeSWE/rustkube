@@ -11,7 +11,7 @@
 
 use std::future::{Future, poll_fn};
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tokio::sync::mpsc;
 
 use super::frame::rst;
@@ -250,7 +250,8 @@ impl ExecStreams {
                 buf.extend_from_slice(&chunk);
             }
             if !buf.is_empty() {
-                let _ = status_tx.send(ChannelMsg::Status(buf.freeze())).await;
+                // Local consumer may already have dropped the status receiver.
+                drop(status_tx.send(ChannelMsg::Status(buf.freeze())).await);
             }
             Ok(())
         };
@@ -299,7 +300,8 @@ async fn send_opt(stream: Option<&SpdyStream>, data: &[u8]) -> Result<()> {
 
 fn close_opt(stream: Option<&SpdyStream>) {
     if let Some(stream) = stream {
-        let _ = stream.close();
+        // Best-effort FIN; stream or session may already be closed/reset.
+        drop(stream.close());
     }
 }
 
@@ -325,7 +327,8 @@ async fn discard_in(stream: Option<&SpdyStream>) -> Result<()> {
 /// Run `fut` to completion, swallowing its error so that it cannot short-circuit a
 /// [`join2`] of sibling pumps.
 async fn independent(fut: impl Future<Output = Result<()>>) -> Result<()> {
-    let _ = fut.await;
+    // Intentionally swallow sibling pump errors so `join2` does not short-circuit.
+    drop(fut.await);
     Ok(())
 }
 
@@ -356,7 +359,8 @@ async fn pump_data_in(
             return Ok(());
         }
     }
-    let _ = tx.send(ChannelMsg::Close(channel)).await;
+    // Local consumer may already have dropped the channel receiver.
+    drop(tx.send(ChannelMsg::Close(channel)).await);
     Ok(())
 }
 
@@ -369,7 +373,7 @@ async fn pump_resize_in(stream: Option<SpdyStream>, tx: mpsc::Sender<ChannelMsg>
     while let Some(chunk) = stream.recv().await? {
         pending.extend_from_slice(&chunk);
         let (sizes, used) = TerminalSize::decode_stream(&pending)?;
-        let _ = pending.split_to(used);
+        pending.advance(used);
         if pending.len() > 4096 {
             return Err(Error::Json);
         }

@@ -350,15 +350,17 @@ fn exact(len: usize, want: usize) -> Result<()> {
 
 fn put_control_header(dst: &mut BytesMut, kind: u16, flags: u8, len: usize) {
     debug_assert!(len <= MAX_FRAME_LEN);
+    let len_u32 = u32::try_from(len).unwrap_or(0x00FF_FFFF) & 0x00FF_FFFF;
     dst.put_u32(0x8000_0000 | (u32::from(VERSION) << 16) | u32::from(kind));
-    dst.put_u32((u32::from(flags) << 24) | len as u32);
+    dst.put_u32((u32::from(flags) << 24) | len_u32);
 }
 
 /// Append a `DATA` frame header; the caller appends exactly `len` payload bytes.
 pub fn encode_data_header(dst: &mut BytesMut, stream_id: u32, flags: u8, len: usize) {
     debug_assert!(len <= MAX_FRAME_LEN && stream_id != 0);
+    let len_u32 = u32::try_from(len).unwrap_or(0x00FF_FFFF) & 0x00FF_FFFF;
     dst.put_u32(stream_id & MAX_STREAM_ID);
-    dst.put_u32((u32::from(flags) << 24) | len as u32);
+    dst.put_u32((u32::from(flags) << 24) | len_u32);
 }
 
 /// Append a complete `DATA` frame.
@@ -408,7 +410,7 @@ pub fn encode_rst_stream(dst: &mut BytesMut, stream_id: u32, status: u32) {
 /// Append a `SETTINGS` frame.
 pub fn encode_settings(dst: &mut BytesMut, flags: u8, entries: &[Setting]) {
     put_control_header(dst, kind::SETTINGS, flags, 4 + 8 * entries.len());
-    dst.put_u32(entries.len() as u32);
+    dst.put_u32(u32::try_from(entries.len()).unwrap_or(u32::MAX));
     for entry in entries {
         dst.put_u32((u32::from(entry.flags) << 24) | (entry.id & 0x00FF_FFFF));
         dst.put_u32(entry.value);

@@ -111,6 +111,7 @@ impl ProbeFile {
         let mut nonce = [0u8; 8];
         // Best effort: pid + process-local counter already make the name unique per host; the
         // random part only guards against pid reuse across containers sharing the volume.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = rustix::rand::getrandom(&mut nonce[..], rustix::rand::GetRandomFlags::empty());
         let path = dir.join(format!(
             "{PROBE_FILE_PREFIX}{}-{:016x}-{}",
@@ -139,7 +140,8 @@ impl ProbeFile {
 
 impl Drop for ProbeFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Best-effort cleanup of probe file on Drop.
+        drop(fs::remove_file(&self.path));
     }
 }
 

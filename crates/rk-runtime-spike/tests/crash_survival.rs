@@ -135,21 +135,23 @@ impl Drop for Harness {
     fn drop(&mut self) {
         // rt first (stops it from launching/relaunching), then every container.
         for fd in self.pidfds.values() {
+            #[allow(clippy::let_underscore_must_use)]
             let _ = rustix::process::pidfd_send_signal(fd, Signal::CONT);
+            #[allow(clippy::let_underscore_must_use)]
             let _ = rustix::process::pidfd_send_signal(fd, Signal::KILL);
         }
         if let Some(cg) = &self.cgroup {
-            let _ = fs::write(cg.join("cgroup.kill"), "1");
+            drop(fs::write(cg.join("cgroup.kill"), "1"));
         }
         // Our own unreaped child: its pid cannot be recycled before wait().
-        let _ = self.anchor.kill();
-        let _ = self.anchor.wait();
+        drop(self.anchor.kill());
+        drop(self.anchor.wait());
         if let Some(cg) = &self.cgroup {
             for _ in 0..50 {
                 if let Ok(rd) = fs::read_dir(cg) {
                     for e in rd.flatten() {
                         if e.path().is_dir() {
-                            let _ = fs::remove_dir(e.path());
+                            drop(fs::remove_dir(e.path()));
                         }
                     }
                 }
@@ -159,7 +161,7 @@ impl Drop for Harness {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        let _ = fs::remove_dir_all(&self.dir);
+        drop(fs::remove_dir_all(&self.dir));
     }
 }
 
@@ -209,7 +211,7 @@ fn resident_launchers() -> usize {
                 .to_str()
                 .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
                 && fs::read_to_string(e.path().join("comm"))
-                    .is_ok_and(|c| c.trim() == "rustkube-launch")
+                    .is_ok_and(|c| c.trim() == "rk-spike-launch")
         })
         .count()
 }
@@ -273,7 +275,7 @@ fn impostor_is_refused(socket: &str) -> String {
         &SocketAddrUnix::new_abstract_name(socket.as_bytes()).unwrap(),
     )
     .unwrap();
-    let _ = wire::send(&s, &Msg::bare(Op::Hello), &[]);
+    drop(wire::send(&s, &Msg::bare(Op::Hello), &[]));
     let mut p = [rustix::event::PollFd::new(&s, rustix::event::PollFlags::IN)];
     let ts = rustix::event::Timespec {
         tv_sec: 5,
@@ -348,7 +350,7 @@ fn run_e2e(force_fallback: bool) {
     let cgroup = (root && ns == "root" && Path::new("/sys/fs/cgroup/cgroup.controllers").exists())
         .then(|| PathBuf::from("/sys/fs/cgroup").join(&tag));
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustkube-anchor"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rk-spike-anchor"));
     cmd.args([
         "--socket",
         &tag,
@@ -360,12 +362,12 @@ fn run_e2e(force_fallback: bool) {
         &CLIENT_SNDBUF.to_string(),
         "--",
     ])
-    .arg(env!("CARGO_BIN_EXE_rustkube-rt"))
+    .arg(env!("CARGO_BIN_EXE_rk-spike-rt"))
     .args([
         "--anchor",
         &tag,
         "--launch",
-        env!("CARGO_BIN_EXE_rustkube-launch"),
+        env!("CARGO_BIN_EXE_rk-spike-launch"),
     ])
     .args([
         "--count",
@@ -948,7 +950,7 @@ fn early_reaped_exit_status_via_store_ack_forced_fallback() {
     let cgroup = (root && ns == "root" && Path::new("/sys/fs/cgroup/cgroup.controllers").exists())
         .then(|| PathBuf::from("/sys/fs/cgroup").join(&tag));
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustkube-anchor"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rk-spike-anchor"));
     cmd.args([
         "--socket",
         &tag,
@@ -958,12 +960,12 @@ fn early_reaped_exit_status_via_store_ack_forced_fallback() {
         "3",
         "--",
     ])
-    .arg(env!("CARGO_BIN_EXE_rustkube-rt"))
+    .arg(env!("CARGO_BIN_EXE_rk-spike-rt"))
     .args([
         "--anchor",
         &tag,
         "--launch",
-        env!("CARGO_BIN_EXE_rustkube-launch"),
+        env!("CARGO_BIN_EXE_rk-spike-launch"),
     ])
     .args([
         "--count",

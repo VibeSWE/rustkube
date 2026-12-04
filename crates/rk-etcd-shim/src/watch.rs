@@ -179,6 +179,8 @@ pub fn spawn_watch_stream<S: KvStore>(
                 Some(RequestUnion::CancelRequest(cancel)) => {
                     if let Some(mut active) = watchers.remove(&cancel.watch_id) {
                         if let Some(tx) = active.cancel_tx.take() {
+                            // Watcher task may already have exited.
+                            #[allow(clippy::let_underscore_must_use)]
                             let _ = tx.send(());
                         }
                         let mut handle = active.handle;
@@ -186,7 +188,8 @@ pub fn spawn_watch_stream<S: KvStore>(
                             biased;
                             _ = sink.closed() => {
                                 handle.abort();
-                                let _ = handle.await;
+                                // Cancelled task exits with JoinError::is_cancelled.
+                                drop(handle.await);
                                 false
                             }
                             _ = &mut handle => true,
@@ -209,7 +212,8 @@ pub fn spawn_watch_stream<S: KvStore>(
         // child watcher tasks promptly so zero `KvStore::Watch` cursors leak.
         for (_, active) in watchers {
             active.handle.abort();
-            let _ = active.handle.await;
+            // Aborted watcher task exits with JoinError::is_cancelled.
+            drop(active.handle.await);
         }
     });
 
@@ -629,14 +633,18 @@ async fn run_watcher<S: KvStore>(
                     &mut cancel_rx,
                 ).await {
                     FlushOutcome::CaughtUp => {
+                        // Stream progress waiter may already have disconnected.
+                        #[allow(clippy::let_underscore_must_use)]
                         let _ = barrier.done_tx.send(());
                     }
                     FlushOutcome::Canceled => {
+                        #[allow(clippy::let_underscore_must_use)]
                         let _ = barrier.done_tx.send(());
                         emit_canceled(&ctx).await;
                         return;
                     }
                     FlushOutcome::Terminated | FlushOutcome::ChunkLimit => {
+                        #[allow(clippy::let_underscore_must_use)]
                         let _ = barrier.done_tx.send(());
                         return;
                     }

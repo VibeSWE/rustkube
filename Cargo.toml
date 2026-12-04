@@ -4,8 +4,18 @@
 #     crates/rk-metrics     packed 8B atomic counters, sparse non-cumulative histograms, /metrics encoder
 #     crates/rk-store-api   KvStore trait, Revision, TxnRequest, WatchEvent, StoreError, Clock
 #     crates/rk-meta-soa    SymId interner, 64-byte HotMetaRow SoA table, label Bloom + selectors
+#     crates/rk-api-meta    generated meta/v1 types + Quantity/Time/MicroTime/Duration/IntOrString codecs
+#                           + shared field-error / name validation primitives
+#     crates/rk-client-api  RkClient RPITIT trait, Identity, Subresource, WatchStream, ClientError, TransportClient
+#     crates/rk-dyndoc      arena-backed dynamic JSON document (DynDoc) with iterative parser & canonical encoder
+#     crates/rk-schema      compiled OpenAPI v3 structural schema IR (fused decode+prune, defaulting, validation+ratcheting)
+#     crates/rk-api-<group> generated Phase-1 API groups (core, apps, authentication, authorization,
+#                           autoscaling, coordination, discovery, events, networking, policy, rbac)
+#                           + upstream defaulting & validation ports
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
+#   Tier 1 (storage hot kernel, zero async runtime, rustix-only I/O):
+#     crates/rk-wal         NOCOW recycled segment ring, CRC32C epoch frames, group commit, seal-on-open recovery
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
@@ -27,7 +37,23 @@ members = [
     "crates/rk-metrics",
     "crates/rk-store-api",
     "crates/rk-meta-soa",
+    "crates/rk-api-meta",
+    "crates/rk-client-api",
+    "crates/rk-dyndoc",
+    "crates/rk-schema",
+    "crates/rk-api-core",
+    "crates/rk-api-apps",
+    "crates/rk-api-authentication",
+    "crates/rk-api-authorization",
+    "crates/rk-api-autoscaling",
+    "crates/rk-api-coordination",
+    "crates/rk-api-discovery",
+    "crates/rk-api-events",
+    "crates/rk-api-networking",
+    "crates/rk-api-policy",
+    "crates/rk-api-rbac",
     "crates/rk-mvcc-cacher",
+    "crates/rk-wal",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -37,28 +63,50 @@ members = [
     "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
     "crates/rk-runtime-spike",
+    "crates/rustkube-anchor",
+    "crates/rustkube-rt",
     "crates/rk-etcd-shim",
     "crates/rk-raft-spike",
     "crates/rk-wal-spike",
+    "crates/rustkube-oci",
 ]
-# Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim) and `rk-raft-spike`
-# (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`) out of
-# default workspace builds while keeping `cargo test -p <crate>` working.
+# Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
+# (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
+# superseded Phase-0 spikes (`rk-apigen-spike` -> xtask-apigen + rk-api-meta;
+# `rk-runtime-spike` -> rustkube-anchor + rustkube-rt + rustkube-oci;
+# `rk-wal-spike` -> rk-wal)
+# out of default workspace builds while keeping `cargo test -p <crate>` working.
 default-members = [
     "crates/rk-metrics",
     "crates/rk-store-api",
     "crates/rk-meta-soa",
+    "crates/rk-api-meta",
+    "crates/rk-client-api",
+    "crates/rk-dyndoc",
+    "crates/rk-schema",
+    "crates/rk-api-core",
+    "crates/rk-api-apps",
+    "crates/rk-api-authentication",
+    "crates/rk-api-authorization",
+    "crates/rk-api-autoscaling",
+    "crates/rk-api-coordination",
+    "crates/rk-api-discovery",
+    "crates/rk-api-events",
+    "crates/rk-api-networking",
+    "crates/rk-api-policy",
+    "crates/rk-api-rbac",
     "crates/rk-mvcc-cacher",
+    "crates/rk-wal",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
     "crates/xtask",
     "crates/rk-cni",
-    "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
-    "crates/rk-runtime-spike",
-    "crates/rk-wal-spike",
+    "crates/rustkube-anchor",
+    "crates/rustkube-oci",
+    "crates/rustkube-rt",
 ]
 
 [workspace.package]
@@ -73,12 +121,18 @@ publish = false
 rk-metrics = { path = "crates/rk-metrics" }
 rk-store-api = { path = "crates/rk-store-api" }
 rk-meta-soa = { path = "crates/rk-meta-soa" }
+rk-api-meta = { path = "crates/rk-api-meta" }
+rk-client-api = { path = "crates/rk-client-api" }
+rk-dyndoc = { path = "crates/rk-dyndoc" }
+rk-schema = { path = "crates/rk-schema" }
+rk-api-core = { path = "crates/rk-api-core" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
 rk-projected = { path = "crates/rk-projected" }
 rk-stream = { path = "crates/rk-stream" }
+rustkube-anchor = { path = "crates/rustkube-anchor" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)
@@ -89,6 +143,8 @@ serde_json = "1.0.150"
 # rk-stream: pure-Rust raw inflate for SPDY preset-dictionary header blocks
 # (outbound header blocks are stored-block zlib, so no deflate state at all).
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# rk-schema: pre-compiled OpenAPI v3 `pattern` regular expressions (already in Cargo.lock).
+regex = "1.13"
 # Library code only needs I/O traits + bounded channels; runtimes are chosen by binaries.
 tokio = { version = "1.48", default-features = false }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
@@ -146,6 +202,11 @@ mem_forget = "deny"
 exit = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "warn"
+cast_lossless = "deny"
+checked_conversions = "deny"
 
 # Readability & tight boundaries.
 too_many_lines = "warn"
@@ -163,11 +224,13 @@ undocumented_unsafe_blocks = "deny"
 
 [profile.dev]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"
 
-# Test-only deps (proptest, serde_derive) compile once with light optimisation so
-# property suites run fast without slowing incremental builds of our own crates.
+# Test-only deps (proptest, serde_derive) compile once with light optimisation and
+# no debuginfo so property suites run fast without slowing incremental builds.
 [profile.dev.package."*"]
 opt-level = 1
+debug = 0
 
 [profile.release]
 # ADR-016 / ADR-020: compact default for cold crates, opt-level = 3 for hot
@@ -190,6 +253,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-mvcc-cacher]
+opt-level = 3
+
+[profile.release.package.rk-wal]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).

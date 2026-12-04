@@ -1030,8 +1030,9 @@ fn patch_rv(value: Bytes, rev: Revision, rv_offset: Option<u32>) -> Result<Bytes
         Ok(m) => m,
         Err(shared) => bytes::BytesMut::from(shared.as_ref()),
     };
-    rev.patch_fixed_ascii(&mut buf, off as usize)
-        .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+    if rev.patch_fixed_ascii(&mut buf, off as usize).is_err() {
+        return Err(StoreError::Transient("invalid rv_offset"));
+    }
     Ok(buf.freeze())
 }
 

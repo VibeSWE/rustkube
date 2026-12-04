@@ -330,38 +330,44 @@ impl PerfLintReport {
             .filter(|f| f.severity == Severity::Warn)
             .collect();
 
-        if !errors.is_empty() {
-            let _ = writeln!(out, "perf-lint ERRORS ({} blocking):", errors.len());
-            write_grouped_findings(&mut out, &errors);
-        }
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
+        {
+            if !errors.is_empty() {
+                let _ = writeln!(out, "perf-lint ERRORS ({} blocking):", errors.len());
+                write_grouped_findings(&mut out, &errors);
+            }
 
-        if !warns.is_empty() {
+            if !warns.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "perf-lint WARNINGS ({} advisory, non-blocking unless --strict):",
+                    warns.len()
+                );
+                write_grouped_findings(&mut out, &warns);
+            }
+
+            for note in &self.notes {
+                let _ = writeln!(out, "perf-lint note: {note}");
+            }
+
+            let hot_list: Vec<&str> = self.hot_crates.iter().map(String::as_str).collect();
             let _ = writeln!(
                 out,
-                "perf-lint WARNINGS ({} advisory, non-blocking unless --strict):",
-                warns.len()
+                "perf-lint summary: {} error(s), {} warning(s) across {} file(s) in {} crate(s) (hot crates: [{}])",
+                errors.len(),
+                warns.len(),
+                self.files_scanned,
+                self.crates.len(),
+                hot_list.join(", "),
             );
-            write_grouped_findings(&mut out, &warns);
         }
-
-        for note in &self.notes {
-            let _ = writeln!(out, "perf-lint note: {note}");
-        }
-
-        let hot_list: Vec<&str> = self.hot_crates.iter().map(String::as_str).collect();
-        let _ = writeln!(
-            out,
-            "perf-lint summary: {} error(s), {} warning(s) across {} file(s) in {} crate(s) (hot crates: [{}])",
-            errors.len(),
-            warns.len(),
-            self.files_scanned,
-            self.crates.len(),
-            hot_list.join(", "),
-        );
         out
     }
 }
 
+// `fmt::Write` on `String` is infallible.
+#[allow(clippy::let_underscore_must_use)]
 fn write_grouped_findings(out: &mut String, findings: &[&Finding]) {
     let mut by_rule: BTreeMap<PerfRuleId, BTreeMap<&str, Vec<&Finding>>> = BTreeMap::new();
     for f in findings {

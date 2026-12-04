@@ -259,6 +259,7 @@ fn run_case(input_path: &Path, stats: &mut Stats, fails: &mut Vec<String>) {
         match decode_json(&input, FieldValidation::Warn) {
             Ok((_, warnings)) => {
                 let got: String = warnings.iter().fold(String::new(), |mut s, w| {
+                    #[allow(clippy::let_underscore_must_use)]
                     let _ = writeln!(s, "{w}");
                     s
                 });

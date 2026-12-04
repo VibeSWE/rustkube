@@ -1,0 +1,860 @@
+//! Privileged ADR-007 exit-criteria E2E (`--isolation full`: real cgroup v2 leaves,
+//! zero-pause sandboxes, pid/mnt/cgroup namespaces, rootfs + `pivot_root`).
+//!
+//! Gated: runs only with `RK_RT_REQUIRE_E2E=1` or `RK_REQUIRE_PRIVILEGED=1`, and then
+//! **fails** (never degrades) unless running as root on cgroup v2.
+//!
+//! * **EC1** `kill -9` rt with N live containers + 3 exits inside the crash window: the
+//!   respawned rt recovers every pidfd/pipe, resolves the crash-window exits with their
+//!   true codes, leaves 0 resident launchers, and the combined anchor + rt `VmRSS`/`Pss`
+//!   is reported.
+//! * **EC2** exit 0 / 42 / `SIGKILL` (grace-0 stop → `cgroup.kill`) / real kernel OOM
+//!   (`memory.max` 8 MiB → `OOMKilled`, `oom_kill > 0`), each with leaf removal and fd
+//!   cleanup; plus rootfs/`pivot_root`/read-only/uid/hostname and exec (pipes + pty).
+//! * **EC3** journal replay across a kubelet disconnect/reconnect **and** an rt crash:
+//!   exact, monotonic, no drops, no duplicates.
+//! * CRI log rotation under load (`0640`, contiguous retained window).
+//! * Exec confinement: the launcher forks the session itself (no helper `execve`), so
+//!   it stays non-dumpable continuously and enters the container's mount namespace
+//!   only right before the user command's `execve` (a poisoned container
+//!   `/etc/ld.so.preload` fires exactly once — for the exec'd binary, never for host
+//!   code); the session joins every container namespace with its identity.
+//! * A sticky `log_incomplete` survives rt restarts (running and exited).
+//! * Recovery sweeps orphan pod cgroups and adopts pre-R2 `<pod>/<id>` leaves.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stdout,
+    unreachable_pub
+)]
+
+mod common;
+
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use common::{Opts, Stack, count_comm, fd_count, wait_exit, wait_until};
+use rustkube_rt::api::{ContainerState, Event, EventKind, ExitReason, ExitVia};
+use rustkube_rt::client::Client;
+use rustkube_rt::crilog::parse_cri_line;
+use rustkube_rt::ids::ContainerId;
+use rustkube_rt::util::MemStat;
+
+fn stack(tag: &str, extra: &[&str]) -> Stack {
+    Stack::start(
+        tag,
+        Opts {
+            isolation: "full",
+            extra_rt: extra.iter().map(|s| (*s).to_owned()).collect(),
+            cgroup: true,
+        },
+    )
+}
+
+fn exit_of(e: &Event) -> rustkube_rt::api::ExitInfo {
+    match &e.kind {
+        EventKind::ContainerExited { exit, .. } => *exit,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn leaf(s: &Stack, pod: &str, id: &str) -> PathBuf {
+    s.cgroup
+        .as_ref()
+        .unwrap()
+        .join(format!("pod-{pod}"))
+        .join(format!("ctr-{id}"))
+}
+
+fn report_mem(tag: &str, s: &Stack, rt_pid: i32) -> (f64, f64) {
+    let a = MemStat::read(s.anchor_pid).unwrap();
+    let r = MemStat::read(rt_pid).unwrap();
+    let rss = (a.vm_rss + r.vm_rss) as f64 / 1024.0;
+    let pss = (a.pss + r.pss) as f64 / 1024.0;
+    println!(
+        "RK e2e mem phase={tag} anchor_bin={} anchor_rss_kib={} anchor_pss_kib={} rt_rss_kib={} rt_pss_kib={} rt_hwm_kib={} combined_rss_mib={rss:.2} combined_pss_mib={pss:.2} resident_launchers={}",
+        s.anchor_bin,
+        a.vm_rss,
+        a.pss,
+        r.vm_rss,
+        r.pss,
+        r.vm_hwm,
+        count_comm("rustkube-launch")
+    );
+    (rss, pss)
+}
+
+/// EC2: exit codes, SIGKILL via cgroup.kill, real OOM, cleanup.
+fn ec2_exit_codes_oom_cleanup() {
+    let mut s = stack("ec2", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p2", "ec2-host");
+    let rt_pid = Stack::rt_pid(&mut c);
+    let fds0 = fd_count(rt_pid);
+
+    let z = s.run_sh(&mut c, &pod, "zero", "exit 0", |_| {});
+    let e = exit_of(&wait_exit(&mut ev, z, Duration::from_secs(10)));
+    assert_eq!(
+        (e.code, e.reason, e.via),
+        (0, ExitReason::Completed, ExitVia::PidfdInfoExit)
+    );
+
+    // An id that names a cgroup control file lands in its own `ctr-` leaf.
+    let cp = s.run_sh(&mut c, &pod, "cgroup.procs", "exit 0", |_| {});
+    assert_eq!(
+        exit_of(&wait_exit(&mut ev, cp, Duration::from_secs(10))).code,
+        0
+    );
+    assert!(
+        s.cgroup
+            .as_ref()
+            .unwrap()
+            .join("pod-p2")
+            .join("cgroup.procs")
+            .is_file()
+    );
+
+    let f = s.run_sh(&mut c, &pod, "ft2", "exit 42", |_| {});
+    let e = exit_of(&wait_exit(&mut ev, f, Duration::from_secs(10)));
+    assert_eq!((e.code, e.reason), (42, ExitReason::Error));
+
+    let t = s.run_sh(
+        &mut c,
+        &pod,
+        "term",
+        "trap 'exit 42' TERM; echo trap-ready; while :; do sleep 0.1; done",
+        |_| {},
+    );
+    Stack::wait_log(&mut c, t, "trap-ready");
+    c.stop_container(t, 10_000).unwrap();
+    assert_eq!(
+        c.container_status(t).unwrap().exit.unwrap().code,
+        42,
+        "pid-1 TERM handler"
+    );
+
+    let k = s.run_sh(&mut c, &pod, "kill", "sleep 600", |_| {});
+    let t0 = Instant::now();
+    c.stop_container(k, 0).unwrap();
+    let e = c.container_status(k).unwrap().exit.unwrap();
+    assert_eq!((e.code, e.signal, e.reason), (137, 9, ExitReason::Error));
+    println!("RK e2e sigkill_stop_ms={}", t0.elapsed().as_millis());
+
+    let oom = s.run_sh(
+        &mut c,
+        &pod,
+        "oom",
+        "dd if=/dev/zero of=/dev/null bs=64M count=4; echo survived",
+        |sp| {
+            sp.memory_max = 8 << 20;
+            sp.pids_max = 64;
+        },
+    );
+    let ev_oom = wait_exit(&mut ev, oom, Duration::from_secs(20));
+    let e = exit_of(&ev_oom);
+    println!(
+        "RK e2e oom code={} signal={} reason={} oom_kills={} via={}",
+        e.code,
+        e.signal,
+        e.reason.as_str(),
+        e.oom_kills,
+        e.via.as_str()
+    );
+    assert_eq!(e.reason, ExitReason::OomKilled);
+    assert!(e.oom_kills > 0);
+    assert_eq!(e.code, 137);
+
+    // Cleanup: leaves removed, fds back to baseline, no resident launchers.
+    for id in ["zero", "cgroup.procs", "ft2", "term", "kill", "oom"] {
+        let l = leaf(&s, "p2", id);
+        assert!(
+            wait_until(Duration::from_secs(5), || !l.exists()),
+            "leaf {l:?} still present"
+        );
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || fd_count(rt_pid) <= fds0),
+        "rt fds {} > {fds0}",
+        fd_count(rt_pid)
+    );
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    for id in [z, cp, f, t, k, oom] {
+        c.remove_container(id).unwrap();
+    }
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    let sb = s.run_dir.join("sandboxes").join("p2");
+    assert!(!sb.exists(), "sandbox dir removed (ns pins unmounted)");
+    assert!(!s.cgroup.as_ref().unwrap().join("pod-p2").exists());
+    println!(
+        "RK e2e ec2 ok rt_fds_baseline={fds0} rt_fds_after={}",
+        fd_count(rt_pid)
+    );
+}
+
+/// Minimal rootfs: host `/usr` (+ merged-usr symlinks or binds) for `pivot_root`.
+fn make_rootfs(dir: &Path) -> PathBuf {
+    make_rootfs_with(dir, "rootfs", None)
+}
+
+/// As [`make_rootfs`]; with `preload`, `/etc` is a private directory whose
+/// `ld.so.preload` names that (nonexistent) object, so every dynamically linked program
+/// started *inside the container's mount namespace* prints one `ld.so` error.
+fn make_rootfs_with(dir: &Path, name: &str, preload: Option<&str>) -> PathBuf {
+    let root = dir.join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    for d in ["usr", "bin", "sbin", "lib", "lib64", "etc"] {
+        let host = Path::new("/").join(d);
+        let target = root.join(d);
+        if d == "etc" {
+            if let Some(obj) = preload {
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("ld.so.preload"), format!("{obj}\n")).unwrap();
+                continue;
+            }
+        }
+        if let Ok(link) = std::fs::read_link(&host) {
+            std::os::unix::fs::symlink(link, &target).unwrap();
+        } else if host.is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+            rustix::mount::mount_bind(&host, &target).unwrap();
+        }
+    }
+    root
+}
+
+fn read_all(fd: std::os::fd::OwnedFd) -> String {
+    let mut s = String::new();
+    let _ = std::fs::File::from(fd).read_to_string(&mut s);
+    s
+}
+
+/// rootfs + pivot_root + read-only root + uid/caps/no_new_privs + sandbox hostname,
+/// exec over pipes and a pty.
+fn unmount_rootfs(root: &Path) {
+    for d in ["usr", "bin", "sbin", "lib", "lib64", "etc"] {
+        let _ = rustix::mount::unmount(root.join(d), rustix::mount::UnmountFlags::DETACH);
+    }
+}
+
+fn ec2_rootfs_identity_exec() {
+    let mut s = stack("rootfs", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "p3", "rootfs-host");
+    let id = s.run_sh(
+        &mut c,
+        &pod,
+        "ro",
+        "echo pid=$$ uid=$(id -u) host=$(cat /proc/sys/kernel/hostname); test -e /proc/1/status && echo proc-ok; touch /x 2>/dev/null && echo rw || echo ro; \
+         grep CapEff /proc/self/status; grep NoNewPrivs /proc/self/status; exit 0",
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.readonly_rootfs = true;
+            sp.uid = 65534;
+            sp.gid = 65534;
+            sp.no_new_privs = true;
+            sp.capabilities = 0;
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let e = exit_of(&wait_exit(&mut ev, id, Duration::from_secs(10)));
+    let log = c.container_status(id).unwrap().log_path;
+    assert!(wait_until(Duration::from_secs(3), || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("NoNewPrivs"))
+    }));
+    let text = std::fs::read_to_string(&log).unwrap();
+    println!("RK e2e rootfs exit={} log:\n{text}", e.code);
+    assert_eq!(e.code, 0);
+    for want in [
+        "pid=1 uid=65534 host=rootfs-host",
+        "proc-ok",
+        " ro\n",
+        "CapEff:\t0000000000000000",
+        "NoNewPrivs:\t1",
+    ] {
+        assert!(text.contains(want), "missing {want:?}");
+    }
+
+    // Read-only covers submounts: uid 0 with full caps still cannot write the `/usr`
+    // bind (only the recursive read-only remount stops it).
+    let rw = s.run_sh(
+        &mut c,
+        &pod,
+        "subro",
+        "touch /usr/.rk-ro-probe 2>/dev/null && echo usr-rw || echo usr-ro; \
+         touch /tmp-not-there 2>/dev/null && echo root-rw || echo root-ro",
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.readonly_rootfs = true;
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    exit_of(&wait_exit(&mut ev, rw, Duration::from_secs(10)));
+    let _ = std::fs::remove_file("/usr/.rk-ro-probe");
+    Stack::wait_log(&mut c, rw, "root-");
+    let text = std::fs::read_to_string(c.container_status(rw).unwrap().log_path).unwrap();
+    assert!(
+        text.contains(" usr-ro\n") && text.contains(" root-ro\n"),
+        "{text}"
+    );
+
+    let long = s.run_sh(&mut c, &pod, "long", "while :; do sleep 0.2; done", |_| {});
+    let mut x = c
+        .exec(
+            long,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo $(cat /proc/sys/kernel/hostname) $(cat /proc/1/comm); exit 9".into(),
+            ],
+            false,
+        )
+        .unwrap();
+    let out = read_all(x.stdio.remove(1));
+    assert_eq!(out.trim(), "rootfs-host sh");
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(9));
+    let mut p = c
+        .exec(
+            long,
+            vec!["/bin/sh".into(), "-c".into(), "tty; exit 3".into()],
+            true,
+        )
+        .unwrap();
+    assert_eq!(p.stdio.len(), 1);
+    let mut buf = [0u8; 256];
+    let n = rustix::io::read(&p.stdio[0], &mut buf).unwrap_or(0);
+    let tty = String::from_utf8_lossy(&buf[..n]).into_owned();
+    assert!(tty.starts_with("/dev/pts/"), "{tty:?}");
+    assert_eq!(p.wait(Duration::from_secs(5)), Some(3));
+    p.stdio.clear();
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    unmount_rootfs(&root);
+    println!("RK e2e rootfs_exec ok");
+}
+
+/// Sets a sysctl for the scope of a test case; restores the old value on drop.
+struct Sysctl {
+    path: &'static str,
+    old: String,
+}
+
+impl Sysctl {
+    fn set(path: &'static str, v: &str) -> Self {
+        let old = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, v).unwrap();
+        Self { path, old }
+    }
+}
+
+impl Drop for Sysctl {
+    fn drop(&mut self) {
+        drop(std::fs::write(self.path, self.old.trim()));
+    }
+}
+
+/// P0 regression: `exec` must never run host code inside the container's mount
+/// namespace. The container's `/etc/ld.so.preload` names a missing object, so each
+/// program the dynamic loader starts *in that namespace* prints one error. Exec'ing
+/// `/bin/true` must print it exactly once (for `/bin/true`); a helper that entered the
+/// mount namespace before its own `execve` would add a second one. The session also
+/// shares every namespace of the container and runs with its identity.
+fn exec_mount_ns_confinement() {
+    const POISON: &str = "/rk-poison-preload.so";
+    let mut s = stack("execns", &[]);
+    let mut c = s.client();
+    let root = make_rootfs_with(&s.dir, "poisoned", Some(POISON));
+    let pod = Stack::sandbox(&mut c, "p6", "execns");
+    let id = s.run_sh(&mut c, &pod, "tgt", "while :; do sleep 0.2; done", |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.readonly_rootfs = true;
+        sp.uid = 65534;
+        sp.gid = 65534;
+        sp.no_new_privs = true;
+        sp.capabilities = 0;
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+    let pid = c.container_status(id).unwrap().pid;
+    // `fs.suid_dumpable = 1`: the kernel now resets the exec child's dumpable flag to 1
+    // on its `setgid(65534)`/`setuid(65534)`; only the post-identity re-assert keeps it
+    // at 0, and the exec fails if any checkpoint (incl. after `setuid`) sees `!= 0`.
+    let _suid = Sysctl::set("/proc/sys/fs/suid_dumpable", "1");
+
+    let mark = s.lines.mark();
+    let mut x = c.exec(id, vec!["/bin/true".into()], false).unwrap();
+    let err = read_all(x.stdio.remove(2));
+    let out = read_all(x.stdio.remove(1));
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(0));
+    let hits = err.matches(POISON).count();
+    // The launcher forks the session itself (no helper `execve`): `PR_GET_DUMPABLE`
+    // was 0 before `setns(pid)`, before `fork`, in the child after `fork`, after
+    // `setns(mnt)`, after `setgid`, after `setuid` and right before `execve`; any other
+    // value fails the exec instead of being reported.
+    let line = s
+        .lines
+        .wait_from(mark, "rt exec line", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt exec ") && common::field(l, "id") == Some(id.as_str())
+        });
+    let verified = common::field(&line, "nondumpable_verified").unwrap_or("?");
+    println!(
+        "RK e2e exec_ns preload_hits={hits} nondumpable_verified={verified} stderr={err:?} stdout={out:?}"
+    );
+    assert_eq!(
+        hits, 1,
+        "exactly one loader run inside the container: {err:?}"
+    );
+    assert_eq!(verified, "1", "{line}");
+    // A missing command fails the exec cleanly (error reported through the forked
+    // child's `CLOEXEC` error pipe), leaving no session or launcher behind.
+    let Err(e) = c.exec(id, vec!["/no/such/binary".into()], false) else {
+        panic!("exec of a missing binary must fail");
+    };
+    println!("RK e2e exec_ns missing_binary err={e}");
+
+    let script = "echo uid=$(id -u); grep -E '^(CapEff|NoNewPrivs)' /proc/self/status; \
+                  for n in mnt net pid ipc uts cgroup; do echo ns $n $(readlink /proc/self/ns/$n); done; \
+                  echo x > /dev/null && echo devnull-ok; \
+                  touch /usr/.rk-exec-probe 2>/dev/null && echo usr-rw || echo usr-ro";
+    let mut x = c
+        .exec(
+            id,
+            vec!["/bin/sh".into(), "-c".into(), script.into()],
+            false,
+        )
+        .unwrap();
+    let out = read_all(x.stdio.remove(1));
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(0));
+    let _ = std::fs::remove_file("/usr/.rk-exec-probe");
+    println!("RK e2e exec_ns out:\n{out}");
+    for want in [
+        "uid=65534\n",
+        "CapEff:\t0000000000000000\n",
+        "NoNewPrivs:\t1\n",
+        "devnull-ok\n",
+        "usr-ro\n",
+    ] {
+        assert!(out.contains(want), "missing {want:?}");
+    }
+    for n in ["mnt", "net", "pid", "ipc", "uts", "cgroup"] {
+        let host = std::fs::read_link(format!("/proc/{pid}/ns/{n}")).unwrap();
+        let want = format!("ns {n} {}\n", host.display());
+        assert!(
+            out.contains(&want),
+            "exec not in the container's {n} ns: {want:?}"
+        );
+    }
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    unmount_rootfs(&root);
+    println!("RK e2e exec_ns ok");
+}
+
+/// A CRI log append failure (`ENOSPC` on a 16 KiB tmpfs) is persisted: the container
+/// reports `log_incomplete` while running, after an rt restart, and after it exited
+/// and rt restarted again.
+fn log_incomplete_survives_restart() {
+    let mut s = stack("logfail", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p7", "logfail");
+    let tiny = s.log_root.join("tiny");
+    std::fs::create_dir_all(&tiny).unwrap();
+    rustix::mount::mount(
+        "tmpfs",
+        &tiny,
+        "tmpfs",
+        rustix::mount::MountFlags::empty(),
+        c"size=16k,mode=0750",
+    )
+    .unwrap();
+    let log_path = tiny.join("flood.log").to_string_lossy().into_owned();
+    let id = s.run_sh(
+        &mut c,
+        &pod,
+        "flood",
+        "i=0; while [ $i -lt 3000 ]; do echo flood-line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; sleep 600",
+        |sp| sp.log_path = log_path,
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            c.container_status(id).unwrap().log_incomplete
+        }),
+        "ENOSPC never surfaced"
+    );
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let st = c.container_status(id).unwrap();
+    assert_eq!(st.state, ContainerState::Running);
+    assert!(st.log_incomplete, "running, after an rt restart");
+    c.stop_container(id, 0).unwrap();
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let st = c.container_status(id).unwrap();
+    assert_eq!(st.state, ContainerState::Exited);
+    assert!(st.log_incomplete, "exited, after a second rt restart");
+    c.remove_container(id).unwrap();
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    let _ = rustix::mount::unmount(&tiny, rustix::mount::UnmountFlags::DETACH);
+    println!("RK e2e log_incomplete ok");
+}
+
+/// EC1: kill -9 rt with live containers + crash-window exits.
+fn ec1_crash_recovery() {
+    let n: usize = std::env::var("RK_RT_E2E_CONTAINERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24);
+    let mut s = stack("ec1", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p1", "ec1");
+    let mut live = Vec::new();
+    for k in 0..n {
+        let id = format!("c{k:02}");
+        live.push(s.run_sh(&mut c, &pod, &id, "i=0; while :; do echo \"$RK_ID tick $i\"; echo \"$RK_ID err $i\" >&2; i=$((i+1)); sleep 0.2; done", |sp| {
+            sp.memory_max = 64 << 20;
+            sp.pids_max = 32;
+        }));
+    }
+    let mut window = Vec::new();
+    for (k, code) in [11, 12, 13].into_iter().enumerate() {
+        let id = format!("w{k}");
+        let script = format!("while [ ! -e \"$RK_DIR/go\" ]; do sleep 0.02; done; exit {code}");
+        window.push((s.run_sh(&mut c, &pod, &id, &script, |_| {}), code));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let rt_pid = Stack::rt_pid(&mut c);
+    assert_eq!(count_comm("rustkube-launch"), 0, "no resident launchers");
+    let (rss, pss) = report_mem("steady", &s, rt_pid);
+    let head = c.snapshot().unwrap().2;
+    let fds_before = fd_count(rt_pid);
+
+    let t0 = Instant::now();
+    let go = s.dir.join("go");
+    // The trigger is created while no rt is alive: the exits land in the crash window.
+    let (old, ready) = s.kill_rt_with(&mut c, || {
+        std::fs::write(&go, "").unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    });
+    let new_pid: i32 = common::field(&ready, "pid").unwrap().parse().unwrap();
+    let recovery = s
+        .lines
+        .wait_from(0, "recovery_done gen=2", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt recovery_done gen=2")
+        });
+    println!(
+        "RK e2e ec1 killed_rt={old} new_rt={new_pid} respawn_to_ready_ms={} {recovery}",
+        t0.elapsed().as_millis()
+    );
+    let in_window: usize = common::field(&recovery, "crash_window_exits")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        in_window >= 1,
+        "at least one exit resolved by the recovering rt"
+    );
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(head).unwrap();
+    for (id, code) in &window {
+        let e = exit_of(&wait_exit(&mut ev, *id, Duration::from_secs(10)));
+        assert_eq!(e.code, *code, "{id}");
+        assert_eq!(e.via, ExitVia::PidfdInfoExit, "{id} via");
+    }
+    let list = c.list_containers(None).unwrap();
+    let running = list
+        .iter()
+        .filter(|s| s.state == ContainerState::Running)
+        .count();
+    assert_eq!(running, n, "all live containers recovered");
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    // Pipes recovered: every live container keeps logging after the crash.
+    let probe = c.container_status(live[0]).unwrap().log_path;
+    let n0 = std::fs::read_to_string(&probe).unwrap().lines().count();
+    assert!(wait_until(
+        Duration::from_secs(5),
+        || std::fs::read_to_string(&probe).unwrap().lines().count() > n0 + 4
+    ));
+    assert!(
+        wait_until(Duration::from_secs(5), || fd_count(new_pid) <= fds_before),
+        "rt fds {} > {fds_before}",
+        fd_count(new_pid)
+    );
+    let (rss2, pss2) = report_mem("recovered", &s, new_pid);
+    println!(
+        "RK e2e ec1 ok containers={n} crash_window_exits={} combined_rss_mib={rss:.2}->{rss2:.2} combined_pss_mib={pss:.2}->{pss2:.2} rt_fds={} resident_launchers=0",
+        window.len(),
+        fd_count(new_pid)
+    );
+    c.stop_sandbox(&pod, 2000).unwrap();
+    assert!(
+        c.list_containers(None)
+            .unwrap()
+            .iter()
+            .all(|s| s.state == ContainerState::Exited)
+    );
+}
+
+fn collect(c: &mut Client, from: u64, to: u64) -> Vec<Event> {
+    let mut v = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while v.last().is_none_or(|e: &Event| e.seq < to) && Instant::now() < deadline {
+        if let Some(e) = c.next_event().unwrap() {
+            v.push(e);
+        }
+    }
+    assert!(v.first().is_none_or(|e| e.seq == from + 1));
+    v
+}
+
+/// EC3: kubelet disconnect/reconnect + rt crash: exact journal replay.
+fn ec3_journal_replay() {
+    let mut s = stack("ec3", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p4", "ec3");
+    let mut kube = s.client();
+    kube.subscribe(0).unwrap();
+    for k in 0..5 {
+        let id = s.run_sh(&mut c, &pod, &format!("a{k}"), &format!("exit {k}"), |_| {});
+        let _ = id;
+    }
+    let seen = collect(&mut kube, 0, c.snapshot().unwrap().2);
+    let last = seen.last().unwrap().seq;
+    drop(kube); // kubelet disconnects
+    for k in 0..5 {
+        s.run_sh(
+            &mut c,
+            &pod,
+            &format!("b{k}"),
+            &format!("exit {}", 10 + k),
+            |_| {},
+        );
+    }
+    let a0 = ContainerId::new("a0").unwrap();
+    c.remove_container(a0).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let head1 = c.snapshot().unwrap().2;
+    // Reconnect: exactly (last, head1], in order.
+    let mut kube = s.client();
+    kube.subscribe(last).unwrap();
+    let missed = collect(&mut kube, last, head1);
+    let seqs: Vec<u64> = missed.iter().map(|e| e.seq).collect();
+    assert_eq!(
+        seqs,
+        (last + 1..=head1).collect::<Vec<_>>(),
+        "no drops, no dups, monotonic"
+    );
+    // rt crash: the journal (and seq) survive; the same window replays identically.
+    s.kill_rt(&mut c);
+    let mut again = s.client();
+    again.subscribe(last).unwrap();
+    let replayed = collect(&mut again, last, head1);
+    assert_eq!(
+        replayed.get(..missed.len()),
+        Some(missed.as_slice()),
+        "identical replay after rt crash"
+    );
+    // A full from-0 replay equals what the live subscriber + reconnect saw.
+    let mut full = s.client();
+    full.subscribe(0).unwrap();
+    let all = collect(&mut full, 0, head1);
+    let mut stitched = seen.clone();
+    stitched.extend(missed.iter().cloned());
+    assert_eq!(all.get(..stitched.len()), Some(stitched.as_slice()));
+    println!(
+        "RK e2e ec3 ok live_seen={} missed_while_disconnected={} replayed_after_rt_crash={} head={head1}",
+        seen.len(),
+        missed.len(),
+        replayed.len()
+    );
+}
+
+/// CRI rotation under load with real isolation.
+fn cri_rotation() {
+    let mut s = stack("rot", &["--max-log-size", "65536", "--max-log-files", "3"]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p5", "rot");
+    let id = s.run_sh(
+        &mut c,
+        &pod,
+        "spam",
+        "i=0; while [ $i -lt 20000 ]; do echo spam-$i; i=$((i+1)); done",
+        |_| {},
+    );
+    wait_exit(&mut ev, id, Duration::from_secs(30));
+    let live = PathBuf::from(c.container_status(id).unwrap().log_path);
+    assert!(wait_until(Duration::from_secs(5), || {
+        std::fs::read_to_string(&live).is_ok_and(|l| l.contains("spam-19999"))
+    }));
+    let mut files = rustkube_rt::crilog::rotated_files(&live).unwrap();
+    assert_eq!(files.len(), 2, "{files:?}");
+    files.push(live.clone());
+    let mut nums = Vec::new();
+    for f in &files {
+        let m = std::fs::metadata(f).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o640);
+        assert!(m.len() <= 65536);
+        for l in std::fs::read(f)
+            .unwrap()
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+        {
+            let (_, full, msg) = parse_cri_line(l).unwrap();
+            assert!(full);
+            nums.push(
+                std::str::from_utf8(msg)
+                    .unwrap()
+                    .trim_start_matches("spam-")
+                    .parse::<u32>()
+                    .unwrap(),
+            );
+        }
+    }
+    let first = nums[0];
+    assert_eq!(nums, (first..20000).collect::<Vec<_>>());
+    let dmode = std::fs::metadata(live.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dmode, 0o750);
+    println!(
+        "RK e2e rotation ok files={} retained_lines={} first_retained={first}",
+        files.len(),
+        nums.len()
+    );
+}
+
+/// Recovery hygiene (R3): a `pod-<uid>` cgroup without a journal sandbox (a crash in
+/// `RemoveSandbox` after the sandbox dir went, before the pod cgroup did) is
+/// `cgroup.kill`ed and removed by the next rt generation, and an adopted container
+/// whose leaf is a pre-R2 `<pod>/<id>` directory is supervised, stopped and cleaned
+/// up through that legacy leaf.
+fn orphan_pod_cgroup_and_legacy_leaf() {
+    let mut s = stack("orphan", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p7", "orphan");
+    let id = s.run_sh(
+        &mut c,
+        &pod,
+        "legacy",
+        "while :; do sleep 0.2; done",
+        |_| {},
+    );
+    let cg = s.cgroup.clone().unwrap();
+    let cur = leaf(&s, "p7", "legacy");
+    let old = cg.join("pod-p7").join("legacy");
+    let ghost = cg.join("pod-ghost");
+    let mut stray = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let stray_pid = stray.id();
+    let (_, ready) = s.kill_rt_with(&mut c, || {
+        // Orphan pod cgroup with a populated leaf; the live container's leaf renamed
+        // to its pre-R2 name.
+        std::fs::create_dir_all(ghost.join("ctr-x")).unwrap();
+        std::fs::write(ghost.join("ctr-x/cgroup.procs"), stray_pid.to_string()).unwrap();
+        // cgroup v2 refuses `rename`: build the pre-R2 leaf by migrating every
+        // process into `<pod>/<id>` and removing `ctr-<id>`.
+        std::fs::create_dir(&old).unwrap();
+        let moved = wait_until(Duration::from_secs(5), || {
+            let procs = std::fs::read_to_string(cur.join("cgroup.procs")).unwrap_or_default();
+            for p in procs.split_whitespace() {
+                let _ = std::fs::write(old.join("cgroup.procs"), p);
+            }
+            std::fs::remove_dir(&cur).is_ok()
+        });
+        assert!(moved, "container migrated to its pre-R2 leaf");
+    });
+    let next_gen = common::field(&ready, "gen").unwrap().to_owned();
+    let recovery = s
+        .lines
+        .wait_from(0, "recovery_done", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt recovery_done")
+                && common::field(l, "gen") == Some(next_gen.as_str())
+        });
+    println!("RK e2e orphan {recovery}");
+    assert_eq!(common::field(&recovery, "orphan_pod_cgroups"), Some("1"));
+    assert_eq!(common::field(&recovery, "adopted"), Some("1"));
+    s.lines
+        .wait_from(0, "legacy_leaf", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt legacy_leaf") && common::field(l, "id") == Some("legacy")
+        });
+    // The stray process was killed with its orphan pod cgroup, which is then removed
+    // (directly or by the `Busy` retry).
+    let status = stray.wait().unwrap();
+    assert!(!status.success(), "stray killed: {status:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || !ghost.exists()),
+        "orphan pod cgroup removed"
+    );
+    assert!(
+        cg.join("pod-p7").exists(),
+        "a journaled pod's cgroup is kept"
+    );
+    // The adopted container runs in (and is torn down through) its legacy leaf.
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    c.stop_container(id, 0).unwrap();
+    let e = exit_of(&wait_exit(&mut ev, id, Duration::from_secs(10)));
+    assert_eq!(e.code, 137, "grace-0 stop kills via the legacy leaf");
+    c.remove_container(id).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || !old.exists() && !cur.exists()),
+        "legacy leaf removed"
+    );
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    println!("RK e2e orphan ok ghost_removed=1 legacy_leaf_removed=1");
+}
+
+fn main() -> ExitCode {
+    if let Some(code) = common::maybe_run_anchor() {
+        return code;
+    }
+    let required = ["RK_RT_REQUIRE_E2E", "RK_REQUIRE_PRIVILEGED"]
+        .iter()
+        .any(|k| std::env::var(k).as_deref() == Ok("1"));
+    if !required && !common::listing() {
+        println!("e2e: skipped (set RK_RT_REQUIRE_E2E=1 on a privileged cgroup v2 host)");
+        return ExitCode::SUCCESS;
+    }
+    if !common::listing()
+        && (!rustix::process::geteuid().is_root()
+            || !Path::new("/sys/fs/cgroup/cgroup.controllers").exists())
+    {
+        println!("e2e: REQUIRED but not root on cgroup v2");
+        return ExitCode::FAILURE;
+    }
+    common::run_cases(&[
+        ("ec2_exit_codes_oom_cleanup", ec2_exit_codes_oom_cleanup),
+        ("ec2_rootfs_identity_exec", ec2_rootfs_identity_exec),
+        ("ec1_crash_recovery", ec1_crash_recovery),
+        ("ec3_journal_replay", ec3_journal_replay),
+        ("cri_rotation", cri_rotation),
+        ("exec_mount_ns_confinement", exec_mount_ns_confinement),
+        (
+            "log_incomplete_survives_restart",
+            log_incomplete_survives_restart,
+        ),
+        (
+            "orphan_pod_cgroup_and_legacy_leaf",
+            orphan_pod_cgroup_and_legacy_leaf,
+        ),
+    ])
+}

@@ -157,9 +157,9 @@ pub fn probe_interface(
     let mtu_path = dir.join("mtu");
     let mtu_raw = fs::read_to_string(&mtu_path)
         .map_err(|e| CniError::io(format!("read underlay MTU {}", mtu_path.display()), e))?;
-    let mtu = mtu_raw.trim().parse::<u32>().map_err(|_| {
+    let mtu = mtu_raw.trim().parse::<u32>().map_err(|e| {
         CniError::invalid_config(format!(
-            "invalid integer in {}: '{}'",
+            "invalid integer in {}: '{}': {e}",
             mtu_path.display(),
             mtu_raw.trim()
         ))
@@ -502,7 +502,7 @@ mod tests {
         validate_network_for_underlay(&vxlan_cfg, Some(underlay)).unwrap();
         assert_eq!(underlay.effective_pod_mtu(EncapOverhead::Vxlan), 1230);
 
-        let _ = fs::remove_dir_all(&sysfs);
+        drop(fs::remove_dir_all(&sysfs));
     }
 
     #[test]
@@ -570,7 +570,7 @@ mod tests {
         )
         .unwrap();
 
-        let _ = fs::remove_dir_all(&sysfs);
+        drop(fs::remove_dir_all(&sysfs));
     }
 
     #[test]

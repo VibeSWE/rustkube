@@ -562,7 +562,7 @@ fn header_set() -> impl Strategy<Value = Headers> {
     prop::collection::vec((header_name(), header_value()), 0..12).prop_map(|pairs| {
         let mut h = Headers::new();
         for (n, v) in pairs {
-            let _ = h.insert(&n, &v);
+            drop(h.insert(&n, &v));
         }
         h
     })
@@ -857,8 +857,9 @@ fn ws_oracle(
             }
         },
         opcode::TEXT if fin => std::str::from_utf8(payload)
+            .ok()
             .map(|_| Some(Message::Text(b)))
-            .map_err(|_| ()),
+            .ok_or(()),
         opcode::BINARY if fin => Ok(Some(Message::Binary(b))),
         opcode::TEXT | opcode::BINARY => Ok(None),
         _ => Err(()),
@@ -997,8 +998,8 @@ proptest! {
         let raw = raw_ws(fin, rsv, op, masked.then_some(key), &payload, form);
         let mut codec = WsCodec::new(role, max_message);
         let mut buf = BytesMut::from(&raw[..]);
-        let got = codec.decode(&mut buf).map_err(|_| ());
-        let want = ws_oracle(role, max_message, fin, rsv, op, masked, &payload, form);
+        let got = codec.decode(&mut buf).ok();
+        let want = ws_oracle(role, max_message, fin, rsv, op, masked, &payload, form).ok();
         prop_assert_eq!(got, want);
     }
 
@@ -1041,7 +1042,7 @@ proptest! {
         let got: Vec<Result<Message, ()>> =
             ws_decode_all(&mut WsCodec::new(role, max_message), &mut BytesMut::from(&wire[..]))
                 .into_iter()
-                .map(|r| r.map_err(|_| ()))
+                .map(|r| r.ok().ok_or(()))
                 .collect();
         match complete {
             Ok(m) => {
@@ -1515,7 +1516,7 @@ proptest! {
         prop_assert_eq!(status::parse(&status::exit_code(code)), Ok(Outcome::ExitCode(code)));
         prop_assert_eq!(status::parse(&status::failure(&message)), Ok(Outcome::Failure(message.clone())));
         for p in PROTOCOLS {
-            let _ = status::parse_for(p, &junk);
+            drop(status::parse_for(p, &junk));
             let _ = status::encode_for(p, &Bytes::from(junk.clone()));
             let wire = status::encode_for(p, &status::failure(&message));
             if p.json_status() {

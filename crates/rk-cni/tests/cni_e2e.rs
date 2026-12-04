@@ -31,7 +31,7 @@ fn netns_create_supported() -> &'static Result<(), String> {
         let mgr = NetnsManager::new(ws.subdir("netns"));
         match mgr.create("rk-probe") {
             Ok(ns) => {
-                let _ = mgr.delete(&ns.path);
+                drop(mgr.delete(&ns.path));
                 Ok(())
             }
             Err(err) => Err(format!(
@@ -117,7 +117,7 @@ impl TempWorkspace {
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        drop(fs::remove_dir_all(&self.root));
     }
 }
 

@@ -494,7 +494,8 @@ fn atomic_write(abs: &Path, contents: &[u8]) -> Result<(), ApigenError> {
         .map_err(|e| io_err(&tmp, &e))
         .and_then(|()| fs::rename(&tmp, abs).map_err(|e| io_err(abs, &e)));
     if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        // Best-effort temp file cleanup while propagating atomic-write error.
+        drop(fs::remove_file(&tmp));
     }
     res
 }
@@ -658,14 +659,18 @@ pub fn run(o: &CliOptions) -> Result<String, String> {
     }
     let changed = write(&o.root, &model, &files).map_err(|e| e.to_string())?;
     let mut report = String::new();
-    for d in &changed {
-        let _ = writeln!(report, "  {d}");
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
+    {
+        for d in &changed {
+            let _ = writeln!(report, "  {d}");
+        }
+        let _ = writeln!(
+            report,
+            "apigen: {summary}; {} changed ({} ms)",
+            changed.len(),
+            start.elapsed().as_millis()
+        );
     }
-    let _ = writeln!(
-        report,
-        "apigen: {summary}; {} changed ({} ms)",
-        changed.len(),
-        start.elapsed().as_millis()
-    );
     Ok(report)
 }

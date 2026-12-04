@@ -177,6 +177,8 @@ impl TerminalSize {
 
     /// Decode one JSON object.
     pub fn from_json(payload: &[u8]) -> Result<Self> {
+        // Error::Json intentionally omits serde details to keep Error compact, Clone, and wire-safe.
+        #[allow(clippy::map_err_ignore)]
         serde_json::from_slice(payload).map_err(|_| Error::Json)
     }
 
@@ -357,6 +359,8 @@ pub mod status {
 
     /// Decode a v4+ error-channel payload.
     pub fn parse(payload: &[u8]) -> Result<Outcome> {
+        // Error::Json intentionally omits serde details to keep Error compact, Clone, and wire-safe.
+        #[allow(clippy::map_err_ignore)]
         let wire: Wire = serde_json::from_slice(payload).map_err(|_| Error::Json)?;
         if wire.status.as_deref() == Some("Success") {
             return Ok(Outcome::Success);

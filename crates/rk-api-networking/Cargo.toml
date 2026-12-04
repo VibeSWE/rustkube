@@ -1,0 +1,20 @@
+[package]
+name = "rk-api-networking"
+description = "Tier 0: generated networking/v1 API types and descriptor tables plus upstream-exact defaulting (zero async, zero I/O)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 0: only the generated-group dependencies `apigen/manifest.json` declares
+# (`cargo xtask dep-lint`).
+[dependencies]
+rk-api-meta = { workspace = true }
+rk-api-core = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

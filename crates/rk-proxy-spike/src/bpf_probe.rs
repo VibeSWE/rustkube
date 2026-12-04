@@ -451,6 +451,8 @@ pub fn create_private_unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf,
     let pid = std::process::id();
     for _ in 0..32 {
         let mut rnd = [0u8; 8];
+        // Best-effort CSPRNG salt; pid + atomic nonce already guarantee uniqueness.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = rustix::rand::getrandom(&mut rnd, rustix::rand::GetRandomFlags::empty());
         let nonce = DIR_NONCE.fetch_add(1, Ordering::Relaxed);
         let rnd_val = u64::from_ne_bytes(rnd);
@@ -492,7 +494,7 @@ impl TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        drop(fs::remove_dir_all(&self.0));
     }
 }
 
@@ -726,6 +728,8 @@ impl LiveBpfSocketLb {
         let ep_pin = self.pin_dir.join("rk_ep_v4");
         let mut script = String::with_capacity((svc_count as usize + ep_count as usize) * 180);
 
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         for i in 0..svc_count {
             let vip = Ipv4Addr::new(10, 96, ((i >> 8) & 0xff) as u8 + 10, (i & 0xff) as u8);
             let be = Ipv4Addr::new(10, 244, ((i >> 8) & 0xff) as u8 + 10, (i & 0xff) as u8);
@@ -741,6 +745,8 @@ impl LiveBpfSocketLb {
             script.push('\n');
         }
 
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         for i in 0..ep_count {
             // Map 4 overflow endpoints per Service independently of `svc_count` so
             // repeated calls with larger `ep_count` overwrite existing keys cleanly.
@@ -861,26 +867,32 @@ impl Drop for LiveBpfSocketLb {
     fn drop(&mut self) {
         if let Some(cg_dir) = &self.cgroup_dir {
             if self.attached_connect4 {
-                let _ = Command::new(&self.bpftool)
-                    .args(["cgroup", "detach"])
-                    .arg(cg_dir)
-                    .arg("connect4")
-                    .arg("pinned")
-                    .arg(self.pin_dir.join("rk_connect4"))
-                    .output();
+                // Best-effort cgroup BPF detach during Drop.
+                drop(
+                    Command::new(&self.bpftool)
+                        .args(["cgroup", "detach"])
+                        .arg(cg_dir)
+                        .arg("connect4")
+                        .arg("pinned")
+                        .arg(self.pin_dir.join("rk_connect4"))
+                        .output(),
+                );
             }
             if self.attached_sendmsg4 {
-                let _ = Command::new(&self.bpftool)
-                    .args(["cgroup", "detach"])
-                    .arg(cg_dir)
-                    .arg("sendmsg4")
-                    .arg("pinned")
-                    .arg(self.pin_dir.join("rk_sendmsg4"))
-                    .output();
+                // Best-effort cgroup BPF detach during Drop.
+                drop(
+                    Command::new(&self.bpftool)
+                        .args(["cgroup", "detach"])
+                        .arg(cg_dir)
+                        .arg("sendmsg4")
+                        .arg("pinned")
+                        .arg(self.pin_dir.join("rk_sendmsg4"))
+                        .output(),
+                );
             }
         }
         // Only remove the unique pin directory created by this invocation.
-        let _ = fs::remove_dir_all(&self.pin_dir);
+        drop(fs::remove_dir_all(&self.pin_dir));
         if let Some(cg_dir) = &self.cgroup_dir {
             // Kernel cgroup v2 teardown after BPF detach can momentarily return EBUSY.
             for attempt in 0..64 {
@@ -991,10 +1003,10 @@ pub fn parse_percpu_stats_json(json: &str) -> Result<SocketLbStats, SpikeError> 
                     .strip_prefix("0x")
                     .or_else(|| s.strip_prefix("0X"))
                     .unwrap_or(s);
-                let byte = u8::from_str_radix(hex, 16).map_err(|_| {
+                let byte = u8::from_str_radix(hex, 16).map_err(|e| {
                     SpikeError::new(
                         "parse rk_stats JSON",
-                        format!("invalid hex byte `{s}` in raw stats array"),
+                        format!("invalid hex byte `{s}` in raw stats array: {e}"),
                     )
                 })?;
                 bytes.push(byte);
@@ -1003,8 +1015,9 @@ pub fn parse_percpu_stats_json(json: &str) -> Result<SocketLbStats, SpikeError> 
                 let slice = bytes
                     .get(off..off + 8)
                     .ok_or_else(|| SpikeError::new("parse rk_stats JSON", "offset out of range"))?;
-                let arr8 = <[u8; 8]>::try_from(slice)
-                    .map_err(|_| SpikeError::new("parse rk_stats JSON", "invalid 8B slice"))?;
+                let arr8 = <[u8; 8]>::try_from(slice).map_err(|e| {
+                    SpikeError::new("parse rk_stats JSON", format!("invalid 8B slice: {e}"))
+                })?;
                 Ok(u64::from_ne_bytes(arr8))
             };
             checked_acc(&mut totals.connect4_hits, read_u64(0)?, "connect4_hits")?;
@@ -1243,10 +1256,10 @@ mod tests {
     proptest! {
         #[test]
         fn bpf_json_parsers_never_panic_on_arbitrary_input(s in ".*") {
-            let _ = evaluate_bpf_map_budget(&s, PROBE_MAP_NAMES);
-            let _ = parse_pinned_map_info(&s);
-            let _ = parse_kernel_bpf_features(&s);
-            let _ = parse_percpu_stats_json(&s);
+            drop(evaluate_bpf_map_budget(&s, PROBE_MAP_NAMES));
+            drop(parse_pinned_map_info(&s));
+            drop(parse_kernel_bpf_features(&s));
+            drop(parse_percpu_stats_json(&s));
         }
     }
 }

@@ -1,0 +1,22 @@
+[package]
+name = "rustkube-anchor"
+description = "ADR-007 rustkube-anchor: inert PR_SET_CHILD_SUBREAPER + fixed-capacity container FD store + rustkube-rt respawner over a versioned SOCK_SEQPACKET/SCM_RIGHTS protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustkube-anchor"
+path = "src/bin/rustkube-anchor.rs"
+
+# rustix only: zero async runtime, zero serde, zero allocator crates, zero `unsafe`.
+[dependencies]
+rustix = { workspace = true, features = ["event", "pipe"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

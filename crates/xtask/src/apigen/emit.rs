@@ -42,6 +42,8 @@ impl Out {
     }
 
     fn fmt(&mut self, args: std::fmt::Arguments<'_>) {
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = self.s.write_fmt(args);
         self.s.push('\n');
     }
@@ -530,6 +532,11 @@ fn message_type(out: &mut Out, ctx: &mut Ctx<'_>, g: &GroupModel, m: &MsgModel) 
     message_impls(out, m);
 }
 
+/// `perf-lint` `large-generic-fn` threshold (generic fn span in lines).
+const PERF_LINT_LARGE_GENERIC_FN_LINES: usize = 40;
+/// Lines of a generated `visit_field{,_mut}` besides its per-field match arms.
+const VISIT_FN_OVERHEAD_LINES: usize = 6;
+
 /// `Value` + `Message` impls: the index-based typed field accessor.
 fn message_impls(out: &mut Out, m: &MsgModel) {
     o!(out, "impl Value for {} {{", m.name);
@@ -564,6 +571,11 @@ fn message_impls(out: &mut Out, m: &MsgModel) {
             out.line("        false");
             out.line("    }");
             continue;
+        }
+        if m.fields.len() + VISIT_FN_OVERHEAD_LINES > PERF_LINT_LARGE_GENERIC_FN_LINES {
+            out.line(
+                "    // PERF-ALLOW(large-generic-fn): generated descriptor dispatch, one arm per field",
+            );
         }
         o!(out, "    {sig}idx: u8, v: &mut V) -> bool {{");
         out.line("        match idx {");
@@ -782,14 +794,18 @@ fn defaults_table(out: &mut Out, model: &Model, g: &GroupModel, uses_no_msg: &mu
     for d in &g.defaults {
         let target = msg_name(model, d.msg);
         let mut label = format!("{target}.{}", d.ir.field);
-        if !d.ir.value.is_empty() {
-            let _ = write!(label, " = {}", d.ir.value);
-        }
-        if !d.ir.rule.is_empty() {
-            let _ = write!(label, " [{}]", d.ir.rule);
-        }
-        if !d.ir.gate.is_empty() {
-            let _ = write!(label, " if {}", d.ir.gate);
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
+        {
+            if !d.ir.value.is_empty() {
+                let _ = write!(label, " = {}", d.ir.value);
+            }
+            if !d.ir.rule.is_empty() {
+                let _ = write!(label, " [{}]", d.ir.rule);
+            }
+            if !d.ir.gate.is_empty() {
+                let _ = write!(label, " if {}", d.ir.gate);
+            }
         }
         o!(out, "    // {} ({})", cm(&label), cm(&d.ir.func));
         out.line("    DefaultEntry {");

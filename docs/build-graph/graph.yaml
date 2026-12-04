@@ -487,7 +487,7 @@
   title: ObjectMeta, Quantity, LabelSelector, Status, ListMeta
   phase: 1
   track: '03'
-  status: in-progress
+  status: done
   depends_on:
   - xtask-apigen
   soft_after: []
@@ -503,12 +503,13 @@
   - neon
   - astra
   owner: opus-5.5 (wave-2)
+  notes: "Landed in 6f85429 (0 normal deps, forbid(unsafe_code), 12,758 Go v0.37.3 differential cases w/ 0 unexpected mismatches, Quantity/Time/MicroTime/Duration/IntOrString/FieldsV1/RawExtension/Any, bounded RFC 8949 CBOR-to-JSON, 14 Status builders, LabelSelector::matches); rk-apigen-spike retired from default-members & Tier-1 CI."
 - id: rk-api-core
   kind: crate
   title: Phase-1 API groups (core, apps, coordination, rbac, discovery, events, authn/authz reviews)
   phase: 1
   track: '03'
-  status: todo
+  status: done
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -522,13 +523,14 @@
   - fable
   - neon
   - astra
-  notes: Several crates (rk-api-core, -apps, -coordination, -rbac, -discovery, -events) collapsed into one node because they land together.
+  owner: opus-5.5 (wave-3)
+  notes: "Landed in e1b7c91 (Astra R4 APPROVE): all 11 Phase-1 API group crates relocated into crates/rk-api-*/src/generated (core, apps, authentication, authorization, autoscaling, coordination, discovery, events, networking, policy, rbac), 0 unsafe, cast-safety denies on all 11, upstream K8s v1.37.3 defaulting & validation incl. Pod update relaxations, Service DNS-1123/ipFamilyPolicy/healthCheckNodePort, Deployment/ReplicaSet/DaemonSet/StatefulSet, RBAC, Lease, EndpointSlice, Event, 180+ API tests, MSRV 1.85.0, apigen --check fresh."
 - id: rk-client-api
   kind: crate
   title: RkClient trait, Identity, WatchEvent, Error
   phase: 1
   track: '10'
-  status: todo
+  status: done
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -542,12 +544,14 @@
   - fable
   - neon
   - astra
+  owner: neon-4 (wave-3)
+  notes: "Landed in d402999 (Tier-0 bytes+rk-api-meta only, 0 async/rk-store deps, RPITIT RkClient w/ GAT TypedWatch<T> zero-serde loopback forwarding, TransportClient<L,R>, 8 B ClientError w/ StorageReadError & 19 upstream reasons, CBOR tag 55799 + k8s\\0 Protobuf + JSON Status codec, KEP-3157 WatchOptions, structural MockClient, 28/28 nextest, MSRV 1.85.0)."
 - id: rk-wire
   kind: crate
   title: URL parser, content negotiation, JSON + protobuf codecs, watch framing, Table
   phase: 1
   track: '02'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-meta
   - rk-api-core
@@ -563,6 +567,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-4)
   notes: Build decode AND encode from day one; the Remote client exercises it against K3s months before our own server does.
 - id: test-k3s-corpus-roundtrip
   kind: test-gate
@@ -683,7 +688,7 @@
   title: rustkube-anchor + rustkube-rt + rustkube-launch
   phase: 1
   track: '07'
-  status: in-progress
+  status: done
   depends_on:
   - spike-runtime-3proc
   soft_after: []
@@ -698,14 +703,14 @@
   - fable
   - neon
   - astra
-  notes: rustkube-anchor and rustkube-rt are separate crates collapsed into one node (same phase, no independent consumer).
+  notes: "Landed in 4015a31 (Astra R4 APPROVE): rustkube-anchor + rustkube-rt + rustkube-launch, continuous PR_SET_DUMPABLE=0 across setgid/setuid/execve (verified w/ fs.suid_dumpable=1), alloc-free post-fork exec child (tests/alloc.rs), 129/129 nextest + 8/8 privileged Linux 7.0.0 E2E (27/27 crash-adopted, 5.05 MiB combined RSS, PIDFD_INFO_EXIT OOMKilled); rk-runtime-spike retired from default-members & Tier-1 CI."
   owner: opus-5.5 (wave-3)
 - id: rustkube-oci
   kind: crate
   title: OCI pull, content store and rootfs mounts
   phase: 1
   track: '07'
-  status: in-progress
+  status: done
   depends_on:
   - spike-runtime-3proc
   soft_after: []
@@ -720,7 +725,7 @@
   - fable
   - neon
   - astra
-  notes: Ship overlayfs first; ComposeFS/EROFS and idmapped mounts move to rk-kubelet-advanced.
+  notes: "Completed in crates/rustkube-oci (eb275a9 on t3/wave3-batch). Streaming OCI Distribution v1.1 pull (hyper+rustls/ring), singleflight dedupe (8->1 manifest), repo-scoped auth & credential-fingerprinted token cache, atomic layer bundles, FD-pinned tar/gzip/multi-frame-zstd unpacker preserving whiteouts/opaque dirs/xattrs/security.capability, OverlayFS mounter; 45/45 tests incl. live pause:3.10 & busybox:1.36 pulls."
   owner: neon-4 (wave-3)
 - id: rk-mount
   kind: crate
@@ -1045,7 +1050,7 @@
   title: Group-commit NOCOW WAL
   phase: 1
   track: '01'
-  status: in-progress
+  status: done
   depends_on:
   - rk-store-api
   - rk-dst
@@ -1063,12 +1068,13 @@
   - neon
   - astra
   owner: opus-5.5 (wave-3)
+  notes: "Landed in 3a8ed18 (hot opt-level=3 Tier-1 kernel, 0 unsafe, 8 B WalError, head-first offset-4096 4-phase reset scrub proven on dropped+torn cuts, single-level create_dir_durable w/ mandatory parent fsync, 122/122 rk-wal+rk-dst nextest incl. alloc/linux_store/proptest/dst_wal_crash, MSRV 1.85.0, 0 perf-lint findings); rk-wal-spike retired from default-members & Tier-1 CI."
 - id: rk-raft-store-single
   kind: crate
   title: Durable single-voter store (WAL + checkpoints + recovery)
   phase: 1
   track: '01'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-wal
   - rk-mvcc-cacher
@@ -1085,6 +1091,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-3)
 - id: rk-etcd-shim
   kind: crate
   title: Thin etcd v3 gRPC shim over KvStore (test oracle and migration tool)
@@ -1801,7 +1808,7 @@
   title: DynDoc and compiled structural schema IR
   phase: 2
   track: '03'
-  status: todo
+  status: done
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -1815,7 +1822,8 @@
   proposed_by:
   - fable
   - neon
-  notes: Tier 0 with no server dependency; a good parallel workstream during Phase 1 if a second contributor appears.
+  owner: neon-4 (wave-3)
+  notes: "Landed in 17e22da (Tier-0 rk-dyndoc + rk-schema: 16 B DynNode arena cutting allocs >90% vs serde_json::Value, 0 alloc steady-state lookups, lossless f64/depth>512 encode+compact, unaliased cycle-safe spans, O(n) batched prunenulls & DigestMap list-type=map/set, exact u128 multipleOf, KEP-4008 ratcheting, 28-CRD corpus + 11 proptest suites, 33/33 nextest in 109ms, MSRV 1.85.0, 0 perf-lint findings)."
 - id: rk-cel
   kind: crate
   title: Schema-typed, cost-budgeted CEL engine

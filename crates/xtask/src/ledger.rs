@@ -150,7 +150,9 @@ pub fn format_toml_string(value: &str) -> String {
             '\u{0008}' => out.push_str("\\b"),
             '\u{000C}' => out.push_str("\\f"),
             c if c.is_control() => {
-                let _ = write!(out, "\\u{:04X}", c as u32);
+                // `fmt::Write` on `String` is infallible.
+                #[allow(clippy::let_underscore_must_use)]
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
             }
             c => out.push(c),
         }
@@ -163,6 +165,8 @@ pub fn format_toml_string(value: &str) -> String {
 ///
 /// Every non-empty optional metadata field (`track`, `owner`, `since`, `notes`)
 /// is written in stable field order so diffs stay minimal and readable.
+// `fmt::Write` on `String` is infallible.
+#[allow(clippy::let_underscore_must_use)]
 pub fn format_ledger(ledger: &ConformanceLedger, header_comments: Option<&str>) -> String {
     let mut out = String::new();
     let header = header_comments.unwrap_or(DEFAULT_LEDGER_HEADER);
@@ -332,12 +336,14 @@ pub fn write_ledger(
     drop(tmp_file);
 
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        // Best-effort temp file cleanup while returning write error.
+        drop(fs::remove_file(&tmp_path));
         return Err(err);
     }
 
     if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+        // Best-effort temp file cleanup while returning rename error.
+        drop(fs::remove_file(&tmp_path));
         return Err(format!(
             "failed to atomically replace ledger `{}`: {err}",
             path.display()
@@ -346,7 +352,7 @@ pub fn write_ledger(
 
     // Best-effort parent directory fsync for crash durability on Unix.
     if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
+        drop(dir.sync_all());
     }
 
     Ok(())
@@ -423,9 +429,9 @@ pub fn load_ledger_from_git_ref(
         canon_file
             .strip_prefix(&canon_root)
             .map(Path::to_path_buf)
-            .map_err(|_| {
+            .map_err(|err| {
                 format!(
-                    "ledger path `{}` is outside git repository `{}`",
+                    "ledger path `{}` is outside git repository `{}`: {err}",
                     rel_path.display(),
                     canon_root.display()
                 )
@@ -499,8 +505,8 @@ fn parse_top_level_field(
                     "line {line_no}: TOML integers must not have leading zeros (`{val}`)"
                 ));
             }
-            let parsed = val.parse::<u32>().map_err(|_| {
-                format!("line {line_no}: `schema_version` must be a positive integer")
+            let parsed = val.parse::<u32>().map_err(|err| {
+                format!("line {line_no}: `schema_version` must be a positive integer: {err}")
             })?;
             header.schema_version = Some(parsed);
         }
@@ -740,8 +746,9 @@ fn parse_toml_string(val: &str, line_no: usize) -> Result<String, String> {
                     };
                     hex.push(h);
                 }
-                let code = u32::from_str_radix(&hex, 16)
-                    .map_err(|_| format!("line {line_no}: invalid hex in `\\{esc}{hex}` escape"))?;
+                let code = u32::from_str_radix(&hex, 16).map_err(|err| {
+                    format!("line {line_no}: invalid hex in `\\{esc}{hex}` escape: {err}")
+                })?;
                 let ch = char::from_u32(code).ok_or_else(|| {
                     format!("line {line_no}: invalid unicode scalar `\\{esc}{hex}`")
                 })?;

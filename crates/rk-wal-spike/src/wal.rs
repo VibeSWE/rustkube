@@ -495,7 +495,8 @@ fn create_segment_atomically(dir: &Path, slot: u32, len: u64, nocow: bool) -> io
         Err(e) => Err(io::Error::from(e)),
     };
     if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        // Best-effort cleanup of staged segment while propagating rename error.
+        drop(fs::remove_file(&tmp));
     }
     res
 }

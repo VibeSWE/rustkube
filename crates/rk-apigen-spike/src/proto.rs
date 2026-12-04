@@ -83,7 +83,7 @@ fn len_delim(n: usize) -> usize {
 
 #[inline]
 fn key(tag: u16, wt: u32) -> u64 {
-    ((tag as u64) << 3) | wt as u64
+    (u64::from(tag) << 3) | u64::from(wt)
 }
 
 /// `metav1.Time.ProtoTime()` deliberately leaves `Nanos` at 0 ("our JSON only handled
@@ -102,7 +102,7 @@ fn qty_len(q: &Quantity) -> usize {
 
 fn intstr_len(x: &IntOrString) -> usize {
     3 + varint_len(x.type_ as u64)
-        + varint_len(x.int_val as i64 as u64)
+        + varint_len(i64::from(x.int_val) as u64)
         + len_delim(x.str_val.len())
 }
 
@@ -165,11 +165,11 @@ pub fn write_message(msg: &dyn Message, out: &mut Vec<u8>) {
             FieldRef::Str(s) | FieldRef::OptStr(Some(s)) => put_bytes(out, kl, s.as_bytes()),
             FieldRef::Bool(b) | FieldRef::OptBool(Some(b)) => {
                 put_varint(out, kv);
-                out.push(b as u8);
+                out.push(u8::from(b));
             }
             FieldRef::I32(x) | FieldRef::OptI32(Some(x)) => {
                 put_varint(out, kv);
-                put_varint(out, x as i64 as u64);
+                put_varint(out, i64::from(x) as u64);
             }
             FieldRef::I64(x) | FieldRef::OptI64(Some(x)) => {
                 put_varint(out, kv);
@@ -191,7 +191,7 @@ pub fn write_message(msg: &dyn Message, out: &mut Vec<u8>) {
                 out.push(0x08);
                 put_varint(out, x.type_ as u64);
                 out.push(0x10);
-                put_varint(out, x.int_val as i64 as u64);
+                put_varint(out, i64::from(x.int_val) as u64);
                 put_bytes(out, 0x1a, x.str_val.as_bytes());
             }
             FieldRef::OptFields(Some(f)) => {
@@ -208,7 +208,7 @@ pub fn write_message(msg: &dyn Message, out: &mut Vec<u8>) {
             FieldRef::StrList(Some(v)) => v.iter().for_each(|s| put_bytes(out, kl, s.as_bytes())),
             FieldRef::I32List(Some(v)) => v.iter().for_each(|&x| {
                 put_varint(out, kv);
-                put_varint(out, x as i64 as u64);
+                put_varint(out, i64::from(x) as u64);
             }),
             FieldRef::I64List(Some(v)) => v.iter().for_each(|&x| {
                 put_varint(out, kv);
@@ -259,7 +259,7 @@ pub fn read_varint(b: &[u8], i: &mut usize) -> Result<u64, ProtoError> {
     for shift in (0..70).step_by(7) {
         let c = *b.get(*i).ok_or(ProtoError::Truncated)?;
         *i += 1;
-        v |= ((c & 0x7f) as u64) << shift.min(63);
+        v |= u64::from(c & 0x7f) << shift.min(63);
         if c < 0x80 {
             return Ok(v);
         }
@@ -269,7 +269,9 @@ pub fn read_varint(b: &[u8], i: &mut usize) -> Result<u64, ProtoError> {
 
 /// Reads a length-delimited value at `*i` (length checked without truncation).
 pub(crate) fn read_len<'b>(b: &'b [u8], i: &mut usize) -> Result<&'b [u8], ProtoError> {
-    let n = usize::try_from(read_varint(b, i)?).map_err(|_| ProtoError::Length)?;
+    let Ok(n) = usize::try_from(read_varint(b, i)?) else {
+        return Err(ProtoError::Length);
+    };
     let end = i
         .checked_add(n)
         .filter(|&e| e <= b.len())
@@ -377,7 +379,10 @@ fn quantity_into(b: &[u8], q: &mut Quantity) -> Result<(), ProtoError> {
     fields(b, |tag, wt, i| match tag {
         1 => {
             expect(wt, WT_LEN, tag)?;
-            *q = Quantity::parse_bytes(read_len(b, i)?).map_err(|_| ProtoError::BadQuantity)?;
+            let Ok(parsed) = Quantity::parse_bytes(read_len(b, i)?) else {
+                return Err(ProtoError::BadQuantity);
+            };
+            *q = parsed;
             Ok(())
         }
         _ => skip_field(b, i, wt, 0),
@@ -590,7 +595,7 @@ mod tests {
             300,
             16_383,
             16_384,
-            u32::MAX as u64,
+            u64::from(u32::MAX),
             (-1i64) as u64,
             u64::MAX,
         ] {

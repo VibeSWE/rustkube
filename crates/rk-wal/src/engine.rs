@@ -1,0 +1,1055 @@
+//! [`WalEngine`]: the single-threaded WAL core — recovery, seal-on-open, compaction-gated
+//! segment recycling, bounded multi-frame commits and streaming range replay — generic over a
+//! [`BlockStore`] (static dispatch). [`crate::Wal`] adds the timer-free group commit on top.
+//!
+//! **Commit (one batch):**
+//! 1. Plan without writing: split the batch at record boundaries into frames of at most
+//!    `min(1 MiB, segment_len - 4 KiB)` and count the segment activations the batch needs.
+//! 2. Gate: each activation takes an *unused* slot, else the **oldest** chain segment, and only
+//!    when every record in it is `<= compacted_index`. If the ring cannot supply enough slots
+//!    the batch fails with [`WalErrorKind::RingFull`] **before any byte is written** and the
+//!    engine is unchanged (non-sticky backpressure).
+//! 3. Write: activation = one durable 4 KiB header write (new epoch); then one durable write
+//!    per frame. A store error poisons the engine (sticky); frames already completed stay
+//!    durable and are reflected in [`WalEngine::durable_index`]. A non-store failure after the
+//!    first durable write also poisons it and surfaces as [`WalErrorKind::PartialWrite`] (never
+//!    `RingFull`), so a group-commit layer can never release indexes that are on media.
+//!
+//! **Error contract of [`WalEngine::commit`]:** `Err` with [`WalEngine::is_poisoned`] still
+//! `false` means **nothing was written** (pre-write `RecordTooLarge` / `InvalidConfig` /
+//! `RingFull` / `IndexExhausted`); the batch may be retried or its indexes reused.
+//!
+//! **Compaction floor at open** ([`EngineOptions::compacted_index`], the index covered by the
+//! caller's durable checkpoint):
+//! * `first_index > compacted_index + 1` → [`WalErrorKind::MissingPrefix`] under every
+//!   policy: uncompacted history is never silently dropped (e.g. a damaged oldest header).
+//! * `compacted_index > durable_index` and the recovered chain is broken (only reachable under
+//!   [`ChainBreakPolicy::TruncateToPrefix`]) or holds no record: the truncated tail was already
+//!   checkpointed, so the ring is **reset** — every slot is scrubbed (two-phase, below) and the
+//!   log restarts empty at `next_index = compacted_index + 1` (never reusing a checkpointed
+//!   index). An empty directory opened with a restored snapshot takes the same path.
+//! * `compacted_index > durable_index` with an intact chain that holds records →
+//!   [`WalErrorKind::IndexRegression`] (refused before any byte is written).
+//!
+//! **Two-phase scrub** (open time, after [`BlockStore::prepare_for_writes`]): phase 1 durably
+//! zeroes the data blocks (`block 1..`) of every orphan / corrupt slot (1a) **before** those of
+//! the compacted live chain (1b, reset only) while all headers stay intact, so a power cut
+//! leaves the chain break detectable; phase 2 durably zeroes block 0 of every orphan / corrupt
+//! slot (2a), then (2b, reset only) of the compacted live chain, oldest first. Every data
+//! region is zeroed **head-first**: block 1 (where the segment's first frame starts) alone,
+//! then the rest in ascending chunks, so the first durable write — even a torn one — empties
+//! the segment for every later scan. At any crash point a surviving orphan header therefore
+//! covers zero records — even when a shortened live chain makes it look contiguous — so no
+//! orphan record can ever be resurrected by a later open, whatever the epoch ties among
+//! orphans; and a cut mid-reset never leaves an intact chain with records under the floor (no
+//! stuck `IndexRegression`; proof on `scrub_slots`).
+//!
+//! All loops run over locals or `self` method calls (no `self` field aliasing), and the
+//! steady-state commit path allocates nothing (`tests/alloc.rs`).
+
+use core::ops::ControlFlow;
+use std::collections::VecDeque;
+
+use crate::error::{Result, WalError, WalErrorKind, err};
+use crate::frame::{
+    BLOCK, BLOCK_U64, BatchBuf, FRAME_HEADER_LEN, FrameError, FrameHeader, HeaderState,
+    MAX_FRAME_BYTES, RecordRef, Records, SegmentHeader, classify_segment_header, decode_frame,
+    encode_frame, encode_segment_header, frame_len_for, frame_payload_cap, max_frame_len,
+    max_single_record_len, peek_frame_len, split_frame_payload,
+};
+use crate::io::{AlignedBuf, BlockStore, Geometry};
+use crate::recovery::{
+    ChainBreakPolicy, RecoveryReport, SegmentInfo, SlotState, StopReason, Window,
+};
+
+/// Options for [`WalEngine::open`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineOptions {
+    /// Chain-break handling (default: refuse to start).
+    pub chain_break: ChainBreakPolicy,
+    /// Records `<= compacted_index` are covered by a durable checkpoint, so segments holding
+    /// only such records may be recycled. Raise later with
+    /// [`WalEngine::advance_compacted_index`].
+    pub compacted_index: u64,
+}
+
+/// Result of one committed batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitInfo {
+    /// Index of the batch's first record.
+    pub first_index: u64,
+    /// Index of the batch's last record (`first_index - 1` for an empty batch).
+    pub last_index: u64,
+    /// Durable frame writes.
+    pub frames: u32,
+    /// Segment activations (each one extra durable 4 KiB header write).
+    pub activations: u32,
+}
+
+/// Engine counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineStats {
+    /// Committed batches.
+    pub batches: u64,
+    /// Durable frame writes.
+    pub frames: u64,
+    /// Committed records.
+    pub records: u64,
+    /// Segment activations.
+    pub activations: u64,
+    /// Activations that recycled a previously live (compacted) segment.
+    pub recycled: u64,
+    /// Batches refused with [`WalErrorKind::RingFull`].
+    pub ring_full: u64,
+}
+
+/// Replay counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayStats {
+    /// Frames read and re-validated.
+    pub frames: u64,
+    /// Records delivered to the callback.
+    pub records: u64,
+    /// Index of the last delivered record (`0` when none).
+    pub last_index: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<EngineOptions>() <= 16);
+const _: () = assert!(core::mem::size_of::<CommitInfo>() <= 24);
+const _: () = assert!(core::mem::size_of::<EngineStats>() <= 64);
+const _: () = assert!(core::mem::size_of::<ReplayStats>() <= 24);
+const _: () = assert!(core::mem::size_of::<ReplayCursor>() <= 256);
+const _: () = assert!(core::mem::size_of::<WalEngine<crate::io::MemStore>>() <= 512);
+
+/// One validated frame located in the read window.
+#[derive(Clone, Copy, Debug)]
+struct FrameSpan {
+    header: FrameHeader,
+    offset: u64,
+}
+
+enum Step {
+    Frame(FrameHeader),
+    Stop(StopReason),
+}
+
+/// Streaming replay position (one segment, one frame at a time; bounded memory).
+#[derive(Clone, Copy, Debug)]
+struct ReplayCursor {
+    chain_pos: usize,
+    seg: SegmentInfo,
+    at: SegmentInfo,
+    win: Window,
+    from: u64,
+    to: u64,
+}
+
+/// The single-threaded WAL core (see the module docs).
+#[derive(Debug)]
+pub struct WalEngine<S: BlockStore> {
+    store: S,
+    geo: Geometry,
+    slots: Vec<SlotState>,
+    chain: VecDeque<u32>,
+    /// `true` once a slot was activated by this writer (the newest chain segment accepts
+    /// appends); `false` right after open (seal-on-open).
+    active: bool,
+    poisoned: bool,
+    max_epoch: u64,
+    next_seq: u64,
+    next_index: u64,
+    compacted_index: u64,
+    frame_cap: usize,
+    max_record: u64,
+    buf: AlignedBuf,
+    report: RecoveryReport,
+    stats: EngineStats,
+}
+
+impl<S: BlockStore> WalEngine<S> {
+    /// Recovers the ring (read-only), refuses on a chain break unless
+    /// [`ChainBreakPolicy::TruncateToPrefix`], then calls
+    /// [`BlockStore::prepare_for_writes`]. The recovered tail is **sealed**: the first commit
+    /// activates a fresh slot with a new epoch.
+    pub fn open(store: S, opts: EngineOptions) -> Result<Self> {
+        let geo = store.geometry().validate()?;
+        let slots = usize::try_from(geo.slots)
+            .map_err(|_| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
+        let window = usize::try_from(geo.segment_len.min(MAX_FRAME_BYTES as u64))
+            .map_err(|_| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
+        let mut buf = AlignedBuf::zeroed(BLOCK);
+        buf.ensure(window)?;
+        let mut eng = Self {
+            store,
+            geo,
+            slots: vec![SlotState::Unused; slots],
+            chain: VecDeque::with_capacity(slots),
+            active: false,
+            poisoned: false,
+            max_epoch: 0,
+            next_seq: 1,
+            next_index: 1,
+            compacted_index: 0,
+            frame_cap: frame_payload_cap(geo.segment_len),
+            max_record: max_single_record_len(geo.segment_len),
+            buf,
+            report: RecoveryReport::default(),
+            stats: EngineStats::default(),
+        };
+        eng.recover()?;
+        if eng.report.chain_break() && opts.chain_break == ChainBreakPolicy::Refuse {
+            return Err(err(
+                WalErrorKind::Corrupt,
+                "WAL chain break or corrupt segment header; refusing to start (nothing modified)",
+            ));
+        }
+        let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
+        eng.compacted_index = opts.compacted_index;
+        eng.store.prepare_for_writes()?;
+        eng.scrub_slots(reset_to.is_some())?;
+        if let Some(next) = reset_to {
+            eng.chain.clear();
+            eng.next_index = next;
+        }
+        eng.buf.shrink_idle();
+        Ok(eng)
+    }
+
+    /// Read-only compaction-floor checks (module docs). `Some(next_index)` when the ring must
+    /// be reset to restart at `compacted + 1`.
+    fn check_compaction_floor(&self, compacted: u64) -> Result<Option<u64>> {
+        if compacted > self.durable_index() {
+            if !self.report.chain_break() && self.report.records > 0 {
+                return Err(err(
+                    WalErrorKind::IndexRegression,
+                    "compacted_index is above the durable index of an intact WAL (nothing modified)",
+                ));
+            }
+            let next = compacted
+                .checked_add(1)
+                .filter(|n| n.checked_add(1).is_some())
+                .ok_or_else(|| err(WalErrorKind::IndexExhausted, "compacted_index exhausted"))?;
+            return Ok(Some(next));
+        }
+        if self.first_index() > compacted.saturating_add(1) {
+            return Err(err(
+                WalErrorKind::MissingPrefix,
+                "recovered log starts above compacted_index + 1: uncompacted history is missing (nothing modified)",
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Read-only recovery (steps 1–4 of [`crate::recovery`]).
+    fn recover(&mut self) -> Result<()> {
+        let mut candidates: Vec<(u64, u32, SegmentHeader)> = Vec::with_capacity(self.slots.len());
+        let mut corrupt = 0u32;
+        for slot in 0..self.geo.slots {
+            match self.read_header(slot)? {
+                HeaderState::Unused => {}
+                HeaderState::Valid(h)
+                    if h.slot == slot && h.segment_len == self.geo.segment_len =>
+                {
+                    candidates.push((h.epoch, slot, h));
+                }
+                HeaderState::Valid(_) | HeaderState::Corrupt => {
+                    corrupt = corrupt.saturating_add(1);
+                    self.set_slot(slot, SlotState::Corrupt);
+                }
+            }
+        }
+        candidates.sort_unstable_by_key(|&(epoch, slot, _)| (epoch, slot));
+        let mut rep = RecoveryReport {
+            corrupt_headers: corrupt,
+            max_epoch: candidates.last().map_or(0, |c| c.0),
+            ..RecoveryReport::default()
+        };
+        let mut prev: Option<SegmentInfo> = None;
+        for &(_, slot, h) in &candidates {
+            let continues = prev.is_none_or(|p| {
+                h.epoch > p.epoch && h.base_seq == p.next_seq && h.base_index == p.next_index
+            });
+            if !continues || rep.orphan_segments > 0 {
+                rep.orphan_segments = rep.orphan_segments.saturating_add(1);
+                self.set_slot(slot, SlotState::Orphan(h));
+                continue;
+            }
+            let (info, stop, frames) = self.scan_segment(&h)?;
+            if prev.is_none() {
+                rep.first_index = info.base_index;
+            }
+            rep.frames = rep.frames.saturating_add(frames);
+            rep.records = rep
+                .records
+                .saturating_add(info.next_index.saturating_sub(info.base_index));
+            rep.segments = rep.segments.saturating_add(1);
+            rep.tail_stop = Some(stop);
+            self.set_slot(slot, SlotState::Live(info));
+            self.chain.push_back(slot);
+            prev = Some(info);
+        }
+        if let Some(p) = prev {
+            rep.next_seq = p.next_seq;
+            rep.next_index = p.next_index;
+        } else {
+            rep.first_index = 1;
+        }
+        if rep.next_index == 0 || rep.next_seq == 0 {
+            return Err(err(WalErrorKind::Corrupt, "recovered index 0"));
+        }
+        self.max_epoch = rep.max_epoch;
+        self.next_seq = rep.next_seq;
+        self.next_index = rep.next_index;
+        self.report = rep;
+        Ok(())
+    }
+
+    fn read_header(&mut self, slot: u32) -> Result<HeaderState> {
+        let block = self
+            .buf
+            .as_mut_slice()
+            .get_mut(..BLOCK)
+            .ok_or_else(|| err(WalErrorKind::InvalidConfig, "scratch buffer too small"))?;
+        self.store.read_at(slot, 0, block)?;
+        Ok(classify_segment_header(
+            self.buf.as_slice().get(..BLOCK).unwrap_or_default(),
+        ))
+    }
+
+    fn set_slot(&mut self, slot: u32, state: SlotState) {
+        if let Some(s) = usize::try_from(slot)
+            .ok()
+            .and_then(|s| self.slots.get_mut(s))
+        {
+            *s = state;
+        }
+    }
+
+    fn slot_state(&self, slot: u32) -> SlotState {
+        usize::try_from(slot)
+            .ok()
+            .and_then(|s| self.slots.get(s))
+            .copied()
+            .unwrap_or(SlotState::Corrupt)
+    }
+
+    /// Scans one segment from block 1 to its first invalid frame.
+    fn scan_segment(&mut self, h: &SegmentHeader) -> Result<(SegmentInfo, StopReason, u64)> {
+        let mut info = SegmentInfo::activated(h);
+        let mut win = Window::default();
+        let mut frames = 0u64;
+        loop {
+            match self.read_frame(&mut win, info.slot, info.end_offset, &info)? {
+                Step::Frame(fh) => {
+                    info.advance(&fh);
+                    frames = frames.saturating_add(1);
+                }
+                Step::Stop(stop) => return Ok((info, stop, frames)),
+            }
+        }
+    }
+
+    /// Makes the window hold `need` bytes at `off` of `slot` (reads up to one buffer).
+    fn fill(&mut self, win: &mut Window, slot: u32, off: u64, need: usize) -> Result<()> {
+        if win.covers(slot, off, need) {
+            return Ok(());
+        }
+        let avail = self.geo.segment_len.saturating_sub(off);
+        let want = usize::try_from(avail.min(self.buf.len() as u64)).unwrap_or(0);
+        if want < need {
+            return Err(err(
+                WalErrorKind::InvalidConfig,
+                "read window smaller than frame",
+            ));
+        }
+        let dst = self.buf.as_mut_slice().get_mut(..want).unwrap_or_default();
+        self.store.read_at(slot, off, dst)?;
+        *win = Window {
+            slot,
+            start: off,
+            len: want,
+            valid: true,
+        };
+        Ok(())
+    }
+
+    /// Reads and validates the frame at `off` against `at.expect()`.
+    fn read_frame(
+        &mut self,
+        win: &mut Window,
+        slot: u32,
+        off: u64,
+        at: &SegmentInfo,
+    ) -> Result<Step> {
+        let avail = self.geo.segment_len.saturating_sub(off);
+        if avail < BLOCK_U64 {
+            return Ok(Step::Stop(StopReason::SegmentFull));
+        }
+        self.fill(win, slot, off, BLOCK)?;
+        let need = match peek_frame_len(win.view(self.buf.as_slice(), off, BLOCK)) {
+            Some(flen) if flen as u64 <= avail => flen,
+            Some(_) => return Ok(Step::Stop(StopReason::Frame(FrameError::Truncated))),
+            None => BLOCK,
+        };
+        self.fill(win, slot, off, need)?;
+        let bytes = win.view(self.buf.as_slice(), off, need);
+        Ok(match decode_frame(bytes, at.expect()) {
+            Ok((h, _)) => Step::Frame(h),
+            Err(e) => Step::Stop(StopReason::Frame(e)),
+        })
+    }
+
+    /// Two-phase durable scrub (module docs) of every orphan / corrupt slot — and, when
+    /// `reset`, of the whole live chain. A no-op on a clean ring.
+    ///
+    /// Strict sub-phase order (each write durable before the next):
+    /// * **1a** data blocks of every *broken* (orphan / corrupt) slot. From here on every
+    ///   surviving orphan header covers zero records.
+    /// * **1b** (`reset`) data blocks of the live chain `L0 .. Lk`, oldest first.
+    /// * **2a** headers of every broken slot.
+    /// * **2b** (`reset`) headers of the live chain, oldest first.
+    ///
+    /// Each data region is cleared head-first ([`Self::zero_data_blocks`]): its first write is
+    /// block 1 alone, so once it lands — whole or torn at any sector boundary, since a block is
+    /// the atomic unit — the segment's first frame is gone and the frame scan (which stops at
+    /// the first invalid frame) sees **zero** records in it, never a shorter non-empty prefix.
+    ///
+    /// Cut-safety proof (reset with floor `C > D`, the recovered durable index; headers only
+    /// change in phase 2). Recovery sorts valid headers by `(epoch, slot)`; `L0` sorts first,
+    /// every orphan sorts after `Lk`, and a header joins the chain only if its `base_seq` /
+    /// `base_index` equal its predecessor's scanned `next_seq` / `next_index`:
+    /// * **During 1a** only broken data changes, so the live scan, the orphan set, and hence
+    ///   the reset condition (`chain_break` or `records == 0`) are exactly those of this open.
+    /// * **During 1b** let `Li` be the first segment (at or before the one being cleared) that
+    ///   held records. If there is none, no scan result changed (state ≡ this open). Otherwise
+    ///   its first write has landed, so `Li` now scans `next_* = base_*`, strictly below the
+    ///   recorded `base_*` of `L(i+1)` (a record implies a frame, so *both* seq and index
+    ///   moved): `L(i+1)` and everything after it are orphans. If `i == k` the candidates after
+    ///   `Lk` are orphans whose data 1a already emptied, so whichever of them join the chain
+    ///   add no record. Either way the chain is `L0 ..= Li` (+ empty orphans) with **zero**
+    ///   records — e.g. live `[1:A]` can never sit next to an orphan with `base_index = 2`, and
+    ///   an emptied `L0` next to an empty orphan with the same `base_index = 1` is an intact
+    ///   chain with no record, which resets rather than regresses.
+    /// * **During 2a / 2b** every data region is empty, so every chain holds zero records.
+    /// * Floor: the scanned chain `next_index` never exceeds `D + 1 <= C` — live segments only
+    ///   shrink, and an orphan joins only at a `base_index` equal to its predecessor's
+    ///   `next_index`, with zero records (1a precedes every scan change). So `durable < C` at
+    ///   every cut and the floor check picks the reset path again — never `IndexRegression`
+    ///   (needs an intact chain *with* records) and never `MissingPrefix` (needs `C <= D`).
+    ///
+    /// Hence every cut converges on the next `TruncateToPrefix` open to an empty log at
+    /// `C + 1`, and `Refuse` either refuses a break or opens a chain with no orphan record
+    /// (`scrub_cut_at_every_write_never_regresses_or_resurrects`).
+    fn scrub_slots(&mut self, reset: bool) -> Result<()> {
+        let slots = self.geo.slots;
+        let broken = |st: SlotState| matches!(st, SlotState::Orphan(_) | SlotState::Corrupt);
+        // Phase 1a: data blocks of orphan / corrupt slots; every header stays intact.
+        for slot in 0..slots {
+            if broken(self.slot_state(slot)) {
+                self.zero_data_blocks(slot)?;
+            }
+        }
+        // Phase 1b (reset): data blocks of the compacted live chain, oldest first.
+        if reset {
+            for pos in 0..self.chain.len() {
+                if let Some(slot) = self.chain_slot(pos) {
+                    self.zero_data_blocks(slot)?;
+                }
+            }
+        }
+        // Phase 2a: headers of orphan / corrupt slots (none remains on media afterwards).
+        for slot in 0..slots {
+            if broken(self.slot_state(slot)) {
+                self.zero_header(slot)?;
+            }
+        }
+        // Phase 2b (reset): headers of the compacted live chain, oldest first.
+        if reset {
+            for pos in 0..self.chain.len() {
+                if let Some(slot) = self.chain_slot(pos) {
+                    self.zero_header(slot)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn chain_slot(&self, pos: usize) -> Option<u32> {
+        self.chain.get(pos).copied()
+    }
+
+    /// Durably zeroes `slot`'s data region **head-first**: block 1 (the first frame's header)
+    /// in a write of its own, then `block 2 ..` in ascending buffer-sized chunks. The first
+    /// write alone empties the segment for every later scan, even if a power cut tears a later
+    /// multi-block write (see [`Self::scrub_slots`]).
+    fn zero_data_blocks(&mut self, slot: u32) -> Result<()> {
+        let chunk = (self.buf.len() as u64).max(BLOCK_U64);
+        self.buf.as_mut_slice().fill(0);
+        let end = self.geo.segment_len;
+        let mut start = BLOCK_U64;
+        let mut step = BLOCK_U64;
+        while start < end {
+            let stop = start.saturating_add(step).min(end);
+            let len = usize::try_from(stop - start).unwrap_or(0);
+            let zeros = self.buf.as_slice().get(..len).unwrap_or_default();
+            self.store.write_durable(slot, start, zeros)?;
+            start = stop;
+            step = chunk;
+        }
+        Ok(())
+    }
+
+    fn zero_header(&mut self, slot: u32) -> Result<()> {
+        let block = self.buf.as_mut_slice().get_mut(..BLOCK).unwrap_or_default();
+        block.fill(0);
+        let zeros = self.buf.as_slice().get(..BLOCK).unwrap_or_default();
+        self.store.write_durable(slot, 0, zeros)?;
+        self.set_slot(slot, SlotState::Unused);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Accessors
+    // -----------------------------------------------------------------------------------------
+
+    /// What recovery found at open.
+    #[must_use]
+    pub fn recovery(&self) -> &RecoveryReport {
+        &self.report
+    }
+
+    /// Ring geometry.
+    #[must_use]
+    pub fn geometry(&self) -> Geometry {
+        self.geo
+    }
+
+    /// Highest durable record index (`0` when the log is empty).
+    #[must_use]
+    pub fn durable_index(&self) -> u64 {
+        self.next_index.saturating_sub(1)
+    }
+
+    /// Index the next committed record receives.
+    #[must_use]
+    pub fn next_index(&self) -> u64 {
+        self.next_index
+    }
+
+    /// Oldest record index still held by the ring (`next_index` when empty).
+    #[must_use]
+    pub fn first_index(&self) -> u64 {
+        self.chain
+            .front()
+            .and_then(|&s| match self.slot_state(s) {
+                SlotState::Live(i) => Some(i.base_index),
+                _ => None,
+            })
+            .unwrap_or(self.next_index)
+    }
+
+    /// Current compaction floor.
+    #[must_use]
+    pub fn compacted_index(&self) -> u64 {
+        self.compacted_index
+    }
+
+    /// Largest record payload accepted.
+    #[must_use]
+    pub fn max_record_len(&self) -> u64 {
+        self.max_record
+    }
+
+    /// Counters.
+    #[must_use]
+    pub fn stats(&self) -> EngineStats {
+        self.stats
+    }
+
+    /// `true` after a sticky I/O failure.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Live chain segments, oldest first.
+    pub fn segments(&self) -> impl Iterator<Item = SegmentInfo> + '_ {
+        self.chain.iter().filter_map(|&s| match self.slot_state(s) {
+            SlotState::Live(i) => Some(i),
+            _ => None,
+        })
+    }
+
+    /// State of every slot.
+    #[must_use]
+    pub fn slots(&self) -> &[SlotState] {
+        &self.slots
+    }
+
+    /// The store.
+    #[must_use]
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// The store, mutably (tests / fault injection).
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Consumes the engine, returning the store.
+    #[must_use]
+    pub fn into_store(self) -> S {
+        self.store
+    }
+
+    /// Scratch capacity in bytes (template-4 regression tests).
+    #[must_use]
+    pub fn scratch_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Releases a grown frame / read buffer back to [`crate::frame::SCRATCH_KEEP`] (explicit;
+    /// [`crate::Wal`] calls it only after a run of idle rounds, see its scratch policy).
+    pub fn release_scratch(&mut self) {
+        self.buf.shrink_idle();
+    }
+
+    /// Raises the compaction floor: segments whose records are all `<= index` may be recycled.
+    /// The caller must have made the covering checkpoint durable first. Lower values are
+    /// ignored; an index beyond the durable index is refused.
+    pub fn advance_compacted_index(&mut self, index: u64) -> Result<()> {
+        if index > self.durable_index() {
+            return Err(err(
+                WalErrorKind::InvalidConfig,
+                "compacted_index beyond the durable index",
+            ));
+        }
+        self.compacted_index = self.compacted_index.max(index);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Commit path
+    // -----------------------------------------------------------------------------------------
+
+    /// Durably commits `batch` as one or more bounded frames (see the module docs). On success
+    /// every record in the batch is durable and numbered `first_index ..= last_index`.
+    pub fn commit(&mut self, batch: &BatchBuf) -> Result<CommitInfo> {
+        self.commit_or_full(batch)?.ok_or_else(ring_full)
+    }
+
+    /// [`Self::commit`] reporting [`WalErrorKind::RingFull`] as `Ok(None)` (nothing written),
+    /// so the group-commit layer's backpressure path builds no error of its own.
+    pub(crate) fn commit_or_full(&mut self, batch: &BatchBuf) -> Result<Option<CommitInfo>> {
+        if self.poisoned {
+            return Err(err(WalErrorKind::Poisoned, "WAL writer failed earlier"));
+        }
+        let first_index = self.next_index;
+        let count = batch.records();
+        if count == 0 {
+            return Ok(Some(CommitInfo {
+                first_index,
+                last_index: first_index.saturating_sub(1),
+                ..CommitInfo::default()
+            }));
+        }
+        let last_index = first_index
+            .checked_add(u64::from(count) - 1)
+            .filter(|l| l.checked_add(1).is_some())
+            .ok_or_else(|| err(WalErrorKind::IndexExhausted, "record index exhausted"))?;
+        let (needed, tail_used) = self.plan_activations(batch.as_bytes())?;
+        if needed > self.reclaimable_slots(tail_used) {
+            self.stats.ring_full = self.stats.ring_full.saturating_add(1);
+            return Ok(None);
+        }
+        let mark = (self.next_seq, self.stats.activations);
+        let (frames, activations) = match self.write_batch(batch.as_bytes(), count) {
+            Ok(done) => done,
+            Err(e) => return Err(self.fail_commit(e, mark)),
+        };
+        self.stats.batches = self.stats.batches.saturating_add(1);
+        self.stats.records = self.stats.records.saturating_add(u64::from(count));
+        Ok(Some(CommitInfo {
+            first_index,
+            last_index,
+            frames,
+            activations,
+        }))
+    }
+
+    /// Classifies a failed [`Self::write_batch`] (module docs, error contract): store errors
+    /// already poisoned the engine; any other failure after the first durable write poisons it
+    /// as [`WalErrorKind::PartialWrite`]; a failure before any write is returned unchanged.
+    #[cold]
+    #[inline(never)]
+    fn fail_commit(&mut self, e: WalError, mark: (u64, u64)) -> WalError {
+        if self.poisoned {
+            return e;
+        }
+        if (self.next_seq, self.stats.activations) != mark {
+            self.poisoned = true;
+            return err(
+                WalErrorKind::PartialWrite,
+                "commit failed after part of the batch became durable",
+            );
+        }
+        e
+    }
+
+    /// Counts the activations `payload` needs and validates its framing (no I/O). Also returns
+    /// whether the first frame appends into the current active segment.
+    fn plan_activations(&self, payload: &[u8]) -> Result<(u32, bool)> {
+        let (seg_len, cap) = (self.geo.segment_len, self.frame_cap);
+        let max_frame = max_frame_len(seg_len);
+        let mut off = if self.active {
+            self.tail_offset()
+        } else {
+            u64::MAX
+        };
+        let mut rest = payload;
+        let mut needed = 0u32;
+        let mut tail_used = None;
+        while !rest.is_empty() {
+            let (bytes, _) = split_frame_payload(rest, cap)
+                .ok_or_else(|| err(WalErrorKind::InvalidConfig, "malformed batch payload"))?;
+            let flen = frame_len_for(bytes)
+                .map(|l| l as u64)
+                .filter(|&l| l <= max_frame)
+                .ok_or_else(|| err(WalErrorKind::RecordTooLarge, "record exceeds the frame cap"))?;
+            let activate = off.checked_add(flen).is_none_or(|end| end > seg_len);
+            tail_used.get_or_insert(!activate);
+            if activate {
+                needed = needed.saturating_add(1);
+                off = BLOCK_U64;
+            }
+            off = off.saturating_add(flen);
+            rest = rest.get(bytes..).unwrap_or_default();
+        }
+        Ok((needed, tail_used.unwrap_or(false)))
+    }
+
+    /// Slots the batch's activations may take, in [`Self::next_activation_slot`] order: every
+    /// unused slot, then the chain segments from the oldest whose records are all
+    /// `<= compacted_index`. The current newest segment counts too: once an earlier activation
+    /// of the same batch made it non-newest it is recyclable (so two fully compacted one-frame
+    /// segments accept a two-frame batch) — except when the batch's first frame appends into it
+    /// (`tail_used`: it then holds records above the floor) or when it is the only candidate
+    /// (no unused slot and a one-segment chain: nothing can make it non-newest).
+    fn reclaimable_slots(&self, tail_used: bool) -> u32 {
+        let unused = self
+            .slots
+            .iter()
+            .filter(|s| matches!(s, SlotState::Unused))
+            .count();
+        let newest = self.chain.back().copied();
+        let newest_ok = !tail_used && (unused > 0 || self.chain.len() > 1);
+        let compacted = self.compacted_index;
+        let recyclable = self
+            .chain
+            .iter()
+            .take_while(|&&s| newest_ok || Some(s) != newest)
+            .map(|&s| self.slot_state(s))
+            .take_while(|st| matches!(st, SlotState::Live(i) if i.last_index() <= compacted))
+            .count();
+        u32::try_from(unused.saturating_add(recyclable)).unwrap_or(u32::MAX)
+    }
+
+    /// The slot the next activation takes (same order as [`Self::reclaimable_slots`]).
+    fn next_activation_slot(&self) -> Option<u32> {
+        let slots = self.geo.slots;
+        let start = self
+            .chain
+            .back()
+            .map_or(0, |&s| s.saturating_add(1) % slots);
+        let unused = (0..slots)
+            .map(|i| (start + i) % slots)
+            .find(|&s| matches!(self.slot_state(s), SlotState::Unused));
+        unused.or_else(|| {
+            let front = *self.chain.front()?;
+            let reclaimable = self.chain.len() > 1
+                && matches!(self.slot_state(front), SlotState::Live(i) if i.last_index() <= self.compacted_index);
+            reclaimable.then_some(front)
+        })
+    }
+
+    fn tail_offset(&self) -> u64 {
+        self.chain
+            .back()
+            .and_then(|&s| match self.slot_state(s) {
+                SlotState::Live(i) => Some(i.end_offset),
+                _ => None,
+            })
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Writes the planned frames. Returns `(frames, activations)`.
+    fn write_batch(&mut self, payload: &[u8], count: u32) -> Result<(u32, u32)> {
+        let mut rest = payload;
+        let mut left = count;
+        let (mut frames, mut activations) = (0u32, 0u32);
+        while !rest.is_empty() {
+            let (bytes, n) = self.split(rest, left)?;
+            let (chunk, tail) = rest.split_at(bytes);
+            activations = activations.saturating_add(self.write_frame(chunk, n)?);
+            left -= n;
+            frames = frames.saturating_add(1);
+            rest = tail;
+        }
+        if left != 0 {
+            return Err(err(
+                WalErrorKind::InvalidConfig,
+                "batch record count mismatch",
+            ));
+        }
+        self.stats.frames = self.stats.frames.saturating_add(u64::from(frames));
+        Ok((frames, activations))
+    }
+
+    fn split(&self, rest: &[u8], left: u32) -> Result<(usize, u32)> {
+        split_frame_payload(rest, self.frame_cap)
+            .filter(|&(_, n)| n <= left)
+            .ok_or_else(|| err(WalErrorKind::InvalidConfig, "malformed batch payload"))
+    }
+
+    /// Writes one frame durably, activating the next slot first when it does not fit.
+    /// Returns the number of activations (0 or 1).
+    fn write_frame(&mut self, chunk: &[u8], n: u32) -> Result<u32> {
+        let flen = frame_len_for(chunk.len())
+            .ok_or_else(|| err(WalErrorKind::RecordTooLarge, "frame length overflow"))?;
+        let mut activated = 0;
+        let off = if self.active {
+            self.tail_offset()
+        } else {
+            u64::MAX
+        };
+        let off = if off
+            .checked_add(flen as u64)
+            .is_none_or(|e| e > self.geo.segment_len)
+        {
+            self.activate_next()?;
+            activated = 1;
+            BLOCK_U64
+        } else {
+            off
+        };
+        let slot = self.chain.back().copied().unwrap_or(u32::MAX);
+        self.buf.ensure(flen)?;
+        let len = encode_frame(
+            self.buf.as_mut_slice(),
+            self.max_epoch,
+            self.next_seq,
+            self.next_index,
+            n,
+            chunk,
+        )
+        .ok_or_else(|| err(WalErrorKind::RecordTooLarge, "frame over the cap"))?;
+        let frame = self.buf.as_slice().get(..len).unwrap_or_default();
+        if let Err(e) = self.store.write_durable(slot, off, frame) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        let header = FrameHeader {
+            epoch: self.max_epoch,
+            seq: self.next_seq,
+            first_index: self.next_index,
+            payload_len: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
+            record_count: n,
+            frame_len: u32::try_from(len).unwrap_or(u32::MAX),
+        };
+        if let SlotState::Live(mut info) = self.slot_state(slot) {
+            info.advance(&header);
+            self.set_slot(slot, SlotState::Live(info));
+        }
+        self.next_seq = header.seq.saturating_add(1);
+        self.next_index = header.first_index.saturating_add(u64::from(n));
+        Ok(activated)
+    }
+
+    /// Activates the next slot (gated): new epoch, durable header at offset 0.
+    fn activate_next(&mut self) -> Result<()> {
+        let slot = self
+            .next_activation_slot()
+            .ok_or_else(|| err(WalErrorKind::RingFull, "ring full: no reclaimable slot"))?;
+        let epoch = self
+            .max_epoch
+            .checked_add(1)
+            .ok_or_else(|| err(WalErrorKind::IndexExhausted, "epoch exhausted"))?;
+        let header = SegmentHeader {
+            epoch,
+            slot,
+            base_seq: self.next_seq,
+            base_index: self.next_index,
+            segment_len: self.geo.segment_len,
+        };
+        let block = self
+            .buf
+            .as_mut_slice()
+            .get_mut(..BLOCK)
+            .ok_or_else(|| err(WalErrorKind::InvalidConfig, "scratch buffer too small"))?;
+        encode_segment_header(block, &header);
+        let block = self.buf.as_slice().get(..BLOCK).unwrap_or_default();
+        if let Err(e) = self.store.write_durable(slot, 0, block) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        let recycled = matches!(self.slot_state(slot), SlotState::Live(_));
+        if recycled {
+            self.chain.pop_front();
+            self.stats.recycled = self.stats.recycled.saturating_add(1);
+        }
+        self.set_slot(slot, SlotState::Live(SegmentInfo::activated(&header)));
+        self.chain.push_back(slot);
+        self.max_epoch = epoch;
+        self.active = true;
+        self.stats.activations = self.stats.activations.saturating_add(1);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Replay
+    // -----------------------------------------------------------------------------------------
+
+    /// Streams every record with index in `from ..= to` (clamped to the durable index) to `f`
+    /// in log order, re-reading and re-validating each frame (CRC, epoch, seq, index) with a
+    /// bounded read window — the WAL never materialises the log in memory. `f` returning
+    /// [`ControlFlow::Break`] stops early.
+    ///
+    /// Errors: [`WalErrorKind::IndexUnavailable`] when `from` is below
+    /// [`Self::first_index`] (the records were recycled); [`WalErrorKind::Corrupt`] when a
+    /// frame that validated at open no longer does.
+    pub fn replay(
+        &mut self,
+        from: u64,
+        to: u64,
+        mut f: impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
+    ) -> Result<ReplayStats> {
+        let mut stats = ReplayStats::default();
+        let Some(mut cur) = self.replay_start(from, to)? else {
+            return Ok(stats);
+        };
+        while let Some(span) = self.replay_next(&mut cur)? {
+            stats.frames = stats.frames.saturating_add(1);
+            let payload = cur.payload(self.buf.as_slice(), &span);
+            for rec in Records::new(payload, span.header.first_index) {
+                if rec.index < cur.from {
+                    continue;
+                }
+                if rec.index > cur.to {
+                    return Ok(stats);
+                }
+                stats.records = stats.records.saturating_add(1);
+                stats.last_index = rec.index;
+                if f(rec).is_break() {
+                    return Ok(stats);
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    fn replay_start(&mut self, from: u64, to: u64) -> Result<Option<ReplayCursor>> {
+        let to = to.min(self.durable_index());
+        let from = from.max(1);
+        if from > to {
+            return Ok(None);
+        }
+        if from < self.first_index() {
+            return Err(err(
+                WalErrorKind::IndexUnavailable,
+                "replay start is below the oldest retained record",
+            ));
+        }
+        let Some(seg) = self.segments().next() else {
+            return Ok(None);
+        };
+        let window = usize::try_from(self.geo.segment_len.min(MAX_FRAME_BYTES as u64))
+            .map_err(|_| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
+        self.buf.ensure(window)?;
+        Ok(Some(ReplayCursor {
+            chain_pos: 0,
+            seg,
+            at: SegmentInfo {
+                end_offset: BLOCK_U64,
+                next_seq: seg.base_seq,
+                next_index: seg.base_index,
+                ..seg
+            },
+            win: Window::default(),
+            from,
+            to,
+        }))
+    }
+
+    /// Next frame overlapping the cursor's range, or `None` when done.
+    fn replay_next(&mut self, cur: &mut ReplayCursor) -> Result<Option<FrameSpan>> {
+        loop {
+            if cur.at.next_index > cur.to {
+                return Ok(None);
+            }
+            if cur.at.end_offset >= cur.seg.end_offset || cur.seg.next_index <= cur.from {
+                if !self.replay_advance_segment(cur) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let off = cur.at.end_offset;
+            let at = cur.at;
+            match self.read_frame(&mut cur.win, cur.seg.slot, off, &at)? {
+                Step::Frame(h) => {
+                    cur.at.advance(&h);
+                    if cur.at.next_index > cur.from {
+                        return Ok(Some(FrameSpan {
+                            header: h,
+                            offset: off,
+                        }));
+                    }
+                }
+                Step::Stop(_) => {
+                    return Err(err(
+                        WalErrorKind::Corrupt,
+                        "frame changed on media since recovery",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn replay_advance_segment(&mut self, cur: &mut ReplayCursor) -> bool {
+        let pos = cur.chain_pos.saturating_add(1);
+        let Some(seg) = self.chain.get(pos).and_then(|&s| match self.slot_state(s) {
+            SlotState::Live(i) => Some(i),
+            _ => None,
+        }) else {
+            return false;
+        };
+        cur.chain_pos = pos;
+        cur.seg = seg;
+        cur.at = SegmentInfo {
+            end_offset: BLOCK_U64,
+            next_seq: seg.base_seq,
+            next_index: seg.base_index,
+            ..seg
+        };
+        true
+    }
+}
+
+impl ReplayCursor {
+    fn payload<'b>(&self, buf: &'b [u8], span: &FrameSpan) -> &'b [u8] {
+        let plen = usize::try_from(span.header.payload_len).unwrap_or(0);
+        let frame = self
+            .win
+            .view(buf, span.offset, FRAME_HEADER_LEN.saturating_add(plen));
+        frame.get(FRAME_HEADER_LEN..).unwrap_or_default()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ring_full() -> WalError {
+    err(
+        WalErrorKind::RingFull,
+        "ring full: next segment holds records above compacted_index",
+    )
+}

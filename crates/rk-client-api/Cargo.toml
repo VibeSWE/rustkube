@@ -1,0 +1,25 @@
+[package]
+name = "rk-client-api"
+description = "Tier 0: zero-box, runtime-agnostic RkClient contract (Identity, GVR/Subresource, WatchStream, ClientError, Loopback/Remote static dispatch)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Exposes the in-memory `MockClient` and `MockWatchStream` for downstream tests.
+testutil = []
+
+# Tier 0: zero async runtime, zero HTTP/TLS, zero `rk-store-*` (`cargo xtask dep-lint`).
+[dependencies]
+bytes.workspace = true
+rk-api-meta.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rk-client-api = { workspace = true, features = ["testutil"] }
+
+[lints]
+workspace = true

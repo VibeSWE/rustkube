@@ -2104,7 +2104,8 @@ impl LedgerLockGuard {
                 .open(&lock_path)
             {
                 Ok(mut file) => {
-                    let _ = writeln!(file, "pid={pid}");
+                    // Best-effort diagnostic PID marker inside the newly created lockfile.
+                    drop(writeln!(file, "pid={pid}"));
                     return Ok(Self { path: lock_path });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2134,7 +2135,7 @@ impl LedgerLockGuard {
 
 impl Drop for LedgerLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        drop(fs::remove_file(&self.path));
     }
 }
 
@@ -2277,6 +2278,8 @@ pub fn render_canonical_ginkgo_json(report: &ParsedReport) -> Result<String, Str
 ///
 /// Used when an archived run originated from Ginkgo JSON so the immutable
 /// archive always includes a complete `junit.xml`.
+// `fmt::Write` on `String` is infallible.
+#[allow(clippy::let_underscore_must_use)]
 pub fn render_canonical_junit_xml(report: &ParsedReport) -> String {
     let failures = report
         .tests
@@ -2554,7 +2557,7 @@ impl Drop for ArchiveDirGuard {
     fn drop(&mut self) {
         if self.armed {
             make_tree_writable_best_effort(&self.path);
-            let _ = fs::remove_dir_all(&self.path);
+            drop(fs::remove_dir_all(&self.path));
         }
     }
 }
@@ -2567,13 +2570,13 @@ fn make_tree_writable_best_effort(path: &Path) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            drop(fs::set_permissions(path, fs::Permissions::from_mode(0o755)));
         }
         #[cfg(not(unix))]
         {
             let mut perms = meta.permissions();
             perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+            drop(fs::set_permissions(path, perms));
         }
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
@@ -2584,13 +2587,13 @@ fn make_tree_writable_best_effort(path: &Path) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+            drop(fs::set_permissions(path, fs::Permissions::from_mode(0o644)));
         }
         #[cfg(not(unix))]
         {
             let mut perms = meta.permissions();
             perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+            drop(fs::set_permissions(path, perms));
         }
     }
 }
@@ -2678,8 +2681,9 @@ fn run_e2e_backend(config: &RunConfig, run_dir: &Path) -> Result<RunnerOutput, S
 
     let json_raw = fs::read_to_string(&raw_report_json_path).ok();
     let junit_raw = fs::read_to_string(&raw_junit_xml_path).ok();
-    let _ = fs::remove_file(&raw_report_json_path);
-    let _ = fs::remove_file(&raw_junit_xml_path);
+    // Best-effort cleanup of raw runner outputs (archived copies are written separately).
+    drop(fs::remove_file(&raw_report_json_path));
+    drop(fs::remove_file(&raw_junit_xml_path));
 
     Ok((status.code(), json_raw, junit_raw))
 }
@@ -2748,8 +2752,9 @@ fn run_sonobuoy_backend(
 
     let junit_raw = find_sonobuoy_junit(&extract_dir).and_then(|p| fs::read_to_string(p).ok());
     let json_raw = find_sonobuoy_json(&extract_dir).and_then(|p| fs::read_to_string(p).ok());
-    let _ = fs::remove_dir_all(&extract_dir);
-    let _ = fs::remove_file(&tarball);
+    // Best-effort cleanup of extracted Sonobuoy scratch files.
+    drop(fs::remove_dir_all(&extract_dir));
+    drop(fs::remove_file(&tarball));
 
     Ok((status.code(), json_raw, junit_raw))
 }
@@ -2919,6 +2924,8 @@ where
 /// When `tarball_sha256` is `None` (or empty) and `kubernetes_version` matches
 /// [`DEFAULT_KUBERNETES_VERSION`], defaults to
 /// [`PINNED_KUBERNETES_TEST_TARBALL_SHA256`].
+// `fmt::Write` on `String` is infallible.
+#[allow(clippy::let_underscore_must_use)]
 pub fn build_ledger_header(kubernetes_version: &str, tarball_sha256: Option<&str>) -> String {
     let mut header = ledger::DEFAULT_LEDGER_HEADER.to_owned();
     let _ = write!(

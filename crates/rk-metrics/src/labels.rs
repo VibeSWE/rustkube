@@ -462,7 +462,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             v.into_boxed_slice()
         });
         if let Some(slot) = slots.get(cur_n) {
-            let _ = slot.set(make_entry());
+            let _entry = slot.get_or_init(make_entry);
         }
         self.len.store(cur_n + 1, Ordering::Release);
         Some(SeriesId(cur_n))

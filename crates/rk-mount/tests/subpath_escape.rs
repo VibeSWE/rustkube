@@ -385,7 +385,10 @@ fn dotdot_rename_race_never_escapes() {
             let dir = common::open_path(&vol_path);
             while !stop.load(Ordering::Relaxed) {
                 // Move `a/b` out to `x/b` and back: `..` of b changes under the walker.
+                // Concurrent renames may fail transiently with ENOENT during the race.
+                #[allow(clippy::let_underscore_must_use)]
                 let _ = fs::renameat(&dir, "a/b", &dir, "x/b");
+                #[allow(clippy::let_underscore_must_use)]
                 let _ = fs::renameat(&dir, "x/b", &dir, "a/b");
             }
         })

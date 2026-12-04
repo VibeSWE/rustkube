@@ -113,12 +113,13 @@ impl NetnsManager {
         match handle.join() {
             Ok(Ok(ns)) => Ok(ns),
             Ok(Err(err)) => {
-                // Clean up the unmounted placeholder file on failure.
-                let _ = fs::remove_file(&target);
+                // Best-effort cleanup of the unmounted placeholder file while returning `err`.
+                drop(fs::remove_file(&target));
                 Err(err)
             }
             Err(_) => {
-                let _ = fs::remove_file(&target);
+                // Best-effort cleanup of the unmounted placeholder file after worker panic.
+                drop(fs::remove_file(&target));
                 Err(CniError::netns("create", "netns worker thread panicked"))
             }
         }

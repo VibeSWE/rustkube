@@ -186,6 +186,7 @@ mod tests {
             use std::fmt::Write as _;
             let mut s = String::with_capacity(40);
             for b in d {
+                #[allow(clippy::let_underscore_must_use)]
                 let _ = write!(s, "{b:02x}");
             }
             s

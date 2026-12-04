@@ -2387,6 +2387,8 @@ impl ReplayReport {
     }
 
     /// Human-readable diagnostics.
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
     pub fn render(&self) -> String {
         let mut s = format!(
             "transcript {:?}: {} steps, {} diffs, {} invariant violations\n",

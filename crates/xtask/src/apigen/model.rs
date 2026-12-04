@@ -498,21 +498,27 @@ fn err(msg: String) -> ApigenError {
 }
 
 fn checked_u16(group: &str, table: &'static str, v: usize) -> Result<u16, ApigenError> {
-    u16::try_from(v).map_err(|_| ApigenError::OffsetOverflow {
-        group: group.to_owned(),
-        table,
-        value: v,
-        max: usize::from(u16::MAX),
-    })
+    let Ok(out) = u16::try_from(v) else {
+        return Err(ApigenError::OffsetOverflow {
+            group: group.to_owned(),
+            table,
+            value: v,
+            max: usize::from(u16::MAX),
+        });
+    };
+    Ok(out)
 }
 
 fn checked_u8(group: &str, table: &'static str, v: usize) -> Result<u8, ApigenError> {
-    u8::try_from(v).map_err(|_| ApigenError::OffsetOverflow {
-        group: group.to_owned(),
-        table,
-        value: v,
-        max: usize::from(u8::MAX),
-    })
+    let Ok(out) = u8::try_from(v) else {
+        return Err(ApigenError::OffsetOverflow {
+            group: group.to_owned(),
+            table,
+            value: v,
+            max: usize::from(u8::MAX),
+        });
+    };
+    Ok(out)
 }
 
 /// Module names a group may not take: Rust keywords, `_`, and names the
@@ -1063,7 +1069,8 @@ fn flat_names(
 pub fn flattened_json_names(model: &Model, id: u16) -> Vec<String> {
     let mut out = Vec::new();
     if let Some((_, m)) = model.message_by_id(id) {
-        let _ = flat_names(&model.groups, m, 1, &mut out);
+        // `Model` already passed inline-cycle validation during construction.
+        drop(flat_names(&model.groups, m, 1, &mut out));
     }
     out.into_iter().map(|(n, _)| n).collect()
 }

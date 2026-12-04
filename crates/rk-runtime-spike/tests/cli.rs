@@ -8,9 +8,9 @@ use std::process::Command;
 /// never report `ready` with silently dropped descriptors.
 #[test]
 fn anchor_refuses_count_over_max_slots() {
-    let out = Command::new(env!("CARGO_BIN_EXE_rustkube-anchor"))
+    let out = Command::new(env!("CARGO_BIN_EXE_rk-spike-anchor"))
         .args(["--socket", "rk-cli-test-unused", "--max-slots", "2", "--"])
-        .arg(env!("CARGO_BIN_EXE_rustkube-rt"))
+        .arg(env!("CARGO_BIN_EXE_rk-spike-rt"))
         .args([
             "--anchor",
             "x",
@@ -32,7 +32,7 @@ fn anchor_refuses_count_over_max_slots() {
 #[test]
 fn launch_rejects_path_traversal_ids() {
     for id in [".", "..", "-bad", "../escape", "a/b"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_rustkube-launch"))
+        let out = Command::new(env!("CARGO_BIN_EXE_rk-spike-launch"))
             .args([
                 "--id",
                 id,

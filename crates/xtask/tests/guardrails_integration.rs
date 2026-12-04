@@ -27,7 +27,7 @@ impl TempWorkspace {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let root = std::env::temp_dir().join(format!("rustkube-xtask-test-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&root);
+        drop(fs::remove_dir_all(&root));
         fs::create_dir_all(&root).expect("create temp workspace dir");
         Self { root }
     }
@@ -53,7 +53,7 @@ impl TempWorkspace {
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        drop(fs::remove_dir_all(&self.root));
     }
 }
 
@@ -716,4 +716,31 @@ fn doc_lint_passes_on_live_workspace() {
         "live workspace must pass doc-lint, got: {:?}",
         report.violations
     );
+}
+
+#[test]
+fn ci_fast_passes_on_live_workspace_and_rejects_unknown_flag() {
+    let root = repo_root();
+    let ok = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["ci-fast", "--root"])
+        .arg(&root)
+        .env_remove("CI_BASE_REF")
+        .output()
+        .expect("run xtask ci-fast");
+    assert!(
+        ok.status.success(),
+        "xtask ci-fast must pass on live workspace:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(stdout.contains("ci-fast OK: 5/5 gates passed"));
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["ci-fast", "--no-such-flag"])
+        .output()
+        .expect("run xtask ci-fast with bad flag");
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("unknown option `--no-such-flag` for `ci-fast`"));
 }

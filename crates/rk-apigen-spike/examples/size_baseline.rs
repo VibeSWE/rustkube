@@ -13,7 +13,10 @@ fn main() {
     match std::fs::read(&path) {
         Ok(mut data) => {
             data.push(b'\n');
-            let _ = std::io::stdout().write_all(&data);
+            if let Err(e) = std::io::stdout().write_all(&data) {
+                eprintln!("stdout: {e}");
+                std::process::exit(1);
+            }
         }
         Err(e) => {
             eprintln!("{path}: {e}");

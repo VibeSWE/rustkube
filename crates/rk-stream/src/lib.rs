@@ -31,6 +31,14 @@
 
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
 
 pub mod channel;
 mod error;

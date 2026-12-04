@@ -278,7 +278,9 @@ fn canonicalize(
             }
             Some(b'-' | b'0'..=b'9') => {
                 let (end, int) = skip_number(b, i)?;
-                let lit = std::str::from_utf8(&b[i..end]).map_err(|_| i)?;
+                let Ok(lit) = std::str::from_utf8(&b[i..end]) else {
+                    return Err(i);
+                };
                 let start = rope.bytes.len();
                 match (int, lit.parse::<i64>()) {
                     (true, Ok(v)) => {
@@ -286,8 +288,14 @@ fn canonicalize(
                         rope.bytes.extend_from_slice(super::itoa_i64(v, &mut buf));
                     }
                     // `PreserveInts` falls back to `float64`; out-of-range is an error.
-                    _ => go_float(lit.parse::<f64>().map_err(|_| i)?, &mut rope.bytes)
-                        .map_err(|_| i)?,
+                    _ => {
+                        let Ok(f) = lit.parse::<f64>() else {
+                            return Err(i);
+                        };
+                        if go_float(f, &mut rope.bytes).is_err() {
+                            return Err(i);
+                        }
+                    }
                 }
                 rope.seal(sink, start);
                 i = end;

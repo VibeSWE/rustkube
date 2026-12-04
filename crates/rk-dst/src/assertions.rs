@@ -242,6 +242,8 @@ impl AssertionRegistry {
             } else {
                 "ok"
             };
+            // `fmt::Write` on `String` is infallible.
+            #[allow(clippy::let_underscore_must_use)]
             let _ = writeln!(
                 out,
                 "DST_PROPERTY {:<11} {:<9} evals={:<7} sat={:<7} seeds={}/{} {}",

@@ -386,10 +386,14 @@ impl<S: KvStore> EtcdBackend<S> {
         staged_overlay: Option<&BTreeMap<Bytes, Option<KeyValue>>>,
     ) -> ShimResult<RangeResponse> {
         let range = KeyRange::classify(&req.key, &req.range_end)?;
-        let sort_order = etcdserverpb::range_request::SortOrder::try_from(req.sort_order)
-            .map_err(|_| error::invalid_sort_option())?;
-        let sort_target = etcdserverpb::range_request::SortTarget::try_from(req.sort_target)
-            .map_err(|_| error::invalid_sort_option())?;
+        let Ok(sort_order) = etcdserverpb::range_request::SortOrder::try_from(req.sort_order)
+        else {
+            return Err(error::invalid_sort_option());
+        };
+        let Ok(sort_target) = etcdserverpb::range_request::SortTarget::try_from(req.sort_target)
+        else {
+            return Err(error::invalid_sort_option());
+        };
 
         if !req.serializable && staged_overlay.is_none() {
             let _ = self
@@ -1061,18 +1065,16 @@ impl<S: KvStore> EtcdBackend<S> {
 
     async fn eval_compare_locked(&self, cmp: &Compare) -> ShimResult<bool> {
         let range = KeyRange::classify(&cmp.key, &cmp.range_end)?;
-        let result_op =
-            etcdserverpb::compare::CompareResult::try_from(cmp.result).map_err(|_| {
-                Box::new(Status::invalid_argument(
-                    "etcdserver: invalid compare result",
-                ))
-            })?;
-        let target_kind =
-            etcdserverpb::compare::CompareTarget::try_from(cmp.target).map_err(|_| {
-                Box::new(Status::invalid_argument(
-                    "etcdserver: invalid compare target",
-                ))
-            })?;
+        let Ok(result_op) = etcdserverpb::compare::CompareResult::try_from(cmp.result) else {
+            return Err(Box::new(Status::invalid_argument(
+                "etcdserver: invalid compare result",
+            )));
+        };
+        let Ok(target_kind) = etcdserverpb::compare::CompareTarget::try_from(cmp.target) else {
+            return Err(Box::new(Status::invalid_argument(
+                "etcdserver: invalid compare target",
+            )));
+        };
 
         let kvs: Vec<KeyValue> = match &range {
             KeyRange::Empty => Vec::new(),
@@ -1558,16 +1560,16 @@ fn validate_txn_static(
 
     for cmp in &req.compare {
         let _ = KeyRange::classify(&cmp.key, &cmp.range_end)?;
-        let _ = etcdserverpb::compare::CompareResult::try_from(cmp.result).map_err(|_| {
-            Box::new(Status::invalid_argument(
+        if etcdserverpb::compare::CompareResult::try_from(cmp.result).is_err() {
+            return Err(Box::new(Status::invalid_argument(
                 "etcdserver: invalid compare result",
-            ))
-        })?;
-        let _ = etcdserverpb::compare::CompareTarget::try_from(cmp.target).map_err(|_| {
-            Box::new(Status::invalid_argument(
+            )));
+        }
+        if etcdserverpb::compare::CompareTarget::try_from(cmp.target).is_err() {
+            return Err(Box::new(Status::invalid_argument(
                 "etcdserver: invalid compare target",
-            ))
-        })?;
+            )));
+        }
     }
 
     // Validate `success` and `failure` independently against `inherited`
@@ -1593,10 +1595,12 @@ fn validate_branch_static(
         match &op.request {
             Some(etcdserverpb::request_op::Request::RequestRange(r)) => {
                 let _ = KeyRange::classify(&r.key, &r.range_end)?;
-                let _ = etcdserverpb::range_request::SortOrder::try_from(r.sort_order)
-                    .map_err(|_| error::invalid_sort_option())?;
-                let _ = etcdserverpb::range_request::SortTarget::try_from(r.sort_target)
-                    .map_err(|_| error::invalid_sort_option())?;
+                if etcdserverpb::range_request::SortOrder::try_from(r.sort_order).is_err() {
+                    return Err(error::invalid_sort_option());
+                }
+                if etcdserverpb::range_request::SortTarget::try_from(r.sort_target).is_err() {
+                    return Err(error::invalid_sort_option());
+                }
             }
             Some(etcdserverpb::request_op::Request::RequestPut(p)) => {
                 validate_put_request(p)?;

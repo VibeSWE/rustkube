@@ -171,10 +171,10 @@ fn push_nlmsghdr(buf: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32) {
 }
 
 fn finalize_nlmsg(buf: &mut [u8]) -> Result<(), CniError> {
-    let len = u32::try_from(buf.len()).map_err(|_| {
+    let len = u32::try_from(buf.len()).map_err(|e| {
         CniError::netlink(
             "encode netlink header",
-            format!("netlink message length {} exceeds u32::MAX", buf.len()),
+            format!("netlink message length {} exceeds u32::MAX: {e}", buf.len()),
         )
     })?;
     let Some(hdr_len) = buf.get_mut(0..4) else {
@@ -192,10 +192,10 @@ fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Result<(), CniE
         .len()
         .checked_add(4)
         .ok_or_else(|| CniError::netlink("encode NLA", "attribute length overflow"))?;
-    let nla_len = u16::try_from(total_len).map_err(|_| {
+    let nla_len = u16::try_from(total_len).map_err(|e| {
         CniError::netlink(
             "encode NLA",
-            format!("attribute length {total_len} exceeds u16::MAX"),
+            format!("attribute length {total_len} exceeds u16::MAX: {e}"),
         )
     })?;
     buf.extend_from_slice(&nla_len.to_ne_bytes());
@@ -294,7 +294,9 @@ fn kernel_error(errno: i32) -> std::io::Error {
 /// datagram yet. `Err`: the kernel rejected the request, or the datagram is malformed.
 pub fn parse_ack(buf: &[u8], seq: u32, ctx: &str) -> Result<bool, CniError> {
     for msg in nl_messages(buf) {
-        let msg = msg.map_err(|_| CniError::netlink(ctx, "malformed netlink message length"))?;
+        let Ok(msg) = msg else {
+            return Err(CniError::netlink(ctx, "malformed netlink message length"));
+        };
         if msg.seq == seq && msg.msg_type == NLMSG_ERROR {
             let errno = nlmsg_errno(msg.payload)
                 .ok_or_else(|| CniError::netlink(ctx, "truncated NLMSG_ERROR"))?;
@@ -346,12 +348,12 @@ pub fn parse_ifinfomsg(body: &[u8]) -> Option<KernelLinkInfo> {
 /// Scan one datagram for the reply to `RTM_GETLINK` request `seq`.
 pub fn parse_getlink_reply(buf: &[u8], seq: u32, ifname: &str) -> Result<LinkLookup, CniError> {
     for msg in nl_messages(buf) {
-        let msg = msg.map_err(|_| {
-            CniError::netlink(
+        let Ok(msg) = msg else {
+            return Err(CniError::netlink(
                 format!("RTM_GETLINK {ifname}"),
                 "malformed netlink message length",
-            )
-        })?;
+            ));
+        };
         if msg.seq != seq {
             continue;
         }
@@ -383,8 +385,12 @@ pub fn parse_route_dump(
 ) -> Result<RouteDumpProgress, CniError> {
     let mut progress = RouteDumpProgress::default();
     for msg in nl_messages(buf) {
-        let msg =
-            msg.map_err(|_| CniError::netlink("RTM_GETROUTE dump", "malformed netlink message"))?;
+        let Ok(msg) = msg else {
+            return Err(CniError::netlink(
+                "RTM_GETROUTE dump",
+                "malformed netlink message",
+            ));
+        };
         if msg.seq != seq {
             continue;
         }
@@ -481,7 +487,13 @@ pub(crate) fn set_loopback_up() -> Result<(), CniError> {
     msg.push(AF_UNSPEC);
     msg.push(0);
     msg.extend_from_slice(&0u16.to_ne_bytes());
-    msg.extend_from_slice(&(lo_index as i32).to_ne_bytes());
+    let lo_index_i32 = i32::try_from(lo_index).map_err(|e| {
+        CniError::netlink(
+            "bring lo interface UP",
+            format!("loopback interface index {lo_index} exceeds i32::MAX: {e}"),
+        )
+    })?;
+    msg.extend_from_slice(&lo_index_i32.to_ne_bytes());
     msg.extend_from_slice(&IFF_UP.to_ne_bytes());
     msg.extend_from_slice(&IFF_UP.to_ne_bytes());
     finalize_nlmsg(&mut msg)?;

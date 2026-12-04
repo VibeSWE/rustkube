@@ -240,7 +240,9 @@ impl SimWalDevice {
         let seq = g.next_seq;
         g.next_seq += 1;
         let epoch = g.epoch;
-        let len_u32 = u32::try_from(payload.len()).map_err(|_| WalError::TooLarge)?;
+        let Ok(len_u32) = u32::try_from(payload.len()) else {
+            return Err(WalError::TooLarge);
+        };
         let crc = frame_crc(len_u32, seq, epoch, payload);
         let (si, off) = (g.cur_seg, g.cur_off);
         let seg = &mut g.segs[si];

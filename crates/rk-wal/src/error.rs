@@ -1,0 +1,218 @@
+//! Boxed, pointer-sized WAL error (`AGENTS.md` template 2).
+//!
+//! [`WalError`] is one 8-byte `Box` so every `Result<_, WalError>` on the commit path stays two
+//! words; all constructors are `#[cold] #[inline(never)]` and take a `&'static str`, so the hot
+//! path never formats.
+//!
+//! **Stickiness contract** (what `rk-raft-store-*` relies on):
+//!
+//! | kind | sticky? | on-disk effect of the failed call |
+//! |---|---|---|
+//! | [`WalErrorKind::RecordTooLarge`] | no | none, no index consumed |
+//! | [`WalErrorKind::RingFull`] | no | none; retry after [`crate::Wal::advance_compacted_index`] |
+//! | [`WalErrorKind::Io`] | **yes** (writer poisoned) | the frame may or may not be durable |
+//! | [`WalErrorKind::PartialWrite`] | **yes** (writer poisoned) | a prefix of the batch's frames is durable |
+//! | [`WalErrorKind::Poisoned`] | yes | none (an earlier `Io` / `PartialWrite` failure) |
+//! | open-time kinds (`Locked`, `Layout`, `Corrupt`, `MissingPrefix`, `IndexRegression`, `VolatileFs`, `NoDurableMode`, `InvalidConfig`) | — | refused before any byte is written |
+//!
+//! [`crate::WalEngine::commit`] guarantees: an `Err` with [`crate::WalEngine::is_poisoned`]
+//! still `false` wrote **nothing** (the batch's indexes may be reused); every failure after the
+//! first byte reached the store poisons the engine.
+
+use core::fmt;
+use std::io;
+
+use rk_store_api::StoreError;
+
+/// Error category. `Copy`, one byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WalErrorKind {
+    /// Invalid configuration or API misuse (geometry, compaction beyond the durable index, ...).
+    InvalidConfig,
+    /// A record exceeds [`crate::frame::max_single_record_len`]. Non-sticky, no index consumed.
+    RecordTooLarge,
+    /// Activating the next ring slot would overwrite records above the compacted index.
+    /// Non-sticky backpressure: nothing was written, the batch's indexes were released.
+    RingFull,
+    /// Another writer holds the exclusive WAL directory lock.
+    Locked,
+    /// The on-disk ring does not match the configuration or is unsafe to use (segment length
+    /// mismatch, shrinking ring, non-canonical / non-UTF-8 `seg-*.wal`, symlink, non-regular
+    /// file, two slots sharing one `(dev, ino)`).
+    Layout,
+    /// Recovery found a chain break or a corrupt (non-zero, invalid) segment header. The WAL
+    /// refuses to start and leaves every byte untouched (unless the caller opted into
+    /// [`crate::ChainBreakPolicy::TruncateToPrefix`]).
+    Corrupt,
+    /// The recovered log starts above `compacted_index + 1`: uncompacted history
+    /// `compacted_index + 1 .. first_index` is missing (the oldest segment header was damaged or
+    /// zeroed). Refused before any byte is written under **every** [`crate::ChainBreakPolicy`].
+    MissingPrefix,
+    /// `compacted_index` is above the recovered durable index although the recovered chain is
+    /// intact and holds records: the checkpoint claims history the WAL never made durable (or a
+    /// torn tail cut below it). Refused before any byte is written.
+    IndexRegression,
+    /// Replay asked for an index below the oldest retained record or above the durable index.
+    IndexUnavailable,
+    /// `u64` record index / frame sequence / epoch exhausted.
+    IndexExhausted,
+    /// The WAL directory lives on a volatile filesystem (`tmpfs` / `ramfs`).
+    VolatileFs,
+    /// The start-up probe found no durable sync mode.
+    NoDurableMode,
+    /// The block device failed a read, write or durability barrier. Sticky for the writer.
+    Io,
+    /// A commit failed after some of its frames were already durable (never `RingFull`
+    /// routing: those indexes are taken). Sticky for the writer.
+    PartialWrite,
+    /// The writer failed earlier with [`WalErrorKind::Io`] / [`WalErrorKind::PartialWrite`];
+    /// reopen to recover.
+    Poisoned,
+}
+
+impl WalErrorKind {
+    /// Stable short name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidConfig => "invalid-config",
+            Self::RecordTooLarge => "record-too-large",
+            Self::RingFull => "ring-full",
+            Self::Locked => "locked",
+            Self::Layout => "layout",
+            Self::Corrupt => "corrupt",
+            Self::MissingPrefix => "missing-prefix",
+            Self::IndexRegression => "index-regression",
+            Self::IndexUnavailable => "index-unavailable",
+            Self::IndexExhausted => "index-exhausted",
+            Self::VolatileFs => "volatile-fs",
+            Self::NoDurableMode => "no-durable-mode",
+            Self::Io => "io",
+            Self::PartialWrite => "partial-write",
+            Self::Poisoned => "poisoned",
+        }
+    }
+
+    /// `true` when the writer must be reopened after this error.
+    #[must_use]
+    pub const fn is_sticky(self) -> bool {
+        matches!(self, Self::Io | Self::PartialWrite | Self::Poisoned)
+    }
+}
+
+#[derive(Debug)]
+struct ErrorInner {
+    kind: WalErrorKind,
+    detail: &'static str,
+    source: Option<io::Error>,
+}
+
+/// WAL error: one boxed pointer (8 bytes).
+#[derive(Debug)]
+pub struct WalError(Box<ErrorInner>);
+
+const _: () = assert!(core::mem::size_of::<WalError>() <= 24);
+const _: () = assert!(core::mem::size_of::<WalError>() == core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<WalErrorKind>() == 1);
+const _: () = assert!(core::mem::size_of::<core::result::Result<u64, WalError>>() <= 16);
+
+/// Builds a [`WalError`] off the hot path.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn err(kind: WalErrorKind, detail: &'static str) -> WalError {
+    WalError(Box::new(ErrorInner {
+        kind,
+        detail,
+        source: None,
+    }))
+}
+
+/// Builds a [`WalError`] carrying an OS error.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn io_err(kind: WalErrorKind, detail: &'static str, source: io::Error) -> WalError {
+    WalError(Box::new(ErrorInner {
+        kind,
+        detail,
+        source: Some(source),
+    }))
+}
+
+impl WalError {
+    /// The category.
+    #[must_use]
+    pub fn kind(&self) -> WalErrorKind {
+        self.0.kind
+    }
+
+    /// Static human-readable detail.
+    #[must_use]
+    pub fn detail(&self) -> &'static str {
+        self.0.detail
+    }
+
+    /// Raw OS errno, when the error came from a syscall.
+    #[must_use]
+    pub fn raw_os_error(&self) -> Option<i32> {
+        self.0.source.as_ref().and_then(io::Error::raw_os_error)
+    }
+
+    /// Maps the error onto the `rk-store-api` contract used by `rk-raft-store-*`:
+    /// failures that provably wrote nothing are `Transient` (`503`, safe to retry);
+    /// a device failure after submission is `UncertainWrite` (`504`, never an ack).
+    #[must_use]
+    pub fn to_store_error(&self) -> StoreError {
+        match self.kind() {
+            WalErrorKind::Io | WalErrorKind::PartialWrite | WalErrorKind::Poisoned => {
+                StoreError::UncertainWrite
+            }
+            _ => StoreError::Transient(self.kind().as_str()),
+        }
+    }
+}
+
+impl From<io::Error> for WalError {
+    #[cold]
+    #[inline(never)]
+    fn from(e: io::Error) -> Self {
+        io_err(WalErrorKind::Io, "I/O error", e)
+    }
+}
+
+impl From<rustix::io::Errno> for WalError {
+    #[cold]
+    #[inline(never)]
+    fn from(e: rustix::io::Errno) -> Self {
+        io_err(WalErrorKind::Io, "I/O error", io::Error::from(e))
+    }
+}
+
+impl From<WalError> for StoreError {
+    fn from(e: WalError) -> Self {
+        e.to_store_error()
+    }
+}
+
+impl fmt::Display for WalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rk-wal {}: {}", self.0.kind.as_str(), self.0.detail)?;
+        if let Some(src) = &self.0.source {
+            write!(f, " ({src})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for WalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0
+            .source
+            .as_ref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// `Result` alias.
+pub type Result<T> = core::result::Result<T, WalError>;

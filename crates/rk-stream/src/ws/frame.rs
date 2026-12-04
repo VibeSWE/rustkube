@@ -81,6 +81,8 @@ impl Message {
             return Err(Error::Protocol("invalid close status code"));
         }
         let reason = reason.into();
+        // Error::Protocol carries a static wire-safe reason (keeps Error Clone+Eq).
+        #[allow(clippy::map_err_ignore)]
         core::str::from_utf8(&reason).map_err(|_| Error::Protocol("invalid UTF-8 close reason"))?;
         Ok(Self::Close(Some((code, reason))))
     }
@@ -137,7 +139,12 @@ impl WsCodec {
                     max: self.max_message,
                 });
             }
-            let len = header.len as usize;
+            let Ok(len) = usize::try_from(header.len) else {
+                return Err(Error::FrameTooLarge {
+                    len: usize::MAX,
+                    max: self.max_message,
+                });
+            };
             if src.len() < header.header_len + len {
                 src.reserve(header.header_len + len - src.len());
                 return Ok(None);
@@ -218,10 +225,10 @@ impl WsCodec {
         dst.put_u8(0x80 | opcode);
         let mask_bit = if self.role == Role::Client { 0x80 } else { 0 };
         if len < 126 {
-            dst.put_u8(mask_bit | len as u8);
-        } else if len <= 0xFFFF {
+            dst.put_u8(mask_bit | u8::try_from(len).unwrap_or(0));
+        } else if let Ok(mid) = u16::try_from(len) {
             dst.put_u8(mask_bit | 126);
-            dst.put_u16(len as u16);
+            dst.put_u16(mid);
         } else {
             dst.put_u8(mask_bit | 127);
             dst.put_u64(len as u64);
@@ -333,6 +340,8 @@ fn parse_header(src: &[u8]) -> Result<Option<FrameHeader>> {
 fn finish(op: u8, payload: BytesMut) -> Result<Message> {
     let payload = payload.freeze();
     if op == opcode::TEXT {
+        // Error::Protocol carries a static wire-safe reason (keeps Error Clone+Eq).
+        #[allow(clippy::map_err_ignore)]
         core::str::from_utf8(&payload)
             .map_err(|_| Error::Protocol("invalid UTF-8 in text message"))?;
         Ok(Message::Text(payload))
@@ -350,6 +359,8 @@ fn decode_close(mut payload: Bytes) -> Result<Message> {
             if !is_valid_close_code(code) {
                 return Err(Error::Protocol("invalid close status code"));
             }
+            // Error::Protocol carries a static wire-safe reason (keeps Error Clone+Eq).
+            #[allow(clippy::map_err_ignore)]
             core::str::from_utf8(&payload)
                 .map_err(|_| Error::Protocol("invalid UTF-8 close reason"))?;
             Ok(Message::Close(Some((code, payload))))

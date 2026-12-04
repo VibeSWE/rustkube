@@ -202,7 +202,7 @@ fn run_condition(a: &Args, stress: &str) -> io::Result<()> {
         );
         drop(wal);
         if a.cleanup {
-            let _ = std::fs::remove_dir_all(&cfg.dir);
+            drop(std::fs::remove_dir_all(&cfg.dir));
         }
     }
     if let Some(st) = st {

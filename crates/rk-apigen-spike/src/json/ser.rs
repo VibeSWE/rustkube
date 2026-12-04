@@ -171,7 +171,7 @@ fn value(v: FieldRef<'_>, out: &mut Vec<u8>, stack: &mut Vec<u8>) -> Result<(), 
         FieldRef::Bool(b) | FieldRef::OptBool(Some(b)) => {
             out.extend_from_slice(if b { b"true" } else { b"false" });
         }
-        FieldRef::I32(x) | FieldRef::OptI32(Some(x)) => int(x as i64, out),
+        FieldRef::I32(x) | FieldRef::OptI32(Some(x)) => int(i64::from(x), out),
         FieldRef::I64(x) | FieldRef::OptI64(Some(x)) => int(x, out),
         FieldRef::Time(t) | FieldRef::OptTime(Some(t)) => time(t, out),
         FieldRef::Qty(q) | FieldRef::OptQty(Some(q)) => quantity(q, out),
@@ -191,7 +191,7 @@ fn value(v: FieldRef<'_>, out: &mut Vec<u8>, stack: &mut Vec<u8>) -> Result<(), 
             }
             out.push(b']');
         }
-        FieldRef::I32List(Some(v)) => int_list(v.iter().map(|&x| x as i64), out),
+        FieldRef::I32List(Some(v)) => int_list(v.iter().map(|&x| i64::from(x)), out),
         FieldRef::I64List(Some(v)) => int_list(v.iter().copied(), out),
         FieldRef::MsgList(Some(seq)) => {
             out.push(b'[');
@@ -280,7 +280,7 @@ fn quantity(q: &Quantity, out: &mut Vec<u8>) {
 
 fn int_or_string(x: &IntOrString, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     match x.type_ {
-        0 => int(x.int_val as i64, out),
+        0 => int(i64::from(x.int_val), out),
         1 => write_str(&x.str_val, out),
         _ => return Err(EncodeError::ImpossibleIntOrString),
     }

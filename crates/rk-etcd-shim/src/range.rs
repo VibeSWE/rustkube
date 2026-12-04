@@ -153,8 +153,12 @@ pub fn sort_kvs(
     sort_order: i32,
     sort_target: i32,
 ) -> Result<(), Box<Status>> {
-    let order = SortOrder::try_from(sort_order).map_err(|_| error::invalid_sort_option())?;
-    let target = SortTarget::try_from(sort_target).map_err(|_| error::invalid_sort_option())?;
+    let Ok(order) = SortOrder::try_from(sort_order) else {
+        return Err(error::invalid_sort_option());
+    };
+    let Ok(target) = SortTarget::try_from(sort_target) else {
+        return Err(error::invalid_sort_option());
+    };
     let effective_order = if order == SortOrder::None {
         if target == SortTarget::Key {
             return Ok(());

@@ -270,7 +270,7 @@ async fn exec_read_loop<R: AsyncRead + Unpin>(
             Message::Binary(payload) => match codec.decode(payload) {
                 // The local consumer may have gone away; keep draining until Close.
                 Ok(Some(event)) => {
-                    let _ = tx.send(event).await;
+                    drop(tx.send(event).await);
                 }
                 Ok(None) => {}
                 Err(err) => return close_with_protocol_error(&ctrl, err).await,
@@ -280,12 +280,14 @@ async fn exec_read_loop<R: AsyncRead + Unpin>(
                 return close_with_protocol_error(&ctrl, err).await;
             }
             Message::Ping(data) => {
-                let _ = ctrl.send(Message::Pong(data)).await;
+                // Writer task may already have exited.
+                drop(ctrl.send(Message::Pong(data)).await);
             }
             Message::Pong(_) => {}
             Message::Close(reason) => {
                 let echo = reason.map(|(code, _)| (code, Bytes::new()));
-                let _ = ctrl.send(Message::Close(echo)).await;
+                // Writer task may already have exited.
+                drop(ctrl.send(Message::Close(echo)).await);
                 return Ok(());
             }
         }
@@ -294,9 +296,11 @@ async fn exec_read_loop<R: AsyncRead + Unpin>(
 
 /// Ask the writer to send `Close(1002)` and fail with `err`.
 async fn close_with_protocol_error(ctrl: &mpsc::Sender<Message>, err: Error) -> Result<()> {
-    let _ = ctrl
-        .send(Message::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new()))))
-        .await;
+    // Best-effort protocol-error Close notification before returning `err`.
+    drop(
+        ctrl.send(Message::Close(Some((CLOSE_PROTOCOL_ERROR, Bytes::new()))))
+            .await,
+    );
     Err(err)
 }
 
@@ -355,7 +359,8 @@ async fn exec_write_loop<W: AsyncWrite + Unpin>(
                 }
                 wr.write_all(&buf).await?;
                 wr.flush().await?;
-                let _ = wr.shutdown().await;
+                // Best-effort transport shutdown after flushing Close frame.
+                drop(wr.shutdown().await);
                 return Ok(());
             }
             Next::Ctrl(msg) => ws.encode(&msg, &mut buf),
@@ -369,7 +374,8 @@ async fn exec_write_loop<W: AsyncWrite + Unpin>(
             }
             Next::PeerDone => {
                 wr.write_all(&buf).await?;
-                let _ = wr.shutdown().await;
+                // Best-effort transport shutdown after peer closed.
+                drop(wr.shutdown().await);
                 return Ok(());
             }
         }
@@ -439,10 +445,13 @@ impl PortForwardCodec {
     pub fn encode_initial(&mut self, ws: &mut WsCodec, dst: &mut BytesMut) {
         for (channel, prefixed) in self.prefixed.iter_mut().enumerate() {
             if !*prefixed {
+                let Ok(ch_u8) = u8::try_from(channel) else {
+                    break;
+                };
                 if let Some(&port_num) = self.ports.get(channel / 2) {
                     *prefixed = true;
                     let port = port_num.to_le_bytes();
-                    ws.encode_frame(opcode::BINARY, &[&[channel as u8], &port], dst);
+                    ws.encode_frame(opcode::BINARY, &[&[ch_u8], &port], dst);
                 }
             }
         }
@@ -470,7 +479,9 @@ impl PortForwardCodec {
     ) -> Result<()> {
         let channel = index.saturating_mul(2).saturating_add(1);
         if self.role == Role::Client {
-            return Err(Error::InvalidChannel(channel.min(255) as u8));
+            return Err(Error::InvalidChannel(
+                u8::try_from(channel).unwrap_or(u8::MAX),
+            ));
         }
         self.encode(channel, data, ws, dst)
     }
@@ -483,12 +494,17 @@ impl PortForwardCodec {
         dst: &mut BytesMut,
     ) -> Result<()> {
         let Some(prefixed) = self.prefixed.get_mut(channel) else {
-            return Err(Error::InvalidChannel(channel.min(255) as u8));
+            return Err(Error::InvalidChannel(
+                u8::try_from(channel).unwrap_or(u8::MAX),
+            ));
         };
-        let id = [channel as u8];
+        let Ok(ch_u8) = u8::try_from(channel) else {
+            return Err(Error::InvalidChannel(u8::MAX));
+        };
+        let id = [ch_u8];
         if self.role == Role::Server && !*prefixed {
             let Some(&port_num) = self.ports.get(channel / 2) else {
-                return Err(Error::InvalidChannel(channel.min(255) as u8));
+                return Err(Error::InvalidChannel(ch_u8));
             };
             *prefixed = true;
             let port = port_num.to_le_bytes();

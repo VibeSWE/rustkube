@@ -127,6 +127,7 @@ fn preserved_unknown_fields_match_upstream_unstructured() {
         let want_findings =
             std::fs::read_to_string(format!("{base}.strict.txt")).unwrap_or_default();
         let got_findings = findings.iter().fold(String::new(), |mut s, f| {
+            #[allow(clippy::let_underscore_must_use)]
             let _ = writeln!(s, "{f}");
             s
         });

@@ -521,8 +521,9 @@ impl<'a> Decoder<'a> {
     }
 
     fn int64(&mut self) -> Result<i64, JsonError> {
-        let (end, int) = skip_number(self.buf, self.pos)
-            .map_err(|_| self.err("cannot unmarshal into integer"))?;
+        let Ok((end, int)) = skip_number(self.buf, self.pos) else {
+            return Err(self.err("cannot unmarshal into integer"));
+        };
         if !int {
             return Err(self.err("cannot unmarshal non-integer number into integer"));
         }
@@ -535,7 +536,7 @@ impl<'a> Decoder<'a> {
         for &c in digits {
             v = v
                 .checked_mul(10)
-                .and_then(|v| v.checked_add((c - b'0') as u64))
+                .and_then(|v| v.checked_add(u64::from(c - b'0')))
                 .ok_or_else(|| self.err("integer overflow"))?;
         }
         let r = if neg {
@@ -544,7 +545,10 @@ impl<'a> Decoder<'a> {
             }
             (v as i64).wrapping_neg()
         } else {
-            i64::try_from(v).map_err(|_| self.err("integer overflow"))?
+            let Ok(signed) = i64::try_from(v) else {
+                return Err(self.err("integer overflow"));
+            };
+            signed
         };
         self.pos = end;
         Ok(r)
@@ -553,10 +557,13 @@ impl<'a> Decoder<'a> {
     fn int32(&mut self) -> Result<i32, JsonError> {
         let at = self.pos;
         let v = self.int64()?;
-        i32::try_from(v).map_err(|_| JsonError {
-            offset: at,
-            what: "int32 overflow",
-        })
+        let Ok(v32) = i32::try_from(v) else {
+            return Err(JsonError {
+                offset: at,
+                what: "int32 overflow",
+            });
+        };
+        Ok(v32)
     }
 
     fn string_value(&mut self, out: &mut String) -> Result<(), JsonError> {
@@ -612,7 +619,9 @@ impl<'a> Decoder<'a> {
                 QuantityError::Suffix => "unable to parse quantity's suffix",
             },
         };
-        let s = std::str::from_utf8(raw).map_err(|_| err(QuantityError::FormatWrong))?;
+        let Ok(s) = std::str::from_utf8(raw) else {
+            return Err(err(QuantityError::FormatWrong));
+        };
         Quantity::parse(s.trim()).map_err(err)
     }
 

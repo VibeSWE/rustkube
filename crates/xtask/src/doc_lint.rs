@@ -135,6 +135,8 @@ impl DocLintReport {
 
     /// Formats a concise human-readable summary for stdout/stderr.
     #[must_use]
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
         let scope = self.base_ref.as_deref().map_or_else(

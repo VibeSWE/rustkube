@@ -254,7 +254,7 @@ impl AtomicWriter {
             Ok(target) => {
                 let target = target
                     .to_str()
-                    .map_err(|_| Error::InvalidState("..data target is not UTF-8".into()))?;
+                    .map_err(|e| Error::InvalidState(format!("..data target is not UTF-8: {e}")))?;
                 if !is_generation_name(target) {
                     return Err(Error::InvalidState(format!("..data points to {target:?}")));
                 }
@@ -515,9 +515,12 @@ impl AtomicWriter {
         match fs::readlinkat(&self.dir, top, Vec::new()) {
             Ok(have) if have.as_bytes() == want.as_bytes() => Ok(()),
             Ok(_) => {
-                // Repoint atomically.
+                // Repoint atomically; remove any stale temp symlink first.
                 let tmp = format!("{NEW_DATA_DIR_NAME}.{top}");
-                let _ = fs::unlinkat(&self.dir, tmp.as_str(), AtFlags::empty());
+                match fs::unlinkat(&self.dir, tmp.as_str(), AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => {}
+                    Err(errno) => return Err(Error::sys("unlinkat(visible_link_tmp)")(errno)),
+                }
                 fs::symlinkat(want.as_str(), &self.dir, tmp.as_str())
                     .map_err(Error::sys("symlinkat"))?;
                 fs::renameat(&self.dir, tmp.as_str(), &self.dir, top)

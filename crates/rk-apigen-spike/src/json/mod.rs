@@ -146,6 +146,8 @@ impl StrictPath {
     /// `appendStrictFieldStackIndex`.
     pub(crate) fn push_index(&mut self, i: usize) {
         use std::fmt::Write as _;
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = write!(self.text, "[{i}]");
         self.segments += 1;
     }

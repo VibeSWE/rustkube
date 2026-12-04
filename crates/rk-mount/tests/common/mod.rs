@@ -43,7 +43,8 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        // Best-effort temp directory cleanup in test harness Drop.
+        drop(std::fs::remove_dir_all(&self.path));
     }
 }
 

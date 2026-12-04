@@ -3,16 +3,13 @@
 #
 # Runs:
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
-#   2. Strict no-markdown guardrail (`cargo --locked xtask doc-lint`)
-#   3. 4-tier DAG, hot-vs-cold bounds & ADR-020 dependency guardrails (`cargo --locked xtask dep-lint`)
-#   4. Hot-path performance guardrails (`cargo --locked xtask perf-lint`)
-#   5. Generated API code staleness gate (`cargo --locked xtask apigen --check`, < 2s)
-#   6. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
-#   7. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   8. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike --all-targets -- -D warnings`)
-#   9. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike`)
-#  10. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
-#  11. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+#   2. Single-process xtask Tier-1 guardrails (`cargo --locked xtask ci-fast`:
+#      doc-lint, dep-lint, perf-lint, apigen --check, ledger-check)
+#   3. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
+#   4. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --all-targets -- -D warnings`)
+#   5. Workspace unit, property, guardrail, and doc tests (auto-detects `cargo-nextest` + `cargo test --doc`, falls back to `cargo test`)
+#   6. Python & shell harness checks (baseline-harness unittest, record-golden/verify-crate syntax)
+#   7. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -25,6 +22,41 @@ if ! [[ "$max_secs" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 gate_start=$(date +%s)
+
+configure_fast_linker() {
+    # Use clang + mold (or lld) for fast dev/test linking on Linux x86_64,
+    # including under root / non-default $HOME where ~/.cargo/config.toml is absent.
+    if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+        return 0
+    fi
+    if [[ -n "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}" ]]; then
+        return 0
+    fi
+    if [[ "${RUSTFLAGS:-}" == *"-fuse-ld="* || "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}" == *"-fuse-ld="* ]]; then
+        return 0
+    fi
+    local cargo_cfg="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
+    if [[ -z "${RUSTFLAGS:-}" && -r "$cargo_cfg" ]] \
+        && grep -Eq '^[^#]*linker[[:space:]]*=' "$cargo_cfg" 2>/dev/null \
+        && grep -Eq '^[^#]*-fuse-ld=' "$cargo_cfg" 2>/dev/null; then
+        return 0
+    fi
+    if ! command -v clang >/dev/null 2>&1; then
+        return 0
+    fi
+    local ld_name=""
+    if command -v mold >/dev/null 2>&1; then
+        ld_name="mold"
+    elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+        ld_name="lld"
+    else
+        return 0
+    fi
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
+    export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=${ld_name}"
+}
+
+configure_fast_linker
 
 run_step() {
     local label=$1
@@ -42,20 +74,11 @@ if [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
     run_step "rustfmt check" cargo fmt --all -- --check
 fi
 
-doc_lint_args=(--locked xtask doc-lint)
+ci_fast_args=(--locked xtask ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
-    doc_lint_args+=(--base-ref "$CI_BASE_REF")
+    ci_fast_args+=(--base-ref "$CI_BASE_REF")
 fi
-run_step "doc-lint (strict no-markdown guardrail)" cargo "${doc_lint_args[@]}"
-run_step "dep-lint (4-tier DAG + hot-cold bounds + ADR-020)" cargo --locked xtask dep-lint
-run_step "perf-lint (hot-path performance guardrails)" cargo --locked xtask perf-lint
-run_step "apigen --check (generated API code is fresh)" cargo --locked xtask apigen --check
-
-ledger_args=(--locked xtask ledger-check --ledger conformance/ledger.toml)
-if [[ -n "${CI_BASE_REF:-}" ]]; then
-    ledger_args+=(--base-ref "$CI_BASE_REF")
-fi
-run_step "conformance ratchet ledger-check" cargo "${ledger_args[@]}"
+run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check)" cargo "${ci_fast_args[@]}"
 
 if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     ratchet_args=(--locked xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
@@ -65,14 +88,25 @@ if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
 fi
 
-run_step "clippy (--locked --exclude rk-etcd-shim --exclude rk-raft-spike --all-targets -D warnings)" cargo clippy --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike --all-targets -- -D warnings
-run_step "workspace tests (--locked --exclude rk-etcd-shim --exclude rk-raft-spike)" cargo test --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike
+workspace_excludes=(--exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike)
+run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
+# Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
+# before running integration tests so warm snapshots never leak pre-rename binaries.
+rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
+run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
+if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
+    run_step "workspace tests (nextest)" cargo nextest run --locked --workspace "${workspace_excludes[@]}"
+    run_step "workspace doctests" cargo test --doc --locked --workspace "${workspace_excludes[@]}"
+else
+    run_step "workspace tests (cargo test)" cargo test --locked --workspace "${workspace_excludes[@]}"
+fi
 
 py_cache_dir=$(mktemp -d)
 trap 'rm -rf "$py_cache_dir"' EXIT
 run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
 run_step "record-golden.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile scripts/record-golden.py
 run_step "record-golden.sh syntax check" bash -n scripts/record-golden.sh
+run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
 # binaries are built or CI_CHECK_BINARY_SIZE=1 is passed.

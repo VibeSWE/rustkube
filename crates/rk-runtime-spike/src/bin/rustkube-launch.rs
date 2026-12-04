@@ -13,7 +13,7 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "rustkube-launch: {e}");
+            drop(writeln!(std::io::stderr(), "rustkube-launch: {e}"));
             ExitCode::FAILURE
         }
     }

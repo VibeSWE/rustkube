@@ -1,0 +1,548 @@
+//! `k8s.io/apimachinery/pkg/api/validation` (`ValidateObjectMeta*`,
+//! annotations, owner references, finalizers, immutable fields) and
+//! `pkg/apis/meta/v1/validation` (labels, label selectors).
+
+use std::collections::BTreeMap;
+
+use super::field::{BadValue, ErrorList, FieldError, FieldPath, json_quote};
+use super::names::{
+    TOTAL_ANNOTATION_SIZE_LIMIT, ValidateNameFn, is_dns1123_label, is_dns1123_subdomain,
+    is_qualified_name, is_valid_label_value,
+};
+use crate::generated::meta_v1::{
+    LabelSelector, LabelSelectorRequirement, ObjectMeta, OwnerReference,
+};
+
+/// `apimachineryvalidation.FieldImmutableErrorMsg`.
+pub const FIELD_IMMUTABLE_ERROR_MSG: &str = "field is immutable";
+/// `isNegativeErrorMsg`.
+pub const IS_NEGATIVE_ERROR_MSG: &str = "must be greater than or equal to 0";
+/// `isNotPositiveErrorMsg`.
+pub const IS_NOT_POSITIVE_ERROR_MSG: &str = "must be greater than zero";
+
+/// `metav1.FinalizerOrphanDependents`.
+const FINALIZER_ORPHAN: &str = "orphan";
+/// `metav1.FinalizerDeleteDependents`.
+const FINALIZER_FOREGROUND: &str = "foregroundDeletion";
+
+/// One `field.Invalid(path, value, msg)` per message (the idiom every
+/// upstream `for _, msg := range validation.IsXxx(v)` loop expands to).
+pub fn invalid_each(path: &FieldPath, value: impl Into<BadValue>, msgs: Vec<String>) -> ErrorList {
+    let value = value.into();
+    msgs.into_iter()
+        .map(|m| FieldError::invalid(path, value.clone(), m))
+        .collect()
+}
+
+/// `ValidateDNS1123Label(value, path)`.
+#[must_use]
+pub fn validate_dns1123_label(value: &str, path: &FieldPath) -> ErrorList {
+    invalid_each(path, value, is_dns1123_label(value))
+}
+
+/// `ValidateDNS1123Subdomain(value, path)`.
+#[must_use]
+pub fn validate_dns1123_subdomain(value: &str, path: &FieldPath) -> ErrorList {
+    invalid_each(path, value, is_dns1123_subdomain(value))
+}
+
+/// `ValidateQualifiedName(value, path)`.
+#[must_use]
+pub fn validate_qualified_name(value: &str, path: &FieldPath) -> ErrorList {
+    invalid_each(path, value, is_qualified_name(value))
+}
+
+/// `ValidateNonnegativeField`.
+#[must_use]
+pub fn validate_nonnegative_field(value: i64, path: &FieldPath) -> ErrorList {
+    if value < 0 {
+        FieldError::invalid(path, value, IS_NEGATIVE_ERROR_MSG).into()
+    } else {
+        ErrorList::new()
+    }
+}
+
+/// `ValidatePositiveField`.
+#[must_use]
+pub fn validate_positive_field(value: i64, path: &FieldPath) -> ErrorList {
+    if value <= 0 {
+        FieldError::invalid(path, value, IS_NOT_POSITIVE_ERROR_MSG).into()
+    } else {
+        ErrorList::new()
+    }
+}
+
+/// `ValidateImmutableField(new, old, path)`: `Invalid(path, new, "field is
+/// immutable")` (typed [`super::FieldErrorType::Immutable`]) when the values
+/// differ; `value` renders the new value lazily.
+pub fn validate_immutable_field<T: PartialEq + ?Sized>(
+    new: &T,
+    old: &T,
+    path: &FieldPath,
+    value: impl FnOnce() -> BadValue,
+) -> ErrorList {
+    if new == old {
+        ErrorList::new()
+    } else {
+        FieldError::immutable(path, value()).into()
+    }
+}
+
+/// `ValidateLabelName` (`IsQualifiedName`).
+#[must_use]
+pub fn validate_label_name(name: &str, path: &FieldPath) -> ErrorList {
+    validate_qualified_name(name, path)
+}
+
+/// `metav1validation.ValidateLabels`: every key is a qualified name and
+/// every value a valid label value (errors are reported on `path` itself).
+#[must_use]
+pub fn validate_labels(labels: Option<&BTreeMap<String, String>>, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    for (k, v) in labels.into_iter().flatten() {
+        errs.append(validate_label_name(k, path));
+        errs.append(invalid_each(path, v, is_valid_label_value(v)));
+    }
+    errs
+}
+
+/// `ValidateAnnotations`: keys are case-insensitive qualified names and the
+/// total size of keys and values is at most 256 KiB.
+#[must_use]
+pub fn validate_annotations(
+    annotations: Option<&BTreeMap<String, String>>,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let mut total = 0_usize;
+    for (k, v) in annotations.into_iter().flatten() {
+        errs.append(invalid_each(path, k, is_qualified_name(&k.to_lowercase())));
+        total = total.saturating_add(k.len()).saturating_add(v.len());
+    }
+    if total > TOTAL_ANNOTATION_SIZE_LIMIT {
+        errs.push(FieldError::too_long(path, 256 * 1024));
+    }
+    errs
+}
+
+/// `json.Marshal(metav1.OwnerReference)` (field order and `omitempty` of
+/// the external type).
+fn owner_reference_json(r: &OwnerReference) -> String {
+    let mut s = format!(
+        "{{\"apiVersion\":{},\"kind\":{},\"name\":{},\"uid\":{}",
+        json_quote(&r.api_version),
+        json_quote(&r.kind),
+        json_quote(&r.name),
+        json_quote(&r.uid)
+    );
+    let bool_str = |b: bool| if b { "true" } else { "false" };
+    if let Some(c) = r.controller {
+        s.push_str(",\"controller\":");
+        s.push_str(bool_str(c));
+    }
+    if let Some(b) = r.block_owner_deletion {
+        s.push_str(",\"blockOwnerDeletion\":");
+        s.push_str(bool_str(b));
+    }
+    s.push('}');
+    s
+}
+
+fn validate_owner_reference(r: &OwnerReference, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    // `schema.ParseGroupVersion`: more than one `/` is a parse error.
+    let parsed = match r.api_version.split_once('/') {
+        None => Some(("", r.api_version.as_str())),
+        Some((_, rest)) if rest.contains('/') => None,
+        Some((g, v)) => Some((g, v)),
+    };
+    if r.api_version.is_empty() {
+        errs.push(FieldError::required(
+            &path.child("apiVersion"),
+            "must not be empty",
+        ));
+    } else if parsed.is_none_or(|(_, v)| v.is_empty()) {
+        errs.push(FieldError::invalid(
+            &path.child("apiVersion"),
+            &r.api_version,
+            "must be <group>/<version> or <version>",
+        ));
+    }
+    for (name, value) in [("kind", &r.kind), ("name", &r.name), ("uid", &r.uid)] {
+        if value.is_empty() {
+            errs.push(FieldError::required(&path.child(name), "must not be empty"));
+        }
+    }
+    // `BannedOwners`: core/v1 Event.
+    if parsed == Some(("", "v1")) && r.kind == "Event" {
+        errs.push(FieldError::invalid(
+            path,
+            BadValue::GoSyntax(owner_reference_json(r)),
+            "/v1, Kind=Event is disallowed from being an owner",
+        ));
+    }
+    errs
+}
+
+/// `ValidateOwnerReferences`: each reference is validated at its indexed
+/// path (`metadata.ownerReferences[i].kind`), and at most one may be the
+/// controller.
+#[must_use]
+pub fn validate_owner_references(refs: &[OwnerReference], path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let mut controller: Option<String> = None;
+    for (i, r) in refs.iter().enumerate() {
+        errs.append(validate_owner_reference(r, &path.index(i)));
+        if r.controller == Some(true) {
+            let cur = format!("{}/{}", r.kind, r.name);
+            match &controller {
+                Some(prev) => {
+                    let all: Vec<String> = refs.iter().map(owner_reference_json).collect();
+                    errs.push(FieldError::invalid(
+                        path,
+                        BadValue::GoSyntax(format!("[{}]", all.join(","))),
+                        format!(
+                            "Only one reference can have Controller set to true. Found \"true\" in references for {prev} and {cur}"
+                        ),
+                    ));
+                }
+                None => controller = Some(cur),
+            }
+        }
+    }
+    errs
+}
+
+/// `ValidateFinalizers`: qualified names, and not both `orphan` and
+/// `foregroundDeletion`.
+#[must_use]
+pub fn validate_finalizers(finalizers: &[String], path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    for f in finalizers {
+        errs.append(validate_qualified_name(f, path));
+    }
+    let has = |n: &str| finalizers.iter().any(|f| f == n);
+    if has(FINALIZER_ORPHAN) && has(FINALIZER_FOREGROUND) {
+        errs.push(FieldError::invalid(
+            path,
+            BadValue::string_list(Some(finalizers)),
+            format!("finalizer {FINALIZER_ORPHAN} and {FINALIZER_FOREGROUND} cannot be both set"),
+        ));
+    }
+    errs
+}
+
+/// `ValidateObjectMeta(meta, requiresNamespace, nameFn, path)`.
+///
+/// Managed-fields validation is not ported (server-side apply owns it).
+#[must_use]
+pub fn validate_object_meta(
+    meta: &ObjectMeta,
+    requires_namespace: bool,
+    name_fn: ValidateNameFn,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if !meta.generate_name.is_empty() {
+        errs.append(invalid_each(
+            &path.child("generateName"),
+            &meta.generate_name,
+            name_fn(&meta.generate_name, true),
+        ));
+    }
+    if meta.name.is_empty() {
+        errs.push(FieldError::required(
+            &path.child("name"),
+            "name or generateName is required",
+        ));
+    } else {
+        errs.append(invalid_each(
+            &path.child("name"),
+            &meta.name,
+            name_fn(&meta.name, false),
+        ));
+    }
+    if requires_namespace {
+        if meta.namespace.is_empty() {
+            errs.push(FieldError::required(&path.child("namespace"), ""));
+        } else {
+            errs.append(invalid_each(
+                &path.child("namespace"),
+                &meta.namespace,
+                is_dns1123_label(&meta.namespace),
+            ));
+        }
+    } else if !meta.namespace.is_empty() {
+        errs.push(FieldError::forbidden(
+            &path.child("namespace"),
+            "not allowed on this type",
+        ));
+    }
+    errs.append(validate_nonnegative_field(
+        meta.generation,
+        &path.child("generation"),
+    ));
+    errs.append(validate_labels(meta.labels.as_ref(), &path.child("labels")));
+    errs.append(validate_annotations(
+        meta.annotations.as_ref(),
+        &path.child("annotations"),
+    ));
+    errs.append(validate_owner_references(
+        &meta.owner_references,
+        &path.child("ownerReferences"),
+    ));
+    errs.append(validate_finalizers(
+        &meta.finalizers,
+        &path.child("finalizers"),
+    ));
+    errs
+}
+
+/// `ValidateObjectMetaUpdate(new, old, path)`.
+#[must_use]
+pub fn validate_object_meta_update(
+    new: &ObjectMeta,
+    old: &ObjectMeta,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if old.deletion_timestamp.is_some() {
+        let extra: std::collections::BTreeSet<&String> = new
+            .finalizers
+            .iter()
+            .filter(|f| !old.finalizers.contains(f))
+            .collect();
+        if !extra.is_empty() {
+            let extra: Vec<String> = extra.into_iter().cloned().collect();
+            let list = super::field::go_string_slice(&extra);
+            errs.push(FieldError::forbidden(
+                &path.child("finalizers"),
+                format!(
+                    "no new finalizers can be added if the object is being deleted, found new finalizers {list}"
+                ),
+            ));
+        }
+    }
+    if new.resource_version.is_empty() {
+        errs.push(FieldError::invalid(
+            &path.child("resourceVersion"),
+            &new.resource_version,
+            "must be specified for an update",
+        ));
+    }
+    if new.generation < old.generation {
+        errs.push(FieldError::invalid(
+            &path.child("generation"),
+            new.generation,
+            "must not be decremented",
+        ));
+    }
+    errs.append(validate_immutable_field(
+        &new.name,
+        &old.name,
+        &path.child("name"),
+        || BadValue::from(&new.name),
+    ));
+    errs.append(validate_immutable_field(
+        &new.namespace,
+        &old.namespace,
+        &path.child("namespace"),
+        || BadValue::from(&new.namespace),
+    ));
+    errs.append(validate_immutable_field(
+        &new.uid,
+        &old.uid,
+        &path.child("uid"),
+        || BadValue::from(&new.uid),
+    ));
+    errs.append(validate_immutable_field(
+        &new.creation_timestamp,
+        &old.creation_timestamp,
+        &path.child("creationTimestamp"),
+        || BadValue::GoSyntax(new.creation_timestamp.to_string()),
+    ));
+    errs.append(validate_immutable_field(
+        &new.deletion_timestamp,
+        &old.deletion_timestamp,
+        &path.child("deletionTimestamp"),
+        || {
+            new.deletion_timestamp
+                .as_ref()
+                .map_or(BadValue::Null, |t| BadValue::GoSyntax(t.to_string()))
+        },
+    ));
+    errs.append(validate_immutable_field(
+        &new.deletion_grace_period_seconds,
+        &old.deletion_grace_period_seconds,
+        &path.child("deletionGracePeriodSeconds"),
+        || BadValue::opt_int(new.deletion_grace_period_seconds),
+    ));
+    errs.append(validate_labels(new.labels.as_ref(), &path.child("labels")));
+    errs.append(validate_annotations(
+        new.annotations.as_ref(),
+        &path.child("annotations"),
+    ));
+    errs.append(validate_owner_references(
+        &new.owner_references,
+        &path.child("ownerReferences"),
+    ));
+    errs
+}
+
+fn validate_label_selector_requirement(
+    r: &LabelSelectorRequirement,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    match r.operator.as_str() {
+        "In" | "NotIn" => {
+            if r.values.is_empty() {
+                errs.push(FieldError::required(
+                    &path.child("values"),
+                    "must be specified when `operator` is 'In' or 'NotIn'",
+                ));
+            }
+        }
+        "Exists" | "DoesNotExist" => {
+            if !r.values.is_empty() {
+                errs.push(FieldError::forbidden(
+                    &path.child("values"),
+                    "may not be specified when `operator` is 'Exists' or 'DoesNotExist'",
+                ));
+            }
+        }
+        _ => errs.push(FieldError::invalid(
+            &path.child("operator"),
+            &r.operator,
+            "not a valid selector operator",
+        )),
+    }
+    errs.append(validate_label_name(&r.key, &path.child("key")));
+    let vp = path.child("values");
+    for (i, v) in r.values.iter().enumerate() {
+        errs.append(invalid_each(&vp.index(i), v, is_valid_label_value(v)));
+    }
+    errs
+}
+
+/// `metav1validation.ValidateLabelSelector` with
+/// `AllowInvalidLabelValueInSelector: false` (`None` is valid).
+#[must_use]
+pub fn validate_label_selector(sel: Option<&LabelSelector>, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let Some(sel) = sel else {
+        return errs;
+    };
+    errs.append(validate_labels(
+        sel.match_labels.as_ref(),
+        &path.child("matchLabels"),
+    ));
+    let ep = path.child("matchExpressions");
+    for (i, r) in sel.match_expressions.iter().enumerate() {
+        errs.append(validate_label_selector_requirement(r, &ep.index(i)));
+    }
+    errs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validation::{FieldErrorType, name_is_dns_subdomain};
+
+    fn meta(name: &str, ns: &str) -> ObjectMeta {
+        ObjectMeta {
+            name: name.to_owned(),
+            namespace: ns.to_owned(),
+            ..ObjectMeta::default()
+        }
+    }
+
+    #[test]
+    fn owner_references_use_indexed_paths() {
+        let ok = OwnerReference {
+            api_version: "apps/v1".to_owned(),
+            kind: "ReplicaSet".to_owned(),
+            name: "web".to_owned(),
+            uid: "u1".to_owned(),
+            controller: Some(true),
+            block_owner_deletion: None,
+        };
+        let missing_kind = OwnerReference {
+            kind: String::new(),
+            controller: None,
+            ..ok.clone()
+        };
+        let path = FieldPath::new("metadata").child("ownerReferences");
+        let errs = validate_owner_references(&[ok.clone(), missing_kind], &path);
+        assert!(
+            errs.contains(FieldErrorType::Required, "metadata.ownerReferences[1].kind"),
+            "{errs}"
+        );
+        assert_eq!(errs.len(), 1, "{errs}");
+        let errs = validate_owner_references(&[ok.clone(), ok], &path);
+        let body = errs
+            .as_slice()
+            .first()
+            .map(FieldError::body)
+            .unwrap_or_default();
+        assert!(
+            body.starts_with(r#"Invalid value: [{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"web","uid":"u1","controller":true},"#),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn object_meta() {
+        let p = FieldPath::new("metadata");
+        assert!(
+            validate_object_meta(&meta("a", "default"), true, name_is_dns_subdomain, &p).is_empty()
+        );
+        let e = validate_object_meta(&meta("", ""), true, name_is_dns_subdomain, &p);
+        assert!(e.contains(FieldErrorType::Required, "metadata.name"));
+        assert!(e.contains(FieldErrorType::Required, "metadata.namespace"));
+        let e = validate_object_meta(&meta("a", "x"), false, name_is_dns_subdomain, &p);
+        assert!(e.contains(FieldErrorType::Forbidden, "metadata.namespace"));
+        let mut m = meta("a", "default");
+        m.labels = Some(
+            [("bad key!".to_owned(), "v".to_owned())]
+                .into_iter()
+                .collect(),
+        );
+        let e = validate_object_meta(&m, true, name_is_dns_subdomain, &p);
+        assert!(e.contains(FieldErrorType::Invalid, "metadata.labels"));
+    }
+
+    #[test]
+    fn object_meta_update() {
+        let p = FieldPath::new("metadata");
+        let mut old = meta("a", "default");
+        old.resource_version = "1".to_owned();
+        let mut new = old.clone();
+        assert!(validate_object_meta_update(&new, &old, &p).is_empty());
+        new.name = "b".to_owned();
+        let e = validate_object_meta_update(&new, &old, &p);
+        assert!(e.contains(FieldErrorType::Immutable, "metadata.name"));
+        assert_eq!(
+            e.iter().next().map(FieldError::body).as_deref(),
+            Some(r#"Invalid value: "b": field is immutable"#)
+        );
+    }
+
+    #[test]
+    fn selectors() {
+        let p = FieldPath::new("spec").child("selector");
+        let sel = LabelSelector {
+            match_labels: None,
+            match_expressions: vec![LabelSelectorRequirement {
+                key: "a".to_owned(),
+                operator: "In".to_owned(),
+                values: vec![],
+            }],
+        };
+        let e = validate_label_selector(Some(&sel), &p);
+        assert!(e.contains(
+            FieldErrorType::Required,
+            "spec.selector.matchExpressions[0].values"
+        ));
+    }
+}

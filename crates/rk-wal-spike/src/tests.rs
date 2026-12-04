@@ -40,7 +40,7 @@ impl TempDir {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&p);
+        drop(std::fs::remove_dir_all(&p));
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
     }
@@ -51,7 +51,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -1110,7 +1110,7 @@ fn probe_rejects_volatile_fs_and_zero_iterations_and_leaks_nothing() {
         let err = probe_sync_modes(&d, true, &def).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
         assert_eq!(probe_leftovers(&d), 0);
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
     }
 }
 

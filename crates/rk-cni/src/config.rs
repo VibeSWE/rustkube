@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(all[0].name, "zzz-net");
         assert_eq!(all[1].name, "aaa-net");
 
-        let _ = fs::remove_dir_all(&dir);
+        drop(fs::remove_dir_all(&dir));
     }
 
     #[test]

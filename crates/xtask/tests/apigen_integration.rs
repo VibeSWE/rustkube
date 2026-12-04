@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use xtask::apigen::model::{DefaultOp, ListType, Model, flag, patch};
-use xtask::apigen::{self, DEFAULT_MANIFEST, GeneratedFile, sha256};
+use xtask::apigen::{self, DEFAULT_MANIFEST, GeneratedFile, Manifest, manifest, sha256};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -26,7 +26,7 @@ impl Temp {
             "rustkube-apigen-test-{label}-{}-{seq}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&root);
+        drop(fs::remove_dir_all(&root));
         fs::create_dir_all(&root).expect("create temp dir");
         Self { root }
     }
@@ -34,7 +34,7 @@ impl Temp {
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        drop(fs::remove_dir_all(&self.root));
     }
 }
 
@@ -58,8 +58,47 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A scratch repository holding a copy of `apigen/` (IR, manifest, output).
+/// Every crate `out_dir` of the checked-in manifest (each crate generates
+/// straight into its own `crates/<crate>/src/generated`), sorted.
+///
+/// The manifest goes through the generator's own [`Manifest::load`] (no
+/// symlinks, strict schema, safe repository-relative and pairwise-disjoint
+/// `out_dir`s) **before** any test copies into or deletes from these paths,
+/// so a malformed or hostile manifest can never steer the tests outside the
+/// scratch repository.
+fn out_dirs() -> Vec<String> {
+    let m = Manifest::load(&repo_root(), Path::new(DEFAULT_MANIFEST))
+        .expect("checked-in apigen manifest must load");
+    let mut dirs: Vec<String> = m
+        .crates
+        .iter()
+        .map(|c| {
+            manifest::safe_rel_path(&format!("{}: out_dir", c.name), &c.out_dir)
+                .expect("manifest out_dir must be a safe relative path")
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// Removes every generated output directory under `root`, propagating the
+/// first I/O error (a silently surviving directory would let the
+/// determinism check compare stale output with itself).
+fn remove_outputs(root: &Path) -> std::io::Result<()> {
+    for d in out_dirs() {
+        fs::remove_dir_all(root.join(d))?;
+    }
+    Ok(())
+}
+
+/// A scratch repository holding a copy of `apigen/` (IR, manifest) and, with
+/// `with_out`, every checked-in output directory.
+///
+/// The source manifest is validated by [`Manifest::load`] (via [`out_dirs`])
+/// first, before anything is copied — whether or not `with_out` is set — and
+/// only those validated output paths are copied.
 fn scratch_repo(label: &str, with_out: bool) -> Temp {
+    let dirs = out_dirs();
     let t = Temp::new(label);
     let src = repo_root().join("apigen");
     fs::create_dir_all(t.root.join("apigen")).expect("mkdir");
@@ -70,7 +109,9 @@ fn scratch_repo(label: &str, with_out: bool) -> Temp {
     )
     .expect("copy");
     if with_out {
-        copy_dir(&src.join("out"), &t.root.join("apigen/out"));
+        for d in &dirs {
+            copy_dir(&repo_root().join(d), &t.root.join(d));
+        }
     }
     t
 }
@@ -96,10 +137,10 @@ fn text(o: &Output) -> String {
     )
 }
 
-/// `(path, sha256)` of every file under `apigen/out`, sorted.
+/// `(path, sha256)` of every file under every output directory, sorted.
 fn out_digests(root: &Path) -> Vec<(String, String)> {
     let mut v = Vec::new();
-    let mut stack = vec![root.join("apigen/out")];
+    let mut stack: Vec<PathBuf> = out_dirs().iter().map(|d| root.join(d)).collect();
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d).expect("read_dir") {
             let p = e.expect("entry").path();
@@ -125,7 +166,7 @@ fn regeneration_is_deterministic() {
     let first = xtask(&[], &t.root);
     assert!(first.status.success(), "{}", text(&first));
     let a = out_digests(&t.root);
-    fs::remove_dir_all(t.root.join("apigen/out")).expect("rm out");
+    remove_outputs(&t.root).expect("remove generated outputs");
     let second = xtask(&[], &t.root);
     assert!(second.status.success(), "{}", text(&second));
     let b = out_digests(&t.root);
@@ -139,6 +180,51 @@ fn regeneration_is_deterministic() {
     let (_, x) = load();
     let (_, y) = load();
     assert_eq!(x, y);
+}
+
+/// Every per-group crate compiles its generated tables directly: each
+/// `out_dir` is `crates/<crate>/src/generated`, the crate exposes
+/// `pub mod generated;`, and the legacy `apigen/out` staging tree is gone.
+#[test]
+fn every_crate_generates_into_its_own_src() {
+    let dirs = out_dirs();
+    assert_eq!(dirs.len(), 12, "{dirs:?}");
+    for d in &dirs {
+        let krate = d
+            .strip_prefix("crates/")
+            .and_then(|r| r.strip_suffix("/src/generated"))
+            .unwrap_or_else(|| panic!("out_dir {d} is not crates/<crate>/src/generated"));
+        assert!(krate.starts_with("rk-api-"), "{d}");
+        let lib = fs::read_to_string(repo_root().join(format!("crates/{krate}/src/lib.rs")))
+            .expect("lib.rs");
+        assert!(lib.contains("pub mod generated;"), "{krate}");
+        assert!(repo_root().join(d).join("mod.rs").is_file(), "{d}");
+    }
+    assert!(!repo_root().join("apigen/out").exists());
+}
+
+/// `rk-api-meta` compiles the generated `meta/v1` tables directly: its
+/// `out_dir` is inside the crate and nothing is left under `apigen/out`.
+#[test]
+fn rk_api_meta_generates_into_its_crate() {
+    let dirs = out_dirs();
+    assert!(
+        dirs.contains(&"crates/rk-api-meta/src/generated".to_owned()),
+        "{dirs:?}"
+    );
+    assert!(!repo_root().join("apigen/out/rk-api-meta").exists());
+    let lib =
+        fs::read_to_string(repo_root().join("crates/rk-api-meta/src/lib.rs")).expect("lib.rs");
+    assert!(lib.contains("pub mod generated;"));
+    for f in ["mod.rs", "schema.rs", "meta_v1.rs"] {
+        assert!(
+            repo_root()
+                .join("crates/rk-api-meta/src/generated")
+                .join(f)
+                .is_file(),
+            "{f}"
+        );
+    }
 }
 
 #[test]
@@ -155,35 +241,39 @@ fn check_detects_stale_missing_and_unexpected_files() {
     assert!(ok.status.success(), "{}", text(&ok));
 
     // Stale.
-    let apps = t.root.join("apigen/out/rk-api-apps/apps_v1.rs");
+    let apps = t.root.join("crates/rk-api-apps/src/generated/apps_v1.rs");
     let mut s = fs::read_to_string(&apps).expect("read");
     s.push_str("// hand edit\n");
     fs::write(&apps, s).expect("write");
     let o = xtask(&["--check"], &t.root);
     assert!(!o.status.success());
     assert!(
-        text(&o).contains("stale:      apigen/out/rk-api-apps/apps_v1.rs"),
+        text(&o).contains("stale:      crates/rk-api-apps/src/generated/apps_v1.rs"),
         "{}",
         text(&o)
     );
 
     // Missing.
-    fs::remove_file(t.root.join("apigen/out/rk-api-meta/schema.rs")).expect("rm");
+    fs::remove_file(t.root.join("crates/rk-api-meta/src/generated/schema.rs")).expect("rm");
     let o = xtask(&["--check"], &t.root);
     assert!(!o.status.success());
     assert!(
-        text(&o).contains("missing:    apigen/out/rk-api-meta/schema.rs"),
+        text(&o).contains("missing:    crates/rk-api-meta/src/generated/schema.rs"),
         "{}",
         text(&o)
     );
 
     // Unexpected.
-    fs::write(t.root.join("apigen/out/rk-api-core/extra.rs"), "// extra\n").expect("write");
+    fs::write(
+        t.root.join("crates/rk-api-core/src/generated/extra.rs"),
+        "// extra\n",
+    )
+    .expect("write");
     let o = xtask(&["--check"], &t.root);
     assert!(!o.status.success());
     let out = text(&o);
     assert!(
-        out.contains("unexpected: apigen/out/rk-api-core/extra.rs"),
+        out.contains("unexpected: crates/rk-api-core/src/generated/extra.rs"),
         "{out}"
     );
     assert!(out.contains("3 generated file(s) out of date"), "{out}");
@@ -687,12 +777,12 @@ fn maps_and_slice_map_values_are_nullable() {
             .map(|f| f.contents.clone())
             .expect("file")
     };
-    let core = src("rk-api-core/core_v1.rs");
+    let core = src("rk-api-core/src/generated/core_v1.rs");
     assert!(core.contains("pub data: Option<BTreeMap<String, Option<Vec<u8>>>>,"));
     assert!(core.contains("pub allocatable: Option<BTreeMap<String, wk::Quantity>>,"));
-    let meta = src("rk-api-meta/meta_v1.rs");
+    let meta = src("rk-api-meta/src/generated/meta_v1.rs");
     assert!(meta.contains("pub labels: Option<BTreeMap<String, String>>,"));
-    let authn = src("rk-api-authentication/authentication_v1.rs");
+    let authn = src("rk-api-authentication/src/generated/authentication_v1.rs");
     assert!(authn.contains("pub extra: Option<BTreeMap<String, Option<Vec<String>>>>,"));
 }
 
@@ -791,8 +881,8 @@ fn manifest_rejects_root_dot_and_nested_out_dirs() {
         (".", "repository root"),
         ("./", "repository root"),
         ("..", "`..`"),
-        ("apigen/out", "nested"),
-        ("apigen/out/rk-api-core/.", "nested"),
+        ("crates/rk-api-core", "nested"),
+        ("crates/rk-api-core/src/generated/.", "nested"),
         ("apigen/ir/v1.37.3", "IR directory"),
     ] {
         let t = scratch_repo("manifest", true);
@@ -818,7 +908,7 @@ fn refuses_symlinked_output_dirs_and_files() {
     let t = scratch_repo("symdir", true);
     let victim = Temp::new("victim");
     fs::write(victim.root.join("keep.txt"), "keep").expect("write");
-    let dir = t.root.join("apigen/out/rk-api-rbac");
+    let dir = t.root.join("crates/rk-api-rbac/src/generated");
     fs::remove_dir_all(&dir).expect("rm");
     symlink(&victim.root, &dir).expect("symlink");
     for args in [&["--check"][..], &[][..]] {
@@ -837,7 +927,7 @@ fn refuses_symlinked_output_dirs_and_files() {
     let victim = Temp::new("victimfile");
     let target = victim.root.join("victim.rs");
     fs::write(&target, "victim").expect("write");
-    let file = t.root.join("apigen/out/rk-api-rbac/rbac_v1.rs");
+    let file = t.root.join("crates/rk-api-rbac/src/generated/rbac_v1.rs");
     fs::remove_file(&file).expect("rm");
     symlink(&target, &file).expect("symlink");
     for args in [&["--check"][..], &[][..]] {
@@ -853,7 +943,11 @@ fn refuses_symlinked_output_dirs_and_files() {
     let victim = Temp::new("victimextra");
     let target = victim.root.join("victim.rs");
     fs::write(&target, "victim").expect("write");
-    symlink(&target, t.root.join("apigen/out/rk-api-rbac/extra.rs")).expect("symlink");
+    symlink(
+        &target,
+        t.root.join("crates/rk-api-rbac/src/generated/extra.rs"),
+    )
+    .expect("symlink");
     let o = xtask(&[], &t.root);
     assert!(!o.status.success());
     assert!(target.exists());

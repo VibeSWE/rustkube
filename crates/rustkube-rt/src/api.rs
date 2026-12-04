@@ -1,0 +1,1353 @@
+//! Kubelet ↔ `rustkube-rt` control API: types and the versioned binary frame codec.
+//!
+//! Transport: `AF_UNIX` `SOCK_SEQPACKET` at `<run_dir>/rt.sock` (directory `0700`,
+//! peers authenticated by `SO_PEERCRED` uid). One frame per datagram, at most
+//! [`MAX_FRAME`] bytes, fds (exec stdio / pidfd) attached with `SCM_RIGHTS`.
+//!
+//! Frame: `[0..3] b"RKR"`, `[3]` [`API_VERSION`], `[4]` kind (1 request, 2 response,
+//! 3 event), `[5..9]` `req_id` (LE; 0 for events), then the body. Responses echo the
+//! request's `req_id`; list-style answers may span several response frames
+//! (`more = true` until the last). Events are pushed only on connections that sent
+//! [`Request::SubscribeEvents`], strictly in `seq` order.
+//!
+//! Decoding is total: arbitrary bytes yield `Err`, never a panic or an unbounded
+//! allocation (proptest-covered in this module).
+
+use std::fmt;
+
+use crate::codec::{DecodeError, Reader, Writer};
+use crate::ids::{ContainerId, PodUid};
+
+/// Frame magic.
+pub const FRAME_MAGIC: [u8; 3] = *b"RKR";
+/// API version byte.
+pub const API_VERSION: u8 = 1;
+/// Max frame size (header + body).
+pub const MAX_FRAME: usize = 128 * 1024;
+/// Header size.
+pub const HEADER_LEN: usize = 9;
+/// Max fds attached to one API frame (`Exec`: pidfd, stdin, stdout, stderr).
+pub const MAX_API_FDS: usize = 4;
+
+const _: () = assert!(core::mem::size_of::<Event>() <= 128);
+const _: () = assert!(core::mem::size_of::<Request>() <= 128);
+const _: () = assert!(core::mem::size_of::<Response>() <= 128);
+
+/// Frame kind byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FrameKind {
+    /// client → rt.
+    Request = 1,
+    /// rt → client.
+    Response = 2,
+    /// rt → subscribed client.
+    Event = 3,
+}
+
+/// API error code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ErrorCode {
+    /// Malformed or invalid request field.
+    InvalidArgument = 1,
+    /// Unknown sandbox/container.
+    NotFound = 2,
+    /// Id already in use.
+    AlreadyExists = 3,
+    /// Wrong lifecycle state for this operation.
+    FailedPrecondition = 4,
+    /// Anchor table / fd limits exhausted.
+    ResourceExhausted = 5,
+    /// Not supported by this runtime build.
+    Unsupported = 6,
+    /// Internal failure (launch, I/O).
+    Internal = 7,
+    /// Transiently unavailable; retry later (e.g. the previous incarnation's pod
+    /// cgroup is still being cleaned up).
+    Unavailable = 8,
+}
+
+impl ErrorCode {
+    fn from_u8(b: u8) -> Option<Self> {
+        Some(match b {
+            1 => Self::InvalidArgument,
+            2 => Self::NotFound,
+            3 => Self::AlreadyExists,
+            4 => Self::FailedPrecondition,
+            5 => Self::ResourceExhausted,
+            6 => Self::Unsupported,
+            7 => Self::Internal,
+            8 => Self::Unavailable,
+            _ => return None,
+        })
+    }
+}
+
+/// Pod sandbox spec.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxSpec {
+    /// Pod UID (sandbox key).
+    pub pod_uid: PodUid,
+    /// Pod name (informational).
+    pub name: String,
+    /// Pod namespace (informational).
+    pub namespace: String,
+    /// UTS hostname of the pod.
+    pub hostname: String,
+    /// `spec.shareProcessNamespace`: needs a resident pid-namespace reaper (pause);
+    /// rejected with [`ErrorCode::Unsupported`] by this build.
+    pub share_pid: bool,
+}
+
+/// Container spec (OCI-process subset the launcher applies).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ContainerSpec {
+    /// Container id (kubelet-chosen, validated path component).
+    pub id: Option<ContainerId>,
+    /// Owning pod.
+    pub pod_uid: Option<PodUid>,
+    /// Container name.
+    pub name: String,
+    /// `argv` (non-empty).
+    pub argv: Vec<String>,
+    /// Environment as `KEY=VALUE` (the container sees exactly these + default `PATH`).
+    pub env: Vec<String>,
+    /// Working directory inside the container (`""` = `/`).
+    pub working_dir: String,
+    /// Absolute rootfs path (`""` = host-binary mode: host filesystem, private mounts).
+    pub rootfs: String,
+    /// Remount the root read-only.
+    pub readonly_rootfs: bool,
+    /// Process uid.
+    pub uid: u32,
+    /// Process gid.
+    pub gid: u32,
+    /// Supplementary groups.
+    pub groups: Vec<u32>,
+    /// `PR_SET_NO_NEW_PRIVS`.
+    pub no_new_privs: bool,
+    /// Capability bitmask (bit n = `CAP_n`) kept in bounding/permitted/effective (and
+    /// ambient for non-root); every other capability is dropped from the bounding set.
+    pub capabilities: u64,
+    /// cgroup `memory.max` in bytes (0 = unlimited).
+    pub memory_max: u64,
+    /// cgroup `pids.max` (0 = unlimited).
+    pub pids_max: u32,
+    /// cgroup `cpu.max` quota µs (0 = unlimited).
+    pub cpu_quota_us: u32,
+    /// cgroup `cpu.max` period µs (0 = kernel default 100000).
+    pub cpu_period_us: u32,
+    /// Absolute CRI log path, strictly below rt's `--log-root`.
+    pub log_path: String,
+}
+
+/// Container lifecycle state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ContainerState {
+    /// Created, not started.
+    Created = 1,
+    /// Running (pid valid).
+    Running = 2,
+    /// Exited ([`ExitInfo`] valid).
+    Exited = 3,
+}
+
+/// Kubernetes termination reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ExitReason {
+    /// Exit code 0.
+    Completed = 1,
+    /// Non-zero exit or signal.
+    Error = 2,
+    /// The kernel OOM killer fired in the container's cgroup leaf
+    /// (`memory.events.local` `oom_kill > 0`).
+    OomKilled = 3,
+    /// Status unrecoverable (`ContainerStatusUnknown`, exit 137).
+    Unknown = 4,
+}
+
+impl ExitReason {
+    /// Kubernetes `reason` string.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Error => "Error",
+            Self::OomKilled => "OOMKilled",
+            Self::Unknown => "ContainerStatusUnknown",
+        }
+    }
+}
+
+/// Where an exit status came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ExitVia {
+    /// `PIDFD_GET_INFO` + `PIDFD_INFO_EXIT` (Linux 6.15+).
+    PidfdInfoExit = 1,
+    /// Status recorded by the anchor's `waitpid` (`< 6.15` fallback).
+    AnchorWaitid = 2,
+    /// Unrecoverable.
+    Unknown = 3,
+    /// Synthesized by rt (stopped before start, or lost with the anchor).
+    Synthesized = 4,
+}
+
+impl ExitVia {
+    /// Stable token.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PidfdInfoExit => "PIDFD_INFO_EXIT",
+            Self::AnchorWaitid => "anchor-waitid",
+            Self::Unknown => "unknown",
+            Self::Synthesized => "synthesized",
+        }
+    }
+}
+
+/// Terminal status of a container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExitInfo {
+    /// Kubernetes `exitCode` (`code`, or `128 + signal`).
+    pub code: i32,
+    /// Terminating signal (0 if the process exited normally).
+    pub signal: i32,
+    /// Termination reason.
+    pub reason: ExitReason,
+    /// Provenance of the status.
+    pub via: ExitVia,
+    /// `memory.events.local` `oom_kill` counter of the leaf at exit.
+    pub oom_kills: u64,
+    /// Wall-clock exit observation time (ns since epoch).
+    pub finished_ns: u64,
+}
+
+/// Container status as reported to the kubelet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContainerStatus {
+    /// Container id.
+    pub id: ContainerId,
+    /// Owning pod.
+    pub pod_uid: PodUid,
+    /// Container name.
+    pub name: String,
+    /// State.
+    pub state: ContainerState,
+    /// pid in rt's pid namespace (0 unless started).
+    pub pid: i32,
+    /// Creation time (ns since epoch).
+    pub created_ns: u64,
+    /// Start time (0 unless started).
+    pub started_ns: u64,
+    /// Exit info once exited.
+    pub exit: Option<ExitInfo>,
+    /// CRI log path.
+    pub log_path: String,
+    /// A CRI log append failed (in this or a previous rt generation).
+    pub log_incomplete: bool,
+}
+
+/// Sandbox state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SandboxState {
+    /// Namespaces pinned, containers may be created.
+    Ready = 1,
+    /// Stopped (all containers exited).
+    NotReady = 2,
+}
+
+/// Sandbox status.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxStatus {
+    /// Spec.
+    pub spec: SandboxSpec,
+    /// State.
+    pub state: SandboxState,
+    /// Creation time (ns since epoch).
+    pub created_ns: u64,
+}
+
+/// Lifecycle event payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EventKind {
+    /// Sandbox namespaces pinned.
+    SandboxCreated(Box<SandboxSpec>),
+    /// All containers of the sandbox stopped.
+    SandboxStopped(PodUid),
+    /// Sandbox namespaces and directories torn down.
+    SandboxRemoved(PodUid),
+    /// Container created (carries the full spec: the journal is event-sourced).
+    ContainerCreated(Box<ContainerSpec>),
+    /// Container process committed to the anchor.
+    ContainerStarted {
+        /// Id.
+        id: ContainerId,
+        /// pid.
+        pid: i32,
+    },
+    /// Container exited.
+    ContainerExited {
+        /// Id.
+        id: ContainerId,
+        /// Exit info.
+        exit: ExitInfo,
+    },
+    /// Container removed.
+    ContainerRemoved(ContainerId),
+    /// The container's CRI log lost data (a failed append). Durable: a finalized
+    /// container never reverts to `log_incomplete = false` after an rt restart.
+    ContainerLogIncomplete(ContainerId),
+}
+
+/// One sequence-numbered lifecycle event (`seq` is gap-free and monotonic across rt
+/// restarts: it is recovered from the durable journal).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Event {
+    /// Sequence number (first event = 1).
+    pub seq: u64,
+    /// Wall-clock time (ns since epoch).
+    pub ts_ns: u64,
+    /// Payload.
+    pub kind: EventKind,
+}
+
+/// Client request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Request {
+    /// Runtime version/feature probe.
+    Version,
+    /// Create + pin a pod sandbox.
+    CreateSandbox(Box<SandboxSpec>),
+    /// Stop every container of a pod (TERM → grace → `cgroup.kill`); answered once all
+    /// exited.
+    StopSandbox {
+        /// Pod.
+        pod_uid: PodUid,
+        /// Grace period (ms).
+        grace_ms: u32,
+    },
+    /// Remove a stopped sandbox (and its non-running containers).
+    RemoveSandbox(PodUid),
+    /// List sandboxes.
+    ListSandboxes,
+    /// Create a container record (does not start it).
+    CreateContainer(Box<ContainerSpec>),
+    /// Start a created container.
+    StartContainer(ContainerId),
+    /// Stop a container (TERM → grace → `cgroup.kill`); answered once it exited.
+    StopContainer {
+        /// Id.
+        id: ContainerId,
+        /// Grace period (ms).
+        grace_ms: u32,
+    },
+    /// Remove a non-running container.
+    RemoveContainer(ContainerId),
+    /// List containers (optionally of one pod).
+    ListContainers(Option<PodUid>),
+    /// One container's status.
+    ContainerStatus(ContainerId),
+    /// Run a process inside a running container (`setns`); the reply carries
+    /// `SCM_RIGHTS[pidfd, stdin_w, stdout_r, stderr_r]` (or `[pidfd, pty_master]`).
+    Exec {
+        /// Target container.
+        id: ContainerId,
+        /// argv.
+        argv: Vec<String>,
+        /// Allocate a pty.
+        tty: bool,
+    },
+    /// Subscribe to events with `seq > from_seq` (replay + live).
+    SubscribeEvents {
+        /// Last seq the client has seen (0 = from the beginning of the journal).
+        from_seq: u64,
+    },
+    /// Full state snapshot + current head seq (reconnect resync).
+    Snapshot,
+    /// Re-`execve` rt in place (zero-downtime upgrade; containers untouched).
+    Reexec,
+    /// Attach to a running container's output: answered with `Ok` + `SCM_RIGHTS[pipe
+    /// read end]` carrying the raw stdout+stderr bytes from now on (a reader that falls
+    /// behind by more than the pipe buffer is detached, never blocking rt).
+    Attach(ContainerId),
+}
+
+/// rt response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Response {
+    /// Success without payload.
+    Ok,
+    /// Failure.
+    Error {
+        /// Code.
+        code: ErrorCode,
+        /// Message.
+        message: String,
+    },
+    /// [`Request::Version`] answer.
+    Version {
+        /// API version.
+        api: u8,
+        /// Anchor protocol version.
+        anchor_proto: u8,
+        /// rt generation.
+        generation: u32,
+        /// rt pid.
+        pid: i32,
+        /// Effective exit-info support token.
+        exit_info: String,
+    },
+    /// Sandbox list chunk.
+    Sandboxes {
+        /// Items.
+        list: Vec<SandboxStatus>,
+        /// More chunks follow.
+        more: bool,
+    },
+    /// Container list chunk.
+    Containers {
+        /// Items.
+        list: Vec<ContainerStatus>,
+        /// More chunks follow.
+        more: bool,
+    },
+    /// One container's status.
+    Status(Box<ContainerStatus>),
+    /// Exec started (fds attached).
+    Exec {
+        /// pid of the exec'd process.
+        pid: i32,
+        /// pty mode (`[pidfd, master]`) vs pipes (`[pidfd, stdin, stdout, stderr]`).
+        tty: bool,
+    },
+    /// Subscription active; replay of `(from_seq, head_seq]` follows, then live events.
+    Subscribed {
+        /// Echo of the request.
+        from_seq: u64,
+        /// Current head.
+        head_seq: u64,
+    },
+    /// `from_seq` predates the journal's replay window (or the client fell too far
+    /// behind): take a [`Request::Snapshot`] and resubscribe from its `head_seq`.
+    ResyncRequired {
+        /// Oldest replayable seq.
+        oldest_seq: u64,
+        /// Current head.
+        head_seq: u64,
+    },
+    /// Snapshot chunk.
+    SnapshotChunk {
+        /// Sandboxes in this chunk.
+        sandboxes: Vec<SandboxStatus>,
+        /// Containers in this chunk.
+        containers: Vec<ContainerStatus>,
+    },
+    /// Snapshot complete; subscribe with `from_seq = head_seq`.
+    SnapshotEnd {
+        /// Head seq at snapshot time.
+        head_seq: u64,
+    },
+}
+
+/// A decoded frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Frame {
+    /// Request.
+    Request {
+        /// Request id.
+        req_id: u32,
+        /// Body.
+        req: Request,
+    },
+    /// Response.
+    Response {
+        /// Request id echoed.
+        req_id: u32,
+        /// Body.
+        resp: Response,
+    },
+    /// Event.
+    Event(Event),
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+/// Encodes a frame into `out` (cleared first). Returns `true` iff the encoding is
+/// exact (no string/list was clamped) **and** fits [`MAX_FRAME`], i.e. the peer decodes
+/// precisely `frame`.
+pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> bool {
+    out.clear();
+    let (kind, req_id) = match frame {
+        Frame::Request { req_id, .. } => (FrameKind::Request, *req_id),
+        Frame::Response { req_id, .. } => (FrameKind::Response, *req_id),
+        Frame::Event(_) => (FrameKind::Event, 0),
+    };
+    out.extend_from_slice(&FRAME_MAGIC);
+    out.push(API_VERSION);
+    out.push(kind as u8);
+    out.extend_from_slice(&req_id.to_le_bytes());
+    let mut w = Writer::new(out);
+    match frame {
+        Frame::Request { req, .. } => enc_request(&mut w, req),
+        Frame::Response { resp, .. } => enc_response(&mut w, resp),
+        Frame::Event(ev) => enc_event(&mut w, ev),
+    }
+    let exact = !w.overflowed();
+    exact && out.len() <= MAX_FRAME
+}
+
+fn enc_id(w: &mut Writer<'_>, id: &ContainerId) {
+    w.str(id.as_str());
+}
+
+fn enc_pod(w: &mut Writer<'_>, p: &PodUid) {
+    w.str(p.as_str());
+}
+
+fn enc_strs(w: &mut Writer<'_>, v: &[String]) {
+    let n = w.len(v.len());
+    for s in v.iter().take(n) {
+        w.str(s);
+    }
+}
+
+fn enc_sandbox_spec(w: &mut Writer<'_>, s: &SandboxSpec) {
+    enc_pod(w, &s.pod_uid);
+    w.str(&s.name);
+    w.str(&s.namespace);
+    w.str(&s.hostname);
+    w.bool(s.share_pid);
+}
+
+/// Encodes a container spec (also used by the journal).
+pub fn enc_container_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
+    w.opt(s.id.as_ref(), enc_id);
+    w.opt(s.pod_uid.as_ref(), enc_pod);
+    w.str(&s.name);
+    enc_strs(w, &s.argv);
+    enc_strs(w, &s.env);
+    w.str(&s.working_dir);
+    w.str(&s.rootfs);
+    w.bool(s.readonly_rootfs);
+    w.u32(s.uid);
+    w.u32(s.gid);
+    let n = w.len(s.groups.len());
+    for g in s.groups.iter().take(n) {
+        w.u32(*g);
+    }
+    w.bool(s.no_new_privs);
+    w.u64(s.capabilities);
+    w.u64(s.memory_max);
+    w.u32(s.pids_max);
+    w.u32(s.cpu_quota_us);
+    w.u32(s.cpu_period_us);
+    w.str(&s.log_path);
+}
+
+/// Encodes exit info (also used by the journal).
+pub fn enc_exit(w: &mut Writer<'_>, e: &ExitInfo) {
+    w.i32(e.code);
+    w.i32(e.signal);
+    w.u8(e.reason as u8);
+    w.u8(e.via as u8);
+    w.u64(e.oom_kills);
+    w.u64(e.finished_ns);
+}
+
+/// Encodes a container status.
+pub fn enc_status(w: &mut Writer<'_>, s: &ContainerStatus) {
+    enc_id(w, &s.id);
+    enc_pod(w, &s.pod_uid);
+    w.str(&s.name);
+    w.u8(s.state as u8);
+    w.i32(s.pid);
+    w.u64(s.created_ns);
+    w.u64(s.started_ns);
+    w.opt(s.exit.as_ref(), enc_exit);
+    w.str(&s.log_path);
+    w.bool(s.log_incomplete);
+}
+
+fn enc_sandbox_status(w: &mut Writer<'_>, s: &SandboxStatus) {
+    enc_sandbox_spec(w, &s.spec);
+    w.u8(s.state as u8);
+    w.u64(s.created_ns);
+}
+
+/// Encodes an event body (also used by the journal).
+pub fn enc_event(w: &mut Writer<'_>, ev: &Event) {
+    w.u64(ev.seq);
+    w.u64(ev.ts_ns);
+    match &ev.kind {
+        EventKind::SandboxCreated(s) => {
+            w.u8(1);
+            enc_sandbox_spec(w, s);
+        }
+        EventKind::SandboxStopped(p) => {
+            w.u8(2);
+            enc_pod(w, p);
+        }
+        EventKind::SandboxRemoved(p) => {
+            w.u8(3);
+            enc_pod(w, p);
+        }
+        EventKind::ContainerCreated(s) => {
+            w.u8(4);
+            enc_container_spec(w, s);
+        }
+        EventKind::ContainerStarted { id, pid } => {
+            w.u8(5);
+            enc_id(w, id);
+            w.i32(*pid);
+        }
+        EventKind::ContainerExited { id, exit } => {
+            w.u8(6);
+            enc_id(w, id);
+            enc_exit(w, exit);
+        }
+        EventKind::ContainerRemoved(id) => {
+            w.u8(7);
+            enc_id(w, id);
+        }
+        EventKind::ContainerLogIncomplete(id) => {
+            w.u8(8);
+            enc_id(w, id);
+        }
+    }
+}
+
+fn enc_request(w: &mut Writer<'_>, r: &Request) {
+    match r {
+        Request::Version => w.u8(1),
+        Request::CreateSandbox(s) => {
+            w.u8(2);
+            enc_sandbox_spec(w, s);
+        }
+        Request::StopSandbox { pod_uid, grace_ms } => {
+            w.u8(3);
+            enc_pod(w, pod_uid);
+            w.u32(*grace_ms);
+        }
+        Request::RemoveSandbox(p) => {
+            w.u8(4);
+            enc_pod(w, p);
+        }
+        Request::ListSandboxes => w.u8(5),
+        Request::CreateContainer(s) => {
+            w.u8(6);
+            enc_container_spec(w, s);
+        }
+        Request::StartContainer(id) => {
+            w.u8(7);
+            enc_id(w, id);
+        }
+        Request::StopContainer { id, grace_ms } => {
+            w.u8(8);
+            enc_id(w, id);
+            w.u32(*grace_ms);
+        }
+        Request::RemoveContainer(id) => {
+            w.u8(9);
+            enc_id(w, id);
+        }
+        Request::ListContainers(p) => {
+            w.u8(10);
+            w.opt(p.as_ref(), enc_pod);
+        }
+        Request::ContainerStatus(id) => {
+            w.u8(11);
+            enc_id(w, id);
+        }
+        Request::Exec { id, argv, tty } => {
+            w.u8(12);
+            enc_id(w, id);
+            enc_strs(w, argv);
+            w.bool(*tty);
+        }
+        Request::SubscribeEvents { from_seq } => {
+            w.u8(13);
+            w.u64(*from_seq);
+        }
+        Request::Snapshot => w.u8(14),
+        Request::Reexec => w.u8(15),
+        Request::Attach(id) => {
+            w.u8(16);
+            enc_id(w, id);
+        }
+    }
+}
+
+fn enc_response(w: &mut Writer<'_>, r: &Response) {
+    match r {
+        Response::Ok => w.u8(1),
+        Response::Error { code, message } => {
+            w.u8(2);
+            w.u8(*code as u8);
+            w.str(message);
+        }
+        Response::Version {
+            api,
+            anchor_proto,
+            generation,
+            pid,
+            exit_info,
+        } => {
+            w.u8(3);
+            w.u8(*api);
+            w.u8(*anchor_proto);
+            w.u32(*generation);
+            w.i32(*pid);
+            w.str(exit_info);
+        }
+        Response::Sandboxes { list, more } => {
+            w.u8(4);
+            let n = w.len(list.len());
+            for s in list.iter().take(n) {
+                enc_sandbox_status(w, s);
+            }
+            w.bool(*more);
+        }
+        Response::Containers { list, more } => {
+            w.u8(5);
+            let n = w.len(list.len());
+            for s in list.iter().take(n) {
+                enc_status(w, s);
+            }
+            w.bool(*more);
+        }
+        Response::Status(s) => {
+            w.u8(6);
+            enc_status(w, s);
+        }
+        Response::Exec { pid, tty } => {
+            w.u8(7);
+            w.i32(*pid);
+            w.bool(*tty);
+        }
+        Response::Subscribed { from_seq, head_seq } => {
+            w.u8(8);
+            w.u64(*from_seq);
+            w.u64(*head_seq);
+        }
+        Response::ResyncRequired {
+            oldest_seq,
+            head_seq,
+        } => {
+            w.u8(9);
+            w.u64(*oldest_seq);
+            w.u64(*head_seq);
+        }
+        Response::SnapshotChunk {
+            sandboxes,
+            containers,
+        } => {
+            w.u8(10);
+            let n = w.len(sandboxes.len());
+            for s in sandboxes.iter().take(n) {
+                enc_sandbox_status(w, s);
+            }
+            let n = w.len(containers.len());
+            for s in containers.iter().take(n) {
+                enc_status(w, s);
+            }
+        }
+        Response::SnapshotEnd { head_seq } => {
+            w.u8(11);
+            w.u64(*head_seq);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+/// Decodes one frame.
+///
+/// # Errors
+/// Bad magic/version/kind, truncated or malformed body, trailing bytes, oversize.
+pub fn decode_frame(buf: &[u8]) -> Result<Frame, DecodeError> {
+    if buf.len() > MAX_FRAME {
+        return Err(DecodeError("frame too large"));
+    }
+    let (head, body) = buf
+        .split_at_checked(HEADER_LEN)
+        .ok_or(DecodeError("short frame"))?;
+    let &[m0, m1, m2, ver, kind, r0, r1, r2, r3] = head else {
+        return Err(DecodeError("short frame"));
+    };
+    if [m0, m1, m2] != FRAME_MAGIC {
+        return Err(DecodeError("magic"));
+    }
+    if ver != API_VERSION {
+        return Err(DecodeError("api version"));
+    }
+    let req_id = u32::from_le_bytes([r0, r1, r2, r3]);
+    let mut r = Reader::new(body);
+    let frame = match kind {
+        1 => Frame::Request {
+            req_id,
+            req: dec_request(&mut r)?,
+        },
+        2 => Frame::Response {
+            req_id,
+            resp: dec_response(&mut r)?,
+        },
+        3 if req_id == 0 => Frame::Event(dec_event(&mut r)?),
+        _ => return Err(DecodeError("frame kind")),
+    };
+    r.finish()?;
+    Ok(frame)
+}
+
+fn dec_id(r: &mut Reader<'_>) -> Result<ContainerId, DecodeError> {
+    ContainerId::new(r.str()?).ok_or(DecodeError("container id"))
+}
+
+fn dec_pod(r: &mut Reader<'_>) -> Result<PodUid, DecodeError> {
+    PodUid::new(r.str()?).ok_or(DecodeError("pod uid"))
+}
+
+fn dec_strs(r: &mut Reader<'_>) -> Result<Vec<String>, DecodeError> {
+    let n = r.len(4)?;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(r.string()?);
+    }
+    Ok(v)
+}
+
+fn dec_sandbox_spec(r: &mut Reader<'_>) -> Result<SandboxSpec, DecodeError> {
+    Ok(SandboxSpec {
+        pod_uid: dec_pod(r)?,
+        name: r.string()?,
+        namespace: r.string()?,
+        hostname: r.string()?,
+        share_pid: r.bool()?,
+    })
+}
+
+/// Decodes a container spec.
+///
+/// # Errors
+/// Malformed input.
+pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeError> {
+    let id = r.opt(dec_id)?;
+    let pod_uid = r.opt(dec_pod)?;
+    let name = r.string()?;
+    let argv = dec_strs(r)?;
+    let env = dec_strs(r)?;
+    let working_dir = r.string()?;
+    let rootfs = r.string()?;
+    let readonly_rootfs = r.bool()?;
+    let uid = r.u32()?;
+    let gid = r.u32()?;
+    let n = r.len(4)?;
+    let mut groups = Vec::with_capacity(n);
+    for _ in 0..n {
+        groups.push(r.u32()?);
+    }
+    Ok(ContainerSpec {
+        id,
+        pod_uid,
+        name,
+        argv,
+        env,
+        working_dir,
+        rootfs,
+        readonly_rootfs,
+        uid,
+        gid,
+        groups,
+        no_new_privs: r.bool()?,
+        capabilities: r.u64()?,
+        memory_max: r.u64()?,
+        pids_max: r.u32()?,
+        cpu_quota_us: r.u32()?,
+        cpu_period_us: r.u32()?,
+        log_path: r.string()?,
+    })
+}
+
+/// Decodes exit info.
+///
+/// # Errors
+/// Malformed input.
+pub fn dec_exit(r: &mut Reader<'_>) -> Result<ExitInfo, DecodeError> {
+    let code = r.i32()?;
+    let signal = r.i32()?;
+    let reason = match r.u8()? {
+        1 => ExitReason::Completed,
+        2 => ExitReason::Error,
+        3 => ExitReason::OomKilled,
+        4 => ExitReason::Unknown,
+        _ => return Err(DecodeError("exit reason")),
+    };
+    let via = match r.u8()? {
+        1 => ExitVia::PidfdInfoExit,
+        2 => ExitVia::AnchorWaitid,
+        3 => ExitVia::Unknown,
+        4 => ExitVia::Synthesized,
+        _ => return Err(DecodeError("exit via")),
+    };
+    Ok(ExitInfo {
+        code,
+        signal,
+        reason,
+        via,
+        oom_kills: r.u64()?,
+        finished_ns: r.u64()?,
+    })
+}
+
+/// Decodes a container status.
+///
+/// # Errors
+/// Malformed input.
+pub fn dec_status(r: &mut Reader<'_>) -> Result<ContainerStatus, DecodeError> {
+    let id = dec_id(r)?;
+    let pod_uid = dec_pod(r)?;
+    let name = r.string()?;
+    let state = match r.u8()? {
+        1 => ContainerState::Created,
+        2 => ContainerState::Running,
+        3 => ContainerState::Exited,
+        _ => return Err(DecodeError("container state")),
+    };
+    Ok(ContainerStatus {
+        id,
+        pod_uid,
+        name,
+        state,
+        pid: r.i32()?,
+        created_ns: r.u64()?,
+        started_ns: r.u64()?,
+        exit: r.opt(dec_exit)?,
+        log_path: r.string()?,
+        log_incomplete: r.bool()?,
+    })
+}
+
+fn dec_sandbox_status(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeError> {
+    let spec = dec_sandbox_spec(r)?;
+    let state = match r.u8()? {
+        1 => SandboxState::Ready,
+        2 => SandboxState::NotReady,
+        _ => return Err(DecodeError("sandbox state")),
+    };
+    Ok(SandboxStatus {
+        spec,
+        state,
+        created_ns: r.u64()?,
+    })
+}
+
+/// Decodes an event body.
+///
+/// # Errors
+/// Malformed input.
+pub fn dec_event(r: &mut Reader<'_>) -> Result<Event, DecodeError> {
+    let seq = r.u64()?;
+    let ts_ns = r.u64()?;
+    let kind = match r.u8()? {
+        1 => EventKind::SandboxCreated(Box::new(dec_sandbox_spec(r)?)),
+        2 => EventKind::SandboxStopped(dec_pod(r)?),
+        3 => EventKind::SandboxRemoved(dec_pod(r)?),
+        4 => EventKind::ContainerCreated(Box::new(dec_container_spec(r)?)),
+        5 => EventKind::ContainerStarted {
+            id: dec_id(r)?,
+            pid: r.i32()?,
+        },
+        6 => EventKind::ContainerExited {
+            id: dec_id(r)?,
+            exit: dec_exit(r)?,
+        },
+        7 => EventKind::ContainerRemoved(dec_id(r)?),
+        8 => EventKind::ContainerLogIncomplete(dec_id(r)?),
+        _ => return Err(DecodeError("event kind")),
+    };
+    Ok(Event { seq, ts_ns, kind })
+}
+
+fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
+    Ok(match r.u8()? {
+        1 => Request::Version,
+        2 => Request::CreateSandbox(Box::new(dec_sandbox_spec(r)?)),
+        3 => Request::StopSandbox {
+            pod_uid: dec_pod(r)?,
+            grace_ms: r.u32()?,
+        },
+        4 => Request::RemoveSandbox(dec_pod(r)?),
+        5 => Request::ListSandboxes,
+        6 => Request::CreateContainer(Box::new(dec_container_spec(r)?)),
+        7 => Request::StartContainer(dec_id(r)?),
+        8 => Request::StopContainer {
+            id: dec_id(r)?,
+            grace_ms: r.u32()?,
+        },
+        9 => Request::RemoveContainer(dec_id(r)?),
+        10 => Request::ListContainers(r.opt(dec_pod)?),
+        11 => Request::ContainerStatus(dec_id(r)?),
+        12 => Request::Exec {
+            id: dec_id(r)?,
+            argv: dec_strs(r)?,
+            tty: r.bool()?,
+        },
+        13 => Request::SubscribeEvents { from_seq: r.u64()? },
+        14 => Request::Snapshot,
+        15 => Request::Reexec,
+        16 => Request::Attach(dec_id(r)?),
+        _ => return Err(DecodeError("request op")),
+    })
+}
+
+fn dec_list<T>(
+    r: &mut Reader<'_>,
+    f: impl Fn(&mut Reader<'_>) -> Result<T, DecodeError>,
+) -> Result<Vec<T>, DecodeError> {
+    let n = r.len(8)?;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(f(r)?);
+    }
+    Ok(v)
+}
+
+fn dec_response(r: &mut Reader<'_>) -> Result<Response, DecodeError> {
+    Ok(match r.u8()? {
+        1 => Response::Ok,
+        2 => Response::Error {
+            code: ErrorCode::from_u8(r.u8()?).ok_or(DecodeError("error code"))?,
+            message: r.string()?,
+        },
+        3 => Response::Version {
+            api: r.u8()?,
+            anchor_proto: r.u8()?,
+            generation: r.u32()?,
+            pid: r.i32()?,
+            exit_info: r.string()?,
+        },
+        4 => Response::Sandboxes {
+            list: dec_list(r, dec_sandbox_status)?,
+            more: r.bool()?,
+        },
+        5 => Response::Containers {
+            list: dec_list(r, dec_status)?,
+            more: r.bool()?,
+        },
+        6 => Response::Status(Box::new(dec_status(r)?)),
+        7 => Response::Exec {
+            pid: r.i32()?,
+            tty: r.bool()?,
+        },
+        8 => Response::Subscribed {
+            from_seq: r.u64()?,
+            head_seq: r.u64()?,
+        },
+        9 => Response::ResyncRequired {
+            oldest_seq: r.u64()?,
+            head_seq: r.u64()?,
+        },
+        10 => Response::SnapshotChunk {
+            sandboxes: dec_list(r, dec_sandbox_status)?,
+            containers: dec_list(r, dec_status)?,
+        },
+        11 => Response::SnapshotEnd { head_seq: r.u64()? },
+        _ => return Err(DecodeError("response op")),
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod strategies {
+    //! proptest strategies shared by the api and journal suites.
+    use super::*;
+    use proptest::prelude::*;
+
+    pub(crate) fn id() -> impl Strategy<Value = ContainerId> {
+        "[A-Za-z0-9_][A-Za-z0-9._-]{0,20}".prop_map(|s| ContainerId::new(&s).unwrap())
+    }
+
+    pub(crate) fn pod() -> impl Strategy<Value = PodUid> {
+        "[a-z0-9][a-z0-9-]{0,40}".prop_map(|s| PodUid::new(&s).unwrap())
+    }
+
+    pub(crate) fn exit() -> impl Strategy<Value = ExitInfo> {
+        (
+            any::<i32>(),
+            0i32..64,
+            prop_oneof![
+                Just(ExitReason::Completed),
+                Just(ExitReason::Error),
+                Just(ExitReason::OomKilled),
+                Just(ExitReason::Unknown)
+            ],
+            prop_oneof![
+                Just(ExitVia::PidfdInfoExit),
+                Just(ExitVia::AnchorWaitid),
+                Just(ExitVia::Unknown),
+                Just(ExitVia::Synthesized)
+            ],
+            any::<u64>(),
+            any::<u64>(),
+        )
+            .prop_map(
+                |(code, signal, reason, via, oom_kills, finished_ns)| ExitInfo {
+                    code,
+                    signal,
+                    reason,
+                    via,
+                    oom_kills,
+                    finished_ns,
+                },
+            )
+    }
+
+    pub(crate) fn spec() -> impl Strategy<Value = ContainerSpec> {
+        (
+            proptest::option::of(id()),
+            proptest::option::of(pod()),
+            ".{0,12}",
+            proptest::collection::vec(".{0,8}", 0..4),
+            proptest::collection::vec("[A-Z]{1,4}=.{0,6}", 0..4),
+            proptest::collection::vec(any::<u32>(), 0..3),
+            any::<(bool, bool, u32, u32, u64, u64, u32, u32, u32)>(),
+        )
+            .prop_map(|(id, pod_uid, name, argv, env, groups, t)| ContainerSpec {
+                id,
+                pod_uid,
+                name,
+                argv,
+                env,
+                working_dir: "/w".into(),
+                rootfs: String::new(),
+                readonly_rootfs: t.0,
+                uid: t.2,
+                gid: t.3,
+                groups,
+                no_new_privs: t.1,
+                capabilities: t.4,
+                memory_max: t.5,
+                pids_max: t.6,
+                cpu_quota_us: t.7,
+                cpu_period_us: t.8,
+                log_path: "/var/log/pods/x/0.log".into(),
+            })
+    }
+
+    pub(crate) fn event_kind() -> impl Strategy<Value = EventKind> {
+        prop_oneof![
+            (pod(), ".{0,8}", any::<bool>()).prop_map(|(p, h, s)| EventKind::SandboxCreated(
+                Box::new(SandboxSpec {
+                    pod_uid: p,
+                    name: "n".into(),
+                    namespace: "ns".into(),
+                    hostname: h,
+                    share_pid: s
+                })
+            )),
+            pod().prop_map(EventKind::SandboxStopped),
+            pod().prop_map(EventKind::SandboxRemoved),
+            spec().prop_map(|s| EventKind::ContainerCreated(Box::new(s))),
+            (id(), any::<i32>()).prop_map(|(id, pid)| EventKind::ContainerStarted { id, pid }),
+            (id(), exit()).prop_map(|(id, exit)| EventKind::ContainerExited { id, exit }),
+            id().prop_map(EventKind::ContainerRemoved),
+            id().prop_map(EventKind::ContainerLogIncomplete),
+        ]
+    }
+
+    pub(crate) fn event() -> impl Strategy<Value = Event> {
+        (any::<u64>(), any::<u64>(), event_kind()).prop_map(|(seq, ts_ns, kind)| Event {
+            seq,
+            ts_ns,
+            kind,
+        })
+    }
+
+    pub(crate) fn status() -> impl Strategy<Value = ContainerStatus> {
+        (
+            id(),
+            pod(),
+            proptest::option::of(exit()),
+            any::<(i32, u64, u64, bool)>(),
+        )
+            .prop_map(|(id, pod_uid, exit, t)| ContainerStatus {
+                id,
+                pod_uid,
+                name: "c".into(),
+                state: if exit.is_some() {
+                    ContainerState::Exited
+                } else {
+                    ContainerState::Running
+                },
+                pid: t.0,
+                created_ns: t.1,
+                started_ns: t.2,
+                exit,
+                log_path: "/l".into(),
+                log_incomplete: t.3,
+            })
+    }
+
+    pub(crate) fn request() -> impl Strategy<Value = Request> {
+        prop_oneof![
+            Just(Request::Version),
+            Just(Request::ListSandboxes),
+            Just(Request::Snapshot),
+            Just(Request::Reexec),
+            spec().prop_map(|s| Request::CreateContainer(Box::new(s))),
+            id().prop_map(Request::StartContainer),
+            (id(), any::<u32>()).prop_map(|(id, grace_ms)| Request::StopContainer { id, grace_ms }),
+            id().prop_map(Request::RemoveContainer),
+            proptest::option::of(pod()).prop_map(Request::ListContainers),
+            id().prop_map(Request::ContainerStatus),
+            id().prop_map(Request::Attach),
+            (
+                id(),
+                proptest::collection::vec(".{0,6}", 0..3),
+                any::<bool>()
+            )
+                .prop_map(|(id, argv, tty)| Request::Exec { id, argv, tty }),
+            any::<u64>().prop_map(|from_seq| Request::SubscribeEvents { from_seq }),
+            (pod(), any::<u32>())
+                .prop_map(|(pod_uid, grace_ms)| Request::StopSandbox { pod_uid, grace_ms }),
+            pod().prop_map(Request::RemoveSandbox),
+        ]
+    }
+
+    pub(crate) fn response() -> impl Strategy<Value = Response> {
+        prop_oneof![
+            Just(Response::Ok),
+            ".{0,10}".prop_map(|m| Response::Error {
+                code: ErrorCode::NotFound,
+                message: m
+            }),
+            (proptest::collection::vec(status(), 0..3), any::<bool>())
+                .prop_map(|(list, more)| Response::Containers { list, more }),
+            status().prop_map(|s| Response::Status(Box::new(s))),
+            (any::<i32>(), any::<bool>()).prop_map(|(pid, tty)| Response::Exec { pid, tty }),
+            (any::<u64>(), any::<u64>()).prop_map(|(a, b)| Response::Subscribed {
+                from_seq: a,
+                head_seq: b
+            }),
+            (any::<u64>(), any::<u64>()).prop_map(|(a, b)| Response::ResyncRequired {
+                oldest_seq: a,
+                head_seq: b
+            }),
+            proptest::collection::vec(status(), 0..3).prop_map(|containers| {
+                Response::SnapshotChunk {
+                    sandboxes: Vec::new(),
+                    containers,
+                }
+            }),
+            any::<u64>().prop_map(|head_seq| Response::SnapshotEnd { head_seq }),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strategies::*;
+    use super::*;
+    use proptest::prelude::*;
+
+    fn rt(frame: &Frame) -> Frame {
+        let mut buf = Vec::new();
+        encode_frame(&mut buf, frame);
+        decode_frame(&buf).unwrap()
+    }
+
+    #[test]
+    fn header_rejections() {
+        let mut buf = Vec::new();
+        encode_frame(
+            &mut buf,
+            &Frame::Request {
+                req_id: 7,
+                req: Request::Version,
+            },
+        );
+        assert!(decode_frame(&buf).is_ok());
+        let mut bad = buf.clone();
+        bad[3] = API_VERSION + 1;
+        assert_eq!(decode_frame(&bad), Err(DecodeError("api version")));
+        let mut bad = buf.clone();
+        bad[0] = b'X';
+        assert_eq!(decode_frame(&bad), Err(DecodeError("magic")));
+        let mut bad = buf.clone();
+        bad.push(0);
+        assert_eq!(decode_frame(&bad), Err(DecodeError("trailing bytes")));
+        assert!(decode_frame(&buf[..4]).is_err());
+        // Events must carry req_id 0.
+        let ev = Frame::Event(Event {
+            seq: 1,
+            ts_ns: 2,
+            kind: EventKind::ContainerRemoved(ContainerId::new("c").unwrap()),
+        });
+        let mut b = Vec::new();
+        encode_frame(&mut b, &ev);
+        b[5] = 1;
+        assert!(decode_frame(&b).is_err());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn request_roundtrip(req_id in any::<u32>(), req in request()) {
+            let f = Frame::Request { req_id, req };
+            prop_assert_eq!(rt(&f), f);
+        }
+
+        #[test]
+        fn response_roundtrip(req_id in any::<u32>(), resp in response()) {
+            let f = Frame::Response { req_id, resp };
+            prop_assert_eq!(rt(&f), f);
+        }
+
+        #[test]
+        fn event_roundtrip(ev in event()) {
+            let f = Frame::Event(ev);
+            prop_assert_eq!(rt(&f), f);
+        }
+
+        /// Arbitrary bytes behind a valid header never panic; accepted frames re-encode
+        /// canonically.
+        #[test]
+        fn decode_arbitrary_never_panics(kind in 1u8..=3, body in proptest::collection::vec(any::<u8>(), 0..256)) {
+            let mut buf = Vec::with_capacity(HEADER_LEN + body.len());
+            buf.extend_from_slice(&FRAME_MAGIC);
+            buf.push(API_VERSION);
+            buf.push(kind);
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&body);
+            if let Ok(f) = decode_frame(&buf) {
+                let mut again = Vec::new();
+                encode_frame(&mut again, &f);
+                prop_assert_eq!(again, buf);
+            }
+        }
+
+        /// Single-byte corruption of a valid frame never panics.
+        #[test]
+        fn decode_mutated_never_panics(ev in event(), idx in any::<usize>(), val in any::<u8>()) {
+            let mut buf = Vec::new();
+            encode_frame(&mut buf, &Frame::Event(ev));
+            let i = idx % buf.len();
+            buf[i] = val;
+            let _ = decode_frame(&buf);
+        }
+    }
+}

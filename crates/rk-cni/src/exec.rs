@@ -214,8 +214,9 @@ impl PluginExecutor {
         let Ok(stdout) = stdout_rx.recv_timeout(stdout_wait) else {
             kill_process_group_raw(child_pid);
             let drain_grace = Duration::from_millis(50);
-            let _ = stdout_rx.recv_timeout(drain_grace);
-            let _ = stderr_rx.recv_timeout(drain_grace);
+            // Best-effort bounded drain after killing process group before returning timeout.
+            drop(stdout_rx.recv_timeout(drain_grace));
+            drop(stderr_rx.recv_timeout(drain_grace));
             return Err(self.timeout_error(plugin_type, env.command));
         };
 
@@ -224,7 +225,8 @@ impl PluginExecutor {
             .max(Duration::from_millis(50));
         let Ok(stderr_bytes) = stderr_rx.recv_timeout(stderr_wait) else {
             kill_process_group_raw(child_pid);
-            let _ = stderr_rx.recv_timeout(Duration::from_millis(50));
+            // Best-effort bounded drain after killing process group before returning timeout.
+            drop(stderr_rx.recv_timeout(Duration::from_millis(50)));
             return Err(self.timeout_error(plugin_type, env.command));
         };
         let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
@@ -253,7 +255,7 @@ impl PluginExecutor {
         CniError::new(CniErrorKind::PluginTimeout {
             plugin: plugin_type.to_string(),
             command: command.as_str().to_string(),
-            timeout_ms: self.timeout.as_millis() as u64,
+            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
         })
     }
 
@@ -336,8 +338,9 @@ impl PluginExecutor {
                     if now >= deadline {
                         kill_child_process_group(child, child_pid);
                         let drain_grace = Duration::from_millis(50);
-                        let _ = stdout_rx.recv_timeout(drain_grace);
-                        let _ = stderr_rx.recv_timeout(drain_grace);
+                        // Best-effort bounded drain after killing process group on timeout.
+                        drop(stdout_rx.recv_timeout(drain_grace));
+                        drop(stderr_rx.recv_timeout(drain_grace));
                         return Err(self.timeout_error(plugin_type, command));
                     }
                     let remaining = deadline.saturating_duration_since(now);
@@ -350,8 +353,9 @@ impl PluginExecutor {
                 Err(err) => {
                     kill_child_process_group(child, child_pid);
                     let drain_grace = Duration::from_millis(50);
-                    let _ = stdout_rx.recv_timeout(drain_grace);
-                    let _ = stderr_rx.recv_timeout(drain_grace);
+                    // Best-effort bounded drain after killing process group on wait failure.
+                    drop(stdout_rx.recv_timeout(drain_grace));
+                    drop(stderr_rx.recv_timeout(drain_grace));
                     return Err(CniError::io(
                         format!("wait for CNI plugin '{plugin_type}'"),
                         err,
@@ -389,7 +393,8 @@ fn spawn_plugin_io(
         .name(format!("cni-stdout-{plugin_type}"))
         .stack_size(PLUGIN_IO_THREAD_STACK_BYTES)
         .spawn(move || {
-            let _ = stdout_tx.send(read_bounded(stdout_pipe, max_bytes));
+            // Receiver may already be dropped if the caller timed out.
+            drop(stdout_tx.send(read_bounded(stdout_pipe, max_bytes)));
         })
         .map_err(|e| {
             CniError::io(
@@ -402,7 +407,8 @@ fn spawn_plugin_io(
         .name(format!("cni-stderr-{plugin_type}"))
         .stack_size(PLUGIN_IO_THREAD_STACK_BYTES)
         .spawn(move || {
-            let _ = stderr_tx.send(read_bounded(stderr_pipe, max_bytes));
+            // Receiver may already be dropped if the caller timed out.
+            drop(stderr_tx.send(read_bounded(stderr_pipe, max_bytes)));
         })
         .map_err(|e| {
             CniError::io(
@@ -424,7 +430,8 @@ fn spawn_plugin_io(
             } else {
                 Ok(())
             };
-            let _ = stdin_tx.send(res);
+            // Receiver may already be dropped if the caller timed out.
+            drop(stdin_tx.send(res));
         })
         .map_err(|e| {
             CniError::io(
@@ -508,6 +515,8 @@ fn validate_exec_env(env: &ExecEnv<'_>) -> Result<(), CniError> {
 fn kill_process_group_raw(pgid_u32: u32) {
     if let Ok(raw) = i32::try_from(pgid_u32) {
         if let Some(pid) = rustix::process::Pid::from_raw(raw) {
+            // Best-effort SIGKILL to process group (ESRCH expected if already exited).
+            #[allow(clippy::let_underscore_must_use)]
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
     }
@@ -516,8 +525,9 @@ fn kill_process_group_raw(pgid_u32: u32) {
 fn kill_child_process_group(child: &mut Child, child_pid: u32) {
     // Kill the entire process group BEFORE reaping `child` so `child_pid` cannot be recycled.
     kill_process_group_raw(child_pid);
-    let _ = child.kill();
-    let _ = child.wait();
+    // Best-effort kill and reap (child may already have exited via pgroup SIGKILL).
+    drop(child.kill());
+    drop(child.wait());
 }
 
 fn read_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> Vec<u8> {
@@ -589,7 +599,7 @@ mod tests {
         let err = exec_abs.exec("bridge", &env, b"{}").unwrap_err();
         assert!(matches!(err.kind(), CniErrorKind::InvalidConfig { .. }));
 
-        let _ = fs::remove_dir_all(&dir);
+        drop(fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -619,7 +629,7 @@ mod tests {
             "timeout must not hang on >64KiB stdin or inherited pipes (took {elapsed:?})"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        drop(fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -677,6 +687,6 @@ mod tests {
             }
         }
 
-        let _ = fs::remove_dir_all(&dir);
+        drop(fs::remove_dir_all(&dir));
     }
 }

@@ -711,6 +711,8 @@ impl MetricsEncoder {
         out: &'s mut String,
     ) -> &'s str {
         out.clear();
+        // `core::fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = self.encode_to_fmt(registry, out);
         out.as_str()
     }

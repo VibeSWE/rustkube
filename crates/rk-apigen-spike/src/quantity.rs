@@ -172,7 +172,7 @@ fn go_parse_i64(s: &[u8]) -> Option<i64> {
         if !c.is_ascii_digit() {
             return None;
         }
-        v = v.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+        v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
     }
     if neg {
         if v > i64::MAX as u64 + 1 {
@@ -275,14 +275,14 @@ fn canonical_i64(value: i64, scale: i32, format: Format) -> String {
     let mut format = format;
     if format == Format::BinarySI {
         // The fast path only produces BinarySI with scale 0.
-        let v = value as i128;
+        let v = i128::from(value);
         if scale == 0 && !(-1024 < v && v < 1024) {
             return base1024(v);
         }
         format = Format::DecimalSI;
     }
     // `int64Amount.AsCanonicalBytes` (int32 exponent arithmetic wraps exactly like Go's).
-    let mut amount = value.unsigned_abs() as u128;
+    let mut amount = u128::from(value.unsigned_abs());
     let mut times = 0i32;
     while amount >= 10 && amount % 10 == 0 {
         amount /= 10;
@@ -357,7 +357,7 @@ impl BigDec {
             let m = 1u64 << k;
             let mut carry = 0u64;
             for d in self.digits.iter_mut().rev() {
-                let x = *d as u64 * m + carry;
+                let x = u64::from(*d) * m + carry;
                 *d = (x % 10) as u8;
                 carry = x / 10;
             }
@@ -416,7 +416,7 @@ impl BigDec {
         let mut frac = false;
         for (i, &d) in self.digits.iter().enumerate() {
             if (i as i64) < int_len {
-                int = int * 10 + d as u128;
+                int = int * 10 + u128::from(d);
             } else if d != 0 {
                 frac = true;
             }
@@ -432,7 +432,7 @@ impl BigDec {
     fn cmp_u64(&self, n: u64) -> Ordering {
         match self.split_int() {
             None => Ordering::Greater,
-            Some((int, frac)) => match int.cmp(&(n as u128)) {
+            Some((int, frac)) => match int.cmp(&u128::from(n)) {
                 Ordering::Equal if frac => Ordering::Greater,
                 o => o,
             },
@@ -469,7 +469,9 @@ fn canonical_dec(mut d: BigDec, negative: bool, format: Format) -> Result<String
         d.digits.push(0);
         exponent -= 1;
     }
-    let exponent = i32::try_from(exponent).map_err(|_| QuantityError::Numeric)?;
+    let Ok(exponent) = i32::try_from(exponent) else {
+        return Err(QuantityError::Numeric);
+    };
     let mut s = String::with_capacity(d.digits.len() + 8);
     if negative {
         s.push('-');
@@ -500,7 +502,7 @@ pub(crate) fn parse(s: &[u8]) -> Result<Parsed, QuantityError> {
         // Only non-negative binary exponents without a fraction take the fast path; the
         // precision is `15 - len(num) - int32(float32(exponent)*3/10) - 1` (exponents 10..60).
         Format::BinarySI if exponent >= 0 && p.denom.is_empty() => (
-            15 - p.num.len() as i64 - (exponent as i64 * 3 / 10) - 1,
+            15 - p.num.len() as i64 - (i64::from(exponent) * 3 / 10) - 1,
             0,
             1i64 << exponent,
         ),
@@ -547,7 +549,7 @@ pub(crate) fn parse(s: &[u8]) -> Result<Parsed, QuantityError> {
         });
     }
     if base == 10 {
-        d.scale -= exponent as i64;
+        d.scale -= i64::from(exponent);
         if !(-MAX_SLOW_SCALE..=MAX_SLOW_SCALE).contains(&d.scale) {
             return Err(QuantityError::Numeric);
         }
