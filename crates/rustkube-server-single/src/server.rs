@@ -308,12 +308,12 @@ impl SingleNodeServer {
         //    undecodable RBAC entry does NOT abort startup: the server boots
         //    DEGRADED (empty snapshot, RBAC fail-closed, `/readyz` 503) so a
         //    `system:masters` admin can repair it over HTTPS.
-        let bootstrap_plan = match load_rbac_for_startup(&store).await {
+        let (bootstrap_plan, boot_degraded) = match load_rbac_for_startup(&store).await {
             Ok(StartupRbac::Loaded(persisted_rbac, plan)) => {
                 snapshot_store.store(persisted_rbac.compile());
-                plan
+                (plan, false)
             }
-            Ok(StartupRbac::Corrupt { plan, .. }) => plan,
+            Ok(StartupRbac::Corrupt { plan, .. }) => (plan, true),
             Err(e) => {
                 shutdown_store(store).await;
                 return Err(e);
@@ -339,18 +339,26 @@ impl SingleNodeServer {
             None => None,
         };
 
-        // 6. Run idempotent cluster bootstrap over Loopback as least-privilege `system:rk-bootstrap`.
-        let bootstrap_res = tokio::select! {
-            () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during bootstrap")),
-            res = Box::pin(bootstrap_cluster(
-                &loopback,
-                &store,
-                &config,
-                actual_addr.port(),
-                bootstrap_plan,
-            )) => res,
+        // 6. Run idempotent cluster bootstrap over Loopback as least-privilege
+        //    `system:rk-bootstrap` -- SKIPPED when booting degraded: bootstrap
+        //    reads RBAC objects (e.g. `ClusterRoleBinding/system:node`) that may
+        //    be the corrupt entry, so it is deferred into `degraded_bringup`
+        //    (after the admin repair) and HTTPS binds immediately.
+        let bootstrap_res = if boot_degraded {
+            Ok(())
+        } else {
+            tokio::select! {
+                () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during bootstrap")),
+                res = Box::pin(bootstrap_cluster(
+                    &loopback,
+                    &store,
+                    &config,
+                    actual_addr.port(),
+                    bootstrap_plan,
+                )) => res,
+            }
         };
-        // Permanently deactivate startup-only bootstrap authorizer BEFORE external HTTPS opens.
+        // Deactivate the startup-only bootstrap authorizer BEFORE external HTTPS opens.
         bootstrap_active.store(false, Ordering::Release);
         if let Err(e) = bootstrap_res {
             shutdown_store(store).await;
@@ -360,18 +368,22 @@ impl SingleNodeServer {
         // Refresh SnapshotStore atomically from storage at ONE single consistent revision
         // so persisted RBAC (including restrictions and deletions) is 100% authoritative.
         // A corrupt entry keeps `degraded_rbac` (empty snapshot, fail closed).
-        let degraded_rbac = match load_rbac_for_startup(&store).await {
-            Ok(StartupRbac::Loaded(authoritative_rbac, _)) => {
-                snapshot_store.store(authoritative_rbac.compile());
-                false
-            }
-            Ok(StartupRbac::Corrupt { .. }) => {
-                snapshot_store.store(rk_authz::RbacObjectCache::new().compile());
-                true
-            }
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
+        let degraded_rbac = if boot_degraded {
+            true
+        } else {
+            match load_rbac_for_startup(&store).await {
+                Ok(StartupRbac::Loaded(authoritative_rbac, _)) => {
+                    snapshot_store.store(authoritative_rbac.compile());
+                    false
+                }
+                Ok(StartupRbac::Corrupt { .. }) => {
+                    snapshot_store.store(rk_authz::RbacObjectCache::new().compile());
+                    true
+                }
+                Err(e) => {
+                    shutdown_store(store).await;
+                    return Err(e);
+                }
             }
         };
         // The snapshot just published is authoritative at a single consistent
@@ -495,6 +507,11 @@ impl SingleNodeServer {
             let bringup = tokio::spawn(degraded_bringup(
                 config.clone(),
                 loopback.clone(),
+                DeferredBootstrap {
+                    store: store.clone(),
+                    active: Arc::clone(&bootstrap_active),
+                    apiserver_port: actual_addr.port(),
+                },
                 scheduler,
                 Arc::clone(&kubelet),
                 Arc::clone(&pipeline),
@@ -862,6 +879,37 @@ async fn cleanup_bg_and_listeners(
     cleanup_listeners(api_https, metrics_https, store).await;
 }
 
+/// Spawns the node-lifecycle controller, reporting its initial
+/// abandoned-node reconciliation on `node_init_tx` (it exits after reporting
+/// `false`, so a failed attempt may simply be respawned).
+fn spawn_node_controller(
+    config: &ServerConfig,
+    loopback: &SingleNodeLoopback,
+    node_init_tx: oneshot::Sender<bool>,
+    bg_signal: &ShutdownSignal,
+) -> JoinHandle<()> {
+    tokio::spawn(run_node_controller_with_ready(
+        loopback.clone(),
+        config.node_name.clone(),
+        config.pod_cidr,
+        Some(node_init_tx),
+        bg_signal.clone(),
+    ))
+}
+
+/// Spawns the long-running default-ServiceAccount controller (retries internally).
+fn spawn_sa_controller(
+    config: &ServerConfig,
+    loopback: &SingleNodeLoopback,
+    bg_signal: &ShutdownSignal,
+) -> JoinHandle<()> {
+    tokio::spawn(run_default_sa_controller(
+        loopback.clone(),
+        config.automount_default_sa_token,
+        bg_signal.clone(),
+    ))
+}
+
 /// Spawns the node-lifecycle and default-ServiceAccount controllers (started
 /// only after the RBAC syncer's initial healthy snapshot).
 fn spawn_controllers(
@@ -871,30 +919,144 @@ fn spawn_controllers(
     bg_signal: &ShutdownSignal,
 ) -> [JoinHandle<()>; 2] {
     [
-        tokio::spawn(run_node_controller_with_ready(
-            loopback.clone(),
-            config.node_name.clone(),
-            config.pod_cidr,
-            Some(node_init_tx),
-            bg_signal.clone(),
-        )),
-        tokio::spawn(run_default_sa_controller(
-            loopback.clone(),
-            config.automount_default_sa_token,
-            bg_signal.clone(),
-        )),
+        spawn_node_controller(config, loopback, node_init_tx, bg_signal),
+        spawn_sa_controller(config, loopback, bg_signal),
     ]
 }
 
+/// Initial backoff between failed degraded-bringup attempts.
+const DEGRADED_RETRY_INITIAL: Duration = Duration::from_millis(50);
+/// Backoff cap between failed degraded-bringup attempts.
+const DEGRADED_RETRY_MAX: Duration = Duration::from_secs(1);
+const _: () = assert!(DEGRADED_RETRY_INITIAL.as_millis() < DEGRADED_RETRY_MAX.as_millis());
+
+/// Sleeps the current `backoff` (cancellable) and doubles it up to
+/// [`DEGRADED_RETRY_MAX`]. Returns `false` once `cancel` fires.
+async fn backoff_or_cancel(cancel: &mut ShutdownSignal, backoff: &mut Duration) -> bool {
+    let wait = *backoff;
+    *backoff = (wait * 2).min(DEGRADED_RETRY_MAX);
+    tokio::select! {
+        () = cancel.cancelled() => false,
+        () = tokio::time::sleep(wait) => true,
+    }
+}
+
+/// Inputs of the cluster bootstrap deferred (on a degraded boot) until the
+/// admin repaired persisted RBAC.
+struct DeferredBootstrap {
+    store: RaftStore,
+    /// The startup-only bootstrap authorizer switch, raised ONLY for the
+    /// duration of each deferred bootstrap attempt (it matches the
+    /// `system:rk-bootstrap` username, which an external client can present
+    /// only with a cert minted from the cluster CA key -- already a full
+    /// `system:masters` credential).
+    active: Arc<AtomicBool>,
+    apiserver_port: u16,
+}
+
+impl DeferredBootstrap {
+    /// One attempt: re-decides the [`crate::authz::BootstrapPlan`] at one
+    /// consistent revision of the REPAIRED store, then runs the idempotent
+    /// bootstrap with the bootstrap authorizer raised (lowered again on every
+    /// path, including cancellation). Returns `None` if `cancel` fired.
+    async fn attempt(
+        &self,
+        loopback: &SingleNodeLoopback,
+        config: &ServerConfig,
+        cancel: &mut ShutdownSignal,
+    ) -> Option<bool> {
+        let plan = match load_rbac_for_startup(&self.store).await {
+            Ok(StartupRbac::Loaded(_, plan)) => plan,
+            Ok(StartupRbac::Corrupt { .. }) | Err(_) => return Some(false),
+        };
+        self.active.store(true, Ordering::Release);
+        let res = tokio::select! {
+            () = cancel.cancelled() => None,
+            res = Box::pin(bootstrap_cluster(
+                loopback,
+                &self.store,
+                config,
+                self.apiserver_port,
+                plan,
+            )) => Some(res.is_ok()),
+        };
+        self.active.store(false, Ordering::Release);
+        res
+    }
+
+    /// Retries [`Self::attempt`] with cancellable bounded backoff until it
+    /// succeeds (`true`) or `cancel` fires (`false`).
+    async fn run(
+        &self,
+        loopback: &SingleNodeLoopback,
+        config: &ServerConfig,
+        cancel: &mut ShutdownSignal,
+    ) -> bool {
+        let mut backoff = DEGRADED_RETRY_INITIAL;
+        loop {
+            match Box::pin(self.attempt(loopback, config, cancel)).await {
+                None => return false,
+                Some(true) => return true,
+                Some(false) => {}
+            }
+            if !backoff_or_cancel(cancel, &mut backoff).await {
+                return false;
+            }
+        }
+    }
+}
+
+/// Spawns the node controller until its initial abandoned-node
+/// reconciliation succeeds (`true`), retrying with cancellable bounded
+/// backoff; `false` once `cancel` fires. Every spawned task joins `tasks`.
+async fn reconcile_nodes_with_retry(
+    config: &ServerConfig,
+    loopback: &SingleNodeLoopback,
+    bg_signal: &ShutdownSignal,
+    cancel: &mut ShutdownSignal,
+    tasks: &mut Vec<JoinHandle<()>>,
+) -> bool {
+    let mut backoff = DEGRADED_RETRY_INITIAL;
+    loop {
+        let (node_init_tx, node_init_rx) = oneshot::channel();
+        tasks.push(spawn_node_controller(
+            config,
+            loopback,
+            node_init_tx,
+            bg_signal,
+        ));
+        let node_ok = tokio::select! {
+            () = cancel.cancelled() => return false,
+            res = node_init_rx => matches!(res, Ok(true)),
+        };
+        if node_ok {
+            return true;
+        }
+        if !backoff_or_cancel(cancel, &mut backoff).await {
+            return false;
+        }
+    }
+}
+
 /// Degraded-boot bringup: waits (unbounded, cancellable) for the live RBAC
-/// syncer's first clean snapshot after the admin repair, then starts the
-/// controllers, scheduler, and kubelet in the same gated order as healthy
-/// startup and flips `/readyz` to `200` once the Node is schedulable. Returns
-/// every task it spawned so [`ServerHandle::shutdown`] can join them.
+/// syncer's first clean snapshot after the admin repair, then runs the
+/// DEFERRED cluster bootstrap and starts the controllers, scheduler, and
+/// kubelet in the same gated order as healthy startup, flipping `/readyz` to
+/// `200` once the Node is schedulable.
+///
+/// Every stage retries with cancellable bounded exponential backoff
+/// ([`DEGRADED_RETRY_INITIAL`]..[`DEGRADED_RETRY_MAX`]) instead of giving up,
+/// so a transient gap in the repair (e.g. `ClusterRole/system:node` deleted
+/// but not yet recreated, making Node registration `403`) self-heals with no
+/// restart. A failed attempt leaves nothing running: a failed node controller
+/// exits on its own, and [`Kubelet::start`] fails before spawning any loop on
+/// a Node-registration error (its only failure while its pod informer runs).
+/// Returns every task it spawned so [`ServerHandle::shutdown`] can join them.
 #[allow(clippy::too_many_arguments)]
 async fn degraded_bringup(
     config: ServerConfig,
     loopback: SingleNodeLoopback,
+    deferred: DeferredBootstrap,
     scheduler: Scheduler<SingleNodeLoopback>,
     kubelet: Arc<KubeletInstance>,
     pipeline: Arc<ApiPipeline<RaftStore>>,
@@ -910,29 +1072,37 @@ async fn degraded_bringup(
     if !rbac_ok {
         return tasks;
     }
-    let (node_init_tx, node_init_rx) = oneshot::channel();
-    tasks.extend(spawn_controllers(
-        &config,
-        &loopback,
-        node_init_tx,
-        &bg_signal,
-    ));
-    let node_ok = tokio::select! {
-        () = cancel.cancelled() => false,
-        res = node_init_rx => matches!(res, Ok(true)),
-    };
-    if !node_ok {
+
+    // Stage 1: deferred bootstrap (skipped before HTTPS on a degraded boot).
+    if !Box::pin(deferred.run(&loopback, &config, &mut cancel)).await {
+        return tasks;
+    }
+
+    // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
+    tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
+    if !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks).await {
         return tasks;
     }
     let sched_sig = bg_signal.clone();
     tasks.push(tokio::spawn(async move {
         let _stats = scheduler.run(sched_sig).await;
     }));
-    let started = tokio::select! {
-        () = cancel.cancelled() => false,
-        res = Box::pin(kubelet.start()) => res.is_ok(),
-    };
-    while started && !cancel.is_triggered() {
+
+    // Stage 3: kubelet start (Node registration) + Node schedulable.
+    let mut backoff = DEGRADED_RETRY_INITIAL;
+    loop {
+        let started = tokio::select! {
+            () = cancel.cancelled() => return tasks,
+            res = Box::pin(kubelet.start()) => res.is_ok(),
+        };
+        if started {
+            break;
+        }
+        if !backoff_or_cancel(&mut cancel, &mut backoff).await {
+            return tasks;
+        }
+    }
+    while !cancel.is_triggered() {
         let waited = Box::pin(wait_node_schedulable(
             &loopback,
             &kubelet,

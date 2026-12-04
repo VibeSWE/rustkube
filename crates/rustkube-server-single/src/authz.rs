@@ -3,8 +3,9 @@
 //! single-revision [`SnapshotStore`] loading helpers.
 //!
 //! No internal component uses `system:masters` bypass:
-//! * `system:rk-bootstrap` — startup-only narrow authorizer (permanently
-//!   deactivated before external HTTPS listeners start accepting) plus narrow
+//! * `system:rk-bootstrap` — startup-only narrow authorizer (deactivated
+//!   before external HTTPS listeners start accepting; re-raised only for the
+//!   duration of a degraded-boot deferred bootstrap attempt) plus narrow
 //!   persisted `ClusterRole` (`namespaces`, `serviceaccounts`, `services`).
 //! * `system:rk-rbac-syncer` — read-only `get/list/watch` on the four
 //!   `rbac.authorization.k8s.io` resources only.
@@ -469,8 +470,9 @@ pub fn bootstrap_cluster_role_bindings(node_name: &str) -> Vec<ClusterRoleBindin
 
 /// Startup-only narrow authorizer for `system:rk-bootstrap`.
 ///
-/// Active ONLY while `active` is `true` (during pre-HTTPS bootstrap) and
-/// permanently deactivated BEFORE external HTTPS listeners start accepting.
+/// Active ONLY while `active` is `true`: during pre-HTTPS bootstrap
+/// (deactivated BEFORE external HTTPS listeners start accepting) and, on a
+/// degraded boot, for the duration of each deferred bootstrap attempt.
 /// Never grants `system:masters` or access to Pods, Secrets, ConfigMaps, or Nodes.
 struct BootstrapPhaseAuthorizer {
     active: Arc<AtomicBool>,

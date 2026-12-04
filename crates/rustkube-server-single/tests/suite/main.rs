@@ -45,9 +45,10 @@ use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
     BOOTSTRAP_VERSION_KEY, BootstrapMarker, BootstrapPlan, CURRENT_BOOTSTRAP_VERSION,
     KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, RBAC_UNHEALTHY_DENY_REASON,
-    bootstrap_identity, encode_legacy_bootstrap_marker, load_rbac_from_store_consistent,
-    load_rbac_snapshot_from_store, node_controller_identity, parse_bootstrap_marker,
-    rbac_syncer_identity, serviceaccount_controller_identity,
+    bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
+    encode_legacy_bootstrap_marker, load_rbac_from_store_consistent, load_rbac_snapshot_from_store,
+    node_controller_identity, parse_bootstrap_marker, rbac_syncer_identity,
+    serviceaccount_controller_identity,
 };
 use rustkube_server_single::controllers::RbacSnapshotSource;
 use rustkube_server_single::pki::create_dir_all_durable_with_sync;
@@ -4919,6 +4920,175 @@ async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
         .expect("degraded shutdown must not hang")
         .unwrap();
     drop(open_durable_store_direct(dir.path()));
+}
+
+/// [R6 P1-1/P1-2] Shared driver: corrupts `ClusterRoleBinding/system:node`
+/// (`corrupt_binding`) or `ClusterRole/system:node` on a `v2-complete` store,
+/// restarts (HTTPS MUST bind degraded: bootstrap is deferred), break-glass
+/// deletes it, waits until the syncer's clean snapshot WITHOUT it made the
+/// kubelet's Node registration `403`, then recreates it and asserts
+/// `degraded_bringup` retries to `/readyz` `200` + a Running Pod with NO restart.
+#[allow(clippy::cognitive_complexity)]
+async fn degraded_recovery_through_missing_system_node(node: &str, corrupt_binding: bool) {
+    let dir = TempDir::new().unwrap();
+    SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    let key: &[u8] = if corrupt_binding {
+        b"/registry/clusterrolebindings/system:node"
+    } else {
+        b"/registry/clusterroles/system:node"
+    };
+    let store = open_durable_store_direct(dir.path());
+    store
+        .txn(TxnRequest::put(
+            key,
+            b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+        ))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .expect("corrupt system:node RBAC must NOT abort startup (bootstrap is deferred)");
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let readyz = || raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds);
+    let (code, body) = readyz().await;
+    assert_eq!(
+        code, 503,
+        "degraded HTTPS must be reachable with /readyz 503: {body}"
+    );
+    let carol = RequestContext::new(Identity::new("carol").with_group("system:authenticated"));
+    let denied = handle
+        .loopback()
+        .list_typed::<CmObj>(
+            &carol,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
+        .await
+        .expect_err("non-admin RBAC must fail closed while degraded");
+    assert_eq!(denied.status_code(), Some(403));
+
+    let admin = RequestContext::new(Identity::default());
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let break_glass = DeleteOptions {
+        ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+        ..DeleteOptions::default()
+    };
+    let scope = NamespaceScope::Cluster;
+    let deleted = if corrupt_binding {
+        remote
+            .delete_typed::<CrbObj>(&admin, scope, "system:node", &break_glass)
+            .await
+            .map(drop)
+    } else {
+        remote
+            .delete_typed::<CrObj>(&admin, scope, "system:node", &break_glass)
+            .await
+            .map(drop)
+    };
+    deleted.expect("system:masters must break-glass delete the corrupt entry");
+
+    // Clean snapshot WITHOUT the object -> deferred bootstrap succeeds, but the
+    // kubelet's Node registration is denied: bringup must keep retrying.
+    let node_user = format!("system:node:{node}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle.audit().any(|r| {
+        r.username == node_user
+            && r.resource == "nodes"
+            && r.verb == "create"
+            && r.status_code == 403
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "kubelet Node registration must hit 403"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !handle.is_ready(),
+        "cannot be Ready while system:node RBAC is missing"
+    );
+    assert_eq!(readyz().await.0, 503);
+
+    let created = if corrupt_binding {
+        let crb = bootstrap_cluster_role_bindings(node)
+            .into_iter()
+            .find(|b| b.metadata.name == "system:node")
+            .unwrap();
+        remote
+            .create_typed(&admin, &CrbObj(crb), &CreateOptions::default())
+            .await
+            .map(drop)
+    } else {
+        let cr = bootstrap_cluster_roles()
+            .into_iter()
+            .find(|r| r.metadata.name == "system:node")
+            .unwrap();
+        remote
+            .create_typed(&admin, &CrObj(cr), &CreateOptions::default())
+            .await
+            .map(drop)
+    };
+    created.expect("admin must recreate system:node RBAC");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (code, _) = readyz().await;
+        if code == 200 && handle.is_ready() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "degraded_bringup must retry to /readyz 200 with NO restart (got {code})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    remote
+        .create_typed(
+            &admin,
+            &sample_pod("default", "r6-pod"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod =
+        wait_for_pod_running(&remote, &admin, "default", "r6-pod", Duration::from_secs(5)).await;
+    assert_eq!(pod.spec.node_name, node);
+    handle.shutdown().await.unwrap();
+    drop(open_durable_store_direct(dir.path()));
+}
+
+/// [R6 P1-1] Corrupt `ClusterRoleBinding/system:node` (read by bootstrap) on a
+/// `v2-complete` store no longer aborts startup before HTTPS binds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_p1_1_corrupt_system_node_binding_defers_bootstrap_and_recovers() {
+    Box::pin(degraded_recovery_through_missing_system_node(
+        "r6-binding-node",
+        true,
+    ))
+    .await;
+}
+
+/// [R6 P1-2] Deleting corrupt `ClusterRole/system:node` then recreating it after
+/// the kubelet's Node registration was denied `403` recovers with NO restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6_p1_2_corrupt_system_node_role_retries_bringup_after_403() {
+    Box::pin(degraded_recovery_through_missing_system_node(
+        "r6-role-node",
+        false,
+    ))
+    .await;
 }
 
 async fn set_admin_cordon<C: RkClient>(client: &C, ctx: &RequestContext, node: &str) {
