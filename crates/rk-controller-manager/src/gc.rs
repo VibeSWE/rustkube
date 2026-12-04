@@ -1728,15 +1728,35 @@ impl GcState {
             );
             return Vec::new();
         }
+        // The FIRST UID-bearing typed callback (`Added`, `Modified` or
+        // `Deleted`) of a new clean relist ingests that relist's whole
+        // committed snapshot under ONE graph lock before this callback may
+        // rewire or withdraw anything: a blocker transfer (`dep-a` stops
+        // blocking, `dep-b` starts) delivered as `Modified(dep-a)` before
+        // `Modified(dep-b)` never exposes a 0-blocker owner.
+        let mut out = Vec::new();
+        if let Some(handle) = cache_handle.as_ref() {
+            let gens = (handle.generations)();
+            if gens.last_write_was_relist {
+                self.ingest_relist_snapshot_once(
+                    &gates,
+                    informer_id,
+                    handle,
+                    gens.relist_generation,
+                    &mut out,
+                );
+            }
+        }
         let was_gated = gates.contains_key(&key);
         if deleted {
-            return self.observe_typed_deleted_from(
+            out.extend(self.observe_typed_deleted_from(
                 &mut gates,
                 cache_handle.as_ref(),
                 &key,
                 meta,
                 was_gated,
-            );
+            ));
+            return out;
         }
 
         // Never let a stale replay (e.g. startup queue seeding or resync) of
@@ -1748,7 +1768,7 @@ impl GcState {
             .and_then(|h| (h.get)(&meta.namespace, &meta.name))
         {
             if !cur.uid.is_empty() && cur.uid != meta.uid {
-                return Vec::new();
+                return out;
             }
         }
 
@@ -1756,7 +1776,7 @@ impl GcState {
             .get(&key)
             .is_some_and(|gate| !typed_gate_clears(gate, &meta.resource_version))
         {
-            return Vec::new();
+            return out;
         }
         // When a coordinate was gated under `typed_uidless`, ignore `old` so
         // UID repair on `Modified` always triggers orphan / foreground work.
@@ -1806,7 +1826,8 @@ impl GcState {
                 self.monitor_synced();
             }
         }
-        keys
+        out.extend(keys);
+        out
     }
 
     fn observe_typed_deleted_from(
@@ -2045,8 +2066,8 @@ impl GcState {
     /// Ingests every UID-bearing, non-gated item of informer `informer_id`'s
     /// committed relist snapshot into the graph — at most once per
     /// `relist_generation`, and only while that relist is still the store's
-    /// last write — so a relist's withdrawals never run ahead of the
-    /// blockers it installed.
+    /// last write — so a relist's withdrawals (or a `Modified` dropping an
+    /// old blocking edge) never run ahead of the blockers it installed.
     fn ingest_relist_snapshot_once(
         &self,
         gates: &BTreeMap<TypedGateKey, TypedGate>,
@@ -2085,21 +2106,25 @@ impl GcState {
         items: &[ObjectMeta],
         keys: &mut Vec<GcKey>,
     ) {
-        for item in items {
-            let item_key = TypedGateKey::new(informer_id, &handle.api_version, &handle.kind, item);
-            if !gates.contains_key(&item_key) {
-                let (_, k) = self.with_graph(|g| {
-                    g.observe_checked_from_source(
+        // ONE graph lock across the whole pass: no foreground worker can
+        // observe the graph mid-snapshot (e.g. after `dep-a` dropped its
+        // blocking edge but before `dep-b` installed its own).
+        self.with_graph(|g| {
+            for item in items {
+                let item_key =
+                    TypedGateKey::new(informer_id, &handle.api_version, &handle.kind, item);
+                if !gates.contains_key(&item_key) {
+                    let (_, k) = g.observe_checked_from_source(
                         informer_id,
                         item,
                         None,
                         &handle.api_version,
                         &handle.kind,
-                    )
-                });
-                keys.extend(k);
+                    );
+                    keys.extend(k);
+                }
             }
-        }
+        });
     }
 
     fn pre_gate_rv_for(

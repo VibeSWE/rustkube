@@ -19,6 +19,12 @@
 //!    RV + continue token + UID-less item at RV 20) and (b) a page 1 at RV 20
 //!    whose continuation answers `410 Gone` both advance the watermark, so a
 //!    subsequent empty LIST at RV 15 is rejected.
+//!
+//! R13 P1: a clean typed relist transferring the ONLY blocker of a
+//! foreground-deleting owner from `dep-a` to `dep-b` (both `Modified`,
+//! delivered in key order `dep-a` before `dep-b`) never shows the owner 0
+//! blockers after the `Modified(dep-a)` callback: the first callback of the
+//! relist ingests the whole committed snapshot under one graph lock.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -679,4 +685,113 @@ async fn r12_4b_continuation_410_keeps_page1_watermark() {
     )
     .await;
     stop(h).await;
+}
+
+// ---------------------------------------------------------------------------
+// R13 P1: two-`Modified` blocker transfer never exposes 0 blockers
+// ---------------------------------------------------------------------------
+
+fn dep_of(ns: &str, name: &str, uid: &str, rv: &str, block: bool) -> Kube<ConfigMap> {
+    kube_cm(
+        ns,
+        name,
+        uid,
+        rv,
+        vec![owner_ref("v1", "ConfigMap", "a-owner", "uid-owner", block)],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r13_p1_relist_two_modified_blocker_transfer_never_exposes_zero_blockers() {
+    let ns = "r13p1";
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let (w1, w1_stream) = MockWatchStream::pair();
+    let (_w2, w2_stream) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_stream);
+    mock.enqueue_watch(w2_stream);
+
+    // `a-owner` sorts BEFORE `dep-a` / `dep-b`, so the relist delivers
+    // `Modified(a-owner)` (foreground deletion starts while `dep-a` still
+    // blocks) then `Modified(dep-a)` (stops blocking) then `Modified(dep-b)`
+    // (starts blocking).
+    let owner = kube_cm(ns, "a-owner", "uid-owner", "5", Vec::new());
+    seed_cm(&mock, &owner);
+    seed_cm(&mock, &dep_of(ns, "dep-a", "uid-a", "6", true));
+    seed_cm(&mock, &dep_of(ns, "dep-b", "uid-b", "7", false));
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let log: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (hook_armed, hook_log) = (Arc::clone(&armed), Arc::clone(&log));
+    let rig = Rig::start(
+        &mock,
+        "r13-p1-gc",
+        |_, _| Vec::new(),
+        move |inf, state| {
+            let state = state.clone();
+            vec![inf.add_sync_handler(move |ev| {
+                if hook_armed.load(Ordering::SeqCst) {
+                    let n = state
+                        .graph
+                        .lock()
+                        .unwrap()
+                        .blocking_dependents("uid-owner")
+                        .len();
+                    hook_log.lock().unwrap().push((event_label(ev), n));
+                }
+            })]
+        },
+    )
+    .await;
+    until("owner blocked by dep-a only", || {
+        rig.state.monitors_synced() && rig.blockers("uid-owner") == ["uid-a"]
+    })
+    .await;
+
+    // One clean relist: owner enters foreground deletion, `dep-a` stops
+    // blocking and `dep-b` starts blocking — all three `Modified`.
+    seed_cm(&mock, &fg_deleting_cm(ns, "a-owner", "uid-owner", "10"));
+    seed_cm(&mock, &dep_of(ns, "dep-a", "uid-a", "11", false));
+    seed_cm(&mock, &dep_of(ns, "dep-b", "uid-b", "12", true));
+    bump_mock_revision(&mock, ns, 13).await;
+    armed.store(true, Ordering::SeqCst);
+    rig.relist_via(&w1, "clean relist committed").await;
+    until("relist Modified(dep-b) delivered", || {
+        log.lock().unwrap().iter().any(|(l, _)| l == "mod:dep-b")
+    })
+    .await;
+    armed.store(false, Ordering::SeqCst);
+
+    let seen = log.lock().unwrap().clone();
+    let pos = |label: &str| seen.iter().position(|(l, _)| l == label);
+    let (mod_owner, mod_a, mod_b) = (pos("mod:a-owner"), pos("mod:dep-a"), pos("mod:dep-b"));
+    assert!(
+        mod_owner.is_some() && mod_a.is_some() && mod_b.is_some(),
+        "relist deltas: {seen:?}"
+    );
+    assert!(
+        mod_owner < mod_a && mod_a < mod_b,
+        "key-ordered delivery: {seen:?}"
+    );
+    let after_mod_a = seen.get(mod_a.unwrap()).map(|(_, n)| *n);
+    assert!(
+        after_mod_a.is_some_and(|n| n >= 1),
+        "owner observed 0 blockers right after Modified(dep-a): {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(_, n)| *n >= 1),
+        "owner observed 0 blockers after an intermediate callback: {seen:?}"
+    );
+
+    consistently(
+        "dep-b is the foreground owner's only blocker; finalizer never removed",
+        Duration::from_millis(300),
+        || {
+            rig.state.monitors_synced()
+                && rig.blockers("uid-owner") == ["uid-b"]
+                && rig.finalizers_removed() == 0
+        },
+    )
+    .await;
+
+    rig.stop().await;
 }
