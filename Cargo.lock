@@ -741,6 +741,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-proxy-spike"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-cni",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rk-store-api"
 version = "0.0.1"
 dependencies = [

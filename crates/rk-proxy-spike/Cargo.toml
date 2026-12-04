@@ -1,0 +1,20 @@
+[package]
+name = "rk-proxy-spike"
+description = "Phase-0 spike (spike-tailscale-hybrid-proxy): pure-Rust nfnetlink concatenated nftables DNAT, Tailscale fwmark isolation, 1280-MTU per-route clamping, and eBPF SK_STORAGE/NO_PREALLOC probe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-cni.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
