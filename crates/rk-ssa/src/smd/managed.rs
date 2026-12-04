@@ -698,8 +698,7 @@ pub fn apply(
     // `LastAppliedUpdater`: keep `last-applied-configuration` in sync when
     // `kubectl` SSA writes to an object that already carries the annotation.
     if t.manager == KUBECTL_FIELD_MANAGER && has_last_applied(&applied.object) {
-        let value = build_last_applied(config);
-        set_last_applied(&mut applied.object, value);
+        update_last_applied(&mut applied.object, config);
         applied.changed = !equals(&live, &applied.object);
     }
     Ok(applied)
@@ -765,10 +764,19 @@ fn allowed_conflicts_from_last_applied(t: &Target<'_>, live: &Value) -> Option<F
         return None;
     }
     let la_api_version = parsed.get("apiVersion").and_then(Value::as_str)?;
-    if la_api_version != t.api_version {
+    let la_kind = parsed.get("kind").and_then(Value::as_str)?;
+    if la_api_version != t.api_version || la_kind != t.kind {
         return None;
     }
     let (reg, ty) = (t.reg(), t.ty());
+    // Upstream `lastappliedmanager.go:112`: strictly convert/validate `live`
+    // against the target schema (including associative-list key uniqueness)
+    // before granting any migration exception; fail closed if invalid.
+    let mut live_walker = ToSet::validate_only(reg);
+    live_walker.walk(ty, live, &mut Vec::new());
+    if !live_walker.errs.is_empty() {
+        return None;
+    }
     let mut walker = ToSet::new(reg);
     walker.walk(ty, &parsed, &mut Vec::new());
     if !walker.errs.is_empty() {
@@ -798,53 +806,276 @@ fn has_last_applied(obj: &Value) -> bool {
     last_applied_annotation(obj).is_some()
 }
 
-/// `lastAppliedUpdater.buildLastApplied`: encodes `config` as compact JSON
-/// after stripping any nested `last-applied-configuration` annotation.
-fn build_last_applied(config: &Value) -> String {
-    let mut copy = config.clone();
-    if let Some(meta) = copy
+/// Bounded streaming JSON encoder for `last-applied-configuration` that
+/// aborts early as soon as the output would exceed `limit` bytes without
+/// cloning or materializing oversized configurations.
+struct BoundedJsonBuf {
+    buf: Vec<u8>,
+    scratch: Vec<u8>,
+    limit: usize,
+}
+
+const MAX_LAST_APPLIED_DEPTH: usize = 512;
+const LAST_APPLIED_STR_CHUNK: usize = 4096;
+
+impl BoundedJsonBuf {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(256).saturating_add(1)),
+            scratch: Vec::new(),
+            limit,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.buf.len())
+    }
+
+    fn push_byte(&mut self, b: u8) -> Result<(), ()> {
+        if self.buf.len() >= self.limit {
+            return Err(());
+        }
+        self.buf.push(b);
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        if bytes.len() > self.remaining() {
+            return Err(());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_json_str(&mut self, s: &str) -> Result<(), ()> {
+        // Escaped JSON string is always at least `s.len() + 2` bytes.
+        if s.len().saturating_add(2) > self.remaining() {
+            return Err(());
+        }
+        self.push_byte(b'"')?;
+        let mut rest = s;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(LAST_APPLIED_STR_CHUNK);
+            while end > 0 && !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            let (Some(chunk), Some(tail)) = (rest.get(..end), rest.get(end..)) else {
+                return Err(());
+            };
+            if chunk.is_empty() {
+                return Err(());
+            }
+            self.scratch.clear();
+            rk_api_meta::write_json_string(chunk, &mut self.scratch);
+            let Some(inner) = self.scratch.get(1..self.scratch.len().saturating_sub(1)) else {
+                return Err(());
+            };
+            if inner.len() > self.remaining() {
+                return Err(());
+            }
+            self.buf.extend_from_slice(inner);
+            rest = tail;
+        }
+        self.push_byte(b'"')
+    }
+
+    fn write_value(&mut self, v: &Value, depth: usize) -> Result<(), ()> {
+        if depth > MAX_LAST_APPLIED_DEPTH {
+            return Err(());
+        }
+        match v {
+            Value::Null => self.write_bytes(b"null"),
+            Value::Bool(true) => self.write_bytes(b"true"),
+            Value::Bool(false) => self.write_bytes(b"false"),
+            Value::Int(i) => {
+                use std::io::Write as _;
+                self.scratch.clear();
+                write!(&mut self.scratch, "{i}").map_err(|_| ())?;
+                if self.scratch.len() > self.remaining() {
+                    return Err(());
+                }
+                self.buf.extend_from_slice(&self.scratch);
+                Ok(())
+            }
+            Value::Float(f) => {
+                self.scratch.clear();
+                rk_api_meta::write_json_float(*f, &mut self.scratch);
+                if self.scratch.len() > self.remaining() {
+                    return Err(());
+                }
+                self.buf.extend_from_slice(&self.scratch);
+                Ok(())
+            }
+            Value::Str(s) => self.write_json_str(s),
+            Value::List(l) => {
+                self.push_byte(b'[')?;
+                for (i, elem) in l.iter().enumerate() {
+                    if i > 0 {
+                        self.push_byte(b',')?;
+                    }
+                    self.write_value(elem, depth + 1)?;
+                }
+                self.push_byte(b']')
+            }
+            Value::Map(m) => {
+                self.push_byte(b'{')?;
+                for (i, (k, val)) in m.iter().enumerate() {
+                    if i > 0 {
+                        self.push_byte(b',')?;
+                    }
+                    self.write_json_str(k)?;
+                    self.push_byte(b':')?;
+                    self.write_value(val, depth + 1)?;
+                }
+                self.push_byte(b'}')
+            }
+        }
+    }
+
+    fn write_annotations_map(
+        &mut self,
+        anns: &BTreeMap<String, Value>,
+        depth: usize,
+    ) -> Result<(), ()> {
+        self.push_byte(b'{')?;
+        let mut first = true;
+        for (k, v) in anns {
+            if k.as_str() == LAST_APPLIED_CONFIG_ANNOTATION {
+                continue;
+            }
+            if !core::mem::replace(&mut first, false) {
+                self.push_byte(b',')?;
+            }
+            self.write_json_str(k)?;
+            self.push_byte(b':')?;
+            // Upstream `unstructured/helpers.go`: `null` annotation map values
+            // serialize as `""`.
+            if v.is_null() {
+                self.write_bytes(b"\"\"")?;
+            } else {
+                self.write_value(v, depth + 1)?;
+            }
+        }
+        self.push_byte(b'}')
+    }
+
+    fn write_metadata_map(
+        &mut self,
+        meta: &BTreeMap<String, Value>,
+        depth: usize,
+    ) -> Result<(), ()> {
+        self.push_byte(b'{')?;
+        let mut first = true;
+        for (k, v) in meta {
+            if k.as_str() == "annotations" {
+                match v {
+                    Value::Null => continue,
+                    Value::Map(anns) => {
+                        if !core::mem::replace(&mut first, false) {
+                            self.push_byte(b',')?;
+                        }
+                        self.write_json_str(k)?;
+                        self.push_byte(b':')?;
+                        self.write_annotations_map(anns, depth + 1)?;
+                    }
+                    other => {
+                        if !core::mem::replace(&mut first, false) {
+                            self.push_byte(b',')?;
+                        }
+                        self.write_json_str(k)?;
+                        self.push_byte(b':')?;
+                        self.write_value(other, depth + 1)?;
+                    }
+                }
+                continue;
+            }
+            if !core::mem::replace(&mut first, false) {
+                self.push_byte(b',')?;
+            }
+            self.write_json_str(k)?;
+            self.push_byte(b':')?;
+            self.write_value(v, depth + 1)?;
+        }
+        self.push_byte(b'}')
+    }
+
+    fn write_root(&mut self, config: &Value) -> Result<(), ()> {
+        let Value::Map(root) = config else {
+            return self.write_value(config, 0);
+        };
+        self.push_byte(b'{')?;
+        for (i, (k, v)) in root.iter().enumerate() {
+            if i > 0 {
+                self.push_byte(b',')?;
+            }
+            self.write_json_str(k)?;
+            self.push_byte(b':')?;
+            if k.as_str() == "metadata" {
+                if let Value::Map(meta) = v {
+                    self.write_metadata_map(meta, 1)?;
+                    continue;
+                }
+            }
+            self.write_value(v, 1)?;
+        }
+        self.push_byte(b'}')
+    }
+}
+
+/// Encodes `config` for `last-applied-configuration` (compact JSON with nested
+/// `last-applied-configuration` stripped, `null` annotation values normalized
+/// to `""`, plus trailing `\n` matching upstream `unstructured/helpers.go`)
+/// iff the JSON payload fits within `max_json_bytes` (so the returned string
+/// is at most `max_json_bytes + 1` bytes).
+pub(super) fn encode_last_applied_bounded(config: &Value, max_json_bytes: usize) -> Option<String> {
+    let mut writer = BoundedJsonBuf::new(max_json_bytes);
+    writer.write_root(config).ok()?;
+    writer.buf.push(b'\n');
+    String::from_utf8(writer.buf).ok()
+}
+
+/// `internal.SetLastApplied`: updates `last-applied-configuration` on `obj`
+/// using a bounded streaming encoder capped to the remaining
+/// `TOTAL_ANNOTATION_SIZE_LIMIT` (`256 KiB`) budget; drops the annotation if
+/// total annotation size (including the trailing `\n`) would exceed the limit.
+fn update_last_applied(obj: &mut Value, config: &Value) {
+    let Some(anns_map) = obj
         .as_map_mut()
         .and_then(|m| m.get_mut("metadata"))
         .and_then(Value::as_map_mut)
-    {
-        match meta.get_mut("annotations") {
-            Some(Value::Map(anns)) => {
-                anns.remove(LAST_APPLIED_CONFIG_ANNOTATION);
-            }
-            Some(Value::Null) => {
-                meta.remove("annotations");
-            }
-            _ => {}
+        .and_then(|m| m.get_mut("annotations"))
+        .and_then(Value::as_map_mut)
+    else {
+        return;
+    };
+    // Match upstream `unstructured/helpers.go`: `null` annotation map values
+    // become `""` when reading/writing annotations and computing total size.
+    let mut other_bytes = 0_usize;
+    for (k, v) in anns_map.iter_mut() {
+        if v.is_null() {
+            *v = Value::Str(String::new());
+        }
+        if k.as_str() != LAST_APPLIED_CONFIG_ANNOTATION {
+            other_bytes = other_bytes
+                .saturating_add(k.len())
+                .saturating_add(v.as_str().map_or(0, str::len));
         }
     }
-    String::from_utf8(copy.to_json()).unwrap_or_default()
-}
-
-/// `internal.SetLastApplied`: updates `last-applied-configuration` on `obj`,
-/// dropping it if total annotation size would exceed `256 KiB`
-/// (`ValidateAnnotationsSize`).
-fn set_last_applied(obj: &mut Value, value: String) {
-    let Some(root) = obj.as_map_mut() else {
+    let overhead = other_bytes
+        .saturating_add(LAST_APPLIED_CONFIG_ANNOTATION.len())
+        .saturating_add(1); // trailing '\n'
+    let Some(json_budget) =
+        rk_api_meta::validation::TOTAL_ANNOTATION_SIZE_LIMIT.checked_sub(overhead)
+    else {
+        anns_map.remove(LAST_APPLIED_CONFIG_ANNOTATION);
         return;
     };
-    let meta = root
-        .entry("metadata".to_owned())
-        .or_insert_with(|| Value::Map(BTreeMap::new()));
-    let Some(meta_map) = meta.as_map_mut() else {
-        return;
-    };
-    let anns = meta_map
-        .entry("annotations".to_owned())
-        .or_insert_with(|| Value::Map(BTreeMap::new()));
-    let Some(anns_map) = anns.as_map_mut() else {
-        return;
-    };
-    anns_map.insert(LAST_APPLIED_CONFIG_ANNOTATION.to_owned(), Value::Str(value));
-    let total: usize = anns_map
-        .iter()
-        .map(|(k, v)| k.len().saturating_add(v.as_str().map_or(0, str::len)))
-        .fold(0_usize, usize::saturating_add);
-    if total > rk_api_meta::validation::TOTAL_ANNOTATION_SIZE_LIMIT {
+    if let Some(encoded) = encode_last_applied_bounded(config, json_budget) {
+        anns_map.insert(
+            LAST_APPLIED_CONFIG_ANNOTATION.to_owned(),
+            Value::Str(encoded),
+        );
+    } else {
         anns_map.remove(LAST_APPLIED_CONFIG_ANNOTATION);
     }
 }

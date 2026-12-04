@@ -1309,7 +1309,103 @@ class Runner:
         return self.failed == 0
 
 
-def _expected_apply_ssa_step_ids() -> frozenset[str]:
+GOLDEN_APPLY_SSA_DIR = (
+    SKEW_DIR / "golden" / "kube-apiserver-v1.37.3" / "control-plane" / "apply-ssa"
+)
+
+# Frozen independent 29-step baseline for `GROUPS["apply-ssa"]`, cross-checked
+# against the pinned upstream kube-apiserver v1.37.3 golden transcripts so
+# removing a step from `group.build()` can never silently lower the threshold.
+EXPECTED_APPLY_SSA_STEP_IDS: frozenset[str] = frozenset(
+    {
+        "files",
+        "ssa-create",
+        "ssa-managed-fields",
+        "ssa-managed-fields-hidden",
+        "ssa-managed-fields-hidden-yaml",
+        "ssa-managed-fields-shown-yaml",
+        "ssa-managed-fields-raw",
+        "ssa-reapply",
+        "ssa-conflict",
+        "ssa-force-conflicts",
+        "ssa-force-verify",
+        "ssa-shared-ownership",
+        "ssa-shared-verify",
+        "ssa-release-field",
+        "ssa-release-verify",
+        "ssa-remove-field",
+        "ssa-remove-verify",
+        "ssa-diff-changed",
+        "ssa-diff-unchanged",
+        "ssa-dry-run",
+        "ssa-dry-run-not-persisted",
+        "ssa-strict-validation",
+        "ssa-deployment",
+        "ssa-deployment-defaults",
+        "migrate-csa-create",
+        "migrate-csa-managers",
+        "migrate-to-ssa",
+        "migrate-verify",
+        "migrate-back-to-csa",
+    }
+)
+
+
+def _expected_apply_ssa_baseline(
+    slots: list[str],
+) -> tuple[frozenset[str], dict[str, int], frozenset[str]]:
+    """Return `(expected_step_ids, golden_rcs, require_zero_rc_ids)` validated
+    independently against both `EXPECTED_APPLY_SSA_STEP_IDS` (29 steps) and the
+    pinned golden transcripts in `GOLDEN_APPLY_SSA_DIR`."""
+    expect(
+        len(EXPECTED_APPLY_SSA_STEP_IDS) == 29,
+        f"expected 29 frozen baseline apply-ssa steps, got {len(EXPECTED_APPLY_SSA_STEP_IDS)}",
+    )
+    golden_rcs: dict[str, int] | None = None
+    for slot in slots:
+        golden_path = GOLDEN_APPLY_SSA_DIR / f"kubectl-{slot}.json"
+        expect(
+            golden_path.is_file(),
+            f"missing pinned golden apply-ssa transcript for slot {slot}: {golden_path}",
+        )
+        golden = json.loads(golden_path.read_text())
+        golden_steps = golden.get("steps") or []
+        golden_ids = [str(s.get("id", "")) for s in golden_steps]
+        golden_set = frozenset(golden_ids)
+        expect(
+            len(golden_ids) == len(golden_set),
+            f"pinned golden {golden_path.name} has duplicate step IDs",
+        )
+        expect(
+            golden_set == EXPECTED_APPLY_SSA_STEP_IDS,
+            f"pinned golden {golden_path.name} step IDs drifted from frozen 29-step baseline: "
+            f"missing={sorted(EXPECTED_APPLY_SSA_STEP_IDS - golden_set)} "
+            f"extra={sorted(golden_set - EXPECTED_APPLY_SSA_STEP_IDS)}",
+        )
+        slot_rcs: dict[str, int] = {}
+        for s in golden_steps:
+            sid = str(s["id"])
+            expect(
+                s.get("status") == "pass",
+                f"pinned golden {golden_path.name}/{sid} has non-pass status {s.get('status')!r}",
+            )
+            rc_val = s.get("rc")
+            expect(
+                isinstance(rc_val, int),
+                f"pinned golden {golden_path.name}/{sid} missing integer rc: {rc_val!r}",
+            )
+            slot_rcs[sid] = rc_val
+        if golden_rcs is None:
+            golden_rcs = slot_rcs
+        else:
+            expect(
+                slot_rcs == golden_rcs,
+                f"pinned golden {golden_path.name} rc map differs across slots: {slot_rcs} vs {golden_rcs}",
+            )
+
+    if golden_rcs is None:
+        raise AssertionError("no kubectl slots selected for apply-ssa baseline")
+
     group = GROUPS["apply-ssa"]
     all_steps = group.build()
     all_ids = [s.id for s in all_steps]
@@ -1318,8 +1414,21 @@ def _expected_apply_ssa_step_ids() -> frozenset[str]:
         len(all_ids) == len(seen_ids),
         f"GROUPS['apply-ssa'] has duplicate step IDs: {len(all_ids)} steps vs {len(seen_ids)} unique",
     )
-    expect(bool(seen_ids), "GROUPS['apply-ssa'] has no steps")
-    return seen_ids
+    expect(
+        seen_ids == EXPECTED_APPLY_SSA_STEP_IDS,
+        f"GROUPS['apply-ssa'].build() drifted from 29-step golden baseline: "
+        f"missing={sorted(EXPECTED_APPLY_SSA_STEP_IDS - seen_ids)} "
+        f"extra={sorted(seen_ids - EXPECTED_APPLY_SSA_STEP_IDS)}",
+    )
+    unconstrained_rc_ids = frozenset(
+        s.id for s in all_steps if getattr(s, "rc", 0) is None
+    ) | frozenset({"migrate-back-to-csa"})
+    for sid in sorted(unconstrained_rc_ids):
+        expect(
+            golden_rcs.get(sid) == 0,
+            f"expected pinned golden rc == 0 for {sid}, got {golden_rcs.get(sid)!r}",
+        )
+    return EXPECTED_APPLY_SSA_STEP_IDS, golden_rcs, unconstrained_rc_ids
 
 
 def run_registered_apply_ssa_group(
@@ -1336,7 +1445,7 @@ def run_registered_apply_ssa_group(
     `tools/kubectl-skew-harness` (`--profile apiserver`) verbatim against the
     live `HarnessServer` for every selected kubectl slot."""
     group = GROUPS["apply-ssa"]
-    expected_step_ids = _expected_apply_ssa_step_ids()
+    expected_step_ids, golden_rcs, require_zero_rc_ids = _expected_apply_ssa_baseline(slots)
     skew_work = workdir / "skew-apply-ssa-work"
     skew_out = workdir / "skew-apply-ssa-out"
     skew_work.mkdir(parents=True, exist_ok=True)
@@ -1406,7 +1515,6 @@ def run_registered_apply_ssa_group(
         client_id = row["client"]
         seen_clients.add(client_id)
         ver = row["version"]
-        passed += int(row["pass"])
         skipped = int(row.get("skip", 0))
         transcript_path = skew_out / group.name / f"{client_id}.json"
         step_failures = 0
@@ -1425,10 +1533,21 @@ def run_registered_apply_ssa_group(
                 step_id = str(step.get("id", ""))
                 status = step.get("status")
                 if status == "pass":
-                    if step_id in passed_ids:
+                    step_rc = step.get("rc")
+                    expected_rc = 0 if step_id in require_zero_rc_ids else golden_rcs.get(step_id)
+                    if expected_rc is not None and step_rc != expected_rc:
+                        failed_ids.add(step_id)
+                        step_failures += 1
+                        err_snip = str(step.get("stderr") or "").strip().replace("\n", " | ")[:240]
+                        detail = f"expected rc={expected_rc}, got rc={step_rc!r}"
+                        if err_snip:
+                            detail = f"{detail} [stderr: {err_snip}]"
+                        failures.append(f"{client_id} ({ver}) skew-apply-ssa/{step_id}: {detail}")
+                    elif step_id in passed_ids:
                         step_failures += 1
                         failures.append(f"{client_id} ({ver}) skew-apply-ssa/{step_id}: duplicate passing step")
-                    passed_ids.add(step_id)
+                    else:
+                        passed_ids.add(step_id)
                 elif status == "fail":
                     failed_ids.add(step_id)
                     step_failures += 1
@@ -1463,6 +1582,7 @@ def run_registered_apply_ssa_group(
                 failures.append(
                     f"{client_id} ({ver}) skew-apply-ssa unexpected step(s): {unexpected_passed}"
                 )
+        passed += len(passed_ids & expected_step_ids)
         if row.get("cleanup_errors"):
             for ce in row["cleanup_errors"]:
                 step_failures += 1

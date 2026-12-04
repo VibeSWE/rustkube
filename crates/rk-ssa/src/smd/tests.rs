@@ -1255,7 +1255,10 @@ fn last_applied_manager_allows_kubectl_csa_to_ssa_migration_without_force() {
         .and_then(|a| a.get(LAST_APPLIED_CONFIG_ANNOTATION))
         .and_then(Value::as_str)
         .unwrap();
-    assert_eq!(updated_la, String::from_utf8(ssa_cfg.to_json()).unwrap());
+    assert_eq!(
+        updated_la,
+        format!("{}\n", String::from_utf8(ssa_cfg.to_json()).unwrap())
+    );
     // Re-applying identical config after annotation sync is a no-op (`changed == false`).
     live = out.object.clone();
     let idem = apply(
@@ -1412,4 +1415,247 @@ fn last_applied_updater_drops_oversized_annotation_and_manager_fails_closed_on_b
         .and_then(Value::as_map)
         .unwrap();
     assert!(!anns.contains_key(LAST_APPLIED_CONFIG_ANNOTATION));
+}
+
+#[test]
+fn last_applied_manager_rejects_missing_or_mismatched_kind() {
+    let cases = [
+        (
+            "missing kind",
+            r#"{"apiVersion":"v1","data":{"a":"1"},"metadata":{"name":"cm","namespace":"ns"}}"#,
+        ),
+        (
+            "mismatched kind",
+            r#"{"apiVersion":"v1","kind":"Secret","data":{"a":"1"},"metadata":{"name":"cm","namespace":"ns"}}"#,
+        ),
+    ];
+    for (label, last_applied) in cases {
+        let live = v(&format!(
+            r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:{last_applied:?}}}}},"data":{{"a":"1"}}}}"#
+        ));
+        let Tracked::Managed(csa_mf) = track_update(
+            &cm_target("kubectl-client-side-apply"),
+            &UpdateInput {
+                live: &v("{}"),
+                live_managed: &[],
+                live_uid: "",
+                new: &live,
+                new_managed: &[],
+            },
+        ) else {
+            panic!("expected tracked CSA create for {label}");
+        };
+        let err = apply(
+            &cm_target(KUBECTL_FIELD_MANAGER),
+            &live,
+            &csa_mf,
+            &cm(r#"{"a":"2"}"#),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), 409, "{label}: expected 409 Conflict");
+        let cs = conflicts_of(&err);
+        assert_eq!(cs.len(), 1, "{label}: {cs:?}");
+        assert_eq!(cs[0].path, ".data.a", "{label}: {cs:?}");
+    }
+}
+
+#[test]
+fn last_applied_manager_fails_closed_on_invalid_live_duplicate_env() {
+    let last_applied = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","namespace":"ns"},"spec":{"replicas":2,"template":{"spec":{"containers":[{"name":"app","image":"nginx:1"}]}}}}"#;
+    let live_dup = v(&format!(
+        r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"d","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:{last_applied:?}}}}},"spec":{{"replicas":2,"template":{{"spec":{{"containers":[{{"name":"app","image":"nginx:1","env":[{{"name":"DUP","value":"1"}},{{"name":"DUP","value":"2"}}]}}]}}}}}}}}"#
+    ));
+    let csa_mf = vec![dep_entry(
+        "kubectl-client-side-apply",
+        "Update",
+        r#"{"f:spec":{"f:replicas":{}}}"#,
+    )];
+    let ssa_cfg = v(
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","namespace":"ns"},"spec":{"replicas":3}}"#,
+    );
+    // Live object has duplicate env var names (`DUP`): strict conversion of
+    // `live` fails, so `LastAppliedManager` must fail closed and preserve 409.
+    let err = apply(
+        &deploy_target(KUBECTL_FIELD_MANAGER, ""),
+        &live_dup,
+        &csa_mf,
+        &ssa_cfg,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), 409);
+    let cs = conflicts_of(&err);
+    assert_eq!(cs.len(), 1, "{cs:?}");
+    assert_eq!(cs[0].path, ".spec.replicas");
+
+    // Positive control: with distinct env var names, the exact same migration succeeds.
+    let live_valid = v(&format!(
+        r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"d","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:{last_applied:?}}}}},"spec":{{"replicas":2,"template":{{"spec":{{"containers":[{{"name":"app","image":"nginx:1","env":[{{"name":"DUP1","value":"1"}},{{"name":"DUP2","value":"2"}}]}}]}}}}}}}}"#
+    ));
+    let ok = apply(
+        &deploy_target(KUBECTL_FIELD_MANAGER, ""),
+        &live_valid,
+        &csa_mf,
+        &ssa_cfg,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        ok.object.get("spec").and_then(|s| s.get("replicas")),
+        Some(&Value::Int(3))
+    );
+}
+
+#[test]
+fn last_applied_updater_matches_upstream_newline_and_null_annotations() {
+    let init_la = r#"{"apiVersion":"v1","data":{"a":"1"},"kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"}}"#;
+    let live = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{"empty-ann":null,{LAST_APPLIED_CONFIG_ANNOTATION:?}:{init_la:?}}}}},"data":{{"a":"1"}}}}"#
+    ));
+    let ssa_cfg = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","annotations":{{"empty-ann":null,{LAST_APPLIED_CONFIG_ANNOTATION:?}:"stale"}}}},"data":{{"a":"2"}}}}"#
+    ));
+    let out = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &live,
+        &[],
+        &ssa_cfg,
+        true,
+    )
+    .unwrap();
+    let anns = out
+        .object
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(Value::as_map)
+        .unwrap();
+    // Upstream `unstructured/helpers.go`: null annotation values normalize to `""`.
+    assert_eq!(anns.get("empty-ann"), Some(&Value::Str(String::new())));
+    let la = anns
+        .get(LAST_APPLIED_CONFIG_ANNOTATION)
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        la.ends_with('\n'),
+        "last-applied-configuration must end with trailing newline: {la:?}"
+    );
+    assert_eq!(
+        la,
+        "{\"apiVersion\":\"v1\",\"data\":{\"a\":\"2\"},\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{\"empty-ann\":\"\"},\"name\":\"cm\",\"namespace\":\"ns\"}}\n"
+    );
+    // Re-applying the same config is a no-op (`changed == false`).
+    let idem = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &out.object,
+        &out.managed_fields,
+        &ssa_cfg,
+        false,
+    )
+    .unwrap();
+    assert!(!idem.changed);
+}
+
+#[test]
+fn last_applied_updater_enforces_exact_256kib_boundary_and_bounded_budget() {
+    use rk_api_meta::validation::TOTAL_ANNOTATION_SIZE_LIMIT;
+
+    let init_la = r#"{"apiVersion":"v1","data":{"a":"1"},"kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"}}"#;
+    let live = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{"other":"abcd","null-ann":null,{LAST_APPLIED_CONFIG_ANNOTATION:?}:{init_la:?}}}}},"data":{{"a":"1"}}}}"#
+    ));
+    // Other annotations bytes: ("other" = 5 + "abcd" = 4) + ("null-ann" = 8 + "" = 0) = 17.
+    let other_bytes = "other".len() + "abcd".len() + "null-ann".len();
+
+    let empty_cfg = cm(r#"{"a":""}"#);
+    let base_json_len = empty_cfg.to_json().len();
+    let exact_payload_len = TOTAL_ANNOTATION_SIZE_LIMIT
+        - other_bytes
+        - LAST_APPLIED_CONFIG_ANNOTATION.len()
+        - 1 // trailing '\n'
+        - base_json_len;
+
+    // 1. Exactly at 256 KiB (including trailing `\n`): KEPT.
+    let exact_val = "x".repeat(exact_payload_len);
+    let exact_cfg = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns"}},"data":{{"a":{exact_val:?}}}}}"#
+    ));
+    let out_exact = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &live,
+        &[],
+        &exact_cfg,
+        true,
+    )
+    .unwrap();
+    let anns_exact = out_exact
+        .object
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(Value::as_map)
+        .unwrap();
+    let la_exact = anns_exact
+        .get(LAST_APPLIED_CONFIG_ANNOTATION)
+        .and_then(Value::as_str)
+        .expect("annotation at exact 256 KiB boundary must be kept");
+    assert!(la_exact.ends_with('\n'));
+    let total_exact: usize = anns_exact
+        .iter()
+        .map(|(k, v)| k.len() + v.as_str().map_or(0, str::len))
+        .sum();
+    assert_eq!(total_exact, TOTAL_ANNOTATION_SIZE_LIMIT);
+
+    // 2. One byte over 256 KiB (the trailing `\n` tips total to 256 KiB + 1): DROPPED.
+    let over_val = "x".repeat(exact_payload_len + 1);
+    let over_cfg = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns"}},"data":{{"a":{over_val:?}}}}}"#
+    ));
+    let out_over = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &live,
+        &[],
+        &over_cfg,
+        true,
+    )
+    .unwrap();
+    let anns_over = out_over
+        .object
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(Value::as_map)
+        .unwrap();
+    assert!(
+        !anns_over.contains_key(LAST_APPLIED_CONFIG_ANNOTATION),
+        "annotation 1 byte over 256 KiB (including trailing newline) must be dropped"
+    );
+
+    // 3. Escape-heavy string (`<` -> `\u003c`, 6x expansion) aborts under budget and drops.
+    let esc_val = "<".repeat(TOTAL_ANNOTATION_SIZE_LIMIT / 2);
+    let esc_cfg = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns"}},"data":{{"a":{esc_val:?}}}}}"#
+    ));
+    let out_esc = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &live,
+        &[],
+        &esc_cfg,
+        true,
+    )
+    .unwrap();
+    let anns_esc = out_esc
+        .object
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(Value::as_map)
+        .unwrap();
+    assert!(!anns_esc.contains_key(LAST_APPLIED_CONFIG_ANNOTATION));
+
+    // 4. Direct bounded encoder fail-fast checks.
+    assert!(super::managed::encode_last_applied_bounded(&over_cfg, 64).is_none());
+    let small_json_len = empty_cfg.to_json().len();
+    assert!(super::managed::encode_last_applied_bounded(&empty_cfg, small_json_len - 1).is_none());
+    let encoded_exact =
+        super::managed::encode_last_applied_bounded(&empty_cfg, small_json_len).unwrap();
+    assert_eq!(encoded_exact.len(), small_json_len + 1);
+    assert!(encoded_exact.ends_with('\n'));
 }

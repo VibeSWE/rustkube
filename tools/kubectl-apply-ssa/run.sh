@@ -30,7 +30,8 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
         exit 1
     fi
     cargo_pid=""
-    build_json_file=$(mktemp)
+    build_json_file=""
+    pending_build_signal=0
 
     pgid_has_live_procs() {
         local pgid="$1"
@@ -78,8 +79,12 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     }
 
     trap cleanup_build EXIT
-    trap 'on_build_signal 130' INT
-    trap 'on_build_signal 143' TERM
+    build_json_file=$(mktemp)
+
+    # Defer INT/TERM across background job launch so a signal arriving between
+    # `cargo ... &` and `cargo_pid=$!` never runs cleanup with an empty PID.
+    trap 'pending_build_signal=130' INT
+    trap 'pending_build_signal=143' TERM
 
     had_monitor=0
     [[ $- == *m* ]] && had_monitor=1
@@ -87,6 +92,16 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     (cd "$repo_root" && exec cargo "${cargo_args[@]}") >"$build_json_file" &
     cargo_pid=$!
     (( had_monitor )) || set +m
+
+    if (( pending_build_signal != 0 )); then
+        on_build_signal "${pending_build_signal}"
+    fi
+    trap 'on_build_signal 130' INT
+    trap 'on_build_signal 143' TERM
+    if (( pending_build_signal != 0 )); then
+        on_build_signal "${pending_build_signal}"
+    fi
+
     build_rc=0
     wait "$cargo_pid" || build_rc=$?
     cargo_pid=""
