@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use rk_api_meta::{DeleteOptions, ObjectMeta, OwnerReference, Preconditions, write_json_string};
@@ -72,18 +73,123 @@ pub struct GcNode {
     pub dependents: BTreeSet<Arc<str>>,
     /// `false` for virtual (not yet observed) owner nodes.
     pub observed: bool,
-    /// `apiVersion` of every served version (typed informer or metadata
-    /// monitor) currently observing this object. One monitor
-    /// losing sight of the UID (its own deletion event, relist diff, or a
-    /// `404` for its version) only removes ITS membership; the node leaves
-    /// the graph once no observer is left.
-    pub observers: BTreeSet<String>,
+    /// Per-observer snapshot, keyed by the `apiVersion` of every served
+    /// version (typed informer or metadata monitor) currently observing
+    /// this object. One monitor losing sight of the UID (its own deletion
+    /// event, relist diff, or a `404` for its version) only removes ITS
+    /// entry; the node leaves the graph once no observer is left.
+    ///
+    /// [`Self::owners`] (and the deletion flags) are always DERIVED from
+    /// the surviving observations (newest `resourceVersion` wins): a stale
+    /// observation delivered late by one version can never overwrite a
+    /// newer one delivered by another, and withdrawing a version restores
+    /// exactly what the surviving versions observed.
+    pub observations: BTreeMap<String, VersionObservation>,
     /// `deletionTimestamp != nil`.
     pub being_deleted: bool,
     /// Being deleted with the `foregroundDeletion` finalizer.
     pub deleting_dependents: bool,
     /// Being deleted with the `orphan` finalizer.
     pub orphaning: bool,
+}
+
+/// What ONE served version last observed of an object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VersionObservation {
+    /// Owner references as observed through this version.
+    pub owners: Vec<OwnerReference>,
+    /// `metadata.resourceVersion` of the observation.
+    pub resource_version: String,
+    /// `deletionTimestamp != nil`.
+    pub being_deleted: bool,
+    /// Being deleted with the `foregroundDeletion` finalizer.
+    pub foreground: bool,
+    /// Being deleted with the `orphan` finalizer.
+    pub orphaning: bool,
+}
+
+impl VersionObservation {
+    fn of(meta: &ObjectMeta) -> Self {
+        let being_deleted = meta.deletion_timestamp.is_some();
+        Self {
+            owners: meta.owner_references.clone(),
+            resource_version: meta.resource_version.clone(),
+            being_deleted,
+            foreground: being_deleted && has_finalizer(meta, FINALIZER_FOREGROUND),
+            orphaning: being_deleted && has_finalizer(meta, FINALIZER_ORPHAN),
+        }
+    }
+}
+
+/// The node state derived from its per-version observations.
+#[derive(Debug, Default)]
+pub(crate) struct Effective {
+    /// Served version the node is addressed through (live reads / writes).
+    pub(crate) api_version: String,
+    pub(crate) owners: Vec<OwnerReference>,
+    pub(crate) being_deleted: bool,
+    pub(crate) foreground: bool,
+    pub(crate) orphaning: bool,
+}
+
+/// Derives a node's effective state from its surviving observations.
+///
+/// * When every observation carries a numeric `resourceVersion`, only the
+///   NEWEST ones (highest RV) count: an older observation delivered late by
+///   another version never overrides them.
+/// * Otherwise (RVs incomparable) — and among observations tied at the
+///   newest RV — blocking protection is UNIONED: every reference any of
+///   them carries is kept, and a reference blocks when any of them says it
+///   blocks (fail closed: an owner is never released early).
+///
+/// The node keeps being addressed through `prefer` while it is among the
+/// winners (otherwise through the first winner).
+#[must_use]
+pub(crate) fn effective_observation(
+    observations: &BTreeMap<String, VersionObservation>,
+    prefer: &str,
+) -> Effective {
+    let rvs: Option<Vec<u64>> = observations
+        .values()
+        .map(|o| o.resource_version.parse::<u64>().ok())
+        .collect();
+    let newest = rvs.and_then(|v| v.into_iter().max());
+    let winners: Vec<(&String, &VersionObservation)> = observations
+        .iter()
+        .filter(|(_, o)| {
+            newest.is_none_or(|max| o.resource_version.parse::<u64>().ok() == Some(max))
+        })
+        .collect();
+    let api_version = winners
+        .iter()
+        .find(|(v, _)| v.as_str() == prefer)
+        .or_else(|| winners.first())
+        .map(|(v, _)| (*v).clone())
+        .unwrap_or_default();
+    let mut eff = Effective {
+        api_version,
+        ..Effective::default()
+    };
+    for (_, o) in &winners {
+        eff.being_deleted |= o.being_deleted;
+        eff.foreground |= o.foreground;
+        eff.orphaning |= o.orphaning;
+        for r in &o.owners {
+            match eff
+                .owners
+                .iter_mut()
+                .find(|e| same_ref_ignoring_block(e, r))
+            {
+                Some(e) => {
+                    if blocks(r) {
+                        e.block_owner_deletion = Some(true);
+                    }
+                }
+                None => eff.owners.push(r.clone()),
+            }
+        }
+    }
+    eff
 }
 
 fn has_finalizer(meta: &ObjectMeta, f: &str) -> bool {
@@ -110,6 +216,15 @@ fn same_ref(a: &OwnerReference, b: &OwnerReference) -> bool {
         && a.kind == b.kind
         && api_group(&a.api_version) == api_group(&b.api_version)
         && blocks(a) == blocks(b)
+}
+
+/// [`same_ref`] without `blockOwnerDeletion` (one reference as seen by
+/// several observations).
+fn same_ref_ignoring_block(a: &OwnerReference, b: &OwnerReference) -> bool {
+    a.uid == b.uid
+        && a.name == b.name
+        && a.kind == b.kind
+        && api_group(&a.api_version) == api_group(&b.api_version)
 }
 
 /// API group of an `apiVersion` (`"apps/v1"` → `"apps"`, `"v1"` → `""`).
@@ -233,7 +348,12 @@ impl DependencyGraph {
     /// Upstream add/update event processing; returns work items to enqueue.
     ///
     /// `api_version` identifies the observer (the served version whose
-    /// informer / monitor saw the object); see [`GcNode::observers`].
+    /// informer / monitor saw the object); see [`GcNode::observations`].
+    ///
+    /// An object without `metadata.uid` can not be placed in the graph and
+    /// is ignored HERE; every ingestion path must treat it as an integrity
+    /// failure and gate the collector (see [`GcState::note_typed_integrity`]
+    /// and the metadata monitors' UID-checked decoding).
     pub fn observe(
         &mut self,
         meta: &ObjectMeta,
@@ -246,15 +366,15 @@ impl DependencyGraph {
             return out;
         }
         let uid: Arc<str> = Arc::from(meta.uid.as_str());
-        let being_deleted = meta.deletion_timestamp.is_some();
         let prev = self.nodes.get(meta.uid.as_str()).cloned();
         let prev_owners = prev.as_ref().map(|p| p.owners.clone()).unwrap_or_default();
-        let mut observers = prev
-            .as_ref()
-            .filter(|p| p.observed)
-            .map(|p| p.observers.clone())
+        let prev_observed = prev.as_ref().filter(|p| p.observed);
+        let mut observations = prev_observed
+            .map(|p| p.observations.clone())
             .unwrap_or_default();
-        observers.insert(api_version.to_owned());
+        observations.insert(api_version.to_owned(), VersionObservation::of(meta));
+        let prefer = prev_observed.map_or(api_version, |p| p.api_version.as_str());
+        let eff = effective_observation(&observations, prefer);
         let mut dependents = prev
             .as_ref()
             .map(|p| p.dependents.clone())
@@ -291,63 +411,21 @@ impl DependencyGraph {
         }
         let node = GcNode {
             uid: Arc::clone(&uid),
-            api_version: api_version.to_owned(),
+            api_version: eff.api_version,
             kind: kind.to_owned(),
             namespace: meta.namespace.clone(),
             name: meta.name.clone(),
-            owners: meta.owner_references.clone(),
+            owners: eff.owners,
             dependents,
             observed: true,
-            observers,
-            being_deleted,
+            observations,
+            being_deleted: eff.being_deleted,
             deleting_dependents: prev.as_ref().is_some_and(|p| p.deleting_dependents)
-                || (being_deleted && has_finalizer(meta, FINALIZER_FOREGROUND)),
-            orphaning: being_deleted && has_finalizer(meta, FINALIZER_ORPHAN),
+                || eff.foreground,
+            orphaning: eff.orphaning,
         };
-        // ownerReference diffs (upstream `referencesDiffs` +
-        // `addUnblockedOwnersToDeleteQueue`) over the FULL normalized
-        // identity ([`same_ref`]), not just the UID: a reference whose name /
-        // kind / group (or `blockOwnerDeletion`) is corrected under the same
-        // UID is removed and re-added, so the edge is re-evaluated.
-        let added: Vec<OwnerReference> = meta
-            .owner_references
-            .iter()
-            .filter(|r| !prev_owners.iter().any(|p| same_ref(p, r)))
-            .cloned()
-            .collect();
-        let removed: Vec<OwnerReference> = prev_owners
-            .iter()
-            .filter(|p| !meta.owner_references.iter().any(|r| same_ref(p, r)))
-            .cloned()
-            .collect();
-        for r in &removed {
-            if blocks(r)
-                && self
-                    .nodes
-                    .get(r.uid.as_str())
-                    .is_some_and(|n| n.deleting_dependents)
-            {
-                out.push(GcKey::Delete(Arc::from(r.uid.as_str())));
-            }
-        }
-        for r in &meta.owner_references {
-            let unblocked = prev_owners
-                .iter()
-                .any(|p| p.uid == r.uid && blocks(p) && !blocks(r));
-            if unblocked
-                && self
-                    .nodes
-                    .get(r.uid.as_str())
-                    .is_some_and(|n| n.deleting_dependents)
-            {
-                out.push(GcKey::Delete(Arc::from(r.uid.as_str())));
-            }
-        }
         self.nodes.insert(Arc::clone(&uid), node.clone());
-        // Unwire stale identities FIRST so a corrected reference to the same
-        // UID is wired (or rejected) by the add below, never undone by it.
-        self.remove_dependent_from_owners(&uid, &removed);
-        self.add_dependent_to_owners(&node, &added, &mut out);
+        self.rewire(&node, &prev_owners, &mut out);
         // processTransitions.
         if deletion_starts_with(old, meta, FINALIZER_ORPHAN) {
             out.push(GcKey::Orphan(Arc::clone(&uid)));
@@ -360,6 +438,54 @@ impl DependencyGraph {
             out.push(GcKey::Delete(Arc::clone(&uid)));
         }
         out
+    }
+
+    /// Re-wires `node`'s owner edges after its EFFECTIVE owner references
+    /// changed from `prev_owners` to `node.owners` (upstream
+    /// `referencesDiffs` + `addUnblockedOwnersToDeleteQueue`), diffing the
+    /// FULL normalized identity ([`same_ref`]), not just the UID: a
+    /// reference whose name / kind / group (or `blockOwnerDeletion`) is
+    /// corrected under the same UID is removed and re-added, so the edge is
+    /// re-evaluated. `node` must already be stored.
+    fn rewire(&mut self, node: &GcNode, prev_owners: &[OwnerReference], out: &mut Vec<GcKey>) {
+        let added: Vec<OwnerReference> = node
+            .owners
+            .iter()
+            .filter(|r| !prev_owners.iter().any(|p| same_ref(p, r)))
+            .cloned()
+            .collect();
+        let removed: Vec<OwnerReference> = prev_owners
+            .iter()
+            .filter(|p| !node.owners.iter().any(|r| same_ref(p, r)))
+            .cloned()
+            .collect();
+        for r in &removed {
+            if blocks(r)
+                && self
+                    .nodes
+                    .get(r.uid.as_str())
+                    .is_some_and(|n| n.deleting_dependents)
+            {
+                out.push(GcKey::Delete(Arc::from(r.uid.as_str())));
+            }
+        }
+        for r in &node.owners {
+            let unblocked = prev_owners
+                .iter()
+                .any(|p| p.uid == r.uid && blocks(p) && !blocks(r));
+            if unblocked
+                && self
+                    .nodes
+                    .get(r.uid.as_str())
+                    .is_some_and(|n| n.deleting_dependents)
+            {
+                out.push(GcKey::Delete(Arc::from(r.uid.as_str())));
+            }
+        }
+        // Unwire stale identities FIRST so a corrected reference to the same
+        // UID is wired (or rejected) by the add below, never undone by it.
+        self.remove_dependent_from_owners(&node.uid, &removed);
+        self.add_dependent_to_owners(node, &added, out);
     }
 
     fn remove_node(&mut self, uid: &str) -> Vec<GcKey> {
@@ -386,7 +512,7 @@ impl DependencyGraph {
             // Keep a virtual tombstone so dependents can still be resolved.
             let mut tomb = node;
             tomb.observed = false;
-            tomb.observers.clear();
+            tomb.observations.clear();
             tomb.owners.clear();
             tomb.being_deleted = false;
             tomb.deleting_dependents = false;
@@ -408,21 +534,48 @@ impl DependencyGraph {
     /// Delete event (or relist-diff / `404` disappearance) for `meta` as
     /// seen by the observer of `api_version` only.
     ///
-    /// Only that observer's membership is dropped; while another served
-    /// version still observes the UID the node (and every blocking edge it
-    /// carries) stays in the graph. The node is removed once its LAST
-    /// observer lets go.
+    /// Only that observer's [`VersionObservation`] is dropped; while another
+    /// served version still observes the UID the node stays in the graph,
+    /// its owner edges are re-derived from the SURVIVING observations (a
+    /// stale withdrawn observation never outlives its version), and the
+    /// node is removed once its LAST observer lets go.
+    ///
+    /// When the withdrawal switches the version the node is addressed
+    /// through, the node — and every foreground-deleting owner it
+    /// references — is re-enqueued: a live read through the withdrawn
+    /// version may already have answered `404` and ended its work item.
     pub fn observe_deleted_by(&mut self, api_version: &str, meta: &ObjectMeta) -> Vec<GcKey> {
         let uid = meta.uid.as_str();
-        if let Some(n) = self.nodes.get_mut(uid) {
-            if n.observed {
-                n.observers.remove(api_version);
-                if let Some(next) = n.observers.iter().next() {
-                    if n.api_version == api_version {
-                        n.api_version.clone_from(next);
+        let Some(n) = self.nodes.get_mut(uid) else {
+            return Vec::new();
+        };
+        if n.observed {
+            n.observations.remove(api_version);
+            if !n.observations.is_empty() {
+                let prev_owners = core::mem::take(&mut n.owners);
+                let prev_version = core::mem::take(&mut n.api_version);
+                let eff = effective_observation(&n.observations, &prev_version);
+                n.api_version = eff.api_version;
+                n.owners = eff.owners;
+                n.being_deleted = eff.being_deleted;
+                n.deleting_dependents |= eff.foreground;
+                n.orphaning = eff.orphaning;
+                let node = n.clone();
+                let mut out = Vec::new();
+                self.rewire(&node, &prev_owners, &mut out);
+                if node.api_version != prev_version {
+                    out.push(GcKey::Delete(Arc::clone(&node.uid)));
+                    for o in &node.owners {
+                        if self
+                            .nodes
+                            .get(o.uid.as_str())
+                            .is_some_and(|on| on.deleting_dependents)
+                        {
+                            out.push(GcKey::Delete(Arc::from(o.uid.as_str())));
+                        }
                     }
-                    return Vec::new();
                 }
+                return out;
             }
         }
         self.remove_node(uid)
@@ -621,6 +774,9 @@ pub struct GcStats {
     /// (re)gated — e.g. a kind was registered — after the decision's
     /// blocker scan began.
     pub aborted_finalizations: AtomicU64,
+    /// Typed-informer objects delivered without `metadata.uid` (each one
+    /// gates the collector until replaced by a UID-bearing observation).
+    pub integrity_violations: AtomicU64,
 }
 
 /// Callback enqueuing a work item onto the collector's active workqueue.
@@ -642,6 +798,21 @@ pub struct GcState {
     /// monitor falling out of sync. A GC-finalizer removal decided under an
     /// older epoch is aborted ([`Self::stable_since`]).
     sync_epoch: Arc<AtomicU64>,
+    /// Serializes every gate RAISE ([`Self::monitor_started`], run
+    /// synchronously inside [`ResourceRegistry::register`]) with the
+    /// dispatch of every GC-finalizer PATCH ([`Self::dispatch_if_stable`]):
+    /// a finalizer removal is either handed to the transport strictly
+    /// before a registration's gate is raised, or it observes the raised
+    /// gate and is aborted — never in between.
+    gate: Arc<Mutex<()>>,
+    /// Typed-informer objects (`apiVersion|kind|namespace|name`) last
+    /// delivered WITHOUT `metadata.uid`. While any is present the
+    /// collector is gated exactly like an unsynced monitor.
+    typed_uidless: Arc<Mutex<BTreeSet<String>>>,
+    /// Test seam: the next finalizer dispatch parks on this before its
+    /// final gate check (see [`Self::pause_next_finalize_dispatch`]).
+    dispatch_pause: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    paused_dispatches: Arc<AtomicUsize>,
     enqueue: Arc<OnceLock<GcEnqueue>>,
 }
 
@@ -689,10 +860,112 @@ impl GcState {
         self.monitors_synced() && self.sync_epoch() == epoch
     }
 
-    /// Raises one monitor gate (and bumps the epoch, both before returning).
+    /// Raises one monitor gate (and bumps the epoch, both before returning)
+    /// under the dispatch gate lock (see [`Self::dispatch_if_stable`]).
     pub(crate) fn monitor_started(&self) {
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         self.pending_monitors.fetch_add(1, Ordering::SeqCst);
         self.sync_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Drives `dispatch` (a GC-finalizer PATCH) only if no gate was raised
+    /// since `epoch`; returns `None` WITHOUT ever polling it otherwise.
+    ///
+    /// The final [`Self::stable_since`] check and the FIRST poll of
+    /// `dispatch` — the poll that hands the request to the transport —
+    /// run under the same lock every gate raise takes, so a registration
+    /// racing the dispatch is linearized strictly before it (the PATCH is
+    /// aborted) or strictly after it (the PATCH was already sent, decided
+    /// on a graph that covered every kind registered at the time).
+    pub(crate) async fn dispatch_if_stable<F: Future>(
+        &self,
+        epoch: u64,
+        dispatch: F,
+    ) -> Option<F::Output> {
+        let mut dispatch = core::pin::pin!(dispatch);
+        let mut sent = false;
+        core::future::poll_fn(move |cx| {
+            if sent {
+                return dispatch.as_mut().poll(cx).map(Some);
+            }
+            let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.stable_since(epoch) {
+                return Poll::Ready(None);
+            }
+            sent = true;
+            dispatch.as_mut().poll(cx).map(Some)
+        })
+        .await
+    }
+
+    /// Records whether a typed informer delivered `meta` (of
+    /// `api_version` `kind`) with a usable `metadata.uid`.
+    ///
+    /// A UID-less object can not be placed in the dependency graph (it may
+    /// be a blocker the collector would otherwise never see), so it raises
+    /// a typed-integrity gate — exactly like an unsynced monitor, bumping
+    /// the sync epoch — that is lowered only once a later event (a clean
+    /// relist / resync / update, or the object's deletion) has replaced
+    /// EVERY UID-less object with a UID-bearing observation.
+    pub fn note_typed_integrity(
+        &self,
+        api_version: &str,
+        kind: &str,
+        meta: &ObjectMeta,
+        deleted: bool,
+    ) {
+        let key = format!("{api_version}|{kind}|{}|{}", meta.namespace, meta.name);
+        let broken = !deleted && meta.uid.is_empty();
+        let mut set = self
+            .typed_uidless
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if broken {
+            if set.insert(key) {
+                self.stats
+                    .integrity_violations
+                    .fetch_add(1, Ordering::Relaxed);
+                if set.len() == 1 {
+                    self.monitor_started();
+                }
+            }
+        } else if set.remove(&key) && set.is_empty() {
+            self.monitor_synced();
+        }
+    }
+
+    /// Test seam: parks the NEXT GC-finalizer removal after its first
+    /// gate check and before the final one at the dispatch boundary, until
+    /// the returned notify is signalled (counted by
+    /// [`Self::paused_dispatches`]).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pause_next_finalize_dispatch(&self) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self
+            .dispatch_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&release));
+        release
+    }
+
+    /// Test seam: finalizer dispatches parked so far.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn paused_dispatches(&self) -> usize {
+        self.paused_dispatches.load(Ordering::SeqCst)
+    }
+
+    async fn dispatch_pause_point(&self) {
+        let pause = self
+            .dispatch_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(release) = pause {
+            self.paused_dispatches.fetch_add(1, Ordering::SeqCst);
+            release.notified().await;
+        }
     }
 
     pub(crate) fn monitor_synced(&self) {
@@ -934,24 +1207,38 @@ where
         )
     }
 
-    async fn patch_meta(&self, node: &GcNode, body: Vec<u8>) -> Result<(), ControllerError> {
+    /// Merge-patches `node`'s metadata. Returns `Ok(false)` — WITHOUT
+    /// sending anything — when `gate` carries a decision epoch and a
+    /// monitor gate was raised since: the final [`GcState::stable_since`]
+    /// check runs AFTER the target is resolved in the registry, atomically
+    /// with the dispatch itself ([`GcState::dispatch_if_stable`]).
+    async fn patch_meta(
+        &self,
+        node: &GcNode,
+        body: Vec<u8>,
+        gate: Option<u64>,
+    ) -> Result<bool, ControllerError> {
         let Some(info) = self.resolve(&node.api_version, &node.kind) else {
-            return Ok(());
+            return Ok(true);
         };
         let target = Self::object_ref(&info, &node.namespace, &node.name);
-        match self
-            .ctx
-            .sink
-            .patch(
-                &self.ctx.request,
-                &target,
-                PatchBody::merge_patch(body),
-                &PatchOptions::default(),
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if is_not_found(&e) => Ok(()),
+        let opts = PatchOptions::default();
+        let dispatch = self.ctx.sink.patch(
+            &self.ctx.request,
+            &target,
+            PatchBody::merge_patch(body),
+            &opts,
+        );
+        let sent = match gate {
+            None => dispatch.await,
+            Some(epoch) => match self.state.dispatch_if_stable(epoch, dispatch).await {
+                Some(r) => r,
+                None => return Ok(false),
+            },
+        };
+        match sent {
+            Ok(_) => Ok(true),
+            Err(e) if is_not_found(&e) => Ok(true),
             Err(e) => Err(e),
         }
     }
@@ -1014,6 +1301,13 @@ where
         }
     }
 
+    fn note_aborted_finalization(&self) {
+        self.state
+            .stats
+            .aborted_finalizations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn note_unverifiable(&self) {
         self.state
             .stats
@@ -1063,14 +1357,22 @@ where
                 .cloned()
                 .collect();
             if !self.state.stable_since(epoch) {
-                self.state
-                    .stats
-                    .aborted_finalizations
-                    .fetch_add(1, Ordering::Relaxed);
+                self.note_aborted_finalization();
                 return Ok(false);
             }
-            match self.patch_meta(node, finalizers_patch(&rest, rv)).await {
-                Ok(()) => {
+            self.state.dispatch_pause_point().await;
+            // Re-checked at the dispatch boundary (after the registry
+            // lookup, atomically with sending the PATCH): a kind registered
+            // since the check above aborts the removal.
+            match self
+                .patch_meta(node, finalizers_patch(&rest, rv), Some(epoch))
+                .await
+            {
+                Ok(false) => {
+                    self.note_aborted_finalization();
+                    return Ok(false);
+                }
+                Ok(true) => {
                     self.state
                         .stats
                         .finalizers_removed
@@ -1104,10 +1406,10 @@ where
             };
             let rv = self.require_rv(&meta)?;
             match self
-                .patch_meta(node, owner_refs_patch(&refs, &node.uid, rv))
+                .patch_meta(node, owner_refs_patch(&refs, &node.uid, rv), None)
                 .await
             {
-                Ok(()) => return Ok(true),
+                Ok(_) => return Ok(true),
                 Err(e) if is_conflict(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -1198,10 +1500,7 @@ where
                 c.namespaced_owner_of_cluster_scoped = true;
                 return Ok(c);
             }
-            match self
-                .lookup(&r.api_version, &r.kind, &dep.namespace, &r.name)
-                .await?
-            {
+            match self.lookup_owner(dep, r).await? {
                 Lookup::Absent => c.dangling.push(r.clone()),
                 Lookup::Present(m) if m.uid != r.uid => c.dangling.push(r.clone()),
                 Lookup::Present(m)
@@ -1214,6 +1513,63 @@ where
             }
         }
         Ok(c)
+    }
+
+    /// Live lookup of the owner named by `r` (in `dep`'s namespace).
+    ///
+    /// The reference's own `apiVersion` may have been retired (`404`) while
+    /// the SAME owner is still served through another version of its
+    /// group + kind. Before an owner is ever declared absent, every
+    /// surviving served version — the versions the graph still observes
+    /// the owner UID through, then every other registered version of the
+    /// same group + kind — is tried, and the owner counts as present only
+    /// when one of them returns the same name, namespace and UID.
+    async fn lookup_owner(
+        &self,
+        dep: &GcNode,
+        r: &OwnerReference,
+    ) -> Result<Lookup, ControllerError> {
+        let first = self
+            .lookup(&r.api_version, &r.kind, &dep.namespace, &r.name)
+            .await?;
+        if !matches!(first, Lookup::Absent) {
+            return Ok(first);
+        }
+        for version in self.alternate_versions(r) {
+            if let Lookup::Present(m) = self
+                .lookup(&version, &r.kind, &dep.namespace, &r.name)
+                .await?
+            {
+                if m.uid == r.uid {
+                    return Ok(Lookup::Present(m));
+                }
+            }
+        }
+        Ok(Lookup::Absent)
+    }
+
+    /// Other served versions of `r`'s group + kind: first those the graph
+    /// observes `r.uid` through, then the registry's (deduplicated, never
+    /// `r.api_version` itself).
+    fn alternate_versions(&self, r: &OwnerReference) -> Vec<String> {
+        let group = api_group(&r.api_version);
+        let mut out: Vec<String> = self.state.with_graph(|g| {
+            g.nodes
+                .get(r.uid.as_str())
+                .filter(|n| n.observed && n.kind == r.kind)
+                .map(|n| n.observations.keys().cloned().collect())
+                .unwrap_or_default()
+        });
+        out.extend(
+            self.registry
+                .all()
+                .into_iter()
+                .filter(|i| i.kind == r.kind)
+                .map(|i| i.api_version()),
+        );
+        let mut seen = HashSet::new();
+        out.retain(|v| v != &r.api_version && api_group(v) == group && seen.insert(v.clone()));
+        out
     }
 
     /// Upstream `attemptToDeleteItem`.
@@ -1288,6 +1644,7 @@ where
             self.patch_meta(
                 &node,
                 owner_refs_patch(&keep, &node.uid, &meta.resource_version),
+                None,
             )
             .await?;
             return Ok(ReconcileAction::Done);
@@ -1386,6 +1743,14 @@ pub fn watch_kind<T, C, S>(
 {
     let state = ctrl.reconciler().state();
     ctrl.watch_informer_many(informer, move |ev| {
+        // UID-less objects can not enter the graph: gate the collector
+        // until a later observation replaces them (fail closed).
+        let (meta, deleted) = match ev {
+            InformerEvent::Added(o) | InformerEvent::Resync(o) => (o.meta(), false),
+            InformerEvent::Modified { new, .. } => (new.meta(), false),
+            InformerEvent::Deleted(o) => (o.meta(), true),
+        };
+        state.note_typed_integrity(T::API_VERSION, T::KIND, meta, deleted);
         state.with_graph(|g| match ev {
             InformerEvent::Added(o) | InformerEvent::Resync(o) => {
                 g.observe(o.meta(), None, T::API_VERSION, T::KIND)
@@ -1687,11 +2052,16 @@ mod tests {
         let w = meta("w", &[("owner", true)]);
         g.observe(&w, None, "example.com/v1", "Widget");
         g.observe(&w, None, "example.com/v2", "Widget");
-        assert!(g.observe_deleted_by("example.com/v1", &w).is_empty());
+        // Withdrawing the version the node is addressed through switches
+        // it to v2 and re-enqueues it (R4 P2-8).
+        assert_eq!(
+            g.observe_deleted_by("example.com/v1", &w),
+            vec![GcKey::Delete(Arc::from("w"))]
+        );
         let node = g.node("w");
         assert!(node.as_ref().is_some_and(|n| n.observed
             && n.api_version == "example.com/v2"
-            && n.observers.len() == 1));
+            && n.observations.len() == 1));
         assert_eq!(g.blocking_dependents("owner").len(), 1);
         // A repeated withdrawal by the same version changes nothing.
         assert!(g.observe_deleted_by("example.com/v1", &w).is_empty());
@@ -1700,6 +2070,158 @@ mod tests {
         assert!(g.node("w").is_none());
         assert!(g.blocking_dependents("owner").is_empty());
         assert!(keys.is_empty() || keys.iter().all(|k| matches!(k, GcKey::Delete(_))));
+    }
+
+    fn widget_dep(rv: &str, block: bool) -> ObjectMeta {
+        let mut m = meta("w", &[("owner", block)]);
+        m.resource_version = rv.to_owned();
+        m
+    }
+
+    /// R4 P1-7 (Astra's exact sequence): `v2` delivers
+    /// `blockOwnerDeletion: true`, a STALE `v1` observation then delivers
+    /// `false`, and `v1` retires — the owner stays blocked throughout.
+    #[test]
+    fn r4_p1_7_stale_version_never_overwrites_newer_blocking_edge() {
+        let mut g = DependencyGraph::new();
+        g.observe(&meta("owner", &[]), None, "v1", "ConfigMap");
+        g.observe(&widget_dep("10", false), None, "example.com/v1", "Widget");
+        g.observe(&widget_dep("10", false), None, "example.com/v2", "Widget");
+        assert!(g.blocking_dependents("owner").is_empty());
+        g.observe(
+            &widget_dep("20", true),
+            Some(&widget_dep("10", false)),
+            "example.com/v2",
+            "Widget",
+        );
+        assert_eq!(g.blocking_dependents("owner").len(), 1);
+        // Stale v1 delivery (older RV) must not unblock.
+        g.observe(&widget_dep("10", false), None, "example.com/v1", "Widget");
+        assert_eq!(
+            g.blocking_dependents("owner").len(),
+            1,
+            "stale v1 unblocked"
+        );
+        // v1 retires: only v2's exact observation remains.
+        g.observe_deleted_by("example.com/v1", &widget_dep("10", false));
+        assert_eq!(
+            g.blocking_dependents("owner").len(),
+            1,
+            "v1 retirement unblocked"
+        );
+        let n = g.node("w");
+        assert!(n.as_ref().is_some_and(|n| n.api_version == "example.com/v2"
+            && n.observations.len() == 1
+            && n.owners.iter().all(blocks)));
+        // A NEWER v1 observation does win (and unblocks).
+        g.observe(&widget_dep("30", false), None, "example.com/v1", "Widget");
+        assert!(g.blocking_dependents("owner").is_empty());
+    }
+
+    /// R4 P1-7: incomparable resourceVersions union blocking protection.
+    #[test]
+    fn r4_p1_7_incomparable_versions_union_blocking() {
+        let mut g = DependencyGraph::new();
+        g.observe(&meta("owner", &[]), None, "v1", "ConfigMap");
+        g.observe(&widget_dep("", true), None, "example.com/v2", "Widget");
+        g.observe(
+            &widget_dep("opaque", false),
+            None,
+            "example.com/v1",
+            "Widget",
+        );
+        assert_eq!(g.blocking_dependents("owner").len(), 1);
+        g.observe_deleted_by("example.com/v2", &widget_dep("", true));
+        assert!(g.blocking_dependents("owner").is_empty());
+    }
+
+    /// R4 P2-8: switching a node to a surviving version re-enqueues it and
+    /// every foreground-deleting owner it references.
+    #[test]
+    fn r4_p2_8_version_switch_requeues_node_and_deleting_owners() {
+        let mut g = DependencyGraph::new();
+        let mut owner = meta("owner", &[]);
+        g.observe(&owner, None, "v1", "ConfigMap");
+        g.observe(&widget_dep("5", true), None, "example.com/v1", "Widget");
+        g.observe(&widget_dep("5", true), None, "example.com/v2", "Widget");
+        assert!(
+            g.node("w")
+                .is_some_and(|n| n.api_version == "example.com/v1")
+        );
+        let old = owner.clone();
+        owner.deletion_timestamp = Some(Time::from_unix_seconds(1));
+        owner.finalizers = vec![FINALIZER_FOREGROUND.to_owned()];
+        g.observe(&owner, Some(&old), "v1", "ConfigMap");
+        let keys = g.observe_deleted_by("example.com/v1", &widget_dep("5", true));
+        assert!(keys.contains(&GcKey::Delete(Arc::from("w"))), "{keys:?}");
+        assert!(
+            keys.contains(&GcKey::Delete(Arc::from("owner"))),
+            "{keys:?}"
+        );
+        assert!(
+            g.node("w")
+                .is_some_and(|n| n.api_version == "example.com/v2")
+        );
+        // Withdrawing a version the node is NOT addressed through is quiet.
+        g.observe(&widget_dep("5", true), None, "example.com/v3", "Widget");
+        assert!(
+            g.observe_deleted_by("example.com/v3", &widget_dep("5", true))
+                .is_empty()
+        );
+    }
+
+    /// R4 P1-4: a typed object without `metadata.uid` gates the collector
+    /// (bumping the epoch) until it is replaced or deleted.
+    #[test]
+    fn r4_p1_4_uid_less_typed_object_gates_until_replaced() {
+        let state = GcState::default();
+        let e0 = state.sync_epoch();
+        let mut blank = meta("p", &[]);
+        blank.uid.clear();
+        state.note_typed_integrity("v1", "Pod", &blank, false);
+        assert!(!state.monitors_synced());
+        assert!(!state.stable_since(e0));
+        // A second UID-less object (or a repeat) does not double-count.
+        let mut blank2 = meta("q", &[]);
+        blank2.uid.clear();
+        state.note_typed_integrity("v1", "Pod", &blank2, false);
+        state.note_typed_integrity("v1", "Pod", &blank, false);
+        state.note_typed_integrity("v1", "Pod", &meta("p", &[]), false);
+        assert!(!state.monitors_synced(), "q is still UID-less");
+        state.note_typed_integrity("v1", "Pod", &blank2, true);
+        assert!(state.monitors_synced());
+        assert_eq!(state.stats.integrity_violations.load(Ordering::Relaxed), 2);
+    }
+
+    /// R4 P1-5: a gate raised before the dispatch boundary aborts the
+    /// dispatch WITHOUT polling it; a stable epoch dispatches.
+    #[test]
+    fn r4_p1_5_dispatch_is_gated_atomically() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap_or_else(|e| panic!("runtime: {e}"));
+        let state = GcState::default();
+        let epoch = state.sync_epoch();
+        let polled = Arc::new(AtomicUsize::new(0));
+        let p = Arc::clone(&polled);
+        let sent = rt.block_on(state.dispatch_if_stable(epoch, async move {
+            p.fetch_add(1, Ordering::SeqCst);
+            7
+        }));
+        assert_eq!(sent, Some(7));
+        state.monitor_started();
+        state.monitor_synced();
+        let p = Arc::clone(&polled);
+        let sent = rt.block_on(state.dispatch_if_stable(epoch, async move {
+            p.fetch_add(1, Ordering::SeqCst);
+            7
+        }));
+        assert_eq!(sent, None);
+        assert_eq!(
+            polled.load(Ordering::SeqCst),
+            1,
+            "aborted dispatch was polled"
+        );
     }
 
     /// R3 P1-5: raising any monitor gate bumps the sync epoch, so a

@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rk_api_core::{Namespace, NamespaceCondition, NamespaceStatus};
-use rk_api_meta::{DeleteOptions, Preconditions, Time};
+use rk_api_meta::{DeleteOptions, ListMeta, Preconditions, Time};
 use rk_client_api::{
     CollectionRef, DeleteCollectionOptions, DeleteCollectionResult, GetOptions, ListOptions,
     NamespaceScope, ObjectRef, RawObject, ResourceObject, RkClient, Subresource, UpdateOptions,
@@ -260,8 +260,11 @@ pub fn merge_conditions(status: &mut NamespaceStatus, fresh: Vec<NamespaceCondit
 /// Fails closed: every object in a returned `List` counts as remaining
 /// (a deleted object can not be told apart from one that is merely
 /// terminating — e.g. held by a finalizer — so only a LATER, EMPTY list
-/// proves the collection is gone), and a `Status` response proves
-/// nothing about remaining objects at all.
+/// proves the collection is gone), a `List` carrying a non-empty
+/// `metadata.continue` is a PARTIAL answer whose later pages are unseen
+/// (it counts at least one more remaining object, so the namespace is only
+/// proven empty by a response with no items AND no `continue`), and a
+/// `Status` response proves nothing about remaining objects at all.
 fn record_collection_remaining(
     info: &ResourceInfo,
     result: &DeleteCollectionResult,
@@ -270,12 +273,31 @@ fn record_collection_remaining(
     match result {
         DeleteCollectionResult::List(list) => {
             record_remaining(info, &list.items, report);
+            record_unseen_pages(info, &list.metadata, report);
         }
         DeleteCollectionResult::Status(_) => report.content_errors.push(format!(
             "{}: collection delete returned a Status; remaining content cannot be verified",
             group_resource(info)
         )),
     }
+}
+
+/// A list response with a non-empty `metadata.continue` has unseen later
+/// pages: count them as remaining (`remainingItemCount` when the server
+/// reports a positive one, otherwise at least one), never as empty.
+fn record_unseen_pages(info: &ResourceInfo, meta: &ListMeta, report: &mut DeletionReport) {
+    if meta.continue_.is_empty() {
+        return;
+    }
+    let unseen = meta
+        .remaining_item_count
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
+    *report
+        .remaining_resources
+        .entry(group_resource(info))
+        .or_insert(0) += unseen;
 }
 
 /// Adds `items` to the remaining-content totals (and their finalizers).
@@ -525,6 +547,7 @@ where
             }
         };
         record_remaining(info, &list.items, report);
+        record_unseen_pages(info, &list.metadata, report);
     }
 
     /// Upstream `deleteAllContent` (v1.37 `namespaced_resources_deleter.go`):
@@ -788,5 +811,39 @@ mod tests {
             !report.content_gone(),
             "a Status proves nothing: fail closed"
         );
+    }
+
+    /// R4 P1-1: an EMPTY collection-delete page that still carries a
+    /// `metadata.continue` token proves nothing about later pages.
+    #[test]
+    fn r4_p1_1_empty_page_with_continue_is_not_proven_empty() {
+        use rk_client_api::ListResult;
+        let info = ResourceInfo::new("example.com", "v1", "sinks", "Sink", true);
+        let page = |cont: &str, remaining: Option<i64>| {
+            DeleteCollectionResult::List(ListResult::new(
+                ListMeta {
+                    continue_: cont.to_owned(),
+                    remaining_item_count: remaining,
+                    ..ListMeta::default()
+                },
+                Vec::new(),
+            ))
+        };
+        let mut report = DeletionReport::default();
+        record_collection_remaining(&info, &page("next", None), &mut report);
+        assert_eq!(
+            report.remaining_resources.get("sinks.example.com"),
+            Some(&1)
+        );
+        assert!(!report.content_gone(), "a continue token was discarded");
+        let mut report = DeletionReport::default();
+        record_collection_remaining(&info, &page("next", Some(4)), &mut report);
+        assert_eq!(
+            report.remaining_resources.get("sinks.example.com"),
+            Some(&4)
+        );
+        let mut report = DeletionReport::default();
+        record_collection_remaining(&info, &page("", None), &mut report);
+        assert!(report.content_gone(), "no items and no continue: empty");
     }
 }

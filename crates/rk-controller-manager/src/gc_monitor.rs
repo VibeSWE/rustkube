@@ -29,11 +29,17 @@
 //!   undecodable (or UID-less) item aborts the relist without touching the
 //!   graph (no synthesized deletions of known blockers) and is retried with
 //!   backoff;
-//! * an undecodable or UID-less `WATCH` event, a wire-level stream error
-//!   (e.g. a malformed frame surfacing as `ClientError::codec`), a failure to
-//!   open the `WATCH`, and any failed relist (other than `404` / `405`)
-//!   re-raise the gate BEFORE relisting: events may have been lost, so the
-//!   graph may be missing a blocker until a clean relist completes;
+//! * EVERY end of a `WATCH` — an in-band `ERROR` event (e.g. `410
+//!   Expired`), an undecodable or UID-less event, a wire-level stream error
+//!   (e.g. a malformed frame surfacing as `ClientError::codec`), or a clean
+//!   end of stream — as well as a failure to open the `WATCH` and any
+//!   failed relist (other than `404` / `405`) re-raise the gate BEFORE
+//!   relisting: objects created meanwhile are invisible until the
+//!   replacement LIST completes, so the graph may be missing a blocker;
+//! * a paged `LIST` must be ONE snapshot: page 1 of a paginated LIST must
+//!   carry a `resourceVersion` and every continuation page must report the
+//!   exact same one, otherwise the partial snapshot is discarded and the
+//!   monitor stays unsynced until a consistent LIST completes;
 //! * a relist answered `404 NotFound` (the CRD — or just this served
 //!   version — was deleted) withdraws THIS version's observations only:
 //!   objects still observed through another served version stay in the
@@ -92,6 +98,10 @@ enum ListFailure {
     Client(ClientError),
     /// At least one item's metadata did not decode, or had no UID.
     Decode,
+    /// The pages do not belong to ONE snapshot: a paginated LIST whose
+    /// first page carried no `resourceVersion`, or a continuation page
+    /// reporting a different (or no) `resourceVersion` than the first.
+    Inconsistent,
 }
 
 /// Outcome of applying one watch event.
@@ -223,6 +233,17 @@ impl<C: RkClient> Monitor<C> {
                 };
                 if cont.is_empty() {
                     rv.clone_from(&page.metadata.resource_version);
+                    if rv.is_empty() && !page.metadata.continue_.is_empty() {
+                        // A paginated snapshot must name its revision.
+                        return Some(Err(ListFailure::Inconsistent));
+                    }
+                } else if page.metadata.resource_version != rv {
+                    // Mixed-revision pages: a continuation served from
+                    // another snapshot may miss objects (e.g. a blocker)
+                    // that the WATCH from page 1's revision will never
+                    // replay. Discard the partial snapshot; the caller
+                    // stays unsynced and restarts from page 1.
+                    return Some(Err(ListFailure::Inconsistent));
                 }
                 for raw in &page.items {
                     match decode_meta_with_uid(raw) {
@@ -268,7 +289,9 @@ impl<C: RkClient> Monitor<C> {
                         // Codec / transport / server errors: the snapshot is
                         // unknown (events may have been missed since the
                         // last watch), so fail closed until a clean relist.
-                        ListFailure::Client(_) | ListFailure::Decode => self.mark_unsynced(),
+                        ListFailure::Client(_)
+                        | ListFailure::Decode
+                        | ListFailure::Inconsistent => self.mark_unsynced(),
                     }
                     if !sleep_or_shutdown(backoff, &mut shutdown).await {
                         break;
@@ -306,22 +329,19 @@ impl<C: RkClient> Monitor<C> {
                 match next {
                     Some(Ok(ev)) => match self.apply_event(ev) {
                         EventOutcome::Applied => {}
-                        EventOutcome::Relist => break,
-                        EventOutcome::Corrupt => {
-                            self.mark_unsynced();
-                            break;
-                        }
+                        EventOutcome::Relist | EventOutcome::Corrupt => break,
                     },
-                    // Wire-level failure (malformed frame, transport
-                    // reset): an event may have been lost — re-gate BEFORE
-                    // relisting.
-                    Some(Err(_)) => {
-                        self.mark_unsynced();
-                        break;
-                    }
-                    None => break,
+                    // Wire-level failure (malformed frame, transport reset)
+                    // or clean end of stream.
+                    Some(Err(_)) | None => break,
                 }
             }
+            // The watch ended for ANY reason (in-band `ERROR` such as
+            // `410 Expired`, corrupt event, stream error, or clean EOF):
+            // nothing is observed until the replacement LIST completes, so
+            // re-gate (and bump the epoch) BEFORE starting it. Only a clean
+            // replacement LIST lowers the gate again.
+            self.mark_unsynced();
         }
         self.finish();
     }

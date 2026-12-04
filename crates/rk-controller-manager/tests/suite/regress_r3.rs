@@ -22,7 +22,13 @@ use rk_controller_runtime::{ControllerErrorKind, LeaderElectionConfig};
 use super::fake::{FakeServer, Generic, job};
 use super::{base_config, cm_with_owner, consistently, eventually, make_ns, start, stop};
 
-fn owner_ref(api_version: &str, kind: &str, name: &str, uid: &str, block: bool) -> OwnerReference {
+pub(super) fn owner_ref(
+    api_version: &str,
+    kind: &str,
+    name: &str,
+    uid: &str,
+    block: bool,
+) -> OwnerReference {
     OwnerReference {
         api_version: api_version.to_owned(),
         kind: kind.to_owned(),
@@ -53,12 +59,12 @@ async fn start_fenced(server: &FakeServer, cfg: ControllerManagerConfig) -> Mana
     h
 }
 
-fn gc(h: &ManagerHandle) -> GcState {
+pub(super) fn gc(h: &ManagerHandle) -> GcState {
     h.gc_state().unwrap().clone()
 }
 
 /// A metadata-only object of `apiVersion` `kind`.
-fn generic(api_version: &str, kind: &str, ns: &str, name: &str) -> Generic {
+pub(super) fn generic(api_version: &str, kind: &str, ns: &str, name: &str) -> Generic {
     let mut g = job(ns, name);
     api_version.clone_into(&mut g.0.type_meta.api_version);
     kind.clone_into(&mut g.0.type_meta.kind);
@@ -66,7 +72,13 @@ fn generic(api_version: &str, kind: &str, ns: &str, name: &str) -> Generic {
 }
 
 /// A held (finalizer) dependent blocking `owner`'s foreground deletion.
-fn blocker(api_version: &str, kind: &str, ns: &str, name: &str, owner: &ConfigMap) -> Generic {
+pub(super) fn blocker(
+    api_version: &str,
+    kind: &str,
+    ns: &str,
+    name: &str,
+    owner: &ConfigMap,
+) -> Generic {
     let mut g = generic(api_version, kind, ns, name);
     g.0.metadata.owner_references = vec![owner_ref(
         "v1",
@@ -79,7 +91,7 @@ fn blocker(api_version: &str, kind: &str, ns: &str, name: &str, owner: &ConfigMa
     g
 }
 
-fn has_foreground_finalizer(server: &FakeServer, ns: &str, name: &str) -> bool {
+pub(super) fn has_foreground_finalizer(server: &FakeServer, ns: &str, name: &str) -> bool {
     server.get::<ConfigMap>(ns, name).is_some_and(|c| {
         c.metadata.deletion_timestamp.is_some()
             && c.metadata
@@ -89,13 +101,19 @@ fn has_foreground_finalizer(server: &FakeServer, ns: &str, name: &str) -> bool {
     })
 }
 
-fn being_deleted(server: &FakeServer, group: &str, resource: &str, ns: &str, name: &str) -> bool {
+pub(super) fn being_deleted(
+    server: &FakeServer,
+    group: &str,
+    resource: &str,
+    ns: &str,
+    name: &str,
+) -> bool {
     server
         .get_meta(group, resource, ns, name)
         .is_some_and(|m| m.deletion_timestamp.is_some())
 }
 
-fn release_generic(
+pub(super) fn release_generic(
     server: &FakeServer,
     group: &str,
     version: &str,
@@ -108,7 +126,7 @@ fn release_generic(
     server.update_meta(group, version, resource, m).unwrap();
 }
 
-fn in_graph(state: &GcState, uid: &str) -> bool {
+pub(super) fn in_graph(state: &GcState, uid: &str) -> bool {
     state
         .graph
         .lock()
@@ -117,18 +135,18 @@ fn in_graph(state: &GcState, uid: &str) -> bool {
         .is_some_and(|n| n.observed)
 }
 
-fn widgets(version: &str) -> ResourceInfo {
+pub(super) fn widgets(version: &str) -> ResourceInfo {
     ResourceInfo::new("example.com", version, "widgets", "Widget", true)
 }
 
-fn sinks() -> ResourceInfo {
+pub(super) fn sinks() -> ResourceInfo {
     ResourceInfo::new("example.com", "v1", "sinks", "Sink", true)
 }
 
 /// Foreground-deletes `owner`, asserts it stays blocked for `hold`, then
 /// lets the GC delete the (now visible) `job` blocker, releases it, and
 /// waits for the owner to go.
-async fn finish_foreground(server: &FakeServer, ns: &str, hold: Duration) {
+pub(super) async fn finish_foreground(server: &FakeServer, ns: &str, hold: Duration) {
     server
         .delete_obj::<ConfigMap>(ns, "owner", Some("Foreground"))
         .await
@@ -141,7 +159,7 @@ async fn finish_foreground(server: &FakeServer, ns: &str, hold: Duration) {
     .await;
 }
 
-async fn release_job_blocker(server: &FakeServer, ns: &str) {
+pub(super) async fn release_job_blocker(server: &FakeServer, ns: &str) {
     eventually(server, ns, "blocker seen and deleted by the GC", || {
         being_deleted(server, "batch", "jobs", ns, "blocker")
     })
@@ -508,7 +526,7 @@ async fn r3_p1_6_404_on_one_version_keeps_blocker_served_by_another() {
                     .lock()
                     .unwrap()
                     .node(&w.uid)
-                    .is_some_and(|n| n.observers.len() == 2)
+                    .is_some_and(|n| n.observations.len() == 2)
         },
     )
     .await;

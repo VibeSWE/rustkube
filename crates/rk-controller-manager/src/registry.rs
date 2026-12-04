@@ -21,11 +21,13 @@
 //! for the new kind before `register()` returns, so no foreground owner can
 //! be finalized before the new kind's existing blockers are listed.
 //!
-//! The registry holds every hook WEAKLY: [`ResourceRegistry::add_register_hook`]
-//! returns a [`RegisterHookGuard`] that owns it, and dropping the guard (a
-//! manager shutting down) unregisters the hook at once, releasing whatever
-//! it captured (e.g. a stopped manager's garbage-collector graph). Dead hooks
-//! are also pruned on every registration.
+//! The registry holds every hook WEAKLY under a unique id:
+//! [`ResourceRegistry::add_register_hook`] returns a [`RegisterHookGuard`]
+//! that owns it, and dropping the guard (a manager shutting down) removes
+//! that id at once — even if the caller still holds a clone of the hook —
+//! releasing whatever it captured (e.g. a stopped manager's
+//! garbage-collector graph). Dead hooks are also pruned on every
+//! registration.
 
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
@@ -169,13 +171,16 @@ pub type HookFn = dyn Fn(&ResourceInfo) + Send + Sync;
 struct RegistryState {
     resources: Vec<ResourceInfo>,
     discovery_error: Option<String>,
-    /// Weak: owned by the [`RegisterHookGuard`] returned at installation.
-    hooks: Vec<Weak<HookFn>>,
+    /// `(id, hook)`; weak: owned by the [`RegisterHookGuard`] returned at
+    /// installation, which removes its `id` when dropped.
+    hooks: Vec<(u64, Weak<HookFn>)>,
+    /// Next hook id (unique per registry).
+    next_hook_id: u64,
 }
 
 impl RegistryState {
     fn prune_hooks(&mut self) {
-        self.hooks.retain(|h| h.strong_count() > 0);
+        self.hooks.retain(|(_, h)| h.strong_count() > 0);
     }
 }
 
@@ -183,6 +188,7 @@ impl RegistryState {
 /// [`ResourceRegistry::add_register_hook`]).
 #[must_use = "dropping the guard unregisters the hook immediately"]
 pub struct RegisterHookGuard {
+    id: u64,
     hook: Option<RegisterHook>,
     registry: Weak<RwLock<RegistryState>>,
 }
@@ -195,15 +201,15 @@ impl core::fmt::Debug for RegisterHookGuard {
 
 impl Drop for RegisterHookGuard {
     fn drop(&mut self) {
-        // Release the hook (and everything it captured) first, then prune
-        // its now-dead slot from the registry, if the registry still exists.
-        drop(self.hook.take());
+        // Unregister THIS hook by id first (a caller may still hold a
+        // clone of the hook `Arc`, which would keep a weak slot alive), then
+        // release the hook (and everything it captured) and prune dead slots.
         if let Some(state) = self.registry.upgrade() {
-            state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .prune_hooks();
+            let mut st = state.write().unwrap_or_else(PoisonError::into_inner);
+            st.hooks.retain(|(id, _)| *id != self.id);
+            st.prune_hooks();
         }
+        drop(self.hook.take());
     }
 }
 
@@ -259,7 +265,7 @@ impl ResourceRegistry {
         {
             let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
             st.prune_hooks();
-            for hook in st.hooks.iter().filter_map(Weak::upgrade) {
+            for hook in st.hooks.iter().filter_map(|(_, h)| h.upgrade()) {
                 hook(&info);
             }
             st.resources.retain(|r| r.gvr != info.gvr);
@@ -275,8 +281,11 @@ impl ResourceRegistry {
     pub fn add_register_hook(&self, hook: RegisterHook) -> RegisterHookGuard {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         st.prune_hooks();
-        st.hooks.push(Arc::downgrade(&hook));
+        let id = st.next_hook_id;
+        st.next_hook_id = st.next_hook_id.wrapping_add(1);
+        st.hooks.push((id, Arc::downgrade(&hook)));
         RegisterHookGuard {
+            id,
             hook: Some(hook),
             registry: Arc::downgrade(&self.state),
         }
@@ -435,5 +444,35 @@ mod tests {
         let g2 = reg2.add_register_hook(Arc::new(|_: &ResourceInfo| {}));
         drop(reg2);
         drop(g2);
+    }
+    /// R4 P2-9: dropping the guard unregisters the hook even while the
+    /// caller still holds a clone of the hook `Arc`.
+    #[test]
+    fn r4_p2_9_guard_drop_unregisters_a_still_referenced_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg = ResourceRegistry::empty();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let f2 = Arc::clone(&fired);
+        let hook: RegisterHook = Arc::new(move |_: &ResourceInfo| {
+            f2.fetch_add(1, Ordering::SeqCst);
+        });
+        let kept = Arc::clone(&hook);
+        let other = reg.add_register_hook(Arc::new(|_: &ResourceInfo| {}));
+        let guard = reg.add_register_hook(hook);
+        assert_eq!(reg.register_hook_count(), 2);
+        drop(guard);
+        assert_eq!(reg.register_hook_count(), 1, "only the dropped hook goes");
+        reg.register(ResourceInfo::new(
+            "example.com",
+            "v1",
+            "widgets",
+            "Widget",
+            true,
+        ));
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "dropped hook still fired");
+        kept(&ResourceInfo::new("", "v1", "pods", "Pod", true));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        drop(other);
+        assert_eq!(reg.register_hook_count(), 0);
     }
 }

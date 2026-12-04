@@ -13,6 +13,7 @@ mod fake;
 mod regress;
 mod regress_r2;
 mod regress_r3;
+mod regress_r4;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -222,6 +222,14 @@ struct KindStore {
     expire_next_continue: bool,
     /// `(limit, continue)` of every client LIST.
     list_log: Vec<(i64, String)>,
+    /// Collection DELETEs that matched objects answer an EMPTY page whose
+    /// `metadata.continue` is set (the matched objects are on "later
+    /// pages").
+    paged_collection_delete: bool,
+    /// Continuation pages of client LISTs are served from this older
+    /// snapshot: they report it as `resourceVersion` and omit every object
+    /// whose `resourceVersion` is newer.
+    stale_continue_rv: Option<u64>,
 }
 
 impl KindStore {
@@ -242,6 +250,8 @@ impl KindStore {
             require_paging: false,
             expire_next_continue: false,
             list_log: Vec::new(),
+            paged_collection_delete: false,
+            stale_continue_rv: None,
         }
     }
 }
@@ -519,6 +529,43 @@ impl FakeServer {
         for h in handles {
             h.close();
         }
+    }
+
+    /// Delivers an in-band watch `ERROR` event (`410 Expired`) to every
+    /// open watch of the kind (the consumer is expected to relist).
+    pub(crate) fn error_watches(&self, group: &str, resource: &str) {
+        let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {
+            ks.watchers.drain(..).map(|(_, _, h)| h).collect()
+        });
+        for h in handles {
+            h.push_event(ClientWatchEvent::error(Status {
+                status: "Failure".to_owned(),
+                message: "too old resource version".to_owned(),
+                reason: "Expired".to_owned(),
+                code: 410,
+                ..Status::default()
+            }));
+        }
+    }
+
+    /// Collection DELETEs of the kind that match objects answer an empty
+    /// page carrying a `metadata.continue` token (or stop doing so).
+    pub(crate) fn page_collection_delete(&self, group: &str, resource: &str, on: bool) {
+        self.with_kind(group, resource, |ks| ks.paged_collection_delete = on);
+    }
+
+    /// Serves LIST continuation pages of the kind from the snapshot at
+    /// `rv` (or stops doing so): mixed-revision pages.
+    pub(crate) fn stale_continue_pages(&self, group: &str, resource: &str, rv: Option<u64>) {
+        self.with_kind(group, resource, |ks| ks.stale_continue_rv = rv);
+    }
+
+    /// Requests to ONE version of the kind answer `404` while its open
+    /// watches stay open (a version retired before its watchers notice).
+    pub(crate) fn fail_version_reads(&self, group: &str, version: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            ks.unserved_versions.push(version.to_owned());
+        });
     }
 
     /// Stops serving ONE version of the kind (its requests answer `404`
@@ -1419,6 +1466,7 @@ impl FakeServer {
         self.check_token_locked(&st, token)?;
         let ks = st.kinds.get(&key).ok_or_else(|| not_found(&key))?;
         self.check_version(ks, &collection.gvr)?;
+        let paged = ks.paged_collection_delete;
         let targets: Vec<Box<dyn Obj>> = ks
             .objects
             .iter()
@@ -1456,9 +1504,16 @@ impl FakeServer {
         drop(st);
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.notify(&key);
+        let continue_ = if paged && !items.is_empty() {
+            items.clear();
+            "page-2".to_owned()
+        } else {
+            String::new()
+        };
         Ok(DeleteCollectionResult::List(ListResult::new(
             ListMeta {
                 resource_version: rv.to_string(),
+                continue_,
                 ..ListMeta::default()
             },
             items,
@@ -1529,11 +1584,22 @@ impl FakeServer {
             Ok(l) if l > 0 => l,
             _ => usize::MAX,
         };
+        let stale = ks
+            .stale_continue_rv
+            .filter(|_| client.is_some() && !cont.is_empty());
         let mut matching = ks
             .objects
             .iter()
             .filter(|((n, _), _)| ns.as_ref().is_none_or(|want| want == n))
-            .filter(|(k, _)| after.as_ref().is_none_or(|a| *k > a));
+            .filter(|(k, _)| after.as_ref().is_none_or(|a| *k > a))
+            .filter(|(_, o)| {
+                stale.is_none_or(|s| {
+                    o.meta()
+                        .resource_version
+                        .parse::<u64>()
+                        .is_ok_and(|r| r <= s)
+                })
+            });
         let mut items = Vec::new();
         let mut last = None;
         for (k, o) in matching.by_ref().take(page) {
@@ -1556,7 +1622,7 @@ impl FakeServer {
         };
         Ok(ListResult::new(
             ListMeta {
-                resource_version: rv.to_string(),
+                resource_version: stale.unwrap_or(rv).to_string(),
                 continue_,
                 ..ListMeta::default()
             },
