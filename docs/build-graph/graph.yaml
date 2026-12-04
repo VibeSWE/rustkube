@@ -259,7 +259,7 @@
   title: anchor + rt + libcontainer crash-survival spike
   phase: 0
   track: '07'
-  status: in-progress
+  status: done
   depends_on: []
   soft_after: []
   deliverable: 26 idle containers survive kill -9 of rustkube-rt with pidfds, stdio pipes and a missed exit code recovered via PIDFD_INFO_EXIT.
@@ -273,7 +273,7 @@
   - fable
   - neon
   - astra
-  notes: On the critical path and the highest-variance item in the graph.
+  notes: Completed in crates/rk-runtime-spike (801ec2b on t3/wave2-batch). 26 isolated containers survive kill -9 of rt with 78 FDs replayed in ~590 us, 0 log gaps, PIDFD_INFO_EXIT + <6.15 anchor-waitid (5 us early-reaped RK02 StoreAck), SO_PEERCRED auth, SIGSTOP non-blocking reap proof, 4.50 MiB VmRSS (104x RSS-to-RSS vs 467 MiB shim baseline; 1.09 MiB PSS).
   owner: opus-5.5 (wave-2)
 - id: spike-tailscale-hybrid-proxy
   kind: spike
@@ -683,7 +683,7 @@
   title: rustkube-anchor + rustkube-rt + rustkube-launch
   phase: 1
   track: '07'
-  status: todo
+  status: in-progress
   depends_on:
   - spike-runtime-3proc
   soft_after: []
@@ -699,12 +699,13 @@
   - neon
   - astra
   notes: rustkube-anchor and rustkube-rt are separate crates collapsed into one node (same phase, no independent consumer).
+  owner: opus-5.5 (wave-3)
 - id: rustkube-oci
   kind: crate
   title: OCI pull, content store and rootfs mounts
   phase: 1
   track: '07'
-  status: todo
+  status: in-progress
   depends_on:
   - spike-runtime-3proc
   soft_after: []
@@ -720,6 +721,7 @@
   - neon
   - astra
   notes: Ship overlayfs first; ComposeFS/EROFS and idmapped mounts move to rk-kubelet-advanced.
+  owner: neon-4 (wave-3)
 - id: rk-mount
   kind: crate
   title: fd-only mounts, subPath, and atomic projected volumes
