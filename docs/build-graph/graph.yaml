@@ -1659,7 +1659,7 @@
   title: client-go informers, SharedInformer resync, leader election, typed protobuf clients
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-authn
