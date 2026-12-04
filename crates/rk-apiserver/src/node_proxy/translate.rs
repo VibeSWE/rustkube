@@ -10,6 +10,12 @@
 //!   channels per requested port, port-prefixed first frames; v5 adds the
 //!   `[255, channel]` half-close signal both ways) bridged onto per-port SPDY
 //!   `data` / `error` stream pairs.
+//! * [`spdy_port_forward`]: a SPDY `portforward.k8s.io` client (raw
+//!   SPDY/3.1, or `SPDY/3.1+portforward.k8s.io` over WebSocket) whose
+//!   admitted `PodPortForwardOptions.ports` are restricted: its session is
+//!   terminated at the API server and only stream pairs for admitted ports
+//!   are re-opened on the kubelet's SPDY session (any other port gets an
+//!   error-stream message and is never dialed).
 //! * [`logs`]: a plain `/containerLogs` body framed as `binary.k8s.io`
 //!   binary messages or `base64.binary.k8s.io` base64 text messages.
 //!
@@ -28,8 +34,8 @@ use http_body_util::BodyExt;
 use rk_stream::channel::CLOSE_CHANNEL;
 use rk_stream::channel::status;
 use rk_stream::spdy::exec::ExecStreams;
-use rk_stream::spdy::portforward::{self as spdy_pf, PortForwardStreams};
-use rk_stream::spdy::session::{Session, SessionConfig};
+use rk_stream::spdy::portforward::{self as spdy_pf, PortForwardPairer, PortForwardStreams};
+use rk_stream::spdy::session::{Session, SessionConfig, SpdyStream};
 use rk_stream::ws::channel::{
     ExecCodec, ExecWsConfig, ExecWsOptions, PortForwardCodec, PortForwardMsg,
     serve_exec_with_options,
@@ -60,6 +66,12 @@ pub(crate) const PF_UPLOAD_BUDGET: usize = 8 << 20;
 // A single (maximal) client message always fits the budget: acquiring it
 // can wait for other ports' uploads to drain, never deadlock.
 const _: () = assert!(MAX_WS_MESSAGE <= PF_UPLOAD_BUDGET);
+/// Half-formed SPDY port-forward stream pairs held per restricted session
+/// (kubelet `MAX_PENDING_PAIRS`).
+const PF_MAX_PENDING_PAIRS: usize = 64;
+/// Concurrently bridged SPDY port-forward stream pairs per restricted
+/// session (kubelet `MAX_ACTIVE_FORWARDS`).
+const PF_MAX_ACTIVE_PAIRS: usize = 128;
 /// Largest log chunk per WebSocket message (base64 grows it by 4/3).
 const LOG_CHUNK: usize = MAX_WS_MESSAGE / 2;
 
@@ -551,11 +563,19 @@ async fn pf_writer<W: AsyncWrite + Unpin>(
 
 /// One forwarded port: a SPDY `data` / `error` stream pair (request id = the
 /// port's index); kubelet data and error text flow to the client, client
-/// data to the kubelet (its end FINs the stream). The two directions are
-/// independent half-closes: the kubelet ending the data stream (signalled to
-/// a v5 client) does **not** stop the upload, which keeps flowing until the
-/// client ends it (v5 `[255, ch]`, Close or EOF) or the kubelet resets the
-/// stream. Done once both directions ended.
+/// data to the kubelet (its end FINs the stream).
+///
+/// The kubelet's `error` stream is read **concurrently** with both data
+/// directions:
+///
+/// * error text (a refused dial, a failed copy) or a reset / failed `data`
+///   stream is a failure: the error is delivered on the port's error channel
+///   at once (a reset without text gets a synthesized message) and the
+///   upload is cancelled — a quiet client never waits for its own upload to
+///   end before learning that the port is gone;
+/// * a clean kubelet half-close (`data` FIN, no error text) is not: the
+///   upload keeps flowing until the client ends it (v5 `[255, ch]`, Close or
+///   EOF). Done once both directions ended.
 async fn forward_port(
     session: Session,
     index: usize,
@@ -574,14 +594,18 @@ async fn forward_port(
             return;
         }
     };
+    // `Err(reason)`: the data stream was reset / failed (not a clean FIN).
     let down = async {
-        while let Ok(Some(chunk)) = poll_fn(|cx| data.poll_recv(cx)).await {
-            if out.send(Out::Data(index, chunk)).await.is_err() {
-                return;
+        loop {
+            match poll_fn(|cx| data.poll_recv(cx)).await {
+                Ok(Some(chunk)) => {
+                    if out.send(Out::Data(index, chunk)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(e.to_string()),
             }
-        }
-        if v5 {
-            drop(out.send(Out::Eof(index)).await);
         }
     };
     let up = async {
@@ -597,18 +621,200 @@ async fn forward_port(
         input.close();
         drop(data.close());
     };
-    tokio::join!(down, up);
+    tokio::pin!(down, up);
+    let (mut down_done, mut up_done, mut error_done) = (false, false, false);
     let mut text = Vec::new();
-    let read_error = async {
-        while let Ok(Some(chunk)) = error.recv().await {
-            let room = MAX_PORT_ERROR.saturating_sub(text.len());
-            text.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+    let mut failure: Option<String> = None;
+    while !(down_done && up_done) && failure.is_none() && text.is_empty() {
+        tokio::select! {
+            r = &mut down, if !down_done => {
+                down_done = true;
+                match r {
+                    Ok(()) => {
+                        if v5 {
+                            drop(out.send(Out::Eof(index)).await);
+                        }
+                    }
+                    Err(e) => failure = Some(e),
+                }
+            }
+            () = &mut up, if !up_done => up_done = true,
+            chunk = error.recv(), if !error_done => match chunk {
+                Ok(Some(chunk)) => push_error(&mut text, &chunk),
+                Ok(None) | Err(_) => error_done = true,
+            },
         }
-    };
-    drop(tokio::time::timeout(GRACE, read_error).await);
+    }
+    // The rest of the error text within the grace: after a failure (the
+    // kubelet writes it, then closes the error stream; the upload is
+    // cancelled — dropped with this frame), or trailing text once both
+    // directions ended cleanly (a copy that failed late).
+    if !error_done {
+        drop(tokio::time::timeout(GRACE, read_error(&mut error, &mut text)).await);
+    }
+    if text.is_empty() {
+        if let Some(reason) = failure {
+            text = format!("error forwarding port {port}: {reason}").into_bytes();
+        }
+    }
     if !text.is_empty() {
         drop(out.send(Out::Error(index, Bytes::from(text))).await);
     }
+    if v5 && !down_done {
+        // The data channel ends with the failure.
+        drop(out.send(Out::Eof(index)).await);
+    }
+}
+
+/// Appends `chunk` to the port's error text (bounded by [`MAX_PORT_ERROR`]).
+fn push_error(text: &mut Vec<u8>, chunk: &[u8]) {
+    let room = MAX_PORT_ERROR.saturating_sub(text.len());
+    text.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+}
+
+/// Reads the rest of a port's error stream into `text`.
+async fn read_error(error: &mut SpdyStream, text: &mut Vec<u8>) {
+    while let Ok(Some(chunk)) = error.recv().await {
+        push_error(text, &chunk);
+    }
+}
+
+/// SPDY `portforward.k8s.io` client ⇄ kubelet SPDY session, restricted to
+/// the admitted `allowed` ports (never empty here: an unrestricted SPDY
+/// port-forward is spliced as bytes). The client's SPDY session is
+/// terminated at the API server, its `data` / `error` stream pairs are
+/// paired ([`PortForwardPairer`]), and:
+///
+/// * a pair for an admitted port is re-opened on the kubelet's session
+///   (same `port` / `requestid`) and bridged: data both ways with
+///   half-close, kubelet error text relayed the moment it arrives;
+/// * a pair for any other port gets an error-stream message and its data
+///   stream is closed — nothing is opened on the kubelet's session, so the
+///   kubelet never dials it.
+///
+/// Ends with either session, at the inactivity deadline, or at shutdown.
+pub(crate) async fn spdy_port_forward<C, U>(
+    client: C,
+    upstream: U,
+    allowed: Vec<u16>,
+    mut stop: watch::Receiver<Option<Instant>>,
+    idle: Duration,
+) where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let activity = Activity::new();
+    let (kubelet, kubelet_conn) = Session::new(
+        Tracked::new(upstream, activity.clone()),
+        Role::Client,
+        SessionConfig::default(),
+    );
+    let (session, client_conn) = Session::new(
+        Tracked::new(client, activity.clone()),
+        Role::Server,
+        SessionConfig::default(),
+    );
+    let bridge = async {
+        let mut pairer = PortForwardPairer::new(PF_MAX_PENDING_PAIRS);
+        let mut tasks = JoinSet::new();
+        while let Some(stream) = session.accept().await {
+            while tasks.try_join_next().is_some() {}
+            // Invalid streams were reset by the pairer.
+            let Ok(Some(pair)) = pairer.push(stream) else {
+                continue;
+            };
+            let refusal = if !allowed.contains(&pair.port) {
+                Some(format!(
+                    "error forwarding port {}: the port is not among the admitted ports {allowed:?}",
+                    pair.port
+                ))
+            } else if tasks.len() >= PF_MAX_ACTIVE_PAIRS {
+                Some(format!(
+                    "error forwarding port {}: too many active forwards",
+                    pair.port
+                ))
+            } else {
+                None
+            };
+            match refusal {
+                Some(msg) => {
+                    tasks.spawn(refuse_pf_pair(pair, msg));
+                }
+                None => {
+                    tasks.spawn(bridge_pf_pair(kubelet.clone(), pair));
+                }
+            }
+        }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    };
+    let watchdog = idle_watchdog(&activity, idle);
+    tokio::select! {
+        () = bridge => {}
+        _ = client_conn => {}
+        _ = kubelet_conn => {}
+        () = stopped(&mut stop) => {}
+        () = watchdog => {}
+    }
+    session.close();
+    kubelet.close();
+}
+
+/// Refuses one client stream pair: `msg` on its error stream, its data
+/// stream closed; nothing reaches the kubelet.
+async fn refuse_pf_pair(pair: PortForwardStreams, msg: String) {
+    drop(pair.error.send(msg.as_bytes()).await);
+    drop(pair.error.close());
+    drop(pair.data.close());
+}
+
+/// Bridges one admitted client stream pair onto a fresh kubelet pair.
+async fn bridge_pf_pair(kubelet: Session, pair: PortForwardStreams) {
+    let PortForwardStreams {
+        port,
+        request_id,
+        data: mut client_data,
+        error: client_error,
+    } = pair;
+    let PortForwardStreams {
+        data: mut kubelet_data,
+        error: mut kubelet_error,
+        ..
+    } = match spdy_pf::open(&kubelet, port, &request_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("error forwarding port {port}: {e}");
+            refuse_pf_pair(
+                PortForwardStreams {
+                    port,
+                    request_id,
+                    data: client_data,
+                    error: client_error,
+                },
+                msg,
+            )
+            .await;
+            return;
+        }
+    };
+    {
+        let splice = tokio::io::copy_bidirectional(&mut client_data, &mut kubelet_data);
+        let relay = async {
+            while let Ok(Some(chunk)) = kubelet_error.recv().await {
+                if client_error.send(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(splice, relay);
+        // The kubelet closes its error stream once its copy ended (or right
+        // after reporting a failure): the data then finishes within the grace.
+        tokio::select! {
+            _ = &mut splice => drop(tokio::time::timeout(GRACE, relay).await),
+            () = &mut relay => drop(tokio::time::timeout(GRACE, splice).await),
+        }
+    }
+    drop(client_error.close());
 }
 
 /// WebSocket `pods/log`: every kubelet body chunk becomes one (or more)

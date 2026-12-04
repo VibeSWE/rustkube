@@ -7,14 +7,18 @@
 //! * **dial** — TCP connect + TLS handshake ([`Dialer::dial`]);
 //! * **upload idle** — the longest time a request-body upload may make no
 //!   progress: neither a body frame read from the client nor a byte written
-//!   to the upstream socket. Enforced by the body itself ([`UploadBody`]: a
-//!   client that stops sending) **and** by an independent watchdog in
-//!   [`Dialer::send`] over the metered upstream socket — a backend that stops
-//!   reading leaves hyper blocked on TCP / TLS backpressure, no longer
-//!   polling the body, so only the watchdog can fire then (`504`);
-//! * **response header** — starts only once the request body has been fully
-//!   uploaded (a slow, steady upload is not a slow backend), or at once for
-//!   bodiless requests ([`Dialer::send`]);
+//!   to the upstream socket ([`UploadMeter`]; bytes the backend *sends*, such
+//!   as repeated `100 Continue` heads, are never upload progress). Enforced
+//!   by the body itself ([`UploadBody`]: a client that stops sending) **and**
+//!   by an independent watchdog in [`Dialer::send`] over the metered upstream
+//!   socket ([`Metered`]) — a backend that stops reading leaves hyper blocked
+//!   on TCP / TLS backpressure, no longer polling the body, so only the
+//!   watchdog can fire then (`504`);
+//! * **response header** — starts only once the complete request (the final
+//!   body bytes included) has been written **and flushed** to the upstream
+//!   socket (a slow, steady upload is not a slow backend; a final frame hyper
+//!   took but cannot write is still an upload), or at once for bodiless
+//!   requests ([`Dialer::send`]);
 //! * **tunnel idle** — an upgraded tunnel with no byte in either direction
 //!   for this long is torn down ([`Activity`], [`idle_watchdog`]).
 
@@ -23,7 +27,7 @@ use core::task::{Context, Poll};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -37,7 +41,7 @@ use rk_api_meta::Status;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -267,23 +271,36 @@ impl Dialer {
             .map_err(|_elapsed| bad_gateway("dial timeout"))?
     }
 
-    /// Dials `up` and sends one request (upgrades enabled). The
-    /// response-header deadline starts once the request body is fully
-    /// uploaded (at once for bodiless requests). While uploading, the upload
-    /// idle timeout bounds every stretch without progress — no body frame
-    /// read and no byte written to the upstream socket — independently of
-    /// whether hyper still polls the body (`504` when the backend stopped
-    /// reading). The returned guard owns the connection task.
+    /// Dials `up` and sends one request (upgrades enabled); see
+    /// [`Dialer::exchange`]. The returned guard owns the connection task.
     pub(crate) async fn send(
         &self,
         up: &Upstream,
         req: Request<ReqBody>,
     ) -> ApiResult<(Response<Incoming>, ConnGuard)> {
         let conn = Box::pin(self.dial(up)).await?;
-        // Every byte written to (or read from) the upstream socket and every
-        // body frame read from the client is upload progress.
-        let progress = Activity::new();
-        let io = Tracked::new(conn, Arc::clone(&progress));
+        Box::pin(self.exchange(conn, req)).await
+    }
+
+    /// Sends one request over the dialed `io` (upgrades enabled). While
+    /// uploading, the upload idle timeout bounds every stretch without
+    /// upload progress — no body frame read from the client and no byte
+    /// written to the upstream socket — independently of whether hyper still
+    /// polls the body (`504` when the backend stopped reading); bytes the
+    /// backend sends meanwhile (`100 Continue`, …) never count. The
+    /// response-header deadline starts only once the final body bytes were
+    /// written **and flushed** to `io` ([`UploadMeter::flushed`]; at once for
+    /// bodiless requests). The returned guard owns the connection task.
+    pub(crate) async fn exchange<T>(
+        &self,
+        io: T,
+        req: Request<ReqBody>,
+    ) -> ApiResult<(Response<Incoming>, ConnGuard)>
+    where
+        T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let meter = UploadMeter::new();
+        let io = Metered::new(io, Arc::clone(&meter));
         let mut b = hyper::client::conn::http1::Builder::new();
         b.max_headers(self.max_headers)
             .max_buf_size(self.max_head_bytes.max(MIN_HEAD_BYTES));
@@ -301,25 +318,18 @@ impl Dialer {
         });
         let (parts, body) = req.into_parts();
         let uploaded = body.is_end_stream();
-        let (done_tx, done_rx) = oneshot::channel::<()>();
-        let body = UploadBody::new(
-            body,
-            self.upload_idle_timeout,
-            (!uploaded).then_some(done_tx),
-        )
-        .with_progress(Arc::clone(&progress));
+        let body = UploadBody::new(body, self.upload_idle_timeout, Some(Arc::clone(&meter)));
         let fut = sender.send_request(Request::from_parts(parts, BodyExt::boxed(body)));
         tokio::pin!(fut);
         let early = if uploaded {
             None
         } else {
-            // A dropped sender (hyper discarded the body) also ends the upload.
             // The watchdog runs on this task, not hyper's: it fires even while
             // the connection task is parked on a full socket send buffer.
-            let stalled = idle_watchdog(&progress, self.upload_idle_timeout);
+            let stalled = idle_watchdog(&meter.write, self.upload_idle_timeout);
             tokio::select! {
                 r = &mut fut => Some(r),
-                _uploaded = done_rx => None,
+                () = meter.flushed() => None,
                 () = stalled => return Err(gateway_timeout("to accept the request body")),
             }
         };
@@ -334,38 +344,100 @@ impl Dialer {
     }
 }
 
-/// A request body that reports when it has been fully uploaded and bounds
-/// the gap between two frames by `idle` (a stalled upload fails the
-/// request instead of pinning the upstream connection).
+/// Upload progress of one proxied request: the write-progress clock (body
+/// frames read from the client, bytes written to the upstream socket —
+/// never bytes read from it), whether the body reached its end, and whether
+/// the upstream socket has since been flushed (the request is fully on the
+/// wire).
+#[derive(Debug)]
+pub(crate) struct UploadMeter {
+    write: Activity,
+    body_eof: AtomicBool,
+    flushed: AtomicBool,
+    notify: Notify,
+}
+
+impl UploadMeter {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            write: Activity::at(Instant::now()),
+            body_eof: AtomicBool::new(false),
+            flushed: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    /// Upload progress (a body frame read, or bytes written upstream).
+    fn progress(&self) {
+        self.write.touch();
+    }
+
+    /// The body yielded its final frame (or its end): from now on, the next
+    /// completed upstream flush means the whole request is on the wire.
+    fn body_ended(&self) {
+        self.body_eof.store(true, Ordering::Release);
+    }
+
+    /// An upstream `poll_flush` completed: hyper only flushes the socket
+    /// once its whole write buffer was written, so after [`Self::body_ended`]
+    /// this covers the final body bytes.
+    fn on_flush(&self) {
+        if self.body_eof.load(Ordering::Acquire) && !self.flushed.swap(true, Ordering::AcqRel) {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Resolves once the complete request was flushed to the upstream
+    /// socket.
+    pub(crate) async fn flushed(&self) {
+        while !self.flushed.load(Ordering::Acquire) {
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// A request body that bounds the gap between two client frames by `idle`
+/// (a stalled upload fails the request instead of pinning the upstream
+/// connection) and reports every frame read and its end to an
+/// [`UploadMeter`].
 pub(crate) struct UploadBody {
     inner: ReqBody,
     idle: Duration,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
-    done: Option<oneshot::Sender<()>>,
-    progress: Option<Arc<Activity>>,
+    meter: Option<Arc<UploadMeter>>,
+    ended: bool,
 }
 
 impl UploadBody {
-    pub(crate) fn new(inner: ReqBody, idle: Duration, done: Option<oneshot::Sender<()>>) -> Self {
+    pub(crate) fn new(inner: ReqBody, idle: Duration, meter: Option<Arc<UploadMeter>>) -> Self {
         Self {
             inner,
             idle,
             timer: None,
-            done,
-            progress: None,
+            meter,
+            ended: false,
         }
-    }
-
-    /// Every frame read touches `a` (upload progress).
-    pub(crate) fn with_progress(mut self, a: Arc<Activity>) -> Self {
-        self.progress = Some(a);
-        self
     }
 
     fn finish(&mut self) {
         self.timer = None;
-        if let Some(d) = self.done.take() {
-            let _sent = d.send(());
+        self.ended = true;
+        if let Some(m) = &self.meter {
+            m.body_ended();
+        }
+    }
+}
+
+impl Drop for UploadBody {
+    /// Hyper discarding the body (its declared length was written, or the
+    /// exchange failed / answered early, which resolves the request on its
+    /// own) leaves nothing more to take: the next completed flush ends the
+    /// upload.
+    fn drop(&mut self) {
+        if !self.ended {
+            if let Some(m) = &self.meter {
+                m.body_ended();
+            }
         }
     }
 }
@@ -388,9 +460,11 @@ impl Body for UploadBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(f))) => {
                 this.timer = None;
-                if let Some(a) = &this.progress {
-                    a.touch();
+                if let Some(m) = &this.meter {
+                    m.progress();
                 }
+                // The final frame: hyper writes it, then flushes (that flush,
+                // not this hand-off, completes the upload).
                 if this.inner.is_end_stream() {
                     this.finish();
                 }
@@ -406,7 +480,7 @@ impl Body for UploadBody {
                     .timer
                     .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
                 if t.as_mut().poll(cx).is_ready() {
-                    this.finish();
+                    this.timer = None;
                     return Poll::Ready(Some(Err(upload_stalled(idle))));
                 }
                 Poll::Pending
@@ -423,6 +497,58 @@ impl Body for UploadBody {
     }
 }
 
+/// The upstream socket of a proxied request: only writes that make progress
+/// touch the [`UploadMeter`] (reads — response heads, `100 Continue` — never
+/// do), and every completed flush is reported to it.
+pub(crate) struct Metered<T> {
+    inner: T,
+    meter: Arc<UploadMeter>,
+}
+
+impl<T> Metered<T> {
+    pub(crate) const fn new(inner: T, meter: Arc<UploadMeter>) -> Self {
+        Self { inner, meter }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
+            this.meter.progress();
+        }
+        r
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_flush(cx);
+        if matches!(r, Poll::Ready(Ok(()))) {
+            this.meter.on_flush();
+        }
+        r
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// Last-traffic clock shared by both directions of one tunnel.
 #[derive(Debug)]
 pub(crate) struct Activity {
@@ -432,10 +558,14 @@ pub(crate) struct Activity {
 
 impl Activity {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            base: Instant::now(),
+        Arc::new(Self::at(Instant::now()))
+    }
+
+    const fn at(base: Instant) -> Self {
+        Self {
+            base,
             last_ms: AtomicU64::new(0),
-        })
+        }
     }
 
     fn touch(&self) {
@@ -666,37 +796,158 @@ mod tests {
         }
     }
 
-    /// The upload body reports completion and fails a stalled upload.
+    /// The upload body fails a stalled upload, and its end only marks the
+    /// body as ended: the upload completes with the next upstream flush.
     #[tokio::test]
-    async fn upload_body_signals_completion_and_bounds_stalls() {
+    async fn upload_body_bounds_stalls_and_completes_on_the_following_flush() {
         // Stalled upload: no frame for longer than the idle bound.
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
-        let (done_tx, mut done_rx) = oneshot::channel();
+        let meter = UploadMeter::new();
         let mut body = UploadBody::new(
             BodyExt::boxed(ChanBody(rx)),
             Duration::from_millis(200),
-            Some(done_tx),
+            Some(Arc::clone(&meter)),
         );
         tx.send(Bytes::from_static(b"a")).await.unwrap();
         let f = body.frame().await.unwrap().unwrap();
         assert_eq!(f.into_data().unwrap(), "a");
-        assert!(done_rx.try_recv().is_err());
         let e = body.frame().await.unwrap().unwrap_err();
         assert!(e.to_string().contains("stalled"), "{e}");
-        assert!(done_rx.try_recv().is_ok());
+        assert!(!meter.body_eof.load(Ordering::Acquire));
 
-        // Completed upload: the end of the body signals completion.
+        // Completed upload: the end of the body arms the flush signal; a
+        // flush before it never counts.
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
-        let (done_tx, mut done_rx) = oneshot::channel();
+        let meter = UploadMeter::new();
         let mut body = UploadBody::new(
             BodyExt::boxed(ChanBody(rx)),
             Duration::from_millis(200),
-            Some(done_tx),
+            Some(Arc::clone(&meter)),
         );
         tx.send(Bytes::from_static(b"b")).await.unwrap();
         drop(tx);
         assert!(body.frame().await.unwrap().is_ok());
+        meter.on_flush();
+        assert!(!meter.flushed.load(Ordering::Acquire));
         assert!(body.frame().await.is_none());
-        assert!(done_rx.try_recv().is_ok());
+        assert!(meter.body_eof.load(Ordering::Acquire));
+        assert!(!meter.flushed.load(Ordering::Acquire));
+        meter.on_flush();
+        tokio::time::timeout(Duration::from_secs(1), meter.flushed())
+            .await
+            .unwrap();
+    }
+
+    fn test_dialer(upload_idle: Duration, header: Duration) -> Dialer {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        Dialer {
+            kubelet: TlsConnector::from(Arc::new(tls)),
+            backend: None,
+            dial_timeout: Duration::from_secs(5),
+            header_timeout: header,
+            upload_idle_timeout: upload_idle,
+            max_headers: 100,
+            max_head_bytes: 64 * 1024,
+            allow_non_global_unicast: true,
+        }
+    }
+
+    /// Reads one request head off `io`, byte by byte (nothing more).
+    async fn read_head<T: AsyncRead + Unpin>(io: &mut T) {
+        let mut head = Vec::new();
+        let mut b = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(io.read(&mut b).await.unwrap(), 1, "EOF inside the head");
+            head.push(b[0]);
+        }
+    }
+
+    fn upload(body: ReqBody, len: usize) -> Request<ReqBody> {
+        Request::builder()
+            .method("PUT")
+            .uri("/upload")
+            .header("host", "backend")
+            .header("content-length", len)
+            .body(body)
+            .unwrap()
+    }
+
+    /// P1-4b: the final body frame is handed to hyper at once (one 2 MiB
+    /// frame) but the backend stopped reading after the head, so hyper can
+    /// never write / flush it: the upload watchdog (200 ms) still answers
+    /// `504`, instead of the request already waiting out the much longer
+    /// response-header deadline (5 s).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unflushed_final_frame_keeps_the_upload_watchdog_armed() {
+        let d = test_dialer(Duration::from_millis(200), Duration::from_secs(5));
+        let (io, mut peer) = duplex(64 * 1024);
+        let backend = tokio::spawn(async move {
+            read_head(&mut peer).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(peer);
+        });
+        let len = 2 << 20;
+        let body = http_body_util::Full::new(Bytes::from(vec![b'x'; len]))
+            .map_err(|never: core::convert::Infallible| match never {})
+            .boxed();
+        let started = Instant::now();
+        let e = tokio::time::timeout(Duration::from_secs(10), d.exchange(io, upload(body, len)))
+            .await
+            .expect("exchange hung")
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(e.code(), 504, "{e:?}");
+        assert!(
+            format!("{e:?}").contains("to accept the request body"),
+            "{e:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        backend.abort();
+    }
+
+    /// P1-4a: a backend that refuses to read the body but keeps sending
+    /// `100 Continue` heads makes no upload progress: still a prompt `504`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn backend_chatter_is_not_upload_progress() {
+        let d = test_dialer(Duration::from_millis(200), Duration::from_secs(5));
+        let (io, mut peer) = duplex(64 * 1024);
+        let backend = tokio::spawn(async move {
+            read_head(&mut peer).await;
+            loop {
+                if peer
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        // A steady client upload (64 KiB frames) hyper stops polling once
+        // the socket is full.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let feeder = tokio::spawn(async move {
+            while tx.send(Bytes::from(vec![b'y'; 64 * 1024])).await.is_ok() {}
+        });
+        let started = Instant::now();
+        let e = tokio::time::timeout(
+            Duration::from_secs(10),
+            d.exchange(io, upload(BodyExt::boxed(ChanBody(rx)), 64 << 20)),
+        )
+        .await
+        .expect("backend chatter kept a stalled upload alive")
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(e.code(), 504, "{e:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        backend.abort();
+        feeder.abort();
     }
 }

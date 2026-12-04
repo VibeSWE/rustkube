@@ -59,6 +59,14 @@
 //! (`binary.k8s.io` / `base64.binary.k8s.io`) is framed at the API server
 //! from the kubelet's plain `/containerLogs` stream.
 //!
+//! **Admitted port allowlists**: a SPDY port-forward client (raw SPDY/3.1
+//! or `SPDY/3.1+portforward.k8s.io` over WebSocket) names each port in its
+//! stream headers, so with admitted `PodPortForwardOptions.ports` its
+//! session is terminated at the API server and only stream pairs for
+//! admitted ports reach the kubelet ([`translate::spdy_port_forward`]); the
+//! kubelet additionally enforces the forwarded `?port=` list. Channel
+//! framings index the admitted list itself.
+//!
 //! Proxied requests never carry the caller's `Authorization` /
 //! `Impersonate-*` / `X-Remote-*` headers or any hop-by-hop field
 //! ([`headers`]); proxied paths are cleaned, a bare `…/proxy` `GET` / `HEAD`
@@ -129,6 +137,15 @@ enum Upgrade {
     Spdy { protocols: Vec<String> },
 }
 
+/// A SPDY port-forward client terminated at the API server.
+#[derive(Debug)]
+enum SpdyClient {
+    /// Raw `Upgrade: SPDY/3.1` (offered `X-Stream-Protocol-Version`s).
+    Raw { protocols: Vec<String> },
+    /// `SPDY/3.1+portforward.k8s.io` over WebSocket (`Sec-WebSocket-Key`).
+    WebSocket { key: String },
+}
+
 /// The decoded options query of one request (upstream `NewConnectOptions`
 /// / `PodLogOptions`).
 #[derive(Debug)]
@@ -150,12 +167,10 @@ impl Decoded {
             ProxyKind::PodExec => Self::Stream(StreamOptions::parse(q, true)?),
             ProxyKind::PodAttach => Self::Stream(StreamOptions::parse(q, false)?),
             ProxyKind::PodPortForward => Self::PortForward(PortForwardOptions::parse(q)?),
+            // Canonical before admission: a validator approving
+            // `allowed/../secret` would otherwise admit `/secret`.
             ProxyKind::PodProxy | ProxyKind::ServiceProxy | ProxyKind::NodeProxy => Self::Proxy {
-                path: route
-                    .rest
-                    .strip_prefix('/')
-                    .unwrap_or(&route.rest)
-                    .to_owned(),
+                path: proxy_path(&route.rest)?,
             },
         })
     }
@@ -200,9 +215,35 @@ impl Decoded {
             }
             ConnectOptions::PodProxy(PodProxyOptions { path, .. })
             | ConnectOptions::ServiceProxy(ServiceProxyOptions { path, .. })
-            | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) => Self::Proxy { path },
+            | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) => Self::Proxy {
+                path: proxy_path(&path)?,
+            },
         })
     }
+}
+
+/// The canonical `*ProxyOptions.path` of a raw proxied suffix (`""`, `/…` or
+/// an admission-supplied `…`): [`headers::clean_path`]-normalized (dot
+/// segments resolved, empty segments collapsed, trailing slash kept),
+/// without its leading `/` (like upstream's joined request parts).
+/// Idempotent, so admission, the backend request and every re-check agree
+/// on one path.
+fn proxy_path(raw: &str) -> ApiResult<String> {
+    let clean = headers::clean_path(&format!("/{raw}"))?;
+    Ok(clean.strip_prefix('/').unwrap_or(&clean).to_owned())
+}
+
+/// Re-canonicalizes admitted `*ProxyOptions` between mutating and
+/// validating `CONNECT` admission ([`ApiPipeline::admit_connect`]): a
+/// mutator can never hand validators (or the backend) an uncleaned path.
+fn canonical_connect(o: &mut ConnectOptions) -> ApiResult<()> {
+    if let ConnectOptions::PodProxy(PodProxyOptions { path, .. })
+    | ConnectOptions::ServiceProxy(ServiceProxyOptions { path, .. })
+    | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) = o
+    {
+        *path = proxy_path(path)?;
+    }
+    Ok(())
 }
 
 /// A resolved request target.
@@ -318,7 +359,9 @@ impl NodeProxy {
             // The admitted (possibly mutated) options drive everything that
             // follows: container selection, the kubelet path / query, the
             // channel set, the forwarded ports and the proxied path.
-            let admitted = Box::pin(p.admit_connect(def, target, connect, identity)).await?;
+            let admitted =
+                Box::pin(p.admit_connect(def, target, connect, identity, canonical_connect))
+                    .await?;
             opts = Decoded::from_connect(admitted)?;
         }
         let Some(loc) = Box::pin(self.locate(p, &route, &opts, &raw_query)).await? else {
@@ -348,6 +391,21 @@ impl NodeProxy {
                 if !loc.kubelet_websockets =>
             {
                 Box::pin(self.translate_exec(&route, &loc, &key, &protocols, &o, req, stop)).await
+            }
+            // Admitted ports restrict a SPDY port-forward (whose clients
+            // name each port in stream headers): its session is terminated
+            // here and only admitted pairs reach the kubelet.
+            (Some(Upgrade::Spdy { protocols }), Decoded::PortForward(o)) if !o.ports.is_empty() => {
+                let client = SpdyClient::Raw { protocols };
+                Box::pin(self.restricted_port_forward(&route, &loc, client, o, req, stop)).await
+            }
+            (Some(Upgrade::WebSocket { key, protocols }), Decoded::PortForward(o))
+                if !o.ports.is_empty()
+                    && PortForwardFraming::negotiate(&protocols, &o.ports).ok()
+                        == Some(PortForwardFraming::SpdyTunnel) =>
+            {
+                let client = SpdyClient::WebSocket { key };
+                Box::pin(self.restricted_port_forward(&route, &loc, client, o, req, stop)).await
             }
             (Some(Upgrade::WebSocket { key, protocols }), Decoded::PortForward(o))
                 if !loc.kubelet_websockets =>
@@ -561,6 +619,58 @@ impl NodeProxy {
                     let upstream = TokioIo::new(upstream);
                     translate::port_forward(client, upstream, opts.ports, v5, stop, idle).await;
                 }
+            }
+        });
+        Ok(head)
+    }
+
+    /// SPDY port-forward (raw SPDY/3.1 or `SPDY/3.1+portforward.k8s.io` over
+    /// WebSocket) with admitted ports: the kubelet is dialed over raw SPDY
+    /// (`?port=` = the admitted ports, enforced by the kubelet too) before
+    /// the client's `101`; the client's SPDY session is then terminated here
+    /// and only stream pairs for admitted ports are bridged
+    /// ([`translate::spdy_port_forward`]) — a client `SYN_STREAM` naming any
+    /// other port is answered on its error stream and never reaches the
+    /// kubelet.
+    async fn restricted_port_forward(
+        &self,
+        route: &ProxyRoute,
+        loc: &Located,
+        client: SpdyClient,
+        opts: PortForwardOptions,
+        mut req: Request<Incoming>,
+        stop: watch::Receiver<Option<Instant>>,
+    ) -> ApiResult<Response<ResBody>> {
+        let pf = rk_stream::spdy::portforward::PROTOCOL_V1;
+        let head = match &client {
+            SpdyClient::Raw { protocols } => {
+                if !protocols.is_empty() && !protocols.iter().any(|p| p == pf) {
+                    return Err(ApiError::bad_request(
+                        "unsupported X-Stream-Protocol-Version (want portforward.k8s.io)",
+                    ));
+                }
+                spdy_accept(pf)
+            }
+            SpdyClient::WebSocket { key } => {
+                ws_accept(key, Some(PortForwardFraming::SpdyTunnel.name()))
+            }
+        };
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        drop(req);
+        let (upstream, _chosen) = Box::pin(self.dial_spdy(route, loc, &[pf])).await?;
+        let websocket = matches!(client, SpdyClient::WebSocket { .. });
+        let allowed = opts.ports;
+        self.spawn_tunnel(client_upgrade, stop, move |client, stop, idle| async move {
+            let upstream = TokioIo::new(upstream);
+            if websocket {
+                let tunnel = rk_stream::ws::tunnel::WsTunnel::new(
+                    client,
+                    rk_stream::Role::Server,
+                    MAX_WS_MESSAGE,
+                );
+                translate::spdy_port_forward(tunnel, upstream, allowed, stop, idle).await;
+            } else {
+                translate::spdy_port_forward(client, upstream, allowed, stop, idle).await;
             }
         });
         Ok(head)
@@ -1048,6 +1158,23 @@ fn ws_accept(key: &str, protocol: Option<&str>) -> Response<ResBody> {
     if let Some(v) = protocol.and_then(|p| HeaderValue::from_str(p).ok()) {
         h.insert(HeaderName::from_static("sec-websocket-protocol"), v);
     }
+    resp
+}
+
+/// The API server's own SPDY/3.1 `101` (`protocol` chosen).
+fn spdy_accept(protocol: &'static str) -> Response<ResBody> {
+    let mut resp = Response::new(ResBody::Empty);
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let h = resp.headers_mut();
+    h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    h.insert(
+        header::UPGRADE,
+        HeaderValue::from_static(rk_stream::spdy::UPGRADE_PROTOCOL),
+    );
+    h.insert(
+        HeaderName::from_static(STREAM_PROTOCOL),
+        HeaderValue::from_static(protocol),
+    );
     resp
 }
 

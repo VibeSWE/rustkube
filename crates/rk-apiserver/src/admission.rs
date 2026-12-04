@@ -346,17 +346,26 @@ impl<S: KvStore> ApiPipeline<S> {
     /// handed to the chain and the plugins; the options a mutating plugin left
     /// behind are returned, and are what the request then uses.
     ///
+    /// `canonicalize` runs on the mutated options **between** the mutating
+    /// and the validating phase (and on the options themselves when no
+    /// admission is configured): validating plugins and the backend always see
+    /// the exact same canonical options (e.g. a proxied path whose `..`
+    /// segments a mutator re-introduced is cleaned before it is validated).
+    ///
     /// # Errors
-    /// An admission rejection, or a mutating plugin that replaced the options
-    /// with another kind (`500`).
+    /// An admission rejection, options `canonicalize` refuses, or a mutating
+    /// plugin that replaced the options with another kind (`500`).
     pub(crate) async fn admit_connect(
         &self,
         def: &ResourceDef,
         target: (&str, &str, &str),
         options: ConnectOptions,
         identity: &Identity,
+        canonicalize: fn(&mut ConnectOptions) -> ApiResult<()>,
     ) -> ApiResult<ConnectOptions> {
         if !self.admits() {
+            let mut options = options;
+            canonicalize(&mut options)?;
             return Ok(options);
         }
         let (ns, name, sub) = target;
@@ -375,6 +384,9 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         let mut obj = AdmissionObject::connect(meta, options);
         self.admit_mutate_raw(def, &a, &mut obj, None, &w).await?;
+        if let Some(o) = obj.as_connect_mut() {
+            canonicalize(o)?;
+        }
         self.admit_validate_raw(def, &a, &obj, None, &w).await?;
         match obj {
             AdmissionObject::Connect(c) if c.options.kind() == kind => Ok(c.options),

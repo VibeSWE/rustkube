@@ -2030,6 +2030,95 @@ async fn port_forward_ws_v5_v4_and_spdy_with_multiport_and_refused() {
     rig.handle.shutdown().await;
 }
 
+/// Defense in depth behind the API server: a SPDY (raw, or tunnelled over WebSocket)
+/// port-forward request carrying `?port=` forwards only those ports — a stream pair for
+/// any other port gets an error-stream message and is never dialed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spdy_port_forward_honours_the_requested_port_allowlist() {
+    let rig = TestRig::start(ServerLimits::default()).await;
+    let (ok, echo) = spawn_echo_server(b"OK:").await;
+    let denied_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let denied = denied_listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let accept = tokio::spawn(async move {
+        while let Ok((_s, _)) = denied_listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    for websocket in [false, true] {
+        let (mut sender, _task) = rig.connect(Some(&rig.pki.admin_client)).await;
+        let key = generate_key();
+        let b = Request::builder()
+            .uri(format!("/portForward/default/web?port={ok}"))
+            .header(HOST, "localhost")
+            .header(CONNECTION, "Upgrade");
+        let req = if websocket {
+            b.method(Method::GET)
+                .header(UPGRADE, "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", &key)
+                .header(
+                    "Sec-WebSocket-Protocol",
+                    PortForwardProtocol::SpdyTunnel.name(),
+                )
+        } else {
+            b.method(Method::POST)
+                .header(UPGRADE, "SPDY/3.1")
+                .header("X-Stream-Protocol-Version", SPDY_PF_V1)
+        }
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let (session, conn) = if websocket {
+            let tunnel = WsTunnel::new(io, Role::Client, 1024 * 1024);
+            let (session, conn) = Session::new(tunnel, Role::Client, SessionConfig::default());
+            (session, tokio::spawn(conn))
+        } else {
+            let (session, conn) = Session::new(io, Role::Client, SessionConfig::default());
+            (session, tokio::spawn(conn))
+        };
+
+        let mut d = spdy_pf::open(&session, denied, "deny-1").await.unwrap();
+        let mut err = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(c)) = d.error.recv().await {
+                err.extend_from_slice(&c);
+            }
+        })
+        .await
+        .unwrap();
+        let err = String::from_utf8_lossy(&err);
+        assert!(
+            err.contains(&denied.to_string()) && err.contains("not in the requested ports"),
+            "websocket={websocket}: {err:?}"
+        );
+
+        let mut s = spdy_pf::open(&session, ok, "ok-1").await.unwrap();
+        s.data.send(b"hi").await.unwrap();
+        s.data.close().unwrap();
+        let mut got = Vec::new();
+        while let Some(c) = s.data.recv().await.unwrap() {
+            got.extend_from_slice(&c);
+        }
+        assert_eq!(got, b"OK:hi", "websocket={websocket}");
+        session.close();
+        let _ = conn.await;
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a port outside ?port= was dialed"
+    );
+    accept.abort();
+    echo.abort();
+    rig.handle.shutdown().await;
+}
+
 // -----------------------------------------------------------------------------
 // 5. /metrics/resource: cgroup v2 fixture & Prometheus exposition format
 // -----------------------------------------------------------------------------

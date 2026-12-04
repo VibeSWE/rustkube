@@ -502,7 +502,11 @@ async fn counting_relay(target: u16) -> (u16, Arc<AtomicUsize>) {
 /// `["forbidden-cmd"]` (inspecting the decoded `PodExecOptions`), and
 /// rewrites options: exec `["rewrite-me"]` → `["upper", "42"]`, attach
 /// container `mutate-to-b` → `b`, proxy path `admission/rewrite` →
-/// `admission/rewritten`.
+/// `admission/rewritten`, port-forwards of objects named `narrow*` keep only
+/// their first port, and any proxy path `allowed/climb` becomes
+/// `allowed/../secret`. Proxies of objects whose name contains `pathguard`
+/// are only admitted under `allowed/` (a naive prefix check: it trusts the
+/// path it is handed to be canonical).
 struct ConnectAdmission {
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -534,6 +538,19 @@ impl AdmissionPlugin for ConnectAdmission {
             "mutate:{}:{}:{kind}",
             attrs.gvr.resource, attrs.name
         ));
+        if attrs.name.contains("pathguard") {
+            if let Some(
+                ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
+                | ConnectOptions::ServiceProxy(rk_api_core::ServiceProxyOptions { path, .. })
+                | ConnectOptions::NodeProxy(rk_api_core::NodeProxyOptions { path, .. }),
+            ) = obj.as_connect()
+            {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(format!("mutate-path:{}:{path}", attrs.name));
+            }
+        }
         match obj.as_connect_mut() {
             Some(ConnectOptions::PodExec(e))
                 if e.command.as_deref() == Some(&["rewrite-me".to_owned()][..]) =>
@@ -545,6 +562,18 @@ impl AdmissionPlugin for ConnectAdmission {
             }
             Some(ConnectOptions::PodProxy(p)) if p.path == "admission/rewrite" => {
                 p.path = "admission/rewritten".to_owned();
+            }
+            Some(ConnectOptions::PodPortForward(pf)) if attrs.name.starts_with("narrow") => {
+                pf.ports.truncate(1);
+            }
+            Some(
+                ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
+                | ConnectOptions::ServiceProxy(rk_api_core::ServiceProxyOptions { path, .. })
+                | ConnectOptions::NodeProxy(rk_api_core::NodeProxyOptions { path, .. }),
+            ) if path == "allowed/climb" => {
+                // A mutator re-introducing dot segments after the API
+                // server's normalization.
+                *path = "allowed/../secret".to_owned();
             }
             _ => {}
         }
@@ -570,6 +599,27 @@ impl AdmissionPlugin for ConnectAdmission {
                 "DenyGuardedConnect",
                 "connections to guarded objects are not admitted",
             ));
+        }
+        if attrs.name.contains("pathguard") {
+            let path = match obj.as_connect() {
+                Some(
+                    ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
+                    | ConnectOptions::ServiceProxy(rk_api_core::ServiceProxyOptions { path, .. })
+                    | ConnectOptions::NodeProxy(rk_api_core::NodeProxyOptions { path, .. }),
+                ) => path.as_str(),
+                _ => "",
+            };
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("validate-path:{}:{path}", attrs.name));
+            if !path.starts_with("allowed/") {
+                return Err(deny(
+                    attrs,
+                    "DenyProxyPath",
+                    &format!("proxy path {path:?} is not under allowed/"),
+                ));
+            }
         }
         if let Some(ConnectOptions::PodExec(e)) = obj.as_connect() {
             assert_eq!(e.type_meta.api_version, "v1");
@@ -3258,6 +3308,392 @@ async fn stalled_backend_upload_is_a_prompt_gateway_timeout() {
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     assert_eq!(heads.load(Ordering::SeqCst), 1);
+}
+
+/// A TCP relay listening on every interface (a routable pod / endpoint IP
+/// reaches it) in front of `target` on `127.0.0.1`, counting connections.
+async fn counting_relay_any(target: u16) -> (u16, Arc<AtomicUsize>) {
+    let l = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepts);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(mut up) = TcpStream::connect((Ipv4Addr::LOCALHOST, target)).await else {
+                    return;
+                };
+                let _copied = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+            });
+        }
+    });
+    (port, accepts)
+}
+
+/// P1-1a: the proxied path is canonical **before** `CONNECT` admission and
+/// re-canonicalized between the mutating and validating phases, so a
+/// validator that only admits `allowed/*` can never be bypassed with
+/// `allowed/../secret` (raw, percent-encoded, or re-introduced by a
+/// mutator) on pod, service and node proxies: `403`, and the backend is
+/// never contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_paths_are_canonical_for_connect_admission() {
+    let rig = Rig::start().await;
+    let (port, hits) = counting_relay_any(http_backend().await).await;
+    let host_ip = routable_ipv4();
+    let pod_ip = host_ip.unwrap_or(Ipv4Addr::LOCALHOST);
+    rig.add_pod_at(
+        "pathguard-pod",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        pod_ip,
+    )
+    .await;
+    rig.add_node("pathguard-node", rig.kubelet_port).await;
+    let mut prefixes = vec![
+        "/api/v1/namespaces/default/pods/pathguard-pod/proxy".to_owned(),
+        format!("/api/v1/nodes/pathguard-node:{port}/proxy"),
+    ];
+    if let Some(ip) = host_ip {
+        rig.admin_json(
+            "POST",
+            "/api/v1/namespaces/default/services",
+            &json!({"metadata": {"name": "pathguard-svc"}, "spec": {"ports": [{"name": "http", "port": 80, "targetPort": port}]}}),
+        )
+        .await;
+        rig.admin_json(
+            "POST",
+            "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices",
+            &json!({
+                "metadata": {"name": "pathguard-svc-abc", "labels": {"kubernetes.io/service-name": "pathguard-svc"}},
+                "addressType": "IPv4",
+                "endpoints": [{
+                    "addresses": [ip.to_string()],
+                    "conditions": {"ready": true},
+                    "targetRef": {"kind": "Pod", "namespace": "default", "name": "pathguard-pod"},
+                }],
+                "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
+            }),
+        )
+        .await;
+        prefixes.push("/api/v1/namespaces/default/services/pathguard-svc:80/proxy".to_owned());
+    } else {
+        eprintln!("no routable IPv4 address: skipping services/proxy");
+    }
+    for prefix in &prefixes {
+        // Admitted: the backend sees exactly the validated path.
+        let (code, _, body) = rig
+            .call(
+                Some("admin"),
+                "GET",
+                &format!("{prefix}/allowed/ok?x=1"),
+                &[],
+                b"",
+            )
+            .await;
+        assert_eq!(
+            code,
+            StatusCode::OK,
+            "{prefix}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let echo: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(echo["target"], "/allowed/ok?x=1", "{prefix}");
+        // Traversal out of `allowed/` (raw, encoded, doubled slashes, or
+        // re-introduced by the mutator) is validated as the canonical path.
+        let before = hits.load(Ordering::SeqCst);
+        for rest in [
+            "/allowed/../secret",
+            "/allowed/%2e%2e/secret",
+            "/allowed/./..//secret/x",
+            "/allowed/climb",
+            "/secret",
+        ] {
+            let (code, _, body) = rig
+                .call(Some("admin"), "GET", &format!("{prefix}{rest}"), &[], b"")
+                .await;
+            assert_eq!(
+                code,
+                StatusCode::FORBIDDEN,
+                "{prefix}{rest}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let st = Rig::status_of(&body);
+            assert!(
+                st["message"].as_str().unwrap().contains("\"secret"),
+                "{prefix}{rest}: validators see the canonical path: {st}"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before,
+            "{prefix}: a refused proxy request reached the backend"
+        );
+    }
+    // Mutators and validators only ever saw canonical paths (the mutator
+    // sees the normalized request path; the validator re-normalized output).
+    let seen = rig.connects.lock().unwrap().clone();
+    for phase in ["mutate-path:", "validate-path:"] {
+        let n = seen.iter().filter(|l| l.starts_with(phase)).count();
+        assert!(n >= 6 * prefixes.len(), "{phase} seen {n} times: {seen:?}");
+    }
+    let paths: Vec<&str> = seen
+        .iter()
+        .filter_map(|l| {
+            l.strip_prefix("validate-path:")
+                .or_else(|| l.strip_prefix("mutate-path:"))
+        })
+        .map(|l| l.rsplit_once(':').map_or(l, |(_, p)| p))
+        .collect();
+    for p in paths {
+        assert!(
+            !p.split('/')
+                .any(|seg| seg == ".." || seg == "." || seg.is_empty())
+                || p.is_empty(),
+            "validator saw a non-canonical path {p:?}"
+        );
+    }
+}
+
+/// Opens a SPDY port-forward session for `path` (`websocket`: the
+/// `SPDY/3.1+portforward.k8s.io` tunnel, else raw SPDY/3.1).
+async fn spdy_port_forward_session(
+    rig: &Rig,
+    path: &str,
+    websocket: bool,
+) -> (Session, tokio::task::JoinHandle<rk_stream::Result<()>>) {
+    let key = generate_key();
+    let ws = [
+        ("connection", "Upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-key", key.as_str()),
+        ("sec-websocket-protocol", "SPDY/3.1+portforward.k8s.io"),
+    ];
+    let spdy = [
+        ("connection", "Upgrade"),
+        ("upgrade", "SPDY/3.1"),
+        ("x-stream-protocol-version", spdy_pf::PROTOCOL_V1),
+    ];
+    let (method, headers): (&str, &[(&str, &str)]) = if websocket {
+        ("GET", &ws)
+    } else {
+        ("POST", &spdy)
+    };
+    let resp = rig.send(Some("streamer"), method, path, headers, b"").await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS, "{path}");
+    let io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+    if websocket {
+        let tunnel = WsTunnel::new(io, Role::Client, 1 << 20);
+        let (session, conn) = Session::new(tunnel, Role::Client, SessionConfig::default());
+        (session, tokio::spawn(conn))
+    } else {
+        let (session, conn) = Session::new(io, Role::Client, SessionConfig::default());
+        (session, tokio::spawn(conn))
+    }
+}
+
+/// P1-1b: a CONNECT mutator narrows `PodPortForwardOptions.ports` from
+/// `[ok, denied]` to `[ok]`. Raw SPDY and SPDY-over-WebSocket clients name
+/// ports in their own `SYN_STREAM`s, so the API server enforces the
+/// admitted list itself: a stream for the denied port gets the API server's
+/// error-stream message and is never dialed, while the admitted port works
+/// — against a WebSocket-capable kubelet and a SPDY-only one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spdy_port_forward_enforces_the_admitted_ports() {
+    let rig = Rig::start().await;
+    let (kport, _ws_attempts, _relayed) = spdy_only_kubelet(&rig).await;
+    rig.add_node("spdy-node", kport).await;
+    rig.add_pod("narrow", Some(NODE), &[("app", &[])]).await;
+    rig.add_pod("narrow-legacy", Some("spdy-node"), &[("app", &[])])
+        .await;
+    let ok = echo_server(b"OK:").await;
+    let (denied, denied_hits) = counting_relay(echo_server(b"NO:").await).await;
+    for pod in ["narrow", "narrow-legacy"] {
+        for websocket in [false, true] {
+            let what = format!("{pod} websocket={websocket}");
+            let path = format!(
+                "/api/v1/namespaces/default/pods/{pod}/portforward?ports={ok}&ports={denied}"
+            );
+            let (session, conn) = spdy_port_forward_session(&rig, &path, websocket).await;
+            // The denied port: an error, never a dial.
+            let mut d = spdy_pf::open(&session, denied, "deny-1").await.unwrap();
+            let mut err = Vec::new();
+            let read_err = async {
+                while let Ok(Some(c)) = d.error.recv().await {
+                    err.extend_from_slice(&c);
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), read_err)
+                .await
+                .unwrap_or_else(|_| panic!("{what}: no error for the denied port"));
+            let err = String::from_utf8_lossy(&err);
+            assert!(
+                err.contains(&denied.to_string()) && err.contains("not among the admitted ports"),
+                "{what}: {err:?}"
+            );
+            let mut got = Vec::new();
+            let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(Some(c)) = d.data.recv().await {
+                    got.extend_from_slice(&c);
+                }
+            })
+            .await;
+            assert!(
+                drained.is_ok(),
+                "{what}: the denied data stream stayed open"
+            );
+            assert!(got.is_empty(), "{what}: denied port relayed {got:?}");
+            // The admitted port still works on the same session.
+            let mut s = spdy_pf::open(&session, ok, "ok-1").await.unwrap();
+            s.data.send(b"hello").await.unwrap();
+            s.data.close().unwrap();
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(c) = s.data.recv().await.unwrap() {
+                    got.extend_from_slice(&c);
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}: admitted port hung"));
+            assert_eq!(got, b"OK:hello", "{what}");
+            assert_eq!(
+                denied_hits.load(Ordering::SeqCst),
+                0,
+                "{what}: denied port dialed"
+            );
+            session.close();
+            drop(conn.await);
+            rig.wait_tunnels_closed().await;
+        }
+    }
+    assert_eq!(denied_hits.load(Ordering::SeqCst), 0);
+}
+
+/// P1-2: translated port-forward (WebSocket v4 / v5 → SPDY-only kubelet) to
+/// a port nobody listens on, with a quiet client that never uploads a byte:
+/// the kubelet's error is delivered on the port's error channel promptly,
+/// without waiting for the client's upload to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn translated_port_forward_reports_backend_errors_to_a_quiet_client() {
+    let rig = Rig::start().await;
+    let (kport, _ws_attempts, _relayed) = spdy_only_kubelet(&rig).await;
+    rig.add_node("spdy-node", kport).await;
+    rig.add_pod("legacy", Some("spdy-node"), &[("app", &[])])
+        .await;
+    let closed = {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    for protocol in ["v5.channel.k8s.io", "v4.channel.k8s.io"] {
+        let key = generate_key();
+        let resp = rig
+            .send(
+                Some("streamer"),
+                "GET",
+                &format!("/api/v1/namespaces/default/pods/legacy/portforward?ports={closed}"),
+                &ws_headers(&key, protocol),
+                b"",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let started = tokio::time::Instant::now();
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1 << 20);
+        let mut codec = PortForwardCodec::new(Role::Client, vec![closed]).unwrap();
+        let mut r = BytesMut::new();
+        let error = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(msg) = ws.decode(&mut r).unwrap() {
+                    match msg {
+                        Message::Binary(p) if p.first() == Some(&CLOSE_CHANNEL) => {}
+                        Message::Binary(p) => {
+                            if let Some(PortForwardMsg::Error { index: 0, payload }) =
+                                codec.decode(p).unwrap()
+                            {
+                                if !payload.is_empty() {
+                                    return payload;
+                                }
+                            }
+                        }
+                        Message::Close(c) => panic!("{protocol}: closed without an error: {c:?}"),
+                        _ => {}
+                    }
+                    continue;
+                }
+                let n = io.read_buf(&mut r).await.unwrap();
+                assert_ne!(n, 0, "{protocol}: EOF without an error");
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{protocol}: no prompt error for a refused port"));
+        let elapsed = started.elapsed();
+        let text = String::from_utf8_lossy(&error);
+        assert!(text.contains(&closed.to_string()), "{protocol}: {text:?}");
+        assert!(elapsed < Duration::from_secs(2), "{protocol}: {elapsed:?}");
+        drop(io);
+        rig.wait_tunnels_closed().await;
+    }
+}
+
+/// A plain-HTTP backend that reads one request head, then never reads again
+/// (tiny receive buffer) while sending a `100 Continue` head every 50 ms.
+async fn chatty_non_reading_backend() -> u16 {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    sock.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .unwrap();
+    let l = sock.listen(16).unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                if read_head(&mut s).await.is_none() {
+                    return;
+                }
+                for _ in 0..1200 {
+                    if s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+        }
+    });
+    port
+}
+
+/// P1-4a: bytes the backend *sends* are not upload progress — a backend
+/// that refuses the body while chattering `100 Continue` is still a prompt
+/// `504` within `upload_idle_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backend_chatter_does_not_mask_a_stalled_upload() {
+    let rig = Rig::start_with(KubeletOpts {
+        tune: |c| c.upload_idle_timeout = Duration::from_millis(200),
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
+    let port = chatty_non_reading_backend().await;
+    rig.add_pod("chatty", Some(NODE), &[("app", &[("http", port)])])
+        .await;
+    let body = vec![b'x'; 16 << 20];
+    let started = tokio::time::Instant::now();
+    let resp = tokio::time::timeout(
+        Duration::from_secs(20),
+        rig.send(
+            Some("admin"),
+            "PUT",
+            "/api/v1/namespaces/default/pods/chatty/proxy/upload",
+            &[],
+            &body,
+        ),
+    )
+    .await
+    .expect("backend chatter kept a stalled upload alive");
+    let elapsed = started.elapsed();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
 }
 
 // ---------------------------------------------------------------------------
