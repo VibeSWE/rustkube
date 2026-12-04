@@ -300,10 +300,12 @@ fn seed_coords<T: ResourceObject>(obj: &T) -> SeedCoords {
 /// Because `SharedIndexInformer` commits every mutation to its snapshot BEFORE
 /// invoking inline handlers, a live event normally postdates the snapshot. A
 /// numeric snapshot entry is nevertheless still delivered after a live event
-/// carrying an OLDER (or non-numeric) revision — e.g. a stale watch
-/// `Deleted@10` racing ahead of a seeded `@20` — so the mapper can fence
-/// against it; opaque / missing snapshot revisions keep the conservative
-/// "any live event supersedes" rule.
+/// carrying an OLDER numeric revision — e.g. a stale watch `Deleted@10`
+/// racing ahead of a seeded `@20` — so the mapper can fence against it. A
+/// live event at an opaque / empty revision cannot be fenced against (the
+/// mapper sees incomparable revisions), and opaque / missing snapshot
+/// revisions are unordered too: both keep the conservative "any live event
+/// supersedes" rule.
 #[derive(Default)]
 struct SeedTracker {
     active_run: u64,
@@ -317,19 +319,31 @@ struct SeedTracker {
 struct LiveSeen {
     /// Highest numeric `resourceVersion` seen, if any.
     max_numeric_rv: Option<u64>,
+    /// A live event carried an opaque / empty (non-numeric) `resourceVersion`.
+    /// It is unordered against any snapshot revision, so downstream mappers
+    /// cannot fence a stale replay against it: such an event always wins.
+    seen_non_numeric: bool,
 }
 
 impl LiveSeen {
     fn record(&mut self, resource_version: &str) {
-        if let Ok(rv) = resource_version.parse::<u64>() {
-            self.max_numeric_rv = Some(self.max_numeric_rv.map_or(rv, |m| m.max(rv)));
+        match resource_version.parse::<u64>() {
+            Ok(rv) => self.max_numeric_rv = Some(self.max_numeric_rv.map_or(rv, |m| m.max(rv))),
+            Err(_) => self.seen_non_numeric = true,
         }
     }
 
-    /// `true` when the seeded snapshot entry at `snap_rv` must be skipped: a
-    /// numeric `snap_rv` only by a live numeric revision `>= snap_rv`; an
-    /// opaque or empty `snap_rv` (unordered) by any live event.
+    /// `true` when the seeded snapshot entry at `snap_rv` must be skipped:
+    /// any live event with a non-numeric revision supersedes every entry
+    /// (e.g. a live `Modified@opaque-21` installing a blocking edge must never
+    /// be overwritten by a stale seeded `@20`, which a mapper cannot order
+    /// against it); otherwise a numeric `snap_rv` only by a live numeric
+    /// revision `>= snap_rv`, and an opaque or empty `snap_rv` (unordered) by
+    /// any live event.
     fn supersedes(&self, snap_rv: &str) -> bool {
+        if self.seen_non_numeric {
+            return true;
+        }
         match snap_rv.parse::<u64>() {
             Ok(snap) => self.max_numeric_rv.is_some_and(|live| live >= snap),
             Err(_) => true,
@@ -1278,11 +1292,30 @@ mod seed_tests {
         );
         assert!(seen(&["20"]).supersedes("20"));
         assert!(seen(&["10", "25", "12"]).supersedes("20"));
+        assert!(!seen(&["10", "19"]).supersedes("20"));
+        assert!(!LiveSeen::default().supersedes("20"));
+    }
+
+    /// Astra 6.2 R17 P1: a live event at an opaque / empty revision is
+    /// unordered against a numeric snapshot entry, so a mapper cannot fence a
+    /// stale replay against it — it must supersede the entry (in any order
+    /// relative to numeric live events).
+    #[test]
+    fn opaque_live_rv_supersedes_numeric_snapshot() {
         assert!(
-            !seen(&[""]).supersedes("20"),
-            "empty live RV is no evidence"
+            seen(&["opaque-21"]).supersedes("20"),
+            "live Modified@opaque-21 vs stale seed @20"
         );
-        assert!(!seen(&["opaque-x"]).supersedes("20"));
+        assert!(seen(&[""]).supersedes("20"), "empty live RV is unordered");
+        assert!(
+            seen(&["10", "opaque-21"]).supersedes("20"),
+            "numeric-then-opaque"
+        );
+        assert!(
+            seen(&["opaque-21", "10"]).supersedes("20"),
+            "opaque-then-numeric"
+        );
+        assert!(seen(&["opaque-21", "25"]).supersedes("20"));
     }
 
     #[test]
@@ -1290,5 +1323,6 @@ mod seed_tests {
         assert!(seen(&["opaque-a-2"]).supersedes("opaque-a-1"));
         assert!(seen(&["10"]).supersedes("opaque-a-1"));
         assert!(seen(&[""]).supersedes(""));
+        assert!(seen(&["opaque-x", "10"]).supersedes("opaque-a-1"));
     }
 }

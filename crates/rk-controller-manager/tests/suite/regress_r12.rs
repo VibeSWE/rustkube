@@ -44,7 +44,7 @@ use rk_client_api::{
     ClientWatchEvent, ContentFormat, ListResult, RawObject, RequestContext, ResourceObject,
     RkClient,
 };
-use rk_controller_manager::gc::{GcState, watch_kind};
+use rk_controller_manager::gc::{FINALIZER_FOREGROUND, GcState, watch_kind};
 use rk_controller_manager::resource::encode_message;
 use rk_controller_manager::{ControllerContext, GarbageCollector, Kube, ResourceRegistry};
 use rk_controller_runtime::{ControllerConfig, LiveWriteSink, RuntimeClock};
@@ -1244,6 +1244,170 @@ async fn r16_p1_stale_delete_winning_race_before_seed_still_raises_rv20_gate() {
             rig.state.monitors_synced()
                 && rig.blockers("uid-owner") == ["uid-b"]
                 && rig.finalizers_removed() == 0
+        },
+    )
+    .await;
+
+    rig.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// R17 P1: a live opaque-RV update winning the race BEFORE the seed maps dep
+// ---------------------------------------------------------------------------
+
+/// The startup snapshot holds UID-bearing `b-dep@20` with NO owner reference.
+/// Before the seed reaches that entry, a live `Modified(b-dep@opaque-21)` for
+/// the SAME UID installs the foreground-deleting owner's ONLY blocking edge.
+/// The collector cannot order `"20"` against `"opaque-21"`, so the seed must
+/// skip the stale `b-dep@20` (an opaque live revision supersedes any snapshot
+/// entry): the blocking edge stays in the graph and the owner's
+/// `foregroundDeletion` finalizer is never removed once workers start.
+///
+/// Determinism: identical single-worker ordering harness to
+/// [`r16_p1_stale_delete_winning_race_before_seed_still_raises_rv20_gate`]
+/// (63 fillers + `a-owner` place `b-dep` right after the 64-entry yield).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn r17_p1_opaque_live_update_supersedes_numeric_seed_keeps_blocker() {
+    const UNSEEN: u64 = 0;
+    const LIVE_FIRST: u64 = 1;
+    const SEED_FIRST: u64 = 2;
+    let ns = "r17p1";
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let (w1, w1_stream) = MockWatchStream::pair();
+    let (_w2, w2_stream) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_stream);
+    mock.enqueue_watch(w2_stream);
+
+    for i in 0..63 {
+        seed_cm(
+            &mock,
+            &kube_cm(
+                ns,
+                &format!("a-f{i:02}"),
+                &format!("uid-f{i:02}"),
+                "3",
+                Vec::new(),
+            ),
+        );
+    }
+    seed_cm(&mock, &fg_deleting_cm(ns, "a-owner", "uid-owner", "5"));
+    seed_cm(&mock, &kube_cm(ns, "b-dep", "uid-b", "20", Vec::new()));
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    // Whether the seed had already mapped `b-dep@20` when the collector
+    // mapped the live `Modified(b-dep@opaque-21)`.
+    let at_live = Arc::new(AtomicU64::new(UNSEEN));
+    let hook_at_live = Arc::clone(&at_live);
+    let rig = Rig::start(
+        &mock,
+        "r17-p1-gc",
+        |inf, state| {
+            // Last store write is a watch write: the seed never ingests the
+            // initial relist snapshot (still holding `b-dep@20`) wholesale.
+            w1.push_event(ClientWatchEvent::Modified(raw_cm(&fg_deleting_cm(
+                ns,
+                "a-owner",
+                "uid-owner",
+                "6",
+            ))));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while inf
+                .lister()
+                .get(ns, "a-owner")
+                .is_none_or(|o| o.metadata().resource_version != "6")
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "a-owner@6 never reached the store"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let order: Vec<String> = inf
+                .lister()
+                .list_all()
+                .iter()
+                .map(|o| o.metadata().name.clone())
+                .collect();
+            assert_eq!(
+                order.iter().position(|n| n == "b-dep"),
+                Some(64),
+                "b-dep must be the first entry after the seed's 64-entry yield"
+            );
+            let graph = Arc::clone(&state.graph);
+            std::thread::spawn(move || {
+                let _g = graph.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                let Ok(()) = release_rx.recv() else { return };
+            });
+            locked_rx.recv().unwrap();
+            Vec::new()
+        },
+        |inf, state| {
+            // Registered AFTER the collector: on the single worker, nothing
+            // (the seed included) runs between its mapping and this hook.
+            let state = state.clone();
+            vec![inf.add_sync_handler(move |ev| {
+                if matches!(ev, InformerEvent::Modified { .. })
+                    && ev.object().metadata().name == "b-dep"
+                    && hook_at_live.load(Ordering::SeqCst) == UNSEEN
+                {
+                    let seeded = state.graph.lock().unwrap().node("uid-b").is_some_and(|n| {
+                        n.observations.values().any(|o| o.resource_version == "20")
+                    });
+                    hook_at_live.store(
+                        if seeded { SEED_FIRST } else { LIVE_FIRST },
+                        Ordering::SeqCst,
+                    );
+                }
+            })]
+        },
+    )
+    .await;
+
+    // The seed snapshotted the warm cache (`b-dep@20` included) and now
+    // blocks the only worker on the graph lock while mapping `a-f00` (so
+    // never touch `rig.state.graph` here). The post-collector hook proves the
+    // live update is mapped before the seed reaches `b-dep`.
+    std::thread::sleep(Duration::from_millis(300));
+    w1.push_event(ClientWatchEvent::Modified(raw_cm(&dep_of(
+        ns,
+        "b-dep",
+        "uid-b",
+        "opaque-21",
+        true,
+    ))));
+    release_tx.send(()).unwrap();
+
+    until(
+        "live Modified(b-dep@opaque-21) reached the collector",
+        || at_live.load(Ordering::SeqCst) != UNSEEN,
+    )
+    .await;
+    assert_eq!(
+        at_live.load(Ordering::SeqCst),
+        LIVE_FIRST,
+        "ordering precondition: the live update must win the race before the seed maps b-dep"
+    );
+
+    until("opaque-21 blocking edge is in the graph", || {
+        rig.observed_at("uid-b", "opaque-21") && rig.blockers("uid-owner") == ["uid-b"]
+    })
+    .await;
+    consistently(
+        "seed skipped stale b-dep@20; blocker kept; owner never finalized",
+        Duration::from_millis(500),
+        || {
+            !rig.observed_at("uid-b", "20")
+                && rig.observed_at("uid-b", "opaque-21")
+                && rig.blockers("uid-owner") == ["uid-b"]
+                && rig.finalizers_removed() == 0
+                && rig.informer.lister().get(ns, "a-owner").is_some_and(|o| {
+                    o.metadata()
+                        .finalizers
+                        .iter()
+                        .any(|f| f == FINALIZER_FOREGROUND)
+                })
         },
     )
     .await;
