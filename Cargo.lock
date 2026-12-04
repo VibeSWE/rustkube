@@ -1475,6 +1475,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-authn"
+version = "0.0.1"
+dependencies = [
+ "base64",
+ "proptest",
+ "ring",
+ "rk-api-authentication",
+ "rk-api-meta",
+ "rk-client-api",
+ "rustix 1.1.6",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "rk-client-api"
 version = "0.0.1"
 dependencies = [

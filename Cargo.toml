@@ -62,6 +62,7 @@ members = [
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
+    "crates/rk-authn",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-apigen-spike",
@@ -107,6 +108,7 @@ default-members = [
     "crates/rk-projected",
     "crates/rk-dst",
     "crates/rk-stream",
+    "crates/rk-authn",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-spike",
@@ -137,6 +139,7 @@ rk-api-authentication = { path = "crates/rk-api-authentication" }
 rk-api-coordination = { path = "crates/rk-api-coordination" }
 rk-api-policy = { path = "crates/rk-api-policy" }
 rk-admission = { path = "crates/rk-admission" }
+rk-authn = { path = "crates/rk-authn" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-wal = { path = "crates/rk-wal" }
 rk-raft-store = { path = "crates/rk-raft-store" }

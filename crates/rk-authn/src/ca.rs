@@ -1,0 +1,930 @@
+//! Local Cluster Root CA bootstrap, ECDSA P-256 leaf certificate issuance, and
+//! atomic `0o600` key file persistence (`ring`-only per ADR-020).
+
+use core::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use ring::digest::{SHA256, digest};
+use ring::rand::{SecureRandom as _, SystemRandom};
+use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
+use zeroize::Zeroizing;
+
+use crate::clock::Clock;
+use crate::der::{
+    self, OID_AUTHORITY_KEY_IDENTIFIER, OID_BASIC_CONSTRAINTS, OID_EKU_CLIENT_AUTH,
+    OID_EKU_SERVER_AUTH, OID_EXT_KEY_USAGE, OID_KEY_USAGE, OID_SUBJECT_ALT_NAME,
+    OID_SUBJECT_KEY_IDENTIFIER, TAG_CTX_EXPLICIT_0, TAG_CTX_EXPLICIT_3, TAG_CTX_IMPLICIT_0,
+    TAG_CTX_IMPLICIT_2, TAG_CTX_IMPLICIT_7,
+};
+use crate::error::{AuthError, AuthResult};
+
+/// Default CA validity (10 years in seconds).
+pub const DEFAULT_CA_VALIDITY_SECS: u64 = 10 * 365 * 24 * 60 * 60;
+/// Default leaf certificate validity (1 year in seconds).
+pub const DEFAULT_LEAF_VALIDITY_SECS: u64 = 365 * 24 * 60 * 60;
+/// Default `notBefore` backdate skew (5 minutes) to tolerate minor clock drift.
+pub const DEFAULT_NOT_BEFORE_SKEW_SECS: u64 = 300;
+
+/// Configuration for bootstrapping a self-signed Cluster Root CA.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaBootstrapConfig {
+    /// Subject Common Name (`CN`, default `"rustkube-ca"`).
+    pub common_name: String,
+    /// Optional Subject Organization (`O`, default `Some("rustkube")`).
+    pub organization: Option<String>,
+    /// Certificate validity duration in seconds (default 10 years).
+    pub validity_secs: u64,
+    /// Backdate `notBefore` by this many seconds (default 300 s).
+    pub not_before_skew_secs: u64,
+}
+
+impl Default for CaBootstrapConfig {
+    fn default() -> Self {
+        Self {
+            common_name: "rustkube-ca".to_owned(),
+            organization: Some("rustkube".to_owned()),
+            validity_secs: DEFAULT_CA_VALIDITY_SECS,
+            not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+        }
+    }
+}
+
+/// Extended Key Usage selection for leaf certificates signed by [`ClusterCa`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum LeafKeyUsage {
+    /// Client mTLS authentication (`id-kp-clientAuth`).
+    ClientAuth,
+    /// Server TLS authentication (`id-kp-serverAuth`).
+    ServerAuth,
+    /// Both server and client authentication (`id-kp-serverAuth`, `id-kp-clientAuth`).
+    ClientAndServerAuth,
+}
+
+const _: () = assert!(core::mem::size_of::<LeafKeyUsage>() == 1);
+
+/// Parameters describing a leaf certificate to be signed by [`ClusterCa`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeafCertSpec {
+    /// Subject Common Name (`CN`) — becomes Kubernetes `username` for client certs.
+    pub common_name: String,
+    /// Subject Organization (`O`) entries — become Kubernetes `groups` for client certs.
+    pub organizations: Vec<String>,
+    /// Optional Subject Kubernetes User `UID` (`1.3.6.1.4.1.57683.2`) — becomes Kubernetes `Identity.uid`.
+    pub uid: Option<String>,
+    /// Subject Alternative Name DNS names (primarily for server certificates).
+    pub dns_names: Vec<String>,
+    /// Subject Alternative Name IP addresses (primarily for server certificates).
+    pub ip_addresses: Vec<IpAddr>,
+    /// Extended key usage (`clientAuth`, `serverAuth`, or both).
+    pub usages: LeafKeyUsage,
+    /// Validity window in seconds from `clock.now_unix_secs()`.
+    pub validity_secs: u64,
+    /// Backdate `notBefore` by this many seconds (default 300 s).
+    pub not_before_skew_secs: u64,
+}
+
+impl LeafCertSpec {
+    /// Creates a client-authentication certificate specification (`CN` + `O` groups).
+    #[must_use]
+    pub fn client(common_name: impl Into<String>, organizations: Vec<String>) -> Self {
+        Self {
+            common_name: common_name.into(),
+            organizations,
+            uid: None,
+            dns_names: Vec::new(),
+            ip_addresses: Vec::new(),
+            usages: LeafKeyUsage::ClientAuth,
+            validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
+            not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+        }
+    }
+
+    /// Creates a server-authentication certificate specification with SAN DNS names and IPs.
+    #[must_use]
+    pub fn server(
+        common_name: impl Into<String>,
+        dns_names: Vec<String>,
+        ip_addresses: Vec<IpAddr>,
+    ) -> Self {
+        Self {
+            common_name: common_name.into(),
+            organizations: Vec::new(),
+            uid: None,
+            dns_names,
+            ip_addresses,
+            usages: LeafKeyUsage::ServerAuth,
+            validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
+            not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+        }
+    }
+
+    /// Sets an optional X.509 Subject Kubernetes User `UID` (`1.3.6.1.4.1.57683.2`).
+    #[must_use]
+    pub fn with_uid(mut self, uid: impl Into<String>) -> Self {
+        self.uid = Some(uid.into());
+        self
+    }
+
+    /// Sets the validity duration in seconds.
+    #[must_use]
+    pub const fn with_validity_secs(mut self, validity_secs: u64) -> Self {
+        self.validity_secs = validity_secs;
+        self
+    }
+
+    /// Sets the `notBefore` backdate skew in seconds.
+    #[must_use]
+    pub const fn with_not_before_skew_secs(mut self, skew_secs: u64) -> Self {
+        self.not_before_skew_secs = skew_secs;
+        self
+    }
+
+    /// Overrides the extended key usage.
+    #[must_use]
+    pub const fn with_usages(mut self, usages: LeafKeyUsage) -> Self {
+        self.usages = usages;
+        self
+    }
+}
+
+/// Newly minted X.509 v3 leaf certificate and its zeroizing PKCS#8 private key.
+pub struct SignedCertificate {
+    /// DER-encoded leaf certificate.
+    pub cert_der: Vec<u8>,
+    /// PEM-encoded leaf certificate (`-----BEGIN CERTIFICATE-----`).
+    pub cert_pem: String,
+    /// PKCS#8 DER-encoded ECDSA P-256 private key (zeroized on drop).
+    pub key_pkcs8_der: Zeroizing<Vec<u8>>,
+    /// PKCS#8 PEM-encoded ECDSA P-256 private key (zeroized on drop).
+    pub key_pem: Zeroizing<String>,
+    /// Certificate `notBefore` (Unix seconds).
+    pub not_before_unix: i64,
+    /// Certificate `notAfter` (Unix seconds).
+    pub not_after_unix: i64,
+    /// Lowercase hex representation of the certificate serial number.
+    pub serial_hex: String,
+}
+
+impl fmt::Debug for SignedCertificate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedCertificate")
+            .field("serial_hex", &self.serial_hex)
+            .field("not_before_unix", &self.not_before_unix)
+            .field("not_after_unix", &self.not_after_unix)
+            .field("cert_der_len", &self.cert_der.len())
+            .field("key_pkcs8_der", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Self-signed ECDSA P-256 Cluster Root CA capable of signing server and client leaf certs.
+pub struct ClusterCa {
+    cert_der: Vec<u8>,
+    cert_pem: String,
+    key_pkcs8_der: Zeroizing<Vec<u8>>,
+    key_pem: Zeroizing<String>,
+    key_pair: EcdsaKeyPair,
+    subject_der: Vec<u8>,
+    subject_key_id: Vec<u8>,
+    not_before_unix: i64,
+    not_after_unix: i64,
+}
+
+impl fmt::Debug for ClusterCa {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterCa")
+            .field("cert_der_len", &self.cert_der.len())
+            .field("not_before_unix", &self.not_before_unix)
+            .field("not_after_unix", &self.not_after_unix)
+            .field("key_pkcs8_der", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ClusterCa {
+    /// Generates a fresh self-signed ECDSA P-256 Cluster Root CA.
+    pub fn generate(config: &CaBootstrapConfig, clock: &dyn Clock) -> AuthResult<Self> {
+        validate_dn_component("CA common_name", &config.common_name)?;
+        if let Some(org) = &config.organization {
+            validate_dn_component("CA organization", org)?;
+        }
+        if config.validity_secs == 0 {
+            return Err(AuthError::invalid_argument(
+                "CA validity_secs must be greater than zero",
+            ));
+        }
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|_err| AuthError::crypto("failed to generate P-256 CA keypair"))?;
+        let key_pkcs8_der = Zeroizing::new(pkcs8.as_ref().to_vec());
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
+                .map_err(|_err| AuthError::crypto("failed to parse generated P-256 CA keypair"))?;
+
+        let now = clock.now_unix_secs();
+        let skew = i64::try_from(config.not_before_skew_secs)
+            .map_err(|_err| AuthError::invalid_argument("CA not_before_skew_secs overflow"))?;
+        let validity = i64::try_from(config.validity_secs)
+            .map_err(|_err| AuthError::invalid_argument("CA validity_secs overflow"))?;
+        let not_before_unix = now.saturating_sub(skew);
+        let not_after_unix = now
+            .checked_add(validity)
+            .ok_or_else(|| AuthError::invalid_argument("CA notAfter timestamp overflow"))?;
+
+        let orgs: Vec<String> = config.organization.iter().cloned().collect();
+        let subject_der = der::encode_name(&config.common_name, &orgs);
+        let pub_key = key_pair.public_key().as_ref();
+        let subject_key_id = compute_ski(pub_key);
+        let serial = random_positive_serial(&rng)?;
+
+        let exts = build_ca_extensions(&subject_key_id);
+        let tbs = build_tbs_certificate(
+            &serial,
+            &subject_der,
+            not_before_unix,
+            not_after_unix,
+            &subject_der,
+            pub_key,
+            &exts,
+        )?;
+        let cert_der = sign_tbs(&tbs, &key_pair, &rng)?;
+        let cert_pem = der::encode_pem("CERTIFICATE", &cert_der);
+        let key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
+
+        Ok(Self {
+            cert_der,
+            cert_pem,
+            key_pkcs8_der,
+            key_pem,
+            key_pair,
+            subject_der,
+            subject_key_id: subject_key_id.to_vec(),
+            not_before_unix,
+            not_after_unix,
+        })
+    }
+
+    /// Loads an existing Cluster Root CA from certificate and PKCS#8 private key PEM strings.
+    pub fn from_pem(cert_pem: &str, key_pem: &str) -> AuthResult<Self> {
+        let certs = der::decode_pem_all(cert_pem, "CERTIFICATE")?;
+        let cert_der = certs
+            .into_iter()
+            .next()
+            .ok_or_else(|| AuthError::invalid_certificate("CA PEM contains no certificates"))?;
+        let parsed = der::parse_certificate(&cert_der)?;
+        if !parsed.is_ca() || !parsed.has_key_usage_extension() || !parsed.has_key_cert_sign() {
+            return Err(AuthError::invalid_certificate(
+                "loaded CA certificate is missing BasicConstraints(CA=true) or KeyUsage(keyCertSign)",
+            ));
+        }
+        if parsed.not_before_unix > parsed.not_after_unix {
+            return Err(AuthError::invalid_certificate(
+                "loaded CA certificate has inverted validity window (notBefore > notAfter)",
+            ));
+        }
+
+        let key_pkcs8_der = der::decode_pem_single_secret(key_pem, "PRIVATE KEY")?;
+        let rng = SystemRandom::new();
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
+                .map_err(|_err| AuthError::crypto("invalid ECDSA P-256 PKCS#8 CA private key"))?;
+
+        if key_pair.public_key().as_ref() != parsed.subject_public_key.as_slice() {
+            return Err(AuthError::invalid_certificate(
+                "CA private key does not match CA certificate public key",
+            ));
+        }
+
+        // Preserve exact raw CA Subject DER bytes and raw SKI verbatim (regardless of length).
+        let subject_der = parsed.subject_der;
+        let subject_key_id = parsed
+            .subject_key_id
+            .unwrap_or_else(|| compute_ski(key_pair.public_key().as_ref()).to_vec());
+
+        let canonical_cert_pem = der::encode_pem("CERTIFICATE", &cert_der);
+        let canonical_key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
+
+        Ok(Self {
+            cert_der,
+            cert_pem: canonical_cert_pem,
+            key_pkcs8_der,
+            key_pem: canonical_key_pem,
+            key_pair,
+            subject_der,
+            subject_key_id,
+            not_before_unix: parsed.not_before_unix,
+            not_after_unix: parsed.not_after_unix,
+        })
+    }
+
+    /// Loads `ca.crt` + `ca.key` from `dir`, or bootstraps and persists them atomically
+    /// (`ca.key` with mode `0o600`, `ca.crt` with mode `0o644`) if neither exists.
+    ///
+    /// Attempts a lock-free read-only load FIRST so pre-provisioned read-only PKI mounts
+    /// (`0o555` / `EROFS`) load without opening any write handle or lockfile. Only acquires
+    /// an exclusive lock (Unix `flock` on `ca.lock`) or crash-safe atomic publish (non-Unix)
+    /// when the pair does not yet exist, re-checking before writing so concurrent initializers
+    /// never generate divergent CAs or mismatched pairs. Fails closed if only one of the two
+    /// files is present or if cert and key do not match.
+    pub fn load_or_bootstrap(
+        dir: &Path,
+        config: &CaBootstrapConfig,
+        clock: &dyn Clock,
+    ) -> AuthResult<Self> {
+        let cert_path = dir.join("ca.crt");
+        let key_path = dir.join("ca.key");
+
+        // Fast read-only path: if both `ca.crt` and `ca.key` already exist, load & validate
+        // without creating directories or opening any lockfile for writing.
+        if let Some(existing) = try_load_existing_ca(&cert_path, &key_path)? {
+            return Ok(existing);
+        }
+
+        if !dir.is_dir() {
+            fs::create_dir_all(dir).map_err(|e| {
+                AuthError::io(format!(
+                    "failed to create PKI directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
+        }
+
+        #[cfg(unix)]
+        {
+            let _lock = acquire_ca_lock(dir)?;
+            load_or_bootstrap_locked(dir, &cert_path, &key_path, config, clock)
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (config, clock);
+            Err(AuthError::io(format!(
+                "ClusterCa::load_or_bootstrap creation in {} requires OS-released Unix flock; pre-provision ca.crt and ca.key or use ClusterCa::generate",
+                dir.display()
+            )))
+        }
+    }
+
+    /// DER bytes of the Cluster Root CA certificate.
+    #[inline]
+    #[must_use]
+    pub fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    /// PEM representation of the Cluster Root CA certificate.
+    #[inline]
+    #[must_use]
+    pub fn cert_pem(&self) -> &str {
+        &self.cert_pem
+    }
+
+    /// PKCS#8 DER bytes of the CA private key.
+    #[inline]
+    #[must_use]
+    pub fn key_pkcs8_der(&self) -> &[u8] {
+        &self.key_pkcs8_der
+    }
+
+    /// PKCS#8 PEM string of the CA private key.
+    #[inline]
+    #[must_use]
+    pub fn key_pem(&self) -> &str {
+        &self.key_pem
+    }
+
+    /// CA validity start timestamp (Unix seconds).
+    #[inline]
+    #[must_use]
+    pub const fn not_before_unix(&self) -> i64 {
+        self.not_before_unix
+    }
+
+    /// CA validity end timestamp (Unix seconds).
+    #[inline]
+    #[must_use]
+    pub const fn not_after_unix(&self) -> i64 {
+        self.not_after_unix
+    }
+
+    /// Mints a new ECDSA P-256 keypair and signs an X.509 v3 leaf certificate.
+    pub fn sign_leaf(
+        &self,
+        spec: &LeafCertSpec,
+        clock: &dyn Clock,
+    ) -> AuthResult<SignedCertificate> {
+        validate_dn_component("leaf common_name", &spec.common_name)?;
+        for org in &spec.organizations {
+            validate_dn_component("leaf organization", org)?;
+        }
+        if let Some(uid) = &spec.uid {
+            validate_dn_component("leaf uid", uid)?;
+        }
+        for dns in &spec.dns_names {
+            if dns.is_empty() || !dns.is_ascii() || dns.bytes().any(|b| b.is_ascii_control()) {
+                return Err(AuthError::invalid_argument(format!(
+                    "invalid SAN DNS name {dns:?}"
+                )));
+            }
+        }
+        if spec.validity_secs == 0 {
+            return Err(AuthError::invalid_argument(
+                "leaf validity_secs must be greater than zero",
+            ));
+        }
+
+        let now = clock.now_unix_secs();
+        if now < self.not_before_unix {
+            return Err(AuthError::not_yet_valid(
+                "CA certificate is not yet valid at signing time",
+            ));
+        }
+        if now > self.not_after_unix {
+            return Err(AuthError::expired_token(
+                "CA certificate has expired and cannot sign leaf certificates",
+            ));
+        }
+
+        let rng = SystemRandom::new();
+        let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|_err| AuthError::crypto("failed to generate P-256 leaf keypair"))?;
+        let key_pkcs8_der = Zeroizing::new(leaf_pkcs8.as_ref().to_vec());
+        let leaf_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
+                .map_err(|_err| {
+                    AuthError::crypto("failed to parse generated P-256 leaf keypair")
+                })?;
+
+        let skew = i64::try_from(spec.not_before_skew_secs)
+            .map_err(|_err| AuthError::invalid_argument("leaf not_before_skew_secs overflow"))?;
+        let validity = i64::try_from(spec.validity_secs)
+            .map_err(|_err| AuthError::invalid_argument("leaf validity_secs overflow"))?;
+        let not_before_unix = now.saturating_sub(skew);
+        let not_after_unix = now
+            .checked_add(validity)
+            .ok_or_else(|| AuthError::invalid_argument("leaf notAfter timestamp overflow"))?;
+
+        let subject_der =
+            der::encode_name_with_uid(&spec.common_name, &spec.organizations, spec.uid.as_deref());
+        let leaf_pub = leaf_kp.public_key().as_ref();
+        let leaf_ski = compute_ski(leaf_pub);
+        let serial = random_positive_serial(&rng)?;
+
+        let exts = build_leaf_extensions(
+            spec.usages,
+            &leaf_ski,
+            &self.subject_key_id,
+            &spec.dns_names,
+            &spec.ip_addresses,
+        );
+        let tbs = build_tbs_certificate(
+            &serial,
+            &self.subject_der,
+            not_before_unix,
+            not_after_unix,
+            &subject_der,
+            leaf_pub,
+            &exts,
+        )?;
+        let cert_der = sign_tbs(&tbs, &self.key_pair, &rng)?;
+        let cert_pem = der::encode_pem("CERTIFICATE", &cert_der);
+        let key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
+        let serial_hex = encode_hex(&serial);
+
+        Ok(SignedCertificate {
+            cert_der,
+            cert_pem,
+            key_pkcs8_der,
+            key_pem,
+            not_before_unix,
+            not_after_unix,
+            serial_hex,
+        })
+    }
+}
+
+/// Atomically writes secret key/kubeconfig bytes with `0o600` permissions (Unix).
+pub fn write_secret_file_atomic(path: &Path, data: &[u8]) -> AuthResult<()> {
+    write_file_atomic(path, data, 0o600)
+}
+
+/// Atomically writes public certificate bytes with `0o644` permissions (Unix).
+pub fn write_public_file_atomic(path: &Path, data: &[u8]) -> AuthResult<()> {
+    write_file_atomic(path, data, 0o644)
+}
+
+fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> AuthResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| AuthError::invalid_argument("target path has no valid file name"))?;
+
+    let rng = SystemRandom::new();
+    let mut suffix = [0u8; 8];
+    rng.fill(&mut suffix)
+        .map_err(|_err| AuthError::crypto("failed to sample random temp filename"))?;
+    let tmp_path: PathBuf = parent.join(format!(".{file_name}.{}.tmp", encode_hex(&suffix)));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        drop(fs::remove_file(&tmp_path));
+        return Err(AuthError::io(format!(
+            "failed to write temporary file {}: {err}",
+            tmp_path.display()
+        )));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        drop(fs::remove_file(&tmp_path));
+        return Err(AuthError::io(format!(
+            "failed to atomically rename {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        let parent_dir = fs::File::open(parent).map_err(|err| {
+            AuthError::io(format!(
+                "failed to open parent directory {} for fsync: {err}",
+                parent.display()
+            ))
+        })?;
+        parent_dir.sync_all().map_err(|err| {
+            AuthError::io(format!(
+                "failed to fsync parent directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+fn try_load_existing_ca(cert_path: &Path, key_path: &Path) -> AuthResult<Option<ClusterCa>> {
+    // Read `ca.crt` FIRST so we never touch or allocate `ca.key` when `ca.crt` is missing
+    // (including while polling for a peer publish) or unreadable.
+    let cert_pem = match fs::read_to_string(cert_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(AuthError::io(format!(
+                "failed to read {}: {e}",
+                cert_path.display()
+            )));
+        }
+    };
+    // Wrap raw key bytes in `Zeroizing` immediately upon `fs::read` before any further
+    // error-returning step (such as UTF-8 decoding or PEM parsing).
+    let key_bytes = match fs::read(key_path) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(AuthError::io(format!(
+                "failed to read {}: {e}",
+                key_path.display()
+            )));
+        }
+    };
+    let key_pem = std::str::from_utf8(&key_bytes).map_err(|e| {
+        AuthError::io(format!(
+            "failed to read {}: invalid UTF-8: {e}",
+            key_path.display()
+        ))
+    })?;
+    ClusterCa::from_pem(&cert_pem, key_pem).map(Some)
+}
+
+#[cfg(unix)]
+fn load_or_bootstrap_locked(
+    dir: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+    config: &CaBootstrapConfig,
+    clock: &dyn Clock,
+) -> AuthResult<ClusterCa> {
+    let cert_exists = cert_path.exists();
+    let key_exists = key_path.exists();
+
+    match (cert_exists, key_exists) {
+        (true, true) => {
+            let cert_pem = fs::read_to_string(cert_path).map_err(|e| {
+                AuthError::io(format!("failed to read {}: {e}", cert_path.display()))
+            })?;
+            let key_bytes = Zeroizing::new(fs::read(key_path).map_err(|e| {
+                AuthError::io(format!("failed to read {}: {e}", key_path.display()))
+            })?);
+            let key_pem = std::str::from_utf8(&key_bytes).map_err(|e| {
+                AuthError::io(format!(
+                    "failed to read {}: invalid UTF-8: {e}",
+                    key_path.display()
+                ))
+            })?;
+            ClusterCa::from_pem(&cert_pem, key_pem)
+        }
+        (false, false) => {
+            let ca = ClusterCa::generate(config, clock)?;
+            write_secret_file_atomic(key_path, ca.key_pem.as_bytes())?;
+            write_public_file_atomic(cert_path, ca.cert_pem.as_bytes())?;
+            Ok(ca)
+        }
+        _ => Err(AuthError::io(format!(
+            "incomplete PKI state in {}: expected both ca.crt and ca.key or neither",
+            dir.display()
+        ))),
+    }
+}
+
+#[cfg(unix)]
+struct CaLockGuard {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+fn acquire_ca_lock(dir: &Path) -> AuthResult<CaLockGuard> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let lock_path = dir.join("ca.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|err| {
+            AuthError::io(format!(
+                "failed to open CA lockfile {}: {err}",
+                lock_path.display()
+            ))
+        })?;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(CaLockGuard { _file: file }),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => {
+                return Err(AuthError::io(format!(
+                    "failed to acquire exclusive lock on {}: {err}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// X.509 v3 Builders
+// ============================================================================
+
+fn validate_dn_component(label: &str, value: &str) -> AuthResult<()> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(AuthError::invalid_argument(format!(
+            "{label} must be non-empty and contain no control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn random_positive_serial(rng: &SystemRandom) -> AuthResult<[u8; 16]> {
+    let mut serial = [0u8; 16];
+    rng.fill(&mut serial)
+        .map_err(|_err| AuthError::crypto("failed to generate random certificate serial"))?;
+    // Ensure strictly positive 16-byte DER integer without requiring leading 0x00 padding.
+    serial[0] = (serial[0] & 0x7F) | 0x01;
+    Ok(serial)
+}
+
+pub(crate) fn compute_ski(pub_key_bytes: &[u8]) -> [u8; 20] {
+    let hash = digest(&SHA256, pub_key_bytes);
+    let mut out = [0u8; 20];
+    if let Some(prefix) = hash.as_ref().get(..20) {
+        out.copy_from_slice(prefix);
+    }
+    out
+}
+
+fn build_ca_extensions(ski: &[u8; 20]) -> Vec<u8> {
+    let mut seq_body = Vec::new();
+    // BasicConstraints (critical): SEQUENCE { BOOLEAN TRUE }
+    let bc_val = der::encode_sequence(&der::encode_boolean(true));
+    seq_body.extend_from_slice(&der::encode_extension(OID_BASIC_CONSTRAINTS, true, &bc_val));
+    // KeyUsage (critical): keyCertSign (bit 5 = 0x04) | cRLSign (bit 6 = 0x02) -> 0x06, 1 unused bit.
+    let ku_val = der::encode_bit_string(&[0x06], 1);
+    seq_body.extend_from_slice(&der::encode_extension(OID_KEY_USAGE, true, &ku_val));
+    // SubjectKeyIdentifier: OCTET STRING(ski)
+    let ski_val = der::encode_octet_string(ski);
+    seq_body.extend_from_slice(&der::encode_extension(
+        OID_SUBJECT_KEY_IDENTIFIER,
+        false,
+        &ski_val,
+    ));
+    der::encode_sequence(&seq_body)
+}
+
+fn build_leaf_extensions(
+    usages: LeafKeyUsage,
+    leaf_ski: &[u8; 20],
+    ca_ski: &[u8],
+    dns_names: &[String],
+    ip_addresses: &[IpAddr],
+) -> Vec<u8> {
+    let mut seq_body = Vec::new();
+
+    // BasicConstraints (critical): SEQUENCE {} (cA defaults to FALSE).
+    let bc_val = der::encode_sequence(&[]);
+    seq_body.extend_from_slice(&der::encode_extension(OID_BASIC_CONSTRAINTS, true, &bc_val));
+
+    // KeyUsage (critical): digitalSignature (bit 0 = 0x80), 7 unused bits.
+    let ku_val = der::encode_bit_string(&[0x80], 7);
+    seq_body.extend_from_slice(&der::encode_extension(OID_KEY_USAGE, true, &ku_val));
+
+    // ExtendedKeyUsage
+    let mut eku_body = Vec::new();
+    match usages {
+        LeafKeyUsage::ClientAuth => {
+            eku_body.extend_from_slice(&der::encode_oid(OID_EKU_CLIENT_AUTH));
+        }
+        LeafKeyUsage::ServerAuth => {
+            eku_body.extend_from_slice(&der::encode_oid(OID_EKU_SERVER_AUTH));
+        }
+        LeafKeyUsage::ClientAndServerAuth => {
+            eku_body.extend_from_slice(&der::encode_oid(OID_EKU_SERVER_AUTH));
+            eku_body.extend_from_slice(&der::encode_oid(OID_EKU_CLIENT_AUTH));
+        }
+    }
+    let eku_val = der::encode_sequence(&eku_body);
+    seq_body.extend_from_slice(&der::encode_extension(OID_EXT_KEY_USAGE, false, &eku_val));
+
+    // SubjectKeyIdentifier
+    let ski_val = der::encode_octet_string(leaf_ski);
+    seq_body.extend_from_slice(&der::encode_extension(
+        OID_SUBJECT_KEY_IDENTIFIER,
+        false,
+        &ski_val,
+    ));
+
+    // AuthorityKeyIdentifier: SEQUENCE { [0] IMPLICIT ca_ski }
+    if !ca_ski.is_empty() {
+        let aki_val = der::encode_sequence(&der::encode_tlv(TAG_CTX_IMPLICIT_0, ca_ski));
+        seq_body.extend_from_slice(&der::encode_extension(
+            OID_AUTHORITY_KEY_IDENTIFIER,
+            false,
+            &aki_val,
+        ));
+    }
+
+    // SubjectAltName (if DNS or IP SANs were supplied)
+    if !dns_names.is_empty() || !ip_addresses.is_empty() {
+        let mut san_body = Vec::new();
+        for dns in dns_names {
+            san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_2, dns.as_bytes()));
+        }
+        for ip in ip_addresses {
+            match ip {
+                IpAddr::V4(v4) => {
+                    san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_7, &v4.octets()));
+                }
+                IpAddr::V6(v6) => {
+                    san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_7, &v6.octets()));
+                }
+            }
+        }
+        let san_val = der::encode_sequence(&san_body);
+        seq_body.extend_from_slice(&der::encode_extension(
+            OID_SUBJECT_ALT_NAME,
+            false,
+            &san_val,
+        ));
+    }
+
+    der::encode_sequence(&seq_body)
+}
+
+fn build_tbs_certificate(
+    serial: &[u8],
+    issuer_der: &[u8],
+    not_before_unix: i64,
+    not_after_unix: i64,
+    subject_der: &[u8],
+    pub_key_bytes: &[u8],
+    extensions_seq: &[u8],
+) -> AuthResult<Vec<u8>> {
+    let mut tbs_body = Vec::with_capacity(512);
+    // [0] EXPLICIT Version ::= INTEGER 2 (v3)
+    tbs_body.extend_from_slice(&der::encode_tlv(
+        TAG_CTX_EXPLICIT_0,
+        &der::encode_integer_unsigned(&[2]),
+    ));
+    // serialNumber
+    tbs_body.extend_from_slice(&der::encode_integer_unsigned(serial));
+    // signature AlgorithmIdentifier
+    tbs_body.extend_from_slice(&der::encode_ecdsa_sha256_alg_id());
+    // issuer
+    tbs_body.extend_from_slice(issuer_der);
+    // validity
+    let mut validity_body = Vec::with_capacity(32);
+    validity_body.extend_from_slice(&der::encode_x509_time(not_before_unix)?);
+    validity_body.extend_from_slice(&der::encode_x509_time(not_after_unix)?);
+    tbs_body.extend_from_slice(&der::encode_sequence(&validity_body));
+    // subject
+    tbs_body.extend_from_slice(subject_der);
+    // subjectPublicKeyInfo
+    tbs_body.extend_from_slice(&der::encode_ec_p256_spki(pub_key_bytes)?);
+    // [3] EXPLICIT Extensions
+    tbs_body.extend_from_slice(&der::encode_tlv(TAG_CTX_EXPLICIT_3, extensions_seq));
+    Ok(der::encode_sequence(&tbs_body))
+}
+
+fn sign_tbs(tbs_der: &[u8], signer: &EcdsaKeyPair, rng: &SystemRandom) -> AuthResult<Vec<u8>> {
+    let sig = signer
+        .sign(rng, tbs_der)
+        .map_err(|_err| AuthError::crypto("ECDSA P-256 certificate signing failed"))?;
+    let sig_alg = der::encode_ecdsa_sha256_alg_id();
+    let sig_bits = der::encode_bit_string(sig.as_ref(), 0);
+
+    let mut cert_body = Vec::with_capacity(tbs_der.len() + sig_alg.len() + sig_bits.len());
+    cert_body.extend_from_slice(tbs_der);
+    cert_body.extend_from_slice(&sig_alg);
+    cert_body.extend_from_slice(&sig_bits);
+    Ok(der::encode_sequence(&cert_body))
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0F);
+        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(c1));
+            out.push(char::from(c2));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::FixedClock;
+    use crate::error::AuthErrorKind;
+
+    const TEST_NOW: i64 = 1_750_000_000;
+
+    #[test]
+    fn r4_p2_try_load_existing_ca_reads_cert_first_and_zeroizes_key_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("ca.crt");
+        let key_path = dir.path().join("ca.key");
+
+        // When ca.crt is missing, try_load_existing_ca must return Ok(None) WITHOUT
+        // reading ca.key (even if ca.key contains invalid non-UTF-8 bytes!).
+        fs::write(&key_path, [0xFF, 0xFE, 0x00, 0x80]).expect("write invalid-utf8 ca.key");
+        let res = try_load_existing_ca(&cert_path, &key_path)
+            .expect("missing ca.crt must return Ok(None) without reading ca.key");
+        assert!(res.is_none());
+
+        // Once ca.crt exists, reading invalid non-UTF-8 ca.key returns Io error (with raw
+        // bytes wrapped in Zeroizing immediately on fs::read before UTF-8 decoding).
+        let clock = FixedClock::new(TEST_NOW);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("gen ca");
+        fs::write(&cert_path, ca.cert_pem()).expect("write ca.crt");
+        let err = try_load_existing_ca(&cert_path, &key_path)
+            .expect_err("invalid UTF-8 ca.key must fail once ca.crt exists");
+        assert_eq!(err.kind(), AuthErrorKind::Io);
+
+        // When both files are valid, try_load_existing_ca loads the matching CA.
+        fs::write(&key_path, ca.key_pem()).expect("write valid ca.key");
+        let loaded = try_load_existing_ca(&cert_path, &key_path)
+            .expect("load valid ca")
+            .expect("some ca");
+        assert_eq!(loaded.cert_der(), ca.cert_der());
+        assert_eq!(loaded.key_pkcs8_der(), ca.key_pkcs8_der());
+    }
+}
