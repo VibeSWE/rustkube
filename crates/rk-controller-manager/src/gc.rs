@@ -29,9 +29,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use rk_api_meta::{DeleteOptions, ObjectMeta, OwnerReference, Preconditions, write_json_string};
-use rk_client_api::{
-    GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions, ResourceObject, RkClient,
-};
+use rk_client_api::{GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -196,7 +194,7 @@ pub(crate) fn effective_observation(
 
 /// `true` when BOTH resourceVersions are numeric and `incoming` is strictly
 /// older than `existing` (opaque RVs are never ordered).
-fn is_stale_rv(incoming: &str, existing: &str) -> bool {
+pub(crate) fn is_stale_rv(incoming: &str, existing: &str) -> bool {
     match (incoming.parse::<u64>(), existing.parse::<u64>()) {
         (Ok(i), Ok(e)) => i < e,
         _ => false,
@@ -1243,19 +1241,26 @@ pub struct GcStats {
 /// Callback enqueuing a work item onto the collector's active workqueue.
 pub type GcEnqueue = Arc<dyn Fn(GcKey) + Send + Sync>;
 
-type TypedCacheLookup =
-    Arc<dyn Fn(&[(String, String)]) -> Option<(u64, Vec<Option<ObjectMeta>>)> + Send + Sync>;
+type TypedCacheSnapshot = Arc<dyn Fn() -> Option<(u64, Vec<ObjectMeta>)> + Send + Sync>;
 type TypedCacheGen = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 #[derive(Clone)]
 struct TypedCacheHandle {
-    lookup: TypedCacheLookup,
+    api_version: String,
+    kind: String,
+    snapshot: TypedCacheSnapshot,
     generation: TypedCacheGen,
 }
 
 /// Coordinates key for one gated typed-informer object in [`GcState::typed_uidless`].
+///
+/// Scoped by `informer_id` (`0` for direct `observe_typed` / `reconcile_typed_relist`
+/// calls, unique monotonic IDs `>= 1` for each registered typed informer) so multiple
+/// scoped informers watching the same `(apiVersion, kind)` never overwrite or clear
+/// each other's gates.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct TypedGateKey {
+    informer_id: u64,
     api_version: String,
     kind: String,
     namespace: String,
@@ -1263,8 +1268,9 @@ struct TypedGateKey {
 }
 
 impl TypedGateKey {
-    fn new(api_version: &str, kind: &str, meta: &ObjectMeta) -> Self {
+    fn new(informer_id: u64, api_version: &str, kind: &str, meta: &ObjectMeta) -> Self {
         Self {
+            informer_id,
             api_version: api_version.to_owned(),
             kind: kind.to_owned(),
             namespace: meta.namespace.clone(),
@@ -1317,9 +1323,13 @@ pub struct GcState {
     /// collector is gated exactly like an unsynced monitor; see
     /// [`typed_gate_clears`] and [`Self::reconcile_typed_gates`].
     typed_uidless: Arc<Mutex<BTreeMap<TypedGateKey, TypedGate>>>,
-    /// Registered typed informer cache handles (`(apiVersion, kind)`) used to
-    /// reconcile `typed_uidless` after a clean full relist or live deletion.
-    typed_caches: Arc<Mutex<BTreeMap<(String, String), TypedCacheHandle>>>,
+    /// Registered typed informer cache handles keyed by unique `informer_id`
+    /// (`>= 1`), used to reconcile `typed_uidless` after a clean full relist or
+    /// live deletion without cross-talk between scoped informers of the same kind.
+    typed_caches: Arc<Mutex<BTreeMap<u64, TypedCacheHandle>>>,
+    /// Monotonic generator for typed informer IDs (`1, 2, ...`; `0` is reserved
+    /// for direct `observe_typed` / `reconcile_typed_relist` callers).
+    next_typed_cache_id: Arc<AtomicU64>,
     /// Test seam: the next finalizer dispatch parks on this before its
     /// final gate check (see [`Self::pause_next_finalize_dispatch`]).
     dispatch_pause: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
@@ -1442,9 +1452,22 @@ impl GcState {
         old: Option<&ObjectMeta>,
         deleted: bool,
     ) -> Vec<GcKey> {
-        let key = TypedGateKey::new(api_version, kind, meta);
+        self.observe_typed_from(0, api_version, kind, meta, old, deleted)
+    }
+
+    fn observe_typed_from(
+        &self,
+        informer_id: u64,
+        api_version: &str,
+        kind: &str,
+        meta: &ObjectMeta,
+        old: Option<&ObjectMeta>,
+        deleted: bool,
+    ) -> Vec<GcKey> {
+        let key = TypedGateKey::new(informer_id, api_version, kind, meta);
+        let cache_handle = self.typed_cache_handle(informer_id);
         let raised_gen = if !deleted && meta.uid.is_empty() {
-            self.typed_cache_gen(api_version, kind)
+            cache_handle.as_ref().map(|h| (h.generation)())
         } else {
             None
         };
@@ -1474,15 +1497,46 @@ impl GcState {
         // When a coordinate was gated under `typed_uidless`, ignore `old` so
         // UID repair on `Modified` always triggers orphan / foreground work.
         let effective_old = if was_gated { None } else { old };
-        let (accepted, keys) = self.with_graph(|g| {
+        let (accepted, mut keys) = self.with_graph(|g| {
             if deleted {
                 (true, g.observe_deleted_for(api_version, kind, meta))
             } else {
                 g.observe_checked(meta, effective_old, api_version, kind)
             }
         });
-        if accepted && gates.remove(&key).is_some() && gates.is_empty() {
-            self.monitor_synced();
+        if accepted && gates.contains_key(&key) {
+            if gates.len() == 1 {
+                // Before removing the last gate entry and reopening the
+                // collector gate, scan this informer's full cache snapshot
+                // while `key` is still in `gates` (keeping `pending_monitors`
+                // strictly balanced at +1): any newly relisted UID-less item
+                // whose delta has not been delivered yet is recorded first so
+                // the gate stays shut; if the snapshot is clean, ingest its
+                // items into the graph first so no undelivered relist blocker
+                // can be missed.
+                if let Some(handle) = cache_handle.as_ref() {
+                    if let Some((snap_gen, items)) = (handle.snapshot)() {
+                        let any_uidless = self.record_uidless_in_snapshot(
+                            &mut gates,
+                            informer_id,
+                            handle,
+                            snap_gen,
+                            &items,
+                        );
+                        if !any_uidless {
+                            for item in &items {
+                                let (_, k) = self.with_graph(|g| {
+                                    g.observe_checked(item, None, &handle.api_version, &handle.kind)
+                                });
+                                keys.extend(k);
+                            }
+                        }
+                    }
+                }
+            }
+            if gates.remove(&key).is_some() && gates.is_empty() {
+                self.monitor_synced();
+            }
         }
         keys
     }
@@ -1512,44 +1566,87 @@ impl GcState {
         &self,
         api_version: &str,
         kind: &str,
-        lookup: TypedCacheLookup,
+        snapshot: TypedCacheSnapshot,
         generation: TypedCacheGen,
-    ) {
+    ) -> u64 {
+        let informer_id = self
+            .next_typed_cache_id
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         self.typed_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
-                (api_version.to_owned(), kind.to_owned()),
-                TypedCacheHandle { lookup, generation },
+                informer_id,
+                TypedCacheHandle {
+                    api_version: api_version.to_owned(),
+                    kind: kind.to_owned(),
+                    snapshot,
+                    generation,
+                },
             );
+        informer_id
     }
 
-    fn typed_cache_gen(&self, api_version: &str, kind: &str) -> Option<u64> {
-        let gen_fn = self
-            .typed_caches
+    fn typed_cache_handle(&self, informer_id: u64) -> Option<TypedCacheHandle> {
+        if informer_id == 0 {
+            return None;
+        }
+        self.typed_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(api_version.to_owned(), kind.to_owned()))
-            .map(|h| Arc::clone(&h.generation));
-        gen_fn.map(|f| f())
+            .get(&informer_id)
+            .cloned()
     }
 
-    /// Reconciles any active `typed_uidless` gates against their registered
+    fn record_uidless_in_snapshot(
+        &self,
+        gates: &mut BTreeMap<TypedGateKey, TypedGate>,
+        informer_id: u64,
+        handle: &TypedCacheHandle,
+        snap_gen: u64,
+        items: &[ObjectMeta],
+    ) -> bool {
+        let mut any_uidless = false;
+        for meta in items {
+            if meta.uid.is_empty() {
+                any_uidless = true;
+                let key = TypedGateKey::new(informer_id, &handle.api_version, &handle.kind, meta);
+                let pre_gate_rv =
+                    self.pre_gate_rv_for(&handle.api_version, &handle.kind, meta, None);
+                self.raise_typed_gate(
+                    gates,
+                    key,
+                    &meta.resource_version,
+                    pre_gate_rv,
+                    Some(snap_gen),
+                );
+            }
+        }
+        any_uidless
+    }
+
+    /// Reconciles any active `typed_uidless` gates against their own registered
     /// typed informers' current synced cache snapshots once a newer snapshot
     /// (live deletion or clean full relist) has committed to the store.
     ///
-    /// Any gated coordinate that is absent from the newer synced snapshot is
-    /// withdrawn from the graph and removed from `typed_uidless`; any gated
-    /// coordinate now carrying a valid UID is applied to the graph before its
-    /// gate entry is lowered.
+    /// Scans EVERY item in each gated informer's full snapshot (`list_all()`):
+    /// * if ANY item in that informer's cache lacks a UID, its gate is raised
+    ///   immediately and NO gates for that informer are cleared (a dirty relist
+    ///   never opens the gate even if delta delivery is paused);
+    /// * when EVERY item in that informer's cache carries a non-empty UID and
+    ///   at least one gate is eligible to clear (`snap_gen > raised_gen` and
+    ///   either absent or passing [`typed_gate_clears`]), every non-gated item
+    ///   in the snapshot is observed into the graph FIRST (so no undelivered
+    ///   relist blocker can be missed), then each eligible gated coordinate is
+    ///   applied (only if [`typed_gate_clears`] passes) or withdrawn (if absent)
+    ///   before its gate entry is removed.
     pub fn reconcile_typed_gates(&self) {
-        let caches: BTreeMap<(String, String), TypedCacheLookup> = self
+        let caches: BTreeMap<u64, TypedCacheHandle> = self
             .typed_caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|(k, h)| (k.clone(), Arc::clone(&h.lookup)))
-            .collect();
+            .clone();
         if caches.is_empty() {
             return;
         }
@@ -1562,39 +1659,86 @@ impl GcState {
             if gates.is_empty() {
                 return;
             }
-            let mut by_kind: BTreeMap<(String, String), Vec<TypedGateKey>> = BTreeMap::new();
+            let mut by_informer: BTreeMap<u64, Vec<TypedGateKey>> = BTreeMap::new();
             for key in gates.keys() {
-                by_kind
-                    .entry((key.api_version.clone(), key.kind.clone()))
+                by_informer
+                    .entry(key.informer_id)
                     .or_default()
                     .push(key.clone());
             }
             let was_non_empty = !gates.is_empty();
-            for ((api_version, kind), keys_for_kind) in by_kind {
-                let Some(lookup) = caches.get(&(api_version.clone(), kind.clone())) else {
+            for (informer_id, keys_for_informer) in by_informer {
+                let Some(handle) = caches.get(&informer_id) else {
                     continue;
                 };
-                let coords: Vec<(String, String)> = keys_for_kind
+                let Some((snap_gen, items)) = (handle.snapshot)() else {
+                    continue;
+                };
+                // Pass 1: inspect ALL cached items in this informer's snapshot.
+                // Any UID-less item (e.g. a newly relisted UID-less blocker whose
+                // delta has not been delivered yet) raises its gate immediately
+                // and keeps this informer's gates shut.
+                if self.record_uidless_in_snapshot(
+                    &mut gates,
+                    informer_id,
+                    handle,
+                    snap_gen,
+                    &items,
+                ) {
+                    continue;
+                }
+
+                // Pass 2: snapshot is clean (every item carries a non-empty UID).
+                // Only reconcile when at least one gate for this informer is
+                // actually eligible to clear (newer generation AND absent or
+                // accepted by `typed_gate_clears`).
+                let present: HashMap<(&str, &str), &ObjectMeta> = items
                     .iter()
-                    .map(|k| (k.namespace.clone(), k.name.clone()))
+                    .map(|m| ((m.namespace.as_str(), m.name.as_str()), m))
                     .collect();
-                let Some((snap_gen, found)) = lookup(&coords) else {
+                let any_eligible = keys_for_informer.iter().any(|gate_key| {
+                    let Some(gate) = gates.get(gate_key) else {
+                        return false;
+                    };
+                    if !gate.raised_gen.is_some_and(|rg| snap_gen > rg) {
+                        return false;
+                    }
+                    match present.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
+                        None => true,
+                        Some(meta) => typed_gate_clears(gate, &meta.resource_version),
+                    }
+                });
+                if !any_eligible {
                     continue;
-                };
-                for (gate_key, maybe_meta) in keys_for_kind.into_iter().zip(found) {
-                    let should_reconcile = gates
-                        .get(&gate_key)
-                        .and_then(|g| g.raised_gen)
-                        .is_some_and(|rg| snap_gen > rg);
-                    if !should_reconcile {
+                }
+
+                // Observe all non-gated items from this clean snapshot BEFORE
+                // lowering any gate so undelivered relist blockers are already
+                // wired in the dependency graph.
+                for meta in &items {
+                    let item_key =
+                        TypedGateKey::new(informer_id, &handle.api_version, &handle.kind, meta);
+                    if !gates.contains_key(&item_key) {
+                        let (_, k) = self.with_graph(|g| {
+                            g.observe_checked(meta, None, &handle.api_version, &handle.kind)
+                        });
+                        enq.extend(k);
+                    }
+                }
+
+                for gate_key in keys_for_informer {
+                    let Some(gate) = gates.get(&gate_key) else {
+                        continue;
+                    };
+                    if !gate.raised_gen.is_some_and(|rg| snap_gen > rg) {
                         continue;
                     }
-                    match maybe_meta {
+                    match present.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
                         None => {
                             let k = self.with_graph(|g| {
                                 g.observe_deleted_at(
-                                    &api_version,
-                                    &kind,
+                                    &handle.api_version,
+                                    &handle.kind,
                                     &gate_key.namespace,
                                     &gate_key.name,
                                 )
@@ -1602,16 +1746,18 @@ impl GcState {
                             enq.extend(k);
                             gates.remove(&gate_key);
                         }
-                        Some(meta) if !meta.uid.is_empty() => {
+                        Some(meta) => {
+                            if !typed_gate_clears(gate, &meta.resource_version) {
+                                continue;
+                            }
                             let (accepted, k) = self.with_graph(|g| {
-                                g.observe_checked(&meta, None, &api_version, &kind)
+                                g.observe_checked(meta, None, &handle.api_version, &handle.kind)
                             });
                             enq.extend(k);
                             if accepted {
                                 gates.remove(&gate_key);
                             }
                         }
-                        Some(_) => {}
                     }
                 }
             }
@@ -1629,15 +1775,15 @@ impl GcState {
     /// are raised for the UID-less items and no existing gate entries are
     /// cleared. When EVERY item in `present` carries a non-empty UID (clean
     /// full relist), every gated entry for `(api_version, kind)` is either
-    /// applied from `present` (if still present) or withdrawn and cleared (if
-    /// absent from the clean relist).
+    /// applied from `present` (if still present and accepted by
+    /// [`typed_gate_clears`]) or withdrawn and cleared (if absent from the
+    /// clean relist).
     pub fn reconcile_typed_relist(
         &self,
         api_version: &str,
         kind: &str,
         present: &[ObjectMeta],
     ) -> Vec<GcKey> {
-        let raised_gen = self.typed_cache_gen(api_version, kind);
         let mut gates = self
             .typed_uidless
             .lock()
@@ -1646,15 +1792,9 @@ impl GcState {
         for meta in present {
             if meta.uid.is_empty() {
                 any_uidless = true;
-                let key = TypedGateKey::new(api_version, kind, meta);
+                let key = TypedGateKey::new(0, api_version, kind, meta);
                 let pre_gate_rv = self.pre_gate_rv_for(api_version, kind, meta, None);
-                self.raise_typed_gate(
-                    &mut gates,
-                    key,
-                    &meta.resource_version,
-                    pre_gate_rv,
-                    raised_gen,
-                );
+                self.raise_typed_gate(&mut gates, key, &meta.resource_version, pre_gate_rv, None);
             }
         }
         if any_uidless {
@@ -1666,7 +1806,7 @@ impl GcState {
             .collect();
         let matching_keys: Vec<TypedGateKey> = gates
             .keys()
-            .filter(|k| k.api_version == api_version && k.kind == kind)
+            .filter(|k| k.informer_id == 0 && k.api_version == api_version && k.kind == kind)
             .cloned()
             .collect();
         let was_non_empty = !gates.is_empty();
@@ -1674,6 +1814,12 @@ impl GcState {
         for gate_key in matching_keys {
             match present_by_coords.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
                 Some(meta) => {
+                    let clears = gates
+                        .get(&gate_key)
+                        .is_some_and(|gate| typed_gate_clears(gate, &meta.resource_version));
+                    if !clears {
+                        continue;
+                    }
                     let (accepted, keys) =
                         self.with_graph(|g| g.observe_checked(meta, None, api_version, kind));
                     out.extend(keys);
@@ -1763,25 +1909,14 @@ impl GcState {
         meta: &ObjectMeta,
         deleted: bool,
     ) {
-        let key = TypedGateKey::new(api_version, kind, meta);
-        let raised_gen = if !deleted && meta.uid.is_empty() {
-            self.typed_cache_gen(api_version, kind)
-        } else {
-            None
-        };
+        let key = TypedGateKey::new(0, api_version, kind, meta);
         let mut gates = self
             .typed_uidless
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !deleted && meta.uid.is_empty() {
             let pre_gate_rv = self.pre_gate_rv_for(api_version, kind, meta, None);
-            self.raise_typed_gate(
-                &mut gates,
-                key,
-                &meta.resource_version,
-                pre_gate_rv,
-                raised_gen,
-            );
+            self.raise_typed_gate(&mut gates, key, &meta.resource_version, pre_gate_rv, None);
             return;
         }
         let clears = deleted
@@ -2668,8 +2803,14 @@ where
     /// Only removes the virtual node when EVERY distinct referenced coordinate
     /// (re-checked atomically under the graph lock so a concurrently arriving
     /// dependent with a new coordinate is never dropped) is absent or
-    /// UID-mismatched across all served versions.
-    async fn resolve_virtual_owner(&self, uid: &str) -> Result<ReconcileAction, ControllerError> {
+    /// UID-mismatched across all served versions AND [`GcState::stable_since`]
+    /// still holds for `epoch` (so a new served version registered mid-flight
+    /// never loses the virtual node or its blocking edges before syncing).
+    async fn resolve_virtual_owner(
+        &self,
+        uid: &str,
+        epoch: u64,
+    ) -> Result<ReconcileAction, ControllerError> {
         let mut checked: BTreeSet<(String, String, String, String)> = BTreeSet::new();
         let mut absent: BTreeSet<(String, String, String, String)> = BTreeSet::new();
         let mut any_uncertain = false;
@@ -2728,9 +2869,10 @@ where
             if n.observed {
                 return Some(Vec::new());
             }
-            if g.virtual_owner_coords(uid)
-                .iter()
-                .any(|c| !checked.contains(c))
+            if !self.state.stable_since(epoch)
+                || g.virtual_owner_coords(uid)
+                    .iter()
+                    .any(|c| !checked.contains(c))
             {
                 return None;
             }
@@ -2740,6 +2882,9 @@ where
             Some(keys) => {
                 self.state.enqueue_all(keys);
                 Ok(ReconcileAction::Done)
+            }
+            None if !self.state.monitors_synced() => {
+                Ok(ReconcileAction::RequeueAfter(MONITOR_SYNC_REQUEUE))
             }
             None => Ok(ReconcileAction::Requeue),
         }
@@ -2758,7 +2903,7 @@ where
             return Ok(ReconcileAction::Done);
         }
         if !node.observed {
-            return self.resolve_virtual_owner(uid).await;
+            return self.resolve_virtual_owner(uid, epoch).await;
         }
         let (meta, active_version) = match self.fetch_observed_for_delete(&node).await? {
             ObservedFetch::UnknownKind => return Ok(ReconcileAction::Done),
@@ -2923,30 +3068,24 @@ pub fn watch_kind<T, C, S>(
     S: WriteSink + Clone + 'static,
 {
     let state = ctrl.reconciler().state();
-    let lister_lookup = informer.lister();
+    let lister_snap = informer.lister();
     let lister_gen = informer.lister();
     let inf_synced = informer.clone();
-    state.register_typed_cache(
+    let informer_id = state.register_typed_cache(
         T::API_VERSION,
         T::KIND,
-        Arc::new(move |coords: &[(String, String)]| {
+        Arc::new(move || {
             if !inf_synced.has_synced() {
                 return None;
             }
-            let snap = lister_lookup.snapshot();
+            let snap = lister_snap.snapshot();
             let snap_gen = snap.generation();
-            let found = coords
-                .iter()
-                .map(|(ns, name)| {
-                    let obj = if <Kube<T> as ResourceObject>::is_namespaced() {
-                        snap.get(ns, name)
-                    } else {
-                        snap.get_cluster(name)
-                    };
-                    obj.map(|o| o.meta().clone())
-                })
+            let items = snap
+                .list_all()
+                .into_iter()
+                .map(|o| o.meta().clone())
                 .collect();
-            Some((snap_gen, found))
+            Some((snap_gen, items))
         }),
         Arc::new(move || lister_gen.generation()),
     );
@@ -2959,7 +3098,8 @@ pub fn watch_kind<T, C, S>(
             InformerEvent::Modified { old, new } => (new.meta(), Some(old.meta()), false),
             InformerEvent::Deleted(o) => (o.meta(), None, true),
         };
-        let keys = state.observe_typed(T::API_VERSION, T::KIND, meta, old, deleted);
+        let keys =
+            state.observe_typed_from(informer_id, T::API_VERSION, T::KIND, meta, old, deleted);
         if !state.monitors_synced() {
             state.reconcile_typed_gates();
         }

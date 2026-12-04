@@ -17,6 +17,7 @@ mod regress_r4;
 mod regress_r5;
 mod regress_r6;
 mod regress_r7;
+mod regress_r8;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};

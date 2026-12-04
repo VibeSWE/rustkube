@@ -61,7 +61,7 @@ use rk_client_api::{
 use rk_informer::ShutdownSignal;
 use tokio::task::JoinSet;
 
-use crate::gc::GcState;
+use crate::gc::{GcState, is_stale_rv};
 use crate::registry::{RegisterHookGuard, ResourceInfo, ResourceRegistry};
 use crate::resource::decode_object_meta;
 
@@ -184,14 +184,24 @@ impl<C: RkClient> Monitor<C> {
         };
         let keys = if deleted {
             if self.cache.remove(&meta.uid).is_none() {
-                self.cache
-                    .retain(|_, m| !(m.namespace == meta.namespace && m.name == meta.name));
+                self.cache.retain(|_, m| {
+                    !(m.namespace == meta.namespace
+                        && m.name == meta.name
+                        && !is_stale_rv(&meta.resource_version, &m.resource_version))
+                });
             }
             let (api_version, kind) = (&self.api_version, &self.info.kind);
             self.state
                 .with_graph(|g| g.observe_deleted_for(api_version, kind, &meta))
         } else {
-            let old = self.cache.insert(meta.uid.clone(), meta.clone());
+            let stale = self.cache.get(&meta.uid).is_some_and(|existing| {
+                is_stale_rv(&meta.resource_version, &existing.resource_version)
+            });
+            let old = if stale {
+                self.cache.get(&meta.uid).cloned()
+            } else {
+                self.cache.insert(meta.uid.clone(), meta.clone())
+            };
             let (api_version, kind) = (&self.api_version, &self.info.kind);
             self.state
                 .with_graph(|g| g.observe(&meta, old.as_ref(), api_version, kind))

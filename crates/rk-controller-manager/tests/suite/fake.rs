@@ -299,6 +299,13 @@ type Observer = Box<dyn Fn(&[Pod]) + Send + Sync>;
 type FenceHook = Box<dyn FnOnce() + Send>;
 /// One-shot paused GET: `(kind key, name, release)`.
 type PausedGet = (String, String, Arc<tokio::sync::Notify>);
+/// One-shot paused LIST: `(kind key, version, entered, release)`.
+type PausedList = (
+    String,
+    String,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+);
 type WriteHook = Box<dyn FnOnce(&FakeServer) + Send>;
 /// `(kind key, namespace)` of an injected LIST failure.
 type ListFault = (String, Option<String>);
@@ -386,6 +393,8 @@ pub(crate) struct FakeServer {
     collection_delete_hook: Arc<Mutex<Option<FenceHook>>>,
     /// One-shot GETs parked until released (see [`Self::pause_get`]).
     paused_gets: Arc<Mutex<Vec<PausedGet>>>,
+    /// One-shot LISTs parked until released (see [`Self::pause_list`]).
+    paused_lists: Arc<Mutex<Vec<PausedList>>>,
     /// `(kind key, name)`: GETs return the object WITHOUT a
     /// `resourceVersion`.
     rv_less_gets: Arc<Mutex<Vec<(String, String)>>>,
@@ -480,6 +489,7 @@ impl FakeServer {
             collection_deletes: Arc::default(),
             collection_delete_hook: Arc::default(),
             paused_gets: Arc::default(),
+            paused_lists: Arc::default(),
             rv_less_gets: Arc::default(),
             mangled_gets: Arc::default(),
             unserved_hits: Arc::default(),
@@ -614,6 +624,54 @@ impl FakeServer {
             Arc::clone(&release),
         ));
         release
+    }
+
+    /// The NEXT LIST of `group/resource` at `version` notifies `entered` and
+    /// parks until `release` is notified.
+    pub(crate) fn pause_list(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.paused_lists.lock().unwrap().push((
+            gvr_key(group, resource),
+            version.to_owned(),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        ));
+        (entered, release)
+    }
+
+    /// Injects a raw watch event directly onto every open watcher for
+    /// `(group, version, resource)`.
+    pub(crate) fn push_raw_watch_event(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        ev: &ClientWatchEvent<RawObject>,
+    ) {
+        let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {
+            ks.watchers
+                .iter()
+                .filter(|(_, v, _)| v == version)
+                .map(|(_, _, h)| h.clone())
+                .collect()
+        });
+        for h in handles {
+            h.push_event(ev.clone());
+        }
+    }
+
+    /// Removes `(ns, name)` from `group/resource` WITHOUT emitting a watch
+    /// event (simulating a watch gap before a relist).
+    pub(crate) fn remove_silent(&self, group: &str, resource: &str, ns: &str, name: &str) {
+        self.with_kind(group, resource, |ks| {
+            ks.objects.remove(&(ns.to_owned(), name.to_owned()));
+        });
     }
 
     /// GETs of `group/resource` `name` return it without a
@@ -1863,6 +1921,19 @@ impl RkClient for FakeServer {
         opts: &ListOptions,
     ) -> Result<ListResult<RawObject>, ClientError> {
         let key = Self::kind_key(&collection.gvr);
+        let paused = {
+            let mut p = self.paused_lists.lock().unwrap();
+            p.iter()
+                .position(|(k, v, _, _)| *k == key && *v == collection.gvr.version)
+                .map(|i| {
+                    let (_, _, entered, release) = p.remove(i);
+                    (entered, release)
+                })
+        };
+        if let Some((entered, release)) = paused {
+            entered.notify_waiters();
+            release.notified().await;
+        }
         let delay = self
             .list_delays
             .lock()

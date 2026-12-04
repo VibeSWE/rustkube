@@ -738,7 +738,8 @@ fn classify_relist_update<T: ResourceObject>(
 
     let same_rv = !old_meta.resource_version.is_empty()
         && old_meta.resource_version == new_meta.resource_version;
-    if same_rv {
+    let same_uid = old_meta.uid == new_meta.uid;
+    if same_rv && same_uid {
         // Unchanged at identical resourceVersion and UID: retain old Arc to
         // preserve pointer identity and avoid spurious Modified storms.
         return Arc::clone(old_obj);

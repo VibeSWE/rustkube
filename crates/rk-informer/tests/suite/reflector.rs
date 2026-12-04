@@ -3418,3 +3418,79 @@ async fn r5_p1_joined_epoch_retirement_unblocks_waiter_promptly() {
         assert_eq!(informer.lister().len(), 1);
     }
 }
+
+/// R8 P1-3: A relist that restores a previously empty `metadata.uid` at the
+/// exact same `resourceVersion` MUST replace the cached object and emit
+/// `InformerEvent::Modified` (never treat equal RV with differing UID as unchanged).
+#[tokio::test]
+async fn r8_p1_3_relist_restoring_uid_at_equal_rv_updates_store_and_emits_modified() {
+    let mock = MockClient::new();
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (_w2_tx, w2_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+
+    let mut uidless = TestPod::new("default", "repair-me", "10");
+    uidless.meta.uid.clear();
+    uidless.seed_into(&mock);
+
+    let (cfg, _clock) = fast_config();
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
+    let mut sub = informer
+        .subscribe(SubscriptionConfig::new(16))
+        .expect("subscribe");
+
+    let shut = ShutdownController::new();
+    let run_task = {
+        let inf = informer.clone();
+        let client = mock.clone();
+        let sig = shut.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(2), informer.wait_for_sync())
+        .await
+        .expect("initial sync")
+        .expect("sync ok");
+    let first = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("initial Added")
+        .expect("open");
+    assert!(matches!(first, InformerEvent::Added(p) if p.meta.uid.is_empty()));
+
+    // Relist the same object with UID restored at the exact same RV "10".
+    let mut repaired = TestPod::new("default", "repair-me", "10");
+    repaired.meta.uid = "uid-restored-10".to_owned();
+    repaired.seed_into(&mock);
+
+    w1_tx.push_event(ClientWatchEvent::Error(Box::new(Status {
+        status: "Failure".to_owned(),
+        message: "too old resource version".to_owned(),
+        reason: "Expired".to_owned(),
+        code: 410,
+        ..Status::default()
+    })));
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("Modified emitted on UID repair at equal RV")
+        .expect("open");
+    match ev {
+        InformerEvent::Modified { old, new } => {
+            assert!(old.meta.uid.is_empty());
+            assert_eq!(new.meta.uid, "uid-restored-10");
+            assert_eq!(old.meta.resource_version, "10");
+            assert_eq!(new.meta.resource_version, "10");
+        }
+        other => panic!("expected Modified on UID repair at equal RV, got {other:?}"),
+    }
+
+    let cached = informer
+        .lister()
+        .get("default", "repair-me")
+        .expect("cached pod");
+    assert_eq!(cached.meta.uid, "uid-restored-10");
+
+    shut.shutdown();
+    run_task.await.unwrap().expect("clean shutdown");
+}

@@ -518,19 +518,18 @@ where
         let tracker = Arc::new(Mutex::new(SeedTracker::default()));
         let tracker_handler = Arc::clone(&tracker);
         let guard = informer.add_sync_handler(move |event| {
-            let keys = {
+            let keys: Vec<K> = {
                 let mut state = tracker_handler
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if state.active_run != 0 {
+                if state.active_run != 0 && !event.is_resync() {
                     state.live_keys.insert(seed_coords(event.object().as_ref()));
                 }
-                mapper_handler(event)
+                mapper_handler(event).into_iter().collect()
             };
-            let mut iter = keys.into_iter().peekable();
-            if iter.peek().is_some() {
+            if !keys.is_empty() {
                 let q = q_slot.read().unwrap_or_else(PoisonError::into_inner);
-                for key in iter {
+                for key in keys {
                     q.add(key);
                 }
             }
@@ -577,19 +576,17 @@ where
                     }
                     {
                         let coords = seed_coords(obj.as_ref());
-                        let maybe_keys = {
+                        let keys: Vec<K> = {
                             let state = tracker.lock().unwrap_or_else(PoisonError::into_inner);
                             if state.live_keys.contains(&coords) {
-                                None
+                                Vec::new()
                             } else {
                                 let event = InformerEvent::Added(obj);
-                                Some(mapper(&event))
+                                mapper(&event).into_iter().collect()
                             }
                         };
-                        if let Some(keys) = maybe_keys {
-                            for key in keys {
-                                queue.add(key);
-                            }
+                        for key in keys {
+                            queue.add(key);
                         }
                     }
                     processed_in_batch += 1;
