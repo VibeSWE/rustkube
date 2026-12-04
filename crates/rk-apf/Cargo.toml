@@ -1,0 +1,29 @@
+[package]
+name = "rk-apf"
+description = "Tier 1 (Track 04 §2.6): Kubernetes v1.37 API Priority and Fairness (APF) — bootstrap FlowSchemas & PriorityLevelConfigurations, compiled FlowSchema classifier, shuffle-sharded Fair Queuing for Server Requests (FQSR) with seat borrowing, watch-init seats, and lock-free snapshot hot-reload."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1 leaf engine (`TIER1_EXACT` in `xtask dep-lint`):
+# zero `rk-store-*`, zero TLS/hyper, zero new external crates.
+[dependencies]
+http = "1"
+rk-api-flowcontrol.workspace = true
+rk-api-meta.workspace = true
+rk-client-api.workspace = true
+rk-metrics.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[lints]
+workspace = true
