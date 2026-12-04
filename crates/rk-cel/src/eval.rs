@@ -1,0 +1,2157 @@
+//! Direct zero-JSON-roundtrip CEL evaluator over [`rk_dyndoc::ValueRef`].
+//!
+//! Features:
+//! * Zero-copy reads directly from `DynDoc` (`self` & optional `oldSelf`).
+//! * CEL error-absorbing short-circuit logic (`true || err == true`, `err || true == true`,
+//!   `false && err == false`, `err && false == false`, `all`, `exists`), while NEVER
+//!   absorbing fatal [`CelErrorKind::CostBudgetExceeded`] or [`CelErrorKind::DepthLimitExceeded`].
+//! * Deterministic runtime cost accounting via [`CostTracker`].
+//! * Reusable [`EvalScratch`] eliminating steady-state heap allocations for common validation rules.
+
+use std::cmp::Ordering;
+
+use rk_api_meta::{Duration, Time};
+use rk_dyndoc::{DynNode, ValueRef};
+
+use crate::ast::{
+    BinaryOp, CompKind, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY, UnaryOp,
+};
+use crate::cost::CostTracker;
+use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1};
+use crate::regex_nfa::{NfaRegex, NfaScratch};
+use crate::schema::{CelListType, CelType, ObjectSchema};
+use crate::stdlib::{eval_global, eval_method, eval_namespaced};
+use crate::typecheck::is_builtin_namespace;
+use crate::value::{
+    CelTypeKind, CelValue, EvalValue, cel_cmp, cel_eq_metered, cel_eq_with_hint_metered,
+    is_visible_object_entry, map_list_keys_match_metered,
+};
+
+const MAX_EVAL_DEPTH: usize = 128;
+
+/// Reusable scratch space for zero-allocation steady-state CEL evaluations (`AGENTS.md` §3(4)).
+#[derive(Default)]
+pub struct EvalScratch {
+    pub(crate) regex: NfaScratch,
+    pub(crate) bytes_buf: Vec<u8>,
+}
+
+const _: () = assert!(core::mem::size_of::<EvalScratch>() <= 128);
+
+impl EvalScratch {
+    /// Creates an empty reusable evaluation scratch buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears scratch buffers and shrinks oversized allocations (`> 64 KiB` rule).
+    pub fn reset(&mut self) {
+        self.regex.reset_if_large();
+        self.bytes_buf.clear();
+        if self.bytes_buf.capacity() > 64 * 1024 {
+            self.bytes_buf = Vec::new();
+        }
+    }
+
+    /// Current allocated capacity in bytes of the reusable base64 scratch buffer.
+    #[must_use]
+    pub fn bytes_buf_capacity(&self) -> usize {
+        self.bytes_buf.capacity()
+    }
+}
+
+/// Extra variable binding supplied alongside `self` and `oldSelf`.
+#[derive(Copy, Clone, Debug)]
+pub struct ExtraVar<'a> {
+    /// Variable name in scope.
+    pub name: &'a str,
+    /// Borrowed `DynDoc` subtree bound to `name`.
+    pub value: ValueRef<'a>,
+}
+
+const _: () = assert!(core::mem::size_of::<ExtraVar<'_>>() <= 40);
+
+/// Evaluation input bindings for [`crate::CompiledProgram::eval_with_context`].
+#[derive(Copy, Clone)]
+pub struct EvalContext<'a> {
+    /// Required `self` object/value view.
+    pub self_val: ValueRef<'a>,
+    /// Optional `oldSelf` object/value view (present on `UPDATE`, `None` on `CREATE`).
+    pub old_self: Option<ValueRef<'a>>,
+    /// Additional named `DynDoc` variable bindings.
+    pub extra_vars: &'a [ExtraVar<'a>],
+    /// Runtime cost budget override (`0` means use program's default runtime budget).
+    pub runtime_cost_budget: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<EvalContext<'_>>() <= 64);
+
+impl<'a> EvalContext<'a> {
+    /// Creates an evaluation context with `self` and optional `oldSelf`.
+    #[must_use]
+    pub const fn new(self_val: ValueRef<'a>, old_self: Option<ValueRef<'a>>) -> Self {
+        Self {
+            self_val,
+            old_self,
+            extra_vars: &[],
+            runtime_cost_budget: 0,
+        }
+    }
+
+    /// Attaches extra named variable bindings.
+    #[must_use]
+    pub const fn with_extra_vars(mut self, vars: &'a [ExtraVar<'a>]) -> Self {
+        self.extra_vars = vars;
+        self
+    }
+
+    /// Overrides the per-evaluation runtime cost budget.
+    #[must_use]
+    pub const fn with_cost_budget(mut self, budget: u64) -> Self {
+        self.runtime_cost_budget = budget;
+        self
+    }
+}
+
+/// Evaluation result including the produced [`EvalValue`] and exact runtime cost consumed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvalOutcome {
+    /// Resulting CEL value.
+    pub value: EvalValue,
+    /// Runtime KEP-2876 cost units charged during this evaluation.
+    pub cost_used: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<EvalOutcome>() <= 64);
+
+/// Evaluates `arena` against `ctx`, threading an explicit [`CostTracker`] so consumed
+/// cost is preserved on BOTH `Ok` and `Err` outcomes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_with_cost<'a>(
+    arena: &'a ExprArena,
+    node_types: &'a [CelType],
+    compiled_regexes: &'a [(ExprId, NfaRegex)],
+    optional_old_self: bool,
+    ctx: &EvalContext<'a>,
+    cost: &mut CostTracker,
+    scratch: &mut EvalScratch,
+) -> Result<CelValue<'a>, CelError> {
+    scratch.bytes_buf.clear();
+    let mut ev = Evaluator {
+        arena,
+        node_types,
+        compiled_regexes,
+        optional_old_self,
+        ctx: *ctx,
+        cost,
+        scratch,
+        depth: 0,
+        locals: [const { None }; MAX_LOCAL_SCOPES],
+        local_len: 0,
+    };
+    ev.eval(arena.root)
+}
+
+const MAX_LOCAL_SCOPES: usize = 32;
+
+struct Evaluator<'a, 'c, 's> {
+    arena: &'a ExprArena,
+    node_types: &'a [CelType],
+    compiled_regexes: &'a [(ExprId, NfaRegex)],
+    optional_old_self: bool,
+    ctx: EvalContext<'a>,
+    cost: &'c mut CostTracker,
+    scratch: &'s mut EvalScratch,
+    depth: usize,
+    locals: [Option<(u32, CelValue<'a>)>; MAX_LOCAL_SCOPES],
+    local_len: usize,
+}
+
+impl<'a> Evaluator<'a, '_, '_> {
+    #[inline]
+    fn node_type(&self, id: ExprId) -> Option<&'a CelType> {
+        self.node_types.get(id.as_usize())
+    }
+    fn find_precompiled_regex(&self, call_id: ExprId) -> Option<&'a NfaRegex> {
+        for (cid, re) in self.compiled_regexes {
+            if *cid == call_id {
+                return Some(re);
+            }
+        }
+        None
+    }
+
+    fn push_local(&mut self, var_idx: u32, val: CelValue<'a>) -> Result<(), CelError> {
+        let Some(slot) = self.locals.get_mut(self.local_len) else {
+            return Err(err_depth_limit(MAX_LOCAL_SCOPES));
+        };
+        *slot = Some((var_idx, val));
+        self.local_len += 1;
+        Ok(())
+    }
+
+    fn pop_local(&mut self) {
+        if self.local_len > 0 {
+            self.local_len -= 1;
+            if let Some(slot) = self.locals.get_mut(self.local_len) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn lookup_local(&self, var_idx: u32) -> Option<CelValue<'a>> {
+        let active = self.locals.get(..self.local_len).unwrap_or(&[]);
+        for (idx, val) in active.iter().rev().flatten() {
+            if *idx == var_idx {
+                return Some(val.clone());
+            }
+        }
+        None
+    }
+
+    fn eval(&mut self, id: ExprId) -> Result<CelValue<'a>, CelError> {
+        self.depth += 1;
+        if self.depth > MAX_EVAL_DEPTH {
+            self.depth -= 1;
+            return Err(err_depth_limit(MAX_EVAL_DEPTH));
+        }
+        let res = self.eval_inner(id);
+        self.depth -= 1;
+        res
+    }
+
+    fn eval_inner(&mut self, id: ExprId) -> Result<CelValue<'a>, CelError> {
+        let Some(expr) = self.arena.node(id) else {
+            return Err(err_cold(CelErrorKind::RuntimeError, "invalid AST node id"));
+        };
+        match expr {
+            Expr::Null => Ok(CelValue::Null),
+            Expr::Bool(b) => Ok(CelValue::Bool(b)),
+            Expr::Int(i) => Ok(CelValue::Int(i)),
+            Expr::Uint(u) => Ok(CelValue::Uint(u)),
+            Expr::Double(d) => Ok(CelValue::Double(d)),
+            Expr::StringLit(idx) => Ok(CelValue::Str(self.arena.str_at(idx))),
+            Expr::BytesLit(idx) => Ok(CelValue::Bytes(self.arena.bytes_at(idx))),
+            Expr::Ident(idx) => self.eval_ident(id, idx),
+            Expr::List { start, len } => self.eval_list_lit(start, len),
+            Expr::Map { start, len } => self.eval_map_lit(start, len),
+            Expr::Unary { op, operand } => self.eval_unary(op, operand),
+            Expr::Binary { op, lhs, rhs } => self.eval_binary(id, op, lhs, rhs),
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => self.eval_ternary(cond, then_br, else_br),
+            Expr::Select {
+                operand,
+                field,
+                flags,
+            } => self.eval_select(id, operand, field, flags),
+            Expr::Index {
+                operand,
+                index,
+                optional,
+            } => self.eval_index(id, operand, index, optional),
+            Expr::Call {
+                target,
+                func,
+                args_start,
+                args_len,
+            } => self.eval_call(id, target, func, args_start, args_len),
+            Expr::Comprehension {
+                iter_range,
+                iter_var,
+                kind,
+                filter,
+                body,
+            } => self.eval_comprehension(iter_range, iter_var, kind, filter, body),
+        }
+    }
+
+    fn eval_ident(&mut self, id: ExprId, idx: u32) -> Result<CelValue<'a>, CelError> {
+        self.cost.charge(1)?;
+        if let Some(v) = self.lookup_local(idx) {
+            return Ok(v);
+        }
+        let name = self.arena.str_at(idx);
+        let schema_ty = self.node_type(id);
+        if name == "self" {
+            return CelValue::from_doc_typed_scratch(
+                self.ctx.self_val,
+                schema_ty,
+                &mut self.scratch.bytes_buf,
+            );
+        }
+        if name == "oldSelf" {
+            if self.optional_old_self {
+                let inner_ty = match schema_ty {
+                    Some(CelType::Optional(inner)) => Some(inner.as_ref()),
+                    other => other,
+                };
+                return match self.ctx.old_self {
+                    Some(v) => Ok(CelValue::Optional(Some(Box::new(
+                        CelValue::from_doc_typed_scratch(v, inner_ty, &mut self.scratch.bytes_buf)?,
+                    )))),
+                    None => Ok(CelValue::Optional(None)),
+                };
+            }
+            return match self.ctx.old_self {
+                Some(v) => {
+                    CelValue::from_doc_typed_scratch(v, schema_ty, &mut self.scratch.bytes_buf)
+                }
+                None => Err(err_cold(
+                    CelErrorKind::UnknownIdentifier,
+                    "oldSelf is not bound in this evaluation context",
+                )),
+            };
+        }
+        for var in self.ctx.extra_vars {
+            if var.name == name {
+                return CelValue::from_doc_typed_scratch(
+                    var.value,
+                    schema_ty,
+                    &mut self.scratch.bytes_buf,
+                );
+            }
+        }
+        if let Some(tk) = CelTypeKind::from_ident(name) {
+            return Ok(CelValue::TypeVal(tk));
+        }
+        Err(err_msg1(
+            CelErrorKind::UnknownIdentifier,
+            "unbound identifier",
+            name,
+        ))
+    }
+
+    fn eval_list_lit(&mut self, start: u32, len: u32) -> Result<CelValue<'a>, CelError> {
+        self.cost.charge(10)?;
+        let elem_ids = self.arena.arg_slice(start, len);
+        let mut out = Vec::with_capacity(elem_ids.len());
+        for &eid in elem_ids {
+            out.push(self.eval(eid)?);
+        }
+        Ok(CelValue::List(out))
+    }
+
+    fn eval_map_lit(&mut self, start: u32, len: u32) -> Result<CelValue<'a>, CelError> {
+        self.cost.charge(30)?;
+        let entries = self.arena.map_slice(start, len);
+        let mut out: Vec<(CelValue<'a>, CelValue<'a>)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let k = self.eval(entry.key)?;
+            if !is_valid_map_key(&k) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "map keys must be int, uint, bool, or string",
+                ));
+            }
+            let v = self.eval(entry.value)?;
+            let Self { scratch, cost, .. } = self;
+            for (ek, _) in &out {
+                cost.charge(1)?;
+                if cel_eq_metered(ek, &k, &mut scratch.bytes_buf, cost)? {
+                    return Err(err_cold(
+                        CelErrorKind::RuntimeError,
+                        "duplicate key in CEL map literal",
+                    ));
+                }
+            }
+            out.push((k, v));
+        }
+        Ok(CelValue::Map(out))
+    }
+
+    fn eval_unary(&mut self, op: UnaryOp, operand: ExprId) -> Result<CelValue<'a>, CelError> {
+        let bytes_mark = self.scratch.bytes_buf.len();
+        let v = self.eval(operand);
+        self.scratch.bytes_buf.truncate(bytes_mark);
+        let v = v?;
+        self.cost.charge(1)?;
+        match op {
+            UnaryOp::Not => match v {
+                CelValue::Bool(b) => Ok(CelValue::Bool(!b)),
+                _ => Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "operator '!' requires bool",
+                )),
+            },
+            UnaryOp::Neg => match v {
+                CelValue::Int(i) => i
+                    .checked_neg()
+                    .map(CelValue::Int)
+                    .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "unary '-' overflow")),
+                CelValue::Double(d) => Ok(CelValue::Double(-d)),
+                _ => Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "unary '-' requires int or double",
+                )),
+            },
+        }
+    }
+
+    fn eval_binary(
+        &mut self,
+        id: ExprId,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Result<CelValue<'a>, CelError> {
+        // Error-absorbing CEL short-circuit evaluation for `||` and `&&`.
+        if op == BinaryOp::Or {
+            return self.eval_or(lhs, rhs);
+        }
+        if op == BinaryOp::And {
+            return self.eval_and(lhs, rhs);
+        }
+
+        let bytes_mark = self.scratch.bytes_buf.len();
+        match self.eval_binary_strict(id, op, lhs, rhs) {
+            Ok(mut val) => {
+                compact_scratch_bytes(&mut val, bytes_mark, &mut self.scratch.bytes_buf);
+                Ok(val)
+            }
+            Err(e) => {
+                self.scratch.bytes_buf.truncate(bytes_mark);
+                Err(e)
+            }
+        }
+    }
+
+    fn eval_binary_strict(
+        &mut self,
+        id: ExprId,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Result<CelValue<'a>, CelError> {
+        let lv = self.eval(lhs)?;
+        let rv = self.eval(rhs)?;
+        self.cost.charge(1)?;
+        match op {
+            BinaryOp::Eq | BinaryOp::Ne => {
+                let eq = cel_eq_with_hint_metered(
+                    &lv,
+                    &rv,
+                    self.node_type(lhs),
+                    self.node_type(rhs),
+                    &mut self.scratch.bytes_buf,
+                    self.cost,
+                )?;
+                Ok(CelValue::Bool(if op == BinaryOp::Eq { eq } else { !eq }))
+            }
+            BinaryOp::Lt => Ok(CelValue::Bool(
+                cel_cmp(&lv, &rv, &self.scratch.bytes_buf)? == Ordering::Less,
+            )),
+            BinaryOp::Le => Ok(CelValue::Bool(
+                cel_cmp(&lv, &rv, &self.scratch.bytes_buf)? != Ordering::Greater,
+            )),
+            BinaryOp::Gt => Ok(CelValue::Bool(
+                cel_cmp(&lv, &rv, &self.scratch.bytes_buf)? == Ordering::Greater,
+            )),
+            BinaryOp::Ge => Ok(CelValue::Bool(
+                cel_cmp(&lv, &rv, &self.scratch.bytes_buf)? != Ordering::Less,
+            )),
+            BinaryOp::In => self.eval_in(&lv, &rv),
+            BinaryOp::Add => self.eval_add(&lv, &rv, self.node_type(id)),
+            BinaryOp::Sub => eval_sub(&lv, &rv),
+            BinaryOp::Mul => eval_mul(&lv, &rv),
+            BinaryOp::Div => eval_div(&lv, &rv),
+            BinaryOp::Rem => eval_rem(&lv, &rv),
+            BinaryOp::Or | BinaryOp::And => Ok(CelValue::Bool(false)),
+        }
+    }
+
+    fn eval_or(&mut self, lhs: ExprId, rhs: ExprId) -> Result<CelValue<'a>, CelError> {
+        self.cost.charge(1)?;
+        let bytes_mark = self.scratch.bytes_buf.len();
+        let lres = self.eval(lhs);
+        self.scratch.bytes_buf.truncate(bytes_mark);
+        let res = match lres {
+            Ok(CelValue::Bool(true)) => Ok(CelValue::Bool(true)),
+            Ok(CelValue::Bool(false)) => {
+                let rv = self.eval(rhs)?;
+                match rv {
+                    CelValue::Bool(b) => Ok(CelValue::Bool(b)),
+                    _ => Err(err_cold(CelErrorKind::TypeError, "'||' requires bool")),
+                }
+            }
+            Ok(_) => match self.eval(rhs) {
+                Ok(CelValue::Bool(true)) => Ok(CelValue::Bool(true)),
+                Err(e2) if e2.is_fatal() => Err(e2),
+                _ => Err(err_cold(CelErrorKind::TypeError, "'||' requires bool")),
+            },
+            Err(e1) if e1.is_fatal() => Err(e1),
+            Err(e1) => match self.eval(rhs) {
+                Ok(CelValue::Bool(true)) => Ok(CelValue::Bool(true)),
+                Err(e2) if e2.is_fatal() => Err(e2),
+                _ => Err(e1),
+            },
+        };
+        self.scratch.bytes_buf.truncate(bytes_mark);
+        res
+    }
+
+    fn eval_and(&mut self, lhs: ExprId, rhs: ExprId) -> Result<CelValue<'a>, CelError> {
+        self.cost.charge(1)?;
+        let bytes_mark = self.scratch.bytes_buf.len();
+        let lres = self.eval(lhs);
+        self.scratch.bytes_buf.truncate(bytes_mark);
+        let res = match lres {
+            Ok(CelValue::Bool(false)) => Ok(CelValue::Bool(false)),
+            Ok(CelValue::Bool(true)) => {
+                let rv = self.eval(rhs)?;
+                match rv {
+                    CelValue::Bool(b) => Ok(CelValue::Bool(b)),
+                    _ => Err(err_cold(CelErrorKind::TypeError, "'&&' requires bool")),
+                }
+            }
+            Ok(_) => match self.eval(rhs) {
+                Ok(CelValue::Bool(false)) => Ok(CelValue::Bool(false)),
+                Err(e2) if e2.is_fatal() => Err(e2),
+                _ => Err(err_cold(CelErrorKind::TypeError, "'&&' requires bool")),
+            },
+            Err(e1) if e1.is_fatal() => Err(e1),
+            Err(e1) => match self.eval(rhs) {
+                Ok(CelValue::Bool(false)) => Ok(CelValue::Bool(false)),
+                Err(e2) if e2.is_fatal() => Err(e2),
+                _ => Err(e1),
+            },
+        };
+        self.scratch.bytes_buf.truncate(bytes_mark);
+        res
+    }
+
+    fn eval_ternary(
+        &mut self,
+        cond: ExprId,
+        then_br: ExprId,
+        else_br: ExprId,
+    ) -> Result<CelValue<'a>, CelError> {
+        self.cost.charge(1)?;
+        let bytes_mark = self.scratch.bytes_buf.len();
+        let cv = self.eval(cond);
+        self.scratch.bytes_buf.truncate(bytes_mark);
+        match cv? {
+            CelValue::Bool(true) => self.eval(then_br),
+            CelValue::Bool(false) => self.eval(else_br),
+            _ => Err(err_cold(
+                CelErrorKind::TypeError,
+                "ternary condition must evaluate to bool",
+            )),
+        }
+    }
+
+    fn eval_in(
+        &mut self,
+        needle: &CelValue<'a>,
+        haystack: &CelValue<'a>,
+    ) -> Result<CelValue<'a>, CelError> {
+        let Self { scratch, cost, .. } = self;
+        let bytes_buf = &mut scratch.bytes_buf;
+        match haystack {
+            CelValue::List(items) => {
+                for item in items {
+                    cost.charge(1)?;
+                    if cel_eq_metered(needle, item, bytes_buf, cost)? {
+                        return Ok(CelValue::Bool(true));
+                    }
+                }
+                Ok(CelValue::Bool(false))
+            }
+            CelValue::Map(entries) => {
+                for (k, _) in entries {
+                    cost.charge(1)?;
+                    if cel_eq_metered(needle, k, bytes_buf, cost)? {
+                        return Ok(CelValue::Bool(true));
+                    }
+                }
+                Ok(CelValue::Bool(false))
+            }
+            CelValue::DocRef(v, ty) => match v.raw() {
+                DynNode::Array(_) => {
+                    let elem_ty = match ty {
+                        Some(CelType::List(ls)) => Some(&ls.elem),
+                        _ => None,
+                    };
+                    for elem in v.array_iter() {
+                        cost.charge(1)?;
+                        let mark = bytes_buf.len();
+                        let projected = CelValue::from_doc_typed_scratch(elem, elem_ty, bytes_buf)?;
+                        let eq = cel_eq_metered(needle, &projected, bytes_buf, cost);
+                        bytes_buf.truncate(mark);
+                        if eq? {
+                            return Ok(CelValue::Bool(true));
+                        }
+                    }
+                    Ok(CelValue::Bool(false))
+                }
+                DynNode::Object(_) => {
+                    cost.charge(1)?;
+                    let Some(k) = needle.as_str() else {
+                        return Ok(CelValue::Bool(false));
+                    };
+                    let mark = bytes_buf.len();
+                    let found = select_field_opt(haystack, k, None, bytes_buf, cost);
+                    bytes_buf.truncate(mark);
+                    Ok(CelValue::Bool(found?.is_some()))
+                }
+                _ => Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "'in' right-hand side must be list, map, or object",
+                )),
+            },
+            _ => Err(err_cold(
+                CelErrorKind::TypeError,
+                "'in' right-hand side must be list, map, or object",
+            )),
+        }
+    }
+
+    fn eval_add(
+        &mut self,
+        lv: &CelValue<'a>,
+        rv: &CelValue<'a>,
+        result_ty: Option<&'a CelType>,
+    ) -> Result<CelValue<'a>, CelError> {
+        match (lv, rv) {
+            (CelValue::Int(a), CelValue::Int(b)) => a
+                .checked_add(*b)
+                .map(CelValue::Int)
+                .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "int addition overflow")),
+            (CelValue::Uint(a), CelValue::Uint(b)) => a
+                .checked_add(*b)
+                .map(CelValue::Uint)
+                .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "uint addition overflow")),
+            (CelValue::Double(a), CelValue::Double(b)) => Ok(CelValue::Double(*a + *b)),
+            (
+                CelValue::Str(_) | CelValue::OwnedStr(_),
+                CelValue::Str(_) | CelValue::OwnedStr(_),
+            ) => {
+                let a = lv.as_str().unwrap_or("");
+                let b = rv.as_str().unwrap_or("");
+                self.cost.charge(((a.len() + b.len()) as u64 / 10).max(1))?;
+                let mut s = String::with_capacity(a.len().saturating_add(b.len()));
+                s.push_str(a);
+                s.push_str(b);
+                Ok(CelValue::OwnedStr(s))
+            }
+            (
+                CelValue::Bytes(_) | CelValue::OwnedBytes(_) | CelValue::ScratchBytes(_, _),
+                CelValue::Bytes(_) | CelValue::OwnedBytes(_) | CelValue::ScratchBytes(_, _),
+            ) => {
+                let a = lv.as_bytes(&self.scratch.bytes_buf).unwrap_or(&[]);
+                let b = rv.as_bytes(&self.scratch.bytes_buf).unwrap_or(&[]);
+                self.cost.charge(((a.len() + b.len()) as u64 / 10).max(1))?;
+                let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+                Ok(CelValue::OwnedBytes(out))
+            }
+            (CelValue::Duration(a), CelValue::Duration(b)) => a
+                .as_nanos()
+                .checked_add(b.as_nanos())
+                .map(|n| CelValue::Duration(Duration::from_nanos(n)))
+                .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "duration overflow")),
+            (CelValue::Timestamp(t), CelValue::Duration(d))
+            | (CelValue::Duration(d), CelValue::Timestamp(t)) => {
+                Ok(CelValue::Timestamp(add_time_duration(*t, *d)?))
+            }
+            (a, b) if is_list_val(a) && is_list_val(b) => self.eval_list_add(a, b, result_ty),
+            _ => Err(err_cold(
+                CelErrorKind::TypeError,
+                "incompatible types for '+'",
+            )),
+        }
+    }
+
+    fn eval_list_add(
+        &mut self,
+        a: &CelValue<'a>,
+        b: &CelValue<'a>,
+        result_ty: Option<&'a CelType>,
+    ) -> Result<CelValue<'a>, CelError> {
+        let list_schema = match (a, b, result_ty) {
+            (CelValue::DocRef(_, Some(CelType::List(ls))), _, _)
+            | (_, CelValue::DocRef(_, Some(CelType::List(ls))), _)
+            | (_, _, Some(CelType::List(ls)))
+                if ls.list_type != CelListType::Atomic =>
+            {
+                Some(ls.as_ref())
+            }
+            _ => None,
+        };
+
+        let Self { scratch, cost, .. } = self;
+        let bytes_buf = &mut scratch.bytes_buf;
+        let mut left = Vec::new();
+        append_list_items(a, &mut left, bytes_buf, cost)?;
+        let mut right = Vec::new();
+        append_list_items(b, &mut right, bytes_buf, cost)?;
+
+        match list_schema.map(|ls| (ls.list_type, ls.map_keys())) {
+            Some((CelListType::Set, _)) => {
+                let mut out: Vec<CelValue<'a>> = Vec::with_capacity(left.len() + right.len());
+                for item in left.into_iter().chain(right) {
+                    let mut dup = false;
+                    for existing in &out {
+                        cost.charge(1)?;
+                        if cel_eq_metered(existing, &item, bytes_buf, cost)? {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if !dup {
+                        out.push(item);
+                    }
+                }
+                cost.charge((out.len() as u64).max(1))?;
+                Ok(CelValue::List(out))
+            }
+            Some((CelListType::Map, keys)) if !keys.is_empty() => {
+                // Upstream Kubernetes map-list `+`: preserve positions of keys in `lhs`,
+                // overwrite matching keys with `rhs` values, and append new keys from `rhs`.
+                let mut out = left;
+                for item in right {
+                    let mut overwritten = false;
+                    for slot in &mut out {
+                        cost.charge(1)?;
+                        if map_list_keys_match_metered(slot, &item, keys, bytes_buf, cost)? {
+                            *slot = item.clone();
+                            overwritten = true;
+                            break;
+                        }
+                    }
+                    if !overwritten {
+                        out.push(item);
+                    }
+                }
+                cost.charge((out.len() as u64).max(1))?;
+                Ok(CelValue::List(out))
+            }
+            _ => {
+                left.extend(right);
+                cost.charge((left.len() as u64).max(1))?;
+                Ok(CelValue::List(left))
+            }
+        }
+    }
+
+    fn eval_select(
+        &mut self,
+        id: ExprId,
+        operand: ExprId,
+        field_idx: u32,
+        flags: u8,
+    ) -> Result<CelValue<'a>, CelError> {
+        let test_only = (flags & SELECT_TEST_ONLY) != 0;
+        let bytes_mark = self.scratch.bytes_buf.len();
+        let res = self.eval_select_inner(id, operand, field_idx, flags);
+        if test_only {
+            self.scratch.bytes_buf.truncate(bytes_mark);
+            return res;
+        }
+        match res {
+            Ok(mut val) => {
+                compact_scratch_bytes(&mut val, bytes_mark, &mut self.scratch.bytes_buf);
+                Ok(val)
+            }
+            Err(e) => {
+                self.scratch.bytes_buf.truncate(bytes_mark);
+                Err(e)
+            }
+        }
+    }
+
+    fn eval_select_inner(
+        &mut self,
+        id: ExprId,
+        operand: ExprId,
+        field_idx: u32,
+        flags: u8,
+    ) -> Result<CelValue<'a>, CelError> {
+        let target = self.eval(operand)?;
+        self.cost.charge(1)?;
+        let field = self.arena.str_at(field_idx);
+        let test_only = (flags & SELECT_TEST_ONLY) != 0;
+        let optional = (flags & SELECT_OPTIONAL) != 0;
+        let result_ty = match self.node_type(id) {
+            Some(CelType::Optional(inner)) => Some(inner.as_ref()),
+            other if !test_only => other,
+            _ => None,
+        };
+
+        if let CelValue::Optional(opt) = target {
+            let Some(inner) = opt else {
+                return if test_only {
+                    Ok(CelValue::Bool(false))
+                } else {
+                    Ok(CelValue::Optional(None))
+                };
+            };
+            let found = select_field_opt(
+                &inner,
+                field,
+                result_ty,
+                &mut self.scratch.bytes_buf,
+                self.cost,
+            )?;
+            return if test_only {
+                Ok(CelValue::Bool(found.is_some()))
+            } else {
+                Ok(CelValue::Optional(found.map(Box::new)))
+            };
+        }
+
+        let found = select_field_opt(
+            &target,
+            field,
+            result_ty,
+            &mut self.scratch.bytes_buf,
+            self.cost,
+        )?;
+        if test_only {
+            Ok(CelValue::Bool(found.is_some()))
+        } else if optional {
+            Ok(CelValue::Optional(found.map(Box::new)))
+        } else {
+            found.ok_or_else(|| err_msg1(CelErrorKind::UnknownField, "no such field", field))
+        }
+    }
+
+    fn eval_index(
+        &mut self,
+        id: ExprId,
+        operand: ExprId,
+        index: ExprId,
+        optional: bool,
+    ) -> Result<CelValue<'a>, CelError> {
+        let bytes_mark = self.scratch.bytes_buf.len();
+        match self.eval_index_inner(id, operand, index, optional) {
+            Ok(mut val) => {
+                compact_scratch_bytes(&mut val, bytes_mark, &mut self.scratch.bytes_buf);
+                Ok(val)
+            }
+            Err(e) => {
+                self.scratch.bytes_buf.truncate(bytes_mark);
+                Err(e)
+            }
+        }
+    }
+
+    fn eval_index_inner(
+        &mut self,
+        id: ExprId,
+        operand: ExprId,
+        index: ExprId,
+        optional: bool,
+    ) -> Result<CelValue<'a>, CelError> {
+        let target = self.eval(operand)?;
+        let idx = self.eval(index)?;
+        self.cost.charge(1)?;
+        let result_ty = match self.node_type(id) {
+            Some(CelType::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+
+        if let CelValue::Optional(opt) = target {
+            let Some(inner) = opt else {
+                return Ok(CelValue::Optional(None));
+            };
+            let found = index_value_opt(
+                &inner,
+                &idx,
+                result_ty,
+                &mut self.scratch.bytes_buf,
+                self.cost,
+            )?;
+            return Ok(CelValue::Optional(found.map(Box::new)));
+        }
+
+        let found = index_value_opt(
+            &target,
+            &idx,
+            result_ty,
+            &mut self.scratch.bytes_buf,
+            self.cost,
+        )?;
+        if optional {
+            Ok(CelValue::Optional(found.map(Box::new)))
+        } else {
+            found.ok_or_else(|| err_cold(CelErrorKind::IndexOutOfBounds, "index/key not found"))
+        }
+    }
+
+    fn eval_call(
+        &mut self,
+        call_id: ExprId,
+        target: ExprId,
+        func_idx: u32,
+        args_start: u32,
+        args_len: u32,
+    ) -> Result<CelValue<'a>, CelError> {
+        let bytes_mark = self.scratch.bytes_buf.len();
+        match self.eval_call_inner(call_id, target, func_idx, args_start, args_len) {
+            Ok(mut val) => {
+                compact_scratch_bytes(&mut val, bytes_mark, &mut self.scratch.bytes_buf);
+                Ok(val)
+            }
+            Err(e) => {
+                self.scratch.bytes_buf.truncate(bytes_mark);
+                Err(e)
+            }
+        }
+    }
+
+    fn eval_call_inner(
+        &mut self,
+        call_id: ExprId,
+        target: ExprId,
+        func_idx: u32,
+        args_start: u32,
+        args_len: u32,
+    ) -> Result<CelValue<'a>, CelError> {
+        let func = self.arena.str_at(func_idx);
+        let arg_ids = self.arena.arg_slice(args_start, args_len);
+        let precompiled_re = self.find_precompiled_regex(call_id);
+
+        // Zero-allocation streaming count for `size(xs.map(...))` / `size(xs.filter(...))`
+        // (and `.size()` method form): executes the exact same per-item evaluation, cost
+        // charging, error propagation, and `compact_scratch_bytes` reclamation without
+        // allocating a throwaway `Vec<CelValue>`.
+        if func == "size" {
+            let size_arg = if target.is_present() && arg_ids.is_empty() {
+                Some(target)
+            } else if !target.is_present() && arg_ids.len() == 1 {
+                arg_ids.first().copied()
+            } else {
+                None
+            };
+            if let Some(comp_id) = size_arg {
+                if let Some(Expr::Comprehension {
+                    iter_range,
+                    iter_var,
+                    kind: kind @ (CompKind::Filter | CompKind::Map | CompKind::MapFilter),
+                    filter,
+                    body,
+                }) = self.arena.node(comp_id)
+                {
+                    self.depth += 1;
+                    if self.depth > MAX_EVAL_DEPTH {
+                        self.depth -= 1;
+                        return Err(err_depth_limit(MAX_EVAL_DEPTH));
+                    }
+                    let count_res =
+                        self.eval_comprehension_count(iter_range, iter_var, kind, filter, body);
+                    self.depth -= 1;
+                    let count = count_res?;
+                    self.cost.charge(1)?;
+                    let count_i64 = i64::try_from(count).map_err(|_err| {
+                        err_cold(CelErrorKind::IntegerOverflow, "size() exceeds i64::MAX")
+                    })?;
+                    return Ok(CelValue::Int(count_i64));
+                }
+            }
+        }
+
+        if target.is_present() {
+            if let Some(Expr::Ident(ns_idx)) = self.arena.node(target) {
+                let ns = self.arena.str_at(ns_idx);
+                if is_builtin_namespace(ns) && !self.is_bound_var(ns_idx, ns) {
+                    return self.with_eval_args(arg_ids, |args, cost, scratch| {
+                        eval_namespaced(ns, func, args, precompiled_re, scratch, cost)
+                    });
+                }
+            }
+            let recv = self.eval(target)?;
+            // Short-circuit `opt.orValue(expr)` and `opt.or(expr)` when `opt` has a value!
+            if let CelValue::Optional(Some(inner)) = &recv {
+                if func == "orValue" {
+                    self.cost.charge(1)?;
+                    return Ok(inner.as_ref().clone());
+                }
+                if func == "or" {
+                    self.cost.charge(1)?;
+                    return Ok(recv);
+                }
+            }
+            return self.with_eval_args(arg_ids, |args, cost, scratch| {
+                eval_method(&recv, func, args, precompiled_re, scratch, cost)
+            });
+        }
+
+        self.with_eval_args(arg_ids, |args, cost, scratch| {
+            eval_global(func, args, precompiled_re, scratch, cost)
+        })
+    }
+
+    fn is_bound_var(&self, idx: u32, name: &str) -> bool {
+        if self.lookup_local(idx).is_some() {
+            return true;
+        }
+        self.ctx.extra_vars.iter().any(|v| v.name == name)
+    }
+
+    fn with_eval_args<F>(&mut self, arg_ids: &[ExprId], f: F) -> Result<CelValue<'a>, CelError>
+    where
+        F: FnOnce(
+            &[CelValue<'a>],
+            &mut CostTracker,
+            &mut EvalScratch,
+        ) -> Result<CelValue<'a>, CelError>,
+    {
+        if arg_ids.len() <= 4 {
+            let mut buf: [CelValue<'a>; 4] = [
+                CelValue::Null,
+                CelValue::Null,
+                CelValue::Null,
+                CelValue::Null,
+            ];
+            for (slot, &aid) in buf.iter_mut().zip(arg_ids.iter()) {
+                *slot = self.eval(aid)?;
+            }
+            let slice = buf.get(..arg_ids.len()).unwrap_or(&[]);
+            f(slice, self.cost, self.scratch)
+        } else {
+            let mut args = Vec::with_capacity(arg_ids.len());
+            for &aid in arg_ids {
+                args.push(self.eval(aid)?);
+            }
+            f(&args, self.cost, self.scratch)
+        }
+    }
+
+    fn eval_comprehension_count(
+        &mut self,
+        iter_range: ExprId,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    ) -> Result<usize, CelError> {
+        let comp_mark = self.scratch.bytes_buf.len();
+        let res = self.eval_comprehension_count_inner(iter_range, iter_var, kind, filter, body);
+        self.scratch.bytes_buf.truncate(comp_mark);
+        res
+    }
+
+    fn eval_comprehension_count_inner(
+        &mut self,
+        iter_range: ExprId,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    ) -> Result<usize, CelError> {
+        let range_val = self.eval(iter_range)?;
+        match range_val {
+            CelValue::DocRef(v, ty) => match v.raw() {
+                DynNode::Array(_) => {
+                    let elem_ty = match ty {
+                        Some(CelType::List(ls)) => Some(&ls.elem),
+                        _ => None,
+                    };
+                    let mut iter = v.array_iter();
+                    self.run_comp_count_iter(
+                        move |bytes_buf, _cost| {
+                            iter.next().map(|elem| {
+                                CelValue::from_doc_typed_scratch(elem, elem_ty, bytes_buf)
+                            })
+                        },
+                        iter_var,
+                        kind,
+                        filter,
+                        body,
+                    )
+                }
+                DynNode::Object(_) => {
+                    let obj_schema = match ty {
+                        Some(CelType::Object(obj)) => Some(obj.as_ref()),
+                        _ => None,
+                    };
+                    let mut iter = v.object_entries();
+                    self.run_comp_count_iter(
+                        move |_bytes_buf, cost| {
+                            for (k, fv) in iter.by_ref() {
+                                if obj_schema.is_none_or(|obj| is_visible_object_entry(obj, k, fv))
+                                {
+                                    return Some(Ok(CelValue::Str(k)));
+                                }
+                                if let Err(e) = cost.charge(1) {
+                                    return Some(Err(e));
+                                }
+                            }
+                            None
+                        },
+                        iter_var,
+                        kind,
+                        filter,
+                        body,
+                    )
+                }
+                _ => Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "comprehension range must be list, map, or object",
+                )),
+            },
+            CelValue::List(items) => {
+                let mut iter = items.into_iter();
+                self.run_comp_count_iter(
+                    move |_, _| iter.next().map(Ok),
+                    iter_var,
+                    kind,
+                    filter,
+                    body,
+                )
+            }
+            CelValue::Map(entries) => {
+                let mut iter = entries.into_iter();
+                self.run_comp_count_iter(
+                    move |_, _| iter.next().map(|(k, _)| Ok(k)),
+                    iter_var,
+                    kind,
+                    filter,
+                    body,
+                )
+            }
+            _ => Err(err_cold(
+                CelErrorKind::TypeError,
+                "comprehension range must be list, map, or object",
+            )),
+        }
+    }
+
+    fn run_comp_count_iter<F>(
+        &mut self,
+        mut next_item: F,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    ) -> Result<usize, CelError>
+    where
+        F: FnMut(&mut Vec<u8>, &mut CostTracker) -> Option<Result<CelValue<'a>, CelError>>,
+    {
+        let mut count = 0usize;
+        while let Some((item, item_mark)) = self.next_comp_item(&mut next_item)? {
+            if self.eval_comp_count_step(item, item_mark, iter_var, kind, filter, body)? {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+
+    fn eval_comp_count_step(
+        &mut self,
+        item: CelValue<'a>,
+        item_mark: usize,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    ) -> Result<bool, CelError> {
+        match kind {
+            CompKind::Filter => self.eval_comp_bool_step(
+                iter_var,
+                item,
+                body,
+                item_mark,
+                "filter() predicate must return bool",
+            ),
+            CompKind::Map | CompKind::MapFilter => {
+                let filter_opt = (kind == CompKind::MapFilter).then_some(filter);
+                let kept = self
+                    .comp_map_step(item, item_mark, iter_var, filter_opt, body, false)?
+                    .is_some();
+                self.scratch.bytes_buf.truncate(item_mark);
+                Ok(kept)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn eval_comprehension(
+        &mut self,
+        iter_range: ExprId,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    ) -> Result<CelValue<'a>, CelError> {
+        let comp_mark = self.scratch.bytes_buf.len();
+        match self.eval_comprehension_inner(iter_range, iter_var, kind, filter, body) {
+            Ok(mut val) => {
+                compact_scratch_bytes(&mut val, comp_mark, &mut self.scratch.bytes_buf);
+                Ok(val)
+            }
+            Err(e) => {
+                self.scratch.bytes_buf.truncate(comp_mark);
+                Err(e)
+            }
+        }
+    }
+
+    fn eval_comprehension_inner(
+        &mut self,
+        iter_range: ExprId,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    ) -> Result<CelValue<'a>, CelError> {
+        let range_val = self.eval(iter_range)?;
+        match range_val {
+            CelValue::DocRef(v, ty) => match v.raw() {
+                DynNode::Array(_) => {
+                    let elem_ty = match ty {
+                        Some(CelType::List(ls)) => Some(&ls.elem),
+                        _ => None,
+                    };
+                    let mut iter = v.array_iter();
+                    self.run_comp_iter(
+                        move |bytes_buf, _cost| {
+                            iter.next().map(|elem| {
+                                CelValue::from_doc_typed_scratch(elem, elem_ty, bytes_buf)
+                            })
+                        },
+                        iter_var,
+                        kind,
+                        filter,
+                        body,
+                    )
+                }
+                DynNode::Object(_) => {
+                    let obj_schema = match ty {
+                        Some(CelType::Object(obj)) => Some(obj.as_ref()),
+                        _ => None,
+                    };
+                    let mut iter = v.object_entries();
+                    self.run_comp_iter(
+                        move |_bytes_buf, cost| {
+                            for (k, fv) in iter.by_ref() {
+                                if obj_schema.is_none_or(|obj| is_visible_object_entry(obj, k, fv))
+                                {
+                                    return Some(Ok(CelValue::Str(k)));
+                                }
+                                // Meter every raw entry scanned even when hidden/preserved/null!
+                                if let Err(e) = cost.charge(1) {
+                                    return Some(Err(e));
+                                }
+                            }
+                            None
+                        },
+                        iter_var,
+                        kind,
+                        filter,
+                        body,
+                    )
+                }
+                _ => Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "comprehension range must be list, map, or object",
+                )),
+            },
+            CelValue::List(items) => {
+                let mut iter = items.into_iter();
+                self.run_comp_iter(
+                    move |_, _| iter.next().map(Ok),
+                    iter_var,
+                    kind,
+                    filter,
+                    body,
+                )
+            }
+            CelValue::Map(entries) => {
+                let mut iter = entries.into_iter();
+                self.run_comp_iter(
+                    move |_, _| iter.next().map(|(k, _)| Ok(k)),
+                    iter_var,
+                    kind,
+                    filter,
+                    body,
+                )
+            }
+            _ => Err(err_cold(
+                CelErrorKind::TypeError,
+                "comprehension range must be list, map, or object",
+            )),
+        }
+    }
+
+    fn run_comp_iter<F>(
+        &mut self,
+        next_item: F,
+        iter_var: u32,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+    ) -> Result<CelValue<'a>, CelError>
+    where
+        F: FnMut(&mut Vec<u8>, &mut CostTracker) -> Option<Result<CelValue<'a>, CelError>>,
+    {
+        match kind {
+            CompKind::All => self.comp_quantifier(
+                next_item,
+                iter_var,
+                body,
+                false,
+                "all() predicate must return bool",
+            ),
+            CompKind::Exists => self.comp_quantifier(
+                next_item,
+                iter_var,
+                body,
+                true,
+                "exists() predicate must return bool",
+            ),
+            CompKind::ExistsOne => self.comp_exists_one(next_item, iter_var, body),
+            CompKind::Filter => self.comp_filter(next_item, iter_var, body),
+            CompKind::Map => self.comp_map(next_item, iter_var, None, body),
+            CompKind::MapFilter => self.comp_map(next_item, iter_var, Some(filter), body),
+        }
+    }
+
+    fn next_comp_item<F>(
+        &mut self,
+        next_item: &mut F,
+    ) -> Result<Option<(CelValue<'a>, usize)>, CelError>
+    where
+        F: FnMut(&mut Vec<u8>, &mut CostTracker) -> Option<Result<CelValue<'a>, CelError>>,
+    {
+        let mark = self.scratch.bytes_buf.len();
+        let Some(item_res) = next_item(&mut self.scratch.bytes_buf, self.cost) else {
+            return Ok(None);
+        };
+        match item_res {
+            Ok(it) => Ok(Some((it, mark))),
+            Err(e) => {
+                self.scratch.bytes_buf.truncate(mark);
+                Err(e)
+            }
+        }
+    }
+
+    fn eval_comp_bool_step(
+        &mut self,
+        iter_var: u32,
+        item: CelValue<'a>,
+        body: ExprId,
+        bytes_mark: usize,
+        type_err_msg: &'static str,
+    ) -> Result<bool, CelError> {
+        self.cost.charge(1)?;
+        self.push_local(iter_var, item)?;
+        let res = self.eval(body);
+        self.pop_local();
+        self.scratch.bytes_buf.truncate(bytes_mark);
+        match res? {
+            CelValue::Bool(b) => Ok(b),
+            _ => Err(err_cold(CelErrorKind::TypeError, type_err_msg)),
+        }
+    }
+
+    fn comp_quantifier<F>(
+        &mut self,
+        mut next_item: F,
+        iter_var: u32,
+        body: ExprId,
+        short_circuit_on: bool,
+        type_err_msg: &'static str,
+    ) -> Result<CelValue<'a>, CelError>
+    where
+        F: FnMut(&mut Vec<u8>, &mut CostTracker) -> Option<Result<CelValue<'a>, CelError>>,
+    {
+        let mut first_err: Option<CelError> = None;
+        while let Some((item, mark)) = self.next_comp_item(&mut next_item)? {
+            match self.eval_comp_bool_step(iter_var, item, body, mark, type_err_msg) {
+                Ok(b) if b == short_circuit_on => return Ok(CelValue::Bool(short_circuit_on)),
+                Err(e) if e.is_fatal() => return Err(e),
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Ok(_) | Err(_) => {}
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(CelValue::Bool(!short_circuit_on)),
+        }
+    }
+
+    fn comp_exists_one<F>(
+        &mut self,
+        mut next_item: F,
+        iter_var: u32,
+        body: ExprId,
+    ) -> Result<CelValue<'a>, CelError>
+    where
+        F: FnMut(&mut Vec<u8>, &mut CostTracker) -> Option<Result<CelValue<'a>, CelError>>,
+    {
+        let mut count = 0u64;
+        while let Some((item, mark)) = self.next_comp_item(&mut next_item)? {
+            if self.eval_comp_bool_step(
+                iter_var,
+                item,
+                body,
+                mark,
+                "exists_one() predicate must return bool",
+            )? {
+                count += 1;
+            }
+        }
+        Ok(CelValue::Bool(count == 1))
+    }
+
+    fn comp_filter<F>(
+        &mut self,
+        mut next_item: F,
+        iter_var: u32,
+        body: ExprId,
+    ) -> Result<CelValue<'a>, CelError>
+    where
+        F: FnMut(&mut Vec<u8>, &mut CostTracker) -> Option<Result<CelValue<'a>, CelError>>,
+    {
+        let mut out = Vec::new();
+        while let Some((item, item_mark)) = self.next_comp_item(&mut next_item)? {
+            self.cost.charge(1)?;
+            let pred_mark = self.scratch.bytes_buf.len();
+            self.push_local(iter_var, item.clone())?;
+            let res = self.eval(body);
+            self.pop_local();
+            // Predicate returns bool (never borrows `ScratchBytes`), so always reclaim
+            // any bytes decoded during predicate evaluation.
+            self.scratch.bytes_buf.truncate(pred_mark);
+            match res {
+                Ok(CelValue::Bool(true)) => out.push(item),
+                Ok(CelValue::Bool(false)) => {
+                    // Item was discarded, so also reclaim any scratch bytes decoded for `item`.
+                    self.scratch.bytes_buf.truncate(item_mark);
+                }
+                Ok(_) => {
+                    self.scratch.bytes_buf.truncate(item_mark);
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "filter() predicate must return bool",
+                    ));
+                }
+                Err(e) => {
+                    self.scratch.bytes_buf.truncate(item_mark);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(CelValue::List(out))
+    }
+
+    fn comp_map<F>(
+        &mut self,
+        mut next_item: F,
+        iter_var: u32,
+        filter: Option<ExprId>,
+        body: ExprId,
+    ) -> Result<CelValue<'a>, CelError>
+    where
+        F: FnMut(&mut Vec<u8>, &mut CostTracker) -> Option<Result<CelValue<'a>, CelError>>,
+    {
+        let mut out = Vec::new();
+        while let Some((item, item_mark)) = self.next_comp_item(&mut next_item)? {
+            if let Some(mapped) =
+                self.comp_map_step(item, item_mark, iter_var, filter, body, true)?
+            {
+                out.push(mapped);
+            }
+        }
+        Ok(CelValue::List(out))
+    }
+
+    fn comp_map_step(
+        &mut self,
+        item: CelValue<'a>,
+        item_mark: usize,
+        iter_var: u32,
+        filter: Option<ExprId>,
+        body: ExprId,
+        keep_value: bool,
+    ) -> Result<Option<CelValue<'a>>, CelError> {
+        self.cost.charge(1)?;
+        self.push_local(iter_var, item)?;
+        let keep = match filter {
+            Some(f) => {
+                let filter_mark = self.scratch.bytes_buf.len();
+                let f_res = self.eval(f);
+                self.scratch.bytes_buf.truncate(filter_mark);
+                match f_res {
+                    Ok(CelValue::Bool(b)) => b,
+                    Ok(_) => {
+                        self.pop_local();
+                        self.scratch.bytes_buf.truncate(item_mark);
+                        return Err(err_cold(
+                            CelErrorKind::TypeError,
+                            "map() filter predicate must return bool",
+                        ));
+                    }
+                    Err(e) => {
+                        self.pop_local();
+                        self.scratch.bytes_buf.truncate(item_mark);
+                        return Err(e);
+                    }
+                }
+            }
+            None => true,
+        };
+        if keep {
+            let mapped = self.eval(body);
+            self.pop_local();
+            match mapped {
+                Ok(mut val) => {
+                    if keep_value {
+                        compact_scratch_bytes(&mut val, item_mark, &mut self.scratch.bytes_buf);
+                        Ok(Some(val))
+                    } else {
+                        self.scratch.bytes_buf.truncate(item_mark);
+                        Ok(Some(CelValue::Null))
+                    }
+                }
+                Err(e) => {
+                    self.scratch.bytes_buf.truncate(item_mark);
+                    Err(e)
+                }
+            }
+        } else {
+            self.pop_local();
+            self.scratch.bytes_buf.truncate(item_mark);
+            Ok(None)
+        }
+    }
+}
+
+// ---------- Pure Value Operations ----------
+
+const SCAN_HAS_PAST_MARK: u8 = 1 << 0;
+const SCAN_HAS_NONCANONICAL_EMPTY: u8 = 1 << 1;
+const SCAN_IS_MONOTONIC: u8 = 1 << 2;
+
+#[derive(Default)]
+struct ScratchBytesScan {
+    flags: u8,
+    min_start: usize,
+    max_end: usize,
+    prev_end: usize,
+    total_len: usize,
+}
+
+impl ScratchBytesScan {
+    #[inline]
+    const fn has_past_mark(&self) -> bool {
+        (self.flags & SCAN_HAS_PAST_MARK) != 0
+    }
+
+    #[inline]
+    const fn has_noncanonical_empty(&self) -> bool {
+        (self.flags & SCAN_HAS_NONCANONICAL_EMPTY) != 0
+    }
+
+    #[inline]
+    const fn is_monotonic(&self) -> bool {
+        (self.flags & SCAN_IS_MONOTONIC) != 0
+    }
+}
+
+fn scan_scratch_bytes(
+    v: &CelValue<'_>,
+    bytes_mark: usize,
+    buf_len: usize,
+    st: &mut ScratchBytesScan,
+) {
+    match v {
+        CelValue::ScratchBytes(start, len) => {
+            if *len == 0 {
+                if *start != 0 {
+                    st.flags |= SCAN_HAS_NONCANONICAL_EMPTY;
+                }
+            } else if *start >= bytes_mark {
+                let end = start.saturating_add(*len).min(buf_len);
+                let actual_len = end.saturating_sub(*start);
+                if actual_len == 0 {
+                    st.flags |= SCAN_HAS_NONCANONICAL_EMPTY;
+                } else if !st.has_past_mark() {
+                    st.flags |= SCAN_HAS_PAST_MARK | SCAN_IS_MONOTONIC;
+                    st.min_start = *start;
+                    st.max_end = end;
+                    st.prev_end = end;
+                    st.total_len = actual_len;
+                } else {
+                    if *start < st.prev_end {
+                        st.flags &= !SCAN_IS_MONOTONIC;
+                    }
+                    if *start < st.min_start {
+                        st.min_start = *start;
+                    }
+                    if end > st.max_end {
+                        st.max_end = end;
+                    }
+                    st.prev_end = end;
+                    st.total_len = st.total_len.saturating_add(actual_len);
+                }
+            }
+        }
+        CelValue::Optional(Some(inner)) => scan_scratch_bytes(inner, bytes_mark, buf_len, st),
+        CelValue::List(items) => {
+            for item in items {
+                scan_scratch_bytes(item, bytes_mark, buf_len, st);
+            }
+        }
+        CelValue::Map(entries) => {
+            for (k, val) in entries {
+                scan_scratch_bytes(k, bytes_mark, buf_len, st);
+                scan_scratch_bytes(val, bytes_mark, buf_len, st);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_empty_scratch_bytes(v: &mut CelValue<'_>, buf_len: usize) {
+    match v {
+        CelValue::ScratchBytes(start, len) => {
+            if *len == 0 || *start >= buf_len {
+                *start = 0;
+                *len = 0;
+            }
+        }
+        CelValue::Optional(Some(inner)) => normalize_empty_scratch_bytes(inner, buf_len),
+        CelValue::List(items) => {
+            for item in items {
+                normalize_empty_scratch_bytes(item, buf_len);
+            }
+        }
+        CelValue::Map(entries) => {
+            for (k, val) in entries {
+                normalize_empty_scratch_bytes(k, buf_len);
+                normalize_empty_scratch_bytes(val, buf_len);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compact_monotonic_scratch_bytes(
+    v: &mut CelValue<'_>,
+    bytes_mark: usize,
+    write_pos: &mut usize,
+    bytes_buf: &mut [u8],
+) {
+    match v {
+        CelValue::ScratchBytes(start, len) => {
+            if *len == 0 {
+                *start = 0;
+            } else if *start >= bytes_mark {
+                let end = start.saturating_add(*len).min(bytes_buf.len());
+                let actual_len = end.saturating_sub(*start);
+                if actual_len == 0 {
+                    *start = 0;
+                    *len = 0;
+                } else {
+                    if *start != *write_pos {
+                        bytes_buf.copy_within(*start..end, *write_pos);
+                    }
+                    *start = *write_pos;
+                    *len = actual_len;
+                    *write_pos = write_pos.saturating_add(actual_len);
+                }
+            }
+        }
+        CelValue::Optional(Some(inner)) => {
+            compact_monotonic_scratch_bytes(inner, bytes_mark, write_pos, bytes_buf);
+        }
+        CelValue::List(items) => {
+            for item in items {
+                compact_monotonic_scratch_bytes(item, bytes_mark, write_pos, bytes_buf);
+            }
+        }
+        CelValue::Map(entries) => {
+            for (k, val) in entries {
+                compact_monotonic_scratch_bytes(k, bytes_mark, write_pos, bytes_buf);
+                compact_monotonic_scratch_bytes(val, bytes_mark, write_pos, bytes_buf);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Copies all live spans at or past `bytes_mark` contiguously after `old_end` (preserving
+/// non-monotonic, reversed, and aliased spans without overwriting source bytes) and normalizes
+/// every empty `ScratchBytes(_, 0)` to `ScratchBytes(0, 0)`.
+fn pack_nonmonotonic_scratch_bytes(
+    v: &mut CelValue<'_>,
+    bytes_mark: usize,
+    old_end: usize,
+    rel_pos: &mut usize,
+    bytes_buf: &mut Vec<u8>,
+) {
+    match v {
+        CelValue::ScratchBytes(start, len) => {
+            if *len == 0 {
+                *start = 0;
+            } else if *start >= bytes_mark {
+                let end = start.saturating_add(*len).min(old_end);
+                let actual_len = end.saturating_sub(*start);
+                if actual_len == 0 {
+                    *start = 0;
+                    *len = 0;
+                } else {
+                    bytes_buf.extend_from_within(*start..end);
+                    *start = bytes_mark.saturating_add(*rel_pos);
+                    *len = actual_len;
+                    *rel_pos = rel_pos.saturating_add(actual_len);
+                }
+            }
+        }
+        CelValue::Optional(Some(inner)) => {
+            pack_nonmonotonic_scratch_bytes(inner, bytes_mark, old_end, rel_pos, bytes_buf);
+        }
+        CelValue::List(items) => {
+            for item in items {
+                pack_nonmonotonic_scratch_bytes(item, bytes_mark, old_end, rel_pos, bytes_buf);
+            }
+        }
+        CelValue::Map(entries) => {
+            for (k, val) in entries {
+                pack_nonmonotonic_scratch_bytes(k, bytes_mark, old_end, rel_pos, bytes_buf);
+                pack_nonmonotonic_scratch_bytes(val, bytes_mark, old_end, rel_pos, bytes_buf);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Discards unused intermediate `ScratchBytes` decoded after `bytes_mark` while packing all
+/// live `ScratchBytes` referenced by `v` contiguously down to `bytes_mark` with zero interior
+/// holes, normalizing any empty `ScratchBytes(_, 0)` to `ScratchBytes(0, 0)`.
+#[inline]
+fn compact_scratch_bytes(v: &mut CelValue<'_>, bytes_mark: usize, bytes_buf: &mut Vec<u8>) {
+    if bytes_buf.len() <= bytes_mark {
+        return;
+    }
+    compact_scratch_bytes_slow(v, bytes_mark, bytes_buf);
+}
+
+fn compact_scratch_bytes_slow(v: &mut CelValue<'_>, bytes_mark: usize, bytes_buf: &mut Vec<u8>) {
+    if let CelValue::ScratchBytes(start, len) = v {
+        if *len == 0 {
+            *start = 0;
+            bytes_buf.truncate(bytes_mark);
+        } else if *start < bytes_mark {
+            bytes_buf.truncate(bytes_mark);
+        } else {
+            let end = start.saturating_add(*len).min(bytes_buf.len());
+            let actual_len = end.saturating_sub(*start);
+            if actual_len == 0 {
+                *start = 0;
+                *len = 0;
+                bytes_buf.truncate(bytes_mark);
+            } else {
+                if *start > bytes_mark {
+                    bytes_buf.copy_within(*start..end, bytes_mark);
+                }
+                *start = bytes_mark;
+                *len = actual_len;
+                bytes_buf.truncate(bytes_mark.saturating_add(actual_len));
+            }
+        }
+        return;
+    }
+
+    let mut st = ScratchBytesScan::default();
+    scan_scratch_bytes(v, bytes_mark, bytes_buf.len(), &mut st);
+    if !st.has_past_mark() {
+        if st.has_noncanonical_empty() {
+            normalize_empty_scratch_bytes(v, bytes_buf.len());
+        }
+        bytes_buf.truncate(bytes_mark);
+        return;
+    }
+
+    if st.is_monotonic() || bytes_mark.saturating_add(st.total_len) <= st.min_start {
+        let mut write_pos = bytes_mark;
+        compact_monotonic_scratch_bytes(v, bytes_mark, &mut write_pos, bytes_buf.as_mut_slice());
+        bytes_buf.truncate(write_pos);
+    } else {
+        let old_end = bytes_buf.len();
+        bytes_buf.reserve(st.total_len);
+        let mut rel_pos = 0usize;
+        pack_nonmonotonic_scratch_bytes(v, bytes_mark, old_end, &mut rel_pos, bytes_buf);
+        let packed_end = bytes_buf.len();
+        let packed_len = packed_end.saturating_sub(old_end);
+        if packed_len > 0 {
+            bytes_buf.copy_within(old_end..packed_end, bytes_mark);
+        }
+        bytes_buf.truncate(bytes_mark.saturating_add(packed_len));
+    }
+}
+
+fn is_valid_map_key(v: &CelValue<'_>) -> bool {
+    match v {
+        CelValue::Bool(_)
+        | CelValue::Int(_)
+        | CelValue::Uint(_)
+        | CelValue::Str(_)
+        | CelValue::OwnedStr(_) => true,
+        CelValue::DocRef(d, _) => matches!(
+            d.raw(),
+            DynNode::Bool(_) | DynNode::Int(_) | DynNode::Uint(_) | DynNode::String(_)
+        ),
+        _ => false,
+    }
+}
+
+fn is_list_val(v: &CelValue<'_>) -> bool {
+    match v {
+        CelValue::List(_) => true,
+        CelValue::DocRef(d, _) => matches!(d.raw(), DynNode::Array(_)),
+        _ => false,
+    }
+}
+
+fn append_list_items<'a>(
+    v: &CelValue<'a>,
+    out: &mut Vec<CelValue<'a>>,
+    bytes_buf: &mut Vec<u8>,
+    cost: &mut CostTracker,
+) -> Result<(), CelError> {
+    match v {
+        CelValue::List(items) => {
+            cost.charge((items.len() as u64).max(1))?;
+            out.extend(items.iter().cloned());
+        }
+        CelValue::DocRef(d, ty) if matches!(d.raw(), DynNode::Array(_)) => {
+            let elem_ty = match ty {
+                Some(CelType::List(ls)) => Some(&ls.elem),
+                _ => None,
+            };
+            for elem in d.array_iter() {
+                cost.charge(1)?;
+                out.push(CelValue::from_doc_typed_scratch(elem, elem_ty, bytes_buf)?);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn select_doc_object_field<'a>(
+    v: ValueRef<'a>,
+    schema_ty: Option<&'a CelType>,
+    field: &str,
+    bytes_buf: &mut Vec<u8>,
+) -> Result<Option<CelValue<'a>>, CelError> {
+    match schema_ty {
+        Some(CelType::Object(obj)) => {
+            let (raw_key, child_ty, is_nullable) =
+                if let Some((rk, ft)) = obj.lookup_cel_field(field) {
+                    (rk, Some(ft), obj.is_field_nullable(rk))
+                } else if obj.is_embedded_resource() {
+                    if let Some(emb_ty) = ObjectSchema::embedded_resource_field_ref(field) {
+                        (field, Some(emb_ty), false)
+                    } else if let Some(ap) = obj.additional_properties() {
+                        (field, Some(ap), false)
+                    } else {
+                        return Ok(None);
+                    }
+                } else if let Some(ap) = obj.additional_properties() {
+                    (field, Some(ap), false)
+                } else {
+                    return Ok(None);
+                };
+            let Some(fv) = v.field(raw_key) else {
+                return Ok(None);
+            };
+            if is_nullable && matches!(fv.raw(), DynNode::Null) {
+                return Ok(None);
+            }
+            CelValue::from_doc_typed_scratch(fv, child_ty, bytes_buf).map(Some)
+        }
+        Some(CelType::Map(ms)) => match v.field(field) {
+            Some(fv) => CelValue::from_doc_typed_scratch(fv, Some(&ms.value), bytes_buf).map(Some),
+            None => Ok(None),
+        },
+        _ => Ok(v.field(field).map(CelValue::from_doc)),
+    }
+}
+
+fn select_field_opt<'a>(
+    target: &CelValue<'a>,
+    field: &str,
+    _result_ty: Option<&'a CelType>,
+    bytes_buf: &mut Vec<u8>,
+    cost: &mut CostTracker,
+) -> Result<Option<CelValue<'a>>, CelError> {
+    match target {
+        CelValue::DocRef(v, ty) if matches!(v.raw(), DynNode::Object(_)) => {
+            select_doc_object_field(*v, *ty, field, bytes_buf)
+        }
+        CelValue::Map(entries) => {
+            let needle = CelValue::Str(field);
+            for (k, v) in entries {
+                if cel_eq_metered(k, &needle, bytes_buf, cost)? {
+                    return Ok(Some(v.clone()));
+                }
+            }
+            Ok(None)
+        }
+        _ => Err(err_msg1(
+            CelErrorKind::TypeError,
+            "cannot select field on non-object",
+            field,
+        )),
+    }
+}
+
+fn index_value_opt<'a>(
+    target: &CelValue<'a>,
+    idx: &CelValue<'a>,
+    result_ty: Option<&'a CelType>,
+    bytes_buf: &mut Vec<u8>,
+    cost: &mut CostTracker,
+) -> Result<Option<CelValue<'a>>, CelError> {
+    match target {
+        CelValue::DocRef(v, ty) => match v.raw() {
+            DynNode::Array(_) => {
+                let i = idx_to_usize(idx)?;
+                let elem_ty = match ty {
+                    Some(CelType::List(ls)) => Some(&ls.elem),
+                    _ => result_ty,
+                };
+                match i.and_then(|pos| v.index(pos)) {
+                    Some(elem) => {
+                        CelValue::from_doc_typed_scratch(elem, elem_ty, bytes_buf).map(Some)
+                    }
+                    None => Ok(None),
+                }
+            }
+            DynNode::Object(_) => {
+                let Some(k) = idx.as_str() else {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "object index must be string",
+                    ));
+                };
+                select_doc_object_field(*v, *ty, k, bytes_buf)
+            }
+            _ => Err(err_cold(
+                CelErrorKind::TypeError,
+                "cannot index scalar value",
+            )),
+        },
+        CelValue::List(items) => {
+            let i = idx_to_usize(idx)?;
+            Ok(i.and_then(|pos| items.get(pos)).cloned())
+        }
+        CelValue::Map(entries) => {
+            for (k, v) in entries {
+                if cel_eq_metered(k, idx, bytes_buf, cost)? {
+                    return Ok(Some(v.clone()));
+                }
+            }
+            Ok(None)
+        }
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "indexing requires list, map, or object",
+        )),
+    }
+}
+
+fn idx_to_usize(idx: &CelValue<'_>) -> Result<Option<usize>, CelError> {
+    match idx {
+        CelValue::Int(i) => Ok(usize::try_from(*i).ok()),
+        CelValue::Uint(u) => Ok(usize::try_from(*u).ok()),
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "list index must be int or uint",
+        )),
+    }
+}
+
+fn eval_sub<'a>(lv: &CelValue<'a>, rv: &CelValue<'a>) -> Result<CelValue<'a>, CelError> {
+    match (lv, rv) {
+        (CelValue::Int(a), CelValue::Int(b)) => a
+            .checked_sub(*b)
+            .map(CelValue::Int)
+            .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "int subtraction overflow")),
+        (CelValue::Uint(a), CelValue::Uint(b)) => a
+            .checked_sub(*b)
+            .map(CelValue::Uint)
+            .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "uint subtraction underflow")),
+        (CelValue::Double(a), CelValue::Double(b)) => Ok(CelValue::Double(*a - *b)),
+        (CelValue::Duration(a), CelValue::Duration(b)) => a
+            .as_nanos()
+            .checked_sub(b.as_nanos())
+            .map(|n| CelValue::Duration(Duration::from_nanos(n)))
+            .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "duration overflow")),
+        (CelValue::Timestamp(t), CelValue::Duration(d)) => {
+            let neg_ns = d
+                .as_nanos()
+                .checked_neg()
+                .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "duration overflow"))?;
+            Ok(CelValue::Timestamp(add_time_duration(
+                *t,
+                Duration::from_nanos(neg_ns),
+            )?))
+        }
+        (CelValue::Timestamp(a), CelValue::Timestamp(b)) => {
+            let ds = a
+                .unix_seconds()
+                .checked_sub(b.unix_seconds())
+                .ok_or_else(|| {
+                    err_cold(CelErrorKind::IntegerOverflow, "timestamp diff overflow")
+                })?;
+            let dn = i64::from(a.nanos()) - i64::from(b.nanos());
+            let total = ds
+                .checked_mul(1_000_000_000)
+                .and_then(|s| s.checked_add(dn))
+                .ok_or_else(|| {
+                    err_cold(CelErrorKind::IntegerOverflow, "timestamp diff overflow")
+                })?;
+            Ok(CelValue::Duration(Duration::from_nanos(total)))
+        }
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "incompatible types for '-'",
+        )),
+    }
+}
+
+fn eval_mul<'a>(lv: &CelValue<'a>, rv: &CelValue<'a>) -> Result<CelValue<'a>, CelError> {
+    match (lv, rv) {
+        (CelValue::Int(a), CelValue::Int(b)) => a
+            .checked_mul(*b)
+            .map(CelValue::Int)
+            .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "int multiply overflow")),
+        (CelValue::Uint(a), CelValue::Uint(b)) => a
+            .checked_mul(*b)
+            .map(CelValue::Uint)
+            .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "uint multiply overflow")),
+        (CelValue::Double(a), CelValue::Double(b)) => Ok(CelValue::Double(*a * *b)),
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "incompatible types for '*'",
+        )),
+    }
+}
+
+fn eval_div<'a>(lv: &CelValue<'a>, rv: &CelValue<'a>) -> Result<CelValue<'a>, CelError> {
+    match (lv, rv) {
+        (CelValue::Int(a), CelValue::Int(b)) => {
+            if *b == 0 {
+                return Err(err_cold(CelErrorKind::DivisionByZero, "division by zero"));
+            }
+            a.checked_div(*b)
+                .map(CelValue::Int)
+                .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "int division overflow"))
+        }
+        (CelValue::Uint(a), CelValue::Uint(b)) => {
+            if *b == 0 {
+                return Err(err_cold(CelErrorKind::DivisionByZero, "division by zero"));
+            }
+            Ok(CelValue::Uint(*a / *b))
+        }
+        (CelValue::Double(a), CelValue::Double(b)) => Ok(CelValue::Double(*a / *b)),
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "incompatible types for '/'",
+        )),
+    }
+}
+
+fn eval_rem<'a>(lv: &CelValue<'a>, rv: &CelValue<'a>) -> Result<CelValue<'a>, CelError> {
+    match (lv, rv) {
+        (CelValue::Int(a), CelValue::Int(b)) => {
+            if *b == 0 {
+                return Err(err_cold(CelErrorKind::DivisionByZero, "modulo by zero"));
+            }
+            a.checked_rem(*b)
+                .map(CelValue::Int)
+                .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "int modulo overflow"))
+        }
+        (CelValue::Uint(a), CelValue::Uint(b)) => {
+            if *b == 0 {
+                return Err(err_cold(CelErrorKind::DivisionByZero, "modulo by zero"));
+            }
+            Ok(CelValue::Uint(*a % *b))
+        }
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "incompatible types for '%'",
+        )),
+    }
+}
+
+fn add_time_duration(t: Time, d: Duration) -> Result<Time, CelError> {
+    let ns = d.as_nanos();
+    let add_secs = ns / 1_000_000_000;
+    let add_nanos = ns % 1_000_000_000;
+    let new_secs = t
+        .unix_seconds()
+        .checked_add(add_secs)
+        .ok_or_else(|| err_cold(CelErrorKind::IntegerOverflow, "timestamp addition overflow"))?;
+    let total_nanos = i64::from(t.nanos()) + add_nanos;
+    Ok(Time::from_unix(new_secs, total_nanos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_scratch_bytes_packs_nonmonotonic_without_holes_and_normalizes_empty() {
+        // Layout: [0x01, <1024-byte dead hole>, 0x02], reversed list with stale empty offset 1026.
+        let mut buf = Vec::with_capacity(2048);
+        buf.push(0x01);
+        buf.resize(1025, 0xAA);
+        buf.push(0x02);
+        let mut val = CelValue::List(vec![
+            CelValue::ScratchBytes(1026, 0),
+            CelValue::ScratchBytes(1025, 1),
+            CelValue::ScratchBytes(0, 1),
+        ]);
+
+        compact_scratch_bytes(&mut val, 0, &mut buf);
+
+        assert_eq!(buf.as_slice(), &[0x02, 0x01]);
+        assert_eq!(buf.len(), 2, "must pack with zero interior holes");
+        let CelValue::List(items) = val else {
+            panic!("expected List");
+        };
+        assert_eq!(items.len(), 3);
+        assert!(matches!(items.first(), Some(CelValue::ScratchBytes(0, 0))));
+        assert!(matches!(items.get(1), Some(CelValue::ScratchBytes(0, 1))));
+        assert!(matches!(items.get(2), Some(CelValue::ScratchBytes(1, 1))));
+
+        // Reversed list with stale empty offset past `max_end` and non-zero `bytes_mark`.
+        let mut buf2 = vec![0xFE, 0xFD, 0x11, 0x22, 0x99, 0x99, 0x99];
+        let mut val2 = CelValue::List(vec![
+            CelValue::ScratchBytes(99, 0),
+            CelValue::ScratchBytes(3, 1),
+            CelValue::ScratchBytes(2, 1),
+            CelValue::ScratchBytes(0, 2), // before bytes_mark=2, must stay intact
+        ]);
+        compact_scratch_bytes(&mut val2, 2, &mut buf2);
+        assert_eq!(buf2.as_slice(), &[0xFE, 0xFD, 0x22, 0x11]);
+        let CelValue::List(items2) = val2 else {
+            panic!("expected List");
+        };
+        assert!(matches!(items2.first(), Some(CelValue::ScratchBytes(0, 0))));
+        assert!(matches!(items2.get(1), Some(CelValue::ScratchBytes(2, 1))));
+        assert!(matches!(items2.get(2), Some(CelValue::ScratchBytes(3, 1))));
+        assert!(matches!(items2.get(3), Some(CelValue::ScratchBytes(0, 2))));
+
+        // Aliased overlapping spans pack contiguously without corruption.
+        let mut buf3 = vec![0x0A, 0x0B, 0x0C, 0xFF, 0xFF];
+        let mut val3 = CelValue::List(vec![
+            CelValue::ScratchBytes(0, 3),
+            CelValue::ScratchBytes(0, 3),
+        ]);
+        compact_scratch_bytes(&mut val3, 0, &mut buf3);
+        assert_eq!(buf3.as_slice(), &[0x0A, 0x0B, 0x0C, 0x0A, 0x0B, 0x0C]);
+    }
+}

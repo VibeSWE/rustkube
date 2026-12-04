@@ -1562,6 +1562,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-cel"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+ "rk-dyndoc",
+ "rk-schema",
+]
+
+[[package]]
 name = "rk-client-api"
 version = "0.0.1"
 dependencies = [

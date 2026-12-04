@@ -9,6 +9,7 @@
 #     crates/rk-client-api  RkClient RPITIT trait, Identity, Subresource, WatchStream, ClientError, TransportClient
 #     crates/rk-dyndoc      arena-backed dynamic JSON document (DynDoc) with iterative parser & canonical encoder
 #     crates/rk-schema      compiled OpenAPI v3 structural schema IR (fused decode+prune, defaulting, validation+ratcheting)
+#     crates/rk-cel         schema-typed, KEP-2876 cost-budgeted Kubernetes CEL compiler & evaluator over DynDoc
 #     crates/rk-api-<group> generated Phase-1 API groups (core, apps, authentication, authorization,
 #                           autoscaling, coordination, discovery, events, networking, policy, rbac)
 #                           + upstream defaulting & validation ports
@@ -61,6 +62,7 @@ members = [
     "crates/rk-client-api",
     "crates/rk-dyndoc",
     "crates/rk-schema",
+    "crates/rk-cel",
     "crates/rk-api-core",
     "crates/rk-api-apps",
     "crates/rk-api-authentication",
@@ -120,6 +122,7 @@ default-members = [
     "crates/rk-client-api",
     "crates/rk-dyndoc",
     "crates/rk-schema",
+    "crates/rk-cel",
     "crates/rk-api-core",
     "crates/rk-api-apps",
     "crates/rk-api-authentication",
@@ -177,6 +180,7 @@ rk-api-meta = { path = "crates/rk-api-meta" }
 rk-client-api = { path = "crates/rk-client-api" }
 rk-dyndoc = { path = "crates/rk-dyndoc" }
 rk-schema = { path = "crates/rk-schema" }
+rk-cel = { path = "crates/rk-cel" }
 rk-api-core = { path = "crates/rk-api-core" }
 rk-api-apps = { path = "crates/rk-api-apps" }
 rk-api-authentication = { path = "crates/rk-api-authentication" }
@@ -344,6 +348,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-scheduler-core]
+opt-level = 3
+
+[profile.release.package.rk-cel]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
