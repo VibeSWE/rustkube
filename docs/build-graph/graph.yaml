@@ -2767,7 +2767,7 @@
   title: rk-dns-wire node-local cluster DNS (ADR-023)
   phase: 3
   track: 08
-  status: todo
+  status: done
   depends_on:
   - rk-proxy
   - rk-informer
