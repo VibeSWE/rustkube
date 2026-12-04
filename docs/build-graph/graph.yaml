@@ -1447,7 +1447,7 @@
   title: kubectl get -w and wait
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   soft_after: []
@@ -1508,7 +1508,7 @@
   title: kubectl apply (client-side 3-way), diff, kustomize/-k, prune
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-patch-edit
   - rk-apiserver-discovery-openapi
