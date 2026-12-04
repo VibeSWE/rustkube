@@ -1849,7 +1849,7 @@
   title: Schema-typed, cost-budgeted CEL engine
   phase: 2
   track: '03'
-  status: in-progress
+  status: done
   depends_on:
   - rk-schema
   soft_after: []
