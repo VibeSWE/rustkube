@@ -1424,7 +1424,7 @@
   title: kubectl create, get, list, delete, replace
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-discovery
   - rk-apiserver-core
