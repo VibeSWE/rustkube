@@ -1401,6 +1401,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-dyndoc"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "rk-etcd-shim"
 version = "0.0.1"
 dependencies = [
@@ -1490,6 +1498,16 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rustix 1.1.6",
+]
+
+[[package]]
+name = "rk-schema"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "regex",
+ "rk-api-meta",
+ "rk-dyndoc",
 ]
 
 [[package]]

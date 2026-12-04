@@ -1,0 +1,19 @@
+[package]
+name = "rk-schema"
+description = "Tier 0: compiled OpenAPI v3 structural schema IR for Kubernetes CRDs performing fused strict-decode/prune, defaulting, JSONPath extraction, and validation with update ratcheting (zero async, zero I/O)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex = { workspace = true }
+rk-api-meta = { workspace = true }
+rk-dyndoc = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

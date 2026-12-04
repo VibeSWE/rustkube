@@ -6,6 +6,8 @@
 #     crates/rk-meta-soa    SymId interner, 64-byte HotMetaRow SoA table, label Bloom + selectors
 #     crates/rk-api-meta    generated meta/v1 types + Quantity/Time/MicroTime/Duration/IntOrString codecs
 #     crates/rk-client-api  RkClient RPITIT trait, Identity, Subresource, WatchStream, ClientError, TransportClient
+#     crates/rk-dyndoc      arena-backed dynamic JSON document (DynDoc) with iterative parser & canonical encoder
+#     crates/rk-schema      compiled OpenAPI v3 structural schema IR (fused decode+prune, defaulting, validation+ratcheting)
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
 #   Tier 1 (storage hot kernel, zero async runtime, rustix-only I/O):
@@ -33,6 +35,8 @@ members = [
     "crates/rk-meta-soa",
     "crates/rk-api-meta",
     "crates/rk-client-api",
+    "crates/rk-dyndoc",
+    "crates/rk-schema",
     "crates/rk-mvcc-cacher",
     "crates/rk-wal",
     "crates/rk-mount",
@@ -63,6 +67,8 @@ default-members = [
     "crates/rk-meta-soa",
     "crates/rk-api-meta",
     "crates/rk-client-api",
+    "crates/rk-dyndoc",
+    "crates/rk-schema",
     "crates/rk-mvcc-cacher",
     "crates/rk-wal",
     "crates/rk-mount",
@@ -91,6 +97,8 @@ rk-store-api = { path = "crates/rk-store-api" }
 rk-meta-soa = { path = "crates/rk-meta-soa" }
 rk-api-meta = { path = "crates/rk-api-meta" }
 rk-client-api = { path = "crates/rk-client-api" }
+rk-dyndoc = { path = "crates/rk-dyndoc" }
+rk-schema = { path = "crates/rk-schema" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
@@ -108,6 +116,8 @@ serde_json = "1.0.150"
 # rk-stream: pure-Rust raw inflate for SPDY preset-dictionary header blocks
 # (outbound header blocks are stored-block zlib, so no deflate state at all).
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# rk-schema: pre-compiled OpenAPI v3 `pattern` regular expressions (already in Cargo.lock).
+regex = "1.13"
 # Library code only needs I/O traits + bounded channels; runtimes are chosen by binaries.
 tokio = { version = "1.48", default-features = false }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
