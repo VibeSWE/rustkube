@@ -1807,7 +1807,7 @@
   title: DynDoc and compiled structural schema IR
   phase: 2
   track: '03'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -1822,7 +1822,7 @@
   - fable
   - neon
   owner: neon-4 (wave-3)
-  notes: Tier 0 with no server dependency; a good parallel workstream during Phase 1 if a second contributor appears.
+  notes: "Landed in 17e22da (Tier-0 rk-dyndoc + rk-schema: 16 B DynNode arena cutting allocs >90% vs serde_json::Value, 0 alloc steady-state lookups, lossless f64/depth>512 encode+compact, unaliased cycle-safe spans, O(n) batched prunenulls & DigestMap list-type=map/set, exact u128 multipleOf, KEP-4008 ratcheting, 28-CRD corpus + 11 proptest suites, 33/33 nextest in 109ms, MSRV 1.85.0, 0 perf-lint findings)."
 - id: rk-cel
   kind: crate
   title: Schema-typed, cost-budgeted CEL engine
