@@ -1276,7 +1276,7 @@
   title: JSON Patch, JSON Merge Patch, Strategic Merge Patch
   phase: 1
   track: '02'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-core
   soft_after:
@@ -1293,7 +1293,7 @@
   - neon
   - astra
   owner: opus-5.5 (wave-4)
-  notes: Split from SSA because kubectl edit/label/scale/rollout and Helm 3 need only this half.
+  notes: "Landed in a205e50 (RFC 6902 JSON Patch w/ pre-clone escaped copy metering + depth guard, RFC 7386 Merge Patch, upstream Strategic Merge Patch over all 46 generated meta/core/apps descriptors, O(N+M) wide-map indexing, FieldValidation Ignore/Warn/Strict w/ bounded PathNodeId trie dedup + document-order 100-cap via on_duplicate_key_span, single-pass DynDoc::set_root, Astra 6.2 R5 APPROVED, 78/78 tests, MSRV 1.85.0, ci-tier1.sh 1463/1463 green)."
 - id: rk-ssa-apply
   kind: crate
   title: Server-side apply and managedFields
