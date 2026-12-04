@@ -1303,7 +1303,7 @@
   title: Server-side apply and managedFields
   phase: 1
   track: '02'
-  status: todo
+  status: done
   depends_on:
   - rk-ssa-patch
   - rk-apiserver-core
