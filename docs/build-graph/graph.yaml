@@ -461,7 +461,7 @@
   title: Offline API type and FieldDesc codegen
   phase: 1
   track: '03'
-  status: in-progress
+  status: done
   depends_on:
   - spike-apigen-wire
   soft_after:
@@ -478,13 +478,16 @@
   - fable
   - neon
   - astra
-  owner: opus-5.5 (wave-2)
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit eb65261 (tools/apigen-ir + crates/xtask/src/apigen + 12 per-group crates, 410 messages, 1,689 fields, 216 SMP, 138 defaults, 42 kinds + 2 rounds Astra 6.2 & DeepSeek 1017 hardening, zero .md files)
+  - 'gboat verification (Go 1.27.1 + rustc 1.100.1 & 1.85.0): refresh.sh --check zero diff, apigen --check fresh in 66 ms, 133/133 xtask tests pass on both 1.100.1 & 1.85.0 (all 12 per-group crates compile with -D warnings), 16/16 Go tests pass, 8-byte FieldDesc, 49,688 B total tables, +0 B .data.rel.ro & +0 dynamic relocations (RELR & RELA), perf-lint 0 errors, dep-lint & fmt clean'
 - id: rk-api-meta
   kind: crate
   title: ObjectMeta, Quantity, LabelSelector, Status, ListMeta
   phase: 1
   track: '03'
-  status: todo
+  status: in-progress
   depends_on:
   - xtask-apigen
   soft_after: []
@@ -499,6 +502,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-2)
 - id: rk-api-core
   kind: crate
   title: Phase-1 API groups (core, apps, coordination, rbac, discovery, events, authn/authz reviews)
