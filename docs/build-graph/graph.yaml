@@ -1325,7 +1325,7 @@
   title: Upgrade-aware proxy subresources (log, exec, attach, portforward, proxy)
   phase: 1
   track: '02'
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   - rk-stream
