@@ -390,8 +390,13 @@ class Runner:
                 continue
             if content_type is not None and q.get("request_content_type") != content_type:
                 continue
-            if dry_run_all is not None and _has_dry_run_all(target) != dry_run_all:
-                continue
+            if dry_run_all is not None:
+                if q.get("dry_run") is not dry_run_all:
+                    continue
+                if method != "DELETE" and _has_dry_run_all(target) != dry_run_all:
+                    continue
+                if not dry_run_all and _has_dry_run_all(target):
+                    continue
             matches.append(q)
         prefix = f"{context}: " if context else ""
         expect(
@@ -644,7 +649,7 @@ class Runner:
         unchanged_non_dry_writes = [
             q
             for q in reqs_unchanged
-            if q["method"] in ("POST", "PUT", "PATCH", "DELETE") and not _has_dry_run_all(str(q.get("target") or ""))
+            if q["method"] in ("POST", "PUT", "PATCH", "DELETE") and q.get("dry_run") is not True
         ]
         expect(not unchanged_non_dry_writes, f"diff unchanged issued non-dryRun write(s): {unchanged_non_dry_writes}")
 
@@ -665,7 +670,9 @@ class Runner:
             context="diff changed dryRun=All",
         )
         non_dry_writes = [
-            q for q in reqs_changed if q["method"] in ("POST", "PUT", "PATCH", "DELETE") and not _has_dry_run_all(q["target"])
+            q
+            for q in reqs_changed
+            if q["method"] in ("POST", "PUT", "PATCH", "DELETE") and q.get("dry_run") is not True
         ]
         expect(not non_dry_writes, f"kubectl diff issued non-dryRun write(s): {non_dry_writes}")
 
@@ -690,11 +697,22 @@ class Runner:
             context="diff new object dryRun=All",
         )
         rg_new = self.run_kubectl("get", "configmap", "cm-diff-new", "-n", self.ns)
-        expect(rg_new.returncode != 0 and "not found" in rg_new.stderr.lower(), f"diff created new object: {rg_new.stdout!r}")
+        expect(
+            0 < rg_new.returncode < 124 and "not found" in rg_new.stderr.lower(),
+            f"diff created new object: rc={rg_new.returncode} stdout={rg_new.stdout!r} stderr={rg_new.stderr!r}",
+        )
 
-        # 4. Unknown kind diff: exits >1.
+        # 4. Unknown kind diff: normal kubectl error exit (>1, not timeout 124 or signal) with diagnostic.
         rd_err = self.run_kubectl("diff", "-n", self.ns, "-f", str(unknown_file))
-        expect(rd_err.returncode not in (0, 1), f"diff error expected rc>1, got rc={rd_err.returncode}")
+        expect(
+            1 < rd_err.returncode < 124,
+            f"diff error expected normal error exit (1 < rc < 124), got rc={rd_err.returncode} stderr={rd_err.stderr!r}",
+        )
+        expect(
+            'no matches for kind "NoSuchKind"' in rd_err.stderr
+            or "NoSuchKind" in rd_err.stderr,
+            f"unexpected diff unknown-kind stderr: {rd_err.stderr!r}",
+        )
         return "unchanged=0, changed=1, new=1, error>1; verified wire dryRun=All and zero mutation"
 
     def test_03_kustomize_apply_k_and_standalone_pipe(self) -> str:
@@ -779,8 +797,18 @@ configMapGenerator:
         expect(rlist_after["items"] == [], f"expected empty list after delete -k, got: {rlist_after['items']}")
         return f"apply -k + standalone kustomize ({self.kustomize_version}) build | apply -f - + delete -k OK"
 
+    def _cm_snapshot(self, name: str) -> tuple[str, str, dict | None, dict | None]:
+        rg = self.run_kubectl("get", "configmap", name, "-n", self.ns, "-o", "json")
+        expect(rg.returncode == 0, f"get configmap {name} failed: {rg.stderr}")
+        obj = json.loads(rg.stdout)
+        meta = obj.get("metadata") or {}
+        uid = str(meta.get("uid") or "")
+        rv = str(meta.get("resourceVersion") or "")
+        expect(bool(uid) and bool(rv), f"configmap {name} missing uid/resourceVersion: {meta}")
+        return uid, rv, obj.get("data"), meta.get("labels")
+
     def test_04_apply_prune_and_exclusion_safety(self) -> str:
-        # Unrelated objects that MUST survive pruning.
+        # Unrelated objects that MUST survive pruning completely untouched.
         expect(
             self.run_kubectl(
                 "apply",
@@ -808,11 +836,12 @@ configMapGenerator:
 
         pdir = self.workdir / "prune"
         pdir.mkdir(parents=True, exist_ok=True)
-        p1 = self._write_json("prune/p1.json", _cm("cm-p1", {"v": "1"}, labels={"prune-set": "target"}))
+        self._write_json("prune/p1.json", _cm("cm-p1", {"v": "1"}, labels={"prune-set": "target"}))
         p2 = self._write_json("prune/p2.json", _cm("cm-p2", {"v": "1"}, labels={"prune-set": "target"}))
         p3 = self._write_json("prune/p3.json", _cm("cm-p3", {"v": "1"}, labels={"prune-set": "target"}))
+        p4 = self._write_json("prune/p4.json", _cm("cm-p4", {"v": "1"}, labels={"prune-set": "target"}))
 
-        # 1. Apply {cm-p1, cm-p2, cm-p3}.
+        # 1. Apply {cm-p1, cm-p2, cm-p3, cm-p4}.
         r1 = self.run_kubectl(
             "apply",
             "-n",
@@ -828,15 +857,19 @@ configMapGenerator:
         expect(
             "configmap/cm-p1 created" in r1.stdout
             and "configmap/cm-p2 created" in r1.stdout
-            and "configmap/cm-p3 created" in r1.stdout,
+            and "configmap/cm-p3 created" in r1.stdout
+            and "configmap/cm-p4 created" in r1.stdout,
             r1.stdout,
         )
 
+        # Capture (uid, resourceVersion, data, labels) BEFORE any pruning.
+        tracked = ("cm-other-label", "cm-unlabeled", "cm-p1", "cm-p2", "cm-p3", "cm-p4")
+        before_snaps = {name: self._cm_snapshot(name) for name in tracked}
+
         # 2. Remove p3 and run --prune with --dry-run=server: kubectl sends
-        #    DELETE with `DeleteOptions{dryRun:["All"]}` in the JSON body (or
-        #    `?dryRun=All`), and rk-apiserver must NOT delete cm-p3.
-        p3_before = json.loads(self.run_kubectl("get", "configmap", "cm-p3", "-n", self.ns, "-o", "json").stdout)
-        p3_before_rv = p3_before["metadata"]["resourceVersion"]
+        #    DELETE with `DeleteOptions{dryRun:["All"]}` in the body (or
+        #    `?dryRun=All`), verified via server-parsed `dry_run=True`, and
+        #    rk-apiserver must NOT delete or mutate any object.
         p3.unlink()
         self.server.clear_requests()
         r_dry = self.run_kubectl(
@@ -858,23 +891,25 @@ configMapGenerator:
             method="DELETE",
             path=f"/api/v1/namespaces/{self.ns}/configmaps/cm-p3",
             statuses=(200,),
+            dry_run_all=True,
             context="prune dry-run DELETE",
         )
         expect(
-            _has_dry_run_all(str(del_req.get("target") or ""))
-            or del_req.get("request_content_type") == "application/json",
-            f"expected dryRun=All query or JSON DeleteOptions body on prune dry-run DELETE, got: {del_req}",
+            del_req.get("dry_run") is True,
+            f"expected server-parsed dry_run=True (query dryRun=All or DeleteOptions.dryRun=['All']), got: {del_req}",
         )
-        rg_p3_after = self.run_kubectl("get", "configmap", "cm-p3", "-n", self.ns, "-o", "json")
-        expect(rg_p3_after.returncode == 0, f"prune --dry-run=server unexpectedly deleted cm-p3: {rg_p3_after.stderr}")
-        expect(
-            json.loads(rg_p3_after.stdout)["metadata"]["resourceVersion"] == p3_before_rv,
-            "prune --dry-run=server unexpectedly mutated cm-p3 resourceVersion",
-        )
+        for name in tracked:
+            after_dry = self._cm_snapshot(name)
+            expect(
+                after_dry == before_snaps[name],
+                f"prune --dry-run=server mutated {name}: before={before_snaps[name]} after={after_dry}",
+            )
 
-        # 3. Also remove p2 and update p1, then run real --prune: deletes cm-p2 and cm-p3, keeps cm-p1 & unrelated CMs.
+        # 3. Also remove p2 and update p4 (keeping p1 untouched), then run live
+        #    --prune: deletes cm-p2 and cm-p3, configures cm-p4 in place, and
+        #    leaves cm-p1, cm-other-label, and cm-unlabeled byte-for-byte intact.
         p2.unlink()
-        p1.write_text(json.dumps(_cm("cm-p1", {"v": "2"}, labels={"prune-set": "target"}), indent=2) + "\n")
+        p4.write_text(json.dumps(_cm("cm-p4", {"v": "2"}, labels={"prune-set": "target"}), indent=2) + "\n")
         self.server.clear_requests()
         r2 = self.run_kubectl(
             "apply",
@@ -889,7 +924,8 @@ configMapGenerator:
         )
         expect(r2.returncode == 0, f"prune apply failed: {r2.stderr}")
         expect(
-            "configmap/cm-p1 configured" in r2.stdout
+            "configmap/cm-p1 unchanged" in r2.stdout
+            and "configmap/cm-p4 configured" in r2.stdout
             and "configmap/cm-p2 pruned" in r2.stdout
             and "configmap/cm-p3 pruned" in r2.stdout,
             r2.stdout,
@@ -898,11 +934,11 @@ configMapGenerator:
         self._expect_request(
             reqs_prune,
             method="PATCH",
-            path=f"/api/v1/namespaces/{self.ns}/configmaps/cm-p1",
+            path=f"/api/v1/namespaces/{self.ns}/configmaps/cm-p4",
             statuses=(200,),
             content_type=CT_STRATEGIC_PATCH,
             dry_run_all=False,
-            context="prune update cm-p1",
+            context="prune update cm-p4",
         )
         self._expect_request(
             reqs_prune,
@@ -923,15 +959,27 @@ configMapGenerator:
 
         r_target = self.run_kubectl("get", "configmaps", "-n", self.ns, "-l", "prune-set=target", "-o", "name")
         expect(r_target.returncode == 0, r_target.stderr)
-        expect(r_target.stdout.strip().splitlines() == ["configmap/cm-p1"], f"unexpected target set: {r_target.stdout!r}")
-        cm_p1 = json.loads(self.run_kubectl("get", "configmap", "cm-p1", "-n", self.ns, "-o", "json").stdout)
-        expect(cm_p1["data"] == {"v": "2"}, cm_p1)
+        expect(
+            sorted(r_target.stdout.strip().splitlines()) == ["configmap/cm-p1", "configmap/cm-p4"],
+            f"unexpected target set: {r_target.stdout!r}",
+        )
+        p4_uid, p4_rv, p4_data, p4_labels = self._cm_snapshot("cm-p4")
+        expect(
+            p4_uid == before_snaps["cm-p4"][0]
+            and p4_rv != before_snaps["cm-p4"][1]
+            and p4_data == {"v": "2"}
+            and p4_labels == before_snaps["cm-p4"][3],
+            f"cm-p4 unexpected state after prune update: before={before_snaps['cm-p4']} after={(p4_uid, p4_rv, p4_data, p4_labels)}",
+        )
 
-        # Unrelated resources remain intact.
-        for survivor in ("cm-other-label", "cm-unlabeled"):
-            rs = self.run_kubectl("get", "configmap", survivor, "-n", self.ns)
-            expect(rs.returncode == 0, f"prune unexpectedly deleted unrelated resource {survivor}: {rs.stderr}")
-        return "pruned removed resources (real + dry-run=server) while preserving retained & unrelated objects"
+        # Retained unchanged target + unrelated resources keep identical (uid, RV, data, labels).
+        for survivor in ("cm-p1", "cm-other-label", "cm-unlabeled"):
+            after_live = self._cm_snapshot(survivor)
+            expect(
+                after_live == before_snaps[survivor],
+                f"prune mutated surviving resource {survivor}: before={before_snaps[survivor]} after={after_live}",
+            )
+        return "pruned removed resources (real + dry-run=server) while preserving exact (uid, RV, data, labels) of retained & unrelated objects"
 
     def test_05_validation_dry_run_and_error_paths(self) -> str:
         cm_path = f"/api/v1/namespaces/{self.ns}/configmaps/cm-3way"
@@ -985,16 +1033,23 @@ configMapGenerator:
 
         # 3. `--validate=strict` rejects unknown field.
         r_bad = self.run_kubectl("apply", "-n", self.ns, "--validate=strict", "-f", str(bad_file))
-        expect(r_bad.returncode != 0, f"strict validation unexpectedly succeeded: {r_bad.stdout!r}")
-        expect('unknown field "bogus"' in r_bad.stderr, f"unexpected strict validation stderr: {r_bad.stderr!r}")
         expect(
-            self.run_kubectl("get", "configmap", "cm-bad-strict", "-n", self.ns).returncode != 0,
-            "cm-bad-strict should not exist after strict validation error",
+            0 < r_bad.returncode < 124,
+            f"strict validation expected normal error exit, got rc={r_bad.returncode} stdout={r_bad.stdout!r} stderr={r_bad.stderr!r}",
+        )
+        expect('unknown field "bogus"' in r_bad.stderr, f"unexpected strict validation stderr: {r_bad.stderr!r}")
+        r_get_bad = self.run_kubectl("get", "configmap", "cm-bad-strict", "-n", self.ns)
+        expect(
+            0 < r_get_bad.returncode < 124 and "not found" in r_get_bad.stderr.lower(),
+            f"cm-bad-strict should not exist after strict validation error: rc={r_get_bad.returncode} stderr={r_get_bad.stderr!r}",
         )
 
         # 4. Unknown kind fails cleanly (both default validation and --validate=false).
         r_unk = self.run_kubectl("apply", "-n", self.ns, "-f", str(unknown_file))
-        expect(r_unk.returncode != 0, f"unknown kind unexpectedly succeeded: {r_unk.stdout!r}")
+        expect(
+            0 < r_unk.returncode < 124,
+            f"unknown kind expected normal error exit, got rc={r_unk.returncode} stdout={r_unk.stdout!r} stderr={r_unk.stderr!r}",
+        )
         expect(
             "NoSuchKind" in r_unk.stderr
             or "no matches for kind" in r_unk.stderr
@@ -1002,7 +1057,10 @@ configMapGenerator:
             f"unexpected unknown-kind stderr: {r_unk.stderr!r}",
         )
         r_unk_noval = self.run_kubectl("apply", "-n", self.ns, "--validate=false", "-f", str(unknown_file))
-        expect(r_unk_noval.returncode != 0, f"unknown kind (--validate=false) unexpectedly succeeded: {r_unk_noval.stdout!r}")
+        expect(
+            0 < r_unk_noval.returncode < 124,
+            f"unknown kind (--validate=false) expected normal error exit, got rc={r_unk_noval.returncode} stdout={r_unk_noval.stdout!r} stderr={r_unk_noval.stderr!r}",
+        )
         expect(
             'no matches for kind "NoSuchKind"' in r_unk_noval.stderr,
             f"unexpected unknown-kind (--validate=false) stderr: {r_unk_noval.stderr!r}",

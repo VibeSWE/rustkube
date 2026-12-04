@@ -202,6 +202,9 @@ pub struct ObservedRequest {
     pub accept_encoding: String,
     /// Request `Content-Type` header (`""` when absent).
     pub request_content_type: String,
+    /// Whether the request requested server dry-run (`dryRun=All` in the query
+    /// string or `DeleteOptions.dryRun` containing `"All"` in a `DELETE` body).
+    pub dry_run: bool,
     /// HTTP response status code (`200`, `304`, `404`, ...).
     pub status: u16,
     /// Response `Content-Type` header (`""` when absent, e.g. `304`).
@@ -710,7 +713,7 @@ where
         if_none_match: &if_none_match,
         accept_encoding: &accept_encoding,
     };
-    let resp = handle_request(&shared, &certs, req, &meta).await;
+    let (resp, dry_run) = handle_request(&shared, &certs, req, &meta).await;
     if let (Some(obs), Some(method_str)) = (&shared.observer, observed_method) {
         obs(&ObservedRequest {
             method: method_str,
@@ -719,6 +722,7 @@ where
             if_none_match,
             accept_encoding,
             request_content_type: content_type,
+            dry_run,
             status: resp.status().as_u16(),
             content_type: resp_header(&resp, CONTENT_TYPE),
             etag: resp_header(&resp, http::header::ETAG),
@@ -734,7 +738,7 @@ async fn handle_request<S>(
     certs: &[Vec<u8>],
     req: Request<Incoming>,
     meta: &RequestMeta<'_>,
-) -> Response<ResBody>
+) -> (Response<ResBody>, bool)
 where
     S: KvStore + 'static,
     S::Watch: 'static,
@@ -756,12 +760,15 @@ where
         // non-ASCII UTF-8 (`Renée`) is accepted like Go's string headers;
         // `HeaderValue::to_str` would reject it.
         let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            return build(
-                error_response(
-                    meta.accept,
-                    &ApiError::bad_request(format!("invalid {name} header value")),
+            return (
+                build(
+                    error_response(
+                        meta.accept,
+                        &ApiError::bad_request(format!("invalid {name} header value")),
+                    ),
+                    meta.head,
                 ),
-                meta.head,
+                false,
             );
         };
         imp.add_header(name, v);
@@ -774,18 +781,19 @@ where
         Ok(i) if imp.is_empty() => i,
         Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
             Ok(i) => i,
-            Err(e) => return build(error_response(meta.accept, &e), meta.head),
+            Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
         },
-        Err(e) => return build(error_response(meta.accept, &e), meta.head),
+        Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
     };
     // Long-running connect/proxy subresources bypass APF seat acquisition
     // (matching upstream Kubernetes APF longRunningRequestCheck semantics).
     if let Some(np) = &shared.node_proxy {
         if let Some(route) = ProxyRoute::parse(req.uri().path()) {
             let stop = shared.stop.clone();
-            return Box::pin(np.serve(&shared.pipeline, &identity, route, req, stop))
+            let resp = Box::pin(np.serve(&shared.pipeline, &identity, route, req, stop))
                 .await
                 .unwrap_or_else(|e| build(error_response(meta.accept, &e), meta.head));
+            return (resp, false);
         }
     }
     let apf_req = crate::rest::apf_request_info(
@@ -797,16 +805,18 @@ where
     );
     let permit = match shared.apf.acquire(&apf_req, WorkEstimate::single()).await {
         Ok(p) => p,
-        Err(err) => return apf_rejected_response(&err, meta.head),
+        Err(err) => return (apf_rejected_response(&err, meta.head), false),
     };
     let body = match read_body(req, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {
             let mut resp = build(error_response(meta.accept, &e), meta.head);
             permit.write_http_headers(resp.headers_mut());
-            return resp;
+            return (resp, false);
         }
     };
+    let dry_run = shared.observer.is_some()
+        && crate::rest::observed_dry_run(meta.method, meta.target, meta.content_type, &body);
     let rest = RestRequest {
         method: meta.method,
         target: meta.target,
@@ -819,7 +829,7 @@ where
         if_none_match: meta.if_none_match,
         accept_encoding: meta.accept_encoding,
     };
-    match shared.pipeline.handle(&rest).await {
+    let resp = match shared.pipeline.handle(&rest).await {
         RestReply::Response(r) => {
             let mut resp = build(r, meta.head);
             permit.write_http_headers(resp.headers_mut());
@@ -842,7 +852,8 @@ where
             resp
         }
         RestReply::Watch(w) => stream_watch(w, shared, permit),
-    }
+    };
+    (resp, dry_run)
 }
 
 fn stream_watch<S: KvStore>(

@@ -2452,6 +2452,127 @@ fn http_request_observer_records_request_content_type() {
         for r in recs.iter() {
             assert_eq!(r.status, 200);
             assert_eq!(r.content_type, "application/json");
+            assert!(!r.dry_run);
+        }
+    });
+}
+
+/// `ApiServer::with_request_observer` records `dry_run` from both query
+/// `?dryRun=All` and JSON `DeleteOptions.dryRun: ["All"]` bodies, while
+/// returning `false` when a JSON `DeleteOptions` body omits `dryRun`.
+#[test]
+fn http_request_observer_records_dry_run() {
+    rt().block_on(async {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let pipe = Arc::new(api());
+        let admin = rk_client_api::Identity::new("admin").with_group("system:masters");
+        let opts = rk_apiserver::WriteOpts::new(&admin, false);
+        pipe.create::<rk_api_core::Namespace>(
+            "",
+            rk_api_core::Namespace {
+                metadata: rk_api_meta::ObjectMeta {
+                    name: "default".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &opts,
+        )
+        .await
+        .unwrap();
+        pipe.create::<rk_api_core::ConfigMap>(
+            "default",
+            rk_api_core::ConfigMap {
+                metadata: rk_api_meta::ObjectMeta {
+                    name: "dry-cm".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..Default::default()
+                },
+                data: Some([("a".to_owned(), "1".to_owned())].into_iter().collect()),
+                ..Default::default()
+            },
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        let srv = ApiServer::new(Arc::clone(&pipe))
+            .with_request_observer(move |r| {
+                sink.lock().unwrap().push(r.clone());
+            })
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        let path = "/api/v1/namespaces/default/configmaps/dry-cm";
+
+        let cases: &[(&str, &str, &str, &str, bool)] = &[
+            // 1. PATCH with ?dryRun=All
+            (
+                "PATCH",
+                "/api/v1/namespaces/default/configmaps/dry-cm?dryRun=All",
+                "application/strategic-merge-patch+json",
+                r#"{"data":{"a":"2"}}"#,
+                true,
+            ),
+            // 2. DELETE with ?dryRun=All and empty body
+            (
+                "DELETE",
+                "/api/v1/namespaces/default/configmaps/dry-cm?dryRun=All",
+                "",
+                "",
+                true,
+            ),
+            // 3. DELETE with DeleteOptions.dryRun=["All"] JSON body (no query param)
+            (
+                "DELETE",
+                path,
+                "application/json",
+                r#"{"kind":"DeleteOptions","apiVersion":"v1","dryRun":["All"]}"#,
+                true,
+            ),
+            // 4. DELETE with JSON DeleteOptions omitting dryRun (actually deletes object)
+            (
+                "DELETE",
+                path,
+                "application/json",
+                r#"{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}"#,
+                false,
+            ),
+        ];
+
+        for &(method, uri_path, ct, body, _expected_dry) in cases {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(format!("http://{addr}{uri_path}"))
+                .header("accept", "application/json");
+            if !ct.is_empty() {
+                builder = builder.header("content-type", ct);
+            }
+            let req = builder
+                .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
+                .unwrap();
+            let (mut s, c) = hyper::client::conn::http2::handshake(
+                hyper_util::rt::TokioExecutor::new(),
+                TokioIo::new(tcp),
+            )
+            .await
+            .unwrap();
+            tokio::spawn(async move {
+                drop(c.await);
+            });
+            let resp = s.send_request(req).await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200, "{method} {uri_path} failed");
+        }
+        srv.shutdown().await;
+
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), cases.len());
+        for (i, &(method, _, _, _, expected_dry)) in cases.iter().enumerate() {
+            assert_eq!(recs[i].method, method, "case {i} method");
+            assert_eq!(recs[i].dry_run, expected_dry, "case {i} dry_run");
         }
     });
 }

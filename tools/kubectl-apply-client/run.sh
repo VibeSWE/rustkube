@@ -32,12 +32,38 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     cargo_pid=""
     build_json_file=$(mktemp)
 
-    cleanup_build() {
-        if [[ -n "${cargo_pid}" ]] && kill -0 "${cargo_pid}" 2>/dev/null; then
-            kill -TERM "${cargo_pid}" 2>/dev/null || true
-            wait "${cargo_pid}" 2>/dev/null || true
+    pgid_has_live_procs() {
+        local pgid="$1"
+        if ! kill -0 -- "-${pgid}" 2>/dev/null; then
+            return 1
         fi
-        cargo_pid=""
+        local ps_out
+        if ps_out=$(ps -e -o pgid=,stat= 2>/dev/null); then
+            awk -v g="${pgid}" '$1 == g && $2 !~ /^Z/ { found = 1 } END { exit !found }' <<< "${ps_out}"
+            return $?
+        fi
+        return 0
+    }
+
+    cleanup_build() {
+        if [[ -n "${cargo_pid}" ]]; then
+            local pgid="${cargo_pid}"
+            if kill -0 -- "-${pgid}" 2>/dev/null || kill -0 "${pgid}" 2>/dev/null; then
+                kill -TERM -- "-${pgid}" 2>/dev/null || true
+                local i
+                for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                    if ! pgid_has_live_procs "${pgid}"; then
+                        break
+                    fi
+                    sleep 0.1
+                done
+                if pgid_has_live_procs "${pgid}"; then
+                    kill -KILL -- "-${pgid}" 2>/dev/null || true
+                fi
+            fi
+            wait "${cargo_pid}" 2>/dev/null || true
+            cargo_pid=""
+        fi
         if [[ -n "${build_json_file}" ]]; then
             rm -f "${build_json_file}"
             build_json_file=""
@@ -55,8 +81,12 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     trap 'on_build_signal 130' INT
     trap 'on_build_signal 143' TERM
 
+    had_monitor=0
+    [[ $- == *m* ]] && had_monitor=1
+    set -m
     (cd "$repo_root" && exec cargo "${cargo_args[@]}") >"$build_json_file" &
     cargo_pid=$!
+    (( had_monitor )) || set +m
     build_rc=0
     wait "$cargo_pid" || build_rc=$?
     cargo_pid=""
