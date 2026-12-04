@@ -175,15 +175,17 @@ impl Authenticator for ChainAuthenticator {
                 Some(claims) => self.source.prefetch(&claims).await?,
                 None => BoundObjects::default(),
             };
+            // Upstream `DefaultUnauthorized` never leaks internal JWT/cert failure
+            // details to unauthenticated callers.
             self.chain
                 .authenticate(&req(creds.authorization), &bound, &SystemClock)
                 .map(|o| o.identity)
-                .map_err(|e| ApiError::unauthorized(e.message()))
+                .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
         })
     }
 }
 
-fn record(m: &rk_api_meta::ObjectMeta) -> BoundObjectRecord {
+pub(crate) fn bound_record(m: &rk_api_meta::ObjectMeta) -> BoundObjectRecord {
     let mut r = BoundObjectRecord::new(m.uid.clone());
     r.deletion_timestamp = m.deletion_timestamp.map(|t| t.unix_seconds());
     r
@@ -200,17 +202,22 @@ impl<S: KvStore> BoundObjectSource for ApiPipeline<S> {
                     BoundObjectKind::ServiceAccount,
                     ns,
                     sa_name,
-                    record(&sa.metadata),
+                    bound_record(&sa.metadata),
                 );
             }
             if let Some(s) = &c.secret {
                 if let Some(o) = self.lookup::<Secret>(ns, &s.name).await? {
-                    out.insert(BoundObjectKind::Secret, ns, &s.name, record(&o.metadata));
+                    out.insert(
+                        BoundObjectKind::Secret,
+                        ns,
+                        &s.name,
+                        bound_record(&o.metadata),
+                    );
                 }
             }
             if let Some(p) = &c.pod {
                 if let Some(pod) = self.lookup::<Pod>(ns, &p.name).await? {
-                    let mut r = record(&pod.metadata)
+                    let mut r = bound_record(&pod.metadata)
                         .with_service_account_name(pod.spec.service_account_name.clone());
                     if !pod.spec.node_name.is_empty() {
                         let node_uid = self
@@ -224,7 +231,12 @@ impl<S: KvStore> BoundObjectSource for ApiPipeline<S> {
             }
             if let Some(n) = &c.node {
                 if let Some(node) = self.lookup::<Node>("", &n.name).await? {
-                    out.insert(BoundObjectKind::Node, "", &n.name, record(&node.metadata));
+                    out.insert(
+                        BoundObjectKind::Node,
+                        "",
+                        &n.name,
+                        bound_record(&node.metadata),
+                    );
                 }
             }
             Ok(out)
@@ -442,6 +454,30 @@ pub enum Decision {
 pub trait Authorizer: Send + Sync {
     /// Decides one request.
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision;
+
+    /// Cold-path authorization explanation used by access-review APIs
+    /// (`SubjectAccessReview` / `SelfSubjectAccessReview` /
+    /// `LocalSubjectAccessReview`). Defaults to delegating to [`Self::authorize`].
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> rk_authz::AuthorizerResult {
+        match self.authorize(attrs) {
+            Decision::Allow => rk_authz::AuthorizerResult::bare(rk_authz::Decision::Allow),
+            Decision::Deny(reason) => rk_authz::AuthorizerResult {
+                decision: rk_authz::Decision::NoOpinion,
+                reason,
+                error: String::new(),
+            },
+        }
+    }
+
+    /// Enumerates rules granted to `identity` in `namespace` for
+    /// `SelfSubjectRulesReview`. Defaults to an incomplete listing.
+    fn rules_for(&self, _identity: &Identity, _namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution {
+            incomplete: true,
+            error: String::from("authorizer does not support user rule resolution"),
+            ..rk_authz::RuleResolution::default()
+        }
+    }
 }
 
 /// Allows everything.
@@ -451,6 +487,14 @@ pub struct AlwaysAllow;
 impl Authorizer for AlwaysAllow {
     fn authorize(&self, _attrs: &AuthzAttributes<'_>) -> Decision {
         Decision::Allow
+    }
+
+    fn rules_for(&self, identity: &Identity, namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::Authorizer::rules_for(
+            &rk_authz::AlwaysAllow,
+            &rk_authz::Subject::from_identity(identity),
+            namespace,
+        )
     }
 }
 
@@ -463,50 +507,99 @@ pub fn check(authz: &dyn Authorizer, a: &AuthzAttributes<'_>) -> Result<(), ApiE
 }
 
 /// Adapts the server [`Authorizer`] to [`rk_authz::Authorizer`] (the RBAC
-/// `escalate` / `bind` storage checks consult the configured chain).
+/// `escalate` / `bind` storage checks and `authorization.k8s.io/v1` review
+/// endpoints consult the configured chain).
 pub(crate) struct AuthzBridge<'a>(pub(crate) &'a dyn Authorizer);
+
+fn identity_from_attrs(attrs: &rk_authz::Attributes<'_>) -> Identity {
+    let r = &attrs.request;
+    let mut extra = BTreeMap::new();
+    match attrs.extra {
+        rk_authz::sar::Extra::None => {}
+        rk_authz::sar::Extra::Identity(m) => extra.clone_from(m),
+        rk_authz::sar::Extra::Review(m) => {
+            for (k, v) in m {
+                extra.insert(k.clone(), v.clone().unwrap_or_default());
+            }
+        }
+    }
+    Identity {
+        username: r.user.name.to_owned(),
+        uid: attrs.uid.to_owned(),
+        groups: r.user.groups.to_vec(),
+        extra,
+    }
+}
+
+fn identity_from_subject(subject: &rk_authz::Subject<'_>) -> Identity {
+    let mut extra = BTreeMap::new();
+    match subject.extra {
+        rk_authz::sar::Extra::None => {}
+        rk_authz::sar::Extra::Identity(m) => extra.clone_from(m),
+        rk_authz::sar::Extra::Review(m) => {
+            for (k, v) in m {
+                extra.insert(k.clone(), v.clone().unwrap_or_default());
+            }
+        }
+    }
+    Identity {
+        username: subject.info.name.to_owned(),
+        uid: subject.uid.to_owned(),
+        groups: subject.info.groups.to_vec(),
+        extra,
+    }
+}
+
+fn to_authz_attrs<'a>(
+    attrs: &'a rk_authz::Attributes<'a>,
+    identity: &'a Identity,
+) -> AuthzAttributes<'a> {
+    let r = &attrs.request;
+    match r.target {
+        rk_authz::Target::Resource(res) => AuthzAttributes {
+            identity,
+            verb: r.verb,
+            resource_request: true,
+            api_group: res.group,
+            resource: res.resource,
+            subresource: res.subresource,
+            namespace: r.namespace,
+            name: res.name,
+            path: "",
+        },
+        rk_authz::Target::NonResource { path } => AuthzAttributes {
+            identity,
+            verb: r.verb,
+            resource_request: false,
+            api_group: "",
+            resource: "",
+            subresource: "",
+            namespace: "",
+            name: "",
+            path,
+        },
+    }
+}
 
 impl rk_authz::Authorizer for AuthzBridge<'_> {
     fn decide(&self, attrs: &rk_authz::Attributes<'_>) -> rk_authz::Decision {
-        let r = &attrs.request;
-        let mut extra = BTreeMap::new();
-        if let rk_authz::sar::Extra::Identity(m) = attrs.extra {
-            extra.clone_from(m);
-        }
-        let identity = Identity {
-            username: r.user.name.to_owned(),
-            uid: attrs.uid.to_owned(),
-            groups: r.user.groups.to_vec(),
-            extra,
-        };
-        let a = match r.target {
-            rk_authz::Target::Resource(res) => AuthzAttributes {
-                identity: &identity,
-                verb: r.verb,
-                resource_request: true,
-                api_group: res.group,
-                resource: res.resource,
-                subresource: res.subresource,
-                namespace: r.namespace,
-                name: res.name,
-                path: "",
-            },
-            rk_authz::Target::NonResource { path } => AuthzAttributes {
-                identity: &identity,
-                verb: r.verb,
-                resource_request: false,
-                api_group: "",
-                resource: "",
-                subresource: "",
-                namespace: "",
-                name: "",
-                path,
-            },
-        };
+        let identity = identity_from_attrs(attrs);
+        let a = to_authz_attrs(attrs, &identity);
         match self.0.authorize(&a) {
             Decision::Allow => rk_authz::Decision::Allow,
             Decision::Deny(_) => rk_authz::Decision::Deny,
         }
+    }
+
+    fn explain(&self, attrs: &rk_authz::Attributes<'_>) -> rk_authz::AuthorizerResult {
+        let identity = identity_from_attrs(attrs);
+        let a = to_authz_attrs(attrs, &identity);
+        self.0.explain_authz(&a)
+    }
+
+    fn rules_for(&self, user: &rk_authz::Subject<'_>, namespace: &str) -> rk_authz::RuleResolution {
+        let identity = identity_from_subject(user);
+        self.0.rules_for(&identity, namespace)
     }
 }
 

@@ -30,16 +30,18 @@ use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_apiserver::catalog::{group_priority, storage_version_hash};
 use rk_apiserver::{
     ApiPipeline, ApiServer, Authorizer, AuthzAttributes, ChainAuthenticator, Decision, ListParams,
-    ObservedRequest, PipelineConfig, ResourceInfo, TlsConfig, VersionInfo, WriteOpts,
+    ObservedImpersonation, ObservedRequest, PipelineConfig, ResourceInfo, TlsConfig, VersionInfo,
+    WriteOpts,
 };
 use rk_authn::{
     AdminKubeconfig, AdminKubeconfigOptions, AuthenticatorChain, BootstrapToken,
-    BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, SystemClock,
-    X509Authenticator,
+    BootstrapTokenAuthenticator, CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec,
+    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, SystemClock, X509Authenticator,
 };
 use rk_authz::{
-    Attributes, Authorizer as _, AuthorizerChain, AuthzRequest, Decision as RbacDecision,
-    RbacAuthorizer, RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap,
+    Attributes, Authorizer as _, AuthorizerChain, AuthorizerResult, AuthzRequest,
+    Decision as RbacDecision, RbacAuthorizer, RbacObjectCache, ResourceAttrs, RuleResolution,
+    SnapshotStore, Subject, Target, UserInfo, bootstrap,
 };
 use rk_client_api::Identity;
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
@@ -50,6 +52,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 const BOOTSTRAP_ID: &str = "rktest";
 const BOOTSTRAP_SECRET: &str = "0123456789abcdef";
+const SA_TOKEN_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 const MAX_OBSERVED_REQUESTS: usize = 512;
 const MAX_OBSERVED_BYTES: usize = 256 * 1024;
 const MAX_RING_SLOT_BYTES: usize = MAX_OBSERVED_REQUESTS * core::mem::size_of::<ObservedRequest>();
@@ -89,6 +92,13 @@ impl RequestRing {
     }
 
     fn payload_bytes(rec: &ObservedRequest) -> usize {
+        let imp_bytes = rec.impersonation.as_ref().map_or(0, |imp| {
+            core::mem::size_of::<ObservedImpersonation>()
+                + imp.user.capacity()
+                + imp.uid.capacity()
+                + imp.groups.capacity() * core::mem::size_of::<String>()
+                + imp.groups.iter().map(String::capacity).sum::<usize>()
+        });
         rec.method.capacity()
             + rec.target.capacity()
             + rec.accept.capacity()
@@ -99,6 +109,7 @@ impl RequestRing {
             + rec.etag.capacity()
             + rec.content_encoding.capacity()
             + rec.cache_control.capacity()
+            + imp_bytes
     }
 
     fn push(&mut self, rec: ObservedRequest) {
@@ -266,8 +277,8 @@ struct RbacChainAdapter {
     chain: AuthorizerChain,
 }
 
-impl Authorizer for RbacChainAdapter {
-    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
+impl RbacChainAdapter {
+    fn full_attrs<'a>(attrs: &'a AuthzAttributes<'a>) -> Attributes<'a> {
         let user = UserInfo::new(&attrs.identity.username, &attrs.identity.groups);
         let target = if attrs.resource_request {
             Target::Resource(ResourceAttrs {
@@ -288,6 +299,13 @@ impl Authorizer for RbacChainAdapter {
         let mut full = Attributes::new(req);
         full.uid = &attrs.identity.uid;
         full.extra = rk_authz::sar::Extra::Identity(&attrs.identity.extra);
+        full
+    }
+}
+
+impl Authorizer for RbacChainAdapter {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
+        let full = Self::full_attrs(attrs);
         match self.chain.decide(&full) {
             RbacDecision::Allow => Decision::Allow,
             RbacDecision::Deny | RbacDecision::NoOpinion => {
@@ -295,6 +313,16 @@ impl Authorizer for RbacChainAdapter {
                 Decision::Deny(res.reason)
             }
         }
+    }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
+        let full = Self::full_attrs(attrs);
+        self.chain.explain(&full)
+    }
+
+    fn rules_for(&self, identity: &Identity, namespace: &str) -> RuleResolution {
+        self.chain
+            .rules_for(&Subject::from_identity(identity), namespace)
     }
 }
 
@@ -526,6 +554,9 @@ fn requests_snapshot_json(requests: &RequestLog) -> String {
                 "etag": r.etag,
                 "content_encoding": r.content_encoding,
                 "cache_control": r.cache_control,
+                "impersonate_user": r.impersonation.as_deref().map_or("", |i| i.user.as_str()),
+                "impersonate_uid": r.impersonation.as_deref().map_or("", |i| i.uid.as_str()),
+                "impersonate_groups": r.impersonation.as_deref().map_or(&[][..], |i| i.groups.as_slice()),
             })
         })
         .collect();
@@ -680,17 +711,27 @@ fn main() -> Result<(), String> {
                 admission: Some(AdmissionChain::new()),
             });
         }
-        let rbac_store = if args.enable_rbac {
+        let (rbac_store, sa_issuer) = if args.enable_rbac {
             let store = Arc::new(SnapshotStore::new(
                 RbacObjectCache::with_bootstrap_policy().compile(),
             ));
             let rbac = Arc::new(RbacAuthorizer::new(Arc::clone(&store)));
             let chain = AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)])
                 .map_err(|e| format!("build RBAC AuthorizerChain: {e}"))?;
-            raw_pipeline = raw_pipeline.with_authorizer(RbacChainAdapter { chain });
-            Some(store)
+            let signing_key =
+                SigningKey::generate().map_err(|e| format!("generate SA JWT signing key: {e}"))?;
+            let key_ring = Arc::new(SigningKeyRing::new(signing_key));
+            let issuer = Arc::new(
+                ServiceAccountTokenAuthenticator::new(SA_TOKEN_ISSUER, key_ring)
+                    .map_err(|e| format!("build SA token issuer: {e}"))?,
+            );
+            raw_pipeline = raw_pipeline
+                .with_authorizer(RbacChainAdapter { chain })
+                .with_rbac_snapshot_store(Arc::clone(&store))
+                .with_token_issuer(Arc::clone(&issuer));
+            (Some(store), Some(issuer))
         } else {
-            None
+            (None, None)
         };
         let pipeline = Arc::new(raw_pipeline);
         seed_namespaces(
@@ -707,11 +748,14 @@ fn main() -> Result<(), String> {
         let ca_bundle =
             CaBundle::from_single_der(&material.ca_der).map_err(|e| format!("CA bundle: {e}"))?;
         let token_str = material.bootstrap_token.as_token_str().to_owned();
-        let chain = AuthenticatorChain::new()
+        let mut chain = AuthenticatorChain::new()
             .with_x509(Arc::new(X509Authenticator::new(ca_bundle)))
             .with_bootstrap(Arc::new(BootstrapTokenAuthenticator::new(vec![
                 material.bootstrap_token,
             ])));
+        if let Some(issuer) = &sa_issuer {
+            chain = chain.with_service_account(Arc::clone(issuer));
+        }
         let bound_pipeline = Arc::clone(&pipeline);
         let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> = bound_pipeline;
         let authn = ChainAuthenticator::new(chain, bound_source);

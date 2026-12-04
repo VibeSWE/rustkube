@@ -186,6 +186,18 @@ impl Body for ResBody {
     }
 }
 
+/// Impersonation headers observed on one handled HTTP request (allocated only
+/// when at least one `Impersonate-*` header is present).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedImpersonation {
+    /// `Impersonate-User` (`""` when absent).
+    pub user: String,
+    /// `Impersonate-Uid` (`""` when absent).
+    pub uid: String,
+    /// `Impersonate-Group` header values.
+    pub groups: Vec<String>,
+}
+
 /// HTTP metadata recorded for one handled request when a request observer is
 /// installed via [`ApiServer::with_request_observer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,6 +224,8 @@ pub struct ObservedRequest {
     pub content_encoding: String,
     /// Response `Cache-Control` header (`""` when absent).
     pub cache_control: String,
+    /// Impersonation headers when present (`None` on ordinary requests).
+    pub impersonation: Option<Box<ObservedImpersonation>>,
 }
 
 /// Callback invoked once per handled HTTP request when configured on
@@ -700,6 +714,32 @@ where
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
     let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
     let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
+    let impersonation = shared
+        .observer
+        .is_some()
+        .then(|| {
+            let mut user = String::new();
+            let mut uid = String::new();
+            let mut groups = Vec::new();
+            for (name, value) in req.headers() {
+                let n = name.as_str();
+                if !n.starts_with(IMPERSONATE_PREFIX) {
+                    continue;
+                }
+                let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
+                    continue;
+                };
+                match n {
+                    crate::auth::IMPERSONATE_USER => v.clone_into(&mut user),
+                    crate::auth::IMPERSONATE_UID => v.clone_into(&mut uid),
+                    crate::auth::IMPERSONATE_GROUP => groups.push(v.to_owned()),
+                    _ => {}
+                }
+            }
+            (!user.is_empty() || !uid.is_empty() || !groups.is_empty())
+                .then(|| Box::new(ObservedImpersonation { user, uid, groups }))
+        })
+        .flatten();
     let meta = RequestMeta {
         method,
         head,
@@ -724,6 +764,7 @@ where
             etag: resp_header(&resp, http::header::ETAG),
             content_encoding: resp_header(&resp, http::header::CONTENT_ENCODING),
             cache_control: resp_header(&resp, http::header::CACHE_CONTROL),
+            impersonation,
         });
     }
     resp

@@ -75,6 +75,18 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(decoded.map(|()| cache))
     }
 
+    /// Publishes a freshly compiled RBAC snapshot into the configured
+    /// [`rk_authz::SnapshotStore`] (if any) immediately after a committed
+    /// `rbac.authorization.k8s.io` write.
+    pub(crate) async fn refresh_rbac_snapshot(&self) -> ApiResult<()> {
+        let Some(store) = &self.rbac_store else {
+            return Ok(());
+        };
+        let snap = self.rbac_snapshot().await?;
+        let _generation = store.store(snap);
+        Ok(())
+    }
+
     /// Policy-based RBAC write check: `old = None` on CREATE (`url_name` is
     /// then ignored), the stored object on UPDATE / PATCH.
     pub(crate) async fn check_rbac_write<K: ApiKind>(

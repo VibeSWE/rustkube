@@ -282,6 +282,12 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) catalog: crate::catalog::ApiCatalog,
     /// Out-of-tree admission plugins (after the built-in chain).
     pub(crate) admission_plugins: Vec<Arc<dyn crate::admission::AdmissionPlugin>>,
+    /// Optional ServiceAccount JWT issuer/verifier (`serviceaccounts/token`
+    /// and `authentication.k8s.io/v1` `TokenReview`).
+    pub(crate) token_issuer: Option<Arc<rk_authn::ServiceAccountTokenAuthenticator>>,
+    /// Optional live RBAC snapshot store refreshed synchronously after every
+    /// committed `rbac.authorization.k8s.io` write.
+    pub(crate) rbac_store: Option<Arc<rk_authz::SnapshotStore>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -389,6 +395,8 @@ impl<S: KvStore> ApiPipeline<S> {
             svc_alloc: tokio::sync::Mutex::new(()),
             catalog: crate::catalog::ApiCatalog::builtin(),
             admission_plugins: Vec::new(),
+            token_issuer: None,
+            rbac_store: None,
         }
     }
 
@@ -436,6 +444,39 @@ impl<S: KvStore> ApiPipeline<S> {
     #[must_use]
     pub fn with_authorizer(mut self, authz: impl Authorizer + 'static) -> Self {
         self.authz = Box::new(authz);
+        self
+    }
+
+    /// Advertises `authentication.k8s.io/v1` and `authorization.k8s.io/v1` in
+    /// discovery and OpenAPI.
+    #[must_use]
+    pub fn with_auth_apis(self) -> Self {
+        self.catalog.set_auth_apis(true);
+        self
+    }
+
+    /// Configures the ServiceAccount JWT issuer/verifier, enabling
+    /// `serviceaccounts/token` (`TokenRequest`), `TokenReview`, and
+    /// `authentication.k8s.io/v1` + `authorization.k8s.io/v1` in discovery and
+    /// OpenAPI.
+    #[must_use]
+    pub fn with_token_issuer(
+        mut self,
+        issuer: Arc<rk_authn::ServiceAccountTokenAuthenticator>,
+    ) -> Self {
+        self.token_issuer = Some(issuer);
+        self.catalog.set_auth_apis(true);
+        self.catalog.set_service_account_token(true);
+        self
+    }
+
+    /// Attaches an RBAC [`rk_authz::SnapshotStore`] that is recompiled and
+    /// published atomically on every committed `rbac.authorization.k8s.io`
+    /// write, ensuring zero watch-lag between RBAC writes and subsequent
+    /// authorization / access-review / rules-review checks.
+    #[must_use]
+    pub fn with_rbac_snapshot_store(mut self, store: Arc<rk_authz::SnapshotStore>) -> Self {
+        self.rbac_store = Some(store);
         self
     }
 
@@ -674,7 +715,12 @@ impl<S: KvStore> ApiPipeline<S> {
             return_flags: NO_RETURN,
         };
         match self.store.txn(req).await {
-            Ok(TxnOutcome::Committed { rev, .. }) => Ok(Some(rev)),
+            Ok(TxnOutcome::Committed { rev, .. }) => {
+                if K::DEF.group == "rbac.authorization.k8s.io" {
+                    self.refresh_rbac_snapshot().await?;
+                }
+                Ok(Some(rev))
+            }
             Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
             Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
         }

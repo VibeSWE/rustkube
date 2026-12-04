@@ -47,13 +47,21 @@ macro_rules! schema_group {
 }
 
 /// Every generated group linked into `rk-apiserver`.
-pub(crate) static GROUPS: [SchemaGroup; 11] = [
+pub(crate) static GROUPS: [SchemaGroup; 13] = [
     schema_group!(
         "io.k8s.apimachinery.pkg.apis.meta.v1",
         rk_api_meta::generated::meta_v1
     ),
     schema_group!("io.k8s.api.core.v1", rk_api_core::generated::core_v1),
     schema_group!("io.k8s.api.apps.v1", rk_api_apps::generated::apps_v1),
+    schema_group!(
+        "io.k8s.api.authentication.v1",
+        rk_api_authentication::generated::authentication_v1
+    ),
+    schema_group!(
+        "io.k8s.api.authorization.v1",
+        rk_api_authorization::generated::authorization_v1
+    ),
     schema_group!(
         "io.k8s.api.autoscaling.v1",
         rk_api_autoscaling::generated::autoscaling_v1

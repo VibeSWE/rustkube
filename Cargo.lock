@@ -1637,6 +1637,8 @@ dependencies = [
  "rk-admission",
  "rk-apf",
  "rk-api-apps",
+ "rk-api-authentication",
+ "rk-api-authorization",
  "rk-api-autoscaling",
  "rk-api-coordination",
  "rk-api-core",
