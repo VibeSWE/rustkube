@@ -1049,7 +1049,7 @@
   title: Group-commit NOCOW WAL
   phase: 1
   track: '01'
-  status: in-progress
+  status: done
   depends_on:
   - rk-store-api
   - rk-dst
@@ -1067,12 +1067,13 @@
   - neon
   - astra
   owner: opus-5.5 (wave-3)
+  notes: "Landed in 3a8ed18 (hot opt-level=3 Tier-1 kernel, 0 unsafe, 8 B WalError, head-first offset-4096 4-phase reset scrub proven on dropped+torn cuts, single-level create_dir_durable w/ mandatory parent fsync, 122/122 rk-wal+rk-dst nextest incl. alloc/linux_store/proptest/dst_wal_crash, MSRV 1.85.0, 0 perf-lint findings); rk-wal-spike retired from default-members & Tier-1 CI."
 - id: rk-raft-store-single
   kind: crate
   title: Durable single-voter store (WAL + checkpoints + recovery)
   phase: 1
   track: '01'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-wal
   - rk-mvcc-cacher
@@ -1089,6 +1090,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-3)
 - id: rk-etcd-shim
   kind: crate
   title: Thin etcd v3 gRPC shim over KvStore (test oracle and migration tool)

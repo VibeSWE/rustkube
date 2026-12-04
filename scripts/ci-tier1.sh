@@ -88,9 +88,11 @@ if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
 fi
 
-workspace_excludes=(--exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike)
+workspace_excludes=(--exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike)
 run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
-# Ensure workspace binaries (e.g. rustkube-anchor) are fresh for cross-crate integration tests.
+# Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
+# before running integration tests so warm snapshots never leak pre-rename binaries.
+rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
 run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
 if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
     run_step "workspace tests (nextest)" cargo nextest run --locked --workspace "${workspace_excludes[@]}"

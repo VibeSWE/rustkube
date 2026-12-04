@@ -1,29 +1,30 @@
 #!/usr/bin/env bash
-# Fast scoped inner-loop verification for a single RustKube workspace crate.
+# Fast scoped inner-loop verification for one or more RustKube workspace crates.
 #
 # Usage:
-#   ./scripts/verify-crate.sh <pkg> [--msrv]
+#   ./scripts/verify-crate.sh <pkg1> [<pkg2> ...] [--msrv]
 set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
-Usage: scripts/verify-crate.sh <pkg> [--msrv]
+Usage: scripts/verify-crate.sh <pkg1> [<pkg2> ...] [--msrv]
 
-Runs fast scoped inner-loop checks for a single workspace package:
+Runs fast scoped inner-loop checks for one or more workspace packages (paying
+rustfmt and xtask ci-fast only once):
   1. cargo fmt --all -- --check
   2. cargo --locked xtask ci-fast
-  3. cargo clippy --locked -p <pkg> --no-deps --all-targets -- -D warnings
-  4. cargo nextest run --locked -p <pkg> + cargo test --doc --locked -p <pkg>
-     (falls back to `cargo test --locked -p <pkg>` if cargo-nextest is absent)
-  5. [--msrv] rustup run 1.85.0 cargo check --locked -p <pkg> --all-targets
+  3. cargo clippy --locked -p <pkg1> [-p <pkg2> ...] --no-deps --all-targets -- -D warnings
+  4. cargo nextest run --locked -p <pkg1> ... + cargo test --doc --locked -p <pkg1> ...
+     (falls back to `cargo test --locked -p <pkg1> ...` if cargo-nextest is absent)
+  5. [--msrv] rustup run 1.85.0 cargo check --locked -p <pkg1> ... --all-targets
 
 Options:
-  --msrv      Also verify MSRV 1.85.0 compilation for <pkg> (--all-targets)
+  --msrv      Also verify MSRV 1.85.0 compilation for the packages (--all-targets)
   -h, --help  Show this help
 EOF
 }
 
-pkg=""
+pkgs=()
 check_msrv=0
 
 while [[ $# -gt 0 ]]; do
@@ -42,23 +43,23 @@ while [[ $# -gt 0 ]]; do
             exit 1
             ;;
         *)
-            if [[ -z "$pkg" ]]; then
-                pkg="$1"
-                shift
-            else
-                echo "ERROR: unexpected argument '$1'" >&2
-                usage
-                exit 1
-            fi
+            pkgs+=("$1")
+            shift
             ;;
     esac
 done
 
-if [[ -z "$pkg" ]]; then
+if [[ ${#pkgs[@]} -eq 0 ]]; then
     echo "ERROR: missing required <pkg> argument" >&2
     usage
     exit 1
 fi
+
+pkg_label=$(IFS=,; echo "${pkgs[*]}")
+pkg_flags=()
+for p in "${pkgs[@]}"; do
+    pkg_flags+=(-p "$p")
+done
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(git -C "$script_dir/.." rev-parse --show-toplevel 2>/dev/null || (cd "$script_dir/.." && pwd))
@@ -119,11 +120,11 @@ run_step() {
     shift
     local step_start step_end elapsed
     step_start=$(date +%s)
-    echo "==> [verify-crate:${pkg}] $label"
+    echo "==> [verify-crate:${pkg_label}] $label"
     "$@"
     step_end=$(date +%s)
     elapsed=$((step_end - step_start))
-    echo "    [verify-crate:${pkg}] $label passed (${elapsed}s)"
+    echo "    [verify-crate:${pkg_label}] $label passed (${elapsed}s)"
 }
 
 run_step "rustfmt check" cargo fmt --all -- --check
@@ -134,26 +135,26 @@ if [[ -n "${CI_BASE_REF:-}" ]]; then
 fi
 run_step "xtask ci-fast" cargo "${ci_fast_args[@]}"
 
-run_step "clippy (-p ${pkg} --no-deps --all-targets -D warnings)" \
-    cargo clippy --locked -p "$pkg" --no-deps --all-targets -- -D warnings
+run_step "clippy (${pkg_flags[*]} --no-deps --all-targets -D warnings)" \
+    cargo clippy --locked "${pkg_flags[@]}" --no-deps --all-targets -- -D warnings
 
 if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
-    run_step "nextest (-p ${pkg})" cargo nextest run --locked -p "$pkg"
-    run_step "doctests (-p ${pkg})" cargo test --doc --locked -p "$pkg"
+    run_step "nextest (${pkg_flags[*]})" cargo nextest run --locked "${pkg_flags[@]}"
+    run_step "doctests (${pkg_flags[*]})" cargo test --doc --locked "${pkg_flags[@]}"
 else
-    run_step "cargo test (-p ${pkg})" cargo test --locked -p "$pkg"
+    run_step "cargo test (${pkg_flags[*]})" cargo test --locked "${pkg_flags[@]}"
 fi
 
 if [[ "$check_msrv" == "1" ]]; then
     if command -v rustup >/dev/null 2>&1; then
-        run_step "MSRV 1.85.0 check (-p ${pkg} --all-targets)" \
-            rustup run 1.85.0 cargo check --locked -p "$pkg" --all-targets
+        run_step "MSRV 1.85.0 check (${pkg_flags[*]} --all-targets)" \
+            rustup run 1.85.0 cargo check --locked "${pkg_flags[@]}" --all-targets
     else
-        run_step "MSRV 1.85.0 check (-p ${pkg} --all-targets)" \
-            cargo +1.85.0 check --locked -p "$pkg" --all-targets
+        run_step "MSRV 1.85.0 check (${pkg_flags[*]} --all-targets)" \
+            cargo +1.85.0 check --locked "${pkg_flags[@]}" --all-targets
     fi
 fi
 
 total_end=$(date +%s)
 total_elapsed=$((total_end - total_start))
-echo "==> [verify-crate:${pkg}] ALL CHECKS PASSED in ${total_elapsed}s"
+echo "==> [verify-crate:${pkg_label}] ALL CHECKS PASSED in ${total_elapsed}s"
