@@ -3046,3 +3046,220 @@ async fn r3_p2_exempt_lendable_packed_clamp_per_permit_borrowed_and_tail_recap()
     assert_eq!(t_ctrl.metrics().current_seats_in_use, 0);
     assert_eq!(t_ctrl.metrics().current_queued, 0);
 }
+
+/// R4 P1-4: Two fully-lendable 1-seat levels, each with 1 active holder + 1
+/// queued 2-seat waiter, retired simultaneously -> releasing both holders must
+/// break the idle-pool deadlock via Pass D so BOTH quiescing 2-seat waiters
+/// drain cleanly and both quiescing levels are cleaned up.
+#[tokio::test]
+async fn r4_p1_4_two_quiescing_levels_with_wide_waiters_break_deadlock_and_drain() {
+    let initial_pls = vec![
+        custom_limited_queue_pl("q-a", 1, 100, None, 4, 1, 4),
+        custom_limited_queue_pl("q-b", 1, 100, None, 4, 1, 4),
+        zero_share_catch_all_pl(),
+    ];
+    let initial_fss = vec![
+        custom_user_fs("fs-qa", "q-a", 10, "user-qa", Some(DISTINGUISHER_BY_USER)),
+        custom_user_fs("fs-qb", "q-b", 20, "user-qb", Some(DISTINGUISHER_BY_USER)),
+    ];
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 2,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &initial_fss,
+        &initial_pls,
+    ));
+
+    let req_a = RequestInfo::resource("user-qa", "list", "", "pods").with_namespace("default");
+    let req_b = RequestInfo::resource("user-qb", "list", "", "pods").with_namespace("default");
+
+    let holder_a = ctrl
+        .acquire(&req_a, WorkEstimate::single())
+        .await
+        .expect("holder_a");
+    let holder_b = ctrl
+        .acquire(&req_b, WorkEstimate::single())
+        .await
+        .expect("holder_b");
+
+    let ca = Arc::clone(&ctrl);
+    let ra = req_a.clone();
+    let waiter_a = tokio::spawn(async move {
+        let p = ca
+            .acquire(&ra, WorkEstimate::new(2, 0, Duration::ZERO))
+            .await
+            .expect("quiescing q-a 2-seat waiter must drain without deadlocking");
+        assert_eq!(p.seats_held(), 2);
+        assert_eq!(p.classification().priority_level_name.as_ref(), "q-a");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(p);
+    });
+
+    let cb = Arc::clone(&ctrl);
+    let rb = req_b.clone();
+    let waiter_b = tokio::spawn(async move {
+        let p = cb
+            .acquire(&rb, WorkEstimate::new(2, 0, Duration::ZERO))
+            .await
+            .expect("quiescing q-b 2-seat waiter must drain without deadlocking");
+        assert_eq!(p.seats_held(), 2);
+        assert_eq!(p.classification().priority_level_name.as_ref(), "q-b");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(p);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ctrl
+        .level_stats("q-a")
+        .is_some_and(|s| s.queued_requests == 0)
+        || ctrl
+            .level_stats("q-b")
+            .is_some_and(|s| s.queued_requests == 0)
+    {
+        assert!(Instant::now() < deadline, "wide waiters failed to enqueue");
+        tokio::task::yield_now().await;
+    }
+
+    // Reload retiring BOTH `q-a` and `q-b` simultaneously (even with a
+    // non-lendable 2-seat `catch-all` replacement).
+    let reloaded_pls = vec![custom_limited_reject_pl_with_borrow(
+        PL_CATCH_ALL,
+        2,
+        0,
+        Some(0),
+    )];
+    ctrl.reload(&[], &reloaded_pls);
+    assert_eq!(ctrl.quiescing_level_count(), 2);
+
+    // Release both active holders -> both quiescing 2-seat waiters must drain!
+    drop(holder_a);
+    drop(holder_b);
+
+    tokio::time::timeout(Duration::from_millis(800), async {
+        waiter_a.await.expect("waiter_a join");
+        waiter_b.await.expect("waiter_b join");
+    })
+    .await
+    .expect("both quiescing wide waiters must drain cleanly without deadlocking");
+
+    assert_eq!(ctrl.quiescing_level_count(), 0);
+    let m = ctrl.metrics();
+    assert_eq!(m.current_seats_in_use, 0);
+    assert_eq!(m.current_queued, 0);
+    assert_eq!(m.current_borrowed_seats, 0);
+
+    // Verify replacement `catch-all` received its full 2 seats after drain.
+    let ca1 = ctrl
+        .acquire(&req_a, WorkEstimate::single())
+        .await
+        .expect("catch-all seat 1");
+    let ca2 = ctrl
+        .acquire(&req_b, WorkEstimate::single())
+        .await
+        .expect("catch-all seat 2");
+    drop(ca1);
+    drop(ca2);
+    assert_eq!(ctrl.metrics().current_seats_in_use, 0);
+}
+
+/// R4 P1-5: When the lowest-VFT shard head is too wide for currently available
+/// seats, dispatch MUST scan remaining shards and dispatch the lowest-VFT head
+/// that DOES fit so an idle seat never sits unused.
+#[tokio::test]
+async fn r4_p1_5_dispatch_checks_other_shards_when_lowest_vft_head_too_wide() {
+    let pls = vec![
+        custom_limited_queue_pl("donor", 1, 100, Some(0), 4, 1, 4),
+        custom_limited_queue_pl("target", 1, 0, None, 16, 1, 8),
+        zero_share_catch_all_pl(),
+    ];
+    let fss = vec![
+        custom_user_fs("donor-fs", "donor", 10, "donor-user", None),
+        custom_user_fs("target-fs", "target", 20, "*", Some(DISTINGUISHER_BY_USER)),
+    ];
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 2,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(5),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &fss,
+        &pls,
+    ));
+
+    // Occupy `donor`'s seat so `target` has 1 idle seat and cannot borrow a 2nd.
+    let req_donor =
+        RequestInfo::resource("donor-user", "get", "", "pods").with_namespace("default");
+    let donor_permit = ctrl
+        .acquire(&req_donor, WorkEstimate::single())
+        .await
+        .expect("donor seat");
+
+    // Pick two users landing in distinct shards of `Dealer(16, 1)`.
+    let dealer = Dealer::new_clamped(16, 1);
+    let target_fs_uid = flow_schema_uid("target-fs");
+    let wide_user = "older-wide-user";
+    let wide_shard = dealer.deal(flow_hash(&target_fs_uid, wide_user)).as_slice()[0];
+    let narrow_user = (0..100)
+        .map(|i| format!("newer-narrow-user-{i}"))
+        .find(|u| dealer.deal(flow_hash(&target_fs_uid, u)).as_slice()[0] != wide_shard)
+        .expect("distinct shard user");
+
+    // Enqueue an OLDER 2-seat waiter in shard A (arrival_r = 0.0, VFT = 0.02).
+    let c_wide = Arc::clone(&ctrl);
+    let req_wide = RequestInfo::resource(wide_user, "list", "", "pods").with_namespace("default");
+    let wide_task = tokio::spawn(async move {
+        c_wide
+            .acquire(&req_wide, WorkEstimate::new(2, 0, Duration::ZERO))
+            .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ctrl
+        .level_stats("target")
+        .is_some_and(|s| s.queued_requests == 0)
+    {
+        assert!(Instant::now() < deadline, "wide waiter failed to enqueue");
+        tokio::task::yield_now().await;
+    }
+
+    // Advance virtual clock well past 0.02 so the NEWER 1-seat waiter in shard B
+    // has a STRICTLY HIGHER VFT (`virtual_time + 0.01 > 0.02`) than shard A!
+    tokio::time::sleep(Duration::from_millis(35)).await;
+
+    let req_narrow =
+        RequestInfo::resource(narrow_user, "get", "", "pods").with_namespace("default");
+    let narrow_permit = tokio::time::timeout(
+        Duration::from_millis(200),
+        ctrl.acquire(&req_narrow, WorkEstimate::single()),
+    )
+    .await
+    .expect("newer 1-seat waiter in shard B must dispatch IMMEDIATELY despite older 2-seat lowest-VFT head in shard A")
+    .expect("narrow permit");
+    assert_eq!(ctrl.level_stats("target").expect("target").seats_in_use, 1);
+    assert_eq!(
+        ctrl.level_stats("target").expect("target").queued_requests,
+        1
+    );
+
+    // Releasing narrow + donor unblocks the older 2-seat waiter cleanly.
+    drop(narrow_permit);
+    drop(donor_permit);
+    let wide_permit = tokio::time::timeout(Duration::from_millis(500), wide_task)
+        .await
+        .expect("wide waiter must dispatch once donor frees its seat")
+        .expect("wide join")
+        .expect("wide permit");
+    assert_eq!(wide_permit.seats_held(), 2);
+    drop(wide_permit);
+
+    let m = ctrl.metrics();
+    assert_eq!(m.current_seats_in_use, 0);
+    assert_eq!(m.current_queued, 0);
+    assert_eq!(m.current_borrowed_seats, 0);
+}

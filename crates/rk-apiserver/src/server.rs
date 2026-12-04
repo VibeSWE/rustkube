@@ -47,7 +47,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
-use rk_apf::{ApfConfig, ApfController, ApfError, RequestInfo as ApfRequestInfo, WorkEstimate};
+use rk_apf::{ApfConfig, ApfController, ApfError, Permit, WorkEstimate};
 use rk_store_api::KvStore;
 use rk_wire::{EventType, Method, WireFormat};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -74,6 +74,9 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// TLS handshake bound (upstream `http.Server` `TLSHandshakeTimeout`-style
 /// 10 s guard against slowloris handshakes).
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default request body read bound (`408 Request Timeout`), preventing a
+/// stalled upload from pinning an APF concurrency seat indefinitely.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-watch frame buffer.
 const WATCH_BUFFER: usize = 64;
 
@@ -170,6 +173,7 @@ struct Shared<S: KvStore> {
     authn: Arc<dyn Authenticator>,
     apf: Arc<ApfController>,
     bookmark_interval: Duration,
+    body_read_timeout: Duration,
     /// `Some(drain deadline)` once shutdown started.
     stop: watch::Receiver<Option<Instant>>,
 }
@@ -181,6 +185,7 @@ pub struct ApiServer<S: KvStore> {
     apf: Arc<ApfController>,
     tls: Option<Arc<rustls::ServerConfig>>,
     bookmark_interval: Duration,
+    body_read_timeout: Duration,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
@@ -188,6 +193,7 @@ impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
         f.debug_struct("ApiServer")
             .field("tls", &self.tls.is_some())
             .field("bookmark_interval", &self.bookmark_interval)
+            .field("body_read_timeout", &self.body_read_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -238,6 +244,7 @@ where
             apf: Arc::new(ApfController::with_bootstrap(ApfConfig::default())),
             tls: None,
             bookmark_interval: BOOKMARK_INTERVAL,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         }
     }
 
@@ -268,6 +275,13 @@ where
         self
     }
 
+    /// Request body read timeout (`408 Request Timeout`).
+    #[must_use]
+    pub const fn with_body_read_timeout(mut self, d: Duration) -> Self {
+        self.body_read_timeout = d;
+        self
+    }
+
     /// Binds `addr` and serves.
     pub async fn bind(self, addr: SocketAddr) -> std::io::Result<ServerHandle> {
         let l = TcpListener::bind(addr).await?;
@@ -284,6 +298,7 @@ where
             authn: self.authn,
             apf: self.apf,
             bookmark_interval: self.bookmark_interval,
+            body_read_timeout: self.body_read_timeout,
             stop: stop_rx,
         });
         let acceptor = self.tls.map(tokio_rustls::TlsAcceptor::from);
@@ -485,7 +500,7 @@ fn build(r: RestResponse, head: bool) -> Response<ResBody> {
     resp
 }
 
-async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
+async fn read_body(req: Request<Incoming>, timeout: Duration) -> Result<Bytes, ApiError> {
     let declared = req
         .headers()
         .get(CONTENT_LENGTH)
@@ -494,20 +509,23 @@ async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(too_large());
     }
-    match Limited::new(req.into_body(), MAX_BODY_BYTES)
-        .collect()
-        .await
+    match tokio::time::timeout(
+        timeout,
+        Limited::new(req.into_body(), MAX_BODY_BYTES).collect(),
+    )
+    .await
     {
-        Ok(c) => Ok(c.to_bytes()),
-        Err(e)
+        Ok(Ok(c)) => Ok(c.to_bytes()),
+        Ok(Err(e))
             if e.downcast_ref::<http_body_util::LengthLimitError>()
                 .is_some() =>
         {
             Err(too_large())
         }
-        Err(e) => Err(ApiError::bad_request(format!(
+        Ok(Err(e)) => Err(ApiError::bad_request(format!(
             "error reading request body: {e}"
         ))),
+        Err(_elapsed) => Err(body_timeout()),
     }
 }
 
@@ -518,6 +536,16 @@ fn too_large() -> ApiError {
         413,
         "RequestEntityTooLarge",
         "the server has received a request that is too large",
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn body_timeout() -> ApiError {
+    ApiError::from_status(rk_api_meta::Status::failure(
+        408,
+        "Timeout",
+        "request body read timed out",
     ))
 }
 
@@ -606,12 +634,13 @@ where
         },
         Err(e) => return build(error_response(&accept, &e), head),
     };
-    let apf_req = ApfRequestInfo::from_http_parts(req.method().as_str(), req.uri(), &identity);
+    let apf_req =
+        crate::rest::apf_request_info(req.method().as_str(), method, &target, req.uri(), &identity);
     let permit = match shared.apf.acquire(&apf_req, WorkEstimate::single()).await {
         Ok(p) => p,
         Err(err) => return apf_rejected_response(&err, head),
     };
-    let body = match read_body(req).await {
+    let body = match read_body(req, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {
             let mut resp = build(error_response(&accept, &e), head);
@@ -653,20 +682,32 @@ where
             permit.write_http_headers(resp.headers_mut());
             resp
         }
-        RestReply::Watch(w) => {
-            permit.finish_watch_init();
-            let mut resp = stream_watch(w, &shared);
-            permit.write_http_headers(resp.headers_mut());
-            resp
-        }
+        RestReply::Watch(w) => stream_watch(w, &shared, permit),
     }
 }
 
-fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {
+fn stream_watch<S: KvStore>(
+    w: WatchResponse,
+    shared: &Shared<S>,
+    permit: Permit,
+) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
-    let ct = w.content_type;
-    tokio::spawn(pump(w, tx, shared.bookmark_interval, shared.stop.clone()));
-    watch_headers(ct, ResBody::Stream(rx))
+    let mut resp = watch_headers(w.content_type, ResBody::Stream(rx));
+    permit.write_http_headers(resp.headers_mut());
+    let init_permit = if w.stream.initial_events_done() {
+        permit.finish_watch_init();
+        None
+    } else {
+        Some(permit)
+    };
+    tokio::spawn(pump(
+        w,
+        tx,
+        shared.bookmark_interval,
+        shared.stop.clone(),
+        init_permit,
+    ));
+    resp
 }
 
 /// A `200` watch response carrying `body` (the event stream, or nothing
@@ -702,18 +743,35 @@ enum Step {
 /// ends, `timeoutSeconds` elapses, the client disconnects or the server
 /// shuts down. Every `send` (bounded channel backpressure) races the same
 /// deadline and shutdown signal.
+///
+/// For watches carrying an initial snapshot (`sendInitialEvents=true` or
+/// unset-RV initial-snapshot watches), `init_permit` stays held until the
+/// initial-events-end bookmark is emitted (or the hidden initial snapshot
+/// finishes) and is released automatically if the stream terminates early.
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
+    mut init_permit: Option<Permit>,
 ) {
     let deadline = tokio::time::sleep(w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval_at(Instant::now() + every, every);
     loop {
         let step = tokio::select! {
-            ev = core::future::poll_fn(|cx| w.stream.poll_out(cx)) => Step::Event(ev),
+            ev = core::future::poll_fn(|cx| {
+                let p = w.stream.poll_out(cx);
+                if matches!(p, Poll::Pending)
+                    && init_permit.is_some()
+                    && w.stream.initial_events_done()
+                {
+                    if let Some(permit) = init_permit.take() {
+                        permit.finish_watch_init();
+                    }
+                }
+                p
+            }) => Step::Event(ev),
             _ = tick.tick() => Step::Tick,
             () = &mut deadline => Step::Stop,
             () = tx.closed() => Step::Stop,
@@ -728,6 +786,7 @@ async fn pump(
             Step::Event(None) | Step::Stop => break,
         };
         let terminal = ev.event == EventType::Error;
+        let initial_end = ev.initial_events_end;
         let mut buf = Vec::with_capacity(ev.body.len() + 32);
         if !frame(w.format, &ev, &mut buf) {
             break;
@@ -739,6 +798,11 @@ async fn pump(
         };
         if !sent || terminal {
             break;
+        }
+        if initial_end {
+            if let Some(permit) = init_permit.take() {
+                permit.finish_watch_init();
+            }
         }
     }
 }
