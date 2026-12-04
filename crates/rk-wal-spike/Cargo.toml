@@ -1,0 +1,20 @@
+[package]
+name = "rk-wal-spike"
+description = "Phase-0 spike (spike-nvme-wal): recycled 64 MiB FS_NOCOW_FL WAL segments, epoch-tagged 4 KiB-aligned CRC32C frames, timer-free group commit and a startup FUA/O_DSYNC/fdatasync sync-mode probe, measured on btrfs CoW/NOCOW and LUKS2+btrfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# rustix only: safe FS_IOC_{GET,SET}FLAGS, pwritev2(RWF_DSYNC), fstatfs, fdatasync so the
+# crate keeps the workspace-wide `forbid(unsafe_code)`. CRC32C is an in-crate table.
+[dependencies]
+rustix.workspace = true
+
+# Already a workspace dev-dependency (rk-stream, rk-etcd-shim): no new crate in Cargo.lock.
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

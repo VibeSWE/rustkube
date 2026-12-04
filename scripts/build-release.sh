@@ -77,7 +77,8 @@ elif [[ -n "$pgo_use" ]]; then
 fi
 
 # Phase-0 spike crates (`rk-*-spike`) are evidence-only and never shipped: keep their
-# binaries (e.g. rk-runtime-spike's rustkube-anchor/rt/launch) out of release artifacts.
+# binaries (e.g. rk-runtime-spike's rustkube-anchor/rt/launch, rk-wal-spike's
+# rk-wal-spike-bench) out of release artifacts.
 exec cargo build --locked --workspace \
-    --exclude rk-apigen-spike --exclude rk-runtime-spike \
+    --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike \
     --target "$target" --profile "$profile" "$@"
