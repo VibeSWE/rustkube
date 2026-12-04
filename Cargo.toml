@@ -54,6 +54,7 @@ members = [
     "crates/rk-api-networking",
     "crates/rk-api-policy",
     "crates/rk-api-rbac",
+    "crates/rk-admission",
     "crates/rk-mvcc-cacher",
     "crates/rk-wal",
     "crates/rk-raft-store",
@@ -98,6 +99,7 @@ default-members = [
     "crates/rk-api-networking",
     "crates/rk-api-policy",
     "crates/rk-api-rbac",
+    "crates/rk-admission",
     "crates/rk-mvcc-cacher",
     "crates/rk-wal",
     "crates/rk-raft-store",
@@ -130,6 +132,11 @@ rk-client-api = { path = "crates/rk-client-api" }
 rk-dyndoc = { path = "crates/rk-dyndoc" }
 rk-schema = { path = "crates/rk-schema" }
 rk-api-core = { path = "crates/rk-api-core" }
+rk-api-apps = { path = "crates/rk-api-apps" }
+rk-api-authentication = { path = "crates/rk-api-authentication" }
+rk-api-coordination = { path = "crates/rk-api-coordination" }
+rk-api-policy = { path = "crates/rk-api-policy" }
+rk-admission = { path = "crates/rk-admission" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-wal = { path = "crates/rk-wal" }
 rk-raft-store = { path = "crates/rk-raft-store" }

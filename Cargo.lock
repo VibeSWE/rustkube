@@ -1352,6 +1352,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-admission"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-apps",
+ "rk-api-authentication",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-api-policy",
+ "rk-client-api",
+]
+
+[[package]]
 name = "rk-api-apps"
 version = "0.0.1"
 dependencies = [

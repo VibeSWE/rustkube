@@ -1,0 +1,25 @@
+[package]
+name = "rk-admission"
+description = "Tier 1: compiled-in Kubernetes mutating and validating admission chain (zero async, zero I/O, zero storage deps)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1 leaf engine (`TIER1_EXACT` in `xtask dep-lint`):
+# zero async runtime, zero HTTP/TLS crates, zero `rk-store-*` dependencies.
+[dependencies]
+rk-api-meta = { workspace = true }
+rk-api-core = { workspace = true }
+rk-api-apps = { workspace = true }
+rk-api-authentication = { workspace = true }
+rk-api-coordination = { workspace = true }
+rk-api-policy = { workspace = true }
+rk-client-api = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
