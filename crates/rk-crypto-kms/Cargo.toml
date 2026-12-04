@@ -21,7 +21,7 @@ rk-store-api.workspace = true
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 
 # Tests only: an independent HTTP/2 implementation (h2 + tokio) stands in for an
 # unmodified upstream gRPC KMS v2 plugin.
