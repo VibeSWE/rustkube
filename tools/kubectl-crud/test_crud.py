@@ -58,7 +58,23 @@ SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
 
 sys.path.insert(0, str(SKEW_DIR))
 from skewharness import install as skew_install  # noqa: E402
+from skewharness.cli import (  # noqa: E402
+    Interrupted,
+    RunOwner,
+    SignalGuard,
+    _server_facts,
+    base_env,
+    execute_plan,
+    overall_status,
+    render_table,
+)
+from skewharness.groups import GROUPS  # noqa: E402
 from skewharness.kube import KubeClient  # noqa: E402
+from skewharness.util import (  # noqa: E402
+    kill_children,
+    kill_process_group,
+    run_in_group,
+)
 
 DEFAULT_STARTUP_TIMEOUT_S = 30.0
 HOLD_FINALIZER = "crud.rustkube.dev/hold"
@@ -78,14 +94,17 @@ class HarnessServer:
         self,
         binary: Path,
         workdir: Path,
+        guard: SignalGuard,
         startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_S,
     ) -> None:
         self.binary = binary
         self.workdir = workdir
+        self.guard = guard
         self.startup_timeout = startup_timeout
         self.kubeconfig = workdir / "admin.kubeconfig"
         self.readonly_kubeconfig = workdir / "reader.kubeconfig"
         self.proc: subprocess.Popen[bytes] | None = None
+        self.pgid: int | None = None
         self.url = ""
         self.admin_url = ""
 
@@ -139,51 +158,69 @@ class HarnessServer:
         return b"".join(chunks).decode("utf-8", errors="replace")
 
     def _cleanup(self, *, graceful: bool) -> None:
-        proc = self.proc
-        if proc is None:
-            return
-        try:
-            if graceful and self.admin_url and proc.poll() is None:
-                try:
-                    self.admin_request("POST", "/shutdown")
-                    proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001 - fall back to hard kill
-                    pass
+        with self.guard.deferred():
+            proc = self.proc
+            pgid = self.pgid
+            if proc is None:
+                return
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            if proc.poll() is None:
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-        finally:
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
+                if graceful and self.guard.received is None and self.admin_url and proc.poll() is None:
                     try:
-                        pipe.close()
-                    except OSError:
+                        self.admin_request("POST", "/shutdown")
+                        proc.wait(timeout=10)
+                    except Exception:  # noqa: BLE001 - fall back to hard kill
                         pass
-            self.proc = None
+                elif proc.poll() is None and pgid is not None:
+                    try:
+                        os.killpg(pgid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if pgid is not None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                else:
+                    kill_process_group(proc, signal.SIGKILL)
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                self.proc = None
+                self.pgid = None
 
     def __enter__(self) -> HarnessServer:
-        self.proc = subprocess.Popen(
-            [
-                str(self.binary),
-                "--kubeconfig",
-                str(self.kubeconfig),
-                "--readonly-kubeconfig",
-                str(self.readonly_kubeconfig),
-                "--enable-rbac",
-                "--enable-admission",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-            start_new_session=True,
-        )
         try:
+            with self.guard.deferred():
+                proc = subprocess.Popen(
+                    [
+                        str(self.binary),
+                        "--kubeconfig",
+                        str(self.kubeconfig),
+                        "--readonly-kubeconfig",
+                        str(self.readonly_kubeconfig),
+                        "--enable-rbac",
+                        "--enable-admission",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    start_new_session=True,
+                )
+                self.proc = proc
+                self.pgid = proc.pid
             line = self._read_ready_line(self.proc)
             if not line.startswith("READY "):
                 stderr = self._drain_stderr(self.proc)
@@ -203,8 +240,8 @@ class HarnessServer:
             self._cleanup(graceful=False)
             raise
 
-    def __exit__(self, *exc) -> None:
-        self._cleanup(graceful=True)
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self._cleanup(graceful=exc_type is None and self.guard.received is None)
 
     def admin_request(self, method: str, path: str) -> dict | list:
         u = urlsplit(self.admin_url)
@@ -381,13 +418,45 @@ class Runner:
             input_text = stdin
         else:
             input_text = json.dumps(stdin)
-        return subprocess.run(
-            cmd,
-            input=input_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=self._env(home, kc),
+        rc, out, err = run_in_group(cmd, input_text, timeout, self._env(home, kc), self.workdir)
+        if rc is None:
+            return subprocess.CompletedProcess(cmd, 124, out, err + f"\n<timed out after {timeout}s>")
+        return subprocess.CompletedProcess(cmd, rc, out, err)
+
+    def expect_not_found(
+        self,
+        resource: str,
+        name: str,
+        *,
+        namespace: str | None = None,
+        context: str = "",
+    ) -> None:
+        """Verify that `kubectl get <resource> <name>` fails specifically with
+        HTTP 404 NotFound (both in stderr and in the server request observer),
+        so a 403/500/transport error can never pass as absence."""
+        ns = self.ns if namespace is None else namespace
+        self.server.clear_requests()
+        r = self.run_kubectl("get", resource, name, "-n", ns)
+        prefix = f"{context}: " if context else ""
+        expect(
+            r.returncode != 0,
+            f"{prefix}{resource}/{name} still exists (stdout={r.stdout!r})",
+        )
+        stderr_l = r.stderr.lower()
+        expect(
+            "not found" in stderr_l and name.lower() in stderr_l,
+            f"{prefix}expected NotFound for {resource}/{name} in stderr, got: {r.stderr!r}",
+        )
+        reqs = self.server.get_requests()
+        expect(
+            any(
+                q["method"] == "GET"
+                and f"/namespaces/{ns}/" in urlsplit(q["target"]).path
+                and urlsplit(q["target"]).path.endswith(f"/{name}")
+                and q["status"] == 404
+                for q in reqs
+            ),
+            f"{prefix}expected HTTP 404 GET for {resource}/{name} in ns {ns}, got: {reqs}",
         )
 
     def _create_namespace_with_default_sa(self, ns: str) -> None:
@@ -529,8 +598,7 @@ class Runner:
         # Verify DELETE removes an object cleanly.
         rd = self.run_kubectl("delete", "service", "svc-imp", "-n", self.ns)
         expect(rd.returncode == 0 and 'service "svc-imp" deleted' in rd.stdout, f"out={rd.stdout!r} err={rd.stderr!r}")
-        rg_gone = self.run_kubectl("get", "service", "svc-imp", "-n", self.ns)
-        expect(rg_gone.returncode != 0 and "not found" in rg_gone.stderr.lower(), rg_gone.stderr)
+        self.expect_not_found("service", "svc-imp", context="after delete")
         return "Namespace, ConfigMap, Secret, Service, Pod, Deployment, ServiceAccount CRUD OK"
 
     def test_02_output_formats(self) -> str:
@@ -704,8 +772,7 @@ class Runner:
         dry_doc = json.loads(r_dry.stdout)
         expect(dry_doc["data"] == {"x": "42"} and bool(dry_doc["metadata"].get("uid")), dry_doc)
 
-        r_after = self.run_kubectl("get", "configmap", "cm-dry", "-n", self.ns)
-        expect(r_after.returncode != 0 and "not found" in r_after.stderr.lower(), f"dry-run object persisted! {r_after.stdout}")
+        self.expect_not_found("configmap", "cm-dry", context="dry-run object must not persist")
 
         # Server dry-run delete does not delete object.
         r_ddry = self.run_kubectl("delete", "configmap", "cm-imp", "-n", self.ns, "--dry-run=server")
@@ -796,7 +863,10 @@ class Runner:
         # Unsupported field selector -> 400 BadRequest.
         r_bad_fs = self.run_kubectl("get", "configmaps", "-n", self.ns, "--field-selector=data.role=fe")
         expect(r_bad_fs.returncode != 0, "unsupported field-selector unexpectedly succeeded")
-        expect("not supported" in r_bad_fs.stderr.lower() or "badrequest" in r_bad_fs.stderr.lower(), r_bad_fs.stderr)
+        expect(
+            "badrequest" in r_bad_fs.stderr.lower() and '"data.role" is not a known field selector' in r_bad_fs.stderr,
+            r_bad_fs.stderr,
+        )
 
         # Pod field selectors: spec.nodeName and status.phase!
         pod_a = _pod("pf-node-a", labels={"set": tag}, node_name="node-a")
@@ -874,6 +944,7 @@ class Runner:
         expect(r_bad.data["status"] == 400 and r_bad.data["body"]["reason"] == "BadRequest", r_bad.data)
 
         # Compacted / expired continue token -> 410 Gone (Expired).
+        observed_cont_url = cont_reqs[0]["target"]
         r_p1 = self.client.request(
             "GET",
             f"/api/v1/namespaces/{self.ns}/configmaps?labelSelector={quote(f'page-set={tag}')}&limit=5",
@@ -882,11 +953,38 @@ class Runner:
         cont_token = r_p1.data["body"]["metadata"].get("continue", "")
         expect(bool(cont_token), f"expected continue token on page 1: {r_p1.data['body']['metadata']}")
 
-        # Advance store revision past cont_token's pinned rev, then compact to head!
+        # Advance store revision past the pinned continue revisions, then compact to head!
         r_bump = self.run_kubectl("create", "configmap", "cm-compact-bump", "-n", self.ns, "--from-literal=z=1")
         expect(r_bump.returncode == 0, r_bump.stderr)
         self.server.compact()
 
+        # Replay the observed continuation URL through this slot's real `kubectl get --raw`.
+        self.server.clear_requests()
+        r_raw_exp = self.run_kubectl("get", "--raw", observed_cont_url)
+        expect(
+            r_raw_exp.returncode != 0,
+            f"kubectl get --raw accepted expired continue token: out={r_raw_exp.stdout!r}",
+        )
+        raw_err_l = r_raw_exp.stderr.lower()
+        expect(
+            "expired" in raw_err_l and ("continue" in raw_err_l or "too old" in raw_err_l),
+            f"expected 410 Expired diagnostic in kubectl get --raw stderr, got: {r_raw_exp.stderr!r}",
+        )
+        want_u = urlsplit(observed_cont_url)
+        want_qs = parse_qs(want_u.query)
+        raw_reqs = self.server.get_requests()
+        expect(
+            any(
+                q["method"] == "GET"
+                and urlsplit(q["target"]).path == want_u.path
+                and parse_qs(urlsplit(q["target"]).query) == want_qs
+                and q["status"] == 410
+                for q in raw_reqs
+            ),
+            f"expected matching GET {observed_cont_url!r} with HTTP 410 in /requests, got: {raw_reqs}",
+        )
+
+        # Also assert raw HTTP Status.reason == "Expired" directly.
         r_exp = self.client.request(
             "GET",
             f"/api/v1/namespaces/{self.ns}/configmaps?labelSelector={quote(f'page-set={tag}')}&limit=5&continue={quote(cont_token)}",
@@ -895,7 +993,10 @@ class Runner:
             r_exp.data["status"] == 410 and r_exp.data["body"]["reason"] == "Expired",
             f"expected 410 Expired for compacted continue token, got: {r_exp.data}",
         )
-        return f"27 items across {len(list_reqs)} limit=5 requests ({len(cont_reqs)} continue), 400 invalid + 410 Expired OK"
+        return (
+            f"27 items across {len(list_reqs)} limit=5 requests ({len(cont_reqs)} continue), "
+            f"400 invalid + 410 Expired (kubectl --raw + HTTP) OK"
+        )
 
     def test_07_delete_cascade_grace_period_and_finalizers(self) -> str:
         # 1. --cascade=background: immediate deletion (no GC finalizer).
@@ -903,7 +1004,7 @@ class Runner:
         expect(r.returncode == 0, r.stderr)
         rd = self.run_kubectl("delete", "configmap", "cas-bg", "-n", self.ns, "--cascade=background")
         expect(rd.returncode == 0, rd.stderr)
-        expect(self.run_kubectl("get", "configmap", "cas-bg", "-n", self.ns).returncode != 0, "cas-bg still exists")
+        self.expect_not_found("configmap", "cas-bg", context="after --cascade=background")
 
         # 2. --cascade=foreground: adds `foregroundDeletion` finalizer + sets deletionTimestamp.
         r = self.run_kubectl("create", "configmap", "cas-fg", "-n", self.ns, "--from-literal=a=1")
@@ -918,7 +1019,7 @@ class Runner:
         # Clear finalizer -> object disappears.
         rp = self.run_kubectl("patch", "configmap", "cas-fg", "-n", self.ns, "--type=json", "-p", '[{"op":"remove","path":"/metadata/finalizers"}]')
         expect(rp.returncode == 0, rp.stderr)
-        expect(self.run_kubectl("get", "configmap", "cas-fg", "-n", self.ns).returncode != 0, "cas-fg still exists after clearing finalizer")
+        self.expect_not_found("configmap", "cas-fg", context="after clearing foregroundDeletion finalizer")
 
         # 3. --cascade=orphan: adds `orphan` finalizer + sets deletionTimestamp.
         r = self.run_kubectl("create", "configmap", "cas-orph", "-n", self.ns, "--from-literal=a=1")
@@ -932,14 +1033,14 @@ class Runner:
         expect("orphan" in orph_doc["metadata"].get("finalizers", []), f"missing orphan finalizer: {orph_doc['metadata']}")
         rp = self.run_kubectl("patch", "configmap", "cas-orph", "-n", self.ns, "--type=json", "-p", '[{"op":"remove","path":"/metadata/finalizers"}]')
         expect(rp.returncode == 0, rp.stderr)
-        expect(self.run_kubectl("get", "configmap", "cas-orph", "-n", self.ns).returncode != 0, "cas-orph still exists after clearing finalizer")
+        self.expect_not_found("configmap", "cas-orph", context="after clearing orphan finalizer")
 
         # 4. --grace-period=0 on a scheduled Pod (immediate removal with --force).
         r = self.run_kubectl("create", "-n", self.ns, "-f", "-", stdin=_pod("gp-zero", node_name="node-a"))
         expect(r.returncode == 0, r.stderr)
         rd0 = self.run_kubectl("delete", "pod", "gp-zero", "-n", self.ns, "--grace-period=0", "--force")
         expect(rd0.returncode == 0, f"delete --grace-period=0 --force failed: {rd0.stderr}")
-        expect(self.run_kubectl("get", "pod", "gp-zero", "-n", self.ns).returncode != 0, "gp-zero still exists")
+        self.expect_not_found("pod", "gp-zero", context="after --grace-period=0 --force")
 
         # 5. --grace-period=30 on a scheduled Pod with a custom finalizer: verifies deletionGracePeriodSeconds=30 + shortening!
         r = self.run_kubectl(
@@ -972,7 +1073,7 @@ class Runner:
         expect(rp.returncode == 0, rp.stderr)
         rd_fin = self.run_kubectl("delete", "pod", "gp-30", "-n", self.ns, "--grace-period=0", "--force")
         expect(rd_fin.returncode == 0, rd_fin.stderr)
-        expect(self.run_kubectl("get", "pod", "gp-30", "-n", self.ns).returncode != 0, "gp-30 still exists")
+        self.expect_not_found("pod", "gp-30", context="after removing finalizer and force-delete")
         return "cascade background/foreground/orphan + grace-period 0/30/5 + finalizers OK"
 
     def test_08_strict_field_validation(self) -> str:
@@ -1024,8 +1125,26 @@ class Runner:
         # 4. Wrong field type rejected (`spec.replicas: "not-an-int"`).
         bad_type = _deployment("val-type")
         bad_type["spec"]["replicas"] = "not-an-int"
+        self.server.clear_requests()
         r4 = self.run_kubectl("create", "-n", self.ns, "-f", "-", "--validate=strict", stdin=bad_type)
         expect(r4.returncode != 0, "--validate=strict accepted wrong type for spec.replicas")
+        r4_err_l = r4.stderr.lower()
+        expect(
+            "badrequest" in r4_err_l
+            and "spec.replicas" in r4_err_l
+            and ("cannot unmarshal" in r4_err_l or "int32" in r4_err_l),
+            f"expected type error diagnostic for spec.replicas in stderr, got: {r4.stderr!r}",
+        )
+        reqs4 = self.server.get_requests()
+        expect(
+            any(
+                q["method"] == "POST"
+                and urlsplit(q["target"]).path == f"/apis/apps/v1/namespaces/{self.ns}/deployments"
+                and q["status"] == 400
+                for q in reqs4
+            ),
+            f"expected HTTP 400 on Deployment POST in /requests, got: {reqs4}",
+        )
 
         # 5. --validate=warn succeeds AND emits Warning (verified on kubectl stderr AND raw HTTP Warning: 299 header).
         warn_pod = _pod("val-warn-pod")
@@ -1156,11 +1275,127 @@ class Runner:
         return self.failed == 0
 
 
+def run_registered_crud_group(
+    server: HarnessServer,
+    slots: list[str],
+    bins: dict[str, tuple[str, Path]],
+    versions: dict,
+    workdir: Path,
+    guard: SignalGuard,
+    *,
+    verbose: bool = False,
+) -> tuple[int, int, list[str]]:
+    """Execute the repository's registered `crud` capability group from
+    `tools/kubectl-skew-harness` (`--profile apiserver`) against the live
+    `HarnessServer` for every selected kubectl slot."""
+    group = GROUPS["crud"]
+    skew_work = workdir / "skew-crud-work"
+    skew_out = workdir / "skew-crud-out"
+    skew_work.mkdir(parents=True, exist_ok=True)
+    skew_out.mkdir(parents=True, exist_ok=True)
+
+    aux_kubectl = bins[slots[0]][1]
+    skew_bins = {f"kubectl@{s}": bins[s][1] for s in slots}
+    skew_client = KubeClient(
+        aux_kubectl,
+        server.kubeconfig,
+        skew_work,
+        env=base_env(skew_work / "client-home"),
+    )
+    facts = _server_facts(aux_kubectl, server.kubeconfig, base_env(skew_work / "facts-home"))
+    owner = RunOwner(skew_client)
+    skew_args = argparse.Namespace(
+        profile="apiserver",
+        helm_kubectl=slots[0],
+        namespace="skew",
+        workdir=skew_work,
+        images={k: v for k, v in versions["images"].items() if k != "comment"},
+        verbose=verbose,
+        keep_namespaces=False,
+        reclaim_stale_namespaces=False,
+        fail_fast=False,
+        keep_workdir=False,
+    )
+    plan = [(group, slot) for slot in slots]
+    print(f"==> [test-kubectl-crud] running registered skew-harness group '{group.name}' (--profile apiserver)", flush=True)
+    results, interrupted = execute_plan(
+        plan,
+        skew_args,
+        skew_bins,
+        server.kubeconfig,
+        skew_client,
+        facts,
+        versions,
+        skew_out,
+        owner,
+        guard,
+    )
+    if interrupted is not None:
+        raise interrupted
+
+    summary = {
+        "profile": "apiserver",
+        "server": {"version": facts.get("serverVersion")},
+        "results": results,
+        "overall": overall_status(results),
+        **({"cleanup_errors": owner.errors} if owner.errors else {}),
+    }
+    print(render_table(summary), flush=True)
+
+    passed = 0
+    failed = 0
+    failures: list[str] = []
+    if len(results) != len(slots):
+        failed += 1
+        failures.append(f"skew-crud: expected {len(slots)} slot results, got {len(results)}")
+
+    for row in results:
+        client_id = row["client"]
+        ver = row["version"]
+        passed += int(row["pass"])
+        transcript_path = skew_out / group.name / f"{client_id}.json"
+        step_failures = 0
+        if transcript_path.is_file():
+            transcript = json.loads(transcript_path.read_text())
+            if transcript.get("error"):
+                step_failures += 1
+                failures.append(f"{client_id} ({ver}) skew-crud prepare: {transcript['error']}")
+            for step in transcript.get("steps", []):
+                if step.get("status") == "fail":
+                    step_failures += 1
+                    bad_checks = [
+                        f"{c['check']} ({c.get('detail', '')})".strip()
+                        for c in step.get("checks", [])
+                        if not c.get("ok")
+                    ]
+                    err_snip = str(step.get("stderr") or "").strip().replace("\n", " | ")[:240]
+                    detail = "; ".join(bad_checks) if bad_checks else "step failed"
+                    if err_snip:
+                        detail = f"{detail} [stderr: {err_snip}]"
+                    failures.append(f"{client_id} ({ver}) skew-crud/{step['id']}: {detail}")
+        if row.get("cleanup_errors"):
+            for ce in row["cleanup_errors"]:
+                step_failures += 1
+                failures.append(f"{client_id} ({ver}) skew-crud cleanup: {ce}")
+        if row["status"] != "PASS" or int(row["pass"]) == 0:
+            if step_failures == 0:
+                step_failures = max(1, int(row["fail"]))
+                failures.append(f"{client_id} ({ver}) skew-crud status={row['status']} (pass={row['pass']}, fail={row['fail']})")
+        failed += step_failures
+
+    if summary["overall"] != "PASS" and failed == 0:
+        failed += 1
+        failures.append(f"skew-crud overall status={summary['overall']}")
+
+    return passed, failed, failures
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="RustKube Phase-1 test-kubectl-crud gate")
     ap.add_argument("--harness-bin", required=True, help="Path to built rk-apiserver client_go_harness binary")
     ap.add_argument("--kubectl", help="Comma-separated kubectl minor slots (default: all pinned in versions.json)")
     ap.add_argument("--cache-dir", default=str(skew_install.default_cache_dir()), help="Pinned binary cache directory")
+    ap.add_argument("-v", "--verbose", action="store_true", help="Verbose output for registered skew-harness steps")
     args = ap.parse_args(argv)
 
     versions = skew_install.load_versions()
@@ -1177,18 +1412,42 @@ def main(argv: list[str] | None = None) -> int:
     all_failures: list[str] = []
     t0 = time.monotonic()
 
-    with tempfile.TemporaryDirectory(prefix="rk-kubectl-crud-") as td:
-        workdir = Path(td)
-        with HarnessServer(Path(args.harness_bin), workdir) as server:
-            print(f"==> [test-kubectl-crud] live rk-apiserver (RBAC + admission) ready at {server.url}")
-            for slot in slots:
-                ver, kbin = bins[slot]
-                print(f"==> [test-kubectl-crud] testing kubectl {slot} ({ver})")
-                runner = Runner(server, slot, ver, kbin, workdir)
-                runner.run_all()
-                total_pass += runner.passed
-                total_fail += runner.failed
-                all_failures.extend(runner.failures)
+    with SignalGuard() as guard:
+        try:
+            with tempfile.TemporaryDirectory(prefix="rk-kubectl-crud-") as td:
+                workdir = Path(td)
+                with HarnessServer(Path(args.harness_bin), workdir, guard=guard) as server:
+                    print(f"==> [test-kubectl-crud] live rk-apiserver (RBAC + admission) ready at {server.url}", flush=True)
+                    for slot in slots:
+                        ver, kbin = bins[slot]
+                        print(f"==> [test-kubectl-crud] testing kubectl {slot} ({ver})", flush=True)
+                        runner = Runner(server, slot, ver, kbin, workdir)
+                        runner.run_all()
+                        total_pass += runner.passed
+                        total_fail += runner.failed
+                        all_failures.extend(runner.failures)
+
+                    skew_pass, skew_fail, skew_failures = run_registered_crud_group(
+                        server,
+                        slots,
+                        bins,
+                        versions,
+                        workdir,
+                        guard,
+                        verbose=args.verbose,
+                    )
+                    total_pass += skew_pass
+                    total_fail += skew_fail
+                    all_failures.extend(skew_failures)
+        except Interrupted as exc:
+            with guard.deferred():
+                kill_children()
+            print(
+                f"test-kubectl-crud: interrupted by {signal.Signals(exc.signum).name}; harness process group cleaned up",
+                file=sys.stderr,
+                flush=True,
+            )
+            return exc.exit_code
 
     elapsed = round(time.monotonic() - t0, 2)
     tested = ", ".join(f"{s}={bins[s][0]}" for s in slots)
