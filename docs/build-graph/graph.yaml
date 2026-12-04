@@ -207,7 +207,7 @@
   title: openraft vs raft-rs over Tailscale with parallel WAL write
   phase: 0
   track: '01'
-  status: in-progress
+  status: done
   depends_on: []
   soft_after:
   - spike-nvme-wal
@@ -222,7 +222,7 @@
   - fable
   - neon
   - astra
-  notes: Only blocks rk-raft-store-ha (Phase 2), not the first pod. Can slip without moving the critical path.
+  notes: "Completed in crates/rk-raft-spike (e534d5f on t3/wave2-batch). ADR-001 decision: select raft-rs (with Phase-2 stripped Sans-I/O core mitigation). Apples-to-apples binary codec + KV apply: 9.33/11.86 ms vs openraft 12.58/15.69 ms normal, 8.33 ms leader-stall commit-detection liveness, +235 KiB vs +698 KiB .text (2.97x smaller), 26.9% lower 3-proc PSS, 2x faster Sans-I/O rk-dst; quarantined out of Tier-1 CI (protoc-free, 30s), 23/23 tests passing."
   owner: neon-4 (wave-2)
 - id: spike-apigen-wire
   kind: spike
