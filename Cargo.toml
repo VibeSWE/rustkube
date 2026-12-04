@@ -116,6 +116,7 @@ members = [
     "crates/rk-proxy-model",
     "crates/rk-proxy-nft",
     "crates/rk-proxy",
+    "crates/rk-dns-wire",
     "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
     "crates/rk-runtime-spike",
@@ -194,6 +195,7 @@ default-members = [
     "crates/rk-proxy-model",
     "crates/rk-proxy-nft",
     "crates/rk-proxy",
+    "crates/rk-dns-wire",
     "crates/rk-proxy-spike",
     "crates/rustkube-anchor",
     "crates/rustkube-oci",
@@ -269,6 +271,7 @@ rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rk-proxy-model = { path = "crates/rk-proxy-model" }
 rk-proxy-nft = { path = "crates/rk-proxy-nft" }
 rk-proxy = { path = "crates/rk-proxy" }
+rk-dns-wire = { path = "crates/rk-dns-wire" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
 rustkube-oci = { path = "crates/rustkube-oci" }
 rustkube-rt = { path = "crates/rustkube-rt" }
@@ -412,6 +415,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-dyndoc]
+opt-level = 3
+
+[profile.release.package.rk-dns-wire]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
