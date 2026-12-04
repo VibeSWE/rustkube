@@ -175,9 +175,30 @@ pub enum PortForwardUpgrade {
     WsSpdyTunnel {
         /// `Sec-WebSocket-Accept` response header value.
         accept: String,
+        /// Optional `?port=` allowlist ([`spdy_allowed_ports`]; empty: any port).
+        ports: Vec<u16>,
     },
     /// Raw SPDY/3.1 (`X-Stream-Protocol-Version: portforward.k8s.io`).
-    Spdy,
+    Spdy {
+        /// Optional `?port=` allowlist ([`spdy_allowed_ports`]; empty: any port).
+        ports: Vec<u16>,
+    },
+}
+
+/// The optional `?port=` allowlist of a SPDY (or SPDY-over-WebSocket) port-forward
+/// session: SPDY clients name each forwarded port in its stream headers, so `?port=` is
+/// optional there — but when the request carries it (the API server always forwards the
+/// admitted `PodPortForwardOptions.ports`), a stream for any other port is refused with an
+/// error-stream message and never dialed (defense in depth behind the API server's own
+/// enforcement). Empty: no restriction.
+///
+/// # Errors
+/// A present but malformed / zero / oversized `?port=` list.
+pub fn spdy_allowed_ports(query: &Query) -> Result<Vec<u16>, UpgradeError> {
+    if query.get("port").is_none() {
+        return Ok(Vec::new());
+    }
+    route::ports(query).map_err(|e| UpgradeError::bad_request(e.to_string()))
 }
 
 /// Negotiate a `/portForward` HTTP upgrade request.
@@ -216,7 +237,10 @@ pub fn negotiate_upgrade(
             .map(str::trim);
         for proto in offered {
             if proto == PortForwardProtocol::SpdyTunnel.name() {
-                return Ok(PortForwardUpgrade::WsSpdyTunnel { accept });
+                return Ok(PortForwardUpgrade::WsSpdyTunnel {
+                    accept,
+                    ports: spdy_allowed_ports(query)?,
+                });
             }
             if proto == WS_PF_V5 {
                 let ports =
@@ -257,7 +281,9 @@ pub fn negotiate_upgrade(
                 "unsupported X-Stream-Protocol-Version (expected portforward.k8s.io)",
             ));
         }
-        Ok(PortForwardUpgrade::Spdy)
+        Ok(PortForwardUpgrade::Spdy {
+            ports: spdy_allowed_ports(query)?,
+        })
     } else {
         Err(UpgradeError::bad_request(format!(
             "unsupported Upgrade protocol {upgrade:?}"
@@ -287,7 +313,7 @@ pub(crate) fn upgrade_response(upgrade: &PortForwardUpgrade) -> Response<ResBody
                 HeaderValue::from_static(proto),
             );
         }
-        PortForwardUpgrade::WsSpdyTunnel { accept } => {
+        PortForwardUpgrade::WsSpdyTunnel { accept, .. } => {
             headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
             if let Ok(v) = HeaderValue::from_str(accept) {
                 headers.insert(HeaderName::from_static(HEADER_WS_ACCEPT), v);
@@ -297,7 +323,7 @@ pub(crate) fn upgrade_response(upgrade: &PortForwardUpgrade) -> Response<ResBody
                 HeaderValue::from_static(PortForwardProtocol::SpdyTunnel.name()),
             );
         }
-        PortForwardUpgrade::Spdy => {
+        PortForwardUpgrade::Spdy { .. } => {
             headers.insert(UPGRADE, HeaderValue::from_static("SPDY/3.1"));
             headers.insert(
                 HeaderName::from_static(HEADER_STREAM_PROTOCOL),
@@ -342,10 +368,12 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     match upgrade {
-        PortForwardUpgrade::Spdy => serve_spdy_with_shutdown(io, pod, dialer, shutdown).await,
-        PortForwardUpgrade::WsSpdyTunnel { .. } => {
+        PortForwardUpgrade::Spdy { ports } => {
+            serve_spdy_allowing(io, pod, dialer, ports, shutdown).await
+        }
+        PortForwardUpgrade::WsSpdyTunnel { ports, .. } => {
             let tunnel = WsTunnel::new(io, Role::Server, max_ws_message);
-            serve_spdy_with_shutdown(tunnel, pod, dialer, shutdown).await
+            serve_spdy_allowing(tunnel, pod, dialer, ports, shutdown).await
         }
         PortForwardUpgrade::WsChannel { v5, ports, .. } => {
             serve_ws_channel_with_shutdown(io, pod, ports, v5, dialer, max_ws_message, shutdown)
@@ -379,6 +407,25 @@ pub async fn serve_spdy_with_shutdown<T>(
     io: T,
     pod: PodRef,
     dialer: Arc<dyn NetnsDialer>,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_spdy_allowing(io, pod, dialer, Vec::new(), shutdown).await
+}
+
+/// [`serve_spdy_with_shutdown`] restricted to the `allowed` ports (empty: any port; see
+/// [`spdy_allowed_ports`]): a stream pair for any other port gets an error-stream message
+/// and is never dialed.
+///
+/// # Errors
+/// SPDY session errors.
+pub async fn serve_spdy_allowing<T>(
+    io: T,
+    pod: PodRef,
+    dialer: Arc<dyn NetnsDialer>,
+    allowed: Vec<u16>,
     mut shutdown: watch::Receiver<bool>,
 ) -> rk_stream::Result<()>
 where
@@ -390,7 +437,7 @@ where
     let (session, conn) = Session::new(io, Role::Server, SessionConfig::default());
     let mut conn_fut = Box::pin(conn);
     let session_work = session.clone();
-    let mut work_fut = Box::pin(drive_spdy_portforward(session_work, pod, dialer));
+    let mut work_fut = Box::pin(drive_spdy_portforward(session_work, pod, dialer, allowed));
     tokio::select! {
         biased;
         _ = shutdown.changed() => {
@@ -411,7 +458,12 @@ where
     }
 }
 
-async fn drive_spdy_portforward(session: Session, pod: PodRef, dialer: Arc<dyn NetnsDialer>) {
+async fn drive_spdy_portforward(
+    session: Session,
+    pod: PodRef,
+    dialer: Arc<dyn NetnsDialer>,
+    allowed: Vec<u16>,
+) {
     let mut pairer = PortForwardPairer::new(MAX_PENDING_PAIRS);
     let permits = Arc::new(Semaphore::new(MAX_ACTIVE_FORWARDS));
     let mut tasks = JoinSet::new();
@@ -420,6 +472,16 @@ async fn drive_spdy_portforward(session: Session, pod: PodRef, dialer: Arc<dyn N
         // Reap completed forwarding tasks opportunistically.
         while tasks.try_join_next().is_some() {}
         if let Ok(Some(pair)) = pairer.push(stream) {
+            if !allowed.is_empty() && !allowed.contains(&pair.port) {
+                let msg = format!(
+                    "error forwarding port {}: the port is not in the requested ports {allowed:?}",
+                    pair.port
+                );
+                drop(pair.error.send(msg.as_bytes()).await);
+                drop(pair.error.close());
+                drop(pair.data.close());
+                continue;
+            }
             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                 let msg = format!(
                     "error creating forwarding stream for port {} -> {}: too many active forwards",
@@ -1149,8 +1211,22 @@ mod tests {
         );
         assert!(matches!(
             negotiate_upgrade(Version::HTTP_11, &Method::GET, &h, &Query::default()).unwrap(),
-            PortForwardUpgrade::WsSpdyTunnel { .. }
+            PortForwardUpgrade::WsSpdyTunnel { ref ports, .. } if ports.is_empty()
         ));
+        // … but a present one becomes the session's port allowlist.
+        assert!(matches!(
+            negotiate_upgrade(Version::HTTP_11, &Method::GET, &h, &Query::parse("port=80,443").unwrap()).unwrap(),
+            PortForwardUpgrade::WsSpdyTunnel { ref ports, .. } if ports == &[80, 443]
+        ));
+        assert!(
+            negotiate_upgrade(
+                Version::HTTP_11,
+                &Method::GET,
+                &h,
+                &Query::parse("port=0").unwrap()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1169,7 +1245,17 @@ mod tests {
         );
         assert_eq!(
             negotiate_upgrade(Version::HTTP_11, &Method::POST, &spdy, &Query::default()).unwrap(),
-            PortForwardUpgrade::Spdy
+            PortForwardUpgrade::Spdy { ports: Vec::new() }
+        );
+        assert_eq!(
+            negotiate_upgrade(
+                Version::HTTP_11,
+                &Method::POST,
+                &spdy,
+                &Query::parse("port=8080").unwrap()
+            )
+            .unwrap(),
+            PortForwardUpgrade::Spdy { ports: vec![8080] }
         );
         assert_eq!(
             negotiate_upgrade(Version::HTTP_10, &Method::POST, &spdy, &Query::default())

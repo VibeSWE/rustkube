@@ -41,6 +41,10 @@
 //!   v2 / v3 serving: negotiation, ETag / `304`, gzip, gnostic protobuf,
 //!   `?hash=` caching, `openapi.gz` bundles, live catalog invalidation and
 //!   non-resource RBAC.
+//! * [`node_proxy`] — `pods/{log,exec,attach,portforward,proxy}`,
+//!   `services/proxy`, `nodes/proxy` through a real mTLS
+//!   `rk-kubelet-streaming` kubelet (WebSocket v5 + SPDY/3.1 tunnels,
+//!   kubelet certificate verification, exact subresource RBAC).
 
 #![allow(
     clippy::unwrap_used,
@@ -62,6 +66,7 @@ mod conformance;
 mod discovery_openapi;
 mod http;
 mod loopback;
+mod node_proxy;
 mod r3;
 mod r4;
 mod r5;

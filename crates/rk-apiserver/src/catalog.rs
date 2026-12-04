@@ -248,6 +248,49 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     }
 }
 
+/// The upgrade-aware connect subresources of core `v1` served by the node
+/// proxy (`ApiServer::with_node_proxy`): `(resource, subresource, kind,
+/// verbs)`, exactly as upstream kube-apiserver lists them in discovery.
+pub const CONNECT_SUBRESOURCES: [(&str, &str, &str, &[&str]); 7] = [
+    (
+        "nodes",
+        "proxy",
+        "NodeProxyOptions",
+        &["create", "delete", "get", "patch", "update"],
+    ),
+    ("pods", "attach", "PodAttachOptions", &["create", "get"]),
+    ("pods", "exec", "PodExecOptions", &["create", "get"]),
+    ("pods", "log", "Pod", &["get"]),
+    (
+        "pods",
+        "portforward",
+        "PodPortForwardOptions",
+        &["create", "get"],
+    ),
+    (
+        "pods",
+        "proxy",
+        "PodProxyOptions",
+        &["create", "delete", "get", "patch", "update"],
+    ),
+    (
+        "services",
+        "proxy",
+        "ServiceProxyOptions",
+        &["create", "delete", "get", "patch", "update"],
+    ),
+];
+
+/// Whether core `v1` `resource/sub` is one of [`CONNECT_SUBRESOURCES`].
+#[must_use]
+pub fn is_connect_subresource(group: &str, version: &str, resource: &str, sub: &str) -> bool {
+    group.is_empty()
+        && version == "v1"
+        && CONNECT_SUBRESOURCES
+            .iter()
+            .any(|(r, s, _, _)| *r == resource && *s == sub)
+}
+
 /// The built-in groups ([`registry::ALL`]), sorted.
 #[must_use]
 pub fn builtin_groups() -> Vec<GroupInfo> {
@@ -490,6 +533,37 @@ impl ApiCatalog {
         });
     }
 
+    /// Serves (`true`) or withdraws (`false`) the core `v1`
+    /// [`CONNECT_SUBRESOURCES`] in legacy and aggregated discovery and
+    /// OpenAPI; `false` when nothing changed.
+    pub fn set_connect_subresources(&self, served: bool) -> bool {
+        self.update(|st| {
+            let Some(v) = st
+                .groups
+                .iter_mut()
+                .find(|g| g.name.is_empty())
+                .and_then(|g| g.versions.iter_mut().find(|v| v.version == "v1"))
+            else {
+                return false;
+            };
+            let mut changed = false;
+            for (res, name, kind, verbs) in CONNECT_SUBRESOURCES {
+                let Some(r) = v.resources.iter_mut().find(|r| r.resource == res) else {
+                    continue;
+                };
+                let has = r.subresources.iter().any(|s| s.name == name);
+                if served && !has {
+                    r.subresources.push(sub(name, "", "", kind, verbs));
+                    changed = true;
+                } else if !served && has {
+                    r.subresources.retain(|s| s.name != name);
+                    changed = true;
+                }
+            }
+            changed
+        })
+    }
+
     /// Copy-on-write update: `f` edits a copy of the current state outside
     /// the lock; the result is published as the next generation unless a
     /// concurrent update won (then `f` re-runs on the newer state).
@@ -565,6 +639,45 @@ mod tests {
             v,
             ["v10", "v2", "v1", "v1beta2", "v1beta1", "v1alpha1", "foo"]
         );
+    }
+
+    #[test]
+    fn connect_subresources_toggle() {
+        let c = ApiCatalog::builtin();
+        let subs = |c: &ApiCatalog, res: &str| -> Vec<String> {
+            c.snapshot()
+                .resource("", "v1", res)
+                .unwrap()
+                .subresources
+                .iter()
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        assert!(!subs(&c, "pods").contains(&"exec".to_owned()));
+        let g = c.generation();
+        assert!(c.set_connect_subresources(true));
+        assert!(c.generation() > g);
+        assert_eq!(
+            subs(&c, "pods"),
+            [
+                "attach",
+                "binding",
+                "eviction",
+                "exec",
+                "log",
+                "portforward",
+                "proxy",
+                "status"
+            ]
+        );
+        assert_eq!(subs(&c, "services"), ["proxy", "status"]);
+        assert_eq!(subs(&c, "nodes"), ["proxy", "status"]);
+        assert!(!c.set_connect_subresources(true));
+        assert!(c.set_connect_subresources(false));
+        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "status"]);
+        assert!(is_connect_subresource("", "v1", "pods", "exec"));
+        assert!(!is_connect_subresource("", "v1", "pods", "status"));
+        assert!(!is_connect_subresource("apps", "v1", "pods", "exec"));
     }
 
     #[test]

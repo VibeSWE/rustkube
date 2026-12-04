@@ -361,6 +361,13 @@ const MT_LIST: [&str; 5] = [
     "application/vnd.kubernetes.protobuf;stream=watch",
 ];
 const MT_ANY: [&str; 1] = ["*/*"];
+/// `pods/log` (upstream `LogREST.ProducesMIMETypes`).
+const MT_LOG: [&str; 4] = [
+    "text/plain",
+    "application/json",
+    "application/yaml",
+    "application/vnd.kubernetes.protobuf",
+];
 /// PATCH bodies of built-in kinds: exactly what the REST handler accepts.
 const MT_PATCH: [&str; 4] = crate::rest::PATCH_MEDIA_TYPES;
 /// PATCH bodies of CRD-style kinds (no strategic merge, like upstream).
@@ -1002,6 +1009,221 @@ fn watch_op(c: &ResCtx<'_>, id: String, action: &'static str, desc: String) -> O
     op
 }
 
+/// `pods/log` query parameters.
+const LOG_PARAMS: [Param; 10] = [
+    p(
+        "container",
+        "string",
+        "The container for which to stream logs. Defaults to only container if there is one container in the pod.",
+    ),
+    p(
+        "follow",
+        "boolean",
+        "Follow the log stream of the pod. Defaults to false.",
+    ),
+    p(
+        "insecureSkipTLSVerifyBackend",
+        "boolean",
+        "insecureSkipTLSVerifyBackend indicates that the apiserver should not confirm the validity of the serving certificate of the backend it is connecting to. Not supported: kubelet serving certificates are always verified.",
+    ),
+    p(
+        "limitBytes",
+        "integer",
+        "If set, the number of bytes to read from the server before terminating the log output. This may not display a complete final line of logging, and may return slightly more or slightly less than the specified limit.",
+    ),
+    p(
+        "previous",
+        "boolean",
+        "Return previous terminated container logs. Defaults to false.",
+    ),
+    p(
+        "sinceSeconds",
+        "integer",
+        "A relative time in seconds before the current time from which to show logs. If this value precedes the time a pod was started, only logs since the pod start will be returned. If this value is in the future, no logs will be returned. Only one of sinceSeconds or sinceTime may be specified.",
+    ),
+    p(
+        "sinceTime",
+        "string",
+        "An RFC3339 timestamp from which to show logs. If this value precedes the time a pod was started, only logs since the pod start will be returned. If this value is in the future, no logs will be returned. Only one of sinceSeconds or sinceTime may be specified.",
+    ),
+    p(
+        "stream",
+        "string",
+        "Specify which container log stream to return to the client. Acceptable values are \"All\", \"Stdout\" and \"Stderr\". If not specified, \"All\" is used, and both stdout and stderr are returned interleaved. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\". Its use requires the PodLogsQuerySplitStreams feature gate (disabled).",
+    ),
+    p(
+        "tailLines",
+        "integer",
+        "If set, the number of lines from the end of the logs to show. If not specified, logs are shown from the creation of the container or sinceSeconds or sinceTime. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\".",
+    ),
+    p(
+        "timestamps",
+        "boolean",
+        "If true, add an RFC3339 or RFC3339Nano timestamp at the beginning of every line of log output. Defaults to false.",
+    ),
+];
+/// `pods/exec` query parameters.
+const EXEC_PARAMS: [Param; 6] = [
+    p(
+        "command",
+        "string",
+        "Command is the remote command to execute. argv array. Not executed within a shell.",
+    ),
+    p(
+        "container",
+        "string",
+        "Container in which to execute the command. Defaults to only container if there is only one container in the pod.",
+    ),
+    p(
+        "stderr",
+        "boolean",
+        "Redirect the standard error stream of the pod for this call.",
+    ),
+    p(
+        "stdin",
+        "boolean",
+        "Redirect the standard input stream of the pod for this call. Defaults to false.",
+    ),
+    p(
+        "stdout",
+        "boolean",
+        "Redirect the standard output stream of the pod for this call.",
+    ),
+    p(
+        "tty",
+        "boolean",
+        "TTY if true indicates that a tty will be allocated for the exec call. Defaults to false.",
+    ),
+];
+/// `pods/attach` query parameters.
+const ATTACH_PARAMS: [Param; 5] = [
+    p(
+        "container",
+        "string",
+        "The container in which to execute the command. Defaults to only container if there is only one container in the pod.",
+    ),
+    p(
+        "stderr",
+        "boolean",
+        "Stderr if true indicates that stderr is to be redirected for the attach call. Defaults to true.",
+    ),
+    p(
+        "stdin",
+        "boolean",
+        "Stdin if true, redirects the standard input stream of the pod for this call. Defaults to false.",
+    ),
+    p(
+        "stdout",
+        "boolean",
+        "Stdout if true indicates that stdout is to be redirected for the attach call. Defaults to true.",
+    ),
+    p(
+        "tty",
+        "boolean",
+        "TTY if true indicates that a tty will be allocated for the attach call. This is passed through the container runtime so the tty is allocated on the worker node by the container runtime. Defaults to false.",
+    ),
+];
+/// `pods/portforward` query parameters.
+const PORT_FORWARD_PARAMS: [Param; 1] = [p(
+    "ports",
+    "integer",
+    "List of ports to forward Required when using WebSockets",
+)];
+/// `*/proxy` (no `{path}`) query parameters.
+const PROXY_PARAMS: [Param; 1] = [p(
+    "path",
+    "string",
+    "Path is the URL path to use for the current proxy request.",
+)];
+/// Upstream `ProxyREST.ConnectMethods()` order of the generated operations.
+const PROXY_METHODS: [(&str, &str); 7] = [
+    ("delete", "Delete"),
+    ("get", "Get"),
+    ("head", "Head"),
+    ("options", "Options"),
+    ("patch", "Patch"),
+    ("post", "Post"),
+    ("put", "Put"),
+];
+/// Upgradeable connect methods (`exec`, `attach`, `portforward`).
+const STREAM_METHODS: [(&str, &str); 2] = [("get", "Get"), ("post", "Post")];
+
+/// Paths of one core `v1` connect subresource (upstream `connect*`
+/// operations; `pods/log` is a `get`): `…/{name}/<sub>`, plus
+/// `…/{name}/proxy/{path}` for the proxies.
+fn connect_paths(
+    c: &ResCtx<'_>,
+    s: &crate::catalog::SubresourceInfo,
+    coll: &str,
+    params: &[(&'static str, String)],
+    out: &mut Vec<PathSpec>,
+) {
+    let (pfx, k, ns) = (&c.gv.prefix, &c.r.kind, c.ns);
+    let suffix = upper_first(&s.name);
+    let string = json!({ "type": "string" });
+    if s.name == "log" {
+        let mut op = c.op(
+            "get",
+            format!("read{pfx}{ns}{k}Log"),
+            "get",
+            format!("read log of the specified {k}"),
+        );
+        op.query = &LOG_PARAMS;
+        op.responses = vec![("200", Some(string)), ("401", None)];
+        op.produces = &MT_LOG;
+        out.push(PathSpec {
+            path: format!("{coll}/{{name}}/log"),
+            path_params: params.to_vec(),
+            pretty: false,
+            ops: vec![op],
+        });
+        return;
+    }
+    let (methods, query): (&[(&str, &str)], &'static [Param]) = match s.name.as_str() {
+        "exec" => (&STREAM_METHODS, &EXEC_PARAMS),
+        "attach" => (&STREAM_METHODS, &ATTACH_PARAMS),
+        "portforward" => (&STREAM_METHODS, &PORT_FORWARD_PARAMS),
+        _ => (&PROXY_METHODS, &PROXY_PARAMS),
+    };
+    let ops = |with_path: bool, query: &'static [Param]| -> Vec<Op> {
+        methods
+            .iter()
+            .map(|&(method, m)| {
+                let with = if with_path { "WithPath" } else { "" };
+                Op {
+                    method,
+                    id: format!("connect{pfx}{m}{ns}{k}{suffix}{with}"),
+                    desc: format!("connect {} requests to {} of {k}", m.to_uppercase(), s.name),
+                    tag: c.gv.tag.clone(),
+                    action: Some("connect"),
+                    gvk: Some(c.gv.gvk(&s.kind)),
+                    query,
+                    body: Body::None,
+                    responses: vec![("200", Some(string.clone())), ("401", None)],
+                    produces: &MT_ANY,
+                    consumes: &MT_ANY,
+                }
+            })
+            .collect()
+    };
+    out.push(PathSpec {
+        path: format!("{coll}/{{name}}/{}", s.name),
+        path_params: params.to_vec(),
+        pretty: false,
+        ops: ops(false, query),
+    });
+    if s.name == "proxy" {
+        let mut with_path = params.to_vec();
+        with_path.push(("path", "path to the resource".to_owned()));
+        out.push(PathSpec {
+            path: format!("{coll}/{{name}}/proxy/{{path}}"),
+            path_params: with_path,
+            pretty: false,
+            ops: ops(true, &[]),
+        });
+    }
+}
+
 /// `(method, action, operationId, description, query, body, responses)` of
 /// one subresource verb.
 type SubOp = (
@@ -1214,6 +1436,10 @@ fn resource_paths(
         }
     }
     for s in &r.subresources {
+        if crate::catalog::is_connect_subresource(gv.group, gv.version, &r.resource, &s.name) {
+            connect_paths(&c, s, &coll, &scope_params(true), out);
+            continue;
+        }
         let ops = subresource_ops(&c, defs, s);
         if !ops.is_empty() {
             out.push(PathSpec {

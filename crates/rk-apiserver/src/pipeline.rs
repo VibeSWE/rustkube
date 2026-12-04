@@ -29,6 +29,7 @@
 //! `metadata.resourceVersion` (the store's `mod_revision` is authoritative).
 
 use core::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use base64::Engine as _;
@@ -279,6 +280,8 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) svc_alloc: tokio::sync::Mutex<()>,
     /// Served-API catalog behind discovery and OpenAPI.
     pub(crate) catalog: crate::catalog::ApiCatalog,
+    /// Out-of-tree admission plugins (after the built-in chain).
+    pub(crate) admission_plugins: Vec<Arc<dyn crate::admission::AdmissionPlugin>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -385,6 +388,7 @@ impl<S: KvStore> ApiPipeline<S> {
             readiness: Readiness::new_ready(),
             svc_alloc: tokio::sync::Mutex::new(()),
             catalog: crate::catalog::ApiCatalog::builtin(),
+            admission_plugins: Vec::new(),
         }
     }
 
@@ -413,6 +417,18 @@ impl<S: KvStore> ApiPipeline<S> {
     #[must_use]
     pub fn with_clock(mut self, clock: impl Clock) -> Self {
         self.clock = Box::new(clock);
+        self
+    }
+
+    /// Appends an admission plugin, run after the built-in chain (and the
+    /// plugins added before it) for every admitted operation, `CONNECT`
+    /// included.
+    #[must_use]
+    pub fn with_admission_plugin(
+        mut self,
+        plugin: Arc<dyn crate::admission::AdmissionPlugin>,
+    ) -> Self {
+        self.admission_plugins.push(plugin);
         self
     }
 

@@ -23,6 +23,9 @@
 //!   PATCH) shared by the in-process [`loopback::LoopbackClient`]
 //!   ([`rk_client_api::RkClient`]) and the hyper HTTP/1.1 + HTTP/2 (+ TLS /
 //!   mTLS) ingress in [`server`].
+//! * [`node_proxy`] — upgrade-aware connect subresources (`pods/log`,
+//!   `pods/exec|attach|portforward` over WebSocket v5 / SPDY/3.1,
+//!   `pods|services|nodes/proxy`) to verified-mTLS kubelets and backends.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -45,6 +48,7 @@ pub mod error;
 pub mod httpcache;
 pub mod kind;
 pub mod loopback;
+pub mod node_proxy;
 pub mod openapi;
 pub mod patch;
 pub mod pipeline;
@@ -57,6 +61,7 @@ pub mod ssa;
 pub mod subresource;
 pub mod watch;
 
+pub use admission::AdmissionPlugin;
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
     BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
@@ -69,6 +74,7 @@ pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
 pub use kind::ApiKind;
 pub use loopback::{LoopbackClient, LoopbackWatch};
+pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
     ApiPipeline, Clock, DeleteOutcome, ListParams, PipelineConfig, Readiness, SystemClock,

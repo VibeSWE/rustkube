@@ -292,18 +292,21 @@ fn resource_served(snap: &CatalogSnapshot, group: &str, version: &str, rest: &[&
                 && sub.is_none_or(|s| r.subresources.iter().any(|x| x.name == s))
         })
     };
-    // Namespaced form: namespaces/{namespace}/<resource>[/{name}[/<sub>]].
+    // Namespaced form: namespaces/{namespace}/<resource>[/{name}[/<sub>]],
+    // plus the connect form …/{name}/proxy/{path}.
     if let (Some(&"namespaces"), Some(_), Some(res)) = (rest.first(), rest.get(1), rest.get(2)) {
-        if rest.len() <= 5 && check(res, rest.get(4).copied(), Some(true)) {
+        let proxy_path = rest.len() == 6 && rest.get(4) == Some(&"proxy");
+        if (rest.len() <= 5 || proxy_path) && check(res, rest.get(4).copied(), Some(true)) {
             return true;
         }
     }
     // Cluster form (or the all-namespaces list of a namespaced kind):
-    // <resource>[/{name}[/<sub>]].
+    // <resource>[/{name}[/<sub>[/{path}]]].
     match rest {
         [res] => check(res, None, None),
         [res, _name] => check(res, None, Some(false)),
         [res, _name, sub] => check(res, Some(sub), Some(false)),
+        [res, _name, sub, _path] if *sub == "proxy" => check(res, Some(sub), Some(false)),
         _ => false,
     }
 }
@@ -2751,6 +2754,32 @@ mod tests {
             ("/apis/apps/v1beta1/", false),
             ("/version/", true),
             ("/.well-known/openid-configuration/", false),
+        ] {
+            assert_eq!(path_served(&snap, p), want, "{p}");
+        }
+        // With the node proxy, the connect subresources (and their
+        // `/proxy/{path}` forms) are served.
+        let c = ApiCatalog::builtin();
+        c.set_connect_subresources(true);
+        let snap = c.snapshot();
+        for (p, want) in [
+            ("/api/v1/nodes/{name}/proxy", true),
+            ("/api/v1/nodes/{name}/proxy/{path}", true),
+            ("/api/v1/nodes/{name}/status/{path}", false),
+            ("/api/v1/namespaces/{namespace}/pods/{name}/exec", true),
+            ("/api/v1/namespaces/{namespace}/pods/{name}/log", true),
+            (
+                "/api/v1/namespaces/{namespace}/pods/{name}/proxy/{path}",
+                true,
+            ),
+            (
+                "/api/v1/namespaces/{namespace}/services/{name}/proxy/{path}",
+                true,
+            ),
+            (
+                "/api/v1/namespaces/{namespace}/pods/{name}/exec/{path}",
+                false,
+            ),
         ] {
             assert_eq!(path_served(&snap, p), want, "{p}");
         }

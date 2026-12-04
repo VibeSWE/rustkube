@@ -410,6 +410,7 @@ where
         // closed with stdin still queued for a child that never reads it must not hang
         // this session (and its connection/stream permits) on `set.tx`.
         drain_inbound_on_close: false,
+        local_close_flushed: None,
     };
     let mut wire = Box::pin(ws_serve_exec_with_options(
         io,

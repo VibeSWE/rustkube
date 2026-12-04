@@ -1,4 +1,7 @@
-//! Built-in admission (`rk_admission::AdmissionChain`) integration.
+//! Built-in admission (`rk_admission::AdmissionChain`) integration, plus
+//! out-of-tree [`AdmissionPlugin`]s run after it (upstream webhook / policy
+//! position), and `CONNECT` admission of the connect subresources
+//! ([`ApiPipeline::admit_connect`]).
 //!
 //! The chain is synchronous; the cluster state it consults (namespace
 //! phase, the pod's ServiceAccount, namespace LimitRanges for Pods **and**
@@ -8,11 +11,13 @@
 //! as "no state").
 
 use rk_admission::{
-    AdmissionAttributes, AdmissionObject, AdmissionOperation, ClusterStateLookup, NamespaceState,
-    PriorityClassInfo, ServiceAccountInfo,
+    AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, ClusterStateLookup,
+    ConnectOptions, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
 };
 use rk_api_core::{LimitRange, Namespace, ServiceAccount};
+use rk_api_meta::ObjectMeta;
 use rk_api_scheduling::PriorityClass;
+use rk_client_api::Identity;
 use rk_client_api::{GroupVersionResource, Subresource};
 use rk_store_api::KvStore;
 
@@ -20,6 +25,48 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{ApiPipeline, WriteOpts};
 use crate::registry::{self, ResourceDef};
+
+/// An admission plugin configured on an [`ApiPipeline`]
+/// ([`ApiPipeline::with_admission_plugin`]). Plugins run, in registration
+/// order, after the built-in chain of the same phase, for every admitted
+/// operation — `CREATE`, `UPDATE`, `DELETE` and `CONNECT` (`pods/exec`,
+/// `pods/attach`, `pods/portforward`, `pods/proxy`, `services/proxy`,
+/// `nodes/proxy`, whose object is an [`AdmissionObject::Connect`] carrying
+/// the decoded connect options, e.g. `PodExecOptions`; a mutating plugin may
+/// rewrite them). Any error rejects the request with the error's `Status`.
+pub trait AdmissionPlugin: Send + Sync + 'static {
+    /// Mutating phase.
+    ///
+    /// # Errors
+    /// The rejection.
+    fn admit(
+        &self,
+        attrs: &AdmissionAttributes,
+        obj: &mut AdmissionObject,
+        old: Option<&AdmissionObject>,
+    ) -> Result<(), AdmissionError> {
+        let _unused = (attrs, obj, old);
+        Ok(())
+    }
+
+    /// Validating phase.
+    ///
+    /// # Errors
+    /// The rejection.
+    fn validate(
+        &self,
+        attrs: &AdmissionAttributes,
+        obj: &AdmissionObject,
+        old: Option<&AdmissionObject>,
+    ) -> Result<(), AdmissionError> {
+        let _unused = (attrs, obj, old);
+        Ok(())
+    }
+}
+
+fn rejected(e: &AdmissionError) -> ApiError {
+    ApiError::from_status(e.to_status())
+}
 
 /// Request coordinates handed to the admission chain.
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +151,11 @@ fn subresource(sub: &str) -> Option<Subresource> {
 }
 
 impl<S: KvStore> ApiPipeline<S> {
+    /// Whether any admission (built-in chain or plugin) is configured.
+    pub(crate) fn admits(&self) -> bool {
+        self.cfg.admission.is_some() || !self.admission_plugins.is_empty()
+    }
+
     async fn snapshot(&self, ns: &str, obj: &AdmissionObject) -> ApiResult<Snapshot> {
         let mut snap = Snapshot::default();
         if !ns.is_empty() {
@@ -158,14 +210,20 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&AdmissionObject>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        let Some(chain) = self.cfg.admission else {
+        if !self.admits() {
             return Ok(());
-        };
-        let snap = self.snapshot(a.ns, obj).await?;
-        chain
-            .admit_mutate(&Self::attributes(def, a, w), obj, old, &snap)
-            .map(drop)
-            .map_err(|e| ApiError::from_status(e.to_status()))
+        }
+        let attrs = Self::attributes(def, a, w);
+        if let Some(chain) = self.cfg.admission {
+            let snap = self.snapshot(a.ns, obj).await?;
+            chain
+                .admit_mutate(&attrs, obj, old, &snap)
+                .map_err(|e| rejected(&e))?;
+        }
+        for p in &self.admission_plugins {
+            p.admit(&attrs, obj, old).map_err(|e| rejected(&e))?;
+        }
+        Ok(())
     }
 
     /// Validating admission over an erased object of resource `def`.
@@ -177,14 +235,20 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&AdmissionObject>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        let Some(chain) = self.cfg.admission else {
+        if !self.admits() {
             return Ok(());
-        };
-        let snap = self.snapshot(a.ns, obj).await?;
-        chain
-            .admit_validate(&Self::attributes(def, a, w), obj, old, &snap)
-            .map(drop)
-            .map_err(|e| ApiError::from_status(e.to_status()))
+        }
+        let attrs = Self::attributes(def, a, w);
+        if let Some(chain) = self.cfg.admission {
+            let snap = self.snapshot(a.ns, obj).await?;
+            chain
+                .admit_validate(&attrs, obj, old, &snap)
+                .map_err(|e| rejected(&e))?;
+        }
+        for p in &self.admission_plugins {
+            p.validate(&attrs, obj, old).map_err(|e| rejected(&e))?;
+        }
+        Ok(())
     }
 
     /// Mutating admission (before the REST strategy).
@@ -195,7 +259,7 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&K>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if self.cfg.admission.is_none() {
+        if !self.admits() {
             return Ok(());
         }
         let mut ao = obj.to_admission();
@@ -214,7 +278,7 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&K>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if self.cfg.admission.is_none() {
+        if !self.admits() {
             return Ok(());
         }
         let ao = obj.to_admission();
@@ -231,7 +295,7 @@ impl<S: KvStore> ApiPipeline<S> {
         obj: &K,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if self.cfg.admission.is_none() {
+        if !self.admits() {
             return Ok(());
         }
         let a = Admit {
@@ -257,7 +321,7 @@ impl<S: KvStore> ApiPipeline<S> {
         obj: AdmissionObject,
         w: &WriteOpts<'_>,
     ) -> ApiResult<AdmissionObject> {
-        if self.cfg.admission.is_none() {
+        if !self.admits() {
             return Ok(obj);
         }
         let a = Admit {
@@ -272,5 +336,63 @@ impl<S: KvStore> ApiPipeline<S> {
         self.admit_validate_raw(&registry::PODS, &a, &obj, None, w)
             .await?;
         Ok(obj)
+    }
+
+    /// `CONNECT` admission (mutating, then validating) of a connect
+    /// subresource (upstream `ConnectResource`, `rest.go`): the decoded
+    /// options object (`PodExecOptions` with its `command` / `container` /
+    /// stream flags, `PodPortForwardOptions` with its `ports`, `*ProxyOptions`
+    /// with its `path`, …) of the target `(namespace, name, subresource)` is
+    /// handed to the chain and the plugins; the options a mutating plugin left
+    /// behind are returned, and are what the request then uses.
+    ///
+    /// `canonicalize` runs on the mutated options **between** the mutating
+    /// and the validating phase (and on the options themselves when no
+    /// admission is configured): validating plugins and the backend always see
+    /// the exact same canonical options (e.g. a proxied path whose `..`
+    /// segments a mutator re-introduced is cleaned before it is validated).
+    ///
+    /// # Errors
+    /// An admission rejection, options `canonicalize` refuses, or a mutating
+    /// plugin that replaced the options with another kind (`500`).
+    pub(crate) async fn admit_connect(
+        &self,
+        def: &ResourceDef,
+        target: (&str, &str, &str),
+        options: ConnectOptions,
+        identity: &Identity,
+        canonicalize: fn(&mut ConnectOptions) -> ApiResult<()>,
+    ) -> ApiResult<ConnectOptions> {
+        if !self.admits() {
+            let mut options = options;
+            canonicalize(&mut options)?;
+            return Ok(options);
+        }
+        let (ns, name, sub) = target;
+        let a = Admit {
+            op: AdmissionOperation::Connect,
+            ns,
+            name,
+            sub,
+        };
+        let w = WriteOpts::new(identity, false);
+        let kind = options.kind();
+        let meta = ObjectMeta {
+            name: name.to_owned(),
+            namespace: ns.to_owned(),
+            ..ObjectMeta::default()
+        };
+        let mut obj = AdmissionObject::connect(meta, options);
+        self.admit_mutate_raw(def, &a, &mut obj, None, &w).await?;
+        if let Some(o) = obj.as_connect_mut() {
+            canonicalize(o)?;
+        }
+        self.admit_validate_raw(def, &a, &obj, None, &w).await?;
+        match obj {
+            AdmissionObject::Connect(c) if c.options.kind() == kind => Ok(c.options),
+            _ => Err(ApiError::internal(format!(
+                "CONNECT admission replaced the {kind} object"
+            ))),
+        }
     }
 }

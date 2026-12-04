@@ -16,6 +16,11 @@
 //! * Watch frames are sent with backpressure, but every `send` races the
 //!   watch deadline (`timeoutSeconds`) and server shutdown, so a stalled
 //!   client can never pin the pump task.
+//! * Connect subresources (`pods/log|exec|attach|portforward`,
+//!   `pods|services|nodes/proxy`) are handed — after authentication and
+//!   impersonation, before any body is read — to the optional
+//!   [`NodeProxy`](crate::node_proxy::NodeProxy) ([`ApiServer::with_node_proxy`]);
+//!   connections are served with HTTP/1.1 upgrade support.
 //! * Discovery / OpenAPI documents answer `If-None-Match` with `304` and
 //!   carry their `ETag` / `Vary` / `Cache-Control` / `Content-Encoding`
 //!   headers ([`RestResponse::headers`](crate::rest::RestResponse)).
@@ -59,6 +64,7 @@ use tokio::time::Instant;
 
 use crate::auth::{AnonymousAuthenticator, Authenticator, Credentials, ImpersonationRequest};
 use crate::error::ApiError;
+use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
 use crate::rest::{RestReply, RestRequest, RestResponse, WatchOut, WatchResponse, error_response};
 
@@ -127,14 +133,19 @@ impl TlsConfig {
     }
 }
 
-/// Response body: a complete buffer, a bounded watch-frame channel, or no
-/// body at all.
+/// Response body error (only a streamed upstream body can fail).
+pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Response body: a complete buffer, a bounded watch-frame channel, a
+/// streamed node-proxy upstream body, or no body at all.
 #[derive(Debug)]
 pub enum ResBody {
     /// Complete body (taken on first poll).
     Full(Option<Bytes>),
     /// Streamed watch frames.
     Stream(mpsc::Receiver<Bytes>),
+    /// Streamed kubelet / backend body (`pods/log`, `*/proxy`).
+    Proxied(crate::node_proxy::ProxyBody),
     /// No body, and no exact size hint: hyper neither sends DATA nor
     /// synthesizes `Content-Length` (`HEAD`, `304`).
     Empty,
@@ -142,27 +153,34 @@ pub enum ResBody {
 
 impl Body for ResBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = BodyError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+            Self::Proxied(b) => Pin::new(b)
+                .poll_frame(cx)
+                .map(|o| o.map(|r| r.map_err(BodyError::from))),
             Self::Empty => Poll::Ready(None),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self, Self::Full(None) | Self::Empty)
+        match self {
+            Self::Proxied(b) => b.is_end_stream(),
+            _ => matches!(self, Self::Full(None) | Self::Empty),
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
+            Self::Proxied(b) => b.size_hint(),
             Self::Stream(_) | Self::Empty => SizeHint::default(),
         }
     }
@@ -202,6 +220,7 @@ struct Shared<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
     apf: Arc<ApfController>,
+    node_proxy: Option<Arc<NodeProxy>>,
     bookmark_interval: Duration,
     observer: Option<RequestObserver>,
     body_read_timeout: Duration,
@@ -214,6 +233,7 @@ pub struct ApiServer<S: KvStore> {
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
     apf: Arc<ApfController>,
+    node_proxy: Option<Arc<NodeProxy>>,
     tls: Option<Arc<rustls::ServerConfig>>,
     bookmark_interval: Duration,
     observer: Option<RequestObserver>,
@@ -224,6 +244,7 @@ impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ApiServer")
             .field("tls", &self.tls.is_some())
+            .field("node_proxy", &self.node_proxy.is_some())
             .field("bookmark_interval", &self.bookmark_interval)
             .field("body_read_timeout", &self.body_read_timeout)
             .finish_non_exhaustive()
@@ -274,6 +295,7 @@ where
             pipeline,
             authn: Arc::new(AnonymousAuthenticator),
             apf: Arc::new(ApfController::with_bootstrap(ApfConfig::default())),
+            node_proxy: None,
             tls: None,
             bookmark_interval: BOOKMARK_INTERVAL,
             observer: None,
@@ -299,6 +321,18 @@ where
     pub fn with_tls(mut self, tls: TlsConfig) -> Result<Self, ApiError> {
         self.tls = Some(Arc::new(tls.into_rustls()?));
         Ok(self)
+    }
+
+    /// Serves the connect subresources through `proxy` (otherwise they are
+    /// `404`, like any unknown subresource) and advertises them —
+    /// `pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
+    /// `nodes/proxy` — in legacy and aggregated discovery and OpenAPI
+    /// ([`ApiCatalog::set_connect_subresources`](crate::catalog::ApiCatalog::set_connect_subresources)).
+    #[must_use]
+    pub fn with_node_proxy(mut self, proxy: Arc<NodeProxy>) -> Self {
+        self.pipeline.catalog().set_connect_subresources(true);
+        self.node_proxy = Some(proxy);
+        self
     }
 
     /// Progress-bookmark cadence.
@@ -341,6 +375,7 @@ where
             pipeline: Arc::clone(&self.pipeline),
             authn: self.authn,
             apf: self.apf,
+            node_proxy: self.node_proxy,
             bookmark_interval: self.bookmark_interval,
             observer: self.observer,
             body_read_timeout: self.body_read_timeout,
@@ -442,7 +477,7 @@ where
         let certs = Arc::clone(&certs);
         async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
     });
-    let conn = builder.serve_connection(io, svc);
+    let conn = builder.serve_connection_with_upgrades(io, svc);
     tokio::pin!(conn);
     tokio::select! {
         _ = &mut conn => {}
@@ -740,6 +775,16 @@ where
         },
         Err(e) => return build(error_response(meta.accept, &e), meta.head),
     };
+    // Long-running connect/proxy subresources bypass APF seat acquisition
+    // (matching upstream Kubernetes APF longRunningRequestCheck semantics).
+    if let Some(np) = &shared.node_proxy {
+        if let Some(route) = ProxyRoute::parse(req.uri().path()) {
+            let stop = shared.stop.clone();
+            return Box::pin(np.serve(&shared.pipeline, &identity, route, req, stop))
+                .await
+                .unwrap_or_else(|e| build(error_response(meta.accept, &e), meta.head));
+        }
+    }
     let apf_req = crate::rest::apf_request_info(
         req.method().as_str(),
         meta.method,

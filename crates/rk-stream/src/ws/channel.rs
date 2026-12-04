@@ -20,7 +20,7 @@ use std::pin::{Pin, pin};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use super::frame::{CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec, opcode};
@@ -273,6 +273,13 @@ pub struct ExecWsOptions {
     /// not fit) and `set.tx` then drops at once, so unread stdin for a child that never
     /// reads it can neither hang the session nor pin its permits.
     pub drain_inbound_on_close: bool,
+    /// Fired once `set.rx` ended and every message it carried **plus** the
+    /// resulting normal `Close` frame have been written and flushed to the
+    /// transport — i.e. when only the peer's Close reply is still awaited.
+    /// A proxy bounds the close handshake from this point on, so a slow but
+    /// steadily draining peer never loses queued tail output. Not fired when
+    /// the pump ends for any other reason (peer Close first, errors).
+    pub local_close_flushed: Option<oneshot::Sender<()>>,
 }
 
 impl Default for ExecWsOptions {
@@ -282,6 +289,7 @@ impl Default for ExecWsOptions {
             ping_rx: None,
             resize_tx: None,
             drain_inbound_on_close: true,
+            local_close_flushed: None,
         }
     }
 }
@@ -415,7 +423,15 @@ where
         options.ping_rx,
         liveness_ping_rx,
     );
-    let writer = exec_write_loop(wr, role, codec, rx, ctrl_rx, live, ready);
+    let writer = exec_write_loop(
+        wr,
+        role,
+        codec,
+        (rx, ctrl_rx),
+        live,
+        ready,
+        options.local_close_flushed,
+    );
     // A reader failure queues `Close(1002)` for the writer: let the writer put it on the
     // wire (and flush, bounded by `pong_timeout`) before the reader's error is reported.
     // A writer error (Pong timeout, stalled write, EPIPE) cancels the reader immediately.
@@ -1135,11 +1151,12 @@ async fn exec_write_loop<W: AsyncWrite + Unpin>(
     mut wr: W,
     role: Role,
     codec: ExecCodec,
-    mut rx: mpsc::Receiver<ChannelMsg>,
-    mut ctrl: mpsc::Receiver<Message>,
+    queues: (mpsc::Receiver<ChannelMsg>, mpsc::Receiver<Message>),
     mut live: Liveness,
     ready: Option<StreamOptions>,
+    mut close_flushed: Option<oneshot::Sender<()>>,
 ) -> Result<()> {
+    let (mut rx, mut ctrl) = queues;
     let mut ws = WsCodec::new(role, usize::MAX);
     let mut buf = BytesMut::with_capacity(8 * 1024);
     if let Some(opts) = ready {
@@ -1158,6 +1175,12 @@ async fn exec_write_loop<W: AsyncWrite + Unpin>(
         if !buf.is_empty() {
             flush_guarded(&mut wr, &buf, &mut live).await?;
             buf.clear();
+            if !local_open {
+                // Every `set.rx` message and our Close are on the wire.
+                if let Some(t) = close_flushed.take() {
+                    let _sent = t.send(());
+                }
+            }
             // Re-check `ping_due` before `guard_idle`.
             continue;
         }
