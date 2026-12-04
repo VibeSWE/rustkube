@@ -281,6 +281,10 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
         cfg.generation,
         cfg.isolation.as_arg()
     );
+    // The run dir first: created 0700 when missing, else it must already be
+    // OUR private 0700 directory — an existing one is never chmod-ed (and
+    // nothing, not even `journal/`, is created inside a refused one).
+    crate::journal::prepare_private_dir(&cfg.run_dir)?;
     let support = probe_support(cfg.force_fallback)?;
     let (journal, report) = Journal::open(&cfg.run_dir.join("journal"), cfg.journal)?;
     emit!(
@@ -857,6 +861,7 @@ impl Rt {
     }
 
     fn bind_api(&mut self) -> io::Result<()> {
+        // Validated (never chmod-ed when it already exists): see `run`.
         crate::journal::prepare_private_dir(&self.cfg.run_dir)?;
         let l = transport::listen(&self.cfg.socket_path())?;
         epoll::add(
@@ -1302,5 +1307,36 @@ mod tests {
         assert_eq!(c.socket_path(), PathBuf::from("/run/rk/rt.sock"));
         assert!(RtConfig::parse(vec!["--anchor".into(), "a".into()], 1).is_err());
         assert!(RtConfig::parse(vec!["--bogus".into(), "x".into()], 1).is_err());
+    }
+
+    /// R3 P1-1: an EXISTING `--run-dir` that is not a private `0700`
+    /// directory (here `0755`) is refused at startup without changing its
+    /// mode, and nothing is created inside it.
+    #[test]
+    fn run_refuses_an_existing_0755_run_dir_without_chmod() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("rk-rt-run-0755-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = RtConfig::parse(
+            ["--anchor", "rk-test-none", "--run-dir"]
+                .into_iter()
+                .map(OsString::from)
+                .chain([dir.clone().into_os_string()])
+                .collect(),
+            1,
+        )
+        .unwrap();
+        let e = run(cfg).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("0755"), "{e}");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+            0o755,
+            "an existing run dir is never chmod-ed"
+        );
+        assert!(!dir.join("journal").exists(), "nothing created inside");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

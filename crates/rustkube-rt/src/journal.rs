@@ -57,7 +57,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::api::{
@@ -306,22 +306,158 @@ fn open_append(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Creates `dir` (`0700`) and tightens an existing one via `fchmod`.
+/// Makes `dir` a private (`0700`, owned by the effective uid) directory
+/// WITHOUT ever changing the permissions of a directory that already exists.
+/// See [`open_private_dir`].
 ///
 /// # Errors
-/// `mkdir`/`open`/`fchmod` failure.
+/// See [`open_private_dir`].
 pub fn prepare_private_dir(dir: &Path) -> io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let fd = rustix::fs::open(
-        dir,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+    open_private_dir(dir).map(drop)
+}
+
+#[cold]
+#[inline(never)]
+fn private_dir_err(kind: io::ErrorKind, dir: &Path, what: &str) -> io::Error {
+    io::Error::new(kind, format!("private dir {}: {what}", dir.display()))
+}
+
+fn dir_flags() -> rustix::fs::OFlags {
+    rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC
+}
+
+/// Opens `dir` as a private directory and returns its pinned fd.
+///
+/// The path is walked one component at a time with
+/// `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` relative to the previous
+/// component's fd (a pathname is never re-resolved, so swapping an ancestor
+/// mid-walk cannot redirect a mutation):
+///
+/// * a MISSING component is created with `mkdirat(0700)`, re-opened
+///   `O_NOFOLLOW`, verified with `fstat` (a directory owned by the effective
+///   uid) and only then `fchmod(fd, 0700)`ed — through THAT fd, and only
+///   because this call created it;
+/// * a pre-existing *ancestor* symlink (e.g. `/var/run -> /run`) is followed
+///   once; the final component must be a real directory;
+/// * an EXISTING final directory is never modified: `fstat` on its pinned fd
+///   must show it owned by the effective uid with permission bits exactly
+///   `0700`, else it is refused (`PermissionDenied`) — so a `--run-dir` that
+///   names, or was swapped to, a shared / foreign directory is never
+///   `chmod`ed.
+///
+/// # Errors
+/// `InvalidInput` for a path with `..`; `PermissionDenied` for an existing
+/// directory that is foreign or not `0700`; `AlreadyExists` when the final
+/// component is a symlink or not a directory; else the `openat` / `mkdirat`
+/// / `fstat` / `fchmod` failure.
+pub fn open_private_dir(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::path::Component;
+    let mut names = Vec::new();
+    for c in dir.components() {
+        match c {
+            Component::Normal(n) => names.push(n),
+            Component::ParentDir => {
+                return Err(private_dir_err(
+                    io::ErrorKind::InvalidInput,
+                    dir,
+                    "`..` is not allowed",
+                ));
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    let start = if dir.is_absolute() { "/" } else { "." };
+    let mut cur = rustix::fs::open(
+        start,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
     )?;
-    rustix::fs::fchmod(&fd, rustix::fs::Mode::from_raw_mode(0o700))?;
-    Ok(())
+    let mut created_last = false;
+    let last = names.len().saturating_sub(1);
+    for (i, name) in names.iter().enumerate() {
+        let is_last = i == last;
+        let mut made = false;
+        let next = match rustix::fs::openat(&cur, *name, dir_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                match rustix::fs::mkdirat(&cur, *name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => made = true,
+                    Err(Errno::EXIST) => {} // raced: someone else's, never chmod-ed
+                    Err(e) => return Err(e.into()),
+                }
+                rustix::fs::openat(&cur, *name, dir_flags(), Mode::empty())?
+            }
+            Err(Errno::LOOP | Errno::NOTDIR) if !is_last => {
+                // A pre-existing symlinked ancestor: followed once, then pinned.
+                rustix::fs::openat(
+                    &cur,
+                    *name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?
+            }
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                return Err(private_dir_err(
+                    io::ErrorKind::AlreadyExists,
+                    dir,
+                    "is a symlink or not a directory",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if made {
+            let st = rustix::fs::fstat(&next)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_uid != euid {
+                return Err(private_dir_err(
+                    io::ErrorKind::PermissionDenied,
+                    dir,
+                    "a component changed under us right after mkdir (not our directory)",
+                ));
+            }
+            // Freshly created by THIS call and verified through its own fd.
+            rustix::fs::fchmod(&next, Mode::from_raw_mode(0o700))?;
+            created_last = is_last;
+        }
+        cur = next;
+    }
+    if !created_last {
+        let st = rustix::fs::fstat(&cur)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            return Err(private_dir_err(
+                io::ErrorKind::AlreadyExists,
+                dir,
+                "not a directory",
+            ));
+        }
+        if st.st_uid != euid {
+            return Err(private_dir_err(
+                io::ErrorKind::PermissionDenied,
+                dir,
+                &format!(
+                    "owned by uid {} (not the effective uid {euid}); refusing to use it",
+                    st.st_uid
+                ),
+            ));
+        }
+        let mode = st.st_mode & 0o777;
+        if mode != 0o700 {
+            return Err(private_dir_err(
+                io::ErrorKind::PermissionDenied,
+                dir,
+                &format!(
+                    "has mode {mode:04o}, not 0700; an existing directory is never chmod-ed \
+                     (use a dedicated directory, created 0700 when missing)"
+                ),
+            ));
+        }
+    }
+    Ok(cur)
 }
 
 /// Frames one journal record (`len`, `crc`, `body`) into `out`.
@@ -1457,5 +1593,54 @@ mod tests {
             prop_assert_eq!(bodies.len(), expect);
             prop_assert_eq!(valid, ends.iter().copied().filter(|&e| e <= cut).max().unwrap_or(0));
         }
+    }
+
+    /// R3 P1-1: `Journal::open` (and every private-dir user) creates a
+    /// MISSING directory `0700`, but refuses an EXISTING `0755` or foreign
+    /// directory WITHOUT changing its mode; an existing private `0700`
+    /// directory of ours is accepted unchanged.
+    #[test]
+    fn private_dir_refuses_an_existing_0755_directory_without_chmod() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let base = tmpdir("private-0755");
+        // Missing (ancestors too): created 0700.
+        let fresh = base.join("a/journal");
+        let (j, _) = Journal::open(&fresh, JournalLimits::default()).unwrap();
+        drop(j);
+        assert_eq!(mode(&fresh), 0o700);
+        assert_eq!(mode(&base.join("a")), 0o700);
+        // Existing private 0700: accepted, unchanged.
+        let (j, _) = Journal::open(&fresh, JournalLimits::default()).unwrap();
+        drop(j);
+        assert_eq!(mode(&fresh), 0o700);
+        // Existing 0755: refused, never chmod-ed, nothing created inside.
+        let shared = base.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = Journal::open(&shared, JournalLimits::default()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(mode(&shared), 0o755, "existing directory never chmod-ed");
+        assert!(!shared.join(JOURNAL_FILE).exists());
+        assert!(prepare_private_dir(&shared).is_err());
+        assert_eq!(mode(&shared), 0o755);
+        // A symlinked final component is refused; `..` too.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        assert!(prepare_private_dir(&link).is_err());
+        assert_eq!(
+            prepare_private_dir(&base.join("a/../a"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // A foreign-owned existing directory (root's `/`, when unprivileged).
+        if !rustix::process::geteuid().is_root() {
+            assert_eq!(
+                prepare_private_dir(Path::new("/usr")).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

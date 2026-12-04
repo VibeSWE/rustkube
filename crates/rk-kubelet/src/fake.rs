@@ -1181,6 +1181,8 @@ struct RtState {
     /// `spawn_blocking` job, and outlives a dropped caller future.
     remove_sandbox_delay: BTreeMap<String, Duration>,
     unhealthy: bool,
+    /// `list_sandboxes` never answers (see [`FakeRuntime::set_wedged`]).
+    wedged: bool,
     events: Option<mpsc::Sender<RuntimeEvent>>,
     /// Pods with a leaked container rootfs (no sandbox record).
     leaked: BTreeSet<String>,
@@ -1307,6 +1309,7 @@ impl FakeRuntime {
                     fail_remove_sandbox: 0,
                     remove_sandbox_delay: BTreeMap::new(),
                     unhealthy: false,
+                    wedged: false,
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
@@ -1425,6 +1428,12 @@ impl FakeRuntime {
     /// `false` makes `list_sandboxes` fail (runtime health check).
     pub fn set_healthy(&self, healthy: bool) {
         lock(&self.inner.state).unhealthy = !healthy;
+    }
+
+    /// `true` makes `list_sandboxes` hang forever (a WEDGED runtime: alive,
+    /// but its API never answers).
+    pub fn set_wedged(&self, wedged: bool) {
+        lock(&self.inner.state).wedged = wedged;
     }
 
     /// Simulates an out-of-band sandbox loss (e.g. runtime restart): the
@@ -1647,23 +1656,31 @@ impl PodRuntime for FakeRuntime {
 
     fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
         let st = lock(&self.inner.state);
-        if st.unhealthy {
-            drop(st);
-            return ready(Err(rt_err("runtime is down")));
-        }
-        let out = st
-            .sandboxes
-            .values()
-            .map(|(cfg, ready_, created)| SandboxInfo {
-                pod_uid: cfg.pod_uid.clone(),
-                name: cfg.name.clone(),
-                namespace: cfg.namespace.clone(),
-                ready: *ready_,
-                created_ns: *created,
-            })
-            .collect();
+        let out = if st.wedged {
+            None
+        } else if st.unhealthy {
+            Some(Err(rt_err("runtime is down")))
+        } else {
+            Some(Ok(st
+                .sandboxes
+                .values()
+                .map(|(cfg, ready_, created)| SandboxInfo {
+                    pod_uid: cfg.pod_uid.clone(),
+                    name: cfg.name.clone(),
+                    namespace: cfg.namespace.clone(),
+                    ready: *ready_,
+                    created_ns: *created,
+                })
+                .collect()))
+        };
         drop(st);
-        ready(Ok(out))
+        async move {
+            match out {
+                Some(r) => r,
+                // Wedged: never answers.
+                None => core::future::pending().await,
+            }
+        }
     }
 
     fn create_container(&self, cfg: &ContainerConfig) -> impl Future<Output = Result<()>> + Send {

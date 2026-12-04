@@ -33,6 +33,29 @@ use crate::volumes::VolumeManager;
 /// Probe-result queue depth.
 const PROBE_QUEUE: usize = 1024;
 
+/// Bound on a runtime reachability check (`list_sandboxes`) during the
+/// shutdown teardown: a WEDGED runtime (alive, but its listener stalled /
+/// never answering) is treated as unreachable past it, so the teardown
+/// promptly continues OFFLINE and the caller can go on to stop (and, if
+/// needed, `SIGKILL`) the runtime.
+pub const SHUTDOWN_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `list_sandboxes`, bounded by [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`] (a timeout
+/// is an error, i.e. "runtime unreachable").
+async fn list_sandboxes_bounded<R: PodRuntime>(rt: &R) -> Result<Vec<crate::runtime::SandboxInfo>> {
+    tokio::time::timeout(SHUTDOWN_RUNTIME_PROBE_TIMEOUT, rt.list_sandboxes())
+        .await
+        .unwrap_or_else(|_| {
+            Err(err(
+                ErrorKind::Runtime,
+                format!(
+                    "runtime did not answer list_sandboxes within {}ms (wedged)",
+                    SHUTDOWN_RUNTIME_PROBE_TIMEOUT.as_millis()
+                ),
+            ))
+        })
+}
+
 /// Counters exposed for tests / metrics.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct KubeletStats {
@@ -424,7 +447,9 @@ impl<E: KubeletEnv> Kubelet<E> {
     /// bypass CNI `DEL` and leak veths, IPAM leases, netns pins and mounts.
     ///
     /// **Runtime unreachable** (e.g. its supervisor was killed with live
-    /// pods and the runtime exited with it): the inventory never bails out.
+    /// pods and the runtime exited with it — or it is wedged and does not
+    /// answer `list_sandboxes` within [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`]):
+    /// the inventory never bails out.
     /// Every pod known from the kubelet's in-memory state (pod cache, pod
     /// workers) and the on-host inventory (leaked rootfs markers, pinned
     /// sandbox namespaces) is torn down OFFLINE instead
@@ -451,7 +476,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         let rt = &sh.deps.runtime;
         let mut first_err: Option<Error> = None;
         let mut uids: BTreeSet<String> = BTreeSet::new();
-        let mut offline = match rt.list_sandboxes().await {
+        let mut offline = match list_sandboxes_bounded(rt.as_ref()).await {
             Ok(list) => {
                 uids.extend(list.into_iter().map(|s| s.pod_uid));
                 false
@@ -525,7 +550,11 @@ impl<E: KubeletEnv> Kubelet<E> {
             return teardown_pod_offline(sh, uid, claim).await;
         }
         let res = teardown_pod_runtime(sh, uid, Arc::clone(&claim)).await;
-        if res.is_err() && sh.deps.runtime.list_sandboxes().await.is_err() {
+        if res.is_err()
+            && list_sandboxes_bounded(sh.deps.runtime.as_ref())
+                .await
+                .is_err()
+        {
             // The runtime died mid-teardown: finish this pod (and every
             // remaining one) offline.
             *offline = true;

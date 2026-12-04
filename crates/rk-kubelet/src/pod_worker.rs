@@ -2095,8 +2095,10 @@ pub(crate) async fn teardown_pod_runtime<E: KubeletEnv, C: Send + Sync + 'static
 /// without it ([`crate::runtime::PodRuntime::kill_pod_offline`]), releases
 /// the pod network (CNI `DEL` through the still-pinned netns), then
 /// releases the on-host sandbox state (netns unpin, rootfs overlay unmount,
-/// pod cgroup; [`crate::runtime::PodRuntime::release_pod_offline`]). Every
-/// step is attempted; the first error wins. Same claim contract as
+/// pod cgroup; [`crate::runtime::PodRuntime::release_pod_offline`]). The
+/// first error wins. A failed CNI `DEL` stops BEFORE the release: the netns
+/// pin is retained so the `DEL` can be retried against the same netns
+/// (`crate::adapters` CNI retry contract). Same claim contract as
 /// [`cleanup_orphan`].
 pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static>(
     sh: &Shared<E>,
@@ -2115,7 +2117,11 @@ pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static
         ..NetworkAttachment::default()
     };
     if let Err(e) = sh.deps.network.teardown_held(&att, hold()).await {
-        first.get_or_insert(e);
+        // CNI retry contract: a failed `DEL` must be retried against the
+        // SAME netns, so its pin (and the rest of the sandbox state) is
+        // RETAINED — `release_pod_offline` (which unpins it) is skipped and
+        // the error returned; a later teardown retries the `DEL` first.
+        return Err(first.unwrap_or(e));
     }
     if let Err(e) = rt.release_pod_offline(pod_uid, hold()).await {
         first.get_or_insert(e);

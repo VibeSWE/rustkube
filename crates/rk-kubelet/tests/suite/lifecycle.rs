@@ -375,3 +375,82 @@ async fn shutdown_teardown_with_a_dead_runtime_releases_every_pod_offline() {
     h.rt.set_unreadable_markers(0);
     assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 0);
 }
+
+/// R3 P1-5: offline teardown whose CNI `DEL` FAILS retains the netns pin
+/// (the sandbox state is not released — the `DEL` must be retried against
+/// the same netns) and returns the error; the retry then completes.
+#[tokio::test(start_paused = true)]
+async fn offline_teardown_retains_the_netns_pin_when_cni_del_fails() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    h.rt.set_healthy(false);
+    h.net.fail_teardowns(1);
+
+    let e = h
+        .kubelet
+        .teardown_all_pods_for_shutdown()
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("injected failure"), "{e}");
+    let ops = h.rt.op_names();
+    assert!(
+        ops.contains(&format!("kill_pod_offline {uid}")),
+        "processes still stopped: {ops:?}"
+    );
+    assert!(
+        !ops.contains(&format!("release_pod_offline {uid}")),
+        "netns never unpinned after a failed DEL: {ops:?}"
+    );
+    assert_eq!(
+        h.rt.sandbox_uids(),
+        core::slice::from_ref(&uid),
+        "netns pin / sandbox state retained for the DEL retry"
+    );
+    assert!(h.net.attached().contains(&uid), "attachment still held");
+
+    // Retry: the DEL succeeds against the retained netns, then release.
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(!h.net.attached().contains(&uid));
+}
+
+/// R3 P1-4: a WEDGED runtime (alive, its API never answers) no longer
+/// blocks the shutdown teardown: `list_sandboxes` is bounded, the pod is
+/// torn down OFFLINE promptly, and the caller can go on to stop the
+/// runtime.
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_with_a_wedged_runtime_goes_offline_promptly() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    h.rt.set_wedged(true);
+    let t0 = tokio::time::Instant::now();
+    let done = tokio::time::timeout(
+        rk_kubelet::manager::SHUTDOWN_RUNTIME_PROBE_TIMEOUT * 3,
+        h.kubelet.teardown_all_pods_for_shutdown(),
+    )
+    .await
+    .expect("teardown never hangs on a wedged runtime");
+    assert_eq!(done.unwrap(), 1);
+    assert!(t0.elapsed() < rk_kubelet::manager::SHUTDOWN_RUNTIME_PROBE_TIMEOUT * 2);
+    let ops = h.rt.op_names();
+    assert!(
+        ops.contains(&format!("release_pod_offline {uid}")),
+        "torn down offline: {ops:?}"
+    );
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+}

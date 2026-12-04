@@ -64,7 +64,9 @@
 //!    anchor and every member within [`STOP_GRACE`], escalates to `SIGKILL`
 //!    (whole process group + every pinned pidfd) past it and confirms the
 //!    exits within [`KILL_CONFIRM`], reaps the anchor with a bounded
-//!    `try_wait` poll, then `cgroup.kill`s and removes the owned subtree. The
+//!    `try_wait` poll, then `cgroup.kill`s and removes the owned subtree —
+//!    every destructive step relative to the subtree's pinned, `(st_dev,
+//!    st_ino)`-verified fd (see [`OwnedCgroup`]), never by pathname. The
 //!    recovery record is deleted ONLY when both the process exits were
 //!    confirmed and the subtree was removed.
 
@@ -619,27 +621,56 @@ impl AnchorExitWatch {
     }
 }
 
-/// `(st_dev, st_ino)` of a directory, through an `O_NOFOLLOW` fd.
-fn dir_identity(path: &Path) -> Result<(u64, u64), Errno> {
-    let fd = rustix::fs::open(path, dir_open_flags(), Mode::empty())?;
-    let st = rustix::fs::fstat(&fd)?;
+/// `(st_dev, st_ino)` of an open fd.
+fn fd_identity(fd: &OwnedFd) -> Result<(u64, u64), Errno> {
+    let st = rustix::fs::fstat(fd)?;
     Ok((st.st_dev, st.st_ino))
 }
+
+/// Maximum nesting below an owned subtree root that [`OwnedCgroup::reap`]
+/// descends into (pod → container cgroups are 2 levels deep).
+const CGROUP_MAX_DEPTH: usize = 16;
 
 /// An instance-owned cgroup v2 subtree
 /// (`<parent>/`[`OWNED_CGROUP_PREFIX`]`<pid>-<nonce>`), the ONLY cgroup a
 /// managed runtime ever kills or removes.
+///
+/// It is **fd-pinned**: the parent dirfd and the subtree root's own
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` fd (whose `fstat` matched the
+/// recorded `(st_dev, st_ino)`) are kept open for its whole lifetime, and
+/// every destructive operation — the `cgroup.kill` write, the bottom-up
+/// descendant `rmdir`s and the final removal of the root — is performed
+/// RELATIVE to those verified fds (`openat` / `unlinkat`), never by
+/// re-resolving a pathname. The final `unlinkat(parent, name, REMOVEDIR)`
+/// happens only after re-verifying that `name` still resolves to the
+/// pinned inode: a directory that replaced it at the same path is never
+/// touched.
 #[derive(Debug)]
 pub struct OwnedCgroup {
     path: PathBuf,
+    parent_fd: OwnedFd,
+    name: String,
+    fd: OwnedFd,
     dev: u64,
     ino: u64,
+}
+
+/// Outcome of [`OwnedCgroup::open_verified`].
+#[derive(Debug)]
+enum PinOutcome {
+    /// Opened and `(st_dev, st_ino)` matched.
+    Pinned(OwnedCgroup),
+    /// Nothing at the path (or the parent is gone).
+    Gone,
+    /// The name now belongs to a different directory.
+    Replaced,
 }
 
 impl OwnedCgroup {
     /// Creates a fresh subtree under `parent` (created if missing, with the
     /// `memory` + `pids` controllers — and `cpu` when delegated — enabled for
-    /// its children). `mkdir` is exclusive: an existing name is never reused.
+    /// its children). `mkdirat` is exclusive: an existing name is never
+    /// reused. The parent dirfd and the new root's fd are pinned.
     ///
     /// # Errors
     /// [`ServerError`] when `parent` cannot be prepared or no unique child
@@ -653,15 +684,31 @@ impl OwnedCgroup {
         }
         std::fs::create_dir_all(parent)
             .map_err(|e| err_server(format!("create cgroup parent {}: {e}", parent.display())))?;
-        let ctl = parent.join("cgroup.subtree_control");
-        if ctl.exists() {
-            std::fs::write(&ctl, "+memory +pids").map_err(|e| {
-                err_server(format!(
-                    "enable memory+pids controllers in {}: {e}",
-                    ctl.display()
-                ))
-            })?;
-            let _cpu = std::fs::write(&ctl, "+cpu"); // best effort: host may not delegate cpu
+        let parent_fd = rustix::fs::open(parent, dir_open_flags(), Mode::empty())
+            .map_err(|e| err_server(format!("open cgroup parent {}: {e}", parent.display())))?;
+        match rustix::fs::openat(
+            &parent_fd,
+            "cgroup.subtree_control",
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(ctl) => {
+                let mut ctl = File::from(ctl);
+                ctl.write_all(b"+memory +pids").map_err(|e| {
+                    err_server(format!(
+                        "enable memory+pids controllers in {}: {e}",
+                        parent.join("cgroup.subtree_control").display()
+                    ))
+                })?;
+                let _cpu = ctl.write_all(b"+cpu"); // best effort: host may not delegate cpu
+            }
+            Err(Errno::NOENT) => {} // not a cgroupfs directory (tests)
+            Err(e) => {
+                return Err(err_server(format!(
+                    "open {}: {e}",
+                    parent.join("cgroup.subtree_control").display()
+                )));
+            }
         }
         let pid = std::process::id();
         let mut last = None;
@@ -673,21 +720,39 @@ impl OwnedCgroup {
                 "{OWNED_CGROUP_PREFIX}{pid}-{:016x}",
                 u64::from_le_bytes(nonce)
             );
-            let path = parent.join(name);
-            match std::fs::create_dir(&path) {
+            let path = parent.join(&name);
+            match rustix::fs::mkdirat(&parent_fd, name.as_str(), Mode::from_raw_mode(0o755)) {
                 Ok(()) => {
-                    return match dir_identity(&path) {
-                        Ok((dev, ino)) => Ok(Self { path, dev, ino }),
+                    let pinned = rustix::fs::openat(
+                        &parent_fd,
+                        name.as_str(),
+                        dir_open_flags(),
+                        Mode::empty(),
+                    )
+                    .and_then(|fd| fd_identity(&fd).map(|id| (fd, id)));
+                    return match pinned {
+                        Ok((fd, (dev, ino))) => Ok(Self {
+                            path,
+                            parent_fd,
+                            name,
+                            fd,
+                            dev,
+                            ino,
+                        }),
                         Err(e) => {
-                            let _rm = std::fs::remove_dir(&path);
+                            let _rm = rustix::fs::unlinkat(
+                                &parent_fd,
+                                name.as_str(),
+                                rustix::fs::AtFlags::REMOVEDIR,
+                            );
                             Err(err_server(format!(
-                                "stat owned cgroup {}: {e}",
+                                "open owned cgroup {}: {e}",
                                 path.display()
                             )))
                         }
                     };
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+                Err(Errno::EXIST) => last = Some(Errno::EXIST),
                 Err(e) => {
                     return Err(err_server(format!(
                         "create owned cgroup {}: {e}",
@@ -703,6 +768,54 @@ impl OwnedCgroup {
         )))
     }
 
+    /// Opens `<parent>/<name>` through a parent dirfd with
+    /// `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and pins it ONLY when
+    /// its `fstat` matches `(dev, ino)`.
+    fn open_verified(path: &Path, dev: u64, ino: u64) -> Result<PinOutcome, ServerError> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(OsStr::to_str))
+        else {
+            return Err(err_server(format!(
+                "owned cgroup path {} has no parent or a non-UTF-8 name",
+                path.display()
+            )));
+        };
+        let parent_fd = match rustix::fs::open(parent, dir_open_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(PinOutcome::Gone),
+            Err(e) => {
+                return Err(err_server(format!(
+                    "open cgroup parent {}: {e}",
+                    parent.display()
+                )));
+            }
+        };
+        let fd = match rustix::fs::openat(&parent_fd, name, dir_open_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(PinOutcome::Gone),
+            // A symlink / file now sits at the name: not our directory.
+            Err(Errno::LOOP | Errno::NOTDIR) => return Ok(PinOutcome::Replaced),
+            Err(e) => {
+                return Err(err_server(format!(
+                    "open owned cgroup {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let id = fd_identity(&fd)
+            .map_err(|e| err_server(format!("fstat owned cgroup {}: {e}", path.display())))?;
+        if id != (dev, ino) {
+            return Ok(PinOutcome::Replaced);
+        }
+        Ok(PinOutcome::Pinned(Self {
+            path: path.to_path_buf(),
+            parent_fd,
+            name: name.to_owned(),
+            fd,
+            dev,
+            ino,
+        }))
+    }
+
     /// The subtree root (rt's `--cgroup-parent`).
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -715,81 +828,176 @@ impl OwnedCgroup {
         (self.dev, self.ino)
     }
 
-    /// `cgroup.kill` on the owned subtree, then removes it bottom-up
-    /// (including its root). Never touches the parent or any sibling.
+    /// What `name` in the pinned parent resolves to NOW.
+    fn name_state(&self) -> Result<NameState, Errno> {
+        match rustix::fs::openat(
+            &self.parent_fd,
+            self.name.as_str(),
+            dir_open_flags(),
+            Mode::empty(),
+        ) {
+            Ok(fd) if fd_identity(&fd)? == (self.dev, self.ino) => Ok(NameState::Ours),
+            Ok(_) | Err(Errno::LOOP | Errno::NOTDIR) => Ok(NameState::Replaced),
+            Err(Errno::NOENT) => Ok(NameState::Gone),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `cgroup.kill` on the owned subtree (through the pinned root fd), then
+    /// removes it bottom-up — descendants via `openat` + `unlinkat(REMOVEDIR)`
+    /// relative to the pinned fd, the root itself via
+    /// `unlinkat(parent_fd, name, REMOVEDIR)` only after re-verifying that
+    /// `name` still names the pinned inode. Never touches the parent, any
+    /// sibling, or a directory that replaced the subtree at its path (the
+    /// pinned — possibly renamed — subtree itself is still killed and
+    /// emptied through its fd, but its name is never removed then).
     ///
     /// # Errors
-    /// [`ServerError`] when `cgroup.kill` fails or the subtree is still not
-    /// removable after `within`.
+    /// [`ServerError`] when the subtree's path now names a DIFFERENT
+    /// directory (nothing at that path is touched), `cgroup.kill` fails, or
+    /// the subtree is still not removable after `within`.
     pub fn reap(&self, within: Duration) -> Result<(), ServerError> {
-        reap_owned_cgroup(&self.path, within)
-    }
-}
-
-/// See [`OwnedCgroup::reap`]. Errors are propagated, never swallowed.
-fn reap_owned_cgroup(root: &Path, within: Duration) -> Result<(), ServerError> {
-    match std::fs::symlink_metadata(root) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(err_server(format!("stat {}: {e}", root.display()))),
-        Ok(m) if !m.file_type().is_dir() => {
-            return Err(err_server(format!(
-                "owned cgroup {} is not a directory",
-                root.display()
-            )));
-        }
-        Ok(_) => {}
-    }
-    let kill = root.join("cgroup.kill");
-    if kill.exists() {
-        match std::fs::write(&kill, "1") {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(err_server(format!("write {}: {e}", kill.display())));
-            }
-        }
-    }
-    let deadline = Instant::now() + within;
-    loop {
-        let mut dirs = Vec::new();
-        collect_dirs(root, &mut dirs);
-        // Deepest first, the owned root last.
-        dirs.sort_by_key(|d| core::cmp::Reverse(d.components().count()));
-        dirs.push(root.to_path_buf());
-        let mut last_err = None;
-        for d in &dirs {
-            match std::fs::remove_dir(d) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => last_err = Some((d.clone(), e)),
-            }
-        }
-        let Some((d, e)) = last_err else {
-            return Ok(());
+        let refuse_replaced = || {
+            err_server(format!(
+                "owned cgroup {} was replaced by a different directory (expected st_dev={} \
+                 st_ino={}); refusing to touch it",
+                self.path.display(),
+                self.dev,
+                self.ino
+            ))
         };
-        if Instant::now() >= deadline {
-            return Err(err_server(format!(
-                "owned cgroup {} not removable after {}ms: rmdir {}: {e}",
-                root.display(),
-                within.as_millis(),
-                d.display()
-            )));
+        // `cgroup.kill` of OUR (pinned) subtree, wherever its name now is —
+        // never of whatever directory a pathname resolves to now.
+        match rustix::fs::openat(
+            &self.fd,
+            "cgroup.kill",
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(kill) => File::from(kill).write_all(b"1").map_err(|e| {
+                err_server(format!(
+                    "write {}: {e}",
+                    self.path.join("cgroup.kill").display()
+                ))
+            })?,
+            // Not a cgroupfs directory, or the subtree is already removed.
+            Err(Errno::NOENT) => {}
+            Err(e) => {
+                return Err(err_server(format!(
+                    "open {}: {e}",
+                    self.path.join("cgroup.kill").display()
+                )));
+            }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + within;
+        loop {
+            let res = remove_descendants(&self.fd, &self.path, 0).and_then(|()| {
+                match self.name_state() {
+                    Ok(NameState::Gone) => Ok(()),
+                    Ok(NameState::Replaced) => Err(RemoveErr::Replaced),
+                    Ok(NameState::Ours) => match rustix::fs::unlinkat(
+                        &self.parent_fd,
+                        self.name.as_str(),
+                        rustix::fs::AtFlags::REMOVEDIR,
+                    ) {
+                        Ok(()) | Err(Errno::NOENT) => Ok(()),
+                        Err(e) => Err(RemoveErr::Io(self.path.clone(), e)),
+                    },
+                    Err(e) => Err(RemoveErr::Io(self.path.clone(), e)),
+                }
+            });
+            let (d, e) = match res {
+                Ok(()) => return Ok(()),
+                Err(RemoveErr::Replaced) => return Err(refuse_replaced()),
+                Err(RemoveErr::Io(d, e)) => (d, e),
+            };
+            if Instant::now() >= deadline {
+                return Err(err_server(format!(
+                    "owned cgroup {} not removable after {}ms: rmdir {}: {e}",
+                    self.path.display(),
+                    within.as_millis(),
+                    d.display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
-fn collect_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        if e.file_type().is_ok_and(|t| t.is_dir()) {
-            let p = e.path();
-            collect_dirs(&p, out);
-            out.push(p);
+/// What an owned subtree's name in its pinned parent resolves to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NameState {
+    /// The pinned inode.
+    Ours,
+    /// Nothing.
+    Gone,
+    /// A different directory (or a symlink / file).
+    Replaced,
+}
+
+/// Why one removal pass of an owned subtree did not finish.
+#[derive(Debug)]
+enum RemoveErr {
+    /// The subtree's name now belongs to a different directory.
+    Replaced,
+    /// A descendant (or the root) could not be opened / removed yet.
+    Io(PathBuf, Errno),
+}
+
+/// Removes every descendant directory of the pinned `dir` bottom-up, each
+/// one opened with `openat(O_DIRECTORY | O_NOFOLLOW)` relative to its
+/// (pinned) parent and removed with `unlinkat(parent, name, REMOVEDIR)`.
+/// Non-directory entries (cgroupfs interface files) are left alone;
+/// symlinks are never followed. `shown` is only used in error messages.
+fn remove_descendants(dir: &OwnedFd, shown: &Path, depth: usize) -> Result<(), RemoveErr> {
+    if depth > CGROUP_MAX_DEPTH {
+        return Err(RemoveErr::Io(shown.to_path_buf(), Errno::LOOP));
+    }
+    let entries =
+        rustix::fs::Dir::read_from(dir).map_err(|e| RemoveErr::Io(shown.to_path_buf(), e))?;
+    let mut subdirs: Vec<std::ffi::CString> = Vec::new();
+    for ent in entries {
+        let ent = ent.map_err(|e| RemoveErr::Io(shown.to_path_buf(), e))?;
+        let name = ent.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let is_dir = match ent.file_type() {
+            FileType::Directory => true,
+            FileType::Unknown => {
+                rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory)
+            }
+            _ => false,
+        };
+        if is_dir {
+            subdirs.push(name.to_owned());
         }
     }
+    let mut first: Option<RemoveErr> = None;
+    for name in &subdirs {
+        let child_shown = shown.join(OsStr::new(&*name.to_string_lossy()));
+        match rustix::fs::openat(dir, name.as_c_str(), dir_open_flags(), Mode::empty()) {
+            Ok(child) => {
+                if let Err(e) = remove_descendants(&child, &child_shown, depth + 1) {
+                    first.get_or_insert(e);
+                    continue;
+                }
+            }
+            Err(Errno::NOENT) => continue,
+            Err(e) => {
+                first.get_or_insert(RemoveErr::Io(child_shown, e));
+                continue;
+            }
+        }
+        match rustix::fs::unlinkat(dir, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => {
+                first.get_or_insert(RemoveErr::Io(child_shown, e));
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// The crash-recovery record (`<run-dir>/`[`OWNED_CGROUP_STATE_FILE`]),
@@ -968,25 +1176,18 @@ pub fn recover_recorded_cgroup(
             cgroup_parent.display()
         )));
     }
-    match dir_identity(path) {
-        Err(Errno::NOENT) => {
+    // Pin the recorded cgroup (parent dirfd + `openat(O_NOFOLLOW)` child
+    // fd, `fstat` == recorded identity) and reap it THROUGH those fds: no
+    // pathname is ever re-resolved for `cgroup.kill` or the removals.
+    let pinned = match OwnedCgroup::open_verified(path, rec.cgroup_dev, rec.cgroup_ino)? {
+        PinOutcome::Pinned(c) => c,
+        PinOutcome::Gone | PinOutcome::Replaced => {
+            // Gone, or the name now belongs to a different cgroup: not ours.
             run.unlink(OWNED_CGROUP_STATE_FILE)?;
             return Ok(Recovery::DroppedStale);
         }
-        Err(e) => {
-            return Err(err_server(format!(
-                "stat recorded cgroup {}: {e}",
-                path.display()
-            )));
-        }
-        Ok(id) if id != (rec.cgroup_dev, rec.cgroup_ino) => {
-            // The name now belongs to a different cgroup: not ours.
-            run.unlink(OWNED_CGROUP_STATE_FILE)?;
-            return Ok(Recovery::DroppedStale);
-        }
-        Ok(_) => {}
-    }
-    reap_owned_cgroup(path, Duration::from_secs(5))?;
+    };
+    pinned.reap(Duration::from_secs(5))?;
     run.unlink(OWNED_CGROUP_STATE_FILE)?;
     Ok(Recovery::Reaped(path.clone()))
 }
@@ -1013,14 +1214,94 @@ fn reap_child_bounded_sync(child: &mut Child, within: Duration) -> io::Result<Ex
     }
 }
 
+/// Stops an anchor that could not be pinned by a pidfd (a failed spawn):
+/// `SIGKILL`s its whole process group (errors other than `ESRCH` are
+/// reported), `SIGKILL`s the anchor itself, waits — bounded by `within` —
+/// until no live member of the group is left, and reaps the anchor with a
+/// bounded `try_wait` poll. `Ok` ONLY when every exit was confirmed.
+fn stop_unpinned_anchor(anchor: &mut Child, pgid: i32, within: Duration) -> Result<(), String> {
+    let mut errors: Vec<String> = Vec::new();
+    let deadline = Instant::now() + within;
+    match Pid::from_raw(pgid).filter(|_| pgid > 1) {
+        // Safe: the anchor is not reaped yet, so `pgid` still names OUR group.
+        Some(p) => match rustix::process::kill_process_group(p, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(e) => errors.push(format!("SIGKILL process group {pgid}: {e}")),
+        },
+        None => errors.push(format!("invalid process group {pgid}")),
+    }
+    if let Err(e) = anchor.kill() {
+        if e.kind() != io::ErrorKind::InvalidInput {
+            errors.push(format!("SIGKILL rustkube-anchor: {e}"));
+        }
+    }
+    // Group members first (the unreaped anchor keeps `pgid` from being
+    // recycled meanwhile), then the anchor itself.
+    loop {
+        let alive: Vec<i32> = live_group_members(pgid);
+        if alive.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            errors.push(format!(
+                "process-group members {alive:?} still alive after SIGKILL"
+            ));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if let Err(e) = reap_child_bounded_sync(anchor, left.max(Duration::from_millis(10))) {
+        errors.push(format!("reap rustkube-anchor: {e}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Rollback of a failed [`ManagedRuntime::spawn`]: the owned subtree is
+/// always reaped; the recovery record is deleted ONLY when BOTH the exits of
+/// every process the spawn may have started were confirmed (`stopped`) AND
+/// the subtree was removed — otherwise it is kept, so the next instance of
+/// this run dir recovers the subtree. Returns `e` annotated with whatever
+/// the rollback could not finish.
+fn rollback_spawn(
+    cgroup: &OwnedCgroup,
+    run: &RunDir,
+    stopped: Result<(), String>,
+    e: ServerError,
+) -> ServerError {
+    let reaped = cgroup.reap(Duration::from_secs(1));
+    match (stopped, reaped) {
+        (Ok(()), Ok(())) => match run.unlink(OWNED_CGROUP_STATE_FILE) {
+            Ok(()) => e,
+            Err(r) => err_server(format!("{e}; rollback: {r}")),
+        },
+        (Ok(()), Err(r)) => err_server(format!(
+            "{e}; rollback failed, owned cgroup {} and its recovery record kept: {r}",
+            cgroup.path().display()
+        )),
+        (Err(p), Ok(())) => err_server(format!(
+            "{e}; rollback: process exits unconfirmed ({p}), recovery record kept"
+        )),
+        (Err(p), Err(r)) => err_server(format!(
+            "{e}; rollback failed: process exits unconfirmed ({p}) and owned cgroup {} not              removed ({r}); recovery record kept",
+            cgroup.path().display()
+        )),
+    }
+}
+
 impl ManagedRuntime {
     /// Pins the run dir, takes the run-dir lock, verifies the socket path is
     /// free, recovers a crashed previous instance's subtree (only when the
     /// record is bound to this run dir), creates the owned cgroup subtree,
     /// then spawns the anchor (which spawns `rustkube-rt`) and pins it with a
     /// supervision pidfd. Nothing is spawned if any check fails; a failed
-    /// spawn removes the just-created owned subtree — and keeps its recovery
-    /// record if that rollback fails.
+    /// spawn removes the just-created owned subtree and deletes its recovery
+    /// record ONLY when every started process was confirmed dead AND the
+    /// subtree was removed (see [`rollback_spawn`]).
     ///
     /// # Errors
     /// [`ServerError`] when a runtime binary is missing, the run dir is
@@ -1062,21 +1343,9 @@ impl ManagedRuntime {
             .map_err(|e| err_server(format!("dup {}: {e}", log_path.display())))?;
 
         let cgroup = OwnedCgroup::create(&managed.cgroup_parent)?;
-        // Rollback of a failed spawn: the record goes only once the subtree
-        // is really gone; a failed rollback keeps it (the next instance of
-        // this run dir recovers it) and is reported with the spawn error.
-        let rollback = |e: ServerError| -> ServerError {
-            match cgroup.reap(Duration::from_secs(1)) {
-                Ok(()) => match run.unlink(OWNED_CGROUP_STATE_FILE) {
-                    Ok(()) => e,
-                    Err(r) => err_server(format!("{e}; rollback: {r}")),
-                },
-                Err(r) => err_server(format!(
-                    "{e}; rollback failed, owned cgroup {} and its recovery record kept: {r}",
-                    cgroup.path().display()
-                )),
-            }
-        };
+        // Rollback of a failed spawn BEFORE anything was started: no process
+        // can be in flight, so only the subtree's removal gates the record.
+        let rollback = |e: ServerError| rollback_spawn(&cgroup, &run, Ok(()), e);
         write_record(&run, &RecoveryRecord::new(&run, &cgroup)).map_err(rollback)?;
         let anchor_name = format!("rustkube-anchor-{}", std::process::id());
         let argv = anchor_argv(config, cgroup.path(), &bin_dir, &anchor_name).map_err(rollback)?;
@@ -1094,17 +1363,16 @@ impl ManagedRuntime {
         let anchor_fd = match PidWatch::open(anchor_pid) {
             Ok(w) => w,
             Err(e) => {
-                let mut msg = format!("pidfd_open rustkube-anchor: {e}");
-                if let Some(p) = Pid::from_raw(anchor_pid).filter(|_| anchor_pid > 1) {
-                    let _group = rustix::process::kill_process_group(p, Signal::KILL);
-                }
-                if let Err(k) = anchor.kill() {
-                    msg = format!("{msg}; kill: {k}");
-                }
-                if let Err(w) = reap_child_bounded_sync(&mut anchor, KILL_CONFIRM) {
-                    msg = format!("{msg}; reap: {w}");
-                }
-                return Err(rollback(err_server(msg)));
+                // The anchor (and possibly rt) is running OUTSIDE the owned
+                // cgroup: the record may only go once their exits are
+                // confirmed AND the subtree is removed.
+                let stopped = stop_unpinned_anchor(&mut anchor, anchor_pid, KILL_CONFIRM);
+                return Err(rollback_spawn(
+                    &cgroup,
+                    &run,
+                    stopped,
+                    err_server(format!("pidfd_open rustkube-anchor: {e}")),
+                ));
             }
         };
         Ok(Self {
@@ -1780,7 +2048,8 @@ mod tests {
         // The shared parent itself, a sibling outside the parent, or a
         // legacy / unrecognised record: refused, never touched.
         let (dev, ino) = run.identity();
-        let (pdev, pino) = dir_identity(&parent).unwrap();
+        let pmeta = std::fs::metadata(&parent).unwrap();
+        let (pdev, pino) = (pmeta.dev(), pmeta.ino());
         for bogus in [parent.clone(), dir.path().join("rk-managed-elsewhere")] {
             let rec = RecoveryRecord {
                 run_dir_dev: dev,
@@ -2122,5 +2391,144 @@ mod tests {
         rt.shutdown_with_grace(Duration::from_millis(500))
             .await
             .unwrap();
+    }
+
+    /// R3 P0: ordinary shutdown's reap goes through the subtree's pinned,
+    /// identity-verified fd. A DIFFERENT directory that replaced the owned
+    /// subtree at the same path (new `(st_dev, st_ino)`) is never touched —
+    /// neither its `cgroup.kill` nor its descendants nor itself.
+    #[test]
+    fn reap_refuses_to_touch_a_replaced_directory_at_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cg");
+        let owned = OwnedCgroup::create(&parent).unwrap();
+        std::fs::create_dir_all(owned.path().join("pod-1/ctr-1")).unwrap();
+        let moved = parent.join("moved-away");
+        std::fs::rename(owned.path(), &moved).unwrap();
+        // A foreign directory now sits at the owned path.
+        std::fs::create_dir_all(owned.path().join("pod-x/ctr-x")).unwrap();
+        std::fs::write(owned.path().join("cgroup.kill"), b"").unwrap();
+        let meta = std::fs::metadata(owned.path()).unwrap();
+        assert_ne!((meta.dev(), meta.ino()), owned.identity());
+
+        let err = owned.reap(Duration::from_millis(100)).unwrap_err();
+        assert!(err.message().contains("replaced"), "{err}");
+        assert!(
+            owned.path().join("pod-x/ctr-x").is_dir(),
+            "the replacement's descendants are untouched"
+        );
+        assert_eq!(
+            std::fs::read(owned.path().join("cgroup.kill")).unwrap(),
+            b"",
+            "the replacement was never killed"
+        );
+        // Our own (renamed) subtree was emptied through its pinned fd, but
+        // nothing was removed by name.
+        assert!(moved.is_dir());
+        assert!(!moved.join("pod-1").exists());
+
+        // Recovery pins the same way: the recorded identity no longer
+        // matches the path, so it is dropped without touching anything.
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
+        write_record(&run, &RecoveryRecord::new(&run, &owned)).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup(&run, &parent).unwrap(),
+            Recovery::DroppedStale
+        );
+        assert!(owned.path().join("pod-x/ctr-x").is_dir());
+        assert_eq!(
+            std::fs::read(owned.path().join("cgroup.kill")).unwrap(),
+            b""
+        );
+    }
+
+    /// R3 P0 via the full ordinary-shutdown path: the owned subtree is
+    /// replaced at its path while the runtime runs; shutdown refuses to
+    /// touch the replacement and keeps the recovery record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_refuses_to_touch_a_replaced_owned_cgroup() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        let run = dir.path().join("run");
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        let parent = dir.path().join("cg");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: parent.clone(),
+        };
+        let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        std::fs::rename(&owned, parent.join("moved-away")).unwrap();
+        std::fs::create_dir_all(owned.join("pod-x")).unwrap();
+        std::fs::write(owned.join("cgroup.kill"), b"").unwrap();
+
+        let err = rt
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("replaced"), "{err}");
+        assert!(!alive(rt_pid), "processes are still stopped");
+        assert!(owned.join("pod-x").is_dir(), "replacement untouched");
+        assert_eq!(std::fs::read(owned.join("cgroup.kill")).unwrap(), b"");
+        assert!(
+            run.join(OWNED_CGROUP_STATE_FILE).exists(),
+            "recovery record kept"
+        );
+    }
+
+    /// R3 P1-3: a failed spawn whose processes' exits were NOT confirmed
+    /// keeps the recovery record even though the (empty) owned subtree was
+    /// removed; only confirmed exits + removal delete it.
+    #[test]
+    fn spawn_rollback_keeps_the_record_while_process_exits_are_unconfirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cg");
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
+        let state = run.path().join(OWNED_CGROUP_STATE_FILE);
+
+        let cg = OwnedCgroup::create(&parent).unwrap();
+        write_record(&run, &RecoveryRecord::new(&run, &cg)).unwrap();
+        let e = rollback_spawn(
+            &cg,
+            &run,
+            Err("pid 4242 still alive after SIGKILL".to_owned()),
+            err_server("pidfd_open rustkube-anchor: injected"),
+        );
+        assert!(e.message().contains("recovery record kept"), "{e}");
+        assert!(e.message().contains("injected"), "{e}");
+        assert!(!cg.path().exists(), "the subtree is still reaped");
+        assert!(state.exists(), "record kept: exits unconfirmed");
+
+        let cg = OwnedCgroup::create(&parent).unwrap();
+        write_record(&run, &RecoveryRecord::new(&run, &cg)).unwrap();
+        let e = rollback_spawn(&cg, &run, Ok(()), err_server("spawn failed"));
+        assert_eq!(e.message(), "spawn failed");
+        assert!(!cg.path().exists());
+        assert!(!state.exists(), "confirmed + removed: record deleted");
+    }
+
+    /// R3 P1-3: an anchor that could not be pidfd-pinned is stopped with
+    /// its whole process group, and only CONFIRMED exits report success.
+    #[test]
+    fn stop_unpinned_anchor_confirms_the_whole_group_dead() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & sleep 30 & wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(child.id()).unwrap();
+        let t0 = Instant::now();
+        while live_group_members(pgid).len() < 3 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "group never formed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop_unpinned_anchor(&mut child, pgid, Duration::from_secs(5)).unwrap();
+        assert!(live_group_members(pgid).is_empty());
+        assert!(child.try_wait().unwrap().is_some(), "anchor reaped");
     }
 }
