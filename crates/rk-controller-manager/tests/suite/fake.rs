@@ -234,6 +234,9 @@ struct KindStore {
     /// page carrying a `continue` token (the matching objects are all on
     /// page 2+) whenever any object matches.
     empty_first_page: bool,
+    /// Client LISTs carrying a `continue` token answer `404` (the
+    /// continuation fails after page 1 was served).
+    not_found_continue: bool,
 }
 
 impl KindStore {
@@ -257,6 +260,7 @@ impl KindStore {
             paged_collection_delete: false,
             stale_continue_rv: None,
             empty_first_page: false,
+            not_found_continue: false,
         }
     }
 }
@@ -644,6 +648,12 @@ impl FakeServer {
     /// carrying a `continue` token when objects match (or stop doing so).
     pub(crate) fn empty_first_page(&self, group: &str, resource: &str, on: bool) {
         self.with_kind(group, resource, |ks| ks.empty_first_page = on);
+    }
+
+    /// Client LISTs of the kind carrying a `continue` token answer `404`
+    /// (or stop doing so).
+    pub(crate) fn not_found_continue(&self, group: &str, resource: &str, on: bool) {
+        self.with_kind(group, resource, |ks| ks.not_found_continue = on);
     }
 
     /// Installs a one-shot hook run when the next collection DELETE arrives
@@ -1408,6 +1418,9 @@ impl FakeServer {
         self.fire_write_hook(&key, &target.name);
         let (old_json, old_rv) = {
             let st = self.lock();
+            if let Some(ks) = st.kinds.get(&key) {
+                self.check_version(ks, &target.gvr)?;
+            }
             let old = Self::existing(&st, &key, target)?;
             (old.encode_json(), old.meta().resource_version.clone())
         };
@@ -1594,6 +1607,9 @@ impl FakeServer {
                     "MethodNotAllowed",
                     format!("list is not supported on {key}"),
                 ));
+            }
+            if !cont.is_empty() && ks.not_found_continue {
+                return Err(not_found(&format!("{key} continuation {cont}")));
             }
             if !cont.is_empty() && core::mem::take(&mut ks.expire_next_continue) {
                 return Err(status_err(

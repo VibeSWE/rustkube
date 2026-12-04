@@ -17,7 +17,7 @@ use super::fake::FakeServer;
 use super::regress_r3::{gc, generic, in_graph, owner_ref, widgets};
 use super::{base_config, cm_with_owner, consistently, eventually, make_ns, start, stop};
 
-fn gc_config() -> ControllerManagerConfig {
+pub(super) fn gc_config() -> ControllerManagerConfig {
     base_config(&[ControllerName::GarbageCollector])
 }
 
@@ -50,7 +50,7 @@ async fn delete_widget(server: &FakeServer, version: &str, ns: &str, name: &str,
 }
 
 /// Serves widgets and creates namespace `ns`.
-async fn setup(server: &FakeServer, ns: &str) {
+pub(super) async fn setup(server: &FakeServer, ns: &str) {
     server.serve_generic("example.com", "widgets", true);
     make_ns(server, ns).await;
 }
@@ -59,7 +59,7 @@ async fn setup(server: &FakeServer, ns: &str) {
 /// creates widget `ns/name` (with `owners`), then registers `v2` and waits until the
 /// widget is observed through BOTH versions while still addressed through
 /// `v1`. Returns the handle, the GC state, and the widget's metadata.
-async fn widget_via_v1_and_v2(
+pub(super) async fn widget_via_v1_and_v2(
     server: &FakeServer,
     ns: &str,
     name: &str,

@@ -73,12 +73,23 @@ const CONTENT_PAGE_SIZE: i64 = 500;
 const MAX_CONTENT_PAGES: usize = 10_000;
 /// `410 Expired` continuations tolerated (each restarts from page 1).
 const MAX_EXPIRED_RESTARTS: usize = 3;
+/// Mixed-`resourceVersion` listings tolerated (each restarts from page 1).
+const MAX_INCONSISTENT_RESTARTS: usize = 3;
 
 /// Why a paged namespace-content listing did not complete.
 #[derive(Debug)]
 enum ContentListError {
-    /// The API returned an error.
+    /// The FIRST page failed: the only error whose `404` / `405` says
+    /// something about the resource itself (unserved / unlistable).
     Client(rk_client_api::ClientError),
+    /// A CONTINUATION page failed (other than a retried `410 Expired`):
+    /// pages already seen prove the resource is served and listable, so
+    /// even a `404` / `405` here is a listing failure — never "unserved".
+    Continuation(rk_client_api::ClientError),
+    /// A paginated listing whose pages do not share ONE non-empty
+    /// `resourceVersion` (`(first page, offending page)`): its pages are
+    /// not one snapshot, so objects created in between can be missed.
+    Inconsistent(String, String),
     /// More than [`MAX_CONTENT_PAGES`] pages: the listing never ended.
     Truncated,
 }
@@ -87,11 +98,39 @@ impl core::fmt::Display for ContentListError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Client(e) => write!(f, "{e}"),
+            Self::Continuation(e) => write!(f, "continuation page failed: {e}"),
+            Self::Inconsistent(first, page) => write!(
+                f,
+                "paginated listing is not one snapshot (first page at resourceVersion {first:?}, later page at {page:?})"
+            ),
             Self::Truncated => write!(
                 f,
                 "listing did not terminate within {MAX_CONTENT_PAGES} pages"
             ),
         }
+    }
+}
+
+/// Checks that one page of a paginated listing belongs to the same
+/// snapshot as page 1: a paginated listing (any page carrying
+/// `metadata.continue`, or any continuation page) needs page 1 to report a
+/// non-empty `resourceVersion`, and every continuation page must report
+/// EXACTLY that one. `first` is `None` while page 1 is checked.
+fn consistent_page(
+    first: Option<&str>,
+    page_rv: &str,
+    has_more: bool,
+) -> Result<(), ContentListError> {
+    match first {
+        None if has_more && page_rv.is_empty() => Err(ContentListError::Inconsistent(
+            String::new(),
+            page_rv.to_owned(),
+        )),
+        Some(first) if first.is_empty() || first != page_rv => Err(ContentListError::Inconsistent(
+            first.to_owned(),
+            page_rv.to_owned(),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -467,6 +506,15 @@ where
     /// [`MAX_EXPIRED_RESTARTS`] times); a listing that does not terminate
     /// within [`MAX_CONTENT_PAGES`] pages is reported as
     /// [`ContentListError::Truncated`] — never as complete.
+    ///
+    /// Every page must belong to ONE snapshot ([`consistent_page`]): a
+    /// paginated listing whose page 1 has no `resourceVersion`, or whose
+    /// later page reports another one, restarts from page 1 (at most
+    /// [`MAX_INCONSISTENT_RESTARTS`] times) and then fails as
+    /// [`ContentListError::Inconsistent`] — mixed-revision pages are never
+    /// accepted as the namespace's content. Any other error on a
+    /// continuation page (even `404` / `405`) is
+    /// [`ContentListError::Continuation`]: never "resource unserved".
     async fn list_all(
         &self,
         info: &ResourceInfo,
@@ -474,9 +522,11 @@ where
     ) -> Result<Vec<RawObject>, ContentListError> {
         let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
         let mut expired_restarts = 0usize;
+        let mut inconsistent_restarts = 0usize;
         'restart: loop {
             let mut items = Vec::new();
             let mut cont = String::new();
+            let mut first_rv: Option<String> = None;
             for _ in 0..MAX_CONTENT_PAGES {
                 let opts = ListOptions {
                     limit: CONTENT_PAGE_SIZE,
@@ -493,14 +543,30 @@ where
                     Err(e) if !cont.is_empty() && e.is_gone() => {
                         expired_restarts += 1;
                         if expired_restarts > MAX_EXPIRED_RESTARTS {
-                            return Err(ContentListError::Client(e));
+                            return Err(ContentListError::Continuation(e));
                         }
                         continue 'restart;
                     }
+                    Err(e) if !cont.is_empty() => return Err(ContentListError::Continuation(e)),
                     Err(e) => return Err(ContentListError::Client(e)),
                 };
+                let has_more = !page.metadata.continue_.is_empty();
+                if let Err(e) = consistent_page(
+                    first_rv.as_deref(),
+                    &page.metadata.resource_version,
+                    has_more,
+                ) {
+                    inconsistent_restarts += 1;
+                    if inconsistent_restarts > MAX_INCONSISTENT_RESTARTS {
+                        return Err(e);
+                    }
+                    continue 'restart;
+                }
+                if first_rv.is_none() {
+                    first_rv = Some(page.metadata.resource_version);
+                }
                 items.extend(page.items);
-                if page.metadata.continue_.is_empty() {
+                if !has_more {
                     return Ok(items);
                 }
                 cont = page.metadata.continue_;
@@ -575,7 +641,8 @@ where
     /// `deleteAllContentForGroupVersionResource` verification pass).
     ///
     /// Fails closed: any LIST error other than "resource not served"
-    /// (`NotFound`) is recorded as a content error, so the namespace is NEVER
+    /// (`NotFound` on the FIRST page — a continuation page's `404` is a
+    /// listing failure) is recorded as a content error, so the namespace is NEVER
     /// declared empty (and the `kubernetes` finalizer is never removed) while
     /// children may still exist. A resource removed with a collection
     /// `DELETE` is verified by that delete's own response (already in the
@@ -878,6 +945,27 @@ mod tests {
             !report.content_gone(),
             "a Status proves nothing: fail closed"
         );
+    }
+
+    /// R6 P1-5: a paginated listing needs page 1 to carry a
+    /// `resourceVersion` and every continuation page to report EXACTLY it.
+    #[test]
+    fn r6_p1_5_paginated_pages_must_share_one_resource_version() {
+        assert!(consistent_page(None, "", false).is_ok(), "single page");
+        assert!(consistent_page(None, "20", true).is_ok());
+        assert!(matches!(
+            consistent_page(None, "", true),
+            Err(ContentListError::Inconsistent(..))
+        ));
+        assert!(consistent_page(Some("20"), "20", false).is_ok());
+        assert!(matches!(
+            consistent_page(Some("20"), "10", false),
+            Err(ContentListError::Inconsistent(..))
+        ));
+        assert!(matches!(
+            consistent_page(Some("20"), "", true),
+            Err(ContentListError::Inconsistent(..))
+        ));
     }
 
     /// R4 P1-1: an EMPTY collection-delete page that still carries a

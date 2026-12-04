@@ -94,8 +94,11 @@ fn decode_meta_with_uid(raw: &RawObject) -> Option<ObjectMeta> {
 
 /// Why a paged relist did not produce a complete snapshot.
 enum ListFailure {
-    /// The API returned an error.
+    /// The FIRST page failed (the only error whose `404` / `405` describes
+    /// the resource itself).
     Client(ClientError),
+    /// A CONTINUATION page failed (never "unserved" / "unlistable").
+    Continuation,
     /// At least one item's metadata did not decode, or had no UID.
     Decode,
     /// The pages do not belong to ONE snapshot: a paginated LIST whose
@@ -225,10 +228,11 @@ impl<C: RkClient> Monitor<C> {
                     Err(e) if !cont.is_empty() && e.is_gone() => {
                         expired_restarts += 1;
                         if expired_restarts > MAX_EXPIRED_RESTARTS {
-                            return Some(Err(ListFailure::Client(e)));
+                            return Some(Err(ListFailure::Continuation));
                         }
                         continue 'restart;
                     }
+                    Err(_) if !cont.is_empty() => return Some(Err(ListFailure::Continuation)),
                     Err(e) => return Some(Err(ListFailure::Client(e))),
                 };
                 if cont.is_empty() {
@@ -286,10 +290,12 @@ impl<C: RkClient> Monitor<C> {
                             // this kind, so it must not wait for it.
                             self.mark_synced();
                         }
-                        // Codec / transport / server errors: the snapshot is
-                        // unknown (events may have been missed since the
-                        // last watch), so fail closed until a clean relist.
+                        // Codec / transport / server errors (or any failure on
+                        // a continuation page): the snapshot is unknown (events
+                        // may have been missed since the last watch), so fail
+                        // closed until a clean relist.
                         ListFailure::Client(_)
+                        | ListFailure::Continuation
                         | ListFailure::Decode
                         | ListFailure::Inconsistent => self.mark_unsynced(),
                     }
