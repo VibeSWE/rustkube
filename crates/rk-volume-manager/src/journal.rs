@@ -130,6 +130,32 @@ impl VolData {
         Ok(())
     }
 
+    /// [`Self::store`] plus, when the journal is created for the first time,
+    /// an `fsync` of every ancestor directory of `dir` up to and including
+    /// `durable_root`: the directory entries of freshly created ancestors
+    /// (`pods/<uid>/volumes/...`, `plugins/kubernetes.io/csi/<driver>/...`)
+    /// survive a power loss together with the journal inside them.
+    ///
+    /// # Errors
+    /// I/O failures.
+    pub fn store_durable(&self, dir: &Path, durable_root: &Path) -> Result<()> {
+        let fresh = match std::fs::symlink_metadata(dir.join(VOL_DATA_FILE)) {
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e.into()),
+        };
+        self.store(dir)?;
+        if fresh {
+            for ancestor in dir.ancestors().skip(1) {
+                if !ancestor.starts_with(durable_root) {
+                    break;
+                }
+                std::fs::File::open(ancestor)?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Adds `pods` to the consumers of the global journal in `dir` (no-op
     /// when the journal is absent or already lists them).
     ///
@@ -210,6 +236,12 @@ mod tests {
         let back = VolData::load(tmp.path()).unwrap().unwrap();
         assert_eq!(back.consumers, ["a", "b", "c"]);
         assert!(!tmp.path().join(VOL_DATA_TMP_FILE).exists());
+        // First-time durable creation below a not-yet-synced tree.
+        let nested = tmp.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        d.store_durable(&nested, tmp.path()).unwrap();
+        assert_eq!(VolData::load(&nested).unwrap().unwrap(), d);
+        d.store_durable(&nested, tmp.path()).unwrap();
         // Absent journal: no-op, never creates one.
         let empty = tempfile::tempdir().unwrap();
         VolData::add_consumers(empty.path(), &["a".into()]).unwrap();

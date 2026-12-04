@@ -10,6 +10,8 @@
 //! | `tearingDown` | any | `Unstaging` | `Unpublishing` |
 //! | missing / corrupt | yes | leaked, untouched | leaked, untouched, **and an unresolved hold** |
 //! | missing | no | removed only if the exact manager layout | removed only if the exact manager layout |
+//! | built-in `Secret` / `emptyDir` / `projected` dir | no (tmpfs gone) | n/a | `Publishing` (setup re-establishes the tmpfs) |
+//! | built-in dir | yes, or a disk-only plugin | n/a | `Published` |
 //!
 //! Only `Published` releases `wait_for_pod_volumes_mounted`, so a journal
 //! that outlived a reboot (or a crash before `fsGroup`) never short-circuits
@@ -73,6 +75,11 @@ pub struct ReconstructionReport {
     /// every `NodeUnstageVolume` is held while anything unattributed is
     /// mounted beneath one of these paths.
     pub unresolved_mounts: Vec<PathBuf>,
+    /// The subset of [`Self::unresolved_mounts`] that are `pods/`
+    /// directories which could not be enumerated: their hold stays until a
+    /// re-scan of the directory succeeds (an empty mount table alone never
+    /// clears it).
+    pub unreadable_dirs: Vec<PathBuf>,
     /// Non-fatal problems (corrupt journals, unreadable dirs, unrecognized
     /// layouts left in place).
     pub errors: Vec<String>,
@@ -163,6 +170,7 @@ impl Ctx<'_> {
             "{}: {e} (holding NodeUnstageVolume)",
             dir.display()
         ));
+        self.report.unreadable_dirs.push(dir.clone());
         self.report.unresolved_mounts.push(dir);
     }
 
@@ -281,6 +289,15 @@ impl Ctx<'_> {
                 if v.stage_required.is_none() {
                     v.stage_required = Some(!j.staging_path.is_empty());
                 }
+                // A publication through a global stage pins that stage even
+                // when the global journal predates `rkConsumers` (or lost the
+                // entry): the pod is a consumer until the unstage succeeds.
+                if !ephemeral
+                    && !j.staging_path.is_empty()
+                    && v.global != GlobalMountState::NotStaged
+                {
+                    v.consumers.insert(pod.clone());
+                }
                 v.pods.insert(
                     pod.clone(),
                     ActualPodMount {
@@ -302,6 +319,35 @@ impl Ctx<'_> {
             }
             Err(e) => self.report.errors.push(e.to_string()),
         }
+    }
+
+    /// A surviving built-in volume directory. Volumes that may be
+    /// memory-backed (`Secret`, `emptyDir.medium: Memory`, tmpfs-backed
+    /// `projected`) are `Published` only while their mount is still in the
+    /// mount table; otherwise (reboot: the tmpfs is gone) they stay
+    /// `Publishing`, so setup must re-establish the tmpfs (or surface its
+    /// error) before `wait_for_pod_volumes_mounted` returns.
+    fn scan_pod_builtin(&mut self, pod: &PodUid, plugin: VolumePlugin, name: &str) {
+        let dir = self.paths.pod_volume_dir(pod, plugin, name);
+        let state = if self.mounts.is_mount_point(&dir) || !may_be_memory_backed(plugin) {
+            PodMountState::Published
+        } else {
+            PodMountState::Publishing
+        };
+        let key = UniqueVolumeName::pod_scoped(plugin, pod, name);
+        let v = self.asw.entry(&key, plugin, None);
+        v.pods.insert(
+            pod.clone(),
+            ActualPodMount {
+                dir_name: name.to_owned(),
+                spec_name: name.to_owned(),
+                state,
+                applied: None,
+                reconstructed: true,
+            },
+        );
+        self.report.builtin += 1;
+        self.accounted.insert(dir);
     }
 
     fn scan_pods(&mut self) {
@@ -338,21 +384,7 @@ impl Ctx<'_> {
                     if plugin == VolumePlugin::Csi {
                         self.scan_pod_csi(&pod, &name);
                     } else {
-                        let key = UniqueVolumeName::pod_scoped(plugin, &pod, &name);
-                        let v = self.asw.entry(&key, plugin, None);
-                        v.pods.insert(
-                            pod.clone(),
-                            ActualPodMount {
-                                dir_name: name.clone(),
-                                spec_name: name.clone(),
-                                state: PodMountState::Published,
-                                applied: None,
-                                reconstructed: true,
-                            },
-                        );
-                        self.report.builtin += 1;
-                        self.accounted
-                            .insert(self.paths.pod_volume_dir(&pod, plugin, &name));
+                        self.scan_pod_builtin(&pod, plugin, &name);
                     }
                 }
             }
@@ -376,6 +408,48 @@ impl Ctx<'_> {
     }
 }
 
+/// Built-in plugins whose volume directory may be a `tmpfs` (the medium is
+/// not recorded on disk, so every `emptyDir` counts).
+fn may_be_memory_backed(plugin: VolumePlugin) -> bool {
+    matches!(
+        plugin,
+        VolumePlugin::Secret | VolumePlugin::EmptyDir | VolumePlugin::Projected
+    )
+}
+
+/// Re-runs reconstruction's enumeration of the `pods/` side directory `dir`
+/// (`pods/`, `pods/<uid>/volumes` or a plugin directory beneath it) with
+/// the same strictness: any entry / file-type error is an error.
+///
+/// # Errors
+/// The first I/O error met (a missing directory is fine).
+pub(crate) fn rescan_pod_tree(paths: &KubeletPaths, dir: &Path) -> io::Result<()> {
+    fn volumes(vols: &Path) -> io::Result<()> {
+        for plugin_dir in read_dir_names(vols)? {
+            if VolumePlugin::from_dir_name(&plugin_dir).is_some() {
+                read_dir_names(&vols.join(plugin_dir))?;
+            }
+        }
+        Ok(())
+    }
+    let pods_dir = paths.pods_dir();
+    let depth = dir
+        .strip_prefix(&pods_dir)
+        .map_or(usize::MAX, |rel| rel.components().count());
+    match depth {
+        0 => {
+            for uid in read_dir_names(dir)? {
+                if let Ok(pod) = PodUid::new(uid) {
+                    volumes(&paths.pod_volumes_dir(&pod))?;
+                }
+            }
+            Ok(())
+        }
+        2 => volumes(dir),
+        _ => read_dir_names(dir).map(drop),
+    }
+}
+
 /// Rebuilds the ASW from disk + `mounts`.
 pub(crate) fn reconstruct(
     root: &File,
@@ -395,6 +469,8 @@ pub(crate) fn reconstruct(
     ctx.find_leaks();
     ctx.report.unresolved_mounts.sort();
     ctx.report.unresolved_mounts.dedup();
+    ctx.report.unreadable_dirs.sort();
+    ctx.report.unreadable_dirs.dedup();
     (ctx.asw, ctx.report)
 }
 

@@ -96,7 +96,7 @@ pub(crate) fn prepare_stage(root: &File, paths: &KubeletPaths, journal: &VolData
             j.merge_consumers(&existing.consumers);
             j.store(&dir)
         }
-        None => journal.store(&dir),
+        None => journal.store_durable(&dir, paths.root()),
     }
 }
 
@@ -143,7 +143,7 @@ pub(crate) fn prepare_publish(
         paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi)
     );
     ensure_dir(root, &rel)?;
-    journal.store(&paths.root().join(rel))
+    journal.store_durable(&paths.root().join(rel), paths.root())
 }
 
 /// Applies `fsGroup` to a freshly published CSI target (drivers without

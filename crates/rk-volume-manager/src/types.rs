@@ -272,10 +272,13 @@ impl CsiVolumeSpec {
     /// `VOLUME_MOUNT_GROUP`, for raw block, or when the [`FsGroupPolicy`]
     /// excludes this volume (`ReadWriteOnceWithFSType` needs an `fsType`
     /// and a single-node-writer access mode, so RWX volumes are skipped).
+    /// Read-only publications are never chowned / chmodded locally (upstream
+    /// `supportsFSGroup`): the target is mounted `ro`, so it would only fail
+    /// with `EROFS` and retry forever.
     #[must_use]
     pub fn local_fs_group(&self, fs_group: Option<u32>, driver_mount_group: bool) -> Option<u32> {
         let gid = fs_group?;
-        if driver_mount_group || self.block {
+        if driver_mount_group || self.block || self.read_only {
             return None;
         }
         match self.fs_group_policy {
@@ -653,6 +656,12 @@ mod tests {
             ..rwo.clone()
         };
         assert_eq!(none.local_fs_group(Some(7), false), None);
+        // [P2-1] read-only targets are never chowned locally (no EROFS loop).
+        let ro = CsiVolumeSpec {
+            read_only: true,
+            ..file.clone()
+        };
+        assert_eq!(ro.local_fs_group(Some(7), false), None, "readonly skipped");
         let block = CsiVolumeSpec { block: true, ..rwo };
         assert_eq!(block.local_fs_group(Some(7), false), None);
     }

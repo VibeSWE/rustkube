@@ -148,6 +148,12 @@ pub struct PluginWatcher {
     registry: CsiPluginRegistry,
     events: broadcast::Sender<WatcherEvent>,
     tracked: BTreeMap<PathBuf, Tracked>,
+    /// Set while directory enumeration keeps failing: `(failures, next
+    /// attempt)`. Existing registrations are preserved meanwhile.
+    rescan_retry: Option<(u32, Instant)>,
+    /// Stale registrations of a previous instance were reconciled (needs
+    /// one successful enumeration first).
+    stale_reconciled: bool,
 }
 
 /// Handle to a spawned [`PluginWatcher`]; dropping it stops the watcher.
@@ -299,6 +305,8 @@ impl PluginWatcher {
             registry,
             events,
             tracked: BTreeMap::new(),
+            rescan_retry: None,
+            stale_reconciled: false,
         }
     }
 
@@ -375,11 +383,11 @@ impl PluginWatcher {
         }
     }
 
-    /// Initial scan, then drops registry entries announced through sockets
-    /// of this directory that did not (re-)register.
+    /// Initial scan, then (once an enumeration has succeeded) drops registry
+    /// entries announced through sockets of this directory that did not
+    /// (re-)register.
     async fn startup(&mut self) {
         self.rescan().await;
-        self.reconcile_stale_registrations();
     }
 
     /// Deregisters every driver whose registration socket lives in the
@@ -409,7 +417,11 @@ impl PluginWatcher {
     }
 
     async fn process(&mut self, batch: InotifyBatch) {
-        if batch.rescan {
+        let retry_rescan = batch.retry
+            && self
+                .rescan_retry
+                .is_some_and(|(_, at)| at <= Instant::now());
+        if batch.rescan || retry_rescan {
             self.rescan().await;
         }
         for path in batch.changed {
@@ -448,13 +460,26 @@ impl PluginWatcher {
         }
     }
 
+    /// Re-enumerates the directory and converges tracking. An enumeration
+    /// I/O error (other than the directory being gone) never counts as
+    /// "every socket vanished": existing registrations are preserved and the
+    /// enumeration is retried with capped exponential backoff.
     async fn rescan(&mut self) {
         let dir = self.config.dir.clone();
-        let current = tokio::task::spawn_blocking(move || scan_dir(&dir))
+        let scanned = tokio::task::spawn_blocking(move || scan_dir(&dir))
             .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+            .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+        let current = match scanned {
+            Ok(current) => current,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => {
+                let failures = self.rescan_retry.map_or(0, |(f, _)| f).saturating_add(1);
+                let at = Instant::now() + retry_delay(&self.config, failures);
+                self.rescan_retry = Some((failures, at));
+                return;
+            }
+        };
+        self.rescan_retry = None;
         let gone: Vec<PathBuf> = self
             .tracked
             .keys()
@@ -466,6 +491,10 @@ impl PluginWatcher {
         }
         for (path, ino) in current {
             self.observe(path, Some(ino)).await;
+        }
+        if !self.stale_reconciled {
+            self.stale_reconciled = true;
+            self.reconcile_stale_registrations();
         }
     }
 

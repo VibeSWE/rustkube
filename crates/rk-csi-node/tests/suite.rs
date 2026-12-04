@@ -713,6 +713,40 @@ async fn raw_wire_registration_interop_and_rollback_retry() {
     handle.shutdown().await;
 }
 
+/// [P2-3] A directory-enumeration I/O error never drops existing
+/// registrations; enumeration is retried and resumes once readable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rescan_io_error_preserves_registrations_and_retries() {
+    let e = env();
+    let csi_sock = e.plugin_dir.join("io.sock");
+    let _csi = mock_driver("io.csi").serve(&csi_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let mut cfg = watcher_config(&e.reg_dir);
+    cfg.force_polling = true;
+    let handle = PluginWatcher::new(cfg, registry.clone()).spawn();
+    let reg = MockRegistrar::csi("io.csi", &csi_sock)
+        .serve(&e.reg_dir.join("io-reg.sock"))
+        .unwrap();
+    assert!(registry.wait_for_driver("io.csi", T).await.is_some());
+    // The registry dir becomes un-enumerable (ENOTDIR on every rescan).
+    let moved = e.reg_dir.with_extension("moved");
+    std::fs::rename(&e.reg_dir, &moved).unwrap();
+    std::fs::write(&e.reg_dir, b"").unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        registry.get("io.csi").is_some(),
+        "enumeration error never deregisters"
+    );
+    // Readable again: rescans resume and still converge (unlink deregisters).
+    std::fs::remove_file(&e.reg_dir).unwrap();
+    std::fs::rename(&moved, &e.reg_dir).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(registry.get("io.csi").is_some());
+    drop(reg);
+    assert!(registry.wait_for_driver_removed("io.csi", T).await);
+    handle.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_registry_entries_are_deregistered_on_startup() {
     let e = env();
