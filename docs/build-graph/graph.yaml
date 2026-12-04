@@ -2213,7 +2213,7 @@
   title: PV/PVC binder, attach-detach, rk-volume-binding scheduler plugin
   phase: 2
   track: 09
-  status: todo
+  status: done
   depends_on:
   - rk-controller-runtime
   - rk-scheduler-core
