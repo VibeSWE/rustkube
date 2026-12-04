@@ -1833,6 +1833,54 @@ mod tests {
     }
 
     #[test]
+    fn batch_txn_per_op_expect_is_all_or_nothing() {
+        use rk_store_api::{BatchOp, ExpectRev};
+        let store = mem_store(RaftConfig::default());
+        let r1 = match store.txn_blocking(TxnRequest::put("/b/1", "v")).unwrap() {
+            TxnOutcome::Committed { rev, .. } => rev,
+            o => panic!("unexpected {o:?}"),
+        };
+        let head = store.current_revision();
+        // Op 1 would succeed; op 2's `Absent` fails on the live `/b/1`.
+        let e = store
+            .batch_txn_blocking(BatchTxnRequest::new(vec![
+                BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+                BatchOp::put("/b/1", "y").with_expect(ExpectRev::Absent),
+            ]))
+            .unwrap_err();
+        assert_eq!(e, StoreError::Conflict { current: Some(r1) });
+        // Stale `Exact` on a delete also aborts the batch.
+        let e = store
+            .batch_txn_blocking(BatchTxnRequest::new(vec![
+                BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+                BatchOp::delete("/b/1").with_expect(ExpectRev::Exact(Revision(r1.get() + 7))),
+            ]))
+            .unwrap_err();
+        assert_eq!(e, StoreError::Conflict { current: Some(r1) });
+        // `Exact` on an absent key fails even for an otherwise no-op delete batch.
+        let e = store
+            .batch_txn_blocking(BatchTxnRequest::new(vec![
+                BatchOp::delete("/b/none").with_expect(ExpectRev::Exact(r1)),
+            ]))
+            .unwrap_err();
+        assert_eq!(e, StoreError::Conflict { current: None });
+        assert_eq!(store.current_revision(), head, "no revision advanced");
+        assert!(block(store.get(b"/b/2", None)).unwrap().0.is_none());
+        // All preconditions hold: commits atomically at one revision.
+        let ok = store
+            .batch_txn_blocking(BatchTxnRequest::new(vec![
+                BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+                BatchOp::delete("/b/1").with_expect(ExpectRev::Exact(r1)),
+            ]))
+            .unwrap();
+        assert!(ok.mutated);
+        assert_eq!(ok.rev.get(), head.get() + 1);
+        assert!(block(store.get(b"/b/1", None)).unwrap().0.is_none());
+        assert!(block(store.get(b"/b/2", None)).unwrap().0.is_some());
+        store.shutdown();
+    }
+
+    #[test]
     fn start_refuses_a_checkpoint_store_the_core_was_not_opened_with() {
         let wal = MemStore::new(Geometry {
             segment_len: 64 * 1024,

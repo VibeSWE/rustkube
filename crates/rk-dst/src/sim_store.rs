@@ -300,6 +300,14 @@ impl SimKvStore {
                 results: Vec::new(),
             });
         }
+        // Per-op preconditions against the pre-batch state: all-or-nothing.
+        for op in &req.ops {
+            if let Err(e) = op.expect.check(g.live(&op.key).map(|e| e.mod_rev)) {
+                g.trace
+                    .push(format!("batch_txn ops={} -> CONFLICT", req.ops.len()));
+                return Err(e);
+            }
+        }
         let any_mutates = req.ops.iter().any(|op| match op.op {
             WriteOp::Put { .. } => true,
             WriteOp::Delete => g.live(&op.key).is_some(),

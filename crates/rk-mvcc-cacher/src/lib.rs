@@ -684,6 +684,12 @@ impl MvccCacher {
             });
         }
 
+        // Per-op preconditions against the pre-batch snapshot, before any staging
+        // and before the no-op fast path: one failure aborts the whole batch.
+        for op in &req.ops {
+            op.expect.check(snap.tree.get(&op.key).map(|e| e.mod_rev))?;
+        }
+
         // Fast check: if every operation is a delete of an absent key, nothing mutates
         // and the revision does not advance.
         let any_mutates = req.ops.iter().any(|op| match op.op {

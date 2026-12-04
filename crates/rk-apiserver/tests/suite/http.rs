@@ -1,0 +1,668 @@
+//! HTTP/1.1 + HTTP/2 (plain and TLS / mTLS) end-to-end tests over
+//! `127.0.0.1:0` with a hyper client.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{HeaderMap, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rk_apiserver::{ApiPipeline, ApiServer, ChainAuthenticator, ServerHandle, TlsConfig};
+use rk_mvcc_cacher::MvccCacher;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+const T: Duration = Duration::from_secs(10);
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+async fn start(api: ApiPipeline<MvccCacher>) -> ServerHandle {
+    ApiServer::new(Arc::new(api))
+        .with_bookmark_interval(Duration::from_millis(200))
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap()
+}
+
+enum Sender {
+    H1(hyper::client::conn::http1::SendRequest<Full<Bytes>>),
+    H2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+}
+
+impl Sender {
+    async fn open<I>(io: I, h2: bool) -> Self
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(io);
+        if h2 {
+            let (s, c) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                .await
+                .unwrap();
+            tokio::spawn(c);
+            Self::H2(s)
+        } else {
+            let (s, c) = hyper::client::conn::http1::handshake(io).await.unwrap();
+            tokio::spawn(c);
+            Self::H1(s)
+        }
+    }
+
+    async fn send(&mut self, req: Request<Full<Bytes>>) -> http::Response<Incoming> {
+        match self {
+            Self::H1(s) => s.send_request(req).await.unwrap(),
+            Self::H2(s) => s.send_request(req).await.unwrap(),
+        }
+    }
+}
+
+struct Client {
+    addr: SocketAddr,
+    h2: bool,
+}
+
+impl Client {
+    async fn req(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> (u16, HeaderMap, Bytes) {
+        let resp = self.open(method, path, headers, body).await;
+        let code = resp.status().as_u16();
+        let h = resp.headers().clone();
+        let b = timeout(T, resp.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        (code, h, b)
+    }
+
+    async fn open(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> http::Response<Incoming> {
+        let tcp = TcpStream::connect(self.addr).await.unwrap();
+        let mut s = Sender::open(tcp, self.h2).await;
+        let uri = format!("http://{}{path}", self.addr);
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", self.addr.to_string());
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        timeout(T, s.send(b.body(Full::new(Bytes::from(body))).unwrap()))
+            .await
+            .unwrap()
+    }
+
+    async fn json(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        let raw = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(body).unwrap()
+        };
+        let ct = if method == "PATCH" {
+            "application/merge-patch+json"
+        } else {
+            "application/json"
+        };
+        let (c, _, b) = self
+            .req(
+                method,
+                path,
+                &[("content-type", ct), ("accept", "application/json")],
+                raw,
+            )
+            .await;
+        (c, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+}
+
+/// Reads NDJSON watch lines until `n` events arrived.
+async fn read_events(body: &mut Incoming, buf: &mut Vec<u8>, n: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    loop {
+        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            out.push(serde_json::from_slice(&line).unwrap());
+            if out.len() == n {
+                return out;
+            }
+        }
+        let frame = timeout(T, body.frame()).await.unwrap().unwrap().unwrap();
+        if let Ok(d) = frame.into_data() {
+            buf.extend_from_slice(&d);
+        }
+    }
+}
+
+/// Declares a body above `MAX_BODY_BYTES` and expects an early `413`
+/// without the server reading it.
+async fn oversized(addr: SocketAddr) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {CMS} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        rk_apiserver::server::MAX_BODY_BYTES + 1
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 512];
+    let n = timeout(T, tcp.read(&mut buf)).await.unwrap().unwrap();
+    let line = String::from_utf8_lossy(&buf[..n]).to_string();
+    line.split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
+}
+
+fn cm(name: &str) -> Value {
+    json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "labels": {"app": "x"}}, "data": {"k": "v"}})
+}
+
+const CMS: &str = "/api/v1/namespaces/ns/configmaps";
+
+async fn crud_and_watch(c: &Client) {
+    let (code, o) = c.json("POST", CMS, &cm("a")).await;
+    assert_eq!(code, 201, "{o}");
+    let rv = o["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, o) = c.json("GET", &format!("{CMS}/a"), &Value::Null).await;
+    assert_eq!(code, 200);
+    assert_eq!(o["data"]["k"], "v");
+    let (code, l) = c.json("GET", CMS, &Value::Null).await;
+    assert_eq!(code, 200);
+    assert_eq!(l["items"].as_array().unwrap().len(), 1);
+    let (code, o) = c
+        .json("PATCH", &format!("{CMS}/a"), &json!({"data": {"k": "w"}}))
+        .await;
+    assert_eq!(code, 200, "{o}");
+    let (code, s) = c.json("GET", &format!("{CMS}/missing"), &Value::Null).await;
+    assert_eq!(code, 404);
+    assert_eq!(s["kind"], "Status");
+    assert_eq!(s["reason"], "NotFound");
+
+    // Streaming watch from `rv`: MODIFIED, then a live ADDED, then a progress bookmark.
+    let mut resp = c
+        .open(
+            "GET",
+            &format!(
+                "{CMS}?watch=true&resourceVersion={rv}&allowWatchBookmarks=true&timeoutSeconds=30"
+            ),
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    assert!(
+        resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let mut buf = Vec::new();
+    let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+    assert_eq!(ev[0]["type"], "MODIFIED");
+    assert_eq!(c.json("POST", CMS, &cm("b")).await.0, 201);
+    let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+    assert_eq!(ev[0]["type"], "ADDED");
+    assert_eq!(ev[0]["object"]["metadata"]["name"], "b");
+    let ev = read_events(resp.body_mut(), &mut buf, 1).await;
+    assert_eq!(ev[0]["type"], "BOOKMARK", "{ev:?}");
+
+    // WatchList with timeoutSeconds=1 terminates on its own.
+    let mut resp = c
+        .open(
+            "GET",
+            &format!("{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&timeoutSeconds=1"),
+            &[],
+            Vec::new(),
+        )
+        .await;
+    let mut buf = Vec::new();
+    let ev = read_events(resp.body_mut(), &mut buf, 3).await;
+    assert_eq!(ev[2]["type"], "BOOKMARK");
+    assert_eq!(
+        ev[2]["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"],
+        "true"
+    );
+    let rest = timeout(T, resp.into_body().collect())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(rest);
+}
+
+#[test]
+fn http1_and_http2_crud_watch_and_negotiation() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        for h2 in [false, true] {
+            let c = Client { addr: srv.local_addr(), h2 };
+            // Isolate each protocol in its own namespace-free run: delete leftovers.
+            crud_and_watch(&c).await;
+            let (code, _) = c.json("DELETE", CMS, &Value::Null).await;
+            assert_eq!(code, 200);
+
+            // Protobuf negotiation + protobuf watch framing.
+            let (code, h, b) = c.req("GET", "/api/v1/namespaces", &[("accept", "application/vnd.kubernetes.protobuf")], Vec::new()).await;
+            assert_eq!(code, 200);
+            assert!(h["content-type"].to_str().unwrap().starts_with("application/vnd.kubernetes.protobuf"));
+            assert_eq!(b.get(..4), Some(&b"k8s\0"[..]));
+            let mut resp = c
+                .open(
+                    "GET",
+                    &format!("{CMS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&timeoutSeconds=1"),
+                    &[("accept", "application/vnd.kubernetes.protobuf;stream=watch")],
+                    Vec::new(),
+                )
+                .await;
+            assert!(resp.headers()["content-type"].to_str().unwrap().contains("protobuf"));
+            let f = timeout(T, resp.body_mut().frame()).await.unwrap().unwrap().unwrap();
+            let d = f.into_data().unwrap();
+            let len = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) as usize;
+            assert!(len > 0 && d.len() >= 4);
+
+            // Table.
+            let (code, _, b) = c
+                .req("GET", "/api/v1/namespaces", &[("accept", "application/json;as=Table;v=v1;g=meta.k8s.io")], Vec::new())
+                .await;
+            assert_eq!(code, 200);
+            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["kind"], "Table");
+            // 406 / 415 / 413.
+            assert_eq!(c.req("GET", CMS, &[("accept", "image/png")], Vec::new()).await.0, 406);
+            assert_eq!(c.req("POST", CMS, &[("content-type", "text/csv")], b"x".to_vec()).await.0, 415);
+            if !h2 {
+                assert_eq!(oversized(c.addr).await, 413);
+            }
+            // Warning header.
+            let (code, h, _) = c
+                .req(
+                    "POST",
+                    &format!("{CMS}?fieldValidation=Warn"),
+                    &[("content-type", "application/json")],
+                    br#"{"metadata":{"name":"warned"},"bogus":true}"#.to_vec(),
+                )
+                .await;
+            assert_eq!(code, 201);
+            let w = h.get_all("warning").iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>();
+            assert!(w.iter().any(|v| v.starts_with("299 - \"") && v.contains("bogus")), "{w:?}");
+            assert_eq!(c.json("DELETE", &format!("{CMS}/warned"), &Value::Null).await.0, 200);
+
+            // Non-resource endpoints.
+            let (code, _, b) = c.req("GET", "/version", &[], Vec::new()).await;
+            assert_eq!(code, 200);
+            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["gitVersion"], "v1.37.3");
+            for (p, body) in [("/healthz", "ok"), ("/livez", "ok"), ("/readyz", "ok"), ("/livez/ping", "ok")] {
+                let (code, h, b) = c.req("GET", p, &[], Vec::new()).await;
+                assert_eq!((code, &b[..]), (200, body.as_bytes()), "{p}");
+                assert!(h["content-type"].to_str().unwrap().starts_with("text/plain"));
+            }
+            let (code, _, b) = c.req("GET", "/readyz?verbose", &[], Vec::new()).await;
+            assert_eq!(code, 200);
+            assert!(std::str::from_utf8(&b).unwrap().ends_with("readyz check passed\n"));
+            assert_eq!(c.req("GET", "/livez/nope", &[], Vec::new()).await.0, 404);
+            let (code, _, b) = c.req("GET", "/apis", &[], Vec::new()).await;
+            assert_eq!(code, 200);
+            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["kind"], "APIGroupList");
+            let (code, _, b) = c.req("GET", "/api/v1", &[], Vec::new()).await;
+            assert_eq!(code, 200);
+            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["kind"], "APIResourceList");
+        }
+        srv.shutdown().await;
+    });
+}
+
+#[test]
+fn graceful_shutdown_fails_readiness() {
+    rt().block_on(async {
+        let api = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let srv = ApiServer::new(Arc::clone(&api))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        assert_eq!(
+            Client { addr, h2: false }
+                .req("GET", "/readyz", &[], Vec::new())
+                .await
+                .0,
+            200
+        );
+        srv.shutdown().await;
+        assert!(!api.is_ready());
+        assert!(TcpStream::connect(addr).await.is_err());
+    });
+}
+
+fn tls_material() -> (
+    TlsConfig,
+    Arc<rustls::ClientConfig>,
+    Arc<rustls::ClientConfig>,
+    ChainAuthenticator,
+) {
+    let clock = rk_authn::SystemClock;
+    let ca =
+        rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &clock).unwrap();
+    let server = ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::server(
+                "localhost",
+                vec!["localhost".to_owned()],
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ),
+            &clock,
+        )
+        .unwrap();
+    let client = ca
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::client("alice", vec!["devs".to_owned()]),
+            &clock,
+        )
+        .unwrap();
+    let ca_der = CertificateDer::from(ca.cert_der().to_vec());
+    let tls = TlsConfig {
+        cert_chain: vec![CertificateDer::from(server.cert_der.clone())],
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server.key_pkcs8_der.to_vec())),
+        client_ca: vec![ca_der.clone()],
+    };
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_der).unwrap();
+    let base = || {
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+    };
+    let mut with_cert = base()
+        .with_client_auth_cert(
+            vec![CertificateDer::from(client.cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client.key_pkcs8_der.to_vec())),
+        )
+        .unwrap();
+    with_cert.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut anon = base().with_no_client_auth();
+    anon.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let bundle = rk_authn::CaBundle::from_single_der(ca.cert_der()).unwrap();
+    let authn = ChainAuthenticator::new(
+        rk_authn::AuthenticatorChain::new()
+            .with_x509(Arc::new(rk_authn::X509Authenticator::new(bundle))),
+        Arc::new(ApiPipeline::new(MvccCacher::new())),
+    );
+    (tls, Arc::new(with_cert), Arc::new(anon), authn)
+}
+
+struct OnlyAlice;
+
+impl rk_apiserver::Authorizer for OnlyAlice {
+    fn authorize(&self, a: &rk_apiserver::AuthzAttributes<'_>) -> rk_apiserver::Decision {
+        if a.identity.username == "alice" && a.identity.groups.iter().any(|g| g == "devs") {
+            rk_apiserver::Decision::Allow
+        } else {
+            rk_apiserver::Decision::Deny(String::new())
+        }
+    }
+}
+
+#[test]
+fn tls_mtls_identity_and_alpn() {
+    rt().block_on(async {
+        let (tls, with_cert, anon, authn) = tls_material();
+        let api = Arc::new(ApiPipeline::new(MvccCacher::new()).with_authorizer(OnlyAlice));
+        let srv = ApiServer::new(api)
+            .with_authenticator(authn)
+            .with_tls(tls)
+            .unwrap()
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        let name = ServerName::try_from("localhost").unwrap();
+
+        // mTLS client over h2 (ALPN): x509 identity alice/devs is authorized.
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls_io = tokio_rustls::TlsConnector::from(with_cert)
+            .connect(name.clone(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(tls_io.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        let mut s = Sender::open(tls_io, true).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("https://localhost:{}{CMS}", addr.port()))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&cm("a")).unwrap(),
+            )))
+            .unwrap();
+        let resp = s.send(req).await;
+        assert_eq!(resp.status().as_u16(), 201);
+
+        // No client certificate (HTTP/1.1): anonymous → forbidden / unauthorized.
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls_io = tokio_rustls::TlsConnector::from(anon)
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        let mut s = Sender::open(tls_io, false).await;
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("{CMS}/a"))
+            .header("host", "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let code = s.send(req).await.status().as_u16();
+        assert!(code == 401 || code == 403, "{code}");
+        srv.shutdown().await;
+    });
+}
+
+/// Anonymous callers may impersonate `alice` / `devs` only; `alice` in
+/// `devs` may do anything.
+struct ImpersonateAlice;
+
+impl rk_apiserver::Authorizer for ImpersonateAlice {
+    fn authorize(&self, a: &rk_apiserver::AuthzAttributes<'_>) -> rk_apiserver::Decision {
+        let anon = a.identity.username == "system:anonymous";
+        let ok = match a.verb {
+            "impersonate" => {
+                anon && matches!(
+                    (a.resource, a.name),
+                    ("users", "alice") | ("groups", "devs")
+                )
+            }
+            _ => a.identity.username == "alice" && a.identity.groups.iter().any(|g| g == "devs"),
+        };
+        if ok {
+            rk_apiserver::Decision::Allow
+        } else {
+            rk_apiserver::Decision::Deny(String::new())
+        }
+    }
+}
+
+#[test]
+fn http_impersonation_headers_are_authorized() {
+    rt().block_on(async {
+        let srv =
+            start(ApiPipeline::new(MvccCacher::new()).with_authorizer(ImpersonateAlice)).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let body = serde_json::to_vec(&cm("a")).unwrap();
+        let ct = ("content-type", "application/json");
+        // Without impersonation: anonymous is forbidden.
+        let (code, _, _) = c.req("POST", CMS, &[ct], body.clone()).await;
+        assert_eq!(code, 403);
+        // Impersonating alice in devs: allowed and attributed to alice.
+        let hdrs = [
+            ct,
+            ("impersonate-user", "alice"),
+            ("impersonate-group", "devs"),
+        ];
+        let (code, _, b) = c.req("POST", CMS, &hdrs, body.clone()).await;
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&b));
+        // A group the caller may not impersonate: 403 before any write.
+        let hdrs = [
+            ct,
+            ("impersonate-user", "alice"),
+            ("impersonate-group", "system:masters"),
+        ];
+        let (code, _, b) = c
+            .req("POST", CMS, &hdrs, serde_json::to_vec(&cm("b")).unwrap())
+            .await;
+        assert_eq!(code, 403, "{}", String::from_utf8_lossy(&b));
+        let msg = serde_json::from_slice::<Value>(&b).unwrap()["message"].clone();
+        assert!(
+            msg.as_str()
+                .unwrap()
+                .contains("cannot impersonate resource \"groups\""),
+            "{msg}"
+        );
+        // A user nobody may impersonate.
+        let hdrs = [ct, ("impersonate-user", "bob")];
+        let (code, _, _) = c.req("POST", CMS, &hdrs, body.clone()).await;
+        assert_eq!(code, 403);
+        // Groups without a user are a `400 Bad Request` (upstream
+        // `impersonation.go`).
+        let hdrs = [ct, ("impersonate-group", "devs")];
+        let (code, _, _) = c.req("POST", CMS, &hdrs, body).await;
+        assert_eq!(code, 400);
+        srv.shutdown().await;
+    });
+}
+
+/// R3 P1.1: a non-UTF-8 / malformed `Impersonate-*` value is a `400` at
+/// ingress — never silently skipped (which would run the request under the
+/// original caller's identity).
+#[test]
+fn malformed_impersonation_header_is_rejected_at_ingress() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let addr = srv.local_addr();
+        let body = serde_json::to_vec(&cm("smuggled")).unwrap();
+        let mut head = format!(
+            "POST {CMS} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\nimpersonate-user: ",
+            body.len()
+        )
+        .into_bytes();
+        head.extend_from_slice(b"\xffalice\r\n\r\n");
+        head.extend_from_slice(&body);
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(&head).await.unwrap();
+        let mut resp = Vec::new();
+        timeout(T, tcp.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp).to_string();
+        let code: u16 = text
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(code, 400, "{text}");
+        assert!(text.contains("invalid impersonate-user header value"), "{text}");
+        // Nothing was written under the original (allow-all) identity.
+        let c = Client {
+            addr,
+            h2: false,
+        };
+        let (code, _) = c
+            .json("GET", &format!("{CMS}/smuggled"), &Value::Null)
+            .await;
+        assert_eq!(code, 404);
+        srv.shutdown().await;
+    });
+}
+
+/// Anonymous callers may impersonate `Renée` only; `Renée` may do anything.
+struct ImpersonateRenee;
+
+impl rk_apiserver::Authorizer for ImpersonateRenee {
+    fn authorize(&self, a: &rk_apiserver::AuthzAttributes<'_>) -> rk_apiserver::Decision {
+        let ok = match a.verb {
+            "impersonate" => a.identity.username == "system:anonymous" && a.name == "Ren\u{e9}e",
+            _ => a.identity.username == "Ren\u{e9}e",
+        };
+        if ok {
+            rk_apiserver::Decision::Allow
+        } else {
+            rk_apiserver::Decision::Deny(String::new())
+        }
+    }
+}
+
+/// Sends a raw HTTP/1.1 POST with one raw `impersonate-user` value.
+async fn post_impersonating(addr: SocketAddr, user: &[u8], name: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = serde_json::to_vec(&cm(name)).unwrap();
+    let mut head = format!(
+        "POST {CMS} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\nimpersonate-user: ",
+        body.len()
+    )
+    .into_bytes();
+    head.extend_from_slice(user);
+    head.extend_from_slice(b"\r\n\r\n");
+    head.extend_from_slice(&body);
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(&head).await.unwrap();
+    let mut resp = Vec::new();
+    timeout(T, tcp.read_to_end(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&resp).to_string();
+    let code = text
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (code, text)
+}
+
+/// R4: `Impersonate-*` values are validated as UTF-8 (not visible ASCII):
+/// `Renée` is impersonated, genuinely invalid bytes are still a `400`.
+#[test]
+fn utf8_impersonation_header_values_are_accepted() {
+    rt().block_on(async {
+        let srv =
+            start(ApiPipeline::new(MvccCacher::new()).with_authorizer(ImpersonateRenee)).await;
+        let addr = srv.local_addr();
+        let (code, text) = post_impersonating(addr, "Ren\u{e9}e".as_bytes(), "renee").await;
+        assert_eq!(code, 201, "{text}");
+        let (code, text) = post_impersonating(addr, b"\xff\xfe", "bad").await;
+        assert_eq!(code, 400, "{text}");
+        assert!(
+            text.contains("invalid impersonate-user header value"),
+            "{text}"
+        );
+        let (code, text) = post_impersonating(addr, b"Ren\xc3", "trunc").await;
+        assert_eq!(code, 400, "{text}");
+        srv.shutdown().await;
+    });
+}

@@ -1610,6 +1610,63 @@ fn lease_failure_reports_servable_compacted_revision() {
 }
 
 #[test]
+fn batch_txn_per_op_expect_is_all_or_nothing() {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+
+    let s = MvccCacher::new();
+    let r1 = match s.txn_sync(TxnRequest::put("/b/1", "v")).unwrap() {
+        TxnOutcome::Committed { rev, .. } => rev,
+        o => panic!("unexpected {o:?}"),
+    };
+    let head = s.current_revision();
+    // Op 1 would succeed alone; op 2's `Absent` fails on the live `/b/1`.
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+            BatchOp::put("/b/1", "y").with_expect(ExpectRev::Absent),
+        ]))
+        .unwrap_err();
+    assert_eq!(e, StoreError::Conflict { current: Some(r1) });
+    // Stale `Exact` aborts the batch too.
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+            BatchOp::delete("/b/1").with_expect(ExpectRev::Exact(Revision(r1.get() + 7))),
+        ]))
+        .unwrap_err();
+    assert_eq!(e, StoreError::Conflict { current: Some(r1) });
+    // `Exact` on an absent key fails before the no-op fast path.
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::delete("/b/none").with_expect(ExpectRev::Exact(r1)),
+        ]))
+        .unwrap_err();
+    assert_eq!(e, StoreError::Conflict { current: None });
+    assert_eq!(s.current_revision(), head, "no revision advanced");
+    assert!(s.get_sync(b"/b/2", None).unwrap().0.is_none());
+    assert_eq!(s.get_sync(b"/b/1", None).unwrap().0.unwrap().mod_rev, r1);
+    // Duplicate keys check the pre-batch snapshot, not earlier ops.
+    let e = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/3", "x").with_expect(ExpectRev::Absent),
+            BatchOp::put("/b/3", "y").with_expect(ExpectRev::Exact(Revision(head.get() + 1))),
+        ]))
+        .unwrap_err();
+    assert_eq!(e, StoreError::Conflict { current: None });
+    // All preconditions hold: commits atomically at one revision.
+    let ok = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/b/2", "x").with_expect(ExpectRev::Absent),
+            BatchOp::delete("/b/1").with_expect(ExpectRev::Exact(r1)),
+        ]))
+        .unwrap();
+    assert!(ok.mutated);
+    assert_eq!(ok.rev.get(), head.get() + 1);
+    assert!(s.get_sync(b"/b/1", None).unwrap().0.is_none());
+    assert!(s.get_sync(b"/b/2", None).unwrap().0.is_some());
+}
+
+#[test]
 fn batch_txn_commits_atomically_at_one_revision_with_catchup_and_rollback() {
     use rk_store_api::{BatchOp, BatchTxnRequest};
 

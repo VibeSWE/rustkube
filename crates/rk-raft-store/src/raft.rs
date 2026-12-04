@@ -951,6 +951,13 @@ impl<S: BlockStore> RaftCore<S> {
         slot: usize,
         req: &BatchTxnRequest,
     ) -> Option<ProposalOutcome> {
+        // Leader pre-evaluates every per-op precondition against the tentative
+        // pre-batch state; the log entry itself stays precondition-free.
+        for op in &req.ops {
+            if let Err(e) = op.expect.check(t.get(&op.key).map(|e| e.mod_rev)) {
+                return Some(Err(e));
+            }
+        }
         let mutates = req.ops.iter().any(|op| match op.op {
             WriteOp::Put { .. } => true,
             WriteOp::Delete => t.get(&op.key).is_some(),
@@ -1494,10 +1501,12 @@ fn apply_batch(
                         ttl_secs: p.lease_ttl_secs,
                         rv_offset: None,
                     },
+                    expect: ExpectRev::Any,
                 },
                 BatchMutation::Delete { key } => BatchOp {
                     key: key.clone(),
                     op: WriteOp::Delete,
+                    expect: ExpectRev::Any,
                 },
             })
             .collect(),

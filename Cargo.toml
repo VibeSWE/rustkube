@@ -69,6 +69,7 @@ members = [
     "crates/rk-api-networking",
     "crates/rk-api-policy",
     "crates/rk-api-rbac",
+    "crates/rk-api-scheduling",
     "crates/rk-admission",
     "crates/rk-authz-eval",
     "crates/rk-authz",
@@ -88,6 +89,7 @@ members = [
     "crates/rk-client-remote",
     "crates/rk-scheduler-core",
     "crates/rk-scheduler",
+    "crates/rk-apiserver",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-apigen-spike",
@@ -125,6 +127,7 @@ default-members = [
     "crates/rk-api-networking",
     "crates/rk-api-policy",
     "crates/rk-api-rbac",
+    "crates/rk-api-scheduling",
     "crates/rk-admission",
     "crates/rk-authz-eval",
     "crates/rk-authz",
@@ -144,6 +147,7 @@ default-members = [
     "crates/rk-client-remote",
     "crates/rk-scheduler-core",
     "crates/rk-scheduler",
+    "crates/rk-apiserver",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-spike",
@@ -173,16 +177,19 @@ rk-api-apps = { path = "crates/rk-api-apps" }
 rk-api-authentication = { path = "crates/rk-api-authentication" }
 rk-api-authorization = { path = "crates/rk-api-authorization" }
 rk-api-autoscaling = { path = "crates/rk-api-autoscaling" }
+rk-api-networking = { path = "crates/rk-api-networking" }
 rk-api-coordination = { path = "crates/rk-api-coordination" }
 rk-api-discovery = { path = "crates/rk-api-discovery" }
 rk-api-events = { path = "crates/rk-api-events" }
 rk-api-policy = { path = "crates/rk-api-policy" }
 rk-api-rbac = { path = "crates/rk-api-rbac" }
+rk-api-scheduling = { path = "crates/rk-api-scheduling" }
 rk-admission = { path = "crates/rk-admission" }
 rk-authn = { path = "crates/rk-authn" }
 rk-authz-eval = { path = "crates/rk-authz-eval" }
 rk-authz = { path = "crates/rk-authz" }
 rk-client-remote = { path = "crates/rk-client-remote" }
+rk-apiserver = { path = "crates/rk-apiserver" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-wal = { path = "crates/rk-wal" }
 rk-raft-store = { path = "crates/rk-raft-store" }

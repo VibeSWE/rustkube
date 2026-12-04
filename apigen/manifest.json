@@ -108,6 +108,15 @@
       "wellknown_path": "rk_api_meta::wellknown",
       "deps": ["rk-api-meta"],
       "groups": ["rbac/v1"]
+    },
+    {
+      "name": "rk-api-scheduling",
+      "out_dir": "crates/rk-api-scheduling/src/generated",
+      "rust_path": "rk_api_scheduling::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["scheduling/v1"]
     }
   ]
 }

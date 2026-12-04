@@ -342,12 +342,41 @@ impl TxnOutcome {
 }
 
 /// One mutation inside an atomic multi-key [`BatchTxnRequest`].
+///
+/// `expect` is a per-op compare-and-swap precondition. Every `expect` in a batch
+/// is evaluated atomically against the **pre-batch** snapshot, before any
+/// mutation is staged (and before the "every op is a no-op" fast path). If any
+/// precondition fails, the whole batch applies zero mutations, the revision
+/// does not advance, and `batch_txn` returns
+/// `Err(StoreError::Conflict { current })` with `current` set to the first
+/// failing key's pre-batch `mod_rev` (`None` when absent).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchOp {
     /// Storage key.
     pub key: Bytes,
     /// Mutation to apply (`Put` or `Delete`).
     pub op: WriteOp,
+    /// Precondition on this key's pre-batch state ([`ExpectRev::Any`] by default).
+    pub expect: ExpectRev,
+}
+
+impl ExpectRev {
+    /// Evaluate this precondition against a key's current `mod_rev` (`None` = absent).
+    ///
+    /// Returns `Err(StoreError::Conflict { current })` when the precondition fails.
+    #[inline]
+    pub fn check(self, current: Option<Revision>) -> Result<(), StoreError> {
+        let ok = match self {
+            ExpectRev::Any => true,
+            ExpectRev::Absent => current.is_none(),
+            ExpectRev::Exact(r) => current == Some(r),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(StoreError::Conflict { current })
+        }
+    }
 }
 
 impl BatchOp {
@@ -360,6 +389,7 @@ impl BatchOp {
                 ttl_secs: None,
                 rv_offset: None,
             },
+            expect: ExpectRev::Any,
         }
     }
 
@@ -368,7 +398,14 @@ impl BatchOp {
         BatchOp {
             key: key.into(),
             op: WriteOp::Delete,
+            expect: ExpectRev::Any,
         }
+    }
+
+    /// Attach a per-op precondition evaluated against the pre-batch snapshot.
+    pub fn with_expect(mut self, expect: ExpectRev) -> Self {
+        self.expect = expect;
+        self
     }
 
     /// Attach the byte offset of the 13-digit `resourceVersion` slot inside `Put::value`.
@@ -386,6 +423,13 @@ impl BatchOp {
 /// If `ops` is empty or every operation is a no-op (e.g. deletes of absent
 /// keys), the store revision does not advance and [`BatchTxnResponse::mutated`]
 /// is `false`. On any validation or transient error, zero mutations are applied.
+///
+/// Per-op [`BatchOp::expect`] preconditions are all evaluated against the
+/// pre-batch snapshot before any mutation (and before the no-op fast path).
+/// The first failing precondition aborts the whole batch with
+/// `Err(StoreError::Conflict { current })`: zero mutations, no revision bump.
+/// When a key appears more than once in `ops`, each occurrence's `expect` is
+/// still checked against the pre-batch snapshot (not against earlier ops).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchTxnRequest {
     /// Ordered mutations to apply atomically at a single revision.

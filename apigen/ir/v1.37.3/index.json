@@ -277,6 +277,13 @@
    "sha256": "c7952a2d3e6180c53ba7c96c844cde90b21bc733fa47acc4d346f97e9f3b2273",
    "messages": 12,
    "fields": 40
+  },
+  {
+   "key": "scheduling/v1",
+   "file": "scheduling_v1.json",
+   "sha256": "2d26a55291113e200bc95f04271399e7e681b3fe97e9633029172e7c0c60aba2",
+   "messages": 2,
+   "fields": 9
   }
  ]
 }

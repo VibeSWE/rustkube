@@ -1,0 +1,55 @@
+//! `rk-apiserver` integration suite (one test binary).
+//!
+//! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
+//!   differential sweep over `MvccCacher` and `SimKvStore`.
+//! * [`semantics`] — REST-level v1.37 semantics.
+//! * [`loopback`] — in-process `RkClient`.
+//! * [`http`] — hyper HTTP/1.1 + HTTP/2 (+ TLS / mTLS) end-to-end.
+//! * [`conformance`] — regression tests for the upstream-conformance and
+//!   security fixes (authn/authz, admission, lifecycle, strategies).
+//! * [`r3`] — regression tests for the R3 review findings (pinned RBAC
+//!   snapshots, eviction reconciliation, shared-storage Service
+//!   allocation, watch options, status invariants, legacy Secrets).
+//! * [`r4`] — regression tests for the R4 review findings (atomic Service
+//!   reservations under `UncertainWrite` / cancellation, IPv6 ClusterIPs,
+//!   NodePort seeding, eviction UID pinning and PDB pagination, encoded
+//!   watch keys, PVC class names).
+//! * [`r5`] — regression tests for the R5 review findings (one conditional
+//!   `batch_txn` per Service write: queued / cancelled / concurrent / stale
+//!   writes, `UncertainWrite`, legacy reservation owners, cross-UID updates;
+//!   PDB re-checks on (dry-run) eviction retries; explicit and TCP + UDP
+//!   shared NodePorts).
+//! * [`r6`] — regression tests for the R6 review findings (a create never
+//!   adopts a legacy reservation, one-time orphan reclaim, update racing a
+//!   re-create onto its port, dry-run eviction charges, per-protocol
+//!   automatic NodePort sharing, client field paths of lost values).
+//! * [`r7`] — regression tests for the R7 review findings (a same-owner
+//!   orphan reservation newly held on update is preconditioned, conflict
+//!   diagnosis at one pinned revision, `spec.clusterIP` vs
+//!   `spec.clusterIPs[0]` field paths of a lost ClusterIP).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::cast_possible_truncation,
+    clippy::large_futures,
+    clippy::needless_pass_by_value,
+    clippy::format_push_string,
+    unreachable_pub,
+    missing_docs
+)]
+
+mod common;
+mod compat;
+mod conformance;
+mod http;
+mod loopback;
+mod r3;
+mod r4;
+mod r5;
+mod r6;
+mod r7;
+mod semantics;

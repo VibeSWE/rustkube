@@ -1,0 +1,56 @@
+[package]
+name = "rk-apiserver"
+description = "Tier-2 Kubernetes v1.37 API server: request pipeline, built-in resource registry, in-process Loopback RkClient, and hyper HTTP/1.1 + HTTP/2 (TLS / mTLS) ingress."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Storage contract + default in-memory engine (Tier 2 is allowed to import storage).
+rk-store-api.workspace = true
+rk-mvcc-cacher.workspace = true
+rk-meta-soa.workspace = true
+# Typed API groups (Phase-1 built-ins) + wire kernel + client contract.
+rk-api-meta.workspace = true
+rk-api-core.workspace = true
+rk-api-apps.workspace = true
+rk-api-autoscaling.workspace = true
+rk-api-coordination.workspace = true
+rk-api-discovery.workspace = true
+rk-api-events.workspace = true
+rk-api-networking.workspace = true
+rk-api-policy.workspace = true
+rk-api-rbac.workspace = true
+rk-api-scheduling.workspace = true
+rk-wire.workspace = true
+rk-client-api.workspace = true
+rk-admission.workspace = true
+rk-authn.workspace = true
+# RBAC `escalate` / `bind` storage checks + schema-driven PATCH engines.
+rk-authz.workspace = true
+rk-authz-eval.workspace = true
+rk-ssa.workspace = true
+bytes.workspace = true
+base64 = "0.22"
+ring = "0.17"
+serde_json.workspace = true
+# HTTP/1.1 + HTTP/2 ingress (already locked via rk-etcd-shim / rustkube-oci).
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+rk-dst.workspace = true
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+
+[lints]
+workspace = true

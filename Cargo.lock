@@ -1465,6 +1465,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-api-scheduling"
+version = "0.0.1"
+dependencies = [
+ "rk-api-meta",
+]
+
+[[package]]
 name = "rk-apigen-spike"
 version = "0.0.1"
 dependencies = [
@@ -1472,6 +1479,47 @@ dependencies = [
  "serde",
  "serde_json",
  "stats_alloc",
+]
+
+[[package]]
+name = "rk-apiserver"
+version = "0.0.1"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ring",
+ "rk-admission",
+ "rk-api-apps",
+ "rk-api-autoscaling",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-events",
+ "rk-api-meta",
+ "rk-api-networking",
+ "rk-api-policy",
+ "rk-api-rbac",
+ "rk-api-scheduling",
+ "rk-authn",
+ "rk-authz",
+ "rk-authz-eval",
+ "rk-client-api",
+ "rk-dst",
+ "rk-meta-soa",
+ "rk-mvcc-cacher",
+ "rk-ssa",
+ "rk-store-api",
+ "rk-wire",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

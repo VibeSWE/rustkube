@@ -524,6 +524,7 @@ fn proposal(rng: &mut DstRng, model: &Model, life: u32) -> Proposal {
                     } else {
                         WriteOp::Delete
                     },
+                    expect: ExpectRev::Any,
                 })
                 .collect();
             Proposal::Batch(BatchTxnRequest {

@@ -1,0 +1,1824 @@
+//! `ApiPipeline<S: KvStore>`: the typed `genericregistry.Store` equivalent.
+//!
+//! Every verb follows the upstream v1.37 order of operations:
+//!
+//! * **create**: namespace match → admission mutate → `BeforeCreate`
+//!   (`PrepareForCreate`, system fields, `generateName`, `Validate`,
+//!   `ValidateObjectMeta`) → admission validate → `txn(Absent)`
+//!   (`409 AlreadyExists`; generated names retry like `RetryGenerateName`),
+//!   (`RBAC escalate / bind` checks first for RBAC kinds, Service
+//!   ClusterIP / NodePort allocation after the `uid` / generated name are
+//!   assigned and before validation like `BeginCreate`),
+//! * **update** (`GuaranteedUpdate`): optimistic concurrency on
+//!   `metadata.resourceVersion` (`409 Conflict`), unconditional updates retry
+//!   on CAS races where the kind allows them (`AllowUnconditionalUpdate`;
+//!   `422` "must be specified for an update" otherwise), create-on-update
+//!   authorizes verb `create` independently, `BeforeUpdate` (identity fields
+//!   preserved, generation bump on spec change, `ValidateUpdate` /
+//!   status / finalize validation), byte-identical no-op elision, and
+//!   `ShouldDeleteDuringUpdate` (last finalizer removed ⇒ delete),
+//! * **delete**: preconditions, kind refusals, DELETE admission, the
+//!   namespace lifecycle (`Terminating` until finalized), `BeforeDelete`
+//!   graceful deletion, GC finalizers (`orphan` / `foregroundDeletion`),
+//!   `markAsDeleting`,
+//! * **list**: `ValidateListOptions`, `resourceVersion` /
+//!   `resourceVersionMatch` semantics, label and field selectors, `limit` +
+//!   opaque `continue` tokens and a bounded `remainingItemCount`.
+//!
+//! Objects are stored as `k8s\0` protobuf envelopes without
+//! `metadata.resourceVersion` (the store's `mod_revision` is authoritative).
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use ring::rand::{SecureRandom, SystemRandom};
+use rk_admission::{AdmissionChain, AdmissionOperation};
+use rk_api_meta::validation::{ErrorList, FieldPath};
+use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, Time};
+use rk_client_api::Identity;
+use rk_store_api::{
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnOutcome,
+    TxnRequest, TxnReturnFlags, WriteOp,
+};
+use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
+
+use crate::admission::Admit;
+use crate::alloc::{ALLOC_ATTEMPTS, Reserve, SvcPlan, alloc_exhausted};
+use crate::auth::{AlwaysAllow, Authorizer, AuthzAttributes, check};
+use crate::error::{ApiError, ApiResult, gr};
+use crate::kind::{ApiKind, LifecycleDelete};
+use crate::registry::ResourceId;
+use crate::selector::Selectors;
+
+/// Upper bound of objects counted for `remainingItemCount`; a longer tail
+/// omits the field instead of issuing an unbounded read.
+pub const REMAINING_COUNT_BUDGET: usize = 4096;
+/// Bounded `GuaranteedUpdate` retries for unconditional writes.
+pub(crate) const MAX_RETRIES: usize = 16;
+/// `RetryGenerateName` attempts.
+const GENERATE_NAME_ATTEMPTS: usize = 8;
+/// `generateName` random suffix length.
+const GENERATED_SUFFIX_LEN: usize = 5;
+/// `maxGeneratedNameLength` (63 - 5).
+const MAX_GENERATED_BASE: usize = 58;
+/// `utilrand.String` alphabet (no vowels, no confusables).
+const NAME_ALPHABET: &[u8; 27] = b"bcdfghjklmnpqrstvwxz2456789";
+
+/// Wall clock used for `creationTimestamp`, `deletionTimestamp` and
+/// condition transition times.
+pub trait Clock: Send + Sync + 'static {
+    /// "Now", truncated to seconds like `metav1.Time` on the wire.
+    fn now(&self) -> Time;
+}
+
+/// [`SystemTime`] clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Time {
+        Time::from_system_time(SystemTime::now()).truncate_to_seconds()
+    }
+}
+
+/// Pipeline behaviour switches.
+#[derive(Clone, Copy, Debug)]
+pub struct PipelineConfig {
+    /// Skip byte-identical updates (upstream etcd3 `GuaranteedUpdate`
+    /// behaviour). The reference `K8sModelOracle` always commits, so the
+    /// differential sweep disables this.
+    pub elide_noop_updates: bool,
+    /// Built-in admission chain (`None` = admit everything).
+    pub admission: Option<AdmissionChain>,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            elide_noop_updates: true,
+            admission: None,
+        }
+    }
+}
+
+/// Per-write request context.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteOpts<'a> {
+    /// Authenticated caller.
+    pub identity: &'a Identity,
+    /// `dryRun=All`.
+    pub dry_run: bool,
+}
+
+/// Which strategy a PUT runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateMode {
+    /// Main resource (status preserved).
+    Main,
+    /// `/status` (everything but status preserved).
+    Status,
+    /// `namespaces/{name}/finalize` (status preserved, `spec.finalizers` writable).
+    Finalize,
+    /// `/scale`: the main strategy; admission already ran on the `Scale`
+    /// objects (sub-resource `scale`), so the kind admission is skipped.
+    Scale,
+}
+
+/// Result of a DELETE.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeleteOutcome<K> {
+    /// Removed from storage (the last stored state).
+    Deleted(K),
+    /// Still present: graceful deletion or finalizers pending.
+    Pending(K),
+}
+
+impl<K> DeleteOutcome<K> {
+    /// The object.
+    pub fn into_inner(self) -> K {
+        match self {
+            Self::Deleted(k) | Self::Pending(k) => k,
+        }
+    }
+}
+
+/// List request parameters.
+#[derive(Clone, Debug, Default)]
+pub struct ListParams {
+    /// `labelSelector`.
+    pub label_selector: String,
+    /// `fieldSelector`.
+    pub field_selector: String,
+    /// `resourceVersion`.
+    pub resource_version: String,
+    /// `resourceVersionMatch`.
+    pub resource_version_match: ResourceVersionMatch,
+    /// `limit` (`<= 0` = unlimited).
+    pub limit: i64,
+    /// `continue`.
+    pub continue_token: String,
+}
+
+/// The typed REST request pipeline over a [`KvStore`].
+pub struct ApiPipeline<S: KvStore> {
+    pub(crate) store: S,
+    pub(crate) cfg: PipelineConfig,
+    pub(crate) clock: Box<dyn Clock>,
+    pub(crate) authz: Box<dyn Authorizer>,
+    rng: SystemRandom,
+    ready: AtomicBool,
+    /// Serializes this pipeline's Service ClusterIP / NodePort allocation +
+    /// commit (fairness only: cross-pipeline safety comes from the atomic
+    /// conditional `batch_txn`, see [`crate::alloc`]).
+    pub(crate) svc_alloc: tokio::sync::Mutex<()>,
+}
+
+impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ApiPipeline")
+            .field("cfg", &self.cfg)
+            .field("revision", &self.store.current_revision())
+            .finish_non_exhaustive()
+    }
+}
+
+/// `schema.GroupResource` of `K`.
+pub(crate) fn qr<K: ApiKind>() -> GroupResource<'static> {
+    gr(K::DEF.group, K::DEF.resource)
+}
+
+/// Renders a revision as the on-wire `resourceVersion`.
+#[must_use]
+pub fn rv_string(rev: Revision) -> String {
+    match rev.to_fixed_ascii() {
+        Ok(d) => d.iter().map(|&b| char::from(b)).collect(),
+        Err(_) => rev.get().to_string(),
+    }
+}
+
+/// Parses a client `resourceVersion` (`""` = unset).
+pub fn parse_rv(raw: &str) -> ApiResult<Option<Revision>> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<u64>()
+        .map(|v| Some(Revision(v)))
+        .map_err(|_err| ApiError::bad_request(format!("invalid resource version: {raw:?}")))
+}
+
+fn storage_decode_options() -> DecodeOptions {
+    DecodeOptions {
+        validation: FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..DecodeOptions::default()
+    }
+}
+
+/// Encodes `obj` for storage (envelope, no `resourceVersion`).
+pub(crate) fn encode_stored<K: ApiKind>(obj: &mut K) -> ApiResult<Bytes> {
+    let rv = core::mem::take(&mut obj.meta_mut().resource_version);
+    obj.stamp_type_meta();
+    let mut out = Vec::with_capacity(512);
+    let r = rk_wire::encode_protobuf(obj, &mut out);
+    obj.meta_mut().resource_version = rv;
+    r.map_err(|e| ApiError::internal(format!("encode {}: {e}", K::DEF.resource)))?;
+    Ok(Bytes::from(out))
+}
+
+/// Decodes a stored entry, re-applies scheme defaults and stamps
+/// `resourceVersion = mod_revision`.
+pub(crate) fn decode_stored<K: ApiKind>(entry: &KvEntry) -> ApiResult<K> {
+    let mut obj: K = rk_wire::decode_protobuf(&entry.value, &storage_decode_options())
+        .map_err(|e| ApiError::internal(format!("decode {}: {e}", K::DEF.resource)))?;
+    obj.apply_defaults();
+    obj.normalize_stored();
+    obj.meta_mut().resource_version = rv_string(entry.mod_rev);
+    Ok(obj)
+}
+
+pub(crate) fn put_value<K: ApiKind>(value: Bytes) -> WriteOp {
+    WriteOp::Put {
+        value,
+        ttl_secs: (K::DEF.ttl_secs > 0).then_some(K::DEF.ttl_secs),
+        rv_offset: None,
+    }
+}
+
+/// Outcome of one conditional object write.
+pub(crate) enum Commit<K> {
+    /// Committed (or elided / dry run).
+    Done(K),
+    /// The object no longer matches the expected revision.
+    Changed,
+    /// The object is unchanged, but a Service reservation precondition
+    /// failed (an auto-allocated value or an old reservation raced).
+    Raced,
+}
+
+const NO_RETURN: TxnReturnFlags = TxnReturnFlags {
+    return_prev: false,
+    return_current: false,
+};
+
+impl<S: KvStore> ApiPipeline<S> {
+    /// Pipeline over `store` with allow-all authorization and no admission.
+    pub fn new(store: S) -> Self {
+        Self {
+            store,
+            cfg: PipelineConfig::default(),
+            clock: Box::new(SystemClock),
+            authz: Box::new(AlwaysAllow),
+            rng: SystemRandom::new(),
+            ready: AtomicBool::new(true),
+            svc_alloc: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Replaces the configuration.
+    #[must_use]
+    pub fn with_config(mut self, cfg: PipelineConfig) -> Self {
+        self.cfg = cfg;
+        self
+    }
+
+    /// Replaces the clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: impl Clock) -> Self {
+        self.clock = Box::new(clock);
+        self
+    }
+
+    /// Replaces the authorizer.
+    #[must_use]
+    pub fn with_authorizer(mut self, authz: impl Authorizer + 'static) -> Self {
+        self.authz = Box::new(authz);
+        self
+    }
+
+    /// Upstream `WithImpersonation` against this pipeline's authorizer.
+    pub fn impersonate(
+        &self,
+        caller: &Identity,
+        req: &crate::auth::ImpersonationRequest,
+    ) -> ApiResult<Identity> {
+        crate::auth::impersonate(&*self.authz, caller, req)
+    }
+
+    /// The backing store.
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &PipelineConfig {
+        &self.cfg
+    }
+
+    /// `/readyz` state (`false` while shutting down).
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Flips `/readyz` (graceful shutdown drains with `false`).
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Release);
+    }
+
+    pub(crate) fn now(&self) -> Time {
+        self.clock.now()
+    }
+
+    fn random_bytes<const N: usize>(&self) -> [u8; N] {
+        let mut b = [0_u8; N];
+        if self.rng.fill(&mut b).is_err() {
+            // `SystemRandom` only fails when the OS RNG is unavailable; fall
+            // back to a clock-seeded xorshift rather than aborting the request.
+            let seed = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0x9e37_79b9_7f4a_7c15, |d| {
+                    u64::from(d.subsec_nanos()) ^ d.as_secs()
+                });
+            let mut x = seed | 1;
+            for v in &mut b {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *v = x.to_le_bytes().first().copied().unwrap_or(0);
+            }
+        }
+        b
+    }
+
+    /// A random RFC 4122 v4 UUID.
+    pub fn new_uid(&self) -> String {
+        let mut b: [u8; 16] = self.random_bytes();
+        if let Some(v) = b.get_mut(6) {
+            *v = (*v & 0x0f) | 0x40;
+        }
+        if let Some(v) = b.get_mut(8) {
+            *v = (*v & 0x3f) | 0x80;
+        }
+        let mut s = String::with_capacity(36);
+        for (i, byte) in b.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                s.push('-');
+            }
+            for nib in [byte >> 4, byte & 0x0f] {
+                s.push(char::from_digit(u32::from(nib), 16).unwrap_or('0'));
+            }
+        }
+        s
+    }
+
+    /// `names.SimpleNameGenerator.GenerateName`.
+    pub fn generate_name(&self, base: &str) -> String {
+        let mut cut = base.len().min(MAX_GENERATED_BASE);
+        while !base.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut s = base.get(..cut).unwrap_or(base).to_owned();
+        let r: [u8; GENERATED_SUFFIX_LEN] = self.random_bytes();
+        for x in r {
+            let idx = usize::from(x) % NAME_ALPHABET.len();
+            s.push(char::from(NAME_ALPHABET.get(idx).copied().unwrap_or(b'x')));
+        }
+        s
+    }
+
+    pub(crate) async fn read_barrier(&self, rv: &str) -> ApiResult<()> {
+        match rv {
+            "" => {
+                self.store
+                    .read_index()
+                    .await
+                    .map_err(|e| ApiError::store(gr("", ""), "", &e))?;
+            }
+            "0" => {}
+            raw => {
+                if let Some(r) = parse_rv(raw)? {
+                    self.check_not_too_large(r)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_not_too_large(&self, r: Revision) -> ApiResult<()> {
+        let cur = self.store.current_revision();
+        if r > cur {
+            return Err(ApiError::too_large_resource_version(r.get(), cur.get()));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn fetch(&self, key: &str) -> Result<Option<KvEntry>, StoreError> {
+        self.store.get(key.as_bytes(), None).await.map(|(e, _)| e)
+    }
+
+    pub(crate) async fn fetch_obj<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> ApiResult<(KvEntry, K)> {
+        let entry = self
+            .fetch(&K::DEF.key(ns, name))
+            .await
+            .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
+            .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
+        let obj = decode_stored::<K>(&entry)?;
+        Ok((entry, obj))
+    }
+
+    /// The stored object, `None` when absent (other storage errors propagate).
+    pub async fn lookup<K: ApiKind>(&self, ns: &str, name: &str) -> ApiResult<Option<K>> {
+        match self
+            .fetch(&K::DEF.key(ns, name))
+            .await
+            .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
+        {
+            Some(e) => decode_stored::<K>(&e).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Every entry under `prefix` at ONE revision (`at`, or the latest),
+    /// following store-side pagination; returns the entries and the
+    /// revision they were read at.
+    pub(crate) async fn list_entries(
+        &self,
+        prefix: &str,
+        at: Option<Revision>,
+    ) -> Result<(Vec<KvEntry>, Revision), StoreError> {
+        let mut pinned = at;
+        let mut start_after: Option<Bytes> = None;
+        let mut out = Vec::new();
+        loop {
+            let page = self
+                .store
+                .list_page(prefix.as_bytes(), start_after.as_deref(), 0, pinned)
+                .await?;
+            pinned = Some(page.rev);
+            out.extend(page.entries);
+            match page.continue_after {
+                Some(k) => start_after = Some(k),
+                None => return Ok((out, page.rev)),
+            }
+        }
+    }
+
+    /// Every stored object of `K` under `ns` (`""` = all namespaces) at
+    /// one revision (`at`, or the latest); storage errors are returned raw
+    /// (so callers can retry on `Compacted`), decode errors as `Ok(Err)`.
+    pub(crate) async fn list_all_at<K: ApiKind>(
+        &self,
+        ns: &str,
+        at: Option<Revision>,
+    ) -> Result<(ApiResult<Vec<K>>, Revision), StoreError> {
+        let (entries, rev) = self.list_entries(&K::DEF.collection_prefix(ns), at).await?;
+        Ok((entries.iter().map(decode_stored::<K>).collect(), rev))
+    }
+
+    /// Every stored object of `K` under `ns` (`""` = all namespaces) at
+    /// the latest revision; storage and decode errors propagate.
+    pub(crate) async fn list_all<K: ApiKind>(&self, ns: &str) -> ApiResult<Vec<K>> {
+        let (items, _) = self
+            .list_all_at::<K>(ns, None)
+            .await
+            .map_err(|e| ApiError::store(qr::<K>(), "", &e))?;
+        items
+    }
+
+    /// GET.
+    pub async fn get<K: ApiKind>(&self, ns: &str, name: &str, rv: &str) -> ApiResult<K> {
+        self.read_barrier(rv).await?;
+        let (_, mut obj) = self.fetch_obj::<K>(ns, name).await?;
+        obj.stamp_type_meta();
+        Ok(obj)
+    }
+
+    /// `txn` with uniform error mapping; `Ok(None)` on a CAS conflict.
+    pub(crate) async fn write<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        expect: ExpectRev,
+        op: WriteOp,
+    ) -> ApiResult<Option<Revision>> {
+        let req = TxnRequest {
+            key: Bytes::copy_from_slice(key.as_bytes()),
+            expect,
+            op,
+            return_flags: NO_RETURN,
+        };
+        match self.store.txn(req).await {
+            Ok(TxnOutcome::Committed { rev, .. }) => Ok(Some(rev)),
+            Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
+            Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+        }
+    }
+
+    /// [`Self::write`] of the object together with `side` (the Service
+    /// reservation ops) in ONE atomic conditional `batch_txn`: either every
+    /// op applies at one revision or none does. `Ok(None)` when any
+    /// precondition (the object's `expect` or a side op's) failed.
+    pub(crate) async fn write_with<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        expect: ExpectRev,
+        op: WriteOp,
+        side: &[BatchOp],
+    ) -> ApiResult<Option<Revision>> {
+        if side.is_empty() {
+            return self.write::<K>(name, key, expect, op).await;
+        }
+        let mut ops = Vec::with_capacity(side.len() + 1);
+        ops.push(BatchOp {
+            key: Bytes::copy_from_slice(key.as_bytes()),
+            op,
+            expect,
+        });
+        ops.extend_from_slice(side);
+        let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
+        match self.store.batch_txn(req).await {
+            Ok(r) => Ok(Some(r.rev)),
+            Err(StoreError::Conflict { .. }) => Ok(None),
+            Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+        }
+    }
+
+    /// The store revision at which the object under `key` still matches
+    /// `expect` (after a conflicting [`Self::write_with`]), or `None` when
+    /// it changed. Conflict diagnosis reads everything else at that same
+    /// pinned revision.
+    async fn unchanged_at<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        expect: ExpectRev,
+    ) -> ApiResult<Option<Revision>> {
+        let (cur, at) = self
+            .store
+            .get(key.as_bytes(), None)
+            .await
+            .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+        let cur = cur.map(|e| e.mod_rev);
+        let unchanged = match expect {
+            ExpectRev::Any => true,
+            ExpectRev::Absent => cur.is_none(),
+            ExpectRev::Exact(r) => cur == Some(r),
+        };
+        Ok(unchanged.then_some(at))
+    }
+
+    // -----------------------------------------------------------------------
+    // CREATE
+    // -----------------------------------------------------------------------
+
+    /// POST (create).
+    pub async fn create<K: ApiKind>(
+        &self,
+        ns: &str,
+        mut obj: K,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<K> {
+        ensure_namespace::<K>(ns, &mut obj)?;
+        if !obj.meta().resource_version.is_empty() {
+            return Err(ApiError::internal(
+                "resourceVersion should not be set on objects to be created",
+            ));
+        }
+        let name = obj.meta().name.clone();
+        self.check_rbac_write::<K>(ns, "", None, &obj, w.identity)
+            .await?;
+        let a = Admit {
+            op: AdmissionOperation::Create,
+            ns,
+            name: &name,
+            sub: "",
+        };
+        self.admit_mutate::<K>(&a, &mut obj, None, w).await?;
+        let _alloc = if K::DEF.id == ResourceId::Services {
+            Some(self.svc_alloc.lock().await)
+        } else {
+            None
+        };
+        Box::pin(self.create_allocated(&a, obj, w)).await
+    }
+
+    /// CREATE after mutating admission: `BeforeCreate` identity (`uid`,
+    /// generated name), Service allocation, `BeforeCreate` validation,
+    /// validating admission and the `RetryGenerateName` store write (the
+    /// Service and its reservations in one atomic batch; a lost
+    /// auto-allocated value re-allocates).
+    async fn create_allocated<K: ApiKind>(
+        &self,
+        a: &Admit<'_>,
+        mut obj: K,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<K> {
+        let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
+        self.prepare_create(&mut obj);
+        let requested = obj.service().is_some().then(|| obj.clone());
+        let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
+        let (mut renames, mut reallocs) = (0, 0);
+        loop {
+            match self.store_create(&mut obj, w.dry_run, &plan).await {
+                Ok(Some(out)) => return Ok(out),
+                Ok(None) => {
+                    reallocs += 1;
+                    if reallocs >= ALLOC_ATTEMPTS {
+                        return Err(alloc_exhausted());
+                    }
+                }
+                Err(e)
+                    if generated
+                        && e.reason() == "AlreadyExists"
+                        && renames + 1 < GENERATE_NAME_ATTEMPTS =>
+                {
+                    renames += 1;
+                    let base = obj.meta().generate_name.clone();
+                    obj.meta_mut().name = self.generate_name(&base);
+                }
+                Err(e) => return Err(e),
+            }
+            // A Service re-allocates from the requested values under its
+            // current name (a new name may change legacy ownership).
+            if let Some(req) = &requested {
+                let name = core::mem::take(&mut obj.meta_mut().name);
+                obj = req.clone();
+                obj.meta_mut().name = name;
+                plan = self.allocate_and_validate(a, &mut obj, w).await?;
+            }
+        }
+    }
+
+    /// Service allocation (planning the reservation ops), `BeforeCreate`
+    /// validation and validating admission of a create.
+    async fn allocate_and_validate<K: ApiKind>(
+        &self,
+        a: &Admit<'_>,
+        obj: &mut K,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<SvcPlan> {
+        let plan = match obj.service_mut() {
+            Some(svc) => {
+                let reserve = if w.dry_run {
+                    Reserve::No
+                } else {
+                    Reserve::Hold
+                };
+                self.allocate_service(svc, None, reserve).await?
+            }
+            None => SvcPlan::default(),
+        };
+        validate_create(obj)?;
+        self.admit_validate::<K>(a, obj, None, w).await?;
+        Ok(plan)
+    }
+
+    /// `rest.BeforeCreate` up to validation: `PrepareForCreate`, system
+    /// fields and the `generateName` name (see [`validate_create`]).
+    pub(crate) fn prepare_create<K: ApiKind>(&self, obj: &mut K) {
+        {
+            let m = obj.meta_mut();
+            m.deletion_timestamp = None;
+            m.deletion_grace_period_seconds = None;
+            m.managed_fields.clear();
+            m.self_link.clear();
+        }
+        obj.prepare_for_create();
+        let now = self.now();
+        let uid = self.new_uid();
+        let m = obj.meta_mut();
+        m.creation_timestamp = now;
+        m.uid = uid;
+        if K::DEF.tracks_generation {
+            m.generation = 1;
+        }
+        if m.name.is_empty() && !m.generate_name.is_empty() {
+            let base = m.generate_name.clone();
+            obj.meta_mut().name = self.generate_name(&base);
+        }
+    }
+
+    /// The create write; `Ok(None)` when an auto-allocated Service value
+    /// lost a race (re-allocate).
+    async fn store_create<K: ApiKind>(
+        &self,
+        obj: &mut K,
+        dry_run: bool,
+        plan: &SvcPlan,
+    ) -> ApiResult<Option<K>> {
+        let key = K::DEF.key(&obj.meta().namespace, &obj.meta().name);
+        let name = obj.meta().name.clone();
+        if dry_run {
+            if self
+                .fetch(&key)
+                .await
+                .map_err(|e| ApiError::store(qr::<K>(), &name, &e))?
+                .is_some()
+            {
+                return Err(ApiError::already_exists(qr::<K>(), &name));
+            }
+            let mut out = obj.clone();
+            out.stamp_type_meta();
+            return Ok(Some(out));
+        }
+        let value = encode_stored(obj)?;
+        let expect = ExpectRev::Absent;
+        match self
+            .write_with::<K>(&name, &key, expect, put_value::<K>(value), &plan.ops)
+            .await?
+        {
+            Some(rev) => {
+                let mut out = obj.clone();
+                out.meta_mut().resource_version = rv_string(rev);
+                out.stamp_type_meta();
+                Ok(Some(out))
+            }
+            None => {
+                let at = if plan.ops.is_empty() {
+                    None
+                } else {
+                    self.unchanged_at::<K>(&name, &key, expect).await?
+                };
+                let Some(at) = at else {
+                    return Err(ApiError::already_exists(qr::<K>(), &name));
+                };
+                if let Some(svc) = obj.service() {
+                    self.check_lost_explicit(svc, plan, at).await?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // UPDATE
+    // -----------------------------------------------------------------------
+
+    /// PUT on the main resource, `/status` or `/finalize`. Returns the stored
+    /// object and whether it was created (`AllowCreateOnUpdate`).
+    pub async fn update<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        mut obj: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(K, bool)> {
+        ensure_namespace::<K>(ns, &mut obj)?;
+        if obj.meta().name != name {
+            return Err(ApiError::bad_request(format!(
+                "the name of the object ({}) does not match the name on the URL ({name})",
+                obj.meta().name
+            )));
+        }
+        let want = parse_rv(&obj.meta().resource_version)?;
+        let alloc = if K::DEF.id == ResourceId::Services && mode == UpdateMode::Main {
+            Some(self.svc_alloc.lock().await)
+        } else {
+            None
+        };
+        Box::pin(self.update_locked(ns, name, obj, mode, w, want, alloc)).await
+    }
+
+    /// The `GuaranteedUpdate` loop of [`Self::update`] (holding the Service
+    /// allocation lock `alloc`, if any).
+    #[allow(clippy::too_many_arguments)]
+    async fn update_locked<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        obj: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+        want: Option<Revision>,
+        alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) -> ApiResult<(K, bool)> {
+        let key = K::DEF.key(ns, name);
+        let mut reallocs = 0;
+        for _ in 0..MAX_RETRIES {
+            let entry = self
+                .fetch(&key)
+                .await
+                .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+            let Some(entry) = entry else {
+                if mode == UpdateMode::Main && K::DEF.create_on_update && want.is_none() {
+                    // `rest.Update` create-on-update: the caller must also
+                    // be authorized to `create` this object.
+                    self.authorize_create_on_update::<K>(ns, name, w.identity)?;
+                    drop(alloc);
+                    return Box::pin(self.create(ns, obj, w)).await.map(|o| (o, true));
+                }
+                return Err(ApiError::not_found(qr::<K>(), name));
+            };
+            if want.is_none() && !K::DEF.unconditional_update {
+                return Err(unconditional_update_invalid::<K>(name));
+            }
+            if want.is_some_and(|r| r != entry.mod_rev) {
+                return Err(ApiError::conflict_modified(qr::<K>(), name));
+            }
+            let old = decode_stored::<K>(&entry)?;
+            let mut attempt = obj.clone();
+            if want.is_none() {
+                // Unconditional update (`AllowUnconditionalUpdate`): adopt
+                // the latest stored resourceVersion.
+                attempt.meta_mut().resource_version = rv_string(entry.mod_rev);
+            }
+            if mode == UpdateMode::Main {
+                self.check_rbac_write::<K>(ns, name, Some(&old), &attempt, w.identity)
+                    .await?;
+            }
+            let (mut new, plan) = match self.prepare_update(ns, name, &old, attempt, mode, w).await
+            {
+                Ok(v) => v,
+                // A Service allocation `422` (e.g. a requested NodePort
+                // "taken" by a replacement of this very Service, re-created
+                // since our read) is only reported against an unchanged
+                // object: a changed one is `409` (versioned PUT) / `404`
+                // (deleted), and an unconditional PUT retries against the
+                // fresh object.
+                Err(e)
+                    if K::DEF.id == ResourceId::Services
+                        && mode == UpdateMode::Main
+                        && e.code() == 422 =>
+                {
+                    let cur = self
+                        .fetch(&key)
+                        .await
+                        .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+                    match cur {
+                        Some(c) if c.mod_rev == entry.mod_rev => return Err(e),
+                        None if want.is_some() => {
+                            return Err(ApiError::not_found(qr::<K>(), name));
+                        }
+                        Some(_) if want.is_some() => {
+                            return Err(ApiError::conflict_modified(qr::<K>(), name));
+                        }
+                        _ => continue,
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            match self
+                .commit_update(name, &key, &entry, &old, &mut new, w, &plan)
+                .await?
+            {
+                Commit::Done(out) => return Ok((out, false)),
+                Commit::Changed if want.is_some() => {
+                    return Err(ApiError::conflict_modified(qr::<K>(), name));
+                }
+                // Unconditional: retry against the fresh object (a re-created
+                // Service is re-planned under its new uid).
+                Commit::Changed => {}
+                // The object is unchanged but an auto-allocated value or an
+                // old reservation raced: re-allocate (bounded).
+                Commit::Raced => {
+                    reallocs += 1;
+                    if reallocs >= ALLOC_ATTEMPTS {
+                        return Err(alloc_exhausted());
+                    }
+                }
+            }
+        }
+        Err(ApiError::conflict_modified(qr::<K>(), name))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_update<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        old: &K,
+        new: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(K, SvcPlan)> {
+        let sub = match mode {
+            UpdateMode::Main => "",
+            UpdateMode::Status => "status",
+            UpdateMode::Finalize => "finalize",
+            UpdateMode::Scale => "scale",
+        };
+        let mut new = new;
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub,
+        };
+        if mode != UpdateMode::Scale {
+            self.admit_mutate::<K>(&a, &mut new, Some(old), w).await?;
+        }
+        let mut plan = SvcPlan::default();
+        if matches!(mode, UpdateMode::Main | UpdateMode::Scale) {
+            // An update that removes the last finalizer of a deleting
+            // Service deletes it: values are still verified, nothing new is
+            // reserved and every owned old value is released atomically.
+            let reserve = if w.dry_run {
+                Reserve::No
+            } else if should_delete_during_update(&new, old) {
+                Reserve::Release
+            } else {
+                Reserve::Hold
+            };
+            if let Some(svc) = new.service_mut() {
+                plan = self.allocate_service(svc, old.service(), reserve).await?;
+            }
+        }
+        let new = before_update(old, new, mode)?;
+        if mode != UpdateMode::Scale {
+            self.admit_validate::<K>(&a, &new, Some(old), w).await?;
+        }
+        Ok((new, plan))
+    }
+
+    /// Create-on-update authorization (verb `create` on the target).
+    fn authorize_create_on_update<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        identity: &Identity,
+    ) -> ApiResult<()> {
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity,
+                verb: "create",
+                resource_request: true,
+                api_group: K::DEF.group,
+                resource: K::DEF.resource,
+                subresource: "",
+                namespace: ns,
+                name,
+                path: "",
+            },
+        )
+    }
+
+    /// Writes `new` over `entry` (or deletes it when the last finalizer of a
+    /// deleting object went away), together with the Service reservation
+    /// ops of `plan` in one atomic batch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_update<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        old: &K,
+        new: &mut K,
+        w: &WriteOpts<'_>,
+        plan: &SvcPlan,
+    ) -> ApiResult<Commit<K>> {
+        let expect = ExpectRev::Exact(entry.mod_rev);
+        if should_delete_during_update(new, old) {
+            if !w.dry_run
+                && self
+                    .write_with::<K>(name, key, expect, WriteOp::Delete, &plan.ops)
+                    .await?
+                    .is_none()
+            {
+                return self.diagnose::<K>(name, key, expect, new, plan).await;
+            }
+            let mut out = new.clone();
+            out.meta_mut().resource_version = rv_string(entry.mod_rev);
+            out.stamp_type_meta();
+            return Ok(Commit::Done(out));
+        }
+        let value = encode_stored(new)?;
+        let noop = self.cfg.elide_noop_updates && value == entry.value && plan.ops.is_empty();
+        if w.dry_run || noop {
+            let mut out = if w.dry_run { new.clone() } else { old.clone() };
+            out.meta_mut().resource_version = rv_string(entry.mod_rev);
+            out.stamp_type_meta();
+            return Ok(Commit::Done(out));
+        }
+        let Some(rev) = self
+            .write_with::<K>(name, key, expect, put_value::<K>(value), &plan.ops)
+            .await?
+        else {
+            return self.diagnose::<K>(name, key, expect, new, plan).await;
+        };
+        let mut out = new.clone();
+        out.meta_mut().resource_version = rv_string(rev);
+        out.stamp_type_meta();
+        Ok(Commit::Done(out))
+    }
+
+    /// Classifies a conflicting [`Self::write_with`]: the object changed,
+    /// an explicitly requested Service value was lost (`422`), or an
+    /// auto-allocated value / old reservation raced. The object and the
+    /// reservations are read at ONE pinned revision, so a delete +
+    /// re-create of the object onto a requested value after the object
+    /// read is never a spurious `422`: it is not in the snapshot, and the
+    /// caller's next round sees the changed object (`409` / retry).
+    async fn diagnose<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        expect: ExpectRev,
+        obj: &K,
+        plan: &SvcPlan,
+    ) -> ApiResult<Commit<K>> {
+        if plan.ops.is_empty() {
+            return Ok(Commit::Changed);
+        }
+        let Some(at) = self.unchanged_at::<K>(name, key, expect).await? else {
+            return Ok(Commit::Changed);
+        };
+        if let Some(svc) = obj.service() {
+            self.check_lost_explicit(svc, plan, at).await?;
+        }
+        Ok(Commit::Raced)
+    }
+
+    // -----------------------------------------------------------------------
+    // DELETE
+    // -----------------------------------------------------------------------
+
+    /// DELETE (DELETE admission, kind refusals, namespace lifecycle,
+    /// graceful deletion and finalizers).
+    pub async fn delete<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<DeleteOutcome<K>> {
+        self.delete_with::<K>(ns, name, opts, w, true).await
+    }
+
+    /// DELETE; `admit = false` skips DELETE admission (callers that already
+    /// ran their own, e.g. `pods/eviction`).
+    pub(crate) async fn delete_with<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+        admit: bool,
+    ) -> ApiResult<DeleteOutcome<K>> {
+        let key = K::DEF.key(ns, name);
+        for _ in 0..MAX_RETRIES {
+            let (entry, obj) = self.fetch_obj::<K>(ns, name).await?;
+            check_preconditions(&obj, opts)?;
+            if let Some(why) = obj.delete_forbidden() {
+                return Err(ApiError::forbidden(qr::<K>(), name, &why));
+            }
+            if admit {
+                self.admit_delete::<K>(ns, name, &obj, w).await?;
+            }
+            let out = match obj.lifecycle_delete() {
+                LifecycleDelete::Generic => {
+                    self.delete_once(name, &key, &entry, obj, opts, w).await?
+                }
+                LifecycleDelete::Finalizing => {
+                    let mut obj = obj;
+                    obj.stamp_type_meta();
+                    Some(DeleteOutcome::Pending(obj))
+                }
+                LifecycleDelete::StartTerminating => {
+                    self.start_terminating(name, &key, &entry, obj, opts, w)
+                        .await?
+                }
+            };
+            if let Some(out) = out {
+                return Ok(out);
+            }
+        }
+        Err(ApiError::conflict_modified(qr::<K>(), name))
+    }
+
+    /// First DELETE of a namespace: `deletionTimestamp` + `Terminating`,
+    /// never removed from storage here. `Ok(None)` = CAS race.
+    async fn start_terminating<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        mut obj: K,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Option<DeleteOutcome<K>>> {
+        obj.start_terminating(self.now());
+        apply_gc_finalizers(obj.meta_mut(), opts);
+        if !w.dry_run {
+            let value = encode_stored(&mut obj)?;
+            let Some(rev) = self
+                .write::<K>(
+                    name,
+                    key,
+                    ExpectRev::Exact(entry.mod_rev),
+                    put_value::<K>(value),
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            obj.meta_mut().resource_version = rv_string(rev);
+        }
+        obj.stamp_type_meta();
+        Ok(Some(DeleteOutcome::Pending(obj)))
+    }
+
+    async fn delete_once<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        mut obj: K,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Option<DeleteOutcome<K>>> {
+        let now = self.now();
+        let plan = before_delete(&mut obj, opts, now);
+        if plan.pending {
+            obj.stamp_type_meta();
+            return Ok(Some(DeleteOutcome::Pending(obj)));
+        }
+        let gc_changed = apply_gc_finalizers(obj.meta_mut(), opts);
+        let mut expect = entry.mod_rev;
+        if plan.graceful || gc_changed || !obj.meta().finalizers.is_empty() {
+            let pending_finalizers = !obj.meta().finalizers.is_empty();
+            if !plan.graceful && !pending_finalizers {
+                // errDeleteNow: fall through to the immediate delete.
+            } else {
+                if !plan.graceful {
+                    mark_as_deleting(obj.meta_mut(), now);
+                }
+                let rev = if w.dry_run {
+                    entry.mod_rev
+                } else {
+                    let value = encode_stored(&mut obj)?;
+                    if value == entry.value {
+                        entry.mod_rev
+                    } else {
+                        match self
+                            .write::<K>(
+                                name,
+                                key,
+                                ExpectRev::Exact(entry.mod_rev),
+                                put_value::<K>(value),
+                            )
+                            .await?
+                        {
+                            Some(r) => r,
+                            None => return Ok(None),
+                        }
+                    }
+                };
+                obj.meta_mut().resource_version = rv_string(rev);
+                if pending_finalizers || plan.grace > 0 {
+                    obj.stamp_type_meta();
+                    return Ok(Some(DeleteOutcome::Pending(obj)));
+                }
+                expect = rev;
+            }
+        }
+        if !w.dry_run {
+            // A removed Service releases every value it still owns in the
+            // same atomic batch as its own (fenced) delete.
+            let plan = match obj.service() {
+                Some(svc) => self.release_plan(svc).await?,
+                None => SvcPlan::default(),
+            };
+            let out = self
+                .write_with::<K>(
+                    name,
+                    key,
+                    ExpectRev::Exact(expect),
+                    WriteOp::Delete,
+                    &plan.ops,
+                )
+                .await;
+            match out {
+                Ok(Some(_)) => {}
+                // CAS race (the object or a reservation moved): re-read;
+                // caller preconditions are re-checked on the fresh object.
+                Ok(None) => return Ok(None),
+                Err(e) if e.code() == 404 => return Err(ApiError::not_found(qr::<K>(), name)),
+                Err(e) => return Err(e),
+            }
+        }
+        obj.stamp_type_meta();
+        Ok(Some(DeleteOutcome::Deleted(obj)))
+    }
+
+    /// DELETE on a collection: deletes every selected object (missing ones
+    /// are skipped) and returns them.
+    pub async fn delete_collection<K: ApiKind>(
+        &self,
+        ns: &str,
+        list: &ListParams,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(ListMeta, Vec<K>)> {
+        let (meta, items) = self.list::<K>(ns, list).await?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let (ins, name) = (item.meta().namespace.clone(), item.meta().name.clone());
+            match Box::pin(self.delete::<K>(&ins, &name, opts, w)).await {
+                Ok(o) => {
+                    let mut o = o.into_inner();
+                    clear_type_meta(&mut o);
+                    out.push(o);
+                }
+                Err(e) if e.code() == 404 => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((meta, out))
+    }
+
+    // -----------------------------------------------------------------------
+    // LIST
+    // -----------------------------------------------------------------------
+
+    /// LIST: returns the list metadata and the (type-meta-less) items.
+    pub async fn list<K: ApiKind>(
+        &self,
+        ns: &str,
+        p: &ListParams,
+    ) -> ApiResult<(ListMeta, Vec<K>)> {
+        validate_list_params(p)?;
+        let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
+        let prefix = K::DEF.collection_prefix(ns);
+        let (at, mut start_after) = self.list_start(p, &prefix).await?;
+        let limit = usize::try_from(p.limit).unwrap_or(0);
+        let mut items: Vec<K> = Vec::new();
+        let mut pinned = at;
+        let mut cont: Option<String> = None;
+        loop {
+            let page_limit = if limit == 0 {
+                0
+            } else {
+                (limit - items.len()).max(1)
+            };
+            let page = self
+                .store
+                .list_page(
+                    prefix.as_bytes(),
+                    start_after.as_deref(),
+                    page_limit,
+                    pinned,
+                )
+                .await
+                .map_err(|e| list_store_error::<K>(&e))?;
+            pinned = Some(page.rev);
+            let mut last_key: Option<Bytes> = None;
+            let n = page.entries.len();
+            for (i, e) in page.entries.iter().enumerate() {
+                let mut obj = decode_stored::<K>(e)?;
+                last_key = Some(e.key.clone());
+                if sel.matches(&obj) {
+                    clear_type_meta(&mut obj);
+                    items.push(obj);
+                    if limit > 0 && items.len() >= limit {
+                        if i + 1 < n || page.continue_after.is_some() {
+                            cont = Some(rel_key(&e.key, &prefix));
+                        }
+                        break;
+                    }
+                }
+            }
+            if cont.is_some()
+                || page.continue_after.is_none()
+                || (limit > 0 && items.len() >= limit)
+            {
+                break;
+            }
+            start_after = page
+                .continue_after
+                .map(|b| b.to_vec())
+                .or_else(|| last_key.map(|b| b.to_vec()));
+        }
+        let rev = pinned.unwrap_or_else(|| self.store.current_revision());
+        let mut meta = ListMeta {
+            resource_version: rv_string(rev),
+            ..ListMeta::default()
+        };
+        if let Some(start) = cont {
+            if sel.is_everything() {
+                meta.remaining_item_count = self.count_after(&prefix, &start, rev).await?;
+            }
+            meta.continue_ = encode_continue(rev, &start);
+        }
+        Ok((meta, items))
+    }
+
+    /// Objects after `rel` at `rev`, counted with one read bounded by
+    /// [`REMAINING_COUNT_BUDGET`]; `None` (field omitted) past the budget.
+    async fn count_after(&self, prefix: &str, rel: &str, rev: Revision) -> ApiResult<Option<i64>> {
+        let key = format!("{prefix}{rel}");
+        let page = self
+            .store
+            .list_page(
+                prefix.as_bytes(),
+                Some(key.as_bytes()),
+                REMAINING_COUNT_BUDGET + 1,
+                Some(rev),
+            )
+            .await
+            .map_err(|e| ApiError::store(gr("", ""), "", &e))?;
+        let n = page.entries.len();
+        if n > REMAINING_COUNT_BUDGET || page.continue_after.is_some() {
+            return Ok(None);
+        }
+        Ok(i64::try_from(n).ok())
+    }
+
+    async fn list_start(
+        &self,
+        p: &ListParams,
+        prefix: &str,
+    ) -> ApiResult<(Option<Revision>, Option<Vec<u8>>)> {
+        if !p.continue_token.is_empty() {
+            if !p.resource_version.is_empty() && p.resource_version != "0" {
+                return Err(ApiError::bad_request(
+                    "specifying resource version is not allowed when using continue",
+                ));
+            }
+            let (rev, rel) = decode_continue(&p.continue_token)?;
+            if rev < self.store.compacted_revision() {
+                return Err(ApiError::expired(CONTINUE_EXPIRED));
+            }
+            return Ok((Some(rev), Some(format!("{prefix}{rel}").into_bytes())));
+        }
+        let at = match (p.resource_version.as_str(), p.resource_version_match) {
+            ("", _) => {
+                self.read_barrier("").await?;
+                None
+            }
+            ("0", _) => None,
+            (raw, m) => {
+                let r = parse_rv(raw)?.unwrap_or(Revision(0));
+                let exact = m == ResourceVersionMatch::Exact
+                    || (m == ResourceVersionMatch::Unset && p.limit > 0);
+                if exact {
+                    if r < self.store.compacted_revision() {
+                        return Err(ApiError::expired(format!(
+                            "too old resource version: {} ({})",
+                            r.get(),
+                            self.store.compacted_revision().get()
+                        )));
+                    }
+                    self.check_not_too_large(r)?;
+                    Some(r)
+                } else {
+                    self.check_not_too_large(r)?;
+                    None
+                }
+            }
+        };
+        Ok((at, None))
+    }
+}
+
+/// `ValidateListOptions` (non-watch): `422 meta.k8s.io ListOptions`.
+pub fn validate_list_params(p: &ListParams) -> ApiResult<()> {
+    let mut errs = ErrorList::new();
+    let path = FieldPath::new("resourceVersionMatch");
+    if p.resource_version_match != ResourceVersionMatch::Unset {
+        if p.resource_version.is_empty() {
+            errs.push(rk_api_meta::validation::FieldError::forbidden(
+                &path,
+                "resourceVersionMatch is forbidden unless resourceVersion is provided",
+            ));
+        }
+        if !p.continue_token.is_empty() {
+            errs.push(rk_api_meta::validation::FieldError::forbidden(
+                &path,
+                "resourceVersionMatch is forbidden when continue is provided",
+            ));
+        }
+        if p.resource_version_match == ResourceVersionMatch::Exact && p.resource_version == "0" {
+            errs.push(rk_api_meta::validation::FieldError::forbidden(
+                &path,
+                "resourceVersionMatch \"exact\" is forbidden for resourceVersion \"0\"",
+            ));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::invalid("meta.k8s.io", "ListOptions", "", &errs))
+    }
+}
+
+/// `422` for an update without `metadata.resourceVersion` on a kind that
+/// disallows unconditional updates (upstream reports the plural resource
+/// as the kind).
+#[cold]
+#[inline(never)]
+fn unconditional_update_invalid<K: ApiKind>(name: &str) -> ApiError {
+    let mut errs = ErrorList::new();
+    errs.push(rk_api_meta::validation::FieldError::invalid(
+        &FieldPath::new("metadata").child("resourceVersion"),
+        0_i64,
+        "must be specified for an update",
+    ));
+    ApiError::invalid(K::DEF.group, K::DEF.resource, name, &errs)
+}
+
+/// Upstream `410 Expired` message for a compacted `continue` token.
+pub const CONTINUE_EXPIRED: &str = "The provided continue parameter is too old to display a consistent list result. You can start a new list without the continue parameter, or use the continue token in this response to retrieve the remainder of the results. Continuing with the provided token results in an inconsistent list - objects that were created, modified, or deleted between the time the first chunk was returned and now may show up in the list.";
+
+fn list_store_error<K: ApiKind>(e: &StoreError) -> ApiError {
+    match e {
+        StoreError::Compacted {
+            requested,
+            compacted,
+        } => ApiError::expired(format!(
+            "too old resource version: {} ({})",
+            requested.get(),
+            compacted.get()
+        )),
+        other => ApiError::store(qr::<K>(), "", other),
+    }
+}
+
+fn rel_key(key: &[u8], prefix: &str) -> String {
+    let rel = key.strip_prefix(prefix.as_bytes()).unwrap_or(key);
+    String::from_utf8_lossy(rel).into_owned()
+}
+
+/// Opaque `continue` token (`storage.EncodeContinue`).
+#[must_use]
+pub fn encode_continue(rev: Revision, rel_key: &str) -> String {
+    let mut start = String::with_capacity(rel_key.len() + 1);
+    start.push_str(rel_key);
+    start.push('\u{0}');
+    let start = serde_json::Value::String(start).to_string();
+    let json = format!(
+        r#"{{"v":"meta.k8s.io/v1","rv":{},"start":{start}}}"#,
+        rev.get()
+    );
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+}
+
+/// Inverse of [`encode_continue`].
+pub fn decode_continue(token: &str) -> ApiResult<(Revision, String)> {
+    let bad = |why: &str| ApiError::bad_request(format!("continue key is not valid: {why}"));
+    let trimmed = token.trim_end_matches('=');
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_err| bad("illegal base64 data"))?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|_err| bad("invalid JSON"))?;
+    if v.get("v").and_then(serde_json::Value::as_str) != Some("meta.k8s.io/v1") {
+        return Err(bad("server does not recognize this encoded version"));
+    }
+    let rv = v
+        .get("rv")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|r| *r > 0)
+        .ok_or_else(|| bad("incorrect encoded start resourceVersion (version meta.k8s.io/v1)"))?;
+    let start = v
+        .get("start")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("encoded start key empty (version meta.k8s.io/v1)"))?;
+    let start = start.strip_suffix('\u{0}').unwrap_or(start);
+    if start.starts_with('/') || start.split('/').any(|seg| seg == "..") {
+        return Err(bad("path traversal attempt detected"));
+    }
+    Ok((Revision(rv), start.to_owned()))
+}
+
+/// `rest.EnsureObjectNamespaceMatchesRequestNamespace`.
+pub(crate) fn ensure_namespace<K: ApiKind>(ns: &str, obj: &mut K) -> ApiResult<()> {
+    let m = obj.meta_mut();
+    if !K::DEF.namespaced {
+        m.namespace.clear();
+        return Ok(());
+    }
+    if m.namespace.is_empty() {
+        ns.clone_into(&mut m.namespace);
+    } else if m.namespace != ns {
+        return Err(ApiError::bad_request(
+            "the namespace of the provided object does not match the namespace sent on the request",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn invalid<K: ApiKind>(name: &str, errs: &ErrorList) -> ApiError {
+    ApiError::invalid(K::DEF.group, K::DEF.kind, name, errs)
+}
+
+/// Clears `apiVersion` / `kind` (list items carry none).
+pub(crate) fn clear_type_meta<K: ApiKind>(obj: &mut K) {
+    let tm = obj.type_meta_mut();
+    tm.api_version.clear();
+    tm.kind.clear();
+}
+
+/// `rest.BeforeCreate` validation (after [`ApiPipeline::prepare_create`]).
+pub(crate) fn validate_create<K: ApiKind>(obj: &K) -> ApiResult<()> {
+    let errs = obj.validate();
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid::<K>(&obj.meta().name, &errs))
+    }
+}
+
+/// `rest.BeforeUpdate` + the mode's `PrepareForUpdate`.
+pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> ApiResult<K> {
+    let mut new = match mode {
+        UpdateMode::Main | UpdateMode::Scale => {
+            let mut n = new;
+            let generation = old.meta().generation;
+            n.meta_mut().generation = generation;
+            n.prepare_for_update(old);
+            if K::DEF.tracks_generation && !n.spec_eq(old) {
+                n.meta_mut().generation = generation + 1;
+            }
+            n
+        }
+        UpdateMode::Status => {
+            let rv = new.meta().resource_version.clone();
+            let mut base = old.clone();
+            base.adopt_status(&new);
+            base.meta_mut().resource_version = rv;
+            base
+        }
+        UpdateMode::Finalize => {
+            let mut n = new;
+            n.meta_mut().generation = old.meta().generation;
+            n.adopt_status(old);
+            n
+        }
+    };
+    fill_identity(new.meta_mut(), old.meta());
+    let errs = match mode {
+        UpdateMode::Main | UpdateMode::Scale => new.validate_update(old),
+        UpdateMode::Status => new.validate_status_update(old),
+        UpdateMode::Finalize => new.validate_finalize_update(old),
+    };
+    if !errs.is_empty() {
+        return Err(invalid::<K>(&new.meta().name, &errs));
+    }
+    Ok(new)
+}
+
+fn fill_identity(new: &mut rk_api_meta::ObjectMeta, old: &rk_api_meta::ObjectMeta) {
+    if new.uid.is_empty() {
+        new.uid.clone_from(&old.uid);
+    }
+    if !old.creation_timestamp.is_zero() {
+        new.creation_timestamp = old.creation_timestamp;
+    }
+    if old.deletion_timestamp.is_some() {
+        new.deletion_timestamp = old.deletion_timestamp;
+    }
+    if old.deletion_grace_period_seconds.is_some() && new.deletion_grace_period_seconds.is_none() {
+        new.deletion_grace_period_seconds = old.deletion_grace_period_seconds;
+    }
+    new.managed_fields.clone_from(&old.managed_fields);
+    new.self_link.clear();
+}
+
+/// `genericregistry.ShouldDeleteDuringUpdate` (+ the namespace variant).
+pub(crate) fn should_delete_during_update<K: ApiKind>(new: &K, old: &K) -> bool {
+    new.meta().finalizers.is_empty()
+        && old.meta().deletion_timestamp.is_some()
+        && old
+            .meta()
+            .deletion_grace_period_seconds
+            .is_none_or(|g| g == 0)
+        && new.deletable_on_update()
+}
+
+/// DELETE preconditions (`storage.Preconditions.Check`).
+pub(crate) fn check_preconditions<K: ApiKind>(obj: &K, opts: &DeleteOptions) -> ApiResult<()> {
+    let Some(p) = opts.preconditions.as_deref() else {
+        return Ok(());
+    };
+    let m = obj.meta();
+    if let Some(uid) = p.uid.as_deref() {
+        if uid != m.uid {
+            return Err(ApiError::precondition_uid(
+                K::DEF.group,
+                K::DEF.kind,
+                &m.name,
+                uid,
+                &m.uid,
+            ));
+        }
+    }
+    if let Some(rv) = p.resource_version.as_deref() {
+        if rv != m.resource_version {
+            return Err(ApiError::precondition_rv(
+                K::DEF.group,
+                K::DEF.kind,
+                &m.name,
+                rv,
+                &m.resource_version,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of `rest.BeforeDelete`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DeletePlan {
+    pub(crate) graceful: bool,
+    pub(crate) pending: bool,
+    pub(crate) grace: i64,
+}
+
+/// `rest.BeforeDelete` (graceful deletion bookkeeping).
+///
+/// A negative `gracePeriodSeconds` is normalized to `1` first (upstream:
+/// "Negative values will be treated as the value `1s` on the delete path"),
+/// so it can only shorten a pending grace period to one second. A shortened
+/// `deletionTimestamp` is never moved into the past (clamped to `now`) and
+/// all timestamp arithmetic saturates.
+pub(crate) fn before_delete<K: ApiKind>(
+    obj: &mut K,
+    opts: &DeleteOptions,
+    now: Time,
+) -> DeletePlan {
+    let requested = opts.grace_period_seconds.map(|g| if g < 0 { 1 } else { g });
+    if let Some(ts) = obj.meta().deletion_timestamp {
+        let Some(cur) = obj.meta().deletion_grace_period_seconds.filter(|g| *g != 0) else {
+            return DeletePlan::default();
+        };
+        return match requested {
+            Some(p) if p < cur => {
+                let shortened = ts
+                    .unix_seconds()
+                    .saturating_sub(cur)
+                    .saturating_add(p)
+                    .max(now.unix_seconds());
+                let m = obj.meta_mut();
+                m.deletion_timestamp = Some(Time::from_unix_seconds(shortened));
+                m.deletion_grace_period_seconds = Some(p);
+                DeletePlan {
+                    graceful: true,
+                    pending: false,
+                    grace: p,
+                }
+            }
+            _ => DeletePlan {
+                graceful: false,
+                pending: true,
+                grace: cur,
+            },
+        };
+    }
+    let Some(period) = obj.graceful_delete_seconds(requested) else {
+        return DeletePlan::default();
+    };
+    let m = obj.meta_mut();
+    m.deletion_timestamp = Some(Time::from_unix_seconds(
+        now.unix_seconds().saturating_add(period),
+    ));
+    m.deletion_grace_period_seconds = Some(period);
+    if m.generation > 0 {
+        m.generation += 1;
+    }
+    DeletePlan {
+        graceful: true,
+        pending: false,
+        grace: period,
+    }
+}
+
+/// `markAsDeleting`.
+pub(crate) fn mark_as_deleting(m: &mut rk_api_meta::ObjectMeta, now: Time) {
+    if m.deletion_timestamp.is_none() && m.generation > 0 {
+        m.generation += 1;
+    }
+    if m.deletion_timestamp.is_none_or(|ts| ts > now) {
+        m.deletion_timestamp = Some(now);
+    }
+    m.deletion_grace_period_seconds = Some(0);
+}
+
+/// `orphan` finalizer.
+pub const FINALIZER_ORPHAN: &str = "orphan";
+/// `foregroundDeletion` finalizer.
+pub const FINALIZER_FOREGROUND: &str = "foregroundDeletion";
+
+/// `deletionFinalizersForGarbageCollection`; `true` when the set changed.
+pub(crate) fn apply_gc_finalizers(m: &mut rk_api_meta::ObjectMeta, opts: &DeleteOptions) -> bool {
+    let has = |f: &str| m.finalizers.iter().any(|x| x == f);
+    let policy = opts.propagation_policy.as_deref();
+    let orphan = opts.orphan_dependents.unwrap_or_else(|| match policy {
+        Some("Orphan") => true,
+        Some("Background" | "Foreground") => false,
+        _ => has(FINALIZER_ORPHAN),
+    });
+    let foreground = if opts.orphan_dependents.is_some() {
+        false
+    } else {
+        match policy {
+            Some("Foreground") => true,
+            Some("Background" | "Orphan") => false,
+            _ => has(FINALIZER_FOREGROUND) && !has(FINALIZER_ORPHAN),
+        }
+    };
+    let mut next: Vec<String> = m
+        .finalizers
+        .iter()
+        .filter(|f| *f != FINALIZER_ORPHAN && *f != FINALIZER_FOREGROUND)
+        .cloned()
+        .collect();
+    if orphan {
+        next.push(FINALIZER_ORPHAN.to_owned());
+    }
+    if foreground {
+        next.push(FINALIZER_FOREGROUND.to_owned());
+    }
+    let mut a: Vec<&String> = m.finalizers.iter().collect();
+    let mut b: Vec<&String> = next.iter().collect();
+    a.sort();
+    a.dedup();
+    b.sort();
+    b.dedup();
+    if a == b {
+        return false;
+    }
+    m.finalizers = next;
+    true
+}
+
+/// Shared helper for subresource handlers: the namespace of `K` in a
+/// request (`""` for cluster-scoped kinds).
+pub(crate) fn scope_ns<K: ApiKind>(ns: &str) -> &str {
+    if K::DEF.namespaced { ns } else { "" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_core::ConfigMap;
+
+    #[test]
+    fn continue_token_roundtrip() {
+        let t = encode_continue(Revision(1_000_000_000_042), "ns/b");
+        assert_eq!(
+            decode_continue(&t).unwrap(),
+            (Revision(1_000_000_000_042), "ns/b".to_owned())
+        );
+        assert!(decode_continue("!!").is_err());
+        let evil = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"v":"meta.k8s.io/v1","rv":5,"start":"../x"}"#);
+        assert!(decode_continue(&evil).is_err());
+    }
+
+    #[test]
+    fn rv_rendering() {
+        assert_eq!(rv_string(Revision(1_000_000_000_001)), "1000000000001");
+        assert_eq!(rv_string(Revision(7)), "7");
+        assert_eq!(parse_rv("").unwrap(), None);
+        assert!(parse_rv("x").is_err());
+    }
+
+    #[test]
+    fn gc_finalizers() {
+        let mut m = rk_api_meta::ObjectMeta::default();
+        let mut o = DeleteOptions {
+            propagation_policy: Some("Foreground".into()),
+            ..DeleteOptions::default()
+        };
+        assert!(apply_gc_finalizers(&mut m, &o));
+        assert_eq!(m.finalizers, vec![FINALIZER_FOREGROUND.to_owned()]);
+        assert!(!apply_gc_finalizers(&mut m, &o));
+        o.propagation_policy = Some("Orphan".into());
+        assert!(apply_gc_finalizers(&mut m, &o));
+        assert_eq!(m.finalizers, vec![FINALIZER_ORPHAN.to_owned()]);
+        o.propagation_policy = None;
+        assert!(!apply_gc_finalizers(&mut m, &o));
+        o.propagation_policy = Some("Background".into());
+        assert!(apply_gc_finalizers(&mut m, &o));
+        assert!(m.finalizers.is_empty());
+    }
+
+    #[test]
+    fn namespace_matching() {
+        let mut cm = ConfigMap::default();
+        ensure_namespace("a", &mut cm).unwrap();
+        assert_eq!(cm.metadata.namespace, "a");
+        assert!(ensure_namespace("b", &mut cm).is_err());
+    }
+
+    #[test]
+    fn uids_and_generated_names() {
+        let p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
+        let u = p.new_uid();
+        assert_eq!(u.len(), 36);
+        assert_eq!(u.as_bytes()[14], b'4');
+        assert_ne!(u, p.new_uid());
+        let n = p.generate_name("web-");
+        assert_eq!(n.len(), 9);
+        assert!(n.starts_with("web-"));
+        assert_eq!(p.generate_name(&"x".repeat(80)).len(), 63);
+    }
+}

@@ -241,10 +241,20 @@ impl<S: KvStore> KvStore for EtcdRevisions<S> {
         async move { fut.await.map(txn_outcome_to_etcd).map_err(error_to_etcd) }
     }
 
+    /// Every op's `ExpectRev::Exact(r)` precondition is translated with
+    /// [`to_store`] (like [`KvStore::txn`]): a pre-genesis etcd revision
+    /// (`< 1`) maps onto the empty-store revision, at which nothing ever
+    /// commits, so it fails as a `Conflict`. A `Conflict { current }` is
+    /// mapped back to etcd numbering.
     fn batch_txn(
         &self,
-        req: BatchTxnRequest,
+        mut req: BatchTxnRequest,
     ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        for op in &mut req.ops {
+            if let ExpectRev::Exact(rev) = &mut op.expect {
+                *rev = to_store(*rev);
+            }
+        }
         let fut = self.inner.batch_txn(req);
         async move { fut.await.map(batch_to_etcd).map_err(error_to_etcd) }
     }
@@ -311,5 +321,59 @@ mod tests {
             }
         );
         assert_eq!(error_to_etcd(StoreError::NotFound), StoreError::NotFound);
+    }
+
+    /// R7 regression: `batch_txn` preconditions are etcd revisions and must
+    /// be shifted into the store's `10^12` revision space (and `Conflict`
+    /// shifted back), exactly like `txn`.
+    #[tokio::test]
+    async fn batch_txn_translates_expect_and_conflict_revisions() {
+        use rk_store_api::BatchOp;
+        let store = EtcdRevisions::new(std::sync::Arc::new(rk_mvcc_cacher::MvccCacher::new()));
+        let put = |k: &'static [u8], v: &'static [u8], e: ExpectRev| {
+            BatchTxnRequest::new(vec![BatchOp::put(k, v).with_expect(e)])
+        };
+        // First write commits at etcd revision 2.
+        let r = store
+            .batch_txn(put(b"/k", b"v1", ExpectRev::Absent))
+            .await
+            .unwrap();
+        assert_eq!(r.rev, Revision(2));
+        // A stale revision conflicts and reports the current one in etcd numbering.
+        for stale in [0, 1] {
+            let err = store
+                .batch_txn(put(b"/k", b"x", ExpectRev::Exact(Revision(stale))))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                StoreError::Conflict {
+                    current: Some(Revision(2))
+                }
+            );
+        }
+        // The current revision (etcd numbering) satisfies `Exact`.
+        let r = store
+            .batch_txn(BatchTxnRequest::new(vec![
+                BatchOp::put(&b"/k"[..], &b"v2"[..]).with_expect(ExpectRev::Exact(Revision(2))),
+                BatchOp::put(&b"/other"[..], &b"x"[..]).with_expect(ExpectRev::Absent),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(r.rev, Revision(3));
+        let err = store
+            .batch_txn(BatchTxnRequest::new(vec![
+                BatchOp::delete(&b"/k"[..]).with_expect(ExpectRev::Exact(Revision(2))),
+            ]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            StoreError::Conflict {
+                current: Some(Revision(3))
+            }
+        );
+        let (e, _) = store.get(b"/k", None).await.unwrap();
+        assert_eq!(e.unwrap().mod_rev, Revision(3));
     }
 }

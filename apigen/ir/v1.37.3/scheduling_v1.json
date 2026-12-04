@@ -1,0 +1,27 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "scheduling/v1",
+ "group": "scheduling.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/scheduling/v1",
+ "proto_package": "k8s.io.api.scheduling.v1",
+ "messages": [
+  {"name":"PriorityClass","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Value","json":"value","tag":2,"proto_name":"value","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"GlobalDefault","json":"globalDefault","tag":3,"proto_name":"globalDefault","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"Description","json":"description","tag":4,"proto_name":"description","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"PreemptionPolicy","json":"preemptionPolicy","tag":5,"proto_name":"preemptionPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.PreemptionPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PriorityClassList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"scheduling/v1.PriorityClass"},"go_type":"[]v1.PriorityClass","nullable":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"PriorityClass","msg":"scheduling/v1.PriorityClass","list_kind":"PriorityClassList","list_msg":"scheduling/v1.PriorityClassList","plural":"priorityclasses","singular":"priorityclass","namespaced":false,"short_names":["pc"],"categories":[],"subresources":[]}
+ ],
+ "defaults": []
+}
