@@ -3118,22 +3118,36 @@ async fn unremoved_orphan_beneath_unreadable_hold_blocks_unrelated_unstage() {
 
 /// A [`FakeMounts`] whose `snapshot()` runs a one-shot hook on its `n`-th
 /// call (counted from arming), e.g. to change state in the middle of a
-/// hold-check pass.
+/// hold-check pass, and (before reading) a gate re-run on every call until
+/// it returns `true`.
 #[derive(Clone, Default)]
 struct HookedMounts {
     inner: FakeMounts,
     #[allow(clippy::type_complexity)]
     hook: Arc<std::sync::Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>>,
+    #[allow(clippy::type_complexity)]
+    pre: Arc<std::sync::Mutex<Option<Box<dyn FnMut() -> bool + Send>>>>,
 }
 
 impl HookedMounts {
     fn arm(&self, skip: usize, f: impl FnOnce() + Send + 'static) {
         *self.hook.lock().unwrap() = Some((skip, Box::new(f)));
     }
+
+    /// Runs `f` before every `snapshot()` read until it returns `true`.
+    fn arm_pre(&self, f: impl FnMut() -> bool + Send + 'static) {
+        *self.pre.lock().unwrap() = Some(Box::new(f));
+    }
 }
 
 impl MountInfoSource for HookedMounts {
     fn snapshot(&self) -> io::Result<MountTable> {
+        {
+            let mut pre = self.pre.lock().unwrap();
+            if pre.as_mut().is_some_and(|f| f()) {
+                *pre = None;
+            }
+        }
         let snap = self.inner.snapshot();
         let fire = {
             let mut h = self.hook.lock().unwrap();
@@ -3166,8 +3180,8 @@ async fn hold_recorded_mid_scan_never_lets_the_scan_return_ok() {
     let hooked = HookedMounts::default();
     let d = driver("mid.csi", true, &hooked.inner);
     let paths = canonical_paths(&root);
-    // A stale unattributed mount (no directory) gives the first unstage
-    // pass something to check; it is gone before that pass runs.
+    // A stale unattributed mount (no directory) gives the unstage's
+    // hold-check pass something to check; it is gone by that pass's read.
     let stale = paths.pods_dir().join("q").join("leftover");
     hooked.inner.0.insert(stale.clone());
     let vols_z = paths.pod_volumes_dir(&uid("z"));
@@ -3178,24 +3192,36 @@ async fn hold_recorded_mid_scan_never_lets_the_scan_return_ok() {
     let report = mgr.reconstruct().await.unwrap();
     assert_eq!(report.unresolved_mounts, vec![stale.clone()], "{report:?}");
     mgr.mark_desired_state_populated();
-    hooked.inner.0.apply(&MountEvent::Unpublished {
-        volume_id: String::new(),
-        path: stale.to_string_lossy().into_owned(),
-    });
     let n = uid("n");
     mgr.add_pod(&pod("n").with_volume("v", pv("mid.csi", "c")))
         .unwrap();
     mgr.wait_for_pod_volumes_mounted(&n, T).await.unwrap();
-    // Snapshot #0 after arming: the unpublish cleanup; #1: the unstage's
-    // hold-check pass. In the middle of that pass `pods/z/volumes` turns
-    // unreadable and is recorded as an unreadable-dir hold.
+    // The hold re-scanner re-checks the stale hold on its own, so its mount
+    // stays live until the unstage's hold-check pass: the first mount-table
+    // read after c's unpublish cleanup removed its pod volume directory
+    // drops the stale mount right before it is taken. In the middle of that
+    // pass `pods/z/volumes` turns unreadable and is recorded as an
+    // unreadable-dir hold.
+    let c_dir = paths.pod_volume_dir(&n, VolumePlugin::Csi, "pv-c");
+    assert!(c_dir.exists());
     {
-        let (mgr, vols_z) = (Arc::clone(&mgr), vols_z.clone());
-        hooked.arm(1, move || {
-            hide_dir(&vols_z);
-            // Never panics here (that would only fail the pass): checked
-            // through `unresolved_mounts()` below.
-            drop(tokio::runtime::Handle::current().block_on(mgr.reconstruct()));
+        let (mgr, vols_z, h) = (Arc::clone(&mgr), vols_z.clone(), hooked.clone());
+        hooked.arm_pre(move || {
+            if c_dir.exists() {
+                return false;
+            }
+            h.inner.0.apply(&MountEvent::Unpublished {
+                volume_id: String::new(),
+                path: stale.to_string_lossy().into_owned(),
+            });
+            let (mgr, vols_z) = (Arc::clone(&mgr), vols_z.clone());
+            h.arm(0, move || {
+                hide_dir(&vols_z);
+                // Never panics here (that would only fail the pass): checked
+                // through `unresolved_mounts()` below.
+                drop(tokio::runtime::Handle::current().block_on(mgr.reconstruct()));
+            });
+            true
         });
     }
     mgr.remove_pod(&n);
@@ -3204,6 +3230,7 @@ async fn hold_recorded_mid_scan_never_lets_the_scan_return_ok() {
         last_error_contains(&mgr, &key_c, "NodeUnstageVolume held")
     })
     .await;
+    assert!(hooked.pre.lock().unwrap().is_none(), "gate fired");
     assert!(hooked.hook.lock().unwrap().is_none(), "hook fired");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -3386,4 +3413,259 @@ async fn publishing_intent_never_releases_live_mount_on_pending_orphan() {
         mgr.volume_status(&key_x)
     );
     assert!(!orphan.exists());
+}
+
+// ------------------------------------------------------------------ Astra 6.2 R8 regressions
+
+/// [R8 P1-1] A pending orphan (journal-less pod CSI volume directory its
+/// pod desires, no publication: the driver is never registered) acquires
+/// an unattributed live mount and turns into a mount hold. Nothing is ever
+/// staged, so no `NodeUnstageVolume` ever re-checks the hold: the hold
+/// re-scanner keeps running for it, so once the pod is deleted and the
+/// mount disappears the directory becomes a pending orphan again, is
+/// removed, and `is_pod_unmounted()` becomes `true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mount_hold_from_pending_orphan_cleans_empty_dir_without_any_unstage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    std::fs::create_dir_all(&root).unwrap();
+    let mounts = FakeMounts::default();
+    let paths = canonical_paths(&root);
+    let o = uid("o");
+    let orphan = paths.pod_volume_dir(&o, VolumePlugin::Csi, "pv-x");
+    let target = paths.csi_publish_target(&o, "pv-x");
+    std::fs::create_dir_all(&target).unwrap();
+    let vols = paths.pod_volumes_dir(&o);
+    let hidden = hide_dir(&vols);
+
+    let mgr = manager(&root, in_process(&[]), &mounts);
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![vols.clone()], "{report:?}");
+    mgr.add_pod(&pod("o").with_volume("v", pv("gone.csi", "x")))
+        .unwrap();
+    mgr.mark_desired_state_populated();
+    let key_x = UniqueVolumeName::csi("gone.csi", "x");
+    wait_until("capability probe failing", || {
+        last_error_contains(&mgr, &key_x, "NodeGetCapabilities")
+    })
+    .await;
+    // Access recovers while `o` still desires the directory: a pending
+    // orphan.
+    unhide_dir(&vols, &hidden);
+    wait_until("hold resolved", || mgr.unresolved_mounts().is_empty()).await;
+    assert!(orphan.exists());
+    // An unattributed mount shows up on it: a mount hold.
+    mounts.0.insert(target.clone());
+    wait_until("pending orphan became a mount hold", || {
+        mgr.unresolved_mounts().contains(&orphan)
+    })
+    .await;
+    // Pod `o` is deleted while the mount is still live: nothing is removed.
+    mgr.remove_pod(&o);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(orphan.exists(), "a mounted directory is never removed");
+    assert!(!mgr.is_pod_unmounted(&o));
+    assert_eq!(mgr.unresolved_mounts(), vec![orphan.clone()]);
+    // The mount disappears; no unstage ever runs.
+    mounts.0.apply(&MountEvent::Unpublished {
+        volume_id: String::new(),
+        path: target.to_string_lossy().into_owned(),
+    });
+    assert!(
+        mgr.wait_for_pod_volumes_torn_down(&o, T).await,
+        "empty CSI volume dir left behind: {:?} (holds {:?})",
+        std::fs::read_dir(&orphan).map(Iterator::count),
+        mgr.unresolved_mounts()
+    );
+    assert!(!orphan.exists());
+    assert!(mgr.is_pod_unmounted(&o));
+    wait_until("holds cleared", || mgr.unresolved_mounts().is_empty()).await;
+}
+
+/// [R8 P1-2] A hold-check pass snapshots a mount hold on `pods/z/volumes`;
+/// the mount is gone by its mount-table read, but in the middle of that
+/// pass the same path turns unreadable and a concurrent `reconstruct()`
+/// upgrades the hold to an unreadable-dir hold. The stale mount snapshot
+/// must never erase that upgrade: the hold survives and keeps every
+/// `NodeUnstageVolume` held until the directory reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_mount_scan_never_erases_same_path_unreadable_upgrade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    std::fs::create_dir_all(&root).unwrap();
+    let hooked = HookedMounts::default();
+    let d = driver("up.csi", true, &hooked.inner);
+    let paths = canonical_paths(&root);
+    let vols_z = paths.pod_volumes_dir(&uid("z"));
+    std::fs::create_dir_all(&vols_z).unwrap();
+    // An unattributed live mount on `pods/z/volumes` itself.
+    hooked.inner.0.insert(vols_z.clone());
+    let mgr = Arc::new(
+        VolumeManager::new(config(&root), in_process(&[&d]), Arc::new(hooked.clone())).unwrap(),
+    );
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Snapshot #0 after arming: `reconstruct()`; #1: the first re-scanner
+    // pass (still sees the mount; the mount then goes away); #2: the next
+    // pass (no mount), in the middle of which `pods/z/volumes` turns
+    // unreadable and `reconstruct()` upgrades the same-path hold.
+    {
+        let (mgr, vols_z, fired) = (Arc::clone(&mgr), vols_z.clone(), Arc::clone(&fired));
+        let h = hooked.clone();
+        hooked.arm(1, move || {
+            h.inner.0.apply(&MountEvent::Unpublished {
+                volume_id: String::new(),
+                path: vols_z.to_string_lossy().into_owned(),
+            });
+            h.arm(0, move || {
+                hide_dir(&vols_z);
+                // Never panics here (that would only fail the pass):
+                // checked through `unresolved_mounts()` below.
+                drop(tokio::runtime::Handle::current().block_on(mgr.reconstruct()));
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        });
+    }
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.unresolved_mounts, vec![vols_z.clone()], "{report:?}");
+    assert!(report.unreadable_dirs.is_empty(), "{report:?}");
+    wait_until("upgrade recorded mid-scan", || {
+        fired.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        mgr.unresolved_mounts(),
+        vec![vols_z.clone()],
+        "the unreadable upgrade survives the stale mount snapshot"
+    );
+    mgr.mark_desired_state_populated();
+    // An unrelated volume's unstage stays held by the unreadable hold.
+    let n = uid("n");
+    mgr.add_pod(&pod("n").with_volume("v", pv("up.csi", "c")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&n, T).await.unwrap();
+    mgr.remove_pod(&n);
+    let key_c = UniqueVolumeName::csi("up.csi", "c");
+    wait_until("unstage of c held", || {
+        last_error_contains(&mgr, &key_c, "NodeUnstageVolume held")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "never unstaged while the unreadable-dir hold is present"
+    );
+    assert!(mgr.unresolved_mounts().contains(&vols_z));
+    // The directory reads again: the hold resolves and c is unstaged.
+    unhide_dir(&vols_z, &vols_z.with_file_name("volumes.hidden"));
+    wait_until("c unstaged", || mgr.volume_status(&key_c).is_none()).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    wait_until("holds cleared", || mgr.unresolved_mounts().is_empty()).await;
+    assert!(mgr.is_pod_unmounted(&n));
+}
+
+/// [R8 P1-3] A live mount turns a pending orphan into a mount hold while
+/// the pod's own volume `x` only holds a `Publishing` intent on it (its
+/// `NodePublishVolume` keeps failing). The mount briefly disappears: the
+/// cleared hold becomes a pending orphan again (a mere `Publishing` intent
+/// never takes the directory over), so when the mount returns it is held
+/// again and stage `a`'s `NodeUnstageVolume` stays blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clearing_mount_hold_under_publishing_intent_retains_pending_orphan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    std::fs::create_dir_all(&root).unwrap();
+    let mounts = FakeMounts::default();
+    let da = driver("a.csi", true, &mounts);
+    let dx = driver("x.csi", false, &mounts);
+    dx.fail_next(NODE_PUBLISH_VOLUME, Code::Internal, "publish fails", 1_000);
+    let paths = canonical_paths(&root);
+    let o = uid("o");
+    let orphan = paths.pod_volume_dir(&o, VolumePlugin::Csi, "pv-x");
+    let target = paths.csi_publish_target(&o, "pv-x");
+    std::fs::create_dir_all(&target).unwrap();
+    let vols = paths.pod_volumes_dir(&o);
+    let hidden = hide_dir(&vols);
+
+    let backend = GatedProbe {
+        inner: in_process(&[&da, &dx]),
+        driver: "x.csi",
+        mounts: mounts.clone(),
+        gate: Arc::default(),
+    };
+    let mgr = manager(&root, backend.clone(), &mounts);
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![vols.clone()], "{report:?}");
+    mgr.add_pod(&pod("o").with_volume("v", pv("x.csi", "x")))
+        .unwrap();
+    mgr.mark_desired_state_populated();
+    let key_x = UniqueVolumeName::csi("x.csi", "x");
+    wait_until("capability probe failing", || {
+        last_error_contains(&mgr, &key_x, "NodeGetCapabilities")
+    })
+    .await;
+    unhide_dir(&vols, &hidden);
+    wait_until("hold resolved", || mgr.unresolved_mounts().is_empty()).await;
+    assert!(orphan.exists());
+    // A live mount shows up on the pending orphan's target right before
+    // `x` records its (forever failing) `Publishing` intent there.
+    backend.open(target.clone());
+    wait_until("publish attempts on the pending orphan", || {
+        dx.call_count(NODE_PUBLISH_VOLUME) >= 2
+    })
+    .await;
+    assert_eq!(mgr.mount_state(&o, "v"), MountState::Publishing);
+    wait_until("live mount held", || {
+        mgr.unresolved_mounts().contains(&orphan)
+    })
+    .await;
+    // The mount briefly disappears while `x` is still only `Publishing`.
+    mounts.0.apply(&MountEvent::Unpublished {
+        volume_id: String::new(),
+        path: target.to_string_lossy().into_owned(),
+    });
+    wait_until("mount hold cleared", || mgr.unresolved_mounts().is_empty()).await;
+    assert_eq!(mgr.mount_state(&o, "v"), MountState::Publishing);
+    assert!(orphan.exists());
+    // It returns: the retained pending orphan re-finds it.
+    mounts.0.insert(target.clone());
+    wait_until("returning mount held again", || {
+        mgr.unresolved_mounts().contains(&orphan)
+    })
+    .await;
+    // Stage `a` for pod n; n is deleted: `a` stays staged under the mount.
+    let n = uid("n");
+    mgr.add_pod(&pod("n").with_volume("v", pv("a.csi", "a")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&n, T).await.unwrap();
+    mgr.remove_pod(&n);
+    let key_a = UniqueVolumeName::csi("a.csi", "a");
+    wait_until("unstage of a held", || {
+        last_error_contains(&mgr, &key_a, "NodeUnstageVolume held")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        da.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "never unstaged under the returning mount"
+    );
+    assert!(da.staged().contains_key("a"));
+    // The mount goes away for good: `a` is unstaged; once `o` is deleted
+    // its (never published) directory is removed.
+    mounts.0.apply(&MountEvent::Unpublished {
+        volume_id: String::new(),
+        path: target.to_string_lossy().into_owned(),
+    });
+    wait_until("a unstaged", || mgr.volume_status(&key_a).is_none()).await;
+    assert_eq!(da.call_count(NODE_UNSTAGE_VOLUME), 1);
+    mgr.remove_pod(&o);
+    assert!(
+        mgr.wait_for_pod_volumes_torn_down(&o, T).await,
+        "{:?}",
+        mgr.volume_status(&key_x)
+    );
+    assert!(!orphan.exists());
+    wait_until("holds cleared", || mgr.unresolved_mounts().is_empty()).await;
 }

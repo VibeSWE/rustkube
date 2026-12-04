@@ -151,8 +151,14 @@ struct State {
     /// hold (never released by a mere `Publishing` intent).
     pending_orphans: BTreeSet<(PodUid, String)>,
     /// The hold re-scanner task (see [`run_hold_rescanner`]), while any
-    /// [`HoldKind::Unreadable`] hold or pending orphan exists.
+    /// hold (of either kind) or pending orphan exists.
     rescanner: Option<AbortHandle>,
+    /// Bumped whenever [`VolumeManager::reconstruct`] records (or upgrades
+    /// to) a [`HoldKind::Unreadable`] hold. `reconstruct()` does not take
+    /// [`Shared::scan`], so a hold-check pass whose snapshot predates a bump
+    /// never degrades or drops a currently unreadable hold (see
+    /// [`update_holds`]); the next pass re-scans it.
+    hold_epoch: u64,
     /// Teardown of reconstructed state is allowed.
     populated: bool,
     closed: bool,
@@ -817,7 +823,7 @@ fn csi_volume_dir_of(paths: &KubeletPaths, path: &Path) -> Option<(PodUid, Strin
 /// unpublished) even when no volume ever needs unstaging.
 async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Result<()> {
     let _scan = shared.scan.lock().await;
-    let (holds, pending) = {
+    let (holds, pending, epoch) = {
         let st = shared.lock();
         if st.holds.is_empty() && st.pending_orphans.is_empty() {
             return Ok(());
@@ -832,7 +838,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
                 (pod.clone(), name.clone(), dir)
             })
             .collect();
-        (holds, pending)
+        (holds, pending, st.hold_epoch)
     };
     let unreadable: Vec<PathBuf> = holds
         .iter()
@@ -917,6 +923,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
         &attributed,
         holds,
         &readable,
+        epoch,
         &mut reason,
     );
     for bad in narrowed {
@@ -954,6 +961,13 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
 /// pending orphan, so the directory is still removed once its pod is gone.
 /// A live unattributed mount, or *any* surviving unreadable hold, sets
 /// `reason` (holding every `NodeUnstageVolume`).
+///
+/// A hold whose *current* kind is [`HoldKind::Unreadable`] is never
+/// degraded or dropped from a snapshot that does not reflect it: one taken
+/// while the hold was still a [`HoldKind::Mount`] hold, or any snapshot
+/// taken (at [`State::hold_epoch`] `epoch`) before a concurrent
+/// `reconstruct()` re-recorded an unreadable hold.
+#[allow(clippy::too_many_arguments)]
 fn update_holds<B: VolumeBackend>(
     shared: &Shared<B>,
     st: &mut State,
@@ -961,9 +975,21 @@ fn update_holds<B: VolumeBackend>(
     attributed: &BTreeSet<PathBuf>,
     holds: Vec<(PathBuf, HoldKind)>,
     readable: &BTreeSet<PathBuf>,
+    epoch: u64,
     reason: &mut Option<String>,
 ) {
+    let stale = st.hold_epoch != epoch;
     for (hold, kind) in holds {
+        if st.holds.get(&hold) == Some(&HoldKind::Unreadable)
+            && (kind != HoldKind::Unreadable || stale)
+        {
+            // Upgraded (or re-recorded) after this pass's snapshot: the
+            // next pass re-scans it; until then it holds every unstage.
+            reason.get_or_insert_with(|| {
+                format!("pod directory {} is not resolved yet", hold.display())
+            });
+            continue;
+        }
         let kind = if kind == HoldKind::Unreadable && !readable.contains(&hold) {
             HoldKind::Unreadable
         } else {
@@ -999,7 +1025,11 @@ fn update_holds<B: VolumeBackend>(
         } else {
             st.holds.remove(&hold);
             if let Some((pod, name)) = csi_volume_dir_of(&shared.paths, &hold) {
-                if csi_dir_owner(st, &pod, &name).is_none() {
+                // Same rule as `recheck_pending_orphans`: only a
+                // driver-confirmed (`Published`) owner takes the directory
+                // over; under a mere `Publishing` / `Unpublishing` intent it
+                // stays a pending orphan (re-checked for a returning mount).
+                if csi_dir_owner(st, &pod, &name) != Some(PodMountState::Published) {
                     st.pending_orphans.insert((pod, name));
                 }
             }
@@ -1206,9 +1236,13 @@ fn ensure_hold_rescanner<B: VolumeBackend>(shared: &Arc<Shared<B>>, st: &mut Sta
     st.rescanner = Some(task.abort_handle());
 }
 
-/// Any [`HoldKind::Unreadable`] hold or pending orphan left to re-check.
+/// Any hold (of either kind) or pending orphan left to re-check: a
+/// [`HoldKind::Mount`] hold (e.g. a pending orphan that acquired an
+/// unattributed mount) must be re-checked once its mount is gone even when
+/// no `NodeUnstageVolume` ever runs, so its directory becomes a pending
+/// orphan again and is removed.
 fn needs_rescanner(st: &State) -> bool {
-    !st.pending_orphans.is_empty() || st.holds.values().any(|k| *k == HoldKind::Unreadable)
+    !st.pending_orphans.is_empty() || !st.holds.is_empty()
 }
 
 /// Reconciler-driven re-scan of [`HoldKind::Unreadable`] holds: on every
@@ -1219,7 +1253,9 @@ fn needs_rescanner(st: &State) -> bool {
 /// as soon as access recovers, even when no volume ever reaches
 /// `NodeUnstageVolume` (a stage kept alive by a surviving pod, or a
 /// publish-only driver). It also re-checks pending orphans (see
-/// [`State::pending_orphans`]). Exits once neither is left.
+/// [`State::pending_orphans`]) and [`HoldKind::Mount`] holds (a dropped one
+/// on an unowned pod CSI volume directory becomes a pending orphan again).
+/// Exits once no hold and no pending orphan is left.
 async fn run_hold_rescanner<B: VolumeBackend>(shared: Arc<Shared<B>>) {
     let mut tick: u32 = 0;
     loop {
@@ -1473,6 +1509,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         .await?;
         let mut st = self.shared.lock();
         st.populated = false;
+        let mut upgraded = false;
         for path in &report.unresolved_mounts {
             let kind = if report.unreadable_dirs.contains(path) {
                 HoldKind::Unreadable
@@ -1482,7 +1519,11 @@ impl<B: VolumeBackend> VolumeManager<B> {
             let k = st.holds.entry(path.clone()).or_insert(kind);
             if kind == HoldKind::Unreadable {
                 *k = kind;
+                upgraded = true;
             }
+        }
+        if upgraded {
+            st.hold_epoch = st.hold_epoch.wrapping_add(1);
         }
         let keys: Vec<UniqueVolumeName> = asw.iter().map(|(k, _)| k.clone()).collect();
         for (key, vol) in asw.iter() {
