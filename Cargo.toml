@@ -96,6 +96,7 @@ members = [
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
+    "crates/rk-controller-manager",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-apigen-spike",
@@ -156,6 +157,7 @@ default-members = [
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
+    "crates/rk-controller-manager",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-spike",
@@ -215,6 +217,7 @@ rk-controller-runtime = { path = "crates/rk-controller-runtime" }
 rk-scheduler-core = { path = "crates/rk-scheduler-core" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
+rk-controller-manager = { path = "crates/rk-controller-manager" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"

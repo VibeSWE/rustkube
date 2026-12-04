@@ -1,0 +1,556 @@
+//! Namespace lifecycle controller (upstream `pkg/controller/namespace/` +
+//! `deletion/namespaced_resources_deleter.go`).
+//!
+//! For every namespace with a `deletionTimestamp` the controller:
+//!
+//! 1. marks `status.phase = Terminating` (idempotent);
+//! 2. returns immediately unless the `kubernetes` spec finalizer is present
+//!    (third-party finalizers are never touched; active namespaces are never
+//!    touched);
+//! 3. deletes every object of every namespaced resource in the
+//!    [`ResourceRegistry`] (honouring objects already being deleted), then
+//!    re-lists to estimate what remains and which finalizers block it;
+//! 4. publishes the five upstream deletion conditions
+//!    (`NamespaceDeletionDiscoveryFailure`,
+//!    `NamespaceDeletionGroupVersionParsingFailure`,
+//!    `NamespaceDeletionContentFailure`, `NamespaceContentRemaining`,
+//!    `NamespaceFinalizersRemaining`);
+//! 5. once nothing remains, removes **only** `kubernetes` from
+//!    `spec.finalizers` through the `/finalize` subresource.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use rk_api_core::{Namespace, NamespaceCondition, NamespaceStatus};
+use rk_api_meta::{DeleteOptions, Preconditions, Time};
+use rk_client_api::{
+    CollectionRef, GetOptions, ListOptions, NamespaceScope, ObjectRef, ResourceObject, RkClient,
+    Subresource, UpdateOptions,
+};
+use rk_controller_runtime::{
+    Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
+    WriteSink,
+};
+use rk_informer::{Lister, ObjectKey, SharedIndexInformer};
+
+use crate::registry::{ResourceInfo, ResourceRegistry};
+use crate::resource::{Kube, decode_object_meta};
+use crate::util::{ControllerContext, client_err, is_conflict, is_not_found};
+
+type NsObj = Kube<Namespace>;
+
+/// `kubernetes` namespace spec finalizer.
+pub const FINALIZER_KUBERNETES: &str = "kubernetes";
+/// `Terminating` namespace phase.
+pub const PHASE_TERMINATING: &str = "Terminating";
+/// `Active` namespace phase.
+pub const PHASE_ACTIVE: &str = "Active";
+/// Default content-remaining requeue delay (upstream estimates a wait from
+/// graceful termination periods; tests use a short fixed delay).
+pub const DEFAULT_CONTENT_REQUEUE: Duration = Duration::from_secs(1);
+
+/// Namespace deletion condition types.
+pub mod cond {
+    /// Discovery of namespaced resources failed.
+    pub const DISCOVERY_FAILURE: &str = "NamespaceDeletionDiscoveryFailure";
+    /// Group/version parsing failed.
+    pub const GV_PARSING_FAILURE: &str = "NamespaceDeletionGroupVersionParsingFailure";
+    /// Deleting content failed.
+    pub const CONTENT_FAILURE: &str = "NamespaceDeletionContentFailure";
+    /// Content still remains.
+    pub const CONTENT_REMAINING: &str = "NamespaceContentRemaining";
+    /// Remaining content has finalizers.
+    pub const FINALIZERS_REMAINING: &str = "NamespaceFinalizersRemaining";
+}
+
+/// Result of one content-deletion pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeletionReport {
+    /// Discovery error, if any.
+    pub discovery_error: Option<String>,
+    /// Per-resource deletion errors.
+    pub content_errors: Vec<String>,
+    /// `group-resource -> remaining instance count`.
+    pub remaining_resources: BTreeMap<String, usize>,
+    /// `finalizer -> instance count` across remaining content.
+    pub remaining_finalizers: BTreeMap<String, usize>,
+}
+
+impl DeletionReport {
+    /// `true` when the namespace may be finalized.
+    #[must_use]
+    pub fn content_gone(&self) -> bool {
+        self.discovery_error.is_none()
+            && self.content_errors.is_empty()
+            && self.remaining_resources.is_empty()
+    }
+}
+
+fn group_resource(info: &ResourceInfo) -> String {
+    if info.gvr.group.is_empty() {
+        info.gvr.resource.clone()
+    } else {
+        format!("{}.{}", info.gvr.resource, info.gvr.group)
+    }
+}
+
+fn cond_value(
+    type_: &str,
+    status: &str,
+    reason: &str,
+    message: String,
+    now: Time,
+) -> NamespaceCondition {
+    NamespaceCondition {
+        type_: type_.to_owned(),
+        status: status.to_owned(),
+        last_transition_time: now,
+        reason: reason.to_owned(),
+        message,
+    }
+}
+
+/// Upstream `conditionUpdater.ProcessDiscoverResourcesErr` /
+/// `ProcessContentTotals` / `ProcessDeleteContentErr`: builds the five
+/// deletion conditions from a [`DeletionReport`].
+#[must_use]
+pub fn deletion_conditions(report: &DeletionReport, now: Time) -> Vec<NamespaceCondition> {
+    let mut out = Vec::with_capacity(5);
+    out.push(match &report.discovery_error {
+        Some(e) => cond_value(
+            cond::DISCOVERY_FAILURE,
+            "True",
+            "DiscoveryFailed",
+            format!("Discovery failed for some groups: {e}"),
+            now,
+        ),
+        None => cond_value(
+            cond::DISCOVERY_FAILURE,
+            "False",
+            "ResourcesDiscovered",
+            "All resources successfully discovered".to_owned(),
+            now,
+        ),
+    });
+    out.push(cond_value(
+        cond::GV_PARSING_FAILURE,
+        "False",
+        "ParsedGroupVersions",
+        "All legacy kube types successfully parsed".to_owned(),
+        now,
+    ));
+    out.push(if report.content_errors.is_empty() {
+        cond_value(
+            cond::CONTENT_FAILURE,
+            "False",
+            "ContentDeleted",
+            "All content successfully deleted, may be waiting on finalization".to_owned(),
+            now,
+        )
+    } else {
+        cond_value(
+            cond::CONTENT_FAILURE,
+            "True",
+            "ContentDeletionFailed",
+            format!(
+                "Failed to delete all resource types, {} remaining: {}",
+                report.content_errors.len(),
+                report.content_errors.join(", ")
+            ),
+            now,
+        )
+    });
+    out.push(if report.remaining_resources.is_empty() {
+        cond_value(
+            cond::CONTENT_REMAINING,
+            "False",
+            "ContentRemoved",
+            "All content successfully removed".to_owned(),
+            now,
+        )
+    } else {
+        let parts: Vec<String> = report
+            .remaining_resources
+            .iter()
+            .map(|(r, n)| format!("{r} has {n} resource instances"))
+            .collect();
+        cond_value(
+            cond::CONTENT_REMAINING,
+            "True",
+            "SomeResourcesRemain",
+            format!("Some resources are remaining: {}", parts.join(", ")),
+            now,
+        )
+    });
+    out.push(if report.remaining_finalizers.is_empty() {
+        cond_value(
+            cond::FINALIZERS_REMAINING,
+            "False",
+            "ContentHasNoFinalizers",
+            "All content-preserving finalizers finished".to_owned(),
+            now,
+        )
+    } else {
+        let parts: Vec<String> = report
+            .remaining_finalizers
+            .iter()
+            .map(|(f, n)| format!("{f} in {n} resource instances"))
+            .collect();
+        cond_value(
+            cond::FINALIZERS_REMAINING,
+            "True",
+            "SomeFinalizersRemain",
+            format!(
+                "Some content in the namespace has finalizers remaining: {}",
+                parts.join(", ")
+            ),
+            now,
+        )
+    });
+    out
+}
+
+/// Merges `fresh` conditions into `status`, preserving
+/// `lastTransitionTime` when a condition's status is unchanged.
+pub fn merge_conditions(status: &mut NamespaceStatus, fresh: Vec<NamespaceCondition>) {
+    for mut c in fresh {
+        match status.conditions.iter_mut().find(|x| x.type_ == c.type_) {
+            Some(existing) => {
+                if existing.status == c.status {
+                    c.last_transition_time = existing.last_transition_time;
+                }
+                *existing = c;
+            }
+            None => status.conditions.push(c),
+        }
+    }
+}
+
+/// Namespace reconciler.
+pub struct NamespaceController<C, S> {
+    ctx: ControllerContext<C, S>,
+    ns_lister: Lister<NsObj>,
+    registry: ResourceRegistry,
+    propagation: String,
+    requeue: Duration,
+}
+
+impl<C, S> core::fmt::Debug for NamespaceController<C, S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NamespaceController")
+            .field("propagation", &self.propagation)
+            .field("requeue", &self.requeue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C, S> NamespaceController<C, S>
+where
+    C: RkClient + Clone + 'static,
+    S: WriteSink + Clone + 'static,
+{
+    /// Creates the reconciler.
+    #[must_use]
+    pub fn new(
+        ctx: ControllerContext<C, S>,
+        ns_informer: &SharedIndexInformer<NsObj>,
+        registry: ResourceRegistry,
+    ) -> Self {
+        Self {
+            ctx,
+            ns_lister: ns_informer.lister(),
+            registry,
+            propagation: "Background".to_owned(),
+            requeue: DEFAULT_CONTENT_REQUEUE,
+        }
+    }
+
+    /// Overrides the content-remaining requeue delay.
+    #[must_use]
+    pub const fn with_requeue(mut self, delay: Duration) -> Self {
+        self.requeue = delay;
+        self
+    }
+
+    /// Builds the informer-wired [`Controller`].
+    pub fn into_controller(
+        self,
+        config: ControllerConfig,
+        ns_informer: &SharedIndexInformer<NsObj>,
+    ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
+        let ctrl = Controller::new(self, config)?;
+        ctrl.watch_informer_keys(ns_informer);
+        Ok(ctrl)
+    }
+
+    async fn delete_resource(&self, info: &ResourceInfo, ns: &str, report: &mut DeletionReport) {
+        let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
+        let list = match self
+            .ctx
+            .client
+            .list(&self.ctx.request, &collection, &ListOptions::default())
+            .await
+        {
+            Ok(l) => l,
+            Err(e) if e.is_not_found() || e.is_method_not_allowed() => return,
+            Err(e) => {
+                report
+                    .content_errors
+                    .push(format!("{}: {e}", group_resource(info)));
+                return;
+            }
+        };
+        let opts_base = DeleteOptions {
+            propagation_policy: Some(self.propagation.clone()),
+            ..DeleteOptions::default()
+        };
+        for raw in &list.items {
+            let meta = match decode_object_meta(&raw.body) {
+                Ok(m) => m,
+                Err(e) => {
+                    report
+                        .content_errors
+                        .push(format!("{}: {e}", group_resource(info)));
+                    continue;
+                }
+            };
+            if meta.deletion_timestamp.is_some() {
+                continue;
+            }
+            let mut opts = opts_base.clone();
+            opts.preconditions = Some(Box::new(Preconditions {
+                uid: Some(meta.uid.clone()),
+                resource_version: None,
+            }));
+            let target = ObjectRef::namespaced(info.gvr.clone(), ns, meta.name.clone());
+            match self
+                .ctx
+                .sink
+                .delete(&self.ctx.request, &target, &opts)
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if is_not_found(&e) || is_conflict(&e) => {}
+                Err(e) => report.content_errors.push(format!(
+                    "{} {}/{}: {}",
+                    group_resource(info),
+                    ns,
+                    meta.name,
+                    e.message()
+                )),
+            }
+        }
+    }
+
+    async fn estimate_remaining(&self, info: &ResourceInfo, ns: &str, report: &mut DeletionReport) {
+        let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
+        let Ok(list) = self
+            .ctx
+            .client
+            .list(&self.ctx.request, &collection, &ListOptions::default())
+            .await
+        else {
+            return;
+        };
+        if list.items.is_empty() {
+            return;
+        }
+        *report
+            .remaining_resources
+            .entry(group_resource(info))
+            .or_insert(0) += list.items.len();
+        for raw in &list.items {
+            if let Ok(meta) = decode_object_meta(&raw.body) {
+                for f in &meta.finalizers {
+                    *report.remaining_finalizers.entry(f.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    /// Upstream `deleteAllContent`.
+    pub async fn delete_all_content(&self, ns: &str) -> DeletionReport {
+        let mut report = DeletionReport {
+            discovery_error: self.registry.discovery_error(),
+            ..DeletionReport::default()
+        };
+        let resources = self.registry.namespaced();
+        for info in &resources {
+            self.delete_resource(info, ns, &mut report).await;
+        }
+        for info in &resources {
+            self.estimate_remaining(info, ns, &mut report).await;
+        }
+        report
+    }
+
+    async fn write_status(
+        &self,
+        ns: &Namespace,
+        status: NamespaceStatus,
+    ) -> Result<Namespace, ControllerError> {
+        if ns.status == status {
+            return Ok(ns.clone());
+        }
+        let mut updated = ns.clone();
+        updated.status = status;
+        let obj = Kube::new(updated.clone());
+        match self
+            .ctx
+            .sink
+            .update_status(&self.ctx.request, &obj, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => Ok(updated),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn finalize(&self, ns: &Namespace) -> Result<(), ControllerError> {
+        if !ns.spec.finalizers.iter().any(|f| f == FINALIZER_KUBERNETES) {
+            return Ok(());
+        }
+        let mut updated = ns.clone();
+        updated
+            .spec
+            .finalizers
+            .retain(|f| f != FINALIZER_KUBERNETES);
+        let obj = Kube::new(updated);
+        let body = obj
+            .encode(self.ctx.sink.preferred_format())
+            .map_err(client_err)?;
+        let target = ObjectRef::new(
+            NsObj::gvr(),
+            NamespaceScope::Cluster,
+            ns.metadata.name.clone(),
+        );
+        match self
+            .ctx
+            .sink
+            .update_subresource(
+                &self.ctx.request,
+                &target,
+                &Subresource::Finalize,
+                body,
+                &UpdateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
+        let Some(cached) = self.ns_lister.get_cluster(key.name()) else {
+            return Ok(ReconcileAction::Done);
+        };
+        if cached.metadata.deletion_timestamp.is_none() {
+            return Ok(ReconcileAction::Done);
+        }
+        // Quorum read: never act on a stale cache entry.
+        let live: NsObj = match self
+            .ctx
+            .client
+            .get_typed(
+                &self.ctx.request,
+                NamespaceScope::Cluster,
+                key.name(),
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(n) => n,
+            Err(e) if e.is_not_found() => return Ok(ReconcileAction::Done),
+            Err(e) => return Err(client_err(e)),
+        };
+        let mut ns = live.into_inner();
+        if ns.metadata.deletion_timestamp.is_none() || ns.metadata.uid != cached.metadata.uid {
+            return Ok(ReconcileAction::Done);
+        }
+        if ns.status.phase != PHASE_TERMINATING {
+            let mut status = ns.status.clone();
+            PHASE_TERMINATING.clone_into(&mut status.phase);
+            ns = self.write_status(&ns, status).await?;
+        }
+        if !ns.spec.finalizers.iter().any(|f| f == FINALIZER_KUBERNETES) {
+            return Ok(ReconcileAction::Done);
+        }
+        let report = self.delete_all_content(&ns.metadata.name).await;
+        let mut status = ns.status.clone();
+        merge_conditions(&mut status, deletion_conditions(&report, self.ctx.now()));
+        let ns = match self.write_status(&ns, status).await {
+            Ok(n) => n,
+            Err(e) if is_conflict(&e) => return Ok(ReconcileAction::RequeueAfter(self.requeue)),
+            Err(e) if is_not_found(&e) => return Ok(ReconcileAction::Done),
+            Err(e) => return Err(e),
+        };
+        if !report.content_gone() {
+            return Ok(ReconcileAction::RequeueAfter(self.requeue));
+        }
+        match self.finalize(&ns).await {
+            Ok(()) => Ok(ReconcileAction::Done),
+            Err(e) if is_conflict(&e) => Ok(ReconcileAction::Requeue),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<C, S> Reconciler<ObjectKey> for NamespaceController<C, S>
+where
+    C: RkClient + Clone + 'static,
+    S: WriteSink + Clone + 'static,
+{
+    async fn reconcile(
+        &self,
+        key: ObjectKey,
+        _ctx: &ReconcileContext,
+    ) -> Result<ReconcileAction, ControllerError> {
+        self.sync(&key).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditions_reflect_report() {
+        let now = Time::from_unix_seconds(10);
+        let ok = deletion_conditions(&DeletionReport::default(), now);
+        assert_eq!(ok.len(), 5);
+        assert!(ok.iter().all(|c| c.status == "False"), "{ok:?}");
+        let mut report = DeletionReport::default();
+        report.remaining_resources.insert("pods".to_owned(), 2);
+        report
+            .remaining_finalizers
+            .insert("example.com/x".to_owned(), 1);
+        let c = deletion_conditions(&report, now);
+        let remaining = c.iter().find(|c| c.type_ == cond::CONTENT_REMAINING);
+        assert!(remaining.is_some_and(|c| c.status == "True"
+            && c.message == "Some resources are remaining: pods has 2 resource instances"));
+        let fins = c.iter().find(|c| c.type_ == cond::FINALIZERS_REMAINING);
+        assert!(fins.is_some_and(|c| c.message.ends_with("example.com/x in 1 resource instances")));
+        assert!(!report.content_gone());
+    }
+
+    #[test]
+    fn merge_preserves_transition_time_when_unchanged() {
+        let mut status = NamespaceStatus::default();
+        merge_conditions(
+            &mut status,
+            deletion_conditions(&DeletionReport::default(), Time::from_unix_seconds(1)),
+        );
+        merge_conditions(
+            &mut status,
+            deletion_conditions(&DeletionReport::default(), Time::from_unix_seconds(9)),
+        );
+        assert!(
+            status
+                .conditions
+                .iter()
+                .all(|c| c.last_transition_time == Time::from_unix_seconds(1))
+        );
+    }
+}

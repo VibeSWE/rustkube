@@ -1622,6 +1622,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-controller-manager"
+version = "0.0.1"
+dependencies = [
+ "rk-api-apps",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-meta",
+ "rk-client-api",
+ "rk-controller-runtime",
+ "rk-informer",
+ "rk-ssa",
+ "rk-wire",
+ "tokio",
+]
+
+[[package]]
 name = "rk-controller-runtime"
 version = "0.0.1"
 dependencies = [
