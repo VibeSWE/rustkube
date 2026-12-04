@@ -1912,3 +1912,32 @@ fn apf_r5_p1_2_hidden_snapshot_releases_seat_before_stalled_live_event() {
         assert_eq!(apf.metrics().current_seats_in_use, 0);
     });
 }
+
+#[test]
+fn watch_invalid_resource_version_matches_upstream_diagnostic() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("{CMS}?watch=1&timeoutSeconds=3&resourceVersion=notanumber"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 400);
+        let st: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(st["kind"], "Status");
+        assert_eq!(st["code"], 400);
+        let msg = st["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(r#"Invalid value: "notanumber""#),
+            "expected upstream Invalid value diagnostic, got: {msg:?}"
+        );
+        srv.shutdown().await;
+    });
+}

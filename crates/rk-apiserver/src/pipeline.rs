@@ -307,19 +307,23 @@ pub fn rv_string(rev: Revision) -> String {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_rv(raw: &str, detail: &str) -> ApiError {
+    ApiError::bad_request(format!("resourceVersion: Invalid value: {raw:?}: {detail}"))
+}
+
 /// Parses a client `resourceVersion` (`""` = unset).
 pub fn parse_rv(raw: &str) -> ApiResult<Option<Revision>> {
     if raw.is_empty() {
         return Ok(None);
     }
     if !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ApiError::bad_request(format!(
-            "invalid resource version: {raw:?}"
-        )));
+        return Err(invalid_rv(raw, "invalid syntax"));
     }
     raw.parse::<u64>()
         .map(|v| Some(Revision(v)))
-        .map_err(|_err| ApiError::bad_request(format!("invalid resource version: {raw:?}")))
+        .map_err(|_err| invalid_rv(raw, "value out of range"))
 }
 
 fn storage_decode_options() -> DecodeOptions {
@@ -2116,7 +2120,22 @@ mod tests {
         assert_eq!(rv_string(Revision(1_000_000_000_001)), "1000000000001");
         assert_eq!(rv_string(Revision(7)), "7");
         assert_eq!(parse_rv("").unwrap(), None);
-        assert!(parse_rv("x").is_err());
+        let bad = parse_rv("notanumber").unwrap_err();
+        assert_eq!(bad.code(), 400);
+        assert!(
+            bad.message().contains(r#"Invalid value: "notanumber""#),
+            "unexpected invalid RV diagnostic: {}",
+            bad.message()
+        );
+        let overflow = parse_rv("99999999999999999999999999").unwrap_err();
+        assert_eq!(overflow.code(), 400);
+        assert!(
+            overflow
+                .message()
+                .contains(r#"Invalid value: "99999999999999999999999999""#),
+            "unexpected overflow RV diagnostic: {}",
+            overflow.message()
+        );
     }
 
     #[test]
