@@ -509,7 +509,7 @@
   title: Phase-1 API groups (core, apps, coordination, rbac, discovery, events, authn/authz reviews)
   phase: 1
   track: '03'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -524,7 +524,7 @@
   - neon
   - astra
   owner: opus-5.5 (wave-3)
-  notes: Several crates (rk-api-core, -apps, -coordination, -rbac, -discovery, -events) collapsed into one node because they land together.
+  notes: "Landed in e1b7c91 (Astra R4 APPROVE): all 11 Phase-1 API group crates relocated into crates/rk-api-*/src/generated (core, apps, authentication, authorization, autoscaling, coordination, discovery, events, networking, policy, rbac), 0 unsafe, cast-safety denies on all 11, upstream K8s v1.37.3 defaulting & validation incl. Pod update relaxations, Service DNS-1123/ipFamilyPolicy/healthCheckNodePort, Deployment/ReplicaSet/DaemonSet/StatefulSet, RBAC, Lease, EndpointSlice, Event, 180+ API tests, MSRV 1.85.0, apigen --check fresh."
 - id: rk-client-api
   kind: crate
   title: RkClient trait, Identity, WatchEvent, Error
