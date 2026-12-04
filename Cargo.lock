@@ -1401,6 +1401,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-apf"
+version = "0.0.1"
+dependencies = [
+ "http",
+ "proptest",
+ "rk-api-flowcontrol",
+ "rk-api-meta",
+ "rk-client-api",
+ "rk-metrics",
+ "tokio",
+]
+
+[[package]]
 name = "rk-api-admissionregistration"
 version = "0.0.1"
 dependencies = [
@@ -1622,6 +1635,7 @@ dependencies = [
  "hyper-util",
  "ring",
  "rk-admission",
+ "rk-apf",
  "rk-api-apps",
  "rk-api-autoscaling",
  "rk-api-coordination",

@@ -134,6 +134,10 @@ pub trait RestWatch: Send {
     /// A progress `BOOKMARK` at the last delivered revision (when
     /// `allowWatchBookmarks=true`).
     fn progress_bookmark(&mut self) -> Option<WatchOut>;
+    /// Whether the initial snapshot (if any) has been fully delivered.
+    fn initial_events_done(&self) -> bool {
+        true
+    }
 }
 
 /// A streaming watch response.
@@ -613,6 +617,10 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
             initial_events_end: false,
         }))
     }
+
+    fn initial_events_done(&self) -> bool {
+        self.inner.initial_events_done()
+    }
 }
 
 /// Subresource and scope routing (`404` otherwise).
@@ -682,6 +690,51 @@ fn query_wants_watch(raw: &str) -> bool {
         })
 }
 
+/// Whether every `%` in `raw` starts a valid two-hex-digit escape.
+fn has_valid_escapes(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%' {
+            let ok = b
+                .get(i + 1..i + 3)
+                .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit));
+            if !ok {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// The lenient routing view of `watch` used only when the full query fails
+/// validation: like Go's `url.Request.Query()`, pairs with a malformed
+/// percent-escape in the key or value are dropped (never a watch intent),
+/// then the first remaining `watch` value that is not `0` / `false` routes
+/// the request as a watch (upstream `NewRequestInfo` fallback).
+fn query_routes_watch(raw: &str) -> bool {
+    raw.split('&')
+        .filter(|p| !p.is_empty())
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (has_valid_escapes(k) && has_valid_escapes(v)).then_some((k, v))
+        })
+        .find_map(|(k, v)| {
+            let mut kt = [0_u8; 32];
+            (decode_component(k, &mut kt)? == b"watch").then_some(v)
+        })
+        .is_some_and(|v| {
+            let mut vt = [0_u8; 32];
+            // Escapes are valid here, so `None` only means an overlong value,
+            // which is neither `0` nor `false`.
+            decode_component(v, &mut vt)
+                .is_none_or(|v| !(v == b"0" || v.eq_ignore_ascii_case(b"false")))
+        })
+}
+
 /// `info` re-routed as a `watch` when it is a named main-resource `GET`
 /// whose query asks for `watch=true` (decoded as `ListOptions`). Once the
 /// watch intent is present, an invalid watch option is the request's error
@@ -709,6 +762,107 @@ fn named_watch_info<'a>(
     w.verb = Verb::Watch;
     w.query = query;
     Ok(Some(w))
+}
+
+/// Classifies an HTTP request into a canonical [`rk_apf::RequestInfo`] using
+/// the exact [`rk_wire::parse_request`] router, percent-decoding, legacy
+/// `/watch/` handling, named-watch re-routing, and registry scope lookup used
+/// by [`ApiPipeline::handle`].
+pub(crate) fn apf_request_info(
+    raw_method: &str,
+    method: Method,
+    target: &str,
+    uri: &http::Uri,
+    identity: &Identity,
+) -> rk_apf::RequestInfo {
+    let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
+    let mut scratch = UrlScratch::new();
+    // R5 P1-1: when the full request parses, its verb is exactly the verb the
+    // REST handler executes (e.g. a malformed `watch=%ZZ` pair is ignored and
+    // the collection request runs as `LIST`), so it is trusted as-is. Only a
+    // request whose query failed validation falls back to the path alone plus
+    // the lenient raw `watch` routing check (upstream `NewRequestInfo`).
+    let mut path_only_fallback = false;
+    let parsed = match rk_wire::parse_request(method, target, &mut scratch) {
+        Ok(info) => Some(info),
+        Err(_) => {
+            // If only query validation failed (e.g. `?limit=bad`), retry on
+            // the path alone so percent-encoded and legacy `/watch/` routes
+            // still classify identically to valid requests.
+            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+            scratch.reset();
+            path_only_fallback = true;
+            rk_wire::parse_request(method, raw_path, &mut scratch).ok()
+        }
+    };
+
+    let Some(info) = parsed else {
+        return rk_apf::RequestInfo::from_http_parts(raw_method, uri, identity);
+    };
+
+    let mut qbuf = Vec::new();
+    let watch_info;
+    let info = if info.is_resource_request() {
+        match named_watch_info(&info, target, &mut qbuf) {
+            Ok(Some(w)) => {
+                watch_info = w;
+                &watch_info
+            }
+            Ok(None) | Err(_) => &info,
+        }
+    } else {
+        &info
+    };
+
+    let mut verb = match info.verb {
+        Verb::Unknown => raw_method.to_ascii_lowercase(),
+        v => v.as_str().to_owned(),
+    };
+    if path_only_fallback
+        && info.is_resource_request()
+        && info.subresource.is_empty()
+        && matches!(info.verb, Verb::Get | Verb::List)
+        && no_frag
+            .split_once('?')
+            .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
+    {
+        verb = Verb::Watch.as_str().to_owned();
+    }
+
+    if info.is_resource_request() {
+        let is_cluster_scoped = registry::lookup(info.api_group, info.api_version, info.resource)
+            .is_some_and(|def| !def.namespaced);
+        let namespace = if is_cluster_scoped {
+            String::new()
+        } else {
+            info.namespace.to_owned()
+        };
+        return rk_apf::RequestInfo {
+            user: identity.username.clone(),
+            groups: identity.groups.clone(),
+            verb,
+            api_group: info.api_group.to_owned(),
+            resource: info.resource.to_owned(),
+            subresource: info.subresource.to_owned(),
+            namespace,
+            name: info.name.as_ref().to_owned(),
+            is_resource_request: true,
+            path: info.path.to_owned(),
+        };
+    }
+
+    rk_apf::RequestInfo {
+        user: identity.username.clone(),
+        groups: identity.groups.clone(),
+        verb,
+        api_group: String::new(),
+        resource: String::new(),
+        subresource: String::new(),
+        namespace: String::new(),
+        name: String::new(),
+        is_resource_request: false,
+        path: info.path.to_owned(),
+    }
 }
 
 /// Per-request context passed through the typed handlers.
