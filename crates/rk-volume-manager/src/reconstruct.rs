@@ -10,6 +10,7 @@
 //! | `tearingDown` | any | `Unstaging` | `Unpublishing` (a live mount is **also an unresolved hold**) |
 //! | missing / corrupt | yes | leaked, untouched | leaked, untouched, **and an unresolved hold** |
 //! | missing | no | removed only if the exact manager layout | removed only if the exact manager layout |
+//! | pod journal unreadable (`EIO`, `EACCES`, ...; not corrupt JSON) | any | n/a | **unreadable-dir hold** on its volume dir, re-read by every hold re-scan until it loads |
 //! | built-in payload dir (`Secret` / `ConfigMap` / `downwardAPI` / `projected`) | any | n/a | `Publishing` (setup re-establishes a memory-backed tmpfs and rewrites the payload) |
 //! | built-in `emptyDir` | no (tmpfs gone, medium unknown) | n/a | `Publishing` (setup re-establishes the tmpfs) |
 //! | built-in `emptyDir` | yes | n/a | `Published` |
@@ -32,11 +33,13 @@
 //! the publish path.
 //!
 //! *Unresolved holds*: a live mount under `pods/` that no journal accounts
-//! for (missing / corrupt `vol_data.json`), or a `pods/` directory that could
-//! not be enumerated, may pin any staged volume, so every
-//! `NodeUnstageVolume` is blocked while such a mount exists (see
-//! `VolumeManager::unresolved_mounts`). Enumeration errors are never
-//! silently treated as empty directories.
+//! for (missing / corrupt `vol_data.json`), a `pods/` directory that could
+//! not be enumerated, or a pod `vol_data.json` that could not be read, may
+//! pin any staged volume, so every `NodeUnstageVolume` is blocked while such
+//! a mount exists (see `VolumeManager::unresolved_mounts`). Enumeration and
+//! journal read errors are never silently treated as empty directories;
+//! unreadable ones are re-scanned by the manager's hold re-scanner until
+//! they read cleanly and their publications are adopted.
 //!
 //! Stale-directory cleanup is restricted to validated manager-owned paths:
 //! a 64-hex `sha256(volumeHandle)` directory of a driver (never
@@ -92,7 +95,9 @@ pub struct ReconstructionReport {
     /// mounted beneath one of these paths.
     pub unresolved_mounts: Vec<PathBuf>,
     /// The subset of [`Self::unresolved_mounts`] that are `pods/`
-    /// directories which could not be enumerated: their hold stays until a
+    /// directories which could not be enumerated, or pod CSI volume
+    /// directories whose `vol_data.json` could not be read (I/O error, not
+    /// malformed JSON): their hold stays until a
     /// re-scan of the directory succeeds (an empty mount table alone never
     /// clears it).
     pub unreadable_dirs: Vec<PathBuf>,
@@ -189,8 +194,9 @@ impl Ctx<'_> {
         }
     }
 
-    /// A `pods/` side directory that could not be enumerated: it may hide a
-    /// live publication, so it becomes an unresolved hold.
+    /// A `pods/` side directory that could not be enumerated (or a pod CSI
+    /// volume directory whose `vol_data.json` could not be read): it may
+    /// hide a live publication, so it becomes an unresolved hold.
     fn unreadable_pod_dir(&mut self, dir: PathBuf, e: &io::Error) {
         self.report.errors.push(format!(
             "{}: {e} (holding NodeUnstageVolume)",
@@ -282,7 +288,14 @@ impl Ctx<'_> {
         let dir = self.paths.pod_volume_dir(pod, VolumePlugin::Csi, name);
         let target = self.paths.csi_publish_target(pod, name);
         let mounted = self.mounts.is_mount_point(&target);
-        match VolData::load(&dir) {
+        let loaded = match VolData::load_classified(&dir) {
+            Ok(loaded) => loaded,
+            // A `vol_data.json` that cannot be *read* (`EIO`, `EACCES`, ...)
+            // may hide a live publication exactly like an unreadable
+            // directory: hold its volume dir until a re-scan reads it.
+            Err(e) => return self.unreadable_pod_dir(dir, &e),
+        };
+        match loaded {
             Ok(Some(j)) => {
                 let ephemeral = j.volume_lifecycle_mode == "Ephemeral";
                 let key = if ephemeral {
@@ -351,7 +364,9 @@ impl Ctx<'_> {
                 let rel = self.paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi);
                 self.remove_if_manager_owned(&rel, name, dir, CSI_MOUNT_DIR);
             }
-            Err(e) => self.report.errors.push(e.to_string()),
+            // Malformed JSON never heals by re-reading: reported once; a
+            // live mount beneath it stays an unattributed hold (`find_leaks`).
+            Err(corrupt) => self.report.errors.push(corrupt),
         }
     }
 
@@ -451,7 +466,7 @@ impl Ctx<'_> {
 }
 
 /// Re-runs reconstruction's enumeration of the `pods/` side directory `dir`
-/// (`pods/`, `pods/<uid>/volumes` or a plugin directory beneath it) with
+/// (`pods/`, `pods/<uid>/volumes`, a plugin or a CSI volume directory) with
 /// the same strictness: any entry / file-type error is an error.
 ///
 /// # Errors
@@ -484,7 +499,8 @@ fn enumerate_pod_tree(paths: &KubeletPaths, dir: &Path) -> io::Result<()> {
 }
 
 /// Re-scans the previously unreadable `pods/` side directory `dir` (`pods/`,
-/// `pods/<uid>/volumes` or a plugin directory beneath it): once it
+/// `pods/<uid>/volumes`, a plugin directory beneath it, or a pod CSI volume
+/// directory whose `vol_data.json` could not be read): once it
 /// enumerates cleanly, its journals are discovered and loaded exactly like
 /// at startup (but nothing is removed), so the caller can adopt the
 /// publications it was hiding (e.g. a mounted publication of a deleted pod
@@ -537,6 +553,17 @@ pub(crate) fn rescan_pod_tree(
             ) {
                 if paths.pod_volumes_dir(&pod).join(plugin_dir) == dir {
                     ctx.scan_plugin_dir(&pod, plugin, dir.to_path_buf());
+                }
+            }
+        }
+        // A pod CSI volume dir whose `vol_data.json` could not be read.
+        [uid, _, plugin_dir, name] => {
+            if let (Ok(pod), Some(VolumePlugin::Csi)) = (
+                PodUid::new((*uid).to_owned()),
+                VolumePlugin::from_dir_name(plugin_dir),
+            ) {
+                if paths.pod_volume_dir(&pod, VolumePlugin::Csi, name) == dir {
+                    ctx.scan_pod_csi(&pod, name);
                 }
             }
         }

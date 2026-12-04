@@ -6,10 +6,11 @@
 //! this lets a restarted kubelet tell "staged" from "maybe staged" without
 //! re-issuing work or leaking mounts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -99,15 +100,32 @@ impl VolData {
     /// # Errors
     /// I/O failures other than `NotFound`, or malformed JSON.
     pub fn load(dir: &Path) -> Result<Option<Self>> {
-        match std::fs::read(dir.join(VOL_DATA_FILE)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
-                crate::error::Error::new(
-                    crate::error::ErrorKind::Io,
-                    format!("corrupt {}: {e}", dir.join(VOL_DATA_FILE).display()),
-                )
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        match Self::load_classified(dir) {
+            Ok(Ok(j)) => Ok(j),
+            Ok(Err(corrupt)) => Err(crate::error::Error::new(
+                crate::error::ErrorKind::Io,
+                corrupt,
+            )),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// [`Self::load`] keeping the two failure classes apart: the outer
+    /// `Err` is an I/O error reading the file (`EIO`, `EACCES`, `EISDIR`,
+    /// ...; never `NotFound`), which may be transient, while the inner
+    /// `Err` describes malformed JSON, which a re-read never fixes.
+    ///
+    /// # Errors
+    /// I/O failures other than `NotFound`.
+    pub(crate) fn load_classified(
+        dir: &Path,
+    ) -> std::io::Result<core::result::Result<Option<Self>, String>> {
+        match std::fs::read(dir.join(VOL_DATA_FILE)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("corrupt {}: {e}", dir.join(VOL_DATA_FILE).display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(None)),
+            Err(e) => Err(e),
         }
     }
 
@@ -119,6 +137,14 @@ impl VolData {
     /// # Errors
     /// I/O failures.
     pub fn store(&self, dir: &Path) -> Result<()> {
+        self.write_renamed(dir)?;
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Writes + `fsync`s `vol_data.json.tmp` and renames it over the
+    /// journal; the directory `fsync` is the caller's.
+    fn write_renamed(&self, dir: &Path) -> Result<()> {
         let bytes = serde_json::to_vec(self)
             .map_err(|e| crate::error::Error::new(crate::error::ErrorKind::Io, e.to_string()))?;
         let tmp = dir.join(VOL_DATA_TMP_FILE);
@@ -128,29 +154,24 @@ impl VolData {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, dir.join(VOL_DATA_FILE))?;
-        std::fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
 
-    /// [`Self::store`] plus a durable directory chain: every ancestor
-    /// directory of `dir` up to and including `durable_root` is `fsync`ed
-    /// through `dirs` (see [`DurableDirs::sync_ancestors`]), so the
-    /// directory entries of freshly created ancestors (`pods/<uid>/volumes/...`,
+    /// [`Self::store`] plus a durable directory chain: `dir` itself and
+    /// every ancestor of it up to and including `durable_root` are
+    /// `fsync`ed through `dirs` on *every* call (see
+    /// [`DurableDirs::sync_chain`]), so the directory entries of freshly
+    /// created ancestors (`pods/<uid>/volumes/...`,
     /// `plugins/kubernetes.io/csi/<driver>/...`) survive a power loss
-    /// together with the journal inside them. Whether the journal already
-    /// existed never decides that the chain is durable: an ancestor whose
-    /// `fsync` failed on an earlier attempt is synced again on the retry.
+    /// together with the journal inside them. Nothing is cached: whether
+    /// the journal already existed, or an earlier attempt (or another
+    /// actor) synced a shared ancestor, never skips a `fsync`.
     ///
     /// # Errors
     /// I/O failures.
     pub fn store_durable(&self, dir: &Path, durable_root: &Path, dirs: &DurableDirs) -> Result<()> {
-        let fresh = match std::fs::symlink_metadata(dir.join(VOL_DATA_FILE)) {
-            Ok(_) => false,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(e) => return Err(e.into()),
-        };
-        self.store(dir)?;
-        dirs.sync_ancestors(dir, durable_root, fresh)
+        self.write_renamed(dir)?;
+        dirs.sync_chain(dir, durable_root)
     }
 
     /// Adds `pods` to the consumers of the global journal in `dir` (no-op
@@ -192,50 +213,54 @@ impl VolData {
     }
 }
 
-/// In-process record of directories whose entries are known durable.
+/// Zero-cache durable directory-chain `fsync`er for journal directories.
 ///
-/// A directory is recorded only *after* its `fsync` succeeded, so a failed
-/// ancestor `fsync` is retried by the next attempt (even though the journal
-/// it guards now exists), while an already-synced chain costs no syscall.
+/// [`Self::sync_chain`] `fsync`s the journal directory and *every* ancestor
+/// up to the kubelet root unconditionally, on every stage / publish intent
+/// (fresh journal or retry over an existing one). It records nothing that
+/// could ever skip a later `fsync`, so neither a failed `fsync` (of the
+/// journal directory after the `rename(2)` or of any ancestor) nor two
+/// actors creating sibling directories under a shared parent can leave a
+/// directory entry undurable when the CSI RPC is issued. The cost is a few
+/// directory `fsync`s per (cold, per-mount) stage / publish.
+///
+/// It only holds test hooks: injected `fsync` failures and an optional
+/// trace of every successful `fsync`.
 #[derive(Debug, Default)]
 pub struct DurableDirs {
-    synced: Mutex<BTreeSet<PathBuf>>,
     /// Injected `fsync` failures (`dir -> remaining`), for fault tests.
     faults: Mutex<BTreeMap<PathBuf, u32>>,
+    /// Successful `fsync`s, recorded only while a test enabled tracing.
+    trace: Mutex<Option<SyncTrace>>,
 }
+
+/// One traced directory `fsync` (test hook, see [`DurableDirs::trace_into`]).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncRecord {
+    /// The synced directory.
+    pub dir: PathBuf,
+    /// Its entry names right after the `fsync` (sorted).
+    pub entries: Vec<OsString>,
+}
+
+/// Shared sink of [`SyncRecord`]s (test hook).
+#[doc(hidden)]
+pub type SyncTrace = Arc<Mutex<Vec<SyncRecord>>>;
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl DurableDirs {
-    /// Makes the directory chain of `dir` durable: `fsync`s every ancestor
-    /// of `dir` (exclusive) up to and including `root` that is not yet
-    /// recorded as synced. `fresh` (the journal in `dir` was just created)
-    /// first forgets the whole chain: one of its directories may have been
-    /// (re)created just now, adding an entry to a parent synced earlier.
+    /// Makes the directory chain of `dir` durable: `fsync`s `dir` itself
+    /// and then every ancestor of it up to and including `root`, always.
     ///
     /// # Errors
-    /// The first failed `fsync`; it and every ancestor above it stay
-    /// unrecorded, so the next call syncs them again.
-    pub fn sync_ancestors(&self, dir: &Path, root: &Path, fresh: bool) -> Result<()> {
-        let chain: Vec<&Path> = dir
-            .ancestors()
-            .skip(1)
-            .take_while(|a| a.starts_with(root))
-            .collect();
-        if fresh {
-            let mut synced = locked(&self.synced);
-            for a in &chain {
-                synced.remove(*a);
-            }
-        }
-        for a in chain {
-            if locked(&self.synced).contains(a) {
-                continue;
-            }
+    /// The first failed `fsync` (the next call syncs the whole chain again).
+    pub fn sync_chain(&self, dir: &Path, root: &Path) -> Result<()> {
+        for a in dir.ancestors().take_while(|a| a.starts_with(root)) {
             self.fsync(a)?;
-            locked(&self.synced).insert(a.to_path_buf());
         }
         Ok(())
     }
@@ -252,6 +277,17 @@ impl DurableDirs {
             ));
         }
         std::fs::File::open(dir)?.sync_all()?;
+        let sink = locked(&self.trace).clone();
+        if let Some(sink) = sink {
+            let mut entries: Vec<OsString> = std::fs::read_dir(dir)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<std::io::Result<_>>()?;
+            entries.sort();
+            locked(&sink).push(SyncRecord {
+                dir: dir.to_path_buf(),
+                entries,
+            });
+        }
         Ok(())
     }
 
@@ -266,6 +302,12 @@ impl DurableDirs {
     #[must_use]
     pub fn pending_failures(&self) -> u32 {
         locked(&self.faults).values().sum()
+    }
+
+    /// Test hook: records every later successful `fsync` into `sink`.
+    #[doc(hidden)]
+    pub fn trace_into(&self, sink: SyncTrace) {
+        *locked(&self.trace) = Some(sink);
     }
 }
 
@@ -325,7 +367,19 @@ mod tests {
         assert!(VolData::load(&deeper).unwrap().is_some());
         assert!(d.store_durable(&deeper, tmp.path(), &dirs).is_err());
         assert_eq!(dirs.pending_failures(), 0);
+        // Every call syncs the journal dir and the whole chain, always.
+        let trace = SyncTrace::default();
+        dirs.trace_into(Arc::clone(&trace));
         d.store_durable(&deeper, tmp.path(), &dirs).unwrap();
+        d.store_durable(&deeper, tmp.path(), &dirs).unwrap();
+        let synced: Vec<PathBuf> = locked(&trace).iter().map(|r| r.dir.clone()).collect();
+        let chain = [
+            deeper.clone(),
+            nested.clone(),
+            tmp.path().join("a"),
+            tmp.path().to_path_buf(),
+        ];
+        assert_eq!(synced, [chain.clone(), chain].concat());
         // Absent journal: no-op, never creates one.
         let empty = tempfile::tempdir().unwrap();
         VolData::add_consumers(empty.path(), &["a".into()]).unwrap();

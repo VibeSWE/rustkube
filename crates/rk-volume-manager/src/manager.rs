@@ -117,8 +117,10 @@ enum HoldKind {
     /// attributed to a driver-confirmed (`Published`) publication is
     /// mounted beneath it.
     Mount,
-    /// A `pods/` directory that could not be enumerated: held until a
-    /// re-scan of it completes without an I/O error; that re-scan loads and
+    /// A `pods/` directory that could not be enumerated (or a pod CSI
+    /// volume directory whose `vol_data.json` could not be read): held
+    /// until a re-scan of it (by the hold re-scanner or before an unstage)
+    /// completes without an I/O error; that re-scan loads and
     /// adopts the journals it was hiding, and only then does the hold
     /// degrade to a [`HoldKind::Mount`] hold. An empty mount table alone
     /// never clears it.
@@ -134,6 +136,9 @@ struct State {
     /// reconstruction: `NodeUnstageVolume` is held while anything
     /// unattributed is mounted beneath one of them.
     holds: BTreeMap<PathBuf, HoldKind>,
+    /// The hold re-scanner task (see [`run_hold_rescanner`]), while any
+    /// [`HoldKind::Unreadable`] hold exists.
+    rescanner: Option<AbortHandle>,
     /// Teardown of reconstructed state is allowed.
     populated: bool,
     closed: bool,
@@ -145,7 +150,7 @@ struct Shared<B> {
     root: File,
     backend: B,
     mounts: Arc<dyn MountInfoSource>,
-    /// Directories whose `fsync` succeeded (journal ancestor chains).
+    /// Zero-cache journal directory-chain `fsync`er (+ test fault hooks).
     durable: DurableDirs,
     runtime: tokio::runtime::Handle,
     state: Mutex<State>,
@@ -747,6 +752,11 @@ fn adopt_rescanned(st: &mut State, found: &ActualStateOfWorld) -> Vec<UniqueVolu
 ///   [`HoldKind::Mount`] hold.
 ///
 /// Holds with nothing unattributed mounted beneath them are dropped.
+///
+/// Runs before every `NodeUnstageVolume` *and* on every tick of the hold
+/// re-scanner ([`run_hold_rescanner`]), so a publication hidden by an
+/// unreadable directory / journal is adopted (and a deleted pod's mount
+/// unpublished) even when no volume ever needs unstaging.
 async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Result<()> {
     let holds: Vec<(PathBuf, HoldKind)> = {
         let st = shared.lock();
@@ -774,6 +784,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     })
     .await?;
     let mut st = shared.lock();
+    let holds_before = st.holds.clone();
     let mut reason: Option<String> = None;
     let mut readable: BTreeSet<PathBuf> = BTreeSet::new();
     let mut touched: Vec<UniqueVolumeName> = Vec::new();
@@ -846,8 +857,9 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     for key in &touched {
         ensure_actor(shared, &mut st, key);
     }
+    let holds_changed = st.holds != holds_before;
     drop(st);
-    if !touched.is_empty() {
+    if !touched.is_empty() || holds_changed {
         shared.bump();
     }
     match reason {
@@ -856,6 +868,44 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
             format!("NodeUnstageVolume held: {reason} may still use a staged volume"),
         )),
         None => Ok(()),
+    }
+}
+
+/// Starts the hold re-scanner unless it runs already or no
+/// [`HoldKind::Unreadable`] hold exists.
+fn ensure_hold_rescanner<B: VolumeBackend>(shared: &Arc<Shared<B>>, st: &mut State) {
+    if st.closed || st.rescanner.is_some() || !has_unreadable_hold(st) {
+        return;
+    }
+    let task = shared.runtime.spawn(run_hold_rescanner(Arc::clone(shared)));
+    st.rescanner = Some(task.abort_handle());
+}
+
+fn has_unreadable_hold(st: &State) -> bool {
+    st.holds.values().any(|k| *k == HoldKind::Unreadable)
+}
+
+/// Reconciler-driven re-scan of [`HoldKind::Unreadable`] holds: on every
+/// tick (rate-limited by the operation backoff, capped at
+/// `max_backoff`) it runs [`check_unresolved_holds`], which re-reads the
+/// unreadable directories / journals and adopts the publications they were
+/// hiding, so their actors plan the `NodeUnpublishVolume` of a deleted pod
+/// as soon as access recovers, even when no volume ever reaches
+/// `NodeUnstageVolume` (a stage kept alive by a surviving pod, or a
+/// publish-only driver). Exits once no unreadable hold is left.
+async fn run_hold_rescanner<B: VolumeBackend>(shared: Arc<Shared<B>>) {
+    let mut tick: u32 = 0;
+    loop {
+        tick = tick.saturating_add(1);
+        tokio::time::sleep(shared.backoff(tick)).await;
+        // An error only reports a hold that is still pending: the next
+        // tick re-scans it again.
+        drop(check_unresolved_holds(&shared).await);
+        let mut st = shared.lock();
+        if st.closed || !has_unreadable_hold(&st) {
+            st.rescanner = None;
+            return;
+        }
     }
 }
 
@@ -1114,6 +1164,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         for key in &keys {
             ensure_actor(&self.shared, &mut st, key);
         }
+        ensure_hold_rescanner(&self.shared, &mut st);
         drop(st);
         self.shared.bump();
         Ok(report)
@@ -1129,8 +1180,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
         }
     }
 
-    /// Journal ancestor-directory durability tracker (fault injection in
-    /// tests: [`DurableDirs::inject_failure`]).
+    /// Journal directory-chain `fsync`er (fault injection / tracing in
+    /// tests: [`DurableDirs::inject_failure`], [`DurableDirs::trace_into`]).
     #[doc(hidden)]
     #[must_use]
     pub fn durable_dirs(&self) -> &DurableDirs {
@@ -1380,6 +1431,9 @@ impl<B: VolumeBackend> VolumeManager<B> {
         st.closed = true;
         for (_, a) in std::mem::take(&mut st.actors) {
             a.abort.abort();
+        }
+        if let Some(r) = st.rescanner.take() {
+            r.abort();
         }
     }
 }

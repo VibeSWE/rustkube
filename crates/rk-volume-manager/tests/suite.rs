@@ -40,8 +40,8 @@ use rk_projected::{EmptyDirMedium, FileProjection, HostPathType};
 use rk_volume_manager::{
     CsiRegistryBackend, CsiVolumeSpec, ErrorKind, GlobalMountState, JournalState, KubeletPaths,
     MemoryBacking, MountInfoSource, MountState, MountTable, PayloadSpec, PodMountState, PodUid,
-    PodVolumes, UniqueVolumeName, VolData, VolumeBackend, VolumeManager, VolumeManagerConfig,
-    VolumePlugin, VolumeSpec,
+    PodVolumes, SyncRecord, SyncTrace, UniqueVolumeName, VolData, VolumeBackend, VolumeManager,
+    VolumeManagerConfig, VolumePlugin, VolumeSpec,
 };
 
 const T: Duration = Duration::from_secs(15);
@@ -2354,4 +2354,366 @@ async fn failed_ancestor_fsync_is_retried_before_csi_publish_and_stage() {
         VolData::load(&pdir).unwrap().unwrap().state,
         JournalState::Complete
     );
+}
+
+// ------------------------------------------------------------------ Astra 6.2 R4 regressions
+
+/// [R4 P1 #1] A deleted pod's publication hidden by an unreadable
+/// `pods/<uid>/volumes` directory, on a volume whose stage a surviving pod
+/// keeps alive (so `NodeUnstageVolume` never runs): the hold re-scanner
+/// re-reads the directory once access recovers, adopts the publication and
+/// unpublishes it, without ever unstaging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconciler_rescans_unreadable_dir_and_unpublishes_deleted_pod_without_unstage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("rr.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let (o, s) = (uid("o"), uid("s"));
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        for p in ["o", "s"] {
+            mgr1.add_pod(&pod(p).with_volume("v", pv("rr.csi", "b")))
+                .unwrap();
+            mgr1.wait_for_pod_volumes_mounted(&uid(p), T).await.unwrap();
+        }
+    }
+    let paths = canonical_paths(&root);
+    let vols = paths.pod_volumes_dir(&o);
+    let hidden = vols.with_file_name("volumes.hidden");
+    let target_o = paths.csi_publish_target(&o, "pv-b");
+    let target_s = paths.csi_publish_target(&s, "pv-b");
+    // Transient I/O error (ENOTDIR, independent of privileges).
+    std::fs::rename(&vols, &hidden).unwrap();
+    std::fs::write(&vols, b"").unwrap();
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![vols.clone()], "{report:?}");
+    // `s` survives; `o` was deleted while the kubelet was down.
+    mgr2.add_pod(&pod("s").with_volume("v", pv("rr.csi", "b")))
+        .unwrap();
+    mgr2.mark_desired_state_populated();
+    mgr2.wait_for_pod_volumes_mounted(&s, T).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert!(!mgr2.is_pod_unmounted(&o));
+    assert!(mgr2.unresolved_mounts().contains(&vols));
+    // Access recovers: no unstage is ever planned (`s` keeps the stage), yet
+    // the re-scanner adopts and unpublishes `o`'s publication.
+    std::fs::remove_file(&vols).unwrap();
+    std::fs::rename(&hidden, &vols).unwrap();
+    assert!(
+        mgr2.wait_for_pod_volumes_torn_down(&o, T).await,
+        "hidden publication adopted and unpublished: {:?}",
+        mgr2.volume_status(&UniqueVolumeName::csi("rr.csi", "b"))
+    );
+    wait_until("holds cleared", || mgr2.unresolved_mounts().is_empty()).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "the stage is kept for s"
+    );
+    let live = mounts.0.mount_points();
+    assert!(
+        !live.contains(&target_o) && live.contains(&target_s),
+        "{live:?}"
+    );
+    assert!(!target_o.parent().unwrap().exists());
+}
+
+/// Replaces `<dir>/vol_data.json` by a directory, so reading it fails with
+/// an I/O error (`EISDIR`, independent of privileges) while the directory
+/// itself still enumerates; returns the stash of the real journal.
+fn make_journal_unreadable(dir: &Path, stash: &Path) {
+    std::fs::rename(dir.join("vol_data.json"), stash).unwrap();
+    std::fs::create_dir(dir.join("vol_data.json")).unwrap();
+}
+
+fn restore_journal(dir: &Path, stash: &Path) {
+    std::fs::remove_dir(dir.join("vol_data.json")).unwrap();
+    std::fs::rename(stash, dir.join("vol_data.json")).unwrap();
+}
+
+/// [R4 P1 #2] A transient read error on a pod `vol_data.json` (directory
+/// enumeration fine) keeps an unreadable-dir hold on its volume directory
+/// (never downgraded to a mount-only hold), so a re-scan re-reads the
+/// journal once the error clears, adopts and unpublishes the deleted pod's
+/// publication, and the stage is unstaged. Malformed JSON, in contrast, is
+/// never re-read forever: it stays an unattributed mount hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_journal_read_eio_retains_unreadable_hold_and_adopts_on_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("eio.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let o = uid("o");
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&pod("o").with_volume("v", pv("eio.csi", "b")))
+            .unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&o, T).await.unwrap();
+    }
+    let paths = canonical_paths(&root);
+    let pdir = paths.pod_volume_dir(&o, VolumePlugin::Csi, "pv-b");
+    let target = paths.csi_publish_target(&o, "pv-b");
+    let stash = tmp.path().join("vol_data.stash");
+    make_journal_unreadable(&pdir, &stash);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![pdir.clone()], "{report:?}");
+    assert_eq!(
+        report.unresolved_mounts,
+        vec![pdir.clone(), target.clone()],
+        "{report:?}"
+    );
+    mgr2.mark_desired_state_populated();
+    let key = UniqueVolumeName::csi("eio.csi", "b");
+    wait_until("unstage held by the unreadable journal", || {
+        last_error_contains(&mgr2, &key, "cannot be re-scanned")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert!(
+        mgr2.unresolved_mounts().contains(&pdir),
+        "hold kept while EIO persists"
+    );
+    assert!(!mgr2.is_pod_unmounted(&o));
+    // The read error clears: the journal is re-read and adopted.
+    restore_journal(&pdir, &stash);
+    assert!(
+        mgr2.wait_for_pod_volumes_torn_down(&o, T).await,
+        "adopted publication unpublished and stage released: {:?}",
+        mgr2.volume_status(&key)
+    );
+    wait_until("b unstaged", || mgr2.volume_status(&key).is_none()).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(mounts.0.mount_points().is_empty());
+    assert!(mgr2.unresolved_mounts().is_empty());
+
+    // Malformed JSON is not an I/O error: an unattributed mount hold only.
+    let c = uid("c");
+    mgr2.add_pod(&pod("c").with_volume("v", pv("eio.csi", "k")))
+        .unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&c, T).await.unwrap();
+    drop(mgr2);
+    let cdir = paths.pod_volume_dir(&c, VolumePlugin::Csi, "pv-k");
+    let ctarget = paths.csi_publish_target(&c, "pv-k");
+    std::fs::write(cdir.join("vol_data.json"), b"{not json").unwrap();
+    let mgr3 = manager(&root, backend.clone(), &mounts);
+    let report = mgr3.reconstruct().await.unwrap();
+    assert!(report.unreadable_dirs.is_empty(), "{report:?}");
+    assert_eq!(
+        report.unresolved_mounts,
+        vec![ctarget.clone()],
+        "{report:?}"
+    );
+    assert!(
+        report.errors.iter().any(|e| e.contains("corrupt")),
+        "{report:?}"
+    );
+    mgr3.mark_desired_state_populated();
+    let key_k = UniqueVolumeName::csi("eio.csi", "k");
+    wait_until("unstage held by the unattributed mount", || {
+        last_error_contains(&mgr3, &key_k, "unattributed live pod mount")
+    })
+    .await;
+    assert_eq!(mgr3.unresolved_mounts(), vec![ctarget]);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+}
+
+/// Records, at every mount the driver performs, how many directory
+/// `fsync`s had been traced so far.
+fn trace_mounts(
+    d: &MockCsiDriver,
+    mounts: &FakeMounts,
+    trace: &SyncTrace,
+) -> Arc<std::sync::Mutex<Vec<(PathBuf, usize)>>> {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mirror, trace, ev) = (mounts.0.clone(), Arc::clone(trace), Arc::clone(&events));
+    d.set_mount_hook(move |e| {
+        let path = match e {
+            MountEvent::Staged { path, .. } | MountEvent::Published { path, .. } => {
+                Some(PathBuf::from(path))
+            }
+            _ => None,
+        };
+        if let Some(path) = path {
+            let n = trace.lock().unwrap().len();
+            ev.lock().unwrap().push((path, n));
+        }
+        mirror.apply(e);
+    });
+    events
+}
+
+/// Asserts that before the mount of `mount_path` (traced in `events`) the
+/// journal dir `jdir` and every ancestor up to `root` were `fsync`ed, with
+/// the parent's `fsync` *after* `jdir` existed in it.
+fn assert_chain_synced_before_rpc(
+    trace: &[SyncRecord],
+    events: &[(PathBuf, usize)],
+    mount_path: &Path,
+    jdir: &Path,
+    root: &Path,
+) {
+    let n = events
+        .iter()
+        .find(|(p, _)| p == mount_path)
+        .unwrap_or_else(|| panic!("no mount of {}: {events:?}", mount_path.display()))
+        .1;
+    let before = &trace[..n];
+    for dir in jdir.ancestors().take_while(|a| a.starts_with(root)) {
+        assert!(
+            before.iter().any(|r| r.dir == dir),
+            "{} not synced before the CSI RPC for {}",
+            dir.display(),
+            mount_path.display()
+        );
+    }
+    let parent = jdir.parent().unwrap();
+    let name = jdir.file_name().unwrap();
+    assert!(
+        before
+            .iter()
+            .any(|r| r.dir == parent && r.entries.iter().any(|e| e == name)),
+        "{} never synced after {} was created (stale skip) before the CSI RPC",
+        parent.display(),
+        jdir.display()
+    );
+    assert!(
+        before
+            .iter()
+            .any(|r| r.dir == jdir && r.entries.iter().any(|e| e == "vol_data.json")),
+        "journal dir {} never synced after the rename",
+        jdir.display()
+    );
+}
+
+/// [R4 P1 #3] The `fsync` of the journal directory itself fails after the
+/// `rename(2)` (for both the stage and the publish journal). The retry sees
+/// the journal already in place and must still sync the journal dir and its
+/// whole ancestor chain (including a parent shared with an earlier,
+/// already-synced sibling volume) before `NodeStageVolume` /
+/// `NodePublishVolume`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_journal_dir_sync_after_rename_still_syncs_ancestors_on_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("jd.csi", true, &mounts);
+    let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+    let p = uid("p");
+    let paths = mgr.paths().clone();
+    // A first volume syncs the shared parents (driver dir, pod CSI dir).
+    mgr.add_pod(&pod("p").with_volume("v", pv("jd.csi", "a")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let trace = SyncTrace::default();
+    mgr.durable_dirs().trace_into(Arc::clone(&trace));
+    let events = trace_mounts(&d, &mounts, &trace);
+    let gdir = paths.csi_global_dir("jd.csi", "b");
+    let pdir = paths.pod_volume_dir(&p, VolumePlugin::Csi, "pv-b");
+    mgr.durable_dirs().inject_failure(&gdir, 1);
+    mgr.durable_dirs().inject_failure(&pdir, 1);
+    mgr.add_pod(
+        &pod("p")
+            .with_volume("v", pv("jd.csi", "a"))
+            .with_volume("w", pv("jd.csi", "b")),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(mgr.durable_dirs().pending_failures(), 0);
+    let key = UniqueVolumeName::csi("jd.csi", "b");
+    assert_eq!(mgr.volume_status(&key).unwrap().last_error, None);
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 2);
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 2);
+    let trace = trace.lock().unwrap().clone();
+    let events = events.lock().unwrap().clone();
+    let root = paths.root();
+    assert_chain_synced_before_rpc(
+        &trace,
+        &events,
+        &paths.csi_staging_path("jd.csi", "b"),
+        &gdir,
+        root,
+    );
+    assert_chain_synced_before_rpc(
+        &trace,
+        &events,
+        &paths.csi_publish_target(&p, "pv-b"),
+        &pdir,
+        root,
+    );
+}
+
+/// [R4 P1 #4] Many actors concurrently create sibling volume directories
+/// under shared parents (one driver dir for every stage, one pod CSI dir for
+/// every publication): each of them `fsync`s the shared parent *after* its
+/// own directory exists, before its CSI RPC — no actor ever skips a sync
+/// because another one synced (or marked) the parent earlier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_sibling_volume_sync_always_fsyncs_shared_parent_after_mkdir() {
+    const N: usize = 8;
+    for round in 0..4 {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("cc.csi", true, &mounts);
+        let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+        let trace = SyncTrace::default();
+        mgr.durable_dirs().trace_into(Arc::clone(&trace));
+        let events = trace_mounts(&d, &mounts, &trace);
+        let p = uid("p");
+        let paths = mgr.paths().clone();
+        let mut spec = pod("p");
+        for i in 0..N {
+            spec = spec.with_volume(&format!("v{i}"), pv("cc.csi", &format!("h{i}")));
+        }
+        mgr.add_pod(&spec).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), N, "round {round}");
+        assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), N, "round {round}");
+        let trace = trace.lock().unwrap().clone();
+        let events = events.lock().unwrap().clone();
+        let root = paths.root();
+        for i in 0..N {
+            let h = format!("h{i}");
+            let gdir = paths.csi_global_dir("cc.csi", &h);
+            let pdir = paths.pod_volume_dir(&p, VolumePlugin::Csi, &format!("pv-{h}"));
+            assert_chain_synced_before_rpc(
+                &trace,
+                &events,
+                &paths.csi_staging_path("cc.csi", &h),
+                &gdir,
+                root,
+            );
+            assert_chain_synced_before_rpc(
+                &trace,
+                &events,
+                &paths.csi_publish_target(&p, &format!("pv-{h}")),
+                &pdir,
+                root,
+            );
+        }
+        // Zero skipped syncs: every stage and every publish synced its
+        // shared parent itself.
+        let driver_dir = paths
+            .csi_global_dir("cc.csi", "h0")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let pod_csi_dir = paths
+            .pod_volume_dir(&p, VolumePlugin::Csi, "pv-h0")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert!(trace.iter().filter(|r| r.dir == driver_dir).count() >= N);
+        assert!(trace.iter().filter(|r| r.dir == pod_csi_dir).count() >= N);
+    }
 }

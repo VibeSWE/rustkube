@@ -77,8 +77,10 @@ pub(crate) fn cleanup_dir(
 /// Creates the global dir + staging path and records the stage intent and
 /// its consumers (merged with any already journaled) *before*
 /// `NodeStageVolume`. Every path (fresh journal *or* a retry reusing an
-/// existing one) makes the ancestor chain durable through `dirs` before
-/// returning, so a failed ancestor `fsync` is never bypassed by a retry.
+/// existing one, rewritten or not) `fsync`s the global dir and its whole
+/// ancestor chain through `dirs` before returning (zero cache, see
+/// [`DurableDirs`]), so neither a failed `fsync` of an earlier attempt nor
+/// a sibling created concurrently by another actor is ever skipped.
 pub(crate) fn prepare_stage(
     root: &File,
     paths: &KubeletPaths,
@@ -91,25 +93,21 @@ pub(crate) fn prepare_stage(
         &format!("{rel}/{}", crate::paths::CSI_GLOBAL_MOUNT_DIR),
     )?;
     let dir = paths.root().join(&rel);
-    let fresh = match VolData::load(&dir)? {
-        Some(mut existing) if existing.state == JournalState::Complete => {
-            if existing.merge_consumers(&journal.consumers) {
-                existing.store(&dir)?;
-            }
-            false
-        }
+    let update = match VolData::load(&dir)? {
+        Some(mut existing) if existing.state == JournalState::Complete => existing
+            .merge_consumers(&journal.consumers)
+            .then_some(existing),
         Some(existing) => {
             let mut j = journal.clone();
             j.merge_consumers(&existing.consumers);
-            j.store(&dir)?;
-            false
+            Some(j)
         }
-        None => {
-            journal.store(&dir)?;
-            true
-        }
+        None => Some(journal.clone()),
     };
-    dirs.sync_ancestors(&dir, paths.root(), fresh)
+    match update {
+        Some(j) => j.store_durable(&dir, paths.root(), dirs),
+        None => dirs.sync_chain(&dir, paths.root()),
+    }
 }
 
 /// Records `pod` as a consumer of the global stage in `global_dir` (before
