@@ -1,0 +1,180 @@
+//! Upstream TLS material: the kubelet client (`KubeletClientConfig`,
+//! verified serving certificate + mTLS client certificate) and the optional
+//! CA bundle for `https:` pod / service / node-port backends.
+//!
+//! There is deliberately **no** "skip verification" switch: an empty kubelet
+//! CA bundle is a configuration error, and an `https:` backend without a
+//! configured backend CA bundle is refused (`502`) instead of being dialed
+//! unverified.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+use crate::error::ApiError;
+
+/// Default kubelet port (`--kubelet-port`, `10250`).
+pub const DEFAULT_KUBELET_PORT: u16 = 10250;
+
+/// Upstream default `--kubelet-preferred-address-types`.
+pub const DEFAULT_PREFERRED_ADDRESS_TYPES: [&str; 5] = [
+    "Hostname",
+    "InternalDNS",
+    "InternalIP",
+    "ExternalDNS",
+    "ExternalIP",
+];
+
+/// How the API server reaches and authenticates to kubelets
+/// (upstream `KubeletClientConfig`).
+pub struct KubeletClientConfig {
+    /// CA bundle the kubelet serving certificates must chain to
+    /// (`--kubelet-certificate-authority`). Required (non-empty).
+    pub ca: Vec<CertificateDer<'static>>,
+    /// Client certificate chain presented to kubelets
+    /// (`--kubelet-client-certificate`, leaf first). Empty = no client
+    /// certificate (kubelets then reject the API server with `401`).
+    pub client_cert_chain: Vec<CertificateDer<'static>>,
+    /// Client key (`--kubelet-client-key`); required with a client chain.
+    pub client_key: Option<PrivateKeyDer<'static>>,
+    /// Port used when a Node reports no `daemonEndpoints.kubeletEndpoint`.
+    pub default_port: u16,
+    /// `status.addresses[].type` preference order.
+    pub preferred_address_types: Vec<String>,
+}
+
+impl Default for KubeletClientConfig {
+    fn default() -> Self {
+        Self {
+            ca: Vec::new(),
+            client_cert_chain: Vec::new(),
+            client_key: None,
+            default_port: DEFAULT_KUBELET_PORT,
+            preferred_address_types: DEFAULT_PREFERRED_ADDRESS_TYPES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+
+impl core::fmt::Debug for KubeletClientConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KubeletClientConfig")
+            .field("ca_certs", &self.ca.len())
+            .field("client_cert_chain", &self.client_cert_chain.len())
+            .field(
+                "client_key",
+                &self.client_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("default_port", &self.default_port)
+            .field("preferred_address_types", &self.preferred_address_types)
+            .finish()
+    }
+}
+
+/// Node-proxy configuration.
+#[derive(Debug)]
+pub struct NodeProxyConfig {
+    /// Kubelet client.
+    pub kubelet: KubeletClientConfig,
+    /// CA bundle for `https:` pod / service / non-kubelet node-port
+    /// backends. Empty = `https:` backends are refused.
+    pub backend_ca: Vec<CertificateDer<'static>>,
+    /// Bound on TCP connect + TLS handshake to any upstream.
+    pub dial_timeout: Duration,
+    /// Bound on waiting for the upstream response head.
+    pub response_header_timeout: Duration,
+    /// Most response header fields accepted from an upstream.
+    pub max_response_headers: usize,
+    /// Largest upstream response head (bytes).
+    pub max_response_head_bytes: usize,
+    /// Allow proxying (`pods|services|nodes/proxy`) to non-global-unicast
+    /// addresses (loopback, link-local, …). Upstream refuses them
+    /// (`address not allowed`); only single-host development and test
+    /// clusters should set this.
+    pub allow_non_global_unicast: bool,
+}
+
+impl Default for NodeProxyConfig {
+    fn default() -> Self {
+        Self {
+            kubelet: KubeletClientConfig::default(),
+            backend_ca: Vec::new(),
+            dial_timeout: Duration::from_secs(10),
+            response_header_timeout: Duration::from_secs(60),
+            max_response_headers: 100,
+            max_response_head_bytes: 64 * 1024,
+            allow_non_global_unicast: false,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn tls_err(what: &str, e: &dyn core::fmt::Display) -> ApiError {
+    ApiError::internal(format!("node proxy {what}: {e}"))
+}
+
+fn roots(
+    certs: Vec<CertificateDer<'static>>,
+    what: &str,
+) -> Result<rustls::RootCertStore, ApiError> {
+    let mut store = rustls::RootCertStore::empty();
+    for c in certs {
+        store.add(c).map_err(|e| tls_err(what, &e))?;
+    }
+    Ok(store)
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // The ring provider is the workspace TLS backend (no aws-lc / PQ KEMs).
+    #[allow(deprecated)]
+    let p = rustls::crypto::ring::default_provider();
+    Arc::new(p)
+}
+
+/// The verified-kubelet rustls client (`http/1.1` ALPN: upgrades).
+pub(crate) fn kubelet_client(
+    cfg: KubeletClientConfig,
+) -> Result<Arc<rustls::ClientConfig>, ApiError> {
+    if cfg.ca.is_empty() {
+        return Err(ApiError::internal(
+            "node proxy: a kubelet CA bundle is required (kubelet serving certificates are always verified)",
+        ));
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| tls_err("kubelet tls", &e))?
+        .with_root_certificates(roots(cfg.ca, "kubelet CA")?);
+    let mut c = match (cfg.client_cert_chain.is_empty(), cfg.client_key) {
+        (true, None) => builder.with_no_client_auth(),
+        (false, Some(key)) => builder
+            .with_client_auth_cert(cfg.client_cert_chain, key)
+            .map_err(|e| tls_err("kubelet client certificate", &e))?,
+        _ => {
+            return Err(ApiError::internal(
+                "node proxy: kubelet client certificate and key must be configured together",
+            ));
+        }
+    };
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(c))
+}
+
+/// The verified `https:` backend client, if a backend CA is configured.
+pub(crate) fn backend_client(
+    ca: Vec<CertificateDer<'static>>,
+) -> Result<Option<Arc<rustls::ClientConfig>>, ApiError> {
+    if ca.is_empty() {
+        return Ok(None);
+    }
+    let mut c = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| tls_err("backend tls", &e))?
+        .with_root_certificates(roots(ca, "backend CA")?)
+        .with_no_client_auth();
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Some(Arc::new(c)))
+}

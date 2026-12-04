@@ -32,6 +32,9 @@ rk-authn.workspace = true
 rk-authz.workspace = true
 rk-authz-eval.workspace = true
 rk-ssa.workspace = true
+# Upgrade-aware node proxy (`node_proxy`): WebSocket / SPDY protocol vocabulary and
+# the RFC 6455 accept-key check of the kubelet's `101 Switching Protocols`.
+rk-stream.workspace = true
 bytes.workspace = true
 base64 = "0.22"
 # `openapi.gz` bundles (bounded decompression) + gzip content-coding.
@@ -43,7 +46,8 @@ tokio = { workspace = true, features = ["rt", "net", "sync", "time", "io-util", 
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1", "http2"] }
+# `client` + `http1`: the node proxy's kubelet / pod / service upstream connections.
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
@@ -51,6 +55,11 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 
 [dev-dependencies]
 rk-dst.workspace = true
+# Real kubelet `:10250` mTLS server for the `node_proxy` end-to-end suite (Tier 2
+# dev-only edge; never linked into the shipped apiserver).
+rk-kubelet-streaming.workspace = true
+rustix = { workspace = true, features = ["fs", "pipe", "pty", "termios"] }
+tempfile = "3.27"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 
