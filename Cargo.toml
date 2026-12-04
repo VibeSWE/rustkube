@@ -39,6 +39,8 @@ members = [
     "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
     "crates/rk-runtime-spike",
+    "crates/rustkube-anchor",
+    "crates/rustkube-rt",
     "crates/rk-etcd-shim",
     "crates/rk-raft-spike",
     "crates/rk-wal-spike",
@@ -63,7 +65,9 @@ default-members = [
     "crates/rk-proxy-spike",
     "crates/rk-runtime-spike",
     "crates/rk-wal-spike",
+    "crates/rustkube-anchor",
     "crates/rustkube-oci",
+    "crates/rustkube-rt",
 ]
 
 [workspace.package]
@@ -85,6 +89,7 @@ rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }
 rk-projected = { path = "crates/rk-projected" }
 rk-stream = { path = "crates/rk-stream" }
+rustkube-anchor = { path = "crates/rustkube-anchor" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)

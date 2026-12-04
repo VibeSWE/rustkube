@@ -1,0 +1,837 @@
+//! Kubelet API request handlers (sandbox + container lifecycle, queries, streams).
+//!
+//! Every handler answers exactly once: immediately, or — for `StopContainer` /
+//! `StopSandbox` — deferred until the exit is journaled ([`crate::supervise::Waiter`]).
+//! Lists and snapshots are split into frames that each fit [`crate::api::MAX_FRAME`].
+
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::process::Stdio;
+
+use crate::api::{
+    self, ContainerSpec, ContainerState, ContainerStatus, ErrorCode, EventKind, Frame, Request,
+    Response, SandboxSpec, SandboxState, SandboxStatus,
+};
+use crate::emit;
+use crate::ids::{self, ContainerId, PodUid};
+use crate::journal::ContainerRec;
+use crate::launch::{self, Isolation, LaunchSpec};
+use crate::rt::Rt;
+use crate::supervise::{ApiErr, WaitFor, Waiter, api_err};
+
+/// Items per list frame before size-based splitting.
+const LIST_CHUNK: usize = 64;
+/// How long `RemoveContainer` drains a still-draining exited container in-line before
+/// refusing with a retryable `FailedPrecondition`.
+const REMOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Validates a container spec against the runtime's isolation mode, including that
+/// both its `ContainerCreated` event and its per-container compacted snapshot record
+/// fit [`crate::journal::MAX_RECORD`] ([`crate::journal::container_fits`]), so a
+/// container that was accepted can always be compacted.
+///
+/// # Errors
+/// `InvalidArgument` with the reason.
+pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), ApiErr> {
+    let bad = |m: &str| Err(api_err(ErrorCode::InvalidArgument, m));
+    if s.id.is_none() || s.pod_uid.is_none() {
+        return bad("id and pod_uid are required");
+    }
+    if s.argv.is_empty() || s.argv.iter().any(|a| a.contains('\0')) {
+        return bad("argv must be non-empty and NUL-free");
+    }
+    if s.env
+        .iter()
+        .any(|e| e.contains('\0') || e.split_once('=').is_none_or(|(k, _)| k.is_empty()))
+    {
+        return bad("env entries must be KEY=VALUE");
+    }
+    for (what, p) in [
+        ("rootfs", &s.rootfs),
+        ("working_dir", &s.working_dir),
+        ("log_path", &s.log_path),
+    ] {
+        if !p.is_empty() && !ids::is_normalized_absolute(Path::new(p)) {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                format!("{what} must be a normalized absolute path"),
+            ));
+        }
+    }
+    if iso == Isolation::None && (!s.rootfs.is_empty() || s.readonly_rootfs) {
+        return bad("rootfs requires --isolation full");
+    }
+    if s.readonly_rootfs && s.rootfs.is_empty() {
+        // Host-binary mode has no root of its own to make read-only: refuse instead of
+        // reporting a read-only root that is not.
+        return bad("readonly_rootfs requires a rootfs");
+    }
+    if s.cpu_quota_us > 0 && s.cpu_period_us > 0 && s.cpu_period_us < 1000 {
+        return bad("cpu_period_us must be >= 1000");
+    }
+    if !crate::journal::container_fits(s) {
+        return bad(
+            "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
+        );
+    }
+    Ok(())
+}
+
+/// Validates a sandbox spec (hostname: `[A-Za-z0-9.-]{1,64}`).
+///
+/// # Errors
+/// `InvalidArgument` / `Unsupported`.
+pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
+    if s.share_pid {
+        return Err(api_err(
+            ErrorCode::Unsupported,
+            "shared pid namespace is not supported",
+        ));
+    }
+    let h = s.hostname.as_bytes();
+    if h.is_empty()
+        || h.len() > 64
+        || !h
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-')
+    {
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            "hostname must match [A-Za-z0-9.-]{1,64}",
+        ));
+    }
+    Ok(())
+}
+
+/// Splits `items` into frames that each encode within `MAX_FRAME`; `mk(chunk, last)`.
+pub fn chunk_frames<T: Clone>(
+    req_id: u32,
+    items: &[T],
+    mk: &dyn Fn(Vec<T>, bool) -> Response,
+    out: &mut Vec<Vec<u8>>,
+) {
+    let mut scratch = Vec::new();
+    let mut rest = items;
+    if rest.is_empty() {
+        api::encode_frame(
+            &mut scratch,
+            &Frame::Response {
+                req_id,
+                resp: mk(Vec::new(), true),
+            },
+        );
+        out.push(scratch);
+        return;
+    }
+    while !rest.is_empty() {
+        let mut n = rest.len().min(LIST_CHUNK);
+        loop {
+            let (head, tail) = rest.split_at(n);
+            let resp = mk(head.to_vec(), tail.is_empty());
+            api::encode_frame(&mut scratch, &Frame::Response { req_id, resp });
+            if scratch.len() <= api::MAX_FRAME || n == 1 {
+                out.push(std::mem::take(&mut scratch));
+                rest = tail;
+                break;
+            }
+            n /= 2;
+        }
+    }
+}
+
+/// Maps a refused journal append to the API error (`InvalidInput` = does not fit).
+#[cold]
+#[inline(never)]
+fn journal_err(e: &std::io::Error) -> ApiErr {
+    if e.kind() == std::io::ErrorKind::InvalidInput {
+        api_err(
+            ErrorCode::InvalidArgument,
+            format!("request too large to journal: {e}"),
+        )
+    } else {
+        api_err(ErrorCode::Internal, format!("journal: {e}"))
+    }
+}
+
+fn container_status(
+    rec: &ContainerRec,
+    id: ContainerId,
+    incomplete: bool,
+) -> Option<ContainerStatus> {
+    Some(ContainerStatus {
+        id,
+        pod_uid: rec.spec.pod_uid.clone()?,
+        name: rec.spec.name.clone(),
+        state: rec.state,
+        pid: rec.pid,
+        created_ns: rec.created_ns,
+        started_ns: rec.started_ns,
+        exit: rec.exit,
+        log_path: rec.spec.log_path.clone(),
+        log_incomplete: incomplete,
+    })
+}
+
+impl Rt {
+    /// Queues one response (+ fds) on connection `i`.
+    pub(crate) fn reply(&mut self, i: usize, req_id: u32, resp: Response, fds: Vec<OwnedFd>) {
+        let flow = match self.conns.get_mut(i) {
+            Some(c) => c.send(&Frame::Response { req_id, resp }, fds, &mut self.scratch),
+            None => return,
+        };
+        self.after_flow(i, flow);
+    }
+
+    fn reply_raw(&mut self, i: usize, frames: Vec<Vec<u8>>) {
+        for f in frames {
+            let flow = match self.conns.get_mut(i) {
+                Some(c) => c.push_raw(f.into_boxed_slice(), Vec::new()),
+                None => return,
+            };
+            self.after_flow(i, flow);
+        }
+    }
+
+    fn reply_result(&mut self, i: usize, req_id: u32, r: Result<Response, ApiErr>) {
+        let resp = r.unwrap_or_else(|(code, message)| Response::Error { code, message });
+        self.reply(i, req_id, resp, Vec::new());
+    }
+
+    /// Dispatches one request.
+    pub(crate) fn handle(&mut self, i: usize, req_id: u32, req: Request) {
+        match req {
+            Request::Version => {
+                let resp = Response::Version {
+                    api: api::API_VERSION,
+                    anchor_proto: crate::wire::VERSION,
+                    generation: self.cfg.generation,
+                    pid: rustix::process::getpid().as_raw_nonzero().get(),
+                    exit_info: self.support.as_str().to_owned(),
+                };
+                self.reply(i, req_id, resp, Vec::new());
+            }
+            Request::CreateSandbox(spec) => {
+                let r = self.create_sandbox(&spec).map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            Request::StopSandbox { pod_uid, grace_ms } => {
+                self.stop_sandbox(i, req_id, &pod_uid, grace_ms);
+            }
+            Request::RemoveSandbox(pod) => {
+                let r = self.remove_sandbox(&pod).map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            Request::ListSandboxes => {
+                let list = self.sandbox_statuses();
+                let mut frames = Vec::new();
+                chunk_frames(
+                    req_id,
+                    &list,
+                    &|list, last| Response::Sandboxes { list, more: !last },
+                    &mut frames,
+                );
+                self.reply_raw(i, frames);
+            }
+            Request::CreateContainer(spec) => {
+                let r = self.create_container(*spec).map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            Request::StartContainer(id) => {
+                let r = self.start_container(id).map(|_| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            Request::StopContainer { id, grace_ms } => self.stop_container(i, req_id, id, grace_ms),
+            Request::RemoveContainer(id) => {
+                let r = self.remove_container(&id).map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            other => self.handle_query(i, req_id, other),
+        }
+    }
+
+    fn handle_query(&mut self, i: usize, req_id: u32, req: Request) {
+        match req {
+            Request::ListContainers(pod) => {
+                let list = self.container_statuses(pod.as_ref());
+                let mut frames = Vec::new();
+                chunk_frames(
+                    req_id,
+                    &list,
+                    &|list, last| Response::Containers { list, more: !last },
+                    &mut frames,
+                );
+                self.reply_raw(i, frames);
+            }
+            Request::ContainerStatus(id) => {
+                let r = self
+                    .container_statuses(None)
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .map(|s| Response::Status(Box::new(s)))
+                    .ok_or_else(|| api_err(ErrorCode::NotFound, "no such container"));
+                self.reply_result(i, req_id, r);
+            }
+            Request::Exec { id, argv, tty } => match self.exec(id, argv, tty) {
+                Ok((pid, fds)) => self.reply(i, req_id, Response::Exec { pid, tty }, fds),
+                Err(e) => self.reply_result(i, req_id, Err(e)),
+            },
+            Request::Attach(id) => match self.attach(&id) {
+                Ok(fd) => self.reply(i, req_id, Response::Ok, vec![fd]),
+                Err(e) => self.reply_result(i, req_id, Err(e)),
+            },
+            Request::SubscribeEvents { from_seq } => self.subscribe(i, req_id, from_seq),
+            Request::Snapshot => self.snapshot(i, req_id),
+            Request::Reexec => {
+                self.reply(i, req_id, Response::Ok, Vec::new());
+                if let Some(c) = self.conns.get_mut(i) {
+                    let _ = c.flush();
+                }
+                self.reexec = true;
+            }
+            _ => self.reply_result(
+                i,
+                req_id,
+                Err(api_err(ErrorCode::Unsupported, "unexpected request")),
+            ),
+        }
+    }
+
+    fn subscribe(&mut self, i: usize, req_id: u32, from_seq: u64) {
+        let (head, oldest) = (self.journal.head_seq(), self.journal.oldest_seq());
+        if !self.journal.can_replay_from(from_seq) || from_seq > head {
+            let resp = Response::ResyncRequired {
+                oldest_seq: oldest,
+                head_seq: head,
+            };
+            return self.reply(i, req_id, resp, Vec::new());
+        }
+        self.reply(
+            i,
+            req_id,
+            Response::Subscribed {
+                from_seq,
+                head_seq: head,
+            },
+            Vec::new(),
+        );
+        let flow = match self.conns.get_mut(i) {
+            Some(c) => {
+                c.next_seq = Some(from_seq + 1);
+                c.pump_events(&self.journal, &mut self.scratch)
+            }
+            None => return,
+        };
+        self.after_flow(i, flow);
+    }
+
+    fn snapshot(&mut self, i: usize, req_id: u32) {
+        let sb = self.sandbox_statuses();
+        let cs = self.container_statuses(None);
+        let mut frames = Vec::new();
+        chunk_frames(
+            req_id,
+            &sb,
+            &|sandboxes, _| Response::SnapshotChunk {
+                sandboxes,
+                containers: Vec::new(),
+            },
+            &mut frames,
+        );
+        if !cs.is_empty() {
+            chunk_frames(
+                req_id,
+                &cs,
+                &|containers, _| Response::SnapshotChunk {
+                    sandboxes: Vec::new(),
+                    containers,
+                },
+                &mut frames,
+            );
+        }
+        let mut end = Vec::new();
+        api::encode_frame(
+            &mut end,
+            &Frame::Response {
+                req_id,
+                resp: Response::SnapshotEnd {
+                    head_seq: self.journal.head_seq(),
+                },
+            },
+        );
+        frames.push(end);
+        self.reply_raw(i, frames);
+    }
+
+    fn sandbox_statuses(&self) -> Vec<SandboxStatus> {
+        self.journal
+            .state()
+            .sandboxes
+            .values()
+            .map(|s| SandboxStatus {
+                spec: s.spec.clone(),
+                state: if s.stopped {
+                    SandboxState::NotReady
+                } else {
+                    SandboxState::Ready
+                },
+                created_ns: s.created_ns,
+            })
+            .collect()
+    }
+
+    fn container_statuses(&self, pod: Option<&PodUid>) -> Vec<ContainerStatus> {
+        self.journal
+            .state()
+            .containers
+            .iter()
+            .filter(|(_, c)| pod.is_none() || c.spec.pod_uid.as_ref() == pod)
+            .filter_map(|(id, c)| {
+                let incomplete = c.log_incomplete
+                    || self.log_incomplete.contains(id)
+                    || self
+                        .live(id)
+                        .is_some_and(crate::supervise::Live::log_incomplete);
+                container_status(c, *id, incomplete)
+            })
+            .collect()
+    }
+
+    fn create_container(&mut self, spec: ContainerSpec) -> Result<(), ApiErr> {
+        validate_container_spec(&spec, self.cfg.isolation)?;
+        let (Some(id), Some(pod)) = (spec.id, spec.pod_uid.clone()) else {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "id and pod_uid are required",
+            ));
+        };
+        if self.journal.state().containers.contains_key(&id) || self.live(&id).is_some() {
+            return Err(api_err(ErrorCode::AlreadyExists, "container exists"));
+        }
+        if self
+            .journal
+            .state()
+            .sandboxes
+            .get(&pod)
+            .is_none_or(|s| s.stopped)
+        {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "sandbox missing or stopped",
+            ));
+        }
+        let mut spec = spec;
+        if spec.log_path.is_empty() {
+            spec.log_path = self
+                .default_log_path(&pod, &id)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        if !ids::is_strictly_below(Path::new(&spec.log_path), &self.cfg.log_root) {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "log_path must be strictly below the runtime's --log-root",
+            ));
+        }
+        // The defaulted `log_path` adds bytes: re-check that the event *and* the
+        // container's compacted snapshot record still fit (never truncated, and never
+        // a container that a later compaction could not snapshot).
+        if !crate::journal::container_fits(&spec) {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
+            ));
+        }
+        self.append(EventKind::ContainerCreated(Box::new(spec)))
+            .map_err(|e| journal_err(&e))?;
+        Ok(())
+    }
+
+    fn stop_container(&mut self, i: usize, req_id: u32, id: ContainerId, grace_ms: u32) {
+        if !self.journal.state().containers.contains_key(&id) {
+            return self.reply_result(
+                i,
+                req_id,
+                Err(api_err(ErrorCode::NotFound, "no such container")),
+            );
+        }
+        if !self.begin_stop(&id, grace_ms) {
+            return self.reply(i, req_id, Response::Ok, Vec::new());
+        }
+        self.waiters.push(Waiter {
+            conn: i,
+            serial: self.serial(i),
+            req_id,
+            what: WaitFor::Exit(id),
+        });
+    }
+
+    /// Removes an exited (or never-started) container's record and leaf.
+    ///
+    /// Refused while the container's slot still drains its pipes: the id stays taken
+    /// until the old incarnation released its anchor slot, so a new container reusing
+    /// the id can never be torn down by the old one's finalization.
+    fn remove_container(&mut self, id: &ContainerId) -> Result<(), ApiErr> {
+        let Some(rec) = self.journal.state().containers.get(id) else {
+            return Ok(()); // idempotent, like CRI
+        };
+        let pod = rec.spec.pod_uid.clone();
+        if rec.state == ContainerState::Running
+            || self
+                .live(id)
+                .is_some_and(|l| l.phase != crate::supervise::Phase::Done)
+        {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "container is running",
+            ));
+        }
+        if let Some(i) = self.live_index(id) {
+            // Exited, but a leftover process still holds stdout/stderr: kill what is
+            // left in its leaf and drain in-line (bounded). Removing the record while
+            // the slot drains would let a re-created id race the old incarnation.
+            if let Some(leaf) = self.live(id).and_then(|l| l.leaf.clone()) {
+                let _ = crate::cgroup::kill_all(&leaf);
+            }
+            if !self.drain_blocking(i, REMOVE_DRAIN_BUDGET) {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "container output is still draining; retry",
+                ));
+            }
+        }
+        let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, id));
+        self.append(EventKind::ContainerRemoved(*id))
+            .map_err(|e| journal_err(&e))?;
+        if let Some(leaf) = leaf {
+            let _ = self.remove_leaf(*id, leaf);
+        }
+        self.log_incomplete.remove(id);
+        Ok(())
+    }
+
+    fn create_sandbox(&mut self, spec: &SandboxSpec) -> Result<(), ApiErr> {
+        validate_sandbox_spec(spec)?;
+        let pod = &spec.pod_uid;
+        if self.journal.state().sandboxes.contains_key(pod) {
+            return Err(api_err(ErrorCode::AlreadyExists, "sandbox exists"));
+        }
+        // A removed incarnation's pod cgroup still parked in `busy_pods` must never be
+        // reused: its queued retry would later clean up (`rmdir` children, or the
+        // orphan sweep's `cgroup.kill`) the *new* sandbox's directory. One synchronous
+        // cleanup pass; still busy ⇒ a retryable refusal.
+        if let Some(path) = self.busy_pods.get(pod).cloned() {
+            let r = self.remove_pod_cgroup(pod.clone(), path);
+            emit!("RK rt sandbox_create_busy_pod_cleanup pod={pod} result={r}");
+            if self.busy_pods.contains_key(pod) {
+                return Err(api_err(
+                    ErrorCode::Unavailable,
+                    "sandbox cgroup cleanup still in progress",
+                ));
+            }
+        }
+        let dir = self
+            .sandbox_path(pod)
+            .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "bad pod uid"))?;
+        let internal = |e: std::io::Error| api_err(ErrorCode::Internal, e.to_string());
+        let parent = self.run_dir().join("sandboxes");
+        crate::journal::prepare_private_dir(&parent).map_err(internal)?;
+        crate::journal::prepare_private_dir(&dir).map_err(internal)?;
+        let pod_cg = if self.cfg.isolation == Isolation::Full {
+            Some(
+                ids::pod_cgroup(&self.cfg.cgroup_parent, pod)
+                    .map_err(|e| api_err(ErrorCode::InvalidArgument, e))?,
+            )
+        } else {
+            None
+        };
+        // Every failure below undoes what was set up: pins, sandbox dir, pod cgroup.
+        let res = (|| -> Result<(), ApiErr> {
+            if let Some(cg) = &pod_cg {
+                crate::cgroup::prepare_delegating(cg).map_err(internal)?;
+                self.pin_namespaces(&dir, &spec.hostname).map_err(|e| {
+                    api_err(ErrorCode::Internal, format!("sandbox namespaces: {e}"))
+                })?;
+            }
+            self.append(EventKind::SandboxCreated(Box::new(spec.clone())))
+                .map_err(|e| journal_err(&e))?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            launch::unpin_sandbox(&dir);
+            let _ = std::fs::remove_dir(&dir);
+            if let Some(cg) = pod_cg {
+                let r = self.remove_pod_cgroup(pod.clone(), cg);
+                emit!("RK rt sandbox_create_rolled_back pod={pod} pod_cgroup={r}");
+            }
+            return Err(e);
+        }
+        emit!("RK rt sandbox_created pod={pod} dir={}", dir.display());
+        Ok(())
+    }
+
+    /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts pinned by nsfs bind mounts).
+    fn pin_namespaces(&self, dir: &Path, hostname: &str) -> std::io::Result<()> {
+        let spec = LaunchSpec {
+            isolation: Some(self.cfg.isolation),
+            sandbox: Some(dir.to_path_buf()),
+            hostname: Some(hostname.to_owned()),
+            ..LaunchSpec::default()
+        };
+        let out = std::process::Command::new(&self.cfg.launch_bin)
+            .arg("sandbox")
+            .args(spec.to_args())
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ))
+        }
+    }
+
+    fn stop_sandbox(&mut self, i: usize, req_id: u32, pod: &PodUid, grace_ms: u32) {
+        if !self.journal.state().sandboxes.contains_key(pod) {
+            return self.reply(i, req_id, Response::Ok, Vec::new()); // idempotent
+        }
+        let ids: Vec<ContainerId> = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|l| l.pod.as_ref() == Some(pod))
+            .map(|l| l.id)
+            .collect();
+        for id in &ids {
+            self.begin_stop(id, grace_ms);
+        }
+        self.waiters.push(Waiter {
+            conn: i,
+            serial: self.serial(i),
+            req_id,
+            what: WaitFor::PodStopped(pod.clone()),
+        });
+        self.wake_waiters();
+    }
+
+    /// All pod containers exited: journal `SandboxStopped`, then unpin the namespaces
+    /// (a failed append leaves the sandbox Ready *and* pinned: never half-stopped).
+    ///
+    /// # Errors
+    /// The journal append failed.
+    pub(crate) fn finish_stop_sandbox(&mut self, pod: &PodUid) -> Result<(), ApiErr> {
+        let stopped = self
+            .journal
+            .state()
+            .sandboxes
+            .get(pod)
+            .is_none_or(|s| s.stopped);
+        if stopped {
+            return Ok(());
+        }
+        self.append(EventKind::SandboxStopped(pod.clone()))
+            .map_err(|e| journal_err(&e))?;
+        let unpinned = self
+            .sandbox_path(pod)
+            .map_or(0, |d| launch::unpin_sandbox(&d));
+        emit!("RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned}");
+        Ok(())
+    }
+
+    fn remove_sandbox(&mut self, pod: &PodUid) -> Result<(), ApiErr> {
+        if !self.journal.state().sandboxes.contains_key(pod) {
+            return Ok(());
+        }
+        if self.pod_has_running(pod) {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "sandbox has running containers; stop it first",
+            ));
+        }
+        self.finish_stop_sandbox(pod)?;
+        let ids: Vec<ContainerId> = self
+            .journal
+            .state()
+            .containers
+            .iter()
+            .filter(|(_, c)| c.spec.pod_uid.as_ref() == Some(pod))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            self.remove_container(id)?;
+        }
+        self.append(EventKind::SandboxRemoved(pod.clone()))
+            .map_err(|e| journal_err(&e))?;
+        if let Some(d) = self.sandbox_path(pod) {
+            launch::unpin_sandbox(&d);
+            let _ = std::fs::remove_dir(&d);
+        }
+        let mut pod_cgroup = "none";
+        if self.cfg.isolation == Isolation::Full {
+            if let Ok(p) = ids::pod_cgroup(&self.cfg.cgroup_parent, pod) {
+                // `Busy` (a leaf still draining) is parked and retried by `tick`.
+                pod_cgroup = self.remove_pod_cgroup(pod.clone(), p);
+            }
+        }
+        emit!(
+            "RK rt sandbox_removed pod={pod} containers_removed={} pod_cgroup={pod_cgroup}",
+            ids.len()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R4: a pod UID whose previous incarnation's cgroup is still parked in
+    /// `busy_pods` cannot be recreated (one synchronous cleanup pass, then a retryable
+    /// `Unavailable`); and a stale `busy_pods` entry for a *live* sandbox is dropped by
+    /// the retry loop without touching its directory.
+    #[test]
+    fn create_sandbox_vs_busy_pod_cgroup() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("busypod");
+        let pod = PodUid::new("p1").unwrap();
+        let cg = dir.join("cg").join("pod-p1");
+        let leftover = cg.join("ctr-old");
+        std::fs::create_dir_all(&leftover).unwrap();
+        // Non-empty child ⇒ `rmdir` fails ⇒ the pod cgroup stays `Busy`.
+        std::fs::write(leftover.join("cgroup.procs"), "1").unwrap();
+        rt.busy_pods.insert(pod.clone(), cg.clone());
+        let spec = SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+        };
+        let (code, msg) = rt.create_sandbox(&spec).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable);
+        assert!(
+            msg.contains("sandbox cgroup cleanup still in progress"),
+            "{msg}"
+        );
+        assert!(!rt.journal.state().sandboxes.contains_key(&pod));
+        assert!(rt.busy_pods.contains_key(&pod) && leftover.exists());
+        // Cleanup can finish now: the synchronous pass removes it and the create works.
+        std::fs::remove_file(leftover.join("cgroup.procs")).unwrap();
+        rt.create_sandbox(&spec).unwrap();
+        assert!(!rt.busy_pods.contains_key(&pod) && !cg.exists());
+        assert!(rt.journal.state().sandboxes.contains_key(&pod));
+        // Suspenders: a stale entry for the recreated (live) sandbox is dropped by the
+        // retry loop; its (empty, hence removable) leaf is never touched.
+        let live_leaf = cg.join("ctr-new");
+        std::fs::create_dir_all(&live_leaf).unwrap();
+        rt.busy_pods.insert(pod.clone(), cg.clone());
+        rt.last_busy_retry = std::time::Instant::now()
+            .checked_sub(crate::rt::BUSY_RETRY)
+            .unwrap();
+        rt.tick();
+        assert!(!rt.busy_pods.contains_key(&pod));
+        assert!(
+            live_leaf.exists(),
+            "retry must never clean up a live sandbox's cgroup"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    fn spec() -> ContainerSpec {
+        ContainerSpec {
+            id: ContainerId::new("c1"),
+            pod_uid: PodUid::new("p1"),
+            argv: vec!["/bin/true".into()],
+            env: vec!["A=b".into()],
+            ..ContainerSpec::default()
+        }
+    }
+
+    #[test]
+    fn container_spec_validation() {
+        assert!(validate_container_spec(&spec(), Isolation::Full).is_ok());
+        let cases: [fn(&mut ContainerSpec); 8] = [
+            |s| s.readonly_rootfs = true,
+            |s| s.argv.clear(),
+            |s| s.env = vec!["=x".into()],
+            |s| s.env = vec!["NOEQ".into()],
+            |s| s.rootfs = "rel/path".into(),
+            |s| s.log_path = "/a/../b".into(),
+            |s| s.id = None,
+            |s| s.argv = vec!["a\0b".into()],
+        ];
+        for f in cases {
+            let mut s = spec();
+            f(&mut s);
+            assert_eq!(
+                validate_container_spec(&s, Isolation::Full).unwrap_err().0,
+                ErrorCode::InvalidArgument,
+                "{s:?}"
+            );
+        }
+        let mut s = spec();
+        s.rootfs = "/rootfs".into();
+        assert!(validate_container_spec(&s, Isolation::Full).is_ok());
+        assert!(validate_container_spec(&s, Isolation::None).is_err());
+    }
+
+    #[test]
+    fn sandbox_spec_validation() {
+        let mut s = SandboxSpec {
+            pod_uid: PodUid::new("p1").unwrap(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "web-0.example".into(),
+            share_pid: false,
+        };
+        assert!(validate_sandbox_spec(&s).is_ok());
+        s.hostname = "bad host".into();
+        assert!(validate_sandbox_spec(&s).is_err());
+        s.hostname = "h".into();
+        s.share_pid = true;
+        assert_eq!(
+            validate_sandbox_spec(&s).unwrap_err().0,
+            ErrorCode::Unsupported
+        );
+    }
+
+    #[test]
+    fn chunking_fits_frames_and_marks_last() {
+        let big: Vec<SandboxStatus> = (0..300)
+            .map(|i| SandboxStatus {
+                spec: SandboxSpec {
+                    pod_uid: PodUid::new(&format!("p{i}")).unwrap(),
+                    name: "x".repeat(1000),
+                    namespace: "ns".into(),
+                    hostname: "h".into(),
+                    share_pid: false,
+                },
+                state: SandboxState::Ready,
+                created_ns: i,
+            })
+            .collect();
+        let mut frames = Vec::new();
+        let mk = |list: Vec<SandboxStatus>, last: bool| Response::Sandboxes { list, more: !last };
+        chunk_frames(7, &big, &mk, &mut frames);
+        assert!(frames.len() >= 3);
+        assert!(frames.iter().all(|f| f.len() <= api::MAX_FRAME));
+        let mut rebuilt = Vec::new();
+        for (k, f) in frames.iter().enumerate() {
+            let Frame::Response {
+                req_id: 7,
+                resp: Response::Sandboxes { list, more },
+            } = api::decode_frame(f).unwrap()
+            else {
+                panic!("frame");
+            };
+            assert_eq!(!more, k + 1 == frames.len());
+            rebuilt.extend(list);
+        }
+        assert_eq!(rebuilt, big);
+        frames.clear();
+        chunk_frames::<SandboxStatus>(1, &[], &mk, &mut frames);
+        assert_eq!(frames.len(), 1);
+    }
+}

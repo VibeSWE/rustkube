@@ -1553,6 +1553,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustkube-anchor"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "rustkube-oci"
 version = "0.0.1"
 dependencies = [
@@ -1574,6 +1582,15 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "webpki-roots",
+]
+
+[[package]]
+name = "rustkube-rt"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rustix 1.1.6",
+ "rustkube-anchor",
 ]
 
 [[package]]

@@ -1,0 +1,890 @@
+//! CRI container logs: `<RFC3339Nano> <stdout|stderr> <F|P> <content>\n` records,
+//! bounded partial-line accumulation, and atomic in-loop size-based rotation.
+//!
+//! * **Format:** one record per line; `F` = full line, `P` = partial (a line longer
+//!   than [`MAX_PARTIAL`] is split into `P` records followed by its final `F`).
+//! * **Confinement:** a log path must be *strictly below* rt's `--log-root`
+//!   ([`crate::ids::is_strictly_below`]). Below the root every directory component is
+//!   created/opened with `mkdirat` + `openat(O_DIRECTORY|O_NOFOLLOW)` relative to its
+//!   parent's fd (a planted symlink fails with `ELOOP`/`ENOTDIR`; nothing is ever
+//!   resolved through a path that a container could redirect), and `fchmod` only ever
+//!   touches those fds. The file itself is opened `O_NOFOLLOW|O_NONBLOCK` and must
+//!   `fstat` as a regular file, so a pre-planted FIFO/device can never stall or
+//!   redirect the rt event loop. All later rotation I/O is relative to the same
+//!   directory fd.
+//! * **Permissions:** directory `0750`, files `0640`, tightened with `fchmod` on the fd
+//!   every (re)open (no path TOCTOU, umask cannot widen them).
+//! * **Rotation:** before appending a batch that would push the file over
+//!   `max_size`, rt `renameat2(RENAME_NOREPLACE)`s `<log>` →
+//!   `<log>.<YYYYMMDD-HHMMSS.nnnnnnnnn>` and opens a fresh `<log>`
+//!   (`O_CREAT|O_EXCL|O_NOFOLLOW`, `0640`) on the same loop turn. rt is the only
+//!   writer, so there is no reopen race; a reader following by name sees the rename.
+//!   Rotated files beyond `max_files - 1` are deleted oldest-first — **only** siblings
+//!   whose suffix is exactly the generated format ([`is_rotation_suffix`]); anything
+//!   else next to the log (`<log>.keep`, `<log>.1`, …) is never touched. A failed
+//!   `unlink` is counted in [`CriLog::prune_errors`]. Records are never split across
+//!   files. No compression happens in the event loop.
+//! * **Errors:** a failed append is counted (and persisted in the anchor via
+//!   `LogError`), so a container's log is never reported complete after a loss.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
+
+/// CRI log files: owner rw, group r.
+pub const LOG_FILE_MODE: u32 = 0o640;
+/// CRI log directories: owner rwx, group rx.
+pub const LOG_DIR_MODE: u32 = 0o750;
+/// Bytes after which an unterminated line is flushed as a `P` record.
+pub const MAX_PARTIAL: usize = 16 * 1024;
+
+/// Stream of a record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamKind {
+    /// stdout.
+    Stdout,
+    /// stderr.
+    Stderr,
+}
+
+impl StreamKind {
+    /// CRI token.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// Howard Hinnant's `civil_from_days` for non-negative day counts.
+#[must_use]
+pub fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    (y, m, d)
+}
+
+/// Appends an RFC 3339 UTC timestamp with 9 fractional digits.
+pub fn push_rfc3339_nanos(out: &mut Vec<u8>, t: SystemTime) {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let (y, m, day) = civil_from_days(secs / 86_400);
+    let sod = secs % 86_400;
+    let _ = write!(
+        out,
+        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
+        sod / 3600,
+        (sod / 60) % 60,
+        sod % 60,
+        d.subsec_nanos()
+    );
+}
+
+/// `true` iff `s` is exactly a [`rotation_suffix`]: `\d{8}-\d{6}\.\d{9}`.
+#[must_use]
+pub fn is_rotation_suffix(s: &[u8]) -> bool {
+    const SHAPE: &[u8; 25] = b"dddddddd-dddddd.ddddddddd";
+    s.len() == SHAPE.len()
+        && s.iter().zip(SHAPE.iter()).all(|(&c, &k)| match k {
+            b'd' => c.is_ascii_digit(),
+            _ => c == k,
+        })
+}
+
+/// `true` iff `candidate` is `<live>.<rotation suffix>`.
+#[must_use]
+pub fn is_rotation_of(live: &OsStr, candidate: &OsStr) -> bool {
+    let (l, c) = (live.as_bytes(), candidate.as_bytes());
+    c.strip_prefix(l)
+        .and_then(|rest| rest.strip_prefix(b"."))
+        .is_some_and(is_rotation_suffix)
+}
+
+/// Rotation suffix `YYYYMMDD-HHMMSS.nnnnnnnnn` (lexicographic = chronological).
+#[must_use]
+pub fn rotation_suffix(t: SystemTime) -> String {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let (y, m, day) = civil_from_days(secs / 86_400);
+    let sod = secs % 86_400;
+    format!(
+        "{y:04}{m:02}{day:02}-{:02}{:02}{:02}.{:09}",
+        sod / 3600,
+        (sod / 60) % 60,
+        sod % 60,
+        d.subsec_nanos()
+    )
+}
+
+/// Appends one CRI record.
+pub fn push_cri_line(
+    out: &mut Vec<u8>,
+    ts: SystemTime,
+    stream: StreamKind,
+    full: bool,
+    content: &[u8],
+) {
+    push_rfc3339_nanos(out, ts);
+    out.push(b' ');
+    out.extend_from_slice(stream.as_str().as_bytes());
+    out.extend_from_slice(if full { b" F " } else { b" P " });
+    out.extend_from_slice(content);
+    out.push(b'\n');
+}
+
+/// Per-stream line splitter with a bounded partial-line accumulator.
+#[derive(Debug, Default)]
+pub struct LineSplitter {
+    partial: Vec<u8>,
+    /// A `P` record was emitted and its terminating `F` record is still owed.
+    open_partial: bool,
+}
+
+impl LineSplitter {
+    /// Feeds `data` read from the pipe; appends complete records to `out`.
+    pub fn feed(&mut self, out: &mut Vec<u8>, ts: SystemTime, stream: StreamKind, data: &[u8]) {
+        let mut data = data;
+        while let Some(nl) = data.iter().position(|&b| b == b'\n') {
+            let (mut line, rest) = data.split_at(nl);
+            // A complete line longer than MAX_PARTIAL is emitted as P records + one F.
+            while self.partial.len() + line.len() > MAX_PARTIAL {
+                let (take, more) = line.split_at(MAX_PARTIAL - self.partial.len());
+                self.partial.extend_from_slice(take);
+                push_cri_line(out, ts, stream, false, &self.partial);
+                self.partial.clear();
+                line = more;
+            }
+            if self.partial.is_empty() {
+                push_cri_line(out, ts, stream, true, line);
+            } else {
+                self.partial.extend_from_slice(line);
+                push_cri_line(out, ts, stream, true, &self.partial);
+                self.partial.clear();
+            }
+            self.open_partial = false;
+            data = rest.get(1..).unwrap_or_default();
+        }
+        // Bounded: never hold more than MAX_PARTIAL bytes of an unterminated line.
+        while !data.is_empty() {
+            let room = MAX_PARTIAL - self.partial.len();
+            let (take, rest) = data.split_at(room.min(data.len()));
+            self.partial.extend_from_slice(take);
+            data = rest;
+            if self.partial.len() >= MAX_PARTIAL {
+                push_cri_line(out, ts, stream, false, &self.partial);
+                self.partial.clear();
+                self.open_partial = true;
+            }
+        }
+    }
+
+    /// EOF: flushes an unterminated tail as a full record (an empty `F` record closes
+    /// a line whose last bytes were already flushed as `P`).
+    pub fn finish(&mut self, out: &mut Vec<u8>, ts: SystemTime, stream: StreamKind) {
+        if !self.partial.is_empty() || self.open_partial {
+            push_cri_line(out, ts, stream, true, &self.partial);
+            self.partial.clear();
+            self.open_partial = false;
+        }
+        self.partial.shrink_to(0);
+    }
+
+    /// Hand-off (rt `Reexec`): flushes a buffered unterminated tail as a `P` record so
+    /// no byte is lost; the next generation's `F` record completes the line.
+    pub fn flush_partial(&mut self, out: &mut Vec<u8>, ts: SystemTime, stream: StreamKind) {
+        if !self.partial.is_empty() {
+            push_cri_line(out, ts, stream, false, &self.partial);
+            self.partial.clear();
+            self.open_partial = true;
+        }
+    }
+
+    /// Buffered bytes of the current unterminated line.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.partial.len()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn escape(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, what)
+}
+
+/// Opens (creating, `0750`) one directory component below `parent`, refusing symlinks,
+/// and tightens it via `fchmod` on the opened fd.
+fn open_subdir(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<OwnedFd> {
+    match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(LOG_DIR_MODE)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let fd = rustix::fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(LOG_DIR_MODE))?;
+    Ok(fd)
+}
+
+/// Opens the log file `name` in `dir`: `O_NOFOLLOW|O_NONBLOCK` (a FIFO without a reader
+/// fails with `ENXIO` instead of blocking), then it must be a regular file.
+fn open_log_at(dir: BorrowedFd<'_>, name: &OsStr, exclusive: bool) -> io::Result<File> {
+    let mut fl = OFlags::WRONLY
+        | OFlags::CREATE
+        | OFlags::APPEND
+        | OFlags::NOFOLLOW
+        | OFlags::NONBLOCK
+        | OFlags::CLOEXEC;
+    if exclusive {
+        fl |= OFlags::EXCL;
+    }
+    let fd = rustix::fs::openat(dir, name, fl, Mode::from_raw_mode(LOG_FILE_MODE))?;
+    let st = rustix::fs::fstat(&fd)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(escape("log path is not a regular file"));
+    }
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(LOG_FILE_MODE))?;
+    Ok(File::from(fd))
+}
+
+/// Rotation policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RotationPolicy {
+    /// Rotate before the file would exceed this many bytes (0 = never rotate).
+    pub max_size: u64,
+    /// Files kept including the live one (≥ 1).
+    pub max_files: u32,
+}
+
+/// An open CRI log with rotation (all I/O relative to its directory fd).
+#[derive(Debug)]
+pub struct CriLog {
+    file: File,
+    dir: OwnedFd,
+    name: OsString,
+    size: u64,
+    policy: RotationPolicy,
+    /// Failed appends.
+    pub write_errors: u32,
+    /// Completed rotations.
+    pub rotations: u32,
+    /// Rotated files that could not be deleted (`unlink` errors while pruning).
+    pub prune_errors: u32,
+}
+
+impl CriLog {
+    /// Opens (creating `0640`, directories below `root` `0750`) `path` for appending.
+    /// `path` must be strictly below `root` (rt's `--log-root`, operator-controlled and
+    /// created if missing); see the module docs for the symlink/FIFO guarantees.
+    ///
+    /// # Errors
+    /// `PermissionDenied` for a path outside `root` or a non-regular file, `ELOOP`/
+    /// `ENOTDIR` for a symlinked component, `ENXIO` for a reader-less FIFO, or any
+    /// `mkdirat`/`openat`/`fchmod`/`fstat` error.
+    pub fn open(root: &Path, path: &Path, policy: RotationPolicy) -> io::Result<Self> {
+        if !crate::ids::is_strictly_below(path, root) {
+            return Err(escape("log path must be strictly below --log-root"));
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| escape("log path must be strictly below --log-root"))?;
+        let mut comps: Vec<&OsStr> = Vec::new();
+        for c in rel.components() {
+            match c {
+                Component::Normal(n) => comps.push(n),
+                _ => return Err(escape("log path must be normalized")),
+            }
+        }
+        let (name, dirs) = comps
+            .split_last()
+            .ok_or_else(|| escape("log path must name a file"))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(LOG_DIR_MODE)
+            .create(root)?;
+        let mut dir = rustix::fs::open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        for d in dirs {
+            dir = open_subdir(dir.as_fd(), d)?;
+        }
+        let file = open_log_at(dir.as_fd(), name, false)?;
+        let size = rustix::fs::fstat(&file).map_or(0, |st| u64::try_from(st.st_size).unwrap_or(0));
+        Ok(Self {
+            file,
+            dir,
+            name: name.to_os_string(),
+            size,
+            policy: RotationPolicy {
+                max_size: policy.max_size,
+                max_files: policy.max_files.max(1),
+            },
+            write_errors: 0,
+            rotations: 0,
+            prune_errors: 0,
+        })
+    }
+
+    /// Current file size.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Appends a batch of complete records. Rotation happens **between** records,
+    /// in-loop, so no file exceeds `max_size` unless a single record does, and no
+    /// record is ever split across files.
+    ///
+    /// # Errors
+    /// The failed `write(2)`/rotation (also counted in `write_errors`).
+    pub fn append(&mut self, records: &[u8], now: SystemTime) -> io::Result<()> {
+        let mut rest = records;
+        while !rest.is_empty() {
+            let take = self.fit(rest);
+            if take == 0 {
+                if let Err(e) = self.rotate(now) {
+                    self.write_errors = self.write_errors.saturating_add(1);
+                    return Err(e);
+                }
+                continue;
+            }
+            let (head, tail) = rest.split_at(take);
+            if let Err(e) = self.file.write_all(head) {
+                self.write_errors = self.write_errors.saturating_add(1);
+                return Err(e);
+            }
+            self.size += u64::try_from(head.len()).unwrap_or(u64::MAX);
+            rest = tail;
+        }
+        Ok(())
+    }
+
+    /// Bytes of whole records from the front of `recs` that fit the live file (0 ⇒
+    /// rotate first; an empty file always takes at least one record).
+    fn fit(&self, recs: &[u8]) -> usize {
+        let room = if self.policy.max_size == 0 {
+            u64::MAX
+        } else {
+            self.policy.max_size.saturating_sub(self.size)
+        };
+        if u64::try_from(recs.len()).unwrap_or(u64::MAX) <= room {
+            return recs.len();
+        }
+        let window = recs
+            .get(..usize::try_from(room).unwrap_or(usize::MAX))
+            .unwrap_or(recs);
+        match window.iter().rposition(|&b| b == b'\n') {
+            Some(p) => p + 1,
+            None if self.size == 0 => recs
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(recs.len(), |p| p + 1),
+            None => 0,
+        }
+    }
+
+    /// `renameat2(NOREPLACE)` live → timestamped (unique: the timestamp is bumped by
+    /// 1 ns while the name is taken), open a fresh live file (`O_EXCL`), prune old
+    /// rotations (unlink failures are counted in [`Self::prune_errors`]).
+    ///
+    /// # Errors
+    /// `rename`/`open` failure (the old file stays live on error).
+    pub fn rotate(&mut self, now: SystemTime) -> io::Result<()> {
+        let mut t = now;
+        let rotated = loop {
+            let mut r = self.name.clone();
+            r.push(".");
+            r.push(rotation_suffix(t));
+            match rename_noreplace(self.dir.as_fd(), &self.name, &r) {
+                Ok(()) => break r,
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if t > now + std::time::Duration::from_micros(100) {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            t += std::time::Duration::from_nanos(1);
+        };
+        match open_log_at(self.dir.as_fd(), &self.name, true) {
+            Ok(f) => {
+                self.file = f;
+                self.size = 0;
+                self.rotations += 1;
+            }
+            Err(e) => {
+                // Keep logging to the old one.
+                let _ = rustix::fs::renameat(&self.dir, &rotated, &self.dir, &self.name);
+                return Err(e);
+            }
+        }
+        let keep = self.policy.max_files.saturating_sub(1);
+        if prune_rotated_at(self.dir.as_fd(), &self.name, keep).is_err() {
+            self.prune_errors = self.prune_errors.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+/// `renameat2(RENAME_NOREPLACE)` within `dir`, falling back to `statat` + `renameat`
+/// on filesystems without `NOREPLACE` support (`EINVAL`).
+fn rename_noreplace(dir: BorrowedFd<'_>, from: &OsStr, to: &OsStr) -> rustix::io::Result<()> {
+    match rustix::fs::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
+        Err(rustix::io::Errno::INVAL) => {
+            match rustix::fs::statat(dir, to, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Err(rustix::io::Errno::EXIST),
+                Err(rustix::io::Errno::NOENT) => rustix::fs::renameat(dir, from, dir, to),
+                Err(e) => Err(e),
+            }
+        }
+        r => r,
+    }
+}
+
+/// Names in `dir` that are exactly `<live>.<rotation suffix>`, oldest first.
+fn rotated_names(dir: BorrowedFd<'_>, live: &OsStr) -> io::Result<Vec<OsString>> {
+    let mut v = Vec::new();
+    for e in rustix::fs::Dir::read_from(dir)? {
+        let e = e?;
+        let n = OsStr::from_bytes(e.file_name().to_bytes());
+        if is_rotation_of(live, n) {
+            v.push(n.to_os_string());
+        }
+    }
+    v.sort();
+    Ok(v)
+}
+
+/// Deletes the oldest exact-format rotations of `live` in `dir` so at most `keep`
+/// remain; every other sibling is left alone. Returns how many were removed.
+///
+/// # Errors
+/// `readdir` failure, or the first `unlinkat` failure (the remaining deletions are
+/// still attempted).
+pub fn prune_rotated_at(dir: BorrowedFd<'_>, live: &OsStr, keep: u32) -> io::Result<usize> {
+    let files = rotated_names(dir, live)?;
+    let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+    let excess = files.len().saturating_sub(keep);
+    let (mut removed, mut first_err) = (0, None);
+    for f in files.iter().take(excess) {
+        match rustix::fs::unlinkat(dir, f, AtFlags::empty()) {
+            Ok(()) => removed += 1,
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e.into()),
+        None => Ok(removed),
+    }
+}
+
+/// Rotated siblings of `live` (exactly `<name>.<rotation suffix>`), oldest first.
+///
+/// # Errors
+/// `open`/`readdir` failure.
+pub fn rotated_files(live: &Path) -> io::Result<Vec<PathBuf>> {
+    let (Some(dir), Some(name)) = (live.parent(), live.file_name()) else {
+        return Ok(Vec::new());
+    };
+    let fd = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(rotated_names(fd.as_fd(), name)?
+        .into_iter()
+        .map(|n| dir.join(n))
+        .collect())
+}
+
+/// Parses one CRI record line (without `\n`) into `(stream, full, content)`.
+#[must_use]
+pub fn parse_cri_line(line: &[u8]) -> Option<(StreamKind, bool, &[u8])> {
+    let mut parts = line.splitn(4, |&b| b == b' ');
+    let ts = parts.next()?;
+    let stream = parts.next()?;
+    let tag = parts.next()?;
+    let content = parts.next().unwrap_or_default();
+    if ts.len() != 30 || ts.last() != Some(&b'Z') {
+        return None;
+    }
+    let stream = match stream {
+        b"stdout" => StreamKind::Stdout,
+        b"stderr" => StreamKind::Stderr,
+        _ => return None,
+    };
+    let full = match tag {
+        b"F" => true,
+        b"P" => false,
+        _ => return None,
+    };
+    Some((stream, full, content))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::time::Duration;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rk-crilog-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn rfc3339_and_suffix() {
+        let mut v = Vec::new();
+        push_rfc3339_nanos(&mut v, UNIX_EPOCH + Duration::new(1_796_299_200, 5));
+        assert_eq!(v, b"2026-12-03T12:00:00.000000005Z");
+        v.clear();
+        push_rfc3339_nanos(&mut v, UNIX_EPOCH + Duration::new(951_782_400, 0)); // leap day
+        assert_eq!(v, b"2000-02-29T00:00:00.000000000Z");
+        assert_eq!(
+            rotation_suffix(UNIX_EPOCH + Duration::new(1_796_299_200, 5)),
+            "20261203-120000.000000005"
+        );
+    }
+
+    #[test]
+    fn cri_line_and_parse() {
+        let mut v = Vec::new();
+        push_cri_line(&mut v, UNIX_EPOCH, StreamKind::Stdout, true, b"c13 tick 7");
+        assert_eq!(v, b"1970-01-01T00:00:00.000000000Z stdout F c13 tick 7\n");
+        let line = &v[..v.len() - 1];
+        assert_eq!(
+            parse_cri_line(line),
+            Some((StreamKind::Stdout, true, &b"c13 tick 7"[..]))
+        );
+        assert_eq!(parse_cri_line(b"x stdout F y"), None);
+    }
+
+    #[test]
+    fn partial_lines_are_bounded() {
+        let mut s = LineSplitter::default();
+        let mut out = Vec::new();
+        let big = vec![b'a'; MAX_PARTIAL * 2 + 10];
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stderr, &big);
+        assert_eq!(s.pending(), 10);
+        let lines: Vec<_> = out
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| {
+            parse_cri_line(l).is_some_and(|(_, full, c)| !full && c.len() == MAX_PARTIAL)
+        }));
+        out.clear();
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stderr, b"bb\ncc");
+        assert_eq!(
+            parse_cri_line(&out[..out.len() - 1]).unwrap().2,
+            b"aaaaaaaaaabb"
+        );
+        out.clear();
+        s.finish(&mut out, UNIX_EPOCH, StreamKind::Stderr);
+        assert_eq!(
+            parse_cri_line(&out[..out.len() - 1]).unwrap(),
+            (StreamKind::Stderr, true, &b"cc"[..])
+        );
+    }
+
+    /// Rotation keeps every record (none split, none lost), enforces `0640`, and prunes
+    /// to `max_files - 1` rotated files.
+    #[test]
+    fn rotation_preserves_lines_and_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("rot");
+        let live = dir.join("ctr").join("0.log");
+        let policy = RotationPolicy {
+            max_size: 1000,
+            max_files: 3,
+        };
+        let mut log = CriLog::open(&dir, &live, policy).unwrap();
+        let mut written = 0usize;
+        for k in 0..200u64 {
+            let mut rec = Vec::new();
+            push_cri_line(
+                &mut rec,
+                UNIX_EPOCH + Duration::from_nanos(k),
+                StreamKind::Stdout,
+                true,
+                format!("line {k}").as_bytes(),
+            );
+            log.append(&rec, UNIX_EPOCH + Duration::new(1_000_000 + k, 0))
+                .unwrap();
+            written += 1;
+            assert!(log.size() <= 1000);
+        }
+        assert!(log.rotations > 3);
+        let rotated = rotated_files(&live).unwrap();
+        assert_eq!(rotated.len(), 2, "{rotated:?}");
+        let mut seen = Vec::new();
+        for f in rotated.iter().chain(std::iter::once(&live)) {
+            let meta = std::fs::metadata(f).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, LOG_FILE_MODE, "{f:?}");
+            for l in std::fs::read(f)
+                .unwrap()
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+            {
+                let (_, full, c) = parse_cri_line(l).unwrap();
+                assert!(full);
+                seen.push(String::from_utf8(c.to_vec()).unwrap());
+            }
+        }
+        // The retained window is a gap-free suffix of what was written.
+        let first: usize = seen[0].strip_prefix("line ").unwrap().parse().unwrap();
+        let expect: Vec<String> = (first..written).map(|k| format!("line {k}")).collect();
+        assert_eq!(seen, expect);
+        let dmeta = std::fs::metadata(live.parent().unwrap()).unwrap();
+        assert_eq!(dmeta.permissions().mode() & 0o777, LOG_DIR_MODE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One oversized batch is split between records across rotations (same `now`).
+    #[test]
+    fn big_batch_rotates_in_loop_without_splitting_records() {
+        let dir = tmpdir("batch");
+        let live = dir.join("1.log");
+        let mut log = CriLog::open(
+            &dir,
+            &live,
+            RotationPolicy {
+                max_size: 300,
+                max_files: 10,
+            },
+        )
+        .unwrap();
+        let mut batch = Vec::new();
+        for k in 0..40u64 {
+            push_cri_line(
+                &mut batch,
+                UNIX_EPOCH,
+                StreamKind::Stderr,
+                true,
+                format!("b{k}").as_bytes(),
+            );
+        }
+        let now = UNIX_EPOCH + Duration::new(1_000_000, 0);
+        log.append(&batch, now).unwrap();
+        assert!(log.rotations >= 4, "{}", log.rotations);
+        let mut all = Vec::new();
+        for f in rotated_files(&live)
+            .unwrap()
+            .iter()
+            .chain(std::iter::once(&live))
+        {
+            let data = std::fs::read(f).unwrap();
+            assert!(data.len() <= 300 && data.ends_with(b"\n"));
+            all.extend(data);
+        }
+        assert_eq!(all, batch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_refuses_symlink_and_tightens_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("sym");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("link.log")).unwrap();
+        let policy = RotationPolicy {
+            max_size: 0,
+            max_files: 1,
+        };
+        assert!(CriLog::open(&dir, &dir.join("link.log"), policy).is_err());
+        let wide = dir.join("wide.log");
+        std::fs::write(&wide, b"x").unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let log = CriLog::open(&dir, &wide, policy).unwrap();
+        assert_eq!(log.size(), 1);
+        assert_eq!(
+            std::fs::metadata(&wide).unwrap().permissions().mode() & 0o777,
+            LOG_FILE_MODE
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `log_path` must be strictly below `--log-root`; a symlinked directory component
+    /// is refused (and its target untouched); a planted FIFO never blocks rt.
+    #[test]
+    fn confinement_symlink_and_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmpdir("confine");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let policy = RotationPolicy {
+            max_size: 0,
+            max_files: 1,
+        };
+        for bad in [
+            root.clone(),
+            base.join("x.log"),
+            PathBuf::from("/etc/passwd"),
+            root.join("a/../../x.log"),
+        ] {
+            let e = CriLog::open(&root, &bad, policy).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{bad:?}");
+        }
+        // Symlinked intermediate directory: ELOOP/ENOTDIR, nothing created outside,
+        // and the target directory's mode is not "tightened" through the link.
+        std::os::unix::fs::symlink(&outside, root.join("pod")).unwrap();
+        assert!(CriLog::open(&root, &root.join("pod/c.log"), policy).is_err());
+        assert!(!outside.join("c.log").exists());
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        // FIFO without a reader: ENXIO immediately (O_NONBLOCK), never a hang.
+        let fifo = root.join("f.log");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(CriLog::open(&root, &fifo, policy).is_err());
+        // FIFO *with* a reader: the open succeeds, then `fstat` rejects it.
+        let _reader = rustix::fs::open(
+            &fifo,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let e = CriLog::open(&root, &fifo, policy).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Pruning removes only exact-format rotations; unrelated siblings survive.
+    #[test]
+    fn rotation_preserves_unrelated_siblings() {
+        let dir = tmpdir("siblings");
+        let live = dir.join("0.log");
+        let policy = RotationPolicy {
+            max_size: 200,
+            max_files: 2,
+        };
+        let mut log = CriLog::open(&dir, &live, policy).unwrap();
+        let keepers = [
+            "0.log.keep",
+            "0.log.1",
+            "0.log.20260101-000000.000000001x",
+            "0.log.2026010-000000.000000001",
+            "0.logX.20260101-000000.000000001",
+        ];
+        for k in keepers {
+            std::fs::write(dir.join(k), b"precious").unwrap();
+        }
+        for k in 0..60u64 {
+            let mut rec = Vec::new();
+            push_cri_line(
+                &mut rec,
+                UNIX_EPOCH,
+                StreamKind::Stdout,
+                true,
+                b"0123456789",
+            );
+            log.append(&rec, UNIX_EPOCH + Duration::new(1_000_000 + k, 0))
+                .unwrap();
+        }
+        assert!(log.rotations > 5);
+        assert_eq!(log.prune_errors, 0);
+        assert_eq!(rotated_files(&live).unwrap().len(), 1);
+        for k in keepers {
+            assert_eq!(std::fs::read(dir.join(k)).unwrap(), b"precious", "{k}");
+        }
+        assert!(is_rotation_suffix(b"20261203-120000.000000005"));
+        assert!(!is_rotation_suffix(b"20261203-120000.00000000"));
+        assert!(!is_rotation_suffix(b"2026120a-120000.000000005"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Any chunking of any byte stream round-trips: joining `P` records into their
+        /// following `F` record reproduces the input lines exactly.
+        #[test]
+        fn formatter_roundtrips_any_chunking(
+            lens in proptest::collection::vec(0usize..40_000, 0..4),
+            noise in proptest::collection::vec(any::<u8>(), 0..64),
+            trailing_newline in any::<bool>(),
+            cuts in proptest::collection::vec(any::<usize>(), 0..8),
+        ) {
+            // Long lines (> MAX_PARTIAL, forcing P records) + arbitrary bytes.
+            let mut data = Vec::new();
+            for (k, n) in lens.iter().enumerate() {
+                data.extend(std::iter::repeat_n(b'a' + u8::try_from(k).unwrap(), *n));
+                data.push(b'\n');
+            }
+            data.extend_from_slice(&noise);
+            if trailing_newline {
+                data.push(b'\n');
+            }
+            let mut s = LineSplitter::default();
+            let mut out = Vec::new();
+            let mut cuts: Vec<usize> = cuts.into_iter().map(|c| c % (data.len() + 1)).collect();
+            cuts.push(data.len());
+            cuts.sort_unstable();
+            let mut prev = 0;
+            for c in cuts {
+                s.feed(&mut out, UNIX_EPOCH, StreamKind::Stdout, &data[prev..c]);
+                prev = c;
+            }
+            s.finish(&mut out, UNIX_EPOCH, StreamKind::Stdout);
+            prop_assert_eq!(s.pending(), 0);
+            let mut rebuilt: Vec<u8> = Vec::new();
+            let mut cur: Vec<u8> = Vec::new();
+            for l in out.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let (st, full, c) = parse_cri_line(l).unwrap();
+                prop_assert_eq!(st, StreamKind::Stdout);
+                prop_assert!(c.len() <= MAX_PARTIAL);
+                cur.extend_from_slice(c);
+                if full {
+                    rebuilt.extend_from_slice(&cur);
+                    rebuilt.push(b'\n');
+                    cur.clear();
+                }
+            }
+            prop_assert!(cur.is_empty());
+            let mut expect = data.clone();
+            if !expect.is_empty() && expect.last() != Some(&b'\n') {
+                expect.push(b'\n');
+            }
+            prop_assert_eq!(rebuilt, expect);
+        }
+    }
+}

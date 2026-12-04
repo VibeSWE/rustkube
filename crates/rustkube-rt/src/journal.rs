@@ -1,0 +1,1461 @@
+//! Durable, sequence-numbered, event-sourced lifecycle journal (`EventPleg` backlog).
+//!
+//! Every lifecycle change is one [`Event`] with a gap-free `seq`. The journal is the
+//! **only** durable rt state: sandbox/container specs and states are rebuilt by
+//! replaying it ([`State::apply`]), so a respawned or `execve`-upgraded rt continues
+//! the exact same `seq` stream and a reconnecting kubelet's `from_seq` stays valid.
+//!
+//! ## On-disk format (`<state_dir>/events.journal`, `0600`, `O_APPEND`)
+//!
+//! Records: `[u32 len][u32 crc32(body)][body]`, `body = [u8 type][payload]`, every
+//! body `<= MAX_RECORD`:
+//! * type 1 — event (payload = [`crate::api::enc_event`] body),
+//! * type 2 — sandbox state snapshot (`as_of` seq + flags + spec),
+//! * type 3 — container state snapshot (`as_of` seq + times + state + pid + exit +
+//!   spec, then an **optional** trailing `log_incomplete` byte: R1 records end right
+//!   after the spec and decode as `false`; current records always carry it),
+//! * type 4 — snapshot header ([`SnapshotHeader`]: format version, `head_seq` at
+//!   compaction, and how many sandbox / container records follow).
+//!
+//! Load stops at the first truncated / CRC-mismatched record and truncates the file
+//! there (a torn tail from a crash mid-`write(2)`). Snapshot records carry `as_of`:
+//! events with `seq <= as_of` for that object are replay-only (not re-applied), so
+//! compaction can keep the replay window without double-applying state.
+//!
+//! ## Compaction (atomic)
+//!
+//! When the file exceeds `max_bytes`, rt writes `events.journal.tmp` = one
+//! [`SnapshotHeader`], then **one record per sandbox and one per container** (so the
+//! snapshot scales to any number of objects: only a single object must fit
+//! [`MAX_RECORD`], which [`container_fits`] guarantees at `CreateContainer`), then the
+//! in-memory replay ring; `fsync`s it, `rename`s it over the journal and `fsync`s the
+//! directory. Any record that does not encode exactly within [`MAX_RECORD`] aborts the
+//! compaction with an error and leaves the existing journal untouched (never a
+//! silently dropped or clamped object). On load, a header announcing more snapshot
+//! records than follow is refused as corruption. A crash at any point leaves either
+//! the old or the new complete journal. The tmp file is opened `O_APPEND` up front and
+//! that **same descriptor** becomes the live journal after the `rename`, so there is no
+//! post-rename reopen that could fail and leave appends going to an unlinked inode.
+//!
+//! ## Atomic appends (`ENOSPC`-safe)
+//!
+//! [`Journal::append`] is all-or-nothing: the record is validated (exact encoding, body
+//! `<= MAX_RECORD`, event frame `<= MAX_FRAME`) and written **before** anything else
+//! changes. On a failed `write(2)` the partial bytes are truncated away and `seq`,
+//! the rebuilt state and the replay ring are left untouched, so memory never runs
+//! ahead of disk and subscribers never see an event a restart would forget. If even
+//! the truncation fails, the journal is *poisoned*: every later append first rewrites
+//! the file from memory by compaction (or fails), never appending after a torn record.
+//!
+//! ## Durability scope
+//!
+//! Appends are plain `write(2)`s (no per-event `fsync`): they survive any rt or anchor
+//! crash (page cache), not a host crash — which also kills every container, so there
+//! is nothing left to reconcile.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::api::{
+    self, ContainerSpec, ContainerState, Event, EventKind, ExitInfo, Frame, SandboxSpec,
+};
+use crate::codec::{DecodeError, Reader, Writer, crc32};
+use crate::ids::{ContainerId, PodUid};
+
+/// Journal file name.
+pub const JOURNAL_FILE: &str = "events.journal";
+/// Default compaction threshold.
+pub const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Default replay-ring capacity (events).
+pub const DEFAULT_RING_EVENTS: usize = 4096;
+/// Default replay-ring byte budget (encoded frames).
+pub const DEFAULT_RING_BYTES: usize = 4 * 1024 * 1024;
+/// Max size of one record body.
+pub const MAX_RECORD: usize = api::MAX_FRAME;
+
+const REC_EVENT: u8 = 1;
+const REC_SANDBOX: u8 = 2;
+const REC_CONTAINER: u8 = 3;
+const REC_SNAPSHOT_HEADER: u8 = 4;
+/// Current [`SnapshotHeader::version`].
+pub const SNAPSHOT_VERSION: u8 = 1;
+
+/// First record of a compacted journal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SnapshotHeader {
+    /// Snapshot format version ([`SNAPSHOT_VERSION`]).
+    pub version: u8,
+    /// Last assigned seq when the snapshot was taken (the seq stream continues from
+    /// here even if no object or ring event carries it).
+    pub head_seq: u64,
+    /// Sandbox snapshot records that follow.
+    pub sandboxes: u32,
+    /// Container snapshot records that follow.
+    pub containers: u32,
+}
+
+/// Durable sandbox state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxRec {
+    /// Spec.
+    pub spec: SandboxSpec,
+    /// `SandboxStopped` seen.
+    pub stopped: bool,
+    /// Creation time.
+    pub created_ns: u64,
+    /// Seq of the last event applied to this object.
+    pub as_of: u64,
+}
+
+/// Durable container state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContainerRec {
+    /// Spec (id and pod always set).
+    pub spec: ContainerSpec,
+    /// State.
+    pub state: ContainerState,
+    /// pid once started.
+    pub pid: i32,
+    /// Creation time.
+    pub created_ns: u64,
+    /// Start time.
+    pub started_ns: u64,
+    /// Exit info once exited.
+    pub exit: Option<ExitInfo>,
+    /// CRI log lost data (`ContainerLogIncomplete` applied); sticky.
+    pub log_incomplete: bool,
+    /// Seq of the last event applied to this object.
+    pub as_of: u64,
+}
+
+/// Durable state rebuilt from the journal.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct State {
+    /// Sandboxes by pod UID.
+    pub sandboxes: BTreeMap<PodUid, SandboxRec>,
+    /// Containers by id.
+    pub containers: BTreeMap<ContainerId, ContainerRec>,
+}
+
+impl State {
+    /// Applies one event (idempotent: an event with `seq <= as_of` of its object is
+    /// ignored).
+    pub fn apply(&mut self, ev: &Event) {
+        match &ev.kind {
+            EventKind::SandboxCreated(spec) => {
+                let fresh = self
+                    .sandboxes
+                    .get(&spec.pod_uid)
+                    .is_none_or(|s| ev.seq > s.as_of);
+                if fresh {
+                    self.sandboxes.insert(
+                        spec.pod_uid.clone(),
+                        SandboxRec {
+                            spec: (**spec).clone(),
+                            stopped: false,
+                            created_ns: ev.ts_ns,
+                            as_of: ev.seq,
+                        },
+                    );
+                }
+            }
+            EventKind::SandboxStopped(p) => {
+                if let Some(s) = self.sandboxes.get_mut(p).filter(|s| ev.seq > s.as_of) {
+                    s.stopped = true;
+                    s.as_of = ev.seq;
+                }
+            }
+            EventKind::SandboxRemoved(p) => {
+                if self.sandboxes.get(p).is_some_and(|s| ev.seq > s.as_of) {
+                    self.sandboxes.remove(p);
+                }
+            }
+            EventKind::ContainerCreated(spec) => self.apply_created(ev, spec),
+            EventKind::ContainerStarted { id, pid } => {
+                if let Some(c) = self.live_container(id, ev.seq) {
+                    c.state = ContainerState::Running;
+                    c.pid = *pid;
+                    c.started_ns = ev.ts_ns;
+                    c.as_of = ev.seq;
+                }
+            }
+            EventKind::ContainerExited { id, exit } => {
+                if let Some(c) = self.live_container(id, ev.seq) {
+                    c.state = ContainerState::Exited;
+                    c.exit = Some(*exit);
+                    c.as_of = ev.seq;
+                }
+            }
+            EventKind::ContainerRemoved(id) => {
+                if self.containers.get(id).is_some_and(|c| ev.seq > c.as_of) {
+                    self.containers.remove(id);
+                }
+            }
+            EventKind::ContainerLogIncomplete(id) => {
+                if let Some(c) = self.live_container(id, ev.seq) {
+                    c.log_incomplete = true;
+                    c.as_of = ev.seq;
+                }
+            }
+        }
+    }
+
+    fn apply_created(&mut self, ev: &Event, spec: &ContainerSpec) {
+        let Some(id) = spec.id else {
+            return;
+        };
+        if self.containers.get(&id).is_some_and(|c| ev.seq <= c.as_of) {
+            return;
+        }
+        self.containers.insert(
+            id,
+            ContainerRec {
+                spec: spec.clone(),
+                state: ContainerState::Created,
+                pid: 0,
+                created_ns: ev.ts_ns,
+                started_ns: 0,
+                exit: None,
+                log_incomplete: false,
+                as_of: ev.seq,
+            },
+        );
+    }
+
+    fn live_container(&mut self, id: &ContainerId, seq: u64) -> Option<&mut ContainerRec> {
+        self.containers.get_mut(id).filter(|c| seq > c.as_of)
+    }
+}
+
+/// One replayable event, pre-encoded as an API event frame.
+#[derive(Debug)]
+pub struct RingEntry {
+    /// Event seq.
+    pub seq: u64,
+    /// Encoded [`Frame::Event`].
+    pub frame: Box<[u8]>,
+}
+
+/// Load summary.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LoadReport {
+    /// Records read.
+    pub records: u64,
+    /// Events read.
+    pub events: u64,
+    /// Bytes of torn/corrupt tail truncated away.
+    pub truncated_bytes: u64,
+}
+
+/// The journal (file + replay ring + rebuilt state).
+#[derive(Debug)]
+pub struct Journal {
+    dir: PathBuf,
+    file: File,
+    size: u64,
+    max_bytes: u64,
+    ring: VecDeque<RingEntry>,
+    ring_bytes: usize,
+    ring_events: usize,
+    ring_max_bytes: usize,
+    next_seq: u64,
+    state: State,
+    write_errors: u64,
+    compactions: u64,
+    /// A failed append could not be truncated away: rewrite before appending again.
+    poisoned: bool,
+    scratch: Vec<u8>,
+}
+
+/// Journal tuning.
+#[derive(Clone, Copy, Debug)]
+pub struct JournalLimits {
+    /// Compaction threshold (bytes).
+    pub max_bytes: u64,
+    /// Replay ring capacity (events).
+    pub ring_events: usize,
+    /// Replay ring byte budget.
+    pub ring_bytes: usize,
+}
+
+impl Default for JournalLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_BYTES,
+            ring_events: DEFAULT_RING_EVENTS,
+            ring_bytes: DEFAULT_RING_BYTES,
+        }
+    }
+}
+
+fn nofollow_flag() -> i32 {
+    i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0)
+}
+
+fn open_append(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .mode(0o600)
+        .custom_flags(nofollow_flag())
+        .open(path)
+}
+
+/// Creates `dir` (`0700`) and tightens an existing one via `fchmod`.
+///
+/// # Errors
+/// `mkdir`/`open`/`fchmod` failure.
+pub fn prepare_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let fd = rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    rustix::fs::fchmod(&fd, rustix::fs::Mode::from_raw_mode(0o700))?;
+    Ok(())
+}
+
+/// Frames one journal record (`len`, `crc`, `body`) into `out`.
+fn frame_record(out: &mut Vec<u8>, body: &[u8]) {
+    out.clear();
+    out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&crc32(body).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+/// Splits `data` into valid record bodies; returns them and the valid prefix length.
+#[must_use]
+pub fn scan_records(data: &[u8]) -> (Vec<&[u8]>, usize) {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while let Some(rest) = data.get(off..) {
+        let Some((hdr, tail)) = rest.split_at_checked(8) else {
+            break;
+        };
+        let (len_b, crc_b) = hdr.split_at(4);
+        let len = u32::from_le_bytes(len_b.try_into().unwrap_or([0xFF; 4]));
+        let crc = u32::from_le_bytes(crc_b.try_into().unwrap_or([0; 4]));
+        let Ok(len) = usize::try_from(len) else { break };
+        if len == 0 || len > MAX_RECORD {
+            break;
+        }
+        let Some(body) = tail.get(..len) else { break };
+        if crc32(body) != crc {
+            break;
+        }
+        out.push(body);
+        off += 8 + len;
+    }
+    (out, off)
+}
+
+fn enc_sandbox_rec(w: &mut Writer<'_>, s: &SandboxRec) {
+    w.u8(REC_SANDBOX);
+    w.u64(s.as_of);
+    w.u64(s.created_ns);
+    w.bool(s.stopped);
+    let ev = Event {
+        seq: 0,
+        ts_ns: 0,
+        kind: EventKind::SandboxCreated(Box::new(s.spec.clone())),
+    };
+    api::enc_event(w, &ev);
+}
+
+fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
+    w.u8(REC_CONTAINER);
+    w.u64(c.as_of);
+    w.u64(c.created_ns);
+    w.u64(c.started_ns);
+    w.u8(c.state as u8);
+    w.i32(c.pid);
+    w.opt(c.exit.as_ref(), api::enc_exit);
+    api::enc_container_spec(w, &c.spec);
+    // Trailing and optional on decode: R1 records end right before it.
+    w.bool(c.log_incomplete);
+}
+
+fn enc_snapshot_header(w: &mut Writer<'_>, h: &SnapshotHeader) {
+    w.u8(REC_SNAPSHOT_HEADER);
+    w.u8(h.version);
+    w.u64(h.head_seq);
+    w.u32(h.sandboxes);
+    w.u32(h.containers);
+}
+
+/// `true` iff a container with `spec` can be journaled and compacted losslessly for
+/// its whole life: its `ContainerCreated` event fits one API frame and one journal
+/// record, **and** its largest possible snapshot record (exited, with exit info and
+/// `log_incomplete`) fits [`MAX_RECORD`]. All other fields are fixed-width, so this
+/// bound holds for every state the container can reach.
+#[must_use]
+pub fn container_fits(spec: &ContainerSpec) -> bool {
+    let ev = Event {
+        seq: u64::MAX,
+        ts_ns: u64::MAX,
+        kind: EventKind::ContainerCreated(Box::new(spec.clone())),
+    };
+    let mut buf = Vec::new();
+    if !api::encode_frame(&mut buf, &Frame::Event(ev.clone())) {
+        return false;
+    }
+    if !encode_record(&mut buf, &Record::Event(ev)) {
+        return false;
+    }
+    let worst = ContainerRec {
+        spec: spec.clone(),
+        state: ContainerState::Exited,
+        pid: i32::MAX,
+        created_ns: u64::MAX,
+        started_ns: u64::MAX,
+        exit: Some(ExitInfo {
+            code: i32::MAX,
+            signal: i32::MAX,
+            reason: api::ExitReason::Unknown,
+            via: api::ExitVia::Synthesized,
+            oom_kills: u64::MAX,
+            finished_ns: u64::MAX,
+        }),
+        log_incomplete: true,
+        as_of: u64::MAX,
+    };
+    encode_record(&mut buf, &Record::Container(Box::new(worst)))
+}
+
+/// A decoded journal record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Record {
+    /// Event.
+    Event(Event),
+    /// Sandbox snapshot.
+    Sandbox(Box<SandboxRec>),
+    /// Container snapshot.
+    Container(Box<ContainerRec>),
+    /// Snapshot header (first record of a compacted journal).
+    SnapshotHeader(SnapshotHeader),
+}
+
+/// Encodes a record body. Returns `true` iff the encoding is exact (nothing clamped)
+/// and the body fits [`MAX_RECORD`], i.e. [`scan_records`] + [`decode_record`] will
+/// return precisely `rec`.
+pub fn encode_record(out: &mut Vec<u8>, rec: &Record) -> bool {
+    out.clear();
+    let mut w = Writer::new(out);
+    match rec {
+        Record::Event(ev) => {
+            w.u8(REC_EVENT);
+            api::enc_event(&mut w, ev);
+        }
+        Record::Sandbox(s) => enc_sandbox_rec(&mut w, s),
+        Record::Container(c) => enc_container_rec(&mut w, c),
+        Record::SnapshotHeader(h) => enc_snapshot_header(&mut w, h),
+    }
+    let exact = !w.overflowed();
+    exact && !out.is_empty() && out.len() <= MAX_RECORD
+}
+
+/// Rejects an event that cannot be journaled **and** replayed losslessly.
+#[cold]
+#[inline(never)]
+fn too_large(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
+#[cold]
+#[inline(never)]
+fn snapshot_err(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("compaction aborted: {what}"),
+    )
+}
+
+/// A snapshot header announced more sandbox/container records than followed it.
+fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
+    match snap {
+        Some((announced, seen)) if seen < announced => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("compacted snapshot incomplete: {seen}/{announced} object records"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Decodes a record body.
+///
+/// # Errors
+/// Malformed body.
+pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
+    let mut r = Reader::new(body);
+    let rec = match r.u8()? {
+        REC_EVENT => Record::Event(api::dec_event(&mut r)?),
+        REC_SANDBOX => {
+            let as_of = r.u64()?;
+            let created_ns = r.u64()?;
+            let stopped = r.bool()?;
+            let ev = api::dec_event(&mut r)?;
+            let EventKind::SandboxCreated(spec) = ev.kind else {
+                return Err(DecodeError("sandbox record"));
+            };
+            Record::Sandbox(Box::new(SandboxRec {
+                spec: *spec,
+                stopped,
+                created_ns,
+                as_of,
+            }))
+        }
+        REC_CONTAINER => {
+            let as_of = r.u64()?;
+            let created_ns = r.u64()?;
+            let started_ns = r.u64()?;
+            let state = match r.u8()? {
+                1 => ContainerState::Created,
+                2 => ContainerState::Running,
+                3 => ContainerState::Exited,
+                _ => return Err(DecodeError("container state")),
+            };
+            let pid = r.i32()?;
+            let exit = r.opt(api::dec_exit)?;
+            let spec = api::dec_container_spec(&mut r)?;
+            if spec.id.is_none() || spec.pod_uid.is_none() {
+                return Err(DecodeError("container record ids"));
+            }
+            // R1 records end here (no flag): `false`. Current records carry it.
+            let log_incomplete = if r.remaining() == 0 { false } else { r.bool()? };
+            Record::Container(Box::new(ContainerRec {
+                spec,
+                state,
+                pid,
+                created_ns,
+                started_ns,
+                exit,
+                log_incomplete,
+                as_of,
+            }))
+        }
+        REC_SNAPSHOT_HEADER => {
+            let version = r.u8()?;
+            if version != SNAPSHOT_VERSION {
+                return Err(DecodeError("snapshot header version"));
+            }
+            Record::SnapshotHeader(SnapshotHeader {
+                version,
+                head_seq: r.u64()?,
+                sandboxes: r.u32()?,
+                containers: r.u32()?,
+            })
+        }
+        _ => return Err(DecodeError("record type")),
+    };
+    r.finish()?;
+    Ok(rec)
+}
+
+impl Journal {
+    /// Opens (creating) `<dir>/events.journal`, repairs a torn tail, rebuilds the state
+    /// and the replay ring.
+    ///
+    /// # Errors
+    /// I/O failure, or a structurally valid record that does not decode (corruption
+    /// that the CRC cannot explain: refuse to guess).
+    pub fn open(dir: &Path, limits: JournalLimits) -> io::Result<(Self, LoadReport)> {
+        prepare_private_dir(dir)?;
+        let path = dir.join(JOURNAL_FILE);
+        let mut file = open_append(&path)?;
+        rustix::fs::fchmod(&file, rustix::fs::Mode::from_raw_mode(0o600))?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        let (bodies, valid) = scan_records(&data);
+        let mut j = Self {
+            dir: dir.to_path_buf(),
+            file,
+            size: 0,
+            max_bytes: limits.max_bytes.max(64 * 1024),
+            ring: VecDeque::new(),
+            ring_bytes: 0,
+            ring_events: limits.ring_events.max(1),
+            ring_max_bytes: limits.ring_bytes.max(4096),
+            next_seq: 1,
+            state: State::default(),
+            write_errors: 0,
+            compactions: 0,
+            poisoned: false,
+            scratch: Vec::with_capacity(4096),
+        };
+        let mut report = LoadReport::default();
+        // (announced, seen) snapshot records of the current snapshot header.
+        let mut snap: Option<(u64, u64)> = None;
+        for body in &bodies {
+            let rec =
+                decode_record(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            report.records += 1;
+            match &rec {
+                Record::Event(_) => report.events += 1,
+                Record::SnapshotHeader(h) => {
+                    check_snapshot_complete(snap)?;
+                    snap = Some((u64::from(h.sandboxes) + u64::from(h.containers), 0));
+                }
+                Record::Sandbox(_) | Record::Container(_) => {
+                    if let Some((_, seen)) = snap.as_mut() {
+                        *seen += 1;
+                    }
+                }
+            }
+            j.load_record(rec);
+        }
+        check_snapshot_complete(snap)?;
+        let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let valid = u64::try_from(valid).unwrap_or(0);
+        if valid < total {
+            j.file.set_len(valid)?;
+            report.truncated_bytes = total - valid;
+        }
+        j.size = valid;
+        Ok((j, report))
+    }
+
+    fn load_record(&mut self, rec: Record) {
+        match rec {
+            Record::Event(ev) => {
+                self.next_seq = self.next_seq.max(ev.seq.saturating_add(1));
+                self.state.apply(&ev);
+                self.push_ring(&ev);
+            }
+            Record::Sandbox(s) => {
+                self.next_seq = self.next_seq.max(s.as_of.saturating_add(1));
+                self.state.sandboxes.insert(s.spec.pod_uid.clone(), *s);
+            }
+            Record::Container(c) => {
+                self.next_seq = self.next_seq.max(c.as_of.saturating_add(1));
+                if let Some(id) = c.spec.id {
+                    self.state.containers.insert(id, *c);
+                }
+            }
+            Record::SnapshotHeader(h) => {
+                self.next_seq = self.next_seq.max(h.head_seq.saturating_add(1));
+            }
+        }
+    }
+
+    fn push_ring(&mut self, ev: &Event) {
+        let mut buf = Vec::new();
+        let _ = api::encode_frame(&mut buf, &Frame::Event(ev.clone()));
+        self.push_frame(ev.seq, buf);
+    }
+
+    fn push_frame(&mut self, seq: u64, buf: Vec<u8>) {
+        self.ring_bytes += buf.len();
+        self.ring.push_back(RingEntry {
+            seq,
+            frame: buf.into_boxed_slice(),
+        });
+        while self.ring.len() > self.ring_events
+            || (self.ring_bytes > self.ring_max_bytes && self.ring.len() > 1)
+        {
+            if let Some(old) = self.ring.pop_front() {
+                self.ring_bytes -= old.frame.len();
+            }
+        }
+    }
+
+    /// Appends one event atomically: validates and writes the record for the next
+    /// `seq` first; only after the bytes are in the file does it advance `seq`, apply
+    /// the event to the state and publish it to the replay ring. Compacts when over
+    /// budget. Returns the event.
+    ///
+    /// # Errors
+    /// * `InvalidInput` — the event does not encode exactly within [`MAX_RECORD`] /
+    ///   [`api::MAX_FRAME`] (nothing was written).
+    /// * the `write(2)` error (e.g. `ENOSPC`) — the partial record was truncated away
+    ///   and **nothing** changed (`seq`, state and ring are as before the call).
+    pub fn append(&mut self, kind: EventKind, ts_ns: u64) -> io::Result<Event> {
+        let ev = Event {
+            seq: self.next_seq,
+            ts_ns,
+            kind,
+        };
+        let mut frame = Vec::new();
+        if !api::encode_frame(&mut frame, &Frame::Event(ev.clone())) {
+            return Err(too_large("event does not fit one API frame"));
+        }
+        let mut body = std::mem::take(&mut self.scratch);
+        let exact = encode_record(&mut body, &Record::Event(ev.clone()));
+        let mut rec = Vec::with_capacity(body.len() + 8);
+        frame_record(&mut rec, &body);
+        self.scratch = body;
+        if !exact {
+            return Err(too_large("event does not fit one journal record"));
+        }
+        if self.poisoned {
+            self.compact()?;
+        }
+        self.write_record(&rec)?;
+        self.next_seq += 1;
+        self.state.apply(&ev);
+        self.push_frame(ev.seq, frame);
+        if self.size > self.max_bytes {
+            if let Err(e) = self.compact() {
+                rustkube_anchor::emit!("RK rt journal_compaction_failed err={e}");
+            }
+        }
+        Ok(ev)
+    }
+
+    /// `write_all` of one framed record; on failure truncates back to the last good
+    /// size (or poisons the journal if that fails too).
+    fn write_record(&mut self, rec: &[u8]) -> io::Result<()> {
+        match self.file.write_all(rec) {
+            Ok(()) => {
+                self.size += u64::try_from(rec.len()).unwrap_or(0);
+                Ok(())
+            }
+            Err(e) => {
+                self.write_errors += 1;
+                if self.file.set_len(self.size).is_err() {
+                    self.poisoned = true;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Rewrites the journal as `header + one snapshot record per object + replay ring`
+    /// via tmp + `fsync` + `rename`.
+    ///
+    /// # Errors
+    /// * `InvalidData` — an object or ring event does not encode exactly within
+    ///   [`MAX_RECORD`] (or a ring frame does not decode): nothing is replaced.
+    /// * I/O failure (the old journal stays intact).
+    pub fn compact(&mut self) -> io::Result<()> {
+        let out = self.snapshot_bytes()?;
+        let tmp = self.dir.join("events.journal.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        // Opened `O_APPEND` now: this exact fd becomes the live journal after `rename`.
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .read(true)
+            .mode(0o600)
+            .custom_flags(nofollow_flag())
+            .open(&tmp)?;
+        let res = f
+            .write_all(&out)
+            .and_then(|()| f.sync_all())
+            .and_then(|()| std::fs::rename(&tmp, self.dir.join(JOURNAL_FILE)));
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Ok(d) = File::open(&self.dir) {
+            let _ = rustix::fs::fsync(d.as_fd());
+        }
+        self.file = f; // already open on the renamed inode: no reopen can fail
+        self.size = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        self.poisoned = false;
+        self.compactions += 1;
+        Ok(())
+    }
+
+    /// Encodes the compacted journal image. Every record is validated: an inexact or
+    /// oversized one is an error (never written, never skipped).
+    fn snapshot_bytes(&self) -> io::Result<Vec<u8>> {
+        let count = |n: usize| u32::try_from(n).map_err(|_| snapshot_err("too many objects"));
+        let header = SnapshotHeader {
+            version: SNAPSHOT_VERSION,
+            head_seq: self.head_seq(),
+            sandboxes: count(self.state.sandboxes.len())?,
+            containers: count(self.state.containers.len())?,
+        };
+        let mut out = Vec::with_capacity(64 * 1024);
+        let (mut body, mut rec) = (Vec::new(), Vec::new());
+        let mut push = |r: &Record, what: &dyn std::fmt::Display| -> io::Result<()> {
+            if !encode_record(&mut body, r) {
+                return Err(snapshot_err(&format!(
+                    "{what} does not fit one journal record"
+                )));
+            }
+            frame_record(&mut rec, &body);
+            out.extend_from_slice(&rec);
+            Ok(())
+        };
+        push(&Record::SnapshotHeader(header), &"snapshot header")?;
+        for (pod, s) in &self.state.sandboxes {
+            push(
+                &Record::Sandbox(Box::new(s.clone())),
+                &format_args!("sandbox {pod}"),
+            )?;
+        }
+        for (id, c) in &self.state.containers {
+            push(
+                &Record::Container(Box::new(c.clone())),
+                &format_args!("container {id}"),
+            )?;
+        }
+        for e in &self.ring {
+            let Ok(api::Frame::Event(ev)) = api::decode_frame(&e.frame) else {
+                return Err(snapshot_err(&format!(
+                    "ring event {} does not decode",
+                    e.seq
+                )));
+            };
+            push(&Record::Event(ev), &format_args!("ring event {}", e.seq))?;
+        }
+        Ok(out)
+    }
+
+    /// Rebuilt durable state.
+    #[must_use]
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Last assigned seq (0 if none).
+    #[must_use]
+    pub fn head_seq(&self) -> u64 {
+        self.next_seq - 1
+    }
+
+    /// Oldest seq still replayable (`head + 1` when the ring is empty).
+    #[must_use]
+    pub fn oldest_seq(&self) -> u64 {
+        self.ring.front().map_or(self.next_seq, |e| e.seq)
+    }
+
+    /// `true` if every event with `seq > from_seq` is still in the replay ring.
+    #[must_use]
+    pub fn can_replay_from(&self, from_seq: u64) -> bool {
+        from_seq >= self.head_seq() || from_seq.saturating_add(1) >= self.oldest_seq()
+    }
+
+    /// The ring entry with exactly `seq`, if retained.
+    #[must_use]
+    pub fn entry(&self, seq: u64) -> Option<&RingEntry> {
+        let first = self.ring.front()?.seq;
+        let idx = usize::try_from(seq.checked_sub(first)?).ok()?;
+        self.ring.get(idx).filter(|e| e.seq == seq)
+    }
+
+    /// Failed appends (each one left the journal unchanged).
+    #[must_use]
+    pub fn write_errors(&self) -> u64 {
+        self.write_errors
+    }
+
+    /// Completed compactions.
+    #[must_use]
+    pub fn compactions(&self) -> u64 {
+        self.compactions
+    }
+
+    /// Current file size.
+    #[must_use]
+    pub fn file_size(&self) -> u64 {
+        self.size
+    }
+
+    /// Swaps the backing file (fault injection: `/dev/full` ⇒ `ENOSPC`).
+    #[cfg(test)]
+    pub(crate) fn replace_file_for_test(&mut self, f: File) -> File {
+        std::mem::replace(&mut self.file, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::strategies;
+    use crate::api::{ExitReason, ExitVia};
+    use proptest::prelude::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "rk-journal-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn pod(s: &str) -> PodUid {
+        PodUid::new(s).unwrap()
+    }
+
+    fn cid(s: &str) -> ContainerId {
+        ContainerId::new(s).unwrap()
+    }
+
+    fn cspec(id: &str) -> ContainerSpec {
+        ContainerSpec {
+            id: Some(cid(id)),
+            pod_uid: Some(pod("p1")),
+            name: id.into(),
+            argv: vec!["/bin/true".into()],
+            log_path: "/var/log/pods/p1/0.log".into(),
+            ..ContainerSpec::default()
+        }
+    }
+
+    fn exit(code: i32) -> ExitInfo {
+        ExitInfo {
+            code,
+            signal: 0,
+            reason: if code == 0 {
+                ExitReason::Completed
+            } else {
+                ExitReason::Error
+            },
+            via: ExitVia::PidfdInfoExit,
+            oom_kills: 0,
+            finished_ns: 9,
+        }
+    }
+
+    fn lifecycle(j: &mut Journal, id: &str) {
+        j.append(EventKind::ContainerCreated(Box::new(cspec(id))), 1)
+            .unwrap();
+        j.append(
+            EventKind::ContainerStarted {
+                id: cid(id),
+                pid: 42,
+            },
+            2,
+        )
+        .unwrap();
+        j.append(
+            EventKind::ContainerExited {
+                id: cid(id),
+                exit: exit(3),
+            },
+            3,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn append_reopen_continues_seq_and_state() {
+        let dir = tmpdir("reopen");
+        let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!((r.records, j.head_seq(), j.oldest_seq()), (0, 0, 1));
+        let sb = SandboxSpec {
+            pod_uid: pod("p1"),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+        };
+        j.append(EventKind::SandboxCreated(Box::new(sb)), 0)
+            .unwrap();
+        lifecycle(&mut j, "c1");
+        lifecycle(&mut j, "c2");
+        j.append(EventKind::ContainerRemoved(cid("c2")), 4).unwrap();
+        let state = j.state().clone();
+        assert_eq!(j.head_seq(), 8);
+        drop(j);
+
+        let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!((r.events, r.truncated_bytes), (8, 0));
+        assert_eq!(j.state(), &state);
+        assert_eq!(j.state().containers.len(), 1);
+        let c1 = &j.state().containers[&cid("c1")];
+        assert_eq!(
+            (c1.state, c1.pid, c1.exit),
+            (ContainerState::Exited, 42, Some(exit(3)))
+        );
+        let ev = j.append(EventKind::ContainerRemoved(cid("c1")), 5).unwrap();
+        assert_eq!(ev.seq, 9, "seq continues across reopen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torn_tail_is_truncated_and_seq_resumes() {
+        let dir = tmpdir("torn");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        lifecycle(&mut j, "c1");
+        let good = j.file_size();
+        drop(j);
+        let path = dir.join(JOURNAL_FILE);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&[40, 0, 0, 0, 1, 2, 3, 4, 9, 9]).unwrap(); // torn record
+        drop(f);
+        let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!((r.events, r.truncated_bytes), (3, 10));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good);
+        assert_eq!(
+            j.append(EventKind::ContainerRemoved(cid("c1")), 1)
+                .unwrap()
+                .seq,
+            4
+        );
+        drop(j);
+        // Corrupted CRC in the middle: everything from there on is dropped.
+        let mut data = std::fs::read(&path).unwrap();
+        data[8] ^= 0xFF;
+        std::fs::write(&path, &data).unwrap();
+        let (j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(r.events, 0);
+        assert_eq!(j.head_seq(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ring_window_and_resync_boundary() {
+        let dir = tmpdir("ring");
+        let limits = JournalLimits {
+            ring_events: 5,
+            ..JournalLimits::default()
+        };
+        let (mut j, _) = Journal::open(&dir, limits).unwrap();
+        for k in 0..4 {
+            lifecycle(&mut j, &format!("c{k}"));
+        }
+        assert_eq!((j.head_seq(), j.oldest_seq()), (12, 8));
+        assert!(j.can_replay_from(7) && j.can_replay_from(12) && j.can_replay_from(20));
+        assert!(!j.can_replay_from(6), "seq 7 evicted: resync required");
+        assert_eq!(j.entry(8).unwrap().seq, 8);
+        assert!(j.entry(7).is_none() && j.entry(13).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Compaction keeps state + the replay window, never re-applies old events, and a
+    /// reopen after compaction continues the same seq stream.
+    #[test]
+    fn compaction_is_atomic_and_idempotent() {
+        let dir = tmpdir("compact");
+        let limits = JournalLimits {
+            max_bytes: 64 * 1024,
+            ring_events: 16,
+            ring_bytes: 1 << 20,
+        };
+        let (mut j, _) = Journal::open(&dir, limits).unwrap();
+        for k in 0..400 {
+            let id = format!("c{k}");
+            lifecycle(&mut j, &id);
+            if k % 3 != 0 {
+                j.append(EventKind::ContainerRemoved(cid(&id)), 4).unwrap();
+            }
+        }
+        assert!(j.compactions() > 0);
+        assert!(j.file_size() < 2 * 64 * 1024);
+        let state = j.state().clone();
+        let head = j.head_seq();
+        let oldest = j.oldest_seq();
+        drop(j);
+        let (mut j, _) = Journal::open(&dir, limits).unwrap();
+        assert_eq!(j.state(), &state);
+        assert_eq!((j.head_seq(), j.oldest_seq()), (head, oldest));
+        assert!(!dir.join("events.journal.tmp").exists());
+        assert_eq!(
+            j.append(EventKind::ContainerRemoved(cid("c0")), 9)
+                .unwrap()
+                .seq,
+            head + 1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ENOSPC / EBADF on append: `seq`, state, ring and the file are untouched; the next
+    /// append (after the disk recovers) continues the exact same seq stream, and a
+    /// torn-and-untruncatable tail is repaired by compaction before appending again.
+    #[test]
+    fn write_failure_never_advances_seq_or_state() {
+        let dir = tmpdir("enospc");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        lifecycle(&mut j, "c1");
+        let (head, state, size, ring) = (
+            j.head_seq(),
+            j.state().clone(),
+            j.file_size(),
+            j.oldest_seq(),
+        );
+        let good = std::mem::replace(
+            &mut j.file,
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        );
+        let err = j
+            .append(EventKind::ContainerRemoved(cid("c1")), 9)
+            .unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::NOSPC.raw_os_error())
+        );
+        assert_eq!(j.head_seq(), head, "seq not advanced");
+        assert_eq!(j.state(), &state, "state not mutated");
+        assert_eq!((j.file_size(), j.oldest_seq()), (size, ring));
+        assert!(j.entry(head + 1).is_none(), "nothing published to the ring");
+        assert_eq!(j.write_errors(), 1);
+        // `/dev/full` cannot be truncated either: poisoned ⇒ the next append rewrites
+        // the journal from memory first (compaction swaps in a fresh fd).
+        assert!(j.poisoned);
+        drop(good);
+        let ev = j.append(EventKind::ContainerRemoved(cid("c1")), 9).unwrap();
+        assert_eq!(ev.seq, head + 1, "same seq reused: no gap, no duplicate");
+        assert!(!j.poisoned && j.compactions() == 1);
+        drop(j);
+        let (j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!((j.head_seq(), r.truncated_bytes), (head + 1, 0));
+        assert!(j.state().containers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An event whose encoding would be clamped or exceed `MAX_RECORD`/`MAX_FRAME` is
+    /// rejected up front (never silently truncated into the journal).
+    #[test]
+    fn oversized_event_is_rejected_without_side_effects() {
+        let dir = tmpdir("oversize");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let mut big = cspec("big");
+        big.env = (0..8)
+            .map(|k| format!("K{k}={}", "v".repeat(20_000)))
+            .collect();
+        let err = j
+            .append(EventKind::ContainerCreated(Box::new(big)), 1)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let mut long = cspec("long");
+        long.log_path = "x".repeat(crate::codec::MAX_STR + 1);
+        assert!(
+            j.append(EventKind::ContainerCreated(Box::new(long)), 1)
+                .is_err()
+        );
+        assert_eq!((j.head_seq(), j.file_size(), j.write_errors()), (0, 0, 0));
+        assert!(j.state().containers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ContainerLogIncomplete` is durable: it survives reopen and compaction.
+    #[test]
+    fn log_incomplete_survives_reopen_and_compaction() {
+        let dir = tmpdir("logincomplete");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        lifecycle(&mut j, "c1");
+        j.append(EventKind::ContainerLogIncomplete(cid("c1")), 4)
+            .unwrap();
+        assert!(j.state().containers[&cid("c1")].log_incomplete);
+        drop(j);
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert!(j.state().containers[&cid("c1")].log_incomplete);
+        j.compact().unwrap();
+        drop(j);
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert!(j.state().containers[&cid("c1")].log_incomplete);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `cspec(id)` padded with 1 KiB env entries plus a `pad % 1024` tail.
+    fn padded(id: &str, pad: usize) -> ContainerSpec {
+        let mut s = cspec(id);
+        s.env = (0..pad / 1024)
+            .map(|k| format!("P{k:03}={}", "x".repeat(1018)))
+            .chain(std::iter::once(format!("TAIL={}", "x".repeat(pad % 1024))))
+            .collect();
+        s
+    }
+
+    /// Largest `pad` for which `ok(padded(pad))` holds (binary search; monotone).
+    fn largest(ok: impl Fn(&ContainerSpec) -> bool) -> usize {
+        let (mut lo, mut hi) = (0usize, MAX_RECORD);
+        assert!(ok(&padded("big", lo)) && !ok(&padded("big", hi)));
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if ok(&padded("big", mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// A container whose `ContainerCreated` event fits but whose snapshot record would
+    /// not is refused by `container_fits`; the largest accepted one survives its whole
+    /// life (start, exit, `log_incomplete`) plus a forced compaction and a reopen 100%
+    /// intact, with the seq stream continuing exactly.
+    #[test]
+    fn near_max_container_survives_compaction() {
+        let event_fits = |s: &ContainerSpec| {
+            let ev = Event {
+                seq: u64::MAX,
+                ts_ns: u64::MAX,
+                kind: EventKind::ContainerCreated(Box::new(s.clone())),
+            };
+            let mut b = Vec::new();
+            api::encode_frame(&mut b, &Frame::Event(ev.clone()))
+                && encode_record(&mut b, &Record::Event(ev))
+        };
+        let ev_max = largest(event_fits);
+        let fit_max = largest(container_fits);
+        assert!(fit_max < ev_max, "the snapshot record is the binding limit");
+        assert!(
+            !container_fits(&padded("big", ev_max)),
+            "event-only check is not enough"
+        );
+
+        let dir = tmpdir("nearmax");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let big = padded("big", fit_max);
+        j.append(EventKind::ContainerCreated(Box::new(big.clone())), 1)
+            .unwrap();
+        j.append(
+            EventKind::ContainerStarted {
+                id: cid("big"),
+                pid: i32::MAX,
+            },
+            2,
+        )
+        .unwrap();
+        j.append(
+            EventKind::ContainerExited {
+                id: cid("big"),
+                exit: ExitInfo {
+                    code: i32::MAX,
+                    signal: i32::MAX,
+                    reason: ExitReason::Unknown,
+                    via: ExitVia::Synthesized,
+                    oom_kills: u64::MAX,
+                    finished_ns: u64::MAX,
+                },
+            },
+            3,
+        )
+        .unwrap();
+        j.append(EventKind::ContainerLogIncomplete(cid("big")), 4)
+            .unwrap();
+        lifecycle(&mut j, "small");
+        j.compact().unwrap();
+        let (state, head) = (j.state().clone(), j.head_seq());
+        assert_eq!(state.containers[&cid("big")].spec, big);
+        drop(j);
+        let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(r.truncated_bytes, 0);
+        assert_eq!(j.state(), &state, "every container survives byte-exact");
+        assert_eq!(j.head_seq(), head);
+        let c = &j.state().containers[&cid("big")];
+        assert!(c.log_incomplete && c.state == ContainerState::Exited);
+        let ev = j
+            .append(EventKind::ContainerRemoved(cid("big")), 5)
+            .unwrap();
+        assert_eq!(ev.seq, head + 1, "seq continues exactly after compaction");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An object that cannot be snapshotted aborts compaction with an error and leaves
+    /// the existing journal (and its contents) untouched — never silently dropped.
+    #[test]
+    fn compaction_encoder_failure_aborts_without_replacing() {
+        let dir = tmpdir("compactfail");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        lifecycle(&mut j, "c1");
+        let path = dir.join(JOURNAL_FILE);
+        let before = std::fs::read(&path).unwrap();
+        // Bypass `append` validation (as a pre-fix journal could hold such a record).
+        let mut rec = j.state.containers[&cid("c1")].clone();
+        rec.spec = padded("huge", MAX_RECORD);
+        j.state.containers.insert(cid("huge"), rec);
+        let err = j.compact().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("container huge"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "journal untouched");
+        assert!(!dir.join("events.journal.tmp").exists());
+        assert_eq!(j.compactions(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hundreds of containers compact into per-object records (no single blob), and a
+    /// compacted journal cut inside its snapshot is refused instead of silently
+    /// forgetting containers.
+    #[test]
+    fn snapshot_scales_per_object_and_detects_truncation() {
+        let dir = tmpdir("snapscale");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        for k in 0..300 {
+            let id = format!("c{k}");
+            j.append(EventKind::ContainerCreated(Box::new(padded(&id, 2048))), 1)
+                .unwrap();
+        }
+        j.compact().unwrap();
+        let state = j.state().clone();
+        drop(j);
+        let path = dir.join(JOURNAL_FILE);
+        let data = std::fs::read(&path).unwrap();
+        assert!(data.len() > MAX_RECORD, "whole state exceeds one record");
+        let (bodies, _) = scan_records(&data);
+        assert_eq!(
+            decode_record(bodies[0]).unwrap(),
+            Record::SnapshotHeader(SnapshotHeader {
+                version: SNAPSHOT_VERSION,
+                head_seq: 300,
+                sandboxes: 0,
+                containers: 300,
+            })
+        );
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(j.state(), &state);
+        drop(j);
+        // Keep the header + 10 container records only.
+        let cut: usize = bodies.iter().take(11).map(|b| b.len() + 8).sum();
+        std::fs::write(&path, &data[..cut]).unwrap();
+        let err = Journal::open(&dir, JournalLimits::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("10/300"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The R1 container snapshot layout (no `log_incomplete` byte: the record ends
+    /// right after the spec) still decodes, as `log_incomplete = false`, and an
+    /// R1-compacted journal opens with its state and seq intact.
+    #[test]
+    fn r1_container_record_decodes() {
+        fn enc_r1(c: &ContainerRec) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut w = Writer::new(&mut out);
+            w.u8(REC_CONTAINER);
+            w.u64(c.as_of);
+            w.u64(c.created_ns);
+            w.u64(c.started_ns);
+            w.u8(c.state as u8);
+            w.i32(c.pid);
+            w.opt(c.exit.as_ref(), api::enc_exit);
+            api::enc_container_spec(&mut w, &c.spec);
+            out
+        }
+        let rec = ContainerRec {
+            spec: cspec("old"),
+            state: ContainerState::Exited,
+            pid: 42,
+            created_ns: 1,
+            started_ns: 2,
+            exit: Some(exit(3)),
+            log_incomplete: false,
+            as_of: 7,
+        };
+        let body = enc_r1(&rec);
+        assert_eq!(
+            decode_record(&body).unwrap(),
+            Record::Container(Box::new(rec.clone()))
+        );
+        // Current records carry the flag (trailing) and round-trip both ways.
+        let mut cur = Vec::new();
+        for flag in [false, true] {
+            let c = ContainerRec {
+                log_incomplete: flag,
+                ..rec.clone()
+            };
+            assert!(encode_record(
+                &mut cur,
+                &Record::Container(Box::new(c.clone()))
+            ));
+            assert_eq!(cur.len(), body.len() + 1);
+            assert_eq!(decode_record(&cur).unwrap(), Record::Container(Box::new(c)));
+        }
+        // Trailing garbage after the flag is still rejected.
+        cur.push(0);
+        assert!(decode_record(&cur).is_err());
+        // An R1-compacted journal: container snapshot + its replay-window event.
+        let dir = tmpdir("r1");
+        prepare_private_dir(&dir).unwrap();
+        let mut file = Vec::new();
+        let mut framed = Vec::new();
+        frame_record(&mut framed, &body);
+        file.extend_from_slice(&framed);
+        let mut ev = Vec::new();
+        assert!(encode_record(
+            &mut ev,
+            &Record::Event(Event {
+                seq: 7,
+                ts_ns: 3,
+                kind: EventKind::ContainerExited {
+                    id: cid("old"),
+                    exit: exit(3)
+                },
+            })
+        ));
+        frame_record(&mut framed, &ev);
+        file.extend_from_slice(&framed);
+        std::fs::write(dir.join(JOURNAL_FILE), &file).unwrap();
+        let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!((r.records, r.events, r.truncated_bytes), (2, 1, 0));
+        assert_eq!(j.state().containers[&cid("old")], rec);
+        assert_eq!(j.head_seq(), 7);
+        // Re-compacting upgrades it to the current layout losslessly.
+        j.compact().unwrap();
+        drop(j);
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(j.state().containers[&cid("old")], rec);
+        assert_eq!(j.head_seq(), 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Every record round-trips through encode/decode.
+        #[test]
+        fn record_roundtrip(ev in strategies::event()) {
+            let mut b = Vec::new();
+            prop_assert!(encode_record(&mut b, &Record::Event(ev.clone())));
+            prop_assert_eq!(decode_record(&b), Ok(Record::Event(ev)));
+        }
+
+        /// Arbitrary bytes never panic the scanner / decoder.
+        #[test]
+        fn scan_arbitrary_never_panics(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+            let (bodies, valid) = scan_records(&data);
+            prop_assert!(valid <= data.len());
+            for b in bodies {
+                let _ = decode_record(b);
+            }
+        }
+
+        /// Replaying any event sequence through `State::apply` twice (as a compacted
+        /// journal does for the replay window) yields the same state as once.
+        #[test]
+        fn apply_is_idempotent(evs in proptest::collection::vec(strategies::event_kind(), 0..24)) {
+            let events: Vec<Event> = evs.into_iter().enumerate().map(|(i, kind)| Event {
+                seq: u64::try_from(i).unwrap() + 1, ts_ns: 0, kind,
+            }).collect();
+            let mut once = State::default();
+            for e in &events { once.apply(e); }
+            let mut twice = once.clone();
+            for e in &events { twice.apply(e); }
+            prop_assert_eq!(once, twice);
+        }
+
+        /// Truncating a valid journal at any byte keeps exactly the complete prefix.
+        #[test]
+        fn any_truncation_keeps_complete_prefix(evs in proptest::collection::vec(strategies::event(), 1..6), cut in any::<usize>()) {
+            let mut data = Vec::new();
+            let mut ends = Vec::new();
+            let (mut body, mut rec) = (Vec::new(), Vec::new());
+            for e in &evs {
+                prop_assert!(encode_record(&mut body, &Record::Event(e.clone())));
+                frame_record(&mut rec, &body);
+                data.extend_from_slice(&rec);
+                ends.push(data.len());
+            }
+            let cut = cut % (data.len() + 1);
+            let (bodies, valid) = scan_records(&data[..cut]);
+            let expect = ends.iter().filter(|&&e| e <= cut).count();
+            prop_assert_eq!(bodies.len(), expect);
+            prop_assert_eq!(valid, ends.iter().copied().filter(|&e| e <= cut).max().unwrap_or(0));
+        }
+    }
+}

@@ -1,0 +1,1306 @@
+//! `rustkube-rt`: the single-threaded `epoll` supervisor (no Tokio, no threads).
+//!
+//! ## Startup (also after `kill -9` + anchor respawn, or a `Reexec` upgrade)
+//!
+//! 1. Probe `PIDFD_INFO_EXIT` ([`exitinfo::probe`]); `< 6.15` selects the anchor-waitid
+//!    fallback.
+//! 2. Open the journal (`<run_dir>/journal/events.journal`): the durable sandbox /
+//!    container state and the event `seq` continue exactly where the last generation
+//!    stopped.
+//! 3. Connect to the anchor, `Hello`, adopt every replayed `Entry` (pidfd + stdout/stderr
+//!    read ends) and reconcile against the journal. `Reaped` notes that the anchor
+//!    interleaves with the replay (an exit while replay was paused on `EAGAIN`) are
+//!    buffered and applied once the entries are adopted:
+//!
+//!    | journal | anchor | action |
+//!    |---|---|---|
+//!    | `Running` | entry, alive | adopt (pidfd + pipes back in epoll) |
+//!    | `Running` | entry, exited in the crash window | adopt + resolve the exit (`PIDFD_INFO_EXIT` / anchor status) |
+//!    | `Created` | entry | uncommitted launch (rt died before journaling `ContainerStarted`, so its launcher never got the commit ACK and kills the payload): `SIGKILL`, journal `Exited{128}`, drain, `Remove` |
+//!    | `Exited` | entry | exit already journaled: adopt to drain pipes, then `Remove` |
+//!    | `Running` | none | state lost (anchor restarted): `cgroup.kill` the orphaned leaf, `ContainerExited{137, ContainerStatusUnknown}` |
+//!    | none / removed | entry | untracked: `SIGKILL`, drain, `Remove` |
+//!
+//!    `sandboxes/*` directories without a journal record (a crash inside
+//!    `CreateSandbox`) are unpinned and removed, with their pod cgroup; then every
+//!    `pod-<uid>` cgroup directly under `--cgroup-parent` without a journal sandbox
+//!    (e.g. a crash in `RemoveSandbox` after the sandbox dir was removed but before the
+//!    pod cgroup was) is `cgroup.kill`ed and removed (`Busy` ones retried). Adopted
+//!    containers resolve their leaf as `ctr-<id>`, falling back to an existing pre-R2
+//!    `<id>` leaf ([`crate::ids::resolve_existing_leaf`]).
+//! 4. Bind the API socket (`<run_dir>/rt.sock`, dir `0700`, socket `0600`).
+//!
+//! ## Outbound anchor records
+//!
+//! `Remove`, `LogError` and `Watch` go through a bounded queue ([`ANCHOR_QUEUE_MAX`]):
+//! `EAGAIN` queues and arms `EPOLLOUT` (drained in order, before any later `Store`).
+//! Nothing is ever dropped; if the queue overflows or a send fails hard, rt exits so the
+//! anchor respawns it and recovery re-derives every pending `Remove` from the replay.
+//!
+//! ## Steady state
+//!
+//! One `epoll_wait` over: anchor socket, API listener + connections, the single
+//! inotify fd ([`crate::pleg`]), every container pidfd and stdout/stderr pipe. The wait
+//! has a timeout only while something is time-bound (an exit awaiting publication, a
+//! stop grace deadline).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use rustix::event::epoll;
+use rustix::net::{SocketAddrUnix, SocketFlags};
+
+use crate::api::{EventKind, ExitVia, Frame};
+use crate::crilog::RotationPolicy;
+use crate::exitinfo::{self, ExitInfoSupport, KernelVersion};
+use crate::ids::{ContainerId, PodUid};
+use crate::journal::{Journal, JournalLimits};
+use crate::launch::Isolation;
+use crate::pleg::{self, CgroupWatcher};
+use crate::server::{Conn, Conns, Flow};
+use crate::supervise::{Live, Waiter};
+use crate::util::{now_ns, set_nonblocking};
+use crate::wire::{self, Msg, Op};
+use crate::{emit, transport};
+
+/// cgroup v2 mount point.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+/// Default cgroup parent for pods (`<parent>/pod-<uid>/<id>`).
+pub const DEFAULT_CGROUP_PARENT: &str = "/sys/fs/cgroup/rustkube";
+/// Re-check period while an exit awaits publication / the anchor's `Reaped` note.
+pub const PENDING_TICK: Duration = Duration::from_millis(10);
+/// How long a synchronous anchor exchange (`Store`, `Hello` replay) may take.
+pub const ANCHOR_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a launcher may take to hand back a container.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a launcher may take to exit (status 0) after rt's commit ACK; it only
+/// drops its handles and returns, so anything slower is a rollback or a hang.
+pub const LAUNCHER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Max queued outbound anchor records before rt gives up and exits (respawn + replay).
+pub const ANCHOR_QUEUE_MAX: usize = 4096;
+/// Period of the safety-net retry for `Busy` container leaves and pod cgroups.
+pub const BUSY_RETRY: Duration = Duration::from_secs(1);
+
+// epoll tag layout: kind (4 bits) | index (28 bits) | generation (32 bits).
+pub(crate) const K_ANCHOR: u64 = 0;
+pub(crate) const K_LISTENER: u64 = 1;
+pub(crate) const K_PLEG: u64 = 2;
+pub(crate) const K_CONN: u64 = 3;
+pub(crate) const K_PIDFD: u64 = 4;
+pub(crate) const K_STDOUT: u64 = 5;
+pub(crate) const K_STDERR: u64 = 6;
+
+/// Builds an epoll tag.
+#[must_use]
+pub fn tag(kind: u64, index: usize, generation: u32) -> u64 {
+    let i = u64::try_from(index).unwrap_or(0) & 0x0fff_ffff;
+    (u64::from(generation) << 32) | (i << 4) | (kind & 0xf)
+}
+
+/// Splits an epoll tag into `(kind, index, generation)`.
+#[must_use]
+pub fn untag(t: u64) -> (u64, usize, u32) {
+    let idx = usize::try_from((t >> 4) & 0x0fff_ffff).unwrap_or(usize::MAX);
+    (t & 0xf, idx, u32::try_from(t >> 32).unwrap_or(0))
+}
+
+/// rt configuration (CLI flags; see [`RtConfig::parse`]).
+#[derive(Clone, Debug)]
+pub struct RtConfig {
+    /// Anchor abstract socket name (`--anchor`).
+    pub anchor: String,
+    /// Run dir: `rt.sock`, `journal/`, `sandboxes/` (`--run-dir`).
+    pub run_dir: PathBuf,
+    /// `rustkube-launch` binary (`--launch`).
+    pub launch_bin: PathBuf,
+    /// Isolation (`--isolation full|none`).
+    pub isolation: Isolation,
+    /// cgroup parent (`--cgroup-parent`, `Full` only).
+    pub cgroup_parent: PathBuf,
+    /// Base for default log paths (`--log-root`).
+    pub log_root: PathBuf,
+    /// API uid allow-list (`--allow-uid`, repeatable; default: own uid).
+    pub allow_uids: Vec<u32>,
+    /// CRI log rotation (`--max-log-size`, `--max-log-files`).
+    pub rotation: RotationPolicy,
+    /// Journal limits (`--journal-max-bytes`, `--ring-events`).
+    pub journal: JournalLimits,
+    /// Force the `< 6.15` path (`--exit-info fallback`).
+    pub force_fallback: bool,
+    /// Generation (`RK_RT_GENERATION`, set by the anchor).
+    pub generation: u32,
+    /// Original argv (for `Reexec`).
+    pub argv: Vec<OsString>,
+}
+
+fn bad(m: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, m.to_owned())
+}
+
+impl RtConfig {
+    /// Parses rt flags.
+    ///
+    /// # Errors
+    /// Usage errors.
+    pub fn parse(args: Vec<OsString>, generation: u32) -> io::Result<Self> {
+        let mut c = Self {
+            anchor: String::new(),
+            run_dir: PathBuf::new(),
+            launch_bin: sibling_launch_bin(),
+            isolation: Isolation::Full,
+            cgroup_parent: PathBuf::from(DEFAULT_CGROUP_PARENT),
+            log_root: PathBuf::from("/var/log/pods"),
+            allow_uids: Vec::new(),
+            rotation: RotationPolicy {
+                max_size: 10 * 1024 * 1024,
+                max_files: 5,
+            },
+            journal: JournalLimits::default(),
+            force_fallback: false,
+            generation,
+            argv: args.clone(),
+        };
+        let mut it = args.into_iter();
+        while let Some(k) = it.next() {
+            let v = it.next().ok_or_else(|| bad("flag needs a value"))?;
+            c.flag(k.to_str().unwrap_or(""), v)?;
+        }
+        if c.anchor.is_empty() || !c.run_dir.is_absolute() {
+            return Err(bad("--anchor and an absolute --run-dir are required"));
+        }
+        if c.allow_uids.is_empty() {
+            c.allow_uids.push(rustix::process::geteuid().as_raw());
+        }
+        Ok(c)
+    }
+
+    fn flag(&mut self, k: &str, v: OsString) -> io::Result<()> {
+        let s = v.to_str().unwrap_or("").to_owned();
+        let n = |what: &str| s.parse::<u64>().map_err(|_| bad(what));
+        match k {
+            "--anchor" => self.anchor = s,
+            "--run-dir" => self.run_dir = PathBuf::from(v),
+            "--launch" => self.launch_bin = PathBuf::from(v),
+            "--isolation" => {
+                self.isolation = Isolation::parse(&s).ok_or_else(|| bad("bad --isolation"))?;
+            }
+            "--cgroup-parent" => self.cgroup_parent = PathBuf::from(v),
+            "--log-root" => self.log_root = PathBuf::from(v),
+            "--allow-uid" => self
+                .allow_uids
+                .push(u32::try_from(n("bad --allow-uid")?).map_err(|_| bad("uid"))?),
+            "--max-log-size" => self.rotation.max_size = n("bad --max-log-size")?,
+            "--max-log-files" => {
+                self.rotation.max_files =
+                    u32::try_from(n("bad --max-log-files")?).map_err(|_| bad("files"))?;
+            }
+            "--journal-max-bytes" => self.journal.max_bytes = n("bad --journal-max-bytes")?,
+            "--ring-events" => {
+                self.journal.ring_events =
+                    usize::try_from(n("bad --ring-events")?).map_err(|_| bad("ring"))?;
+            }
+            "--exit-info" => {
+                self.force_fallback = match s.as_str() {
+                    "auto" => false,
+                    "fallback" => true,
+                    _ => return Err(bad("bad --exit-info (auto|fallback)")),
+                };
+            }
+            _ => return Err(bad("unknown rt argument")),
+        }
+        Ok(())
+    }
+
+    /// API socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> PathBuf {
+        self.run_dir.join("rt.sock")
+    }
+}
+
+/// `rustkube-launch` next to the running binary.
+#[must_use]
+pub fn sibling_launch_bin() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("rustkube-launch")))
+        .unwrap_or_else(|| PathBuf::from("rustkube-launch"))
+}
+
+/// The supervisor.
+pub struct Rt {
+    pub(crate) cfg: RtConfig,
+    pub(crate) epoll: OwnedFd,
+    pub(crate) anchor: OwnedFd,
+    pub(crate) listener: Option<OwnedFd>,
+    pub(crate) pleg: CgroupWatcher,
+    pub(crate) journal: Journal,
+    pub(crate) support: ExitInfoSupport,
+    pub(crate) slots: Vec<Option<Live>>,
+    pub(crate) slot_gen: Vec<u32>,
+    pub(crate) by_id: BTreeMap<ContainerId, usize>,
+    pub(crate) conns: Conns,
+    pub(crate) conn_serial: Vec<u64>,
+    pub(crate) next_serial: u64,
+    pub(crate) waiters: Vec<Waiter>,
+    /// Leaves whose `rmdir` hit `EBUSY`: retried on `populated 0` and every
+    /// [`BUSY_RETRY`].
+    pub(crate) busy_leaves: BTreeMap<ContainerId, PathBuf>,
+    /// Pod cgroups whose `rmdir` hit `EBUSY` (`RemoveSandbox`): retried every
+    /// [`BUSY_RETRY`].
+    pub(crate) busy_pods: BTreeMap<PodUid, PathBuf>,
+    pub(crate) last_busy_retry: Instant,
+    /// Outbound anchor records waiting for `EPOLLOUT` (see module docs).
+    pub(crate) anchor_out: VecDeque<(Msg, Option<OwnedFd>)>,
+    pub(crate) anchor_want_out: bool,
+    /// The anchor link is unusable (hard send error / queue overflow): exit.
+    pub(crate) anchor_broken: bool,
+    /// Containers whose CRI log is known incomplete (outlives the live slot).
+    pub(crate) log_incomplete: BTreeSet<ContainerId>,
+    pub(crate) buf: Vec<u8>,
+    pub(crate) scratch: Vec<u8>,
+    pub(crate) logbuf: Vec<u8>,
+    pub(crate) reexec: bool,
+}
+
+/// Runs rt until the anchor connection closes.
+///
+/// # Errors
+/// Fatal setup failures (probe, journal, anchor connect/replay, API bind).
+pub fn run(cfg: RtConfig) -> io::Result<()> {
+    let t0 = Instant::now();
+    let pid = rustix::process::getpid().as_raw_nonzero().get();
+    rustkube_anchor::log::nonblocking_stdout();
+    emit!(
+        "RK rt start gen={} pid={pid} isolation={}",
+        cfg.generation,
+        cfg.isolation.as_arg()
+    );
+    let support = probe_support(cfg.force_fallback)?;
+    let (journal, report) = Journal::open(&cfg.run_dir.join("journal"), cfg.journal)?;
+    emit!(
+        "RK rt journal_loaded records={} events={} truncated_bytes={} head_seq={} sandboxes={} containers={}",
+        report.records,
+        report.events,
+        report.truncated_bytes,
+        journal.head_seq(),
+        journal.state().sandboxes.len(),
+        journal.state().containers.len()
+    );
+    let anchor = connect_anchor(&cfg.anchor)?;
+    let mut rt = Rt::assemble(cfg, support, journal, anchor)?;
+    if rt.cfg.isolation == Isolation::Full {
+        let ctl = crate::cgroup::prepare_delegating(&rt.cfg.cgroup_parent)?;
+        emit!(
+            "RK rt cgroup_parent path={} controllers=\"{ctl}\"",
+            rt.cfg.cgroup_parent.display()
+        );
+    }
+    rt.recover()?;
+    rt.bind_api()?;
+    emit!(
+        "RK rt ready gen={} pid={pid} containers={} head_seq={} socket={} took_ms={}",
+        rt.cfg.generation,
+        rt.by_id.len(),
+        rt.journal.head_seq(),
+        rt.cfg.socket_path().display(),
+        t0.elapsed().as_millis()
+    );
+    rt.event_loop()?;
+    if rt.reexec { rt.do_reexec() } else { Ok(()) }
+}
+
+fn probe_support(force_fallback: bool) -> io::Result<ExitInfoSupport> {
+    let (kernel, release) = KernelVersion::running();
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.args(["--probe-exit", "42"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let probe = exitinfo::probe(&mut cmd, 42)?;
+    let support = if force_fallback {
+        ExitInfoSupport::IoctlWithoutExit
+    } else {
+        probe.support
+    };
+    emit!(
+        "RK rt kernel uname={release} expected={} probe={} ioctl={:?} effective={}",
+        kernel.map_or("unparsed", |k| ExitInfoSupport::expected_for(k).as_str()),
+        probe.support.as_str(),
+        probe.outcome,
+        if force_fallback {
+            "forced-fallback"
+        } else {
+            support.as_str()
+        }
+    );
+    Ok(support)
+}
+
+fn connect_anchor(name: &str) -> io::Result<OwnedFd> {
+    let addr = SocketAddrUnix::new_abstract_name(name.as_bytes())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = transport::seqpacket(false)?;
+        match rustix::net::connect(&s, &addr) {
+            Ok(()) => {
+                set_nonblocking(&s)?;
+                return Ok(s);
+            }
+            Err(e) if Instant::now() < deadline => {
+                emit!("RK rt anchor_connect_retry err={e}");
+                crate::util::pause(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Adoption decision for one replayed anchor entry (pure; see the module table).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reconcile {
+    /// Supervise it (journal state stays).
+    Adopt,
+    /// Journal-`Created` but parked: an uncommitted launch (`ContainerStarted` is
+    /// journaled *before* the launcher's commit ACK). Kill, journal `Exited{128}`,
+    /// drain, `Remove`.
+    RollbackUncommitted,
+    /// Exit already journaled: drain the pipes, then `Remove`.
+    Drain,
+    /// Not in the journal: kill, drain, `Remove`.
+    KillUntracked,
+}
+
+/// Decides how to treat an anchor entry given the journal state for its id.
+#[must_use]
+pub fn reconcile_entry(
+    journal_state: Option<(crate::api::ContainerState, i32)>,
+    pid: i32,
+) -> Reconcile {
+    use crate::api::ContainerState as S;
+    match journal_state {
+        Some((S::Running, p)) if p == pid => Reconcile::Adopt,
+        Some((S::Created, _)) => Reconcile::RollbackUncommitted,
+        Some((S::Exited, p)) if p == pid => Reconcile::Drain,
+        _ => Reconcile::KillUntracked,
+    }
+}
+
+impl Rt {
+    /// Builds an idle supervisor around an opened journal and a connected anchor
+    /// socket: fresh `epoll` (anchor + PLEG registered), empty tables. No recovery, no
+    /// API socket (see [`run`]).
+    ///
+    /// # Errors
+    /// `epoll_create` / `inotify_init` / `epoll_ctl` failure.
+    pub(crate) fn assemble(
+        cfg: RtConfig,
+        support: ExitInfoSupport,
+        journal: Journal,
+        anchor: OwnedFd,
+    ) -> io::Result<Self> {
+        let rt = Rt {
+            epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
+            anchor,
+            listener: None,
+            pleg: CgroupWatcher::new()?,
+            journal,
+            support,
+            slots: Vec::new(),
+            slot_gen: Vec::new(),
+            by_id: BTreeMap::new(),
+            conns: Conns::default(),
+            conn_serial: Vec::new(),
+            next_serial: 1,
+            waiters: Vec::new(),
+            busy_leaves: BTreeMap::new(),
+            busy_pods: BTreeMap::new(),
+            last_busy_retry: Instant::now(),
+            anchor_out: VecDeque::new(),
+            anchor_want_out: false,
+            anchor_broken: false,
+            log_incomplete: BTreeSet::new(),
+            buf: vec![0; 64 * 1024],
+            scratch: Vec::with_capacity(64 * 1024),
+            logbuf: Vec::with_capacity(64 * 1024),
+            reexec: false,
+            cfg,
+        };
+        epoll::add(
+            &rt.epoll,
+            &rt.anchor,
+            epoll::EventData::new_u64(tag(K_ANCHOR, 0, 0)),
+            epoll::EventFlags::IN | epoll::EventFlags::RDHUP,
+        )?;
+        epoll::add(
+            &rt.epoll,
+            rt.pleg.fd(),
+            epoll::EventData::new_u64(tag(K_PLEG, 0, 0)),
+            epoll::EventFlags::IN,
+        )?;
+        Ok(rt)
+    }
+}
+
+impl Rt {
+    /// Anchor `recv` with a deadline (the socket is non-blocking).
+    pub(crate) fn anchor_recv(&self, timeout: Duration) -> io::Result<(Msg, wire::Fds)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match wire::recv(&self.anchor) {
+                Ok(Some(x)) => return Ok(x),
+                Ok(None) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "anchor closed",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "anchor timeout"));
+                    }
+                    let _ = crate::util::wait_readable(&self.anchor, left);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Records a `Reaped` note (`< 6.15` fallback status).
+    pub(crate) fn note_reaped(&mut self, msg: &Msg) {
+        if let Some(l) = self.live_mut(&msg.id) {
+            if l.pid == msg.pid {
+                l.anchor_status = msg.status;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn recover(&mut self) -> io::Result<()> {
+        let t0 = Instant::now();
+        self.anchor_send_sync(&Msg::bare(Op::Hello), &[], ANCHOR_TIMEOUT)?;
+        let mut entries = Vec::new();
+        // Exits the anchor reaped while the replay was in flight: applied after
+        // adoption (an `Entry` sent before the reap carries no status).
+        let mut reaped_notes = Vec::new();
+        let capacity = loop {
+            let (msg, mut fds) = self.anchor_recv(ANCHOR_TIMEOUT)?;
+            match msg.op {
+                Op::Entry => {
+                    let fds3 = fds
+                        .take3()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "entry fds"))?;
+                    entries.push((msg, fds3));
+                }
+                Op::Reaped => reaped_notes.push(msg),
+                Op::End => break msg.aux2,
+                _ => {}
+            }
+        };
+        let mut seen = BTreeSet::new();
+        let (mut adopted, mut drained, mut killed, mut uncommitted) = (0u32, 0u32, 0u32, 0u32);
+        for (msg, fds3) in entries {
+            let rec = self
+                .journal
+                .state()
+                .containers
+                .get(&msg.id)
+                .map(|c| (c.state, c.pid));
+            let decision = reconcile_entry(rec, msg.pid);
+            if decision != Reconcile::KillUntracked {
+                seen.insert(msg.id);
+            }
+            match decision {
+                Reconcile::Adopt => adopted += 1,
+                Reconcile::Drain => drained += 1,
+                Reconcile::RollbackUncommitted | Reconcile::KillUntracked => {
+                    let _ =
+                        rustix::process::pidfd_send_signal(&fds3[0], rustix::process::Signal::KILL);
+                }
+            }
+            let i = self.adopt(
+                msg.id,
+                msg.pid,
+                fds3,
+                msg.status,
+                msg.flags & wire::flags::LOG_ERROR != 0,
+                true,
+            )?;
+            match decision {
+                Reconcile::Adopt => {}
+                Reconcile::Drain => self.mark_exit_done(i),
+                Reconcile::KillUntracked => {
+                    killed += 1;
+                    self.mark_exit_done(i);
+                }
+                Reconcile::RollbackUncommitted => {
+                    uncommitted += 1;
+                    if let Some(leaf) = self.live(&msg.id).and_then(|l| l.leaf.clone()) {
+                        let _ = crate::cgroup::kill_all(&leaf);
+                    }
+                    let exit = pleg::classify_exit(
+                        exitinfo::WaitStatus::Exited(crate::supervise::START_FAILED_EXIT),
+                        ExitVia::Synthesized,
+                        0,
+                        now_ns(),
+                    );
+                    self.append(EventKind::ContainerExited { id: msg.id, exit })?;
+                    self.mark_exit_done(i);
+                }
+            }
+        }
+        for note in &reaped_notes {
+            self.note_reaped(note);
+        }
+        let lost: Vec<ContainerId> = self
+            .journal
+            .state()
+            .containers
+            .iter()
+            .filter(|(id, c)| c.state == crate::api::ContainerState::Running && !seen.contains(*id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &lost {
+            // Whatever is left of it is untracked: kill the leaf, park it for removal.
+            let leaf = self
+                .journal
+                .state()
+                .containers
+                .get(id)
+                .and_then(|c| c.spec.pod_uid.as_ref())
+                .and_then(|p| self.existing_leaf_for(p, id));
+            if let Some(leaf) = leaf {
+                let _ = crate::cgroup::kill_all(&leaf);
+                let _ = self.remove_leaf(*id, leaf);
+            }
+            let exit = pleg::classify_exit(
+                exitinfo::WaitStatus::Other(exitinfo::UNKNOWN_EXIT_CODE << 8),
+                ExitVia::Unknown,
+                0,
+                now_ns(),
+            );
+            self.append(EventKind::ContainerExited { id: *id, exit })?;
+        }
+        let orphan_sandboxes = self.sweep_orphan_sandboxes();
+        let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
+        // Crash-window exits resolve now (bounded by the pending deadline).
+        let pending: Vec<usize> = (0..self.slots.len()).collect();
+        let mut crash_window_exits = 0u32;
+        for i in pending {
+            self.check_exit(i);
+            if self
+                .slots
+                .get(i)
+                .and_then(Option::as_ref)
+                .is_some_and(|l| l.exit_pending().is_some())
+            {
+                crash_window_exits += 1;
+            }
+            self.resolve_blocking(i);
+        }
+        emit!(
+            "RK rt recovery_done gen={} entries={} adopted={adopted} uncommitted_rolled_back={uncommitted} drained={drained} killed_untracked={killed} lost={} crash_window_exits={crash_window_exits} reaped_during_replay={} orphan_sandboxes={orphan_sandboxes} orphan_pod_cgroups={orphan_pod_cgroups} anchor_capacity={capacity} head_seq={} took_us={}",
+            self.cfg.generation,
+            seen.len(),
+            lost.len(),
+            reaped_notes.len(),
+            self.journal.head_seq(),
+            t0.elapsed().as_micros()
+        );
+        Ok(())
+    }
+
+    /// Removes `<run_dir>/sandboxes/<pod>` directories (unpinning their namespaces)
+    /// and pod cgroups that the journal does not know: leftovers of a crash inside
+    /// `CreateSandbox` between pinning and journaling. Returns how many were swept.
+    fn sweep_orphan_sandboxes(&mut self) -> u32 {
+        let dir = self.cfg.run_dir.join("sandboxes");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        let mut n = 0;
+        for e in rd.flatten() {
+            let Some(pod) = e.file_name().to_str().and_then(PodUid::new) else {
+                continue;
+            };
+            if self.journal.state().sandboxes.contains_key(&pod) {
+                continue;
+            }
+            let unpinned = crate::launch::unpin_sandbox(&e.path());
+            let _ = std::fs::remove_dir(e.path());
+            if self.cfg.isolation == Isolation::Full {
+                if let Ok(cg) = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, &pod) {
+                    self.remove_pod_cgroup(pod.clone(), cg);
+                }
+            }
+            emit!("RK rt orphan_sandbox_swept pod={pod} ns_unpinned={unpinned}");
+            n += 1;
+        }
+        n
+    }
+
+    /// Removes `pod-<uid>` cgroups directly under `--cgroup-parent` that the journal
+    /// has no sandbox for (whatever runs in them is untracked: `cgroup.kill`), so a
+    /// crash between removing a sandbox dir and its pod cgroup never leaks the pod
+    /// cgroup. Returns how many were found.
+    fn sweep_orphan_pod_cgroups(&mut self) -> u32 {
+        if self.cfg.isolation != Isolation::Full {
+            return 0;
+        }
+        let Ok(rd) = std::fs::read_dir(&self.cfg.cgroup_parent) else {
+            return 0;
+        };
+        let orphans: Vec<(PodUid, PathBuf)> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| {
+                let name = e.file_name();
+                let pod = PodUid::new(name.to_str()?.strip_prefix("pod-")?)?;
+                let path = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, &pod).ok()?;
+                (path == e.path()).then_some((pod, path))
+            })
+            .filter(|(pod, _)| {
+                !self.journal.state().sandboxes.contains_key(pod)
+                    && !self.busy_pods.contains_key(pod)
+            })
+            .collect();
+        let n = u32::try_from(orphans.len()).unwrap_or(u32::MAX);
+        for (pod, path) in orphans {
+            let killed = crate::cgroup::kill_all(&path).is_ok();
+            let r = self.remove_pod_cgroup(pod.clone(), path);
+            emit!(
+                "RK rt orphan_pod_cgroup_swept pod={pod} killed={} result={r}",
+                u8::from(killed)
+            );
+        }
+        n
+    }
+
+    /// One pod-cgroup removal attempt; `Busy` ones are retried every [`BUSY_RETRY`].
+    /// Empty child cgroups (leftover leaves nothing tracks any more) are `rmdir`ed
+    /// first; populated ones just keep the pod `Busy`.
+    pub(crate) fn remove_pod_cgroup(&mut self, pod: PodUid, path: PathBuf) -> &'static str {
+        if let Ok(rd) = std::fs::read_dir(&path) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = std::fs::remove_dir(e.path());
+                }
+            }
+        }
+        match crate::cgroup::try_remove(&path) {
+            Ok(crate::cgroup::Removal::Removed) => {
+                self.busy_pods.remove(&pod);
+                "removed"
+            }
+            Ok(crate::cgroup::Removal::Absent) => {
+                self.busy_pods.remove(&pod);
+                "absent"
+            }
+            Ok(crate::cgroup::Removal::Busy) | Err(_) => {
+                self.busy_pods.insert(pod, path);
+                "busy(retry)"
+            }
+        }
+    }
+
+    /// One queued pod-cgroup retry. Re-checks first that the pod is **not** a live
+    /// journal sandbox: if it is (a recreated sandbox reusing the UID), the entry is
+    /// dropped without touching the directory, so a stale retry can never remove the
+    /// leaves of — or kill — a live sandbox's containers.
+    pub(crate) fn retry_busy_pod(&mut self, pod: PodUid, dir: PathBuf) -> &'static str {
+        if self.journal.state().sandboxes.contains_key(&pod) {
+            self.busy_pods.remove(&pod);
+            return "dropped(live_sandbox)";
+        }
+        self.remove_pod_cgroup(pod, dir)
+    }
+
+    /// Safety net for a missed `populated 0` wakeup: retries every parked leaf and pod
+    /// cgroup at most once per [`BUSY_RETRY`].
+    fn retry_busy(&mut self) {
+        if (self.busy_leaves.is_empty() && self.busy_pods.is_empty())
+            || self.last_busy_retry.elapsed() < BUSY_RETRY
+        {
+            return;
+        }
+        self.last_busy_retry = Instant::now();
+        let leaves: Vec<ContainerId> = self.busy_leaves.keys().copied().collect();
+        for id in leaves {
+            self.retry_busy_leaf(&id);
+        }
+        let pods: Vec<(PodUid, PathBuf)> = self
+            .busy_pods
+            .iter()
+            .map(|(p, d)| (p.clone(), d.clone()))
+            .collect();
+        for (pod, dir) in pods {
+            let r = self.retry_busy_pod(pod.clone(), dir);
+            if r != "busy(retry)" {
+                emit!("RK rt pod_cgroup_retry pod={pod} result={r}");
+            }
+        }
+    }
+
+    /// Sends (or queues) an outbound anchor control record; never drops it.
+    pub(crate) fn anchor_send(&mut self, msg: Msg, fd: Option<OwnedFd>) {
+        if self.anchor_broken {
+            return;
+        }
+        if self.anchor_out.is_empty() {
+            let fds: Vec<BorrowedFd<'_>> = fd.iter().map(AsFd::as_fd).collect();
+            match wire::send(&self.anchor, &msg, &fds) {
+                Ok(()) => return,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return self.anchor_failed("send_failed", &e),
+            }
+        }
+        if self.anchor_out.len() >= ANCHOR_QUEUE_MAX {
+            let e = io::Error::other(format!("{ANCHOR_QUEUE_MAX} records pending"));
+            return self.anchor_failed("queue_overflow", &e);
+        }
+        self.anchor_out.push_back((msg, fd));
+        self.arm_anchor_out(true);
+    }
+
+    /// Drains the outbound queue until empty or `EAGAIN`.
+    fn flush_anchor(&mut self) {
+        while let Some((msg, fd)) = self.anchor_out.front() {
+            let sent = {
+                let fds: Vec<BorrowedFd<'_>> = fd.iter().map(AsFd::as_fd).collect();
+                wire::send(&self.anchor, msg, &fds)
+            };
+            match sent {
+                Ok(()) => {
+                    self.anchor_out.pop_front();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return self.anchor_failed("send_failed", &e),
+            }
+        }
+        let want = !self.anchor_out.is_empty();
+        self.arm_anchor_out(want);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn anchor_failed(&mut self, why: &str, e: &io::Error) {
+        emit!(
+            "RK rt anchor_link_failed reason={why} err={e} queued={} exiting=1",
+            self.anchor_out.len()
+        );
+        self.anchor_broken = true;
+    }
+
+    fn arm_anchor_out(&mut self, want: bool) {
+        if self.anchor_want_out == want {
+            return;
+        }
+        let mut f = epoll::EventFlags::IN | epoll::EventFlags::RDHUP;
+        if want {
+            f |= epoll::EventFlags::OUT;
+        }
+        if epoll::modify(
+            &self.epoll,
+            &self.anchor,
+            epoll::EventData::new_u64(tag(K_ANCHOR, 0, 0)),
+            f,
+        )
+        .is_ok()
+        {
+            self.anchor_want_out = want;
+        }
+    }
+
+    /// Synchronous send for the commit path (`Hello`, `Store`): drains the queue first
+    /// (ordering: a queued `Remove` precedes a later `Store`), then sends `msg`,
+    /// waiting for writability up to `timeout`.
+    ///
+    /// # Errors
+    /// Broken link, hard send error, or timeout.
+    pub(crate) fn anchor_send_sync(
+        &mut self,
+        msg: &Msg,
+        fds: &[BorrowedFd<'_>],
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.flush_anchor();
+            if self.anchor_broken {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "anchor link broken",
+                ));
+            }
+            if self.anchor_out.is_empty() {
+                match wire::send(&self.anchor, msg, fds) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "anchor send timeout",
+                ));
+            }
+            let _ = crate::util::wait_writable(&self.anchor, left);
+        }
+    }
+
+    fn bind_api(&mut self) -> io::Result<()> {
+        crate::journal::prepare_private_dir(&self.cfg.run_dir)?;
+        let l = transport::listen(&self.cfg.socket_path())?;
+        epoll::add(
+            &self.epoll,
+            &l,
+            epoll::EventData::new_u64(tag(K_LISTENER, 0, 0)),
+            epoll::EventFlags::IN,
+        )?;
+        self.listener = Some(l);
+        Ok(())
+    }
+
+    /// Appends to the journal (events stream to subscribers at the end of the loop
+    /// turn). Atomic: on error nothing changed (see [`Journal::append`]).
+    ///
+    /// # Errors
+    /// The journal's validation or write error.
+    pub(crate) fn append(&mut self, kind: EventKind) -> io::Result<crate::api::Event> {
+        self.journal.append(kind, now_ns()).inspect_err(|e| {
+            emit!(
+                "RK rt journal_append_failed err={e} head_seq={} write_errors={}",
+                self.journal.head_seq(),
+                self.journal.write_errors()
+            );
+        })
+    }
+
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut t: Option<Duration> = (!self.busy_leaves.is_empty() || !self.busy_pods.is_empty())
+            .then(|| BUSY_RETRY.saturating_sub(self.last_busy_retry.elapsed()));
+        for l in self.slots.iter().flatten() {
+            let d = if l.exit_pending().is_some() {
+                Some(PENDING_TICK)
+            } else {
+                let persist = l.needs_log_persist().then(|| {
+                    l.log_persist_retry_at
+                        .map_or(Duration::ZERO, |t| t.saturating_duration_since(now))
+                });
+                let stop = l.stop_deadline.map(|d| d.saturating_duration_since(now));
+                match (persist, stop) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            };
+            t = match (t, d) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        t
+    }
+
+    fn event_loop(&mut self) -> io::Result<()> {
+        let mut events: Vec<epoll::Event> = Vec::with_capacity(256);
+        let mut hits = Vec::new();
+        while !self.reexec {
+            let ts = self.timeout().map(|d| rustix::event::Timespec {
+                tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(d.subsec_nanos()),
+            });
+            events.clear();
+            match epoll::wait(
+                &self.epoll,
+                rustix::buffer::spare_capacity(&mut events),
+                ts.as_ref(),
+            ) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+            for ev in &events {
+                let (kind, idx, generation) = untag(ev.data.u64());
+                match kind {
+                    K_ANCHOR => {
+                        let flags = ev.flags;
+                        if flags.contains(epoll::EventFlags::OUT) {
+                            self.flush_anchor();
+                        }
+                        if !self.anchor_ready() {
+                            emit!("RK rt anchor_closed gen={} exiting", self.cfg.generation);
+                            return Ok(());
+                        }
+                    }
+                    K_LISTENER => self.accept(),
+                    K_PLEG => self.pleg.drain(&mut hits),
+                    K_CONN => self.conn_ready(idx, ev.flags),
+                    K_PIDFD | K_STDOUT | K_STDERR => self.container_ready(kind, idx, generation),
+                    _ => {}
+                }
+            }
+            if !hits.is_empty() {
+                self.pleg_hits(&hits);
+                hits.clear();
+            }
+            self.tick();
+            if self.anchor_broken {
+                emit!(
+                    "RK rt anchor_link_broken gen={} exiting (anchor respawns + replays)",
+                    self.cfg.generation
+                );
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Time-driven work after every wakeup: pending exits, stop deadlines,
+    /// `log_incomplete` journal retries (running or done, rate-limited), finalizing
+    /// drained containers, answering waiters, streaming events.
+    pub(crate) fn tick(&mut self) {
+        for i in 0..self.slots.len() {
+            self.stop_deadline(i);
+            self.try_resolve(i);
+            self.retry_log_persist(i);
+            self.maybe_finalize(i);
+        }
+        self.retry_busy();
+        self.wake_waiters();
+        for i in self.conns.indices() {
+            let flow = match self.conns.get_mut(i) {
+                Some(c) if c.next_seq.is_some() => c.pump_events(&self.journal, &mut self.scratch),
+                _ => continue,
+            };
+            self.after_flow(i, flow);
+        }
+    }
+
+    /// Returns `false` when the anchor connection is gone.
+    fn anchor_ready(&mut self) -> bool {
+        loop {
+            match wire::recv(&self.anchor) {
+                Ok(Some((m, _))) => {
+                    if m.op == Op::Reaped {
+                        self.note_reaped(&m);
+                    }
+                }
+                Ok(None) => return false,
+                Err(e) => return e.kind() == io::ErrorKind::WouldBlock,
+            }
+        }
+    }
+
+    fn accept(&mut self) {
+        loop {
+            let Some(l) = &self.listener else { return };
+            let fd = match rustix::net::accept_with(l, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)
+            {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return,
+            };
+            let Ok(cred) = rustix::net::sockopt::socket_peercred(&fd) else {
+                continue;
+            };
+            let (uid, pid) = (cred.uid.as_raw(), cred.pid.as_raw_nonzero().get());
+            if !crate::server::uid_allowed(uid, &self.cfg.allow_uids) {
+                emit!("RK rt api_peer_rejected uid={uid} pid={pid}");
+                continue;
+            }
+            let Some(i) = self.conns.insert(Conn::new(fd, (uid, pid))) else {
+                emit!("RK rt api_conn_limit uid={uid} pid={pid}");
+                continue;
+            };
+            if self.conn_serial.len() <= i {
+                self.conn_serial.resize(i + 1, 0);
+            }
+            if let Some(s) = self.conn_serial.get_mut(i) {
+                *s = self.next_serial;
+            }
+            self.next_serial += 1;
+            let ok = self.conns.get_mut(i).is_some_and(|c| {
+                epoll::add(
+                    &self.epoll,
+                    &c.fd,
+                    epoll::EventData::new_u64(tag(K_CONN, i, 0)),
+                    epoll::EventFlags::IN | epoll::EventFlags::RDHUP,
+                )
+                .is_ok()
+            });
+            if !ok {
+                self.conns.take(i);
+            }
+        }
+    }
+
+    pub(crate) fn drop_conn(&mut self, i: usize) {
+        if let Some(c) = self.conns.take(i) {
+            let _ = epoll::delete(&self.epoll, &c.fd);
+        }
+        if let Some(s) = self.conn_serial.get_mut(i) {
+            *s = 0;
+        }
+    }
+
+    /// Applies the flow result of a send/flush (`EPOLLOUT` interest or drop).
+    pub(crate) fn after_flow(&mut self, i: usize, flow: Flow) {
+        if flow == Flow::Drop {
+            return self.drop_conn(i);
+        }
+        let want = flow == Flow::Blocked;
+        if let Some(c) = self.conns.get_mut(i) {
+            if c.want_out != want {
+                let mut f = epoll::EventFlags::IN | epoll::EventFlags::RDHUP;
+                if want {
+                    f |= epoll::EventFlags::OUT;
+                }
+                let _ = epoll::modify(
+                    &self.epoll,
+                    &c.fd,
+                    epoll::EventData::new_u64(tag(K_CONN, i, 0)),
+                    f,
+                );
+                c.want_out = want;
+            }
+        }
+    }
+
+    fn conn_ready(&mut self, i: usize, flags: epoll::EventFlags) {
+        if flags.contains(epoll::EventFlags::OUT) {
+            let flow = match self.conns.get_mut(i) {
+                Some(c) => match c.flush() {
+                    Flow::Drained if c.next_seq.is_some() => {
+                        c.pump_events(&self.journal, &mut self.scratch)
+                    }
+                    f => f,
+                },
+                None => return,
+            };
+            self.after_flow(i, flow);
+        }
+        for _ in 0..32 {
+            let Some(c) = self.conns.get_mut(i) else {
+                return;
+            };
+            match transport::recv_frame(&c.fd, &mut self.buf) {
+                Ok(Some((n, fds))) => {
+                    drop(fds); // requests never carry fds
+                    let frame = self.buf.get(..n).map(crate::api::decode_frame);
+                    match frame {
+                        Some(Ok(Frame::Request { req_id, req })) => self.handle(i, req_id, req),
+                        _ => {
+                            emit!("RK rt api_protocol_error conn={i}");
+                            return self.drop_conn(i);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Ok(None) | Err(_) => return self.drop_conn(i),
+            }
+        }
+    }
+
+    /// Current serial of connection slot `i` (0 = closed).
+    pub(crate) fn serial(&self, i: usize) -> u64 {
+        self.conn_serial.get(i).copied().unwrap_or(0)
+    }
+
+    fn pleg_hits(&mut self, hits: &[pleg::PlegHit]) {
+        let targets = pleg::rescan_targets(
+            hits,
+            self.pleg.watched().chain(self.busy_leaves.keys().copied()),
+        );
+        for (id, kind) in targets {
+            match kind {
+                pleg::WatchKind::MemoryEvents => self.refresh_oom(&id),
+                pleg::WatchKind::CgroupEvents => self.retry_busy_leaf(&id),
+            }
+        }
+    }
+
+    /// `Reexec`: flush partial log lines as `P` records, then `execve` ourselves (same
+    /// pid, so the anchor accepts the reconnect and replays every slot).
+    fn do_reexec(&mut self) -> io::Result<()> {
+        for i in 0..self.slots.len() {
+            self.flush_partials(i);
+        }
+        emit!(
+            "RK rt reexec gen={} pid={}",
+            self.cfg.generation,
+            rustix::process::getpid().as_raw_nonzero()
+        );
+        let err = std::os::unix::process::CommandExt::exec(
+            Command::new("/proc/self/exe")
+                .args(&self.cfg.argv)
+                .env("RK_RT_GENERATION", self.cfg.generation.to_string()),
+        );
+        Err(err)
+    }
+
+    /// Path of the leaf for `(pod, id)` when running with cgroups (new launches).
+    pub(crate) fn leaf_for(&self, pod: &PodUid, id: &ContainerId) -> Option<PathBuf> {
+        if self.cfg.isolation != Isolation::Full {
+            return None;
+        }
+        crate::ids::container_leaf(&self.cfg.cgroup_parent, pod, id).ok()
+    }
+
+    /// Leaf of an existing (adopted / recovered / removed) container: `ctr-<id>`, or
+    /// an existing pre-R2 `<id>` leaf ([`crate::ids::resolve_existing_leaf`]).
+    pub(crate) fn existing_leaf_for(&self, pod: &PodUid, id: &ContainerId) -> Option<PathBuf> {
+        if self.cfg.isolation != Isolation::Full {
+            return None;
+        }
+        let leaf = crate::ids::resolve_existing_leaf(&self.cfg.cgroup_parent, pod, id).ok()?;
+        if leaf.file_name().and_then(|n| n.to_str()) == Some(id.as_str()) {
+            emit!("RK rt legacy_leaf id={id} path={}", leaf.display());
+        }
+        Some(leaf)
+    }
+
+    /// Sandbox ns-pin directory.
+    pub(crate) fn sandbox_path(&self, pod: &PodUid) -> Option<PathBuf> {
+        crate::ids::sandbox_dir(&self.cfg.run_dir, pod).ok()
+    }
+
+    /// Default CRI log path: `<log_root>/<pod_uid>/<id>.log`.
+    pub(crate) fn default_log_path(&self, pod: &PodUid, id: &ContainerId) -> Option<PathBuf> {
+        let dir = crate::ids::child_path(&self.cfg.log_root, pod.as_str()).ok()?;
+        crate::ids::child_path(&dir, &format!("{id}.log")).ok()
+    }
+
+    /// Registers `fd` in epoll.
+    pub(crate) fn epoll_add<Fd: AsFd>(&self, fd: Fd, t: u64) -> io::Result<()> {
+        Ok(epoll::add(
+            &self.epoll,
+            fd,
+            epoll::EventData::new_u64(t),
+            epoll::EventFlags::IN,
+        )?)
+    }
+
+    /// Run-dir path helper used by sandboxes.
+    pub(crate) fn run_dir(&self) -> &Path {
+        &self.cfg.run_dir
+    }
+}
+
+/// Test-only: an idle [`Rt`] (`--isolation none`) over a fresh run dir, with a
+/// socketpair standing in for the anchor (the peer end is returned for inspection).
+#[cfg(test)]
+pub(crate) mod testkit {
+    use super::*;
+
+    /// `(rt, anchor_peer, dir)`; `dir` holds `journal/`, `logs/` (the `--log-root`)
+    /// and `cg/` (the `--cgroup-parent`).
+    pub(crate) fn rt(tag: &str) -> (Rt, OwnedFd, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("rk-rt-{tag}-{}-{}", std::process::id(), now_ns()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let arg = |p: &Path| OsString::from(p.as_os_str());
+        let cfg = RtConfig::parse(
+            vec![
+                "--anchor".into(),
+                "test".into(),
+                "--run-dir".into(),
+                arg(&dir),
+                "--isolation".into(),
+                "none".into(),
+                "--log-root".into(),
+                arg(&dir.join("logs")),
+                "--cgroup-parent".into(),
+                arg(&dir.join("cg")),
+            ],
+            1,
+        )
+        .unwrap();
+        let (journal, _) = Journal::open(&dir.join("journal"), JournalLimits::default()).unwrap();
+        let (ours, peer) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        let rt = Rt::assemble(cfg, ExitInfoSupport::Supported, journal, ours).unwrap();
+        (rt, peer, dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ContainerState as S;
+
+    #[test]
+    fn tags_roundtrip() {
+        for (k, i, g) in [
+            (K_PIDFD, 0usize, 0u32),
+            (K_STDERR, 12_345, u32::MAX),
+            (K_CONN, 63, 7),
+        ] {
+            assert_eq!(untag(tag(k, i, g)), (k, i, g));
+        }
+    }
+
+    #[test]
+    fn reconcile_matrix() {
+        assert_eq!(
+            reconcile_entry(Some((S::Running, 10)), 10),
+            Reconcile::Adopt
+        );
+        assert_eq!(
+            reconcile_entry(Some((S::Running, 11)), 10),
+            Reconcile::KillUntracked
+        );
+        assert_eq!(
+            reconcile_entry(Some((S::Created, 0)), 10),
+            Reconcile::RollbackUncommitted
+        );
+        assert_eq!(reconcile_entry(Some((S::Exited, 10)), 10), Reconcile::Drain);
+        assert_eq!(reconcile_entry(None, 10), Reconcile::KillUntracked);
+    }
+
+    #[test]
+    fn config_parse() {
+        let a: Vec<OsString> = [
+            "--anchor",
+            "a",
+            "--run-dir",
+            "/run/rk",
+            "--isolation",
+            "none",
+            "--allow-uid",
+            "7",
+            "--max-log-size",
+            "4096",
+            "--max-log-files",
+            "2",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let c = RtConfig::parse(a, 3).unwrap();
+        assert_eq!(
+            (
+                c.isolation,
+                c.allow_uids.as_slice(),
+                c.rotation.max_size,
+                c.rotation.max_files
+            ),
+            (Isolation::None, &[7][..], 4096, 2)
+        );
+        assert_eq!(c.socket_path(), PathBuf::from("/run/rk/rt.sock"));
+        assert!(RtConfig::parse(vec!["--anchor".into(), "a".into()], 1).is_err());
+        assert!(RtConfig::parse(vec!["--bogus".into(), "x".into()], 1).is_err());
+    }
+}

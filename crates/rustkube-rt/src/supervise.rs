@@ -1,0 +1,1488 @@
+//! Per-container supervision inside [`Rt`]: launch commit protocol, adoption, exit
+//! resolution, CRI log pumping, stop deadlines, exec/attach, and teardown.
+//!
+//! Launch commit protocol (rt ↔ `rustkube-launch` ↔ anchor):
+//!
+//! 1. the launcher hands back `Launched` + fds and **keeps holding** the payload
+//!    (leaf rollback armed);
+//! 2. rt `Store`s the fds and waits for the anchor's `StoreAck`;
+//! 3. rt adopts the fds into its epoll set;
+//! 4. rt journals `ContainerStarted`;
+//! 5. only then rt sends the launcher its 1-record commit ACK ([`launch::COMMIT`]),
+//!    and the launcher exits (the payload reparents to the anchor). The start counts
+//!    as committed only once the launcher **exited with status 0** — a launcher whose
+//!    own commit timeout already fired accepts the ACK into its socket buffer but has
+//!    rolled the payload back and exits non-zero ([`Rt::commit_launcher`]).
+//!
+//! A failure in 1–4 rolls back: rt closes the launcher socket (EOF ⇒ the launcher
+//! `SIGKILL`s + reaps the payload and `cgroup.kill`s + removes the leaf), releases any
+//! anchor slot, and journals `Exited{128, Error, via=synthesized}`. If rt *dies*
+//! anywhere before 5, the launcher sees EOF and does the same, and the next rt
+//! generation treats a journal-`Created` container that the anchor still holds as an
+//! uncommitted launch ([`crate::rt::Reconcile::RollbackUncommitted`]).
+//!
+//! Exit ordering: `ContainerExited` is journaled as soon as the status is resolved;
+//! the anchor slot is released (`Remove`) only after **both** pipes reached EOF, so a
+//! crash in between re-adopts the pipes and no log byte is dropped.
+
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Instant, SystemTime};
+
+use rustix::event::epoll;
+use rustix::net::{AddressFamily, SocketFlags, SocketType};
+use rustix::process::Signal;
+
+use crate::api::{ContainerSpec, ContainerState, ErrorCode, EventKind, ExitVia};
+use crate::cgroup::{self, LeafLimits, Removal};
+use crate::crilog::{CriLog, LineSplitter, StreamKind};
+use crate::emit;
+use crate::exitinfo::{self, ExitResolution, WaitStatus};
+use crate::ids::{ContainerId, PodUid};
+use crate::launch::{self, Isolation, LaunchSpec};
+use crate::pleg;
+use crate::rt::{self, K_PIDFD, K_STDERR, K_STDOUT, Rt, tag};
+use crate::util::{now_ns, set_nonblocking, wait_readable};
+use crate::wire::{self, Msg, Op};
+
+/// Max concurrent attach readers per container.
+pub const MAX_ATTACH: usize = 8;
+/// Exit code journaled for a container whose start failed (CRI `StartError`).
+pub const START_FAILED_EXIT: i32 = 128;
+
+/// API error with a message.
+pub type ApiErr = (ErrorCode, String);
+
+#[cold]
+#[inline(never)]
+pub(crate) fn api_err(code: ErrorCode, msg: impl Into<String>) -> ApiErr {
+    (code, msg.into())
+}
+
+/// Exit phase of a live container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// pidfd not readable yet.
+    Running,
+    /// pidfd fired at the instant; status not resolved yet.
+    Pending(Instant),
+    /// Exit journaled.
+    Done,
+}
+
+/// Runtime handles of a started container.
+#[derive(Debug)]
+pub struct Live {
+    pub(crate) id: ContainerId,
+    pub(crate) pod: Option<PodUid>,
+    pub(crate) pid: i32,
+    pub(crate) pidfd: OwnedFd,
+    pub(crate) streams: [Option<OwnedFd>; 2],
+    pub(crate) splitters: [LineSplitter; 2],
+    pub(crate) log: Option<CriLog>,
+    pub(crate) log_errors: u32,
+    pub(crate) prior_log_error: bool,
+    pub(crate) log_error_reported: bool,
+    pub(crate) attach: Vec<OwnedFd>,
+    pub(crate) phase: Phase,
+    pub(crate) anchor_status: Option<i32>,
+    pub(crate) oom_kills: u64,
+    /// `oom_kill` count when rt began stopping the container: only OOM kills *after*
+    /// that point may turn the stop's `SIGKILL` into `OOMKilled`.
+    pub(crate) stop_oom_base: Option<u64>,
+    /// `ContainerLogIncomplete` is durably in the journal (or the record already had
+    /// it, or there is no record to mark). While the log is incomplete and this is
+    /// `false` — whether the container is still running or already done —
+    /// [`Rt::retry_log_persist`] retries the append at most once per
+    /// [`rt::BUSY_RETRY`], and [`Rt::maybe_finalize`] keeps the anchor slot (and its
+    /// sticky `LogError`).
+    pub(crate) log_incomplete_persisted: bool,
+    /// Earliest next `ContainerLogIncomplete` retry after a failed append (rate limit:
+    /// a broken journal is never hammered from the event loop).
+    pub(crate) log_persist_retry_at: Option<Instant>,
+    /// A failed `ContainerExited` append was already reported (no log spam on retry).
+    pub(crate) exit_append_failed: bool,
+    pub(crate) leaf: Option<PathBuf>,
+    pub(crate) stop_deadline: Option<Instant>,
+    pub(crate) recovered: bool,
+}
+
+impl Live {
+    /// `Some(since)` while the exit awaits resolution.
+    #[must_use]
+    pub fn exit_pending(&self) -> Option<Instant> {
+        match self.phase {
+            Phase::Pending(t) => Some(t),
+            Phase::Running | Phase::Done => None,
+        }
+    }
+
+    /// Log known incomplete (this or an earlier generation failed an append).
+    #[must_use]
+    pub fn log_incomplete(&self) -> bool {
+        self.log_errors > 0 || self.prior_log_error
+    }
+
+    /// The log is incomplete but the journal does not durably say so yet (running or
+    /// done): the append is retried and the anchor slot is held until it does.
+    #[must_use]
+    pub fn needs_log_persist(&self) -> bool {
+        self.log_incomplete() && !self.log_incomplete_persisted
+    }
+}
+
+/// What a deferred response waits for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WaitFor {
+    /// The container's exit is journaled.
+    Exit(ContainerId),
+    /// Every container of the pod exited (then the sandbox is stopped).
+    PodStopped(PodUid),
+}
+
+/// A deferred API response.
+#[derive(Clone, Debug)]
+pub struct Waiter {
+    pub(crate) conn: usize,
+    pub(crate) serial: u64,
+    pub(crate) req_id: u32,
+    pub(crate) what: WaitFor,
+}
+
+fn stream_kind(k: usize) -> StreamKind {
+    if k == 0 {
+        StreamKind::Stdout
+    } else {
+        StreamKind::Stderr
+    }
+}
+
+/// Launcher flags for a container spec.
+#[must_use]
+pub fn launch_spec(
+    spec: &ContainerSpec,
+    id: ContainerId,
+    iso: Isolation,
+    leaf: Option<PathBuf>,
+    sandbox: Option<PathBuf>,
+) -> LaunchSpec {
+    let full = iso == Isolation::Full;
+    let opt_path = |s: &str| (!s.is_empty()).then(|| PathBuf::from(s));
+    LaunchSpec {
+        id: Some(id),
+        isolation: Some(iso),
+        sandbox: sandbox.filter(|_| full),
+        cgroup: leaf.filter(|_| full),
+        limits: LeafLimits {
+            memory_max: spec.memory_max,
+            pids_max: spec.pids_max,
+            cpu_quota_us: spec.cpu_quota_us,
+            cpu_period_us: spec.cpu_period_us,
+        },
+        rootfs: opt_path(&spec.rootfs).filter(|_| full),
+        readonly_rootfs: spec.readonly_rootfs && full,
+        workdir: opt_path(&spec.working_dir),
+        uid: full.then_some(spec.uid),
+        gid: full.then_some(spec.gid),
+        groups: if full {
+            spec.groups.clone()
+        } else {
+            Vec::new()
+        },
+        no_new_privs: spec.no_new_privs,
+        caps: full.then_some(spec.capabilities),
+        env: spec.env.iter().map(OsString::from).collect(),
+        tty: false,
+        hostname: None,
+        argv: spec.argv.iter().map(OsString::from).collect(),
+    }
+}
+
+impl Rt {
+    pub(crate) fn live_index(&self, id: &ContainerId) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    pub(crate) fn live(&self, id: &ContainerId) -> Option<&Live> {
+        self.live_index(id)
+            .and_then(|i| self.slots.get(i))
+            .and_then(Option::as_ref)
+    }
+
+    pub(crate) fn live_mut(&mut self, id: &ContainerId) -> Option<&mut Live> {
+        let i = self.live_index(id)?;
+        self.slots.get_mut(i).and_then(Option::as_mut)
+    }
+
+    fn slot_mut(&mut self, i: usize) -> Option<&mut Live> {
+        self.slots.get_mut(i).and_then(Option::as_mut)
+    }
+
+    fn gen_of(&self, i: usize) -> u32 {
+        self.slot_gen.get(i).copied().unwrap_or(0)
+    }
+
+    /// Takes ownership of a container's anchor fds and puts it under supervision.
+    ///
+    /// # Errors
+    /// `fcntl`/`epoll_ctl` failure.
+    pub(crate) fn adopt(
+        &mut self,
+        id: ContainerId,
+        pid: i32,
+        fds: [OwnedFd; 3],
+        anchor_status: Option<i32>,
+        prior_log_error: bool,
+        recovered: bool,
+    ) -> io::Result<usize> {
+        let [pidfd, out, err] = fds;
+        set_nonblocking(&out)?;
+        set_nonblocking(&err)?;
+        let rec = self.journal.state().containers.get(&id);
+        let pod = rec.and_then(|r| r.spec.pod_uid.clone());
+        let log_path = rec.and_then(|r| {
+            if r.spec.log_path.is_empty() {
+                pod.as_ref().and_then(|p| self.default_log_path(p, &id))
+            } else {
+                Some(PathBuf::from(&r.spec.log_path))
+            }
+        });
+        let log_root = self.cfg.log_root.clone();
+        let opened = log_path.map(|p| CriLog::open(&log_root, &p, self.cfg.rotation));
+        let (log, log_errors) = match opened {
+            Some(Ok(l)) => (Some(l), 0),
+            Some(Err(e)) => {
+                emit!(
+                    "RK rt log_open_failed id={id} err={e} recovered={}",
+                    u8::from(recovered)
+                );
+                (None, 1)
+            }
+            None => (None, 0),
+        };
+        let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, &id));
+        let i = match self.slots.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                self.slots.push(None);
+                self.slot_gen.push(0);
+                self.slots.len() - 1
+            }
+        };
+        let generation = self.slot_gen.get(i).copied().unwrap_or(0).wrapping_add(1);
+        if let Some(g) = self.slot_gen.get_mut(i) {
+            *g = generation;
+        }
+        self.epoll_add(&pidfd, tag(K_PIDFD, i, generation))?;
+        self.epoll_add(&out, tag(K_STDOUT, i, generation))?;
+        self.epoll_add(&err, tag(K_STDERR, i, generation))?;
+        if let Some(l) = &leaf {
+            self.pleg.watch(id, l);
+        }
+        let log_incomplete_persisted = self
+            .journal
+            .state()
+            .containers
+            .get(&id)
+            .is_none_or(|c| c.log_incomplete);
+        if let Some(s) = self.slots.get_mut(i) {
+            *s = Some(Live {
+                id,
+                pod,
+                pid,
+                pidfd,
+                streams: [Some(out), Some(err)],
+                splitters: [LineSplitter::default(), LineSplitter::default()],
+                log,
+                log_errors,
+                prior_log_error,
+                log_error_reported: prior_log_error || log_errors > 0,
+                attach: Vec::new(),
+                phase: Phase::Running,
+                anchor_status,
+                oom_kills: 0,
+                stop_oom_base: None,
+                log_incomplete_persisted,
+                log_persist_retry_at: None,
+                exit_append_failed: false,
+                leaf,
+                stop_deadline: None,
+                recovered,
+            });
+        }
+        self.by_id.insert(id, i);
+        if log_errors > 0 && !prior_log_error {
+            // A log-open failure at adoption is a log error like any live append
+            // failure: sticky in the anchor (queued, never lost to EAGAIN) so the slot
+            // — and the flag — survive an rt restart even if the journal append below
+            // fails; `retry_log_persist` then keeps retrying while it runs.
+            self.anchor_send(Msg::for_id(Op::LogError, id, pid), None);
+        }
+        if log_errors > 0 || prior_log_error {
+            self.persist_log_incomplete(i);
+        }
+        Ok(i)
+    }
+
+    /// Journals `ContainerLogIncomplete` once per container. A failed append (e.g. a
+    /// transient `ENOSPC`) leaves `log_incomplete_persisted == false` and arms the
+    /// [`rt::BUSY_RETRY`] rate limit; the anchor's sticky `LogError` covers the gap,
+    /// [`Self::retry_log_persist`] retries (running or done), and
+    /// [`Self::maybe_finalize`] never releases that slot meanwhile. Returns the
+    /// persisted flag.
+    pub(crate) fn persist_log_incomplete(&mut self, i: usize) -> bool {
+        let Some(l) = self.slots.get(i).and_then(Option::as_ref) else {
+            return true;
+        };
+        let id = l.id;
+        let tracked = self
+            .journal
+            .state()
+            .containers
+            .get(&id)
+            .map(|c| c.log_incomplete);
+        let persisted = persist_log_incomplete_step(tracked, || {
+            self.append(EventKind::ContainerLogIncomplete(id)).map(drop)
+        });
+        if let Some(l) = self.slot_mut(i) {
+            l.log_incomplete_persisted = persisted;
+            l.log_persist_retry_at = (!persisted).then(|| Instant::now() + rt::BUSY_RETRY);
+            if persisted && tracked == Some(false) {
+                emit!("RK rt log_incomplete_persisted id={id} phase={:?}", l.phase);
+            }
+        }
+        persisted
+    }
+
+    /// Periodic `ContainerLogIncomplete` retry for **every** live container whose
+    /// incomplete log is not journaled yet — a quiet running container included, not
+    /// only drained exits — at most once per [`rt::BUSY_RETRY`] (no spinning).
+    pub(crate) fn retry_log_persist(&mut self, i: usize) {
+        let due = self.slots.get(i).and_then(Option::as_ref).is_some_and(|l| {
+            l.needs_log_persist() && l.log_persist_retry_at.is_none_or(|t| Instant::now() >= t)
+        });
+        if due {
+            self.persist_log_incomplete(i);
+        }
+    }
+
+    /// Marks a slot's exit as already journaled (drain-only).
+    pub(crate) fn mark_exit_done(&mut self, i: usize) {
+        let ep = &self.epoll;
+        if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+            let _ = epoll::delete(ep, &l.pidfd);
+            l.phase = Phase::Done;
+        }
+    }
+
+    /// Running + pidfd readable ⇒ `Pending`.
+    pub(crate) fn check_exit(&mut self, i: usize) {
+        let ep = &self.epoll;
+        if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+            if l.phase == Phase::Running && wait_readable(&l.pidfd, std::time::Duration::ZERO) {
+                let _ = epoll::delete(ep, &l.pidfd);
+                l.phase = Phase::Pending(Instant::now());
+            }
+        }
+    }
+
+    pub(crate) fn container_ready(&mut self, kind: u64, i: usize, generation: u32) {
+        if self.gen_of(i) != generation || self.slots.get(i).is_none_or(Option::is_none) {
+            return; // stale event for a reused slot
+        }
+        match kind {
+            K_PIDFD => {
+                self.check_exit(i);
+                self.try_resolve(i);
+            }
+            K_STDOUT => self.pipe_ready(i, 0),
+            _ => self.pipe_ready(i, 1),
+        }
+    }
+
+    /// Resolves (or keeps pending) one exit and journals it. `true` unless pending.
+    pub(crate) fn try_resolve(&mut self, i: usize) -> bool {
+        let support = self.support;
+        let Some(l) = self.slot_mut(i) else {
+            return true;
+        };
+        let Phase::Pending(since) = l.phase else {
+            return true;
+        };
+        let outcome = exitinfo::query_exit(&l.pidfd);
+        let passed = since.elapsed() >= support.pending_deadline();
+        let (status, via) = match exitinfo::resolve_exit(support, outcome, l.anchor_status, passed)
+        {
+            ExitResolution::Retry => return false,
+            ExitResolution::Resolved { status, source } => (status, pleg::via_of(source)),
+            ExitResolution::Unknown => (
+                WaitStatus::Other(exitinfo::UNKNOWN_EXIT_CODE << 8),
+                ExitVia::Unknown,
+            ),
+        };
+        if let Some(m) = l
+            .leaf
+            .as_deref()
+            .and_then(|p| cgroup::read_memory_events(p).ok())
+        {
+            l.oom_kills = l.oom_kills.max(m.oom_kill);
+        }
+        // An OOM kill that happened before rt started stopping the container (e.g. a
+        // child the kernel killed earlier) never relabels the stop's SIGKILL.
+        let oom = l
+            .stop_oom_base
+            .map_or(l.oom_kills, |base| l.oom_kills.saturating_sub(base));
+        let mut exit = pleg::classify_exit(status, via, oom, now_ns());
+        exit.oom_kills = l.oom_kills;
+        let (id, pid, anchor_status) = (l.id, l.pid, l.anchor_status);
+        let journaled_exit = self
+            .journal
+            .state()
+            .containers
+            .get(&id)
+            .is_some_and(|c| c.state == ContainerState::Exited);
+        if !journaled_exit {
+            if let Err(e) = self.append(EventKind::ContainerExited { id, exit }) {
+                // Stay Pending: memory never runs ahead of the journal; retried on the
+                // next tick (the pending tick keeps the loop awake).
+                if let Some(l) = self.slot_mut(i) {
+                    if !l.exit_append_failed {
+                        l.exit_append_failed = true;
+                        emit!("RK rt exit_journal_failed id={id} pid={pid} err={e} retrying=1");
+                    }
+                }
+                return false;
+            }
+        }
+        if let Some(l) = self.slot_mut(i) {
+            l.phase = Phase::Done;
+            l.stop_deadline = None;
+        }
+        emit!(
+            "RK rt exited id={id} pid={pid} {status} code={} reason={} via={} oom_kills={} ioctl={outcome:?} anchor_status={anchor_status:?} waited_us={}",
+            exit.code,
+            exit.reason.as_str(),
+            via.as_str(),
+            exit.oom_kills,
+            since.elapsed().as_micros()
+        );
+        true
+    }
+
+    /// Blocks (bounded: the pending deadline plus one anchor timeout) until slot `i`'s
+    /// exit resolves, picking up `Reaped` notes from the anchor meanwhile. An exit that
+    /// still cannot be journaled stays `Pending` for the event loop to retry.
+    pub(crate) fn resolve_blocking(&mut self, i: usize) {
+        let deadline = Instant::now() + self.support.pending_deadline() + rt::ANCHOR_TIMEOUT;
+        while !self.try_resolve(i) && Instant::now() < deadline {
+            if let Ok((m, _)) = self.anchor_recv(rt::PENDING_TICK) {
+                if m.op == Op::Reaped {
+                    self.note_reaped(&m);
+                }
+            }
+        }
+    }
+
+    fn pipe_ready(&mut self, i: usize, k: usize) {
+        let now = SystemTime::now();
+        self.logbuf.clear();
+        let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) else {
+            return;
+        };
+        let (Some(Some(fd)), Some(sp)) = (l.streams.get(k), l.splitters.get_mut(k)) else {
+            return;
+        };
+        let n = match rustix::io::read(fd, &mut self.buf[..]) {
+            Ok(n) => n,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return,
+            Err(_) => 0,
+        };
+        if n == 0 {
+            sp.finish(&mut self.logbuf, now, stream_kind(k));
+            if let Some(fd) = l.streams.get_mut(k).and_then(Option::take) {
+                let _ = epoll::delete(&self.epoll, &fd);
+            }
+        } else {
+            let data = self.buf.get(..n).unwrap_or_default();
+            sp.feed(&mut self.logbuf, now, stream_kind(k), data);
+            // Attach readers get raw bytes; a full or closed pipe detaches the reader.
+            l.attach
+                .retain(|w| matches!(rustix::io::write(w, data), Ok(m) if m == data.len()));
+        }
+        self.write_log(i, now);
+    }
+
+    fn write_log(&mut self, i: usize, now: SystemTime) {
+        if self.logbuf.is_empty() {
+            return;
+        }
+        let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) else {
+            return;
+        };
+        let res = match &mut l.log {
+            Some(log) => log.append(&self.logbuf, now),
+            None => Err(io::Error::from(io::ErrorKind::NotFound)),
+        };
+        let prune_errors = l.log.as_ref().map_or(0, |g| g.prune_errors);
+        let Err(e) = res else {
+            if prune_errors > 0 {
+                emit!(
+                    "RK rt log_prune_failed id={} prune_errors={prune_errors}",
+                    l.id
+                );
+                if let Some(g) = l.log.as_mut() {
+                    g.prune_errors = 0;
+                }
+            }
+            return;
+        };
+        l.log_errors = l.log_errors.saturating_add(1);
+        let first = !l.log_error_reported;
+        l.log_error_reported = true;
+        let (id, pid) = (l.id, l.pid);
+        emit!(
+            "RK rt log_write_failed id={id} bytes={} err={e} first={}",
+            self.logbuf.len(),
+            u8::from(first)
+        );
+        if first {
+            // Sticky in the anchor (queued: never lost to EAGAIN) and in the journal,
+            // so no later rt generation reports a complete log.
+            self.anchor_send(Msg::for_id(Op::LogError, id, pid), None);
+            self.persist_log_incomplete(i);
+        }
+    }
+
+    /// Flushes buffered partial lines as `P` records (before `Reexec`).
+    pub(crate) fn flush_partials(&mut self, i: usize) {
+        let now = SystemTime::now();
+        self.logbuf.clear();
+        if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+            for (k, sp) in l.splitters.iter_mut().enumerate() {
+                sp.flush_partial(&mut self.logbuf, now, stream_kind(k));
+            }
+        }
+        self.write_log(i, now);
+    }
+
+    /// Grace deadline passed ⇒ `cgroup.kill` (every process of the container) + pidfd
+    /// `SIGKILL`.
+    pub(crate) fn stop_deadline(&mut self, i: usize) {
+        let Some(l) = self.slot_mut(i) else { return };
+        let Some(d) = l.stop_deadline else { return };
+        if Instant::now() < d || l.phase != Phase::Running {
+            return;
+        }
+        l.stop_deadline = None;
+        let cg = l.leaf.as_deref().map(cgroup::kill_all);
+        let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::KILL);
+        emit!(
+            "RK rt stop_escalated id={} pid={} cgroup_kill={}",
+            l.id,
+            l.pid,
+            cg.is_some_and(|r| r.is_ok())
+        );
+    }
+
+    /// Starts a graceful stop (`SIGTERM`, then `cgroup.kill` after `grace_ms`).
+    /// `false` if the container is not running.
+    pub(crate) fn begin_stop(&mut self, id: &ContainerId, grace_ms: u32) -> bool {
+        let Some(l) = self.live_mut(id) else {
+            return false;
+        };
+        if l.phase != Phase::Running {
+            return false;
+        }
+        if l.stop_oom_base.is_none() {
+            let now = l
+                .leaf
+                .as_deref()
+                .and_then(|p| cgroup::read_memory_events(p).ok())
+                .map_or(l.oom_kills, |m| m.oom_kill.max(l.oom_kills));
+            l.stop_oom_base = Some(now);
+        }
+        let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::TERM);
+        let d = Instant::now() + std::time::Duration::from_millis(u64::from(grace_ms));
+        l.stop_deadline = Some(l.stop_deadline.map_or(d, |old| old.min(d)));
+        true
+    }
+
+    /// Exited + both pipes at EOF ⇒ release the anchor slot, drop every fd, remove the
+    /// leaf (or park it until `populated 0`).
+    pub(crate) fn maybe_finalize(&mut self, i: usize) {
+        let done = self
+            .slots
+            .get(i)
+            .and_then(Option::as_ref)
+            .is_some_and(|l| l.phase == Phase::Done && l.streams.iter().all(Option::is_none));
+        if !done {
+            return;
+        }
+        self.retry_log_persist(i);
+        let (incomplete, persisted) = self
+            .slots
+            .get(i)
+            .and_then(Option::as_ref)
+            .map_or((false, true), |l| {
+                (l.log_incomplete(), l.log_incomplete_persisted)
+            });
+        // Never release the anchor's sticky `LogError` slot while the journal does not
+        // durably say `log_incomplete` yet: retried (rate-limited) until it does.
+        if !may_release_slot(incomplete, persisted) {
+            return;
+        }
+        let Some(l) = self.slots.get_mut(i).and_then(Option::take) else {
+            return;
+        };
+        // Only our own mapping: never a newer slot for a reused id.
+        if self.by_id.get(&l.id) == Some(&i) {
+            self.by_id.remove(&l.id);
+        }
+        // `(id, pid)` = this incarnation only; queued, never dropped on EAGAIN.
+        self.anchor_send(Msg::for_id(Op::Remove, l.id, l.pid), None);
+        if l.log_incomplete() {
+            self.log_incomplete.insert(l.id);
+        }
+        let leaf = match &l.leaf {
+            Some(p) => self.remove_leaf(l.id, p.clone()),
+            None => "none",
+        };
+        let rotations = l.log.as_ref().map_or(0, |g| g.rotations);
+        emit!(
+            "RK rt finished id={} pid={} logs={} rotations={rotations} recovered={} anchor_slot=released fds=closed cgroup_leaf={leaf}",
+            l.id,
+            l.pid,
+            if l.log_incomplete() {
+                "incomplete"
+            } else {
+                "complete"
+            },
+            u8::from(l.recovered)
+        );
+        drop(l); // closes pidfd, pipe read ends, log file, attach writers
+    }
+
+    /// `RemoveContainer` on an exited container whose output is still draining (a
+    /// leftover process still holds stdout/stderr): pump its pipes in-line, bounded by
+    /// `budget`, and finalize. Returns `true` once the slot is gone.
+    pub(crate) fn drain_blocking(&mut self, i: usize, budget: std::time::Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        loop {
+            self.maybe_finalize(i);
+            let Some(l) = self.slots.get(i).and_then(Option::as_ref) else {
+                return true;
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || l.phase != Phase::Done {
+                return false;
+            }
+            let ready: Vec<usize> = {
+                let (ks, mut pfds): (Vec<usize>, Vec<rustix::event::PollFd<'_>>) = l
+                    .streams
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, s)| {
+                        s.as_ref().map(|fd| {
+                            (
+                                k,
+                                rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN),
+                            )
+                        })
+                    })
+                    .unzip();
+                let ts = crate::util::timespec(left.min(rt::PENDING_TICK));
+                match rustix::event::poll(&mut pfds, Some(&ts)) {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(_) => return false,
+                }
+                ks.into_iter()
+                    .zip(&pfds)
+                    .filter(|(_, p)| !p.revents().is_empty())
+                    .map(|(k, _)| k)
+                    .collect()
+            };
+            for k in ready {
+                self.pipe_ready(i, k);
+            }
+        }
+    }
+
+    /// One removal attempt; `Busy` leaves are retried on `populated 0` and by the
+    /// periodic sweep in `tick` (a missed inotify wakeup can never leak a leaf).
+    pub(crate) fn remove_leaf(&mut self, id: ContainerId, leaf: PathBuf) -> &'static str {
+        let first = cgroup::try_remove(&leaf);
+        // `populated 0` may have fired between the failed rmdir and now (or before the
+        // watch existed): re-read `cgroup.events` once and retry immediately.
+        let res = match first {
+            Ok(Removal::Busy) if cgroup::read_cgroup_events(&leaf).is_ok_and(|e| !e.populated) => {
+                cgroup::try_remove(&leaf)
+            }
+            r => r,
+        };
+        match res {
+            Ok(Removal::Removed) => {
+                self.pleg.unwatch(&id);
+                self.busy_leaves.remove(&id);
+                "removed"
+            }
+            Ok(Removal::Absent) => {
+                self.pleg.unwatch(&id);
+                self.busy_leaves.remove(&id);
+                "absent"
+            }
+            Ok(Removal::Busy) | Err(_) => {
+                self.busy_leaves.insert(id, leaf);
+                "busy(retry_on_populated_0)"
+            }
+        }
+    }
+
+    pub(crate) fn retry_busy_leaf(&mut self, id: &ContainerId) {
+        if let Some(leaf) = self.busy_leaves.get(id).cloned() {
+            let r = self.remove_leaf(*id, leaf);
+            emit!("RK rt leaf_retry id={id} result={r}");
+        }
+    }
+
+    pub(crate) fn refresh_oom(&mut self, id: &ContainerId) {
+        let Some(l) = self.live_mut(id) else { return };
+        let Some(m) = l
+            .leaf
+            .as_deref()
+            .and_then(|p| cgroup::read_memory_events(p).ok())
+        else {
+            return;
+        };
+        if m.oom_kill > l.oom_kills {
+            l.oom_kills = m.oom_kill;
+            emit!(
+                "RK rt oom_kill id={} pid={} oom_kill={} oom={} max={}",
+                l.id,
+                l.pid,
+                m.oom_kill,
+                m.oom,
+                m.max
+            );
+        }
+    }
+
+    fn spawn_launcher(
+        &self,
+        mode: &str,
+        spec: &LaunchSpec,
+    ) -> io::Result<(OwnedFd, std::process::Child)> {
+        let (ours, theirs) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        let mut cmd = Command::new(&self.cfg.launch_bin);
+        cmd.arg(mode)
+            .args(spec.to_args())
+            .env_clear()
+            .stdin(Stdio::from(theirs))
+            .stdout(Stdio::null());
+        let child = cmd.spawn()?;
+        Ok((ours, child))
+    }
+
+    /// Receives the launcher's `Launched` record. The launcher keeps running (it holds
+    /// the payload uncommitted until [`Self::commit_launcher`] / [`Self::abort_launcher`]).
+    fn await_launched(
+        ours: &OwnedFd,
+        child: &mut std::process::Child,
+        id: ContainerId,
+    ) -> io::Result<(Msg, wire::Fds)> {
+        let got = if wait_readable(ours, rt::LAUNCH_TIMEOUT) {
+            wire::recv(ours)
+        } else {
+            let _ = child.kill();
+            Err(io::Error::new(io::ErrorKind::TimedOut, "launcher timeout"))
+        };
+        match got {
+            Ok(Some((m, fds))) if m.op == Op::Launched && m.id == id => Ok((m, fds)),
+            Ok(_) => Err(io::Error::other("launcher exited without handoff")),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Commit: the 1-record ACK lets the launcher exit (the payload is ours now).
+    ///
+    /// A successful `send` alone proves nothing: a launcher whose own commit timeout
+    /// fired is already rolling back (killing the payload) while its socket is still
+    /// open, so the ACK enqueues fine. The commit therefore also requires the launcher
+    /// to **exit with status 0** (it does so only after it received the matching ACK)
+    /// within [`rt::LAUNCHER_EXIT_TIMEOUT`]; otherwise it is `SIGKILL`ed + reaped.
+    ///
+    /// # Errors
+    /// The ACK could not be sent, or the launcher exited non-zero / by a signal / not
+    /// in time: the caller must treat the launch as failed and kill the payload — the
+    /// launcher either already killed it (EOF/timeout path) or died without ever
+    /// seeing the commit.
+    pub(crate) fn commit_launcher(
+        ours: OwnedFd,
+        child: std::process::Child,
+        id: ContainerId,
+        pid: i32,
+    ) -> io::Result<()> {
+        let sent = wire::send(&ours, &Msg::for_id(launch::COMMIT, id, pid), &[]);
+        drop(ours);
+        let status = reap_launcher(child, rt::LAUNCHER_EXIT_TIMEOUT);
+        launcher_committed(sent, status)
+            .inspect_err(|e| emit!("RK rt launcher_commit_failed id={id} pid={pid} err={e}"))
+    }
+
+    /// Abort: EOF on the launcher socket ⇒ the launcher `SIGKILL`s + reaps the payload
+    /// and rolls its leaf back; wait for it so the leaf is empty afterwards.
+    #[cold]
+    #[inline(never)]
+    fn abort_launcher(ours: OwnedFd, child: std::process::Child) {
+        drop(ours);
+        let _ = reap_launcher(child, rt::LAUNCH_TIMEOUT);
+    }
+
+    /// `Store` + wait for the anchor's explicit `StoreAck` (returns its early status).
+    ///
+    /// Answers are matched on the `(id, pid)` incarnation: a late `StoreAck` /
+    /// `StoreRejected` for an earlier incarnation of a reused id (whose `Store` timed
+    /// out) can never be taken for this one.
+    fn store(&mut self, id: ContainerId, pid: i32, fds3: &[OwnedFd; 3]) -> io::Result<Option<i32>> {
+        let b = [fds3[0].as_fd(), fds3[1].as_fd(), fds3[2].as_fd()];
+        self.anchor_send_sync(&Msg::for_id(Op::Store, id, pid), &b, rt::ANCHOR_TIMEOUT)?;
+        loop {
+            let (m, _) = self.anchor_recv(rt::ANCHOR_TIMEOUT)?;
+            let ours = store_answer_matches(&m, id, pid);
+            match m.op {
+                Op::StoreAck if ours => return Ok(m.status),
+                Op::StoreRejected if ours => {
+                    let why = match m.aux {
+                        wire::reject::TABLE_FULL => "table_full",
+                        wire::reject::BAD_FDS => "bad_fds",
+                        _ => "unknown",
+                    };
+                    return Err(io::Error::other(format!(
+                        "anchor rejected store: {why} (capacity {})",
+                        m.aux2
+                    )));
+                }
+                Op::Reaped => self.note_reaped(&m),
+                _ => {}
+            }
+        }
+    }
+
+    /// Kills and cleans up an uncommitted payload so nothing escapes anchor tracking.
+    #[cold]
+    #[inline(never)]
+    fn rollback(
+        &mut self,
+        id: ContainerId,
+        leaf: Option<&PathBuf>,
+        pidfd: Option<&OwnedFd>,
+        why: &str,
+    ) {
+        let mut exited = None;
+        if let Some(fd) = pidfd {
+            let _ = rustix::process::pidfd_send_signal(fd, Signal::KILL);
+            exited = Some(wait_readable(fd, std::time::Duration::from_secs(2)));
+        }
+        let leaf = leaf.map_or("none", |p| {
+            let _ = cgroup::kill_all(p);
+            self.remove_leaf(id, p.clone())
+        });
+        emit!(
+            "RK rt launch_rolled_back id={id} reason={why} payload_exited={exited:?} cgroup_leaf={leaf}"
+        );
+        let exit = pleg::classify_exit(
+            WaitStatus::Exited(START_FAILED_EXIT),
+            ExitVia::Synthesized,
+            0,
+            now_ns(),
+        );
+        if let Err(e) = self.append(EventKind::ContainerExited { id, exit }) {
+            emit!("RK rt start_failure_unjournaled id={id} err={e}");
+        }
+    }
+
+    /// `StartContainer`: launch → `Store`/`StoreAck` → epoll adoption → journal
+    /// `ContainerStarted` → commit ACK to the launcher (see the module docs).
+    ///
+    /// # Errors
+    /// API error (the container is journaled `Exited{128}` on launch failure).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn start_container(&mut self, id: ContainerId) -> Result<i32, ApiErr> {
+        let rec = self
+            .journal
+            .state()
+            .containers
+            .get(&id)
+            .ok_or_else(|| api_err(ErrorCode::NotFound, "no such container"))?;
+        if rec.state != ContainerState::Created || self.live(&id).is_some() {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "container is not in state Created",
+            ));
+        }
+        let spec = rec.spec.clone();
+        let pod = spec
+            .pod_uid
+            .clone()
+            .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "no pod"))?;
+        if self
+            .journal
+            .state()
+            .sandboxes
+            .get(&pod)
+            .is_none_or(|s| s.stopped)
+        {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "sandbox missing or stopped",
+            ));
+        }
+        let leaf = self.leaf_for(&pod, &id);
+        if let Some(l) = &leaf {
+            let pod_dir = l.parent().map(PathBuf::from).unwrap_or_default();
+            let ctl = cgroup::prepare_delegating(&pod_dir)
+                .map_err(|e| api_err(ErrorCode::Internal, format!("pod cgroup: {e}")))?;
+            if spec.cpu_quota_us > 0 && !cgroup::has_controller(&ctl, "cpu") {
+                return Err(api_err(
+                    ErrorCode::Unsupported,
+                    cgroup::no_cpu_controller().to_string(),
+                ));
+            }
+        }
+        let sandbox = self.sandbox_path(&pod);
+        let ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
+        let t0 = Instant::now();
+        let (ours, mut child) = match self.spawn_launcher("container", &ls) {
+            Ok(x) => x,
+            Err(e) => {
+                self.rollback(id, leaf.as_ref(), None, "spawn_failed");
+                return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+            }
+        };
+        let (msg, mut fds) = match Self::await_launched(&ours, &mut child, id) {
+            Ok(x) => x,
+            Err(e) => {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "no_launched");
+                return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+            }
+        };
+        let Some(fds3) = fds.take3() else {
+            Self::abort_launcher(ours, child);
+            self.rollback(id, leaf.as_ref(), None, "launched_without_fds");
+            return Err(api_err(ErrorCode::Internal, "launcher sent no fds"));
+        };
+        let early = match self.store(id, msg.pid, &fds3) {
+            Ok(st) => st,
+            Err(e) => {
+                Self::abort_launcher(ours, child);
+                // Harmless if the anchor never parked it (it ignores unknown `Remove`s);
+                // releases the slot if a late `StoreAck` was lost to the timeout.
+                self.anchor_send(Msg::for_id(Op::Remove, id, msg.pid), None);
+                self.rollback(id, leaf.as_ref(), Some(&fds3[0]), "store_failed");
+                return Err(api_err(
+                    ErrorCode::ResourceExhausted,
+                    format!("anchor store: {e}"),
+                ));
+            }
+        };
+        let i = match self.adopt(id, msg.pid, fds3, early, false, false) {
+            Ok(i) => i,
+            Err(e) => {
+                Self::abort_launcher(ours, child);
+                self.anchor_send(Msg::for_id(Op::Remove, id, msg.pid), None);
+                self.rollback(id, leaf.as_ref(), None, "adopt_failed");
+                return Err(api_err(ErrorCode::Internal, format!("adopt: {e}")));
+            }
+        };
+        if let Err(e) = self.append(EventKind::ContainerStarted { id, pid: msg.pid }) {
+            // Never committed: the launcher kills the payload; the adopted slot observes
+            // that exit (journaled once the journal accepts writes) and drains.
+            Self::abort_launcher(ours, child);
+            self.check_exit(i);
+            return Err(api_err(
+                ErrorCode::Internal,
+                format!("journal ContainerStarted: {e}"),
+            ));
+        }
+        if let Err(e) = Self::commit_launcher(ours, child, id, msg.pid) {
+            // No commit ⇒ no start: kill whatever is left of the payload (the slot is
+            // adopted and `ContainerStarted` journaled, so its exit is observed,
+            // journaled and the slot drained + released like any other exit).
+            if let Some(l) = self.slots.get(i).and_then(Option::as_ref) {
+                let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::KILL);
+                if let Some(leaf) = &l.leaf {
+                    let _ = cgroup::kill_all(leaf);
+                }
+            }
+            self.check_exit(i);
+            return Err(api_err(
+                ErrorCode::Internal,
+                format!("launcher commit failed: {e}"),
+            ));
+        }
+        self.check_exit(i);
+        emit!(
+            "RK rt started id={id} pid={} applied={} launch_us={} early_status={early:?}",
+            msg.pid,
+            crate::launch::applied::describe(msg.aux),
+            t0.elapsed().as_micros()
+        );
+        Ok(msg.pid)
+    }
+
+    /// `Exec`: `rustkube-launch exec` joins the container (host-loaded helper, see
+    /// [`crate::launch`]) and hands back `[pidfd, stdin_w, stdout_r, stderr_r]` (or
+    /// `[pidfd, pty_master]`). The anchor is asked to `Watch` the pidfd so the session
+    /// is reaped promptly, then the launcher gets its commit ACK.
+    ///
+    /// # Errors
+    /// API error.
+    pub(crate) fn exec(
+        &mut self,
+        id: ContainerId,
+        argv: Vec<String>,
+        tty: bool,
+    ) -> Result<(i32, Vec<OwnedFd>), ApiErr> {
+        if argv.is_empty() {
+            return Err(api_err(ErrorCode::InvalidArgument, "empty argv"));
+        }
+        let l = self
+            .live(&id)
+            .filter(|l| l.phase == Phase::Running)
+            .ok_or_else(|| api_err(ErrorCode::FailedPrecondition, "container not running"))?;
+        let target = l
+            .pidfd
+            .try_clone()
+            .map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
+        let (pid, leaf) = (l.pid, l.leaf.clone());
+        let spec = self
+            .journal
+            .state()
+            .containers
+            .get(&id)
+            .map(|r| r.spec.clone())
+            .unwrap_or_default();
+        let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf, None);
+        ls.argv = argv.into_iter().map(OsString::from).collect();
+        ls.tty = tty;
+        ls.rootfs = None;
+        ls.readonly_rootfs = false;
+        ls.limits = LeafLimits::default();
+        let internal = |e: io::Error| api_err(ErrorCode::Internal, format!("exec launch: {e}"));
+        let (ours, mut child) = self.spawn_launcher("exec", &ls).map_err(internal)?;
+        let launched = wire::send(&ours, &Msg::for_id(Op::Entry, id, pid), &[target.as_fd()])
+            .and_then(|()| Self::await_launched(&ours, &mut child, id));
+        let (msg, fds) = match launched {
+            Ok(x) => x,
+            Err(e) => {
+                Self::abort_launcher(ours, child);
+                return Err(internal(e));
+            }
+        };
+        let fds: Vec<OwnedFd> = fds.0.into_iter().flatten().collect();
+        if let Err(e) = Self::commit_launcher(ours, child, id, msg.pid) {
+            // Uncommitted session: kill it (never handed to the client).
+            if let Some(pidfd) = fds.first() {
+                let _ = rustix::process::pidfd_send_signal(pidfd, Signal::KILL);
+            }
+            return Err(internal(e));
+        }
+        if let Some(Ok(dup)) = fds.first().map(OwnedFd::try_clone) {
+            self.anchor_send(Msg::bare(Op::Watch), Some(dup));
+        }
+        emit!(
+            "RK rt exec id={id} pid={} tty={tty} fds={} nondumpable_verified={}",
+            msg.pid,
+            fds.len(),
+            u8::from(msg.aux & launch::EXEC_NONDUMPABLE_VERIFIED != 0)
+        );
+        Ok((msg.pid, fds))
+    }
+
+    /// `Attach`: a pipe read end that receives the container's raw output from now on.
+    ///
+    /// # Errors
+    /// API error.
+    pub(crate) fn attach(&mut self, id: &ContainerId) -> Result<OwnedFd, ApiErr> {
+        let l = self
+            .live_mut(id)
+            .filter(|l| l.phase == Phase::Running)
+            .ok_or_else(|| api_err(ErrorCode::FailedPrecondition, "container not running"))?;
+        if l.attach.len() >= MAX_ATTACH {
+            return Err(api_err(
+                ErrorCode::ResourceExhausted,
+                "too many attach sessions",
+            ));
+        }
+        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+            .map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
+        set_nonblocking(&w).map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
+        l.attach.push(w);
+        Ok(r)
+    }
+
+    /// Satisfied waiters get their (deferred) responses.
+    pub(crate) fn wake_waiters(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        let waiters = std::mem::take(&mut self.waiters);
+        for w in waiters {
+            let ready = match &w.what {
+                WaitFor::Exit(id) => self.live(id).is_none_or(|l| l.phase == Phase::Done),
+                WaitFor::PodStopped(pod) => !self.pod_has_running(pod),
+            };
+            if !ready {
+                self.waiters.push(w);
+                continue;
+            }
+            let resp = match &w.what {
+                WaitFor::PodStopped(pod) => match self.finish_stop_sandbox(pod) {
+                    Ok(()) => crate::api::Response::Ok,
+                    Err((code, message)) => crate::api::Response::Error { code, message },
+                },
+                WaitFor::Exit(_) => crate::api::Response::Ok,
+            };
+            if self.serial(w.conn) == w.serial {
+                self.reply(w.conn, w.req_id, resp, Vec::new());
+            }
+        }
+    }
+
+    pub(crate) fn pod_has_running(&self, pod: &PodUid) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|l| l.pod.as_ref() == Some(pod) && l.phase != Phase::Done)
+    }
+}
+
+/// `true` iff an anchor `StoreAck`/`StoreRejected` answers *this* `(id, pid)`
+/// incarnation's `Store`.
+#[must_use]
+pub fn store_answer_matches(m: &Msg, id: ContainerId, pid: i32) -> bool {
+    m.id == id && m.pid == pid
+}
+
+/// One persistence attempt for a container's `log_incomplete` flag: `tracked` is the
+/// journal record's flag (`None` = no record, nothing to persist). Calls `append` only
+/// when the journal does not have it yet; returns whether the flag is now durable
+/// (`false` after a failed append: retry later).
+pub fn persist_log_incomplete_step(
+    tracked: Option<bool>,
+    append: impl FnOnce() -> io::Result<()>,
+) -> bool {
+    match tracked {
+        None | Some(true) => true,
+        Some(false) => append().is_ok(),
+    }
+}
+
+/// A finalized container may release its anchor slot (and with it the anchor's sticky
+/// `LogError` flag) only once an incomplete log is durably journaled.
+#[must_use]
+pub fn may_release_slot(log_incomplete: bool, persisted: bool) -> bool {
+    !log_incomplete || persisted
+}
+
+/// The launch is committed iff the ACK was sent **and** the launcher then exited with
+/// status 0 (`status` is `None` when it had to be killed or could not be waited for).
+///
+/// # Errors
+/// The send error, or a launcher that did not confirm the commit by exiting 0.
+pub fn launcher_committed(
+    sent: io::Result<()>,
+    status: Option<std::process::ExitStatus>,
+) -> io::Result<()> {
+    sent?;
+    match status {
+        Some(st) if st.success() => Ok(()),
+        Some(st) => Err(io::Error::other(format!(
+            "launcher did not confirm the commit ({st}): it rolled the launch back"
+        ))),
+        None => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "launcher did not exit after the commit ack (killed)",
+        )),
+    }
+}
+
+/// Waits (bounded by `limit`) for a launcher to exit; a hung one is `SIGKILL`ed and
+/// reaped (`None`). It is our own unwaited child, so its pid cannot be recycled
+/// meanwhile.
+fn reap_launcher(
+    mut child: std::process::Child,
+    limit: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let pid = rustix::process::Pid::from_child(&child);
+    let exited = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+        .map_or(true, |fd| wait_readable(&fd, limit));
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    child.wait().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rk-supervise-{tag}-{}-{}",
+            std::process::id(),
+            now_ns()
+        ))
+    }
+
+    /// A transient journal failure on the first `ContainerLogIncomplete` append keeps
+    /// the anchor slot (gate closed); once the journal recovers the retry persists the
+    /// flag, the gate opens, and the flag survives a reopen.
+    #[test]
+    fn log_incomplete_retried_before_slot_release() {
+        use crate::journal::{Journal, JournalLimits};
+        let dir = tmpdir("logpersist");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        let id = ContainerId::new("c1").unwrap();
+        let spec = ContainerSpec {
+            id: Some(id),
+            pod_uid: PodUid::new("p1"),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        };
+        j.append(EventKind::ContainerCreated(Box::new(spec)), 1)
+            .unwrap();
+        let tracked = |j: &Journal| j.state().containers.get(&id).map(|c| c.log_incomplete);
+        let attempt = |j: &mut Journal| {
+            persist_log_incomplete_step(tracked(j), || {
+                j.append(EventKind::ContainerLogIncomplete(id), 2).map(drop)
+            })
+        };
+        // Transient ENOSPC: not persisted, slot must not be released.
+        let good = j.replace_file_for_test(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        );
+        assert!(!attempt(&mut j));
+        assert!(!may_release_slot(true, false));
+        assert_eq!(tracked(&j), Some(false));
+        assert_eq!(j.write_errors(), 1);
+        // The journal recovers: the retry persists it and the gate opens.
+        drop(j.replace_file_for_test(good));
+        assert!(attempt(&mut j));
+        assert!(may_release_slot(true, true));
+        assert_eq!(tracked(&j), Some(true));
+        // Idempotent: nothing more is appended once durable.
+        let head = j.head_seq();
+        assert!(attempt(&mut j));
+        assert_eq!(j.head_seq(), head);
+        drop(j);
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(tracked(&j), Some(true), "durable across reopen");
+        assert!(persist_log_incomplete_step(None, || Err(io::Error::other(
+            "no record"
+        ))));
+        assert!(may_release_slot(false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4: an *adopted, still running* container whose log cannot be opened is
+    /// `log_incomplete` at once (anchor told via a sticky `LogError`); when the
+    /// immediate journal append fails, the periodic retry persists the flag while the
+    /// container keeps running — rate-limited (no spin), not waiting for exit/EOF.
+    #[test]
+    fn adopted_running_log_incomplete_retried_while_running() {
+        use std::os::unix::process::ExitStatusExt;
+        let (mut rt, peer, dir) = crate::rt::testkit::rt("adoptlog");
+        let pod = PodUid::new("p1").unwrap();
+        let id = ContainerId::new("c1").unwrap();
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let spec = ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/sleep".into()],
+            // Outside `--log-root`: `CriLog::open` refuses it at adoption.
+            log_path: dir.join("elsewhere").join("c1.log").display().to_string(),
+            ..ContainerSpec::default()
+        };
+        for ev in [
+            EventKind::SandboxCreated(Box::new(crate::api::SandboxSpec {
+                pod_uid: pod,
+                name: "n".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+            })),
+            EventKind::ContainerCreated(Box::new(spec)),
+            EventKind::ContainerStarted { id, pid },
+        ] {
+            rt.append(ev).unwrap();
+        }
+        let pidfd = rustix::process::pidfd_open(
+            rustix::process::Pid::from_child(&child),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        let out = OwnedFd::from(child.stdout.take().unwrap());
+        let err = OwnedFd::from(child.stderr.take().unwrap());
+        let tracked = |rt: &Rt| {
+            rt.journal
+                .state()
+                .containers
+                .get(&id)
+                .map(|c| c.log_incomplete)
+        };
+        // Transient journal failure (`ENOSPC`) during adoption.
+        let good = rt.journal.replace_file_for_test(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        );
+        let i = rt
+            .adopt(id, pid, [pidfd, out, err], None, false, true)
+            .unwrap();
+        let l = rt.live(&id).unwrap();
+        assert!(l.log_incomplete() && l.needs_log_persist());
+        assert_eq!(l.phase, Phase::Running);
+        assert_eq!(tracked(&rt), Some(false));
+        // The anchor got the sticky `LogError` for exactly this incarnation.
+        let (m, _) = wire::recv(&peer).unwrap().unwrap();
+        assert_eq!((m.op, m.id, m.pid), (Op::LogError, id, pid));
+        // Journal healthy again, but the retry is rate-limited: no immediate re-append,
+        // and the event loop's timeout wakes it within `BUSY_RETRY` (never zero-spin).
+        drop(rt.journal.replace_file_for_test(good));
+        rt.tick();
+        assert_eq!(tracked(&rt), Some(false), "retry must be rate-limited");
+        let t = rt.timeout().unwrap();
+        assert!(!t.is_zero() && t <= rt::BUSY_RETRY, "{t:?}");
+        // Retry due: persisted while the container is still running.
+        rt.slots[i].as_mut().unwrap().log_persist_retry_at = Some(Instant::now());
+        rt.tick();
+        assert_eq!(tracked(&rt), Some(true));
+        let l = rt.live(&id).unwrap();
+        assert!(l.log_incomplete_persisted && !l.needs_log_persist());
+        assert_eq!(
+            l.phase,
+            Phase::Running,
+            "persisted without waiting for exit/EOF"
+        );
+        assert_eq!(rt.timeout(), None, "nothing time-bound left");
+        // No second `LogError` (already sticky in the anchor).
+        assert!(wire::recv(&peer).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock));
+        drop(child.kill());
+        let st = child.wait().unwrap();
+        assert_eq!(st.signal(), Some(9));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// R4: the commit needs the ACK *and* a clean launcher exit; a launcher that
+    /// already rolled back (exit != 0 although the ACK enqueued) or hangs fails it.
+    #[test]
+    fn commit_requires_clean_launcher_exit() {
+        use std::os::unix::process::ExitStatusExt;
+        let id = ContainerId::new("c1").unwrap();
+        for (script, ok) in [("sleep 0.2; exit 0", true), ("sleep 0.2; exit 1", false)] {
+            let (ours, theirs) = rustix::net::socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            let child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::from(theirs))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let r = Rt::commit_launcher(ours, child, id, 7);
+            assert_eq!(r.is_ok(), ok, "{script}: {r:?}");
+        }
+        let ok = std::process::ExitStatus::from_raw(0);
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        assert!(launcher_committed(Ok(()), Some(ok)).is_ok());
+        assert!(launcher_committed(Ok(()), Some(failed)).is_err());
+        let hung = launcher_committed(Ok(()), None).unwrap_err();
+        assert_eq!(hung.kind(), io::ErrorKind::TimedOut);
+        assert!(launcher_committed(Err(io::Error::other("epipe")), Some(ok)).is_err());
+    }
+
+    #[test]
+    fn store_answers_match_the_incarnation() {
+        let id = ContainerId::new("c1").unwrap();
+        let ack = Msg::for_id(Op::StoreAck, id, 42);
+        assert!(store_answer_matches(&ack, id, 42));
+        assert!(
+            !store_answer_matches(&ack, id, 43),
+            "late ack of a reused id"
+        );
+        let other = ContainerId::new("c2").unwrap();
+        assert!(!store_answer_matches(&ack, other, 42));
+    }
+
+    #[test]
+    fn launch_spec_respects_isolation() {
+        let spec = ContainerSpec {
+            argv: vec!["/bin/sh".into()],
+            env: vec!["A=1".into()],
+            rootfs: "/r".into(),
+            uid: 1000,
+            gid: 1000,
+            capabilities: 1 << 10,
+            memory_max: 8 << 20,
+            readonly_rootfs: true,
+            ..ContainerSpec::default()
+        };
+        let id = ContainerId::new("c1").unwrap();
+        let full = launch_spec(
+            &spec,
+            id,
+            Isolation::Full,
+            Some("/sys/fs/cgroup/x".into()),
+            Some("/run/s".into()),
+        );
+        assert_eq!(
+            (
+                full.uid,
+                full.caps,
+                full.rootfs.is_some(),
+                full.readonly_rootfs
+            ),
+            (Some(1000), Some(1 << 10), true, true)
+        );
+        assert_eq!(full.limits.memory_max, 8 << 20);
+        let none = launch_spec(
+            &spec,
+            id,
+            Isolation::None,
+            Some("/x".into()),
+            Some("/s".into()),
+        );
+        assert_eq!(
+            (none.uid, none.caps, none.rootfs, none.cgroup, none.sandbox),
+            (None, None, None, None, None)
+        );
+        assert!(!none.readonly_rootfs);
+        assert_eq!(LaunchSpec::parse(full.to_args()).unwrap(), full);
+    }
+}

@@ -1,0 +1,539 @@
+//! Shared harness for the `harness = false` integration tests.
+//!
+//! * The test binary doubles as `rustkube-anchor` (`RK_TEST_ROLE=anchor`) when the real
+//!   anchor binary was not built next to `rustkube-rt` (e.g. `cargo test -p
+//!   rustkube-rt`); the E2E reports which one it measured.
+//! * anchor + rt stdout (`RK ...` event lines) is forwarded by a reader thread over a
+//!   bounded channel.
+//! * Teardown never signals a numeric pid: every process is killed through a pidfd
+//!   opened while it was known alive, plus `cgroup.kill` on the private test cgroup.
+
+#![allow(
+    dead_code,
+    unreachable_pub,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::exit,
+    clippy::missing_panics_doc,
+    clippy::needless_pass_by_value
+)]
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, PidfdFlags, Signal};
+use rustkube_anchor::anchor::{AnchorConfig, run as run_anchor};
+use rustkube_rt::api::{ContainerSpec, Event, EventKind, SandboxSpec};
+use rustkube_rt::client::Client;
+use rustkube_rt::ids::{ContainerId, PodUid};
+
+/// If this process was spawned as the anchor, runs it and returns the exit code.
+#[must_use]
+pub fn maybe_run_anchor() -> Option<ExitCode> {
+    if std::env::var_os("RK_TEST_ROLE").as_deref() != Some("anchor".as_ref()) {
+        return None;
+    }
+    let mut it = std::env::args_os().skip(1);
+    let mut cfg = AnchorConfig {
+        socket_name: String::new(),
+        rt_argv: Vec::new(),
+        respawn_base: Duration::from_millis(100),
+        respawn_max: Duration::from_millis(400),
+        max_slots: 256,
+        client_sndbuf: None,
+    };
+    while let Some(a) = it.next() {
+        match a.to_str() {
+            Some("--socket") => cfg.socket_name = it.next().unwrap().into_string().unwrap(),
+            Some("--") => break,
+            _ => {}
+        }
+    }
+    cfg.rt_argv = it.collect();
+    // SAFETY-free: the env var must not leak into rt / containers.
+    Some(match run_anchor(cfg) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("test-anchor: {e}");
+            ExitCode::FAILURE
+        }
+    })
+}
+
+/// Event-line collector.
+pub struct Lines {
+    rx: Receiver<String>,
+    pub all: Vec<String>,
+}
+
+impl Lines {
+    /// Waits for a line (seen at index `>= from`) matching `pred`.
+    pub fn wait_from(
+        &mut self,
+        from: usize,
+        what: &str,
+        timeout: Duration,
+        pred: impl Fn(&str) -> bool,
+    ) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            while let Ok(l) = self.rx.try_recv() {
+                self.all.push(l);
+            }
+            if let Some(l) = self.all.iter().skip(from).find(|l| pred(l)) {
+                return l.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(l) => self.all.push(l),
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "timed out waiting for {what}; last lines:\n{}",
+                    self.all[self.all.len().saturating_sub(60)..].join("\n")
+                ),
+                Err(RecvTimeoutError::Disconnected) => panic!(
+                    "anchor stdout closed waiting for {what}:\n{}",
+                    self.all.join("\n")
+                ),
+            }
+        }
+    }
+
+    /// Lines seen so far (drains the channel).
+    pub fn mark(&mut self) -> usize {
+        while let Ok(l) = self.rx.try_recv() {
+            self.all.push(l);
+        }
+        self.all.len()
+    }
+}
+
+/// `key=value` lookup in an event line.
+#[must_use]
+pub fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_whitespace()
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// Opens a pidfd (panics if the process is gone).
+#[must_use]
+pub fn pidfd(pid: i32) -> OwnedFd {
+    rustix::process::pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()).unwrap()
+}
+
+/// Polls `cond` every 20 ms until `timeout`.
+pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cond()
+}
+
+/// Live processes whose `comm` is `name`.
+#[must_use]
+pub fn count_comm(name: &str) -> usize {
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter(|e| fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == name))
+        .count()
+}
+
+/// Open fds of `pid`.
+#[must_use]
+pub fn fd_count(pid: i32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, Iterator::count)
+}
+
+/// Stack options.
+pub struct Opts {
+    pub isolation: &'static str,
+    pub extra_rt: Vec<String>,
+    pub cgroup: bool,
+}
+
+/// anchor + rt under test.
+pub struct Stack {
+    anchor: Child,
+    pub anchor_pid: i32,
+    pub anchor_bin: String,
+    pub dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub log_root: PathBuf,
+    pub cgroup: Option<PathBuf>,
+    pub lines: Lines,
+    /// pidfds of every rt generation / container, opened while alive.
+    pub kill_list: Vec<OwnedFd>,
+}
+
+fn rt_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rustkube-rt"))
+}
+
+impl Stack {
+    pub fn start(tag: &str, o: Opts) -> Self {
+        let dir = std::env::temp_dir().join(format!("rk-rt-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run_dir = dir.join("run");
+        let log_root = dir.join("logs");
+        let cgroup = o.cgroup.then(|| {
+            PathBuf::from(format!(
+                "/sys/fs/cgroup/rk-e2e-{tag}-{}",
+                std::process::id()
+            ))
+        });
+        let name = format!("rk-test-anchor-{tag}-{}", std::process::id());
+        let real_anchor = rt_bin().with_file_name("rustkube-anchor");
+        let (mut cmd, anchor_bin) = if real_anchor.exists() {
+            (
+                Command::new(&real_anchor),
+                "rustkube-anchor(release bin)".to_owned(),
+            )
+        } else {
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.env("RK_TEST_ROLE", "anchor");
+            (c, "test-binary(role=anchor)".to_owned())
+        };
+        let mut rt_args: Vec<OsString> = vec![
+            rt_bin().into(),
+            "--anchor".into(),
+            name.clone().into(),
+            "--run-dir".into(),
+            run_dir.clone().into(),
+            "--launch".into(),
+            rt_bin().with_file_name("rustkube-launch").into(),
+            "--isolation".into(),
+            o.isolation.into(),
+            "--log-root".into(),
+            log_root.clone().into(),
+        ];
+        if let Some(cg) = &cgroup {
+            rt_args.extend(["--cgroup-parent".into(), cg.clone().into()]);
+        }
+        rt_args.extend(o.extra_rt.iter().map(OsString::from));
+        cmd.args([
+            "--socket",
+            &name,
+            "--respawn-base-ms",
+            "100",
+            "--respawn-max-ms",
+            "400",
+            "--",
+        ])
+        .args(&rt_args)
+        .env_remove("RK_TEST_ROLE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+        if real_anchor.exists() {
+            cmd.env_remove("RK_TEST_ROLE");
+        } else {
+            cmd.env("RK_TEST_ROLE", "anchor");
+        }
+        let mut anchor = cmd.spawn().unwrap();
+        let stdout = anchor.stdout.take().unwrap();
+        let (tx, rx) = sync_channel(1 << 16);
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if std::env::var_os("RK_TEST_ECHO").is_some() {
+                        println!("{l}");
+                    }
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+            })
+            .unwrap();
+        let anchor_pid = i32::try_from(anchor.id()).unwrap();
+        let mut s = Self {
+            anchor,
+            anchor_pid,
+            anchor_bin,
+            dir,
+            run_dir,
+            log_root,
+            cgroup,
+            lines: Lines {
+                rx,
+                all: Vec::new(),
+            },
+            kill_list: Vec::new(),
+        };
+        let ready = s
+            .lines
+            .wait_from(0, "rt ready", Duration::from_secs(20), |l| {
+                l.starts_with("RK rt ready")
+            });
+        s.track(field(&ready, "pid").unwrap().parse().unwrap());
+        s
+    }
+
+    /// Remembers a process for teardown.
+    pub fn track(&mut self, pid: i32) {
+        if let Ok(fd) =
+            rustix::process::pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty())
+        {
+            self.kill_list.push(fd);
+        }
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.run_dir.join("rt.sock")
+    }
+
+    pub fn client(&self) -> Client {
+        let mut last = None;
+        for _ in 0..200 {
+            match Client::connect(&self.socket()) {
+                Ok(c) => return c,
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("connect: {last:?}");
+    }
+
+    /// `kill -9` the current rt, run `in_window` while no rt is alive, and wait for
+    /// the respawned generation to be ready. Returns `(old_pid, new_ready_line)`.
+    pub fn kill_rt_with(&mut self, c: &mut Client, in_window: impl FnOnce()) -> (i32, String) {
+        let v = c.version().unwrap();
+        let fd = pidfd(v.pid);
+        let mark = self.lines.mark();
+        rustix::process::pidfd_send_signal(&fd, Signal::KILL).unwrap();
+        let mut p = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        let ts = rustix::event::Timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            rustix::event::poll(&mut p, Some(&ts)).unwrap(),
+            1,
+            "rt died"
+        );
+        in_window();
+        let next = v.generation + 1;
+        let ready =
+            self.lines
+                .wait_from(mark, "respawned rt ready", Duration::from_secs(20), |l| {
+                    l.starts_with("RK rt ready")
+                        && field(l, "gen") == Some(next.to_string().as_str())
+                });
+        self.track(field(&ready, "pid").unwrap().parse().unwrap());
+        (v.pid, ready)
+    }
+
+    /// `kill -9` the current rt and wait for the respawned generation.
+    pub fn kill_rt(&mut self, c: &mut Client) -> (i32, String) {
+        self.kill_rt_with(c, || {})
+    }
+
+    /// Waits until the container's CRI log contains `needle`.
+    pub fn wait_log(c: &mut Client, id: ContainerId, needle: &str) {
+        let path = c.container_status(id).unwrap().log_path;
+        assert!(
+            wait_until(Duration::from_secs(10), || std::fs::read_to_string(&path)
+                .is_ok_and(|l| l.contains(needle))),
+            "{needle:?} never logged by {id}"
+        );
+    }
+
+    pub fn sandbox(c: &mut Client, pod: &str, host: &str) -> PodUid {
+        let p = PodUid::new(pod).unwrap();
+        c.create_sandbox(SandboxSpec {
+            pod_uid: p.clone(),
+            name: pod.into(),
+            namespace: "default".into(),
+            hostname: host.into(),
+            share_pid: false,
+        })
+        .unwrap();
+        p
+    }
+
+    /// Creates + starts a host-binary container running `sh -c script`.
+    pub fn run_sh(
+        &mut self,
+        c: &mut Client,
+        pod: &PodUid,
+        id: &str,
+        script: &str,
+        tweak: impl FnOnce(&mut ContainerSpec),
+    ) -> ContainerId {
+        let cid = ContainerId::new(id).unwrap();
+        let mut spec = ContainerSpec {
+            id: Some(cid),
+            pod_uid: Some(pod.clone()),
+            name: id.into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: vec![
+                format!("RK_DIR={}", self.dir.display()),
+                format!("RK_ID={id}"),
+            ],
+            ..ContainerSpec::default()
+        };
+        tweak(&mut spec);
+        c.create_container(spec).unwrap();
+        c.start_container(cid).unwrap();
+        let st = c.container_status(cid).unwrap();
+        self.track(st.pid);
+        cid
+    }
+
+    /// The anchor's live rt pid (via the API).
+    pub fn rt_pid(c: &mut Client) -> i32 {
+        c.version().unwrap().pid
+    }
+}
+
+/// Waits (via the client's event stream) for `ContainerExited{id}`. Other events —
+/// including other containers' exits that arrive first — stay buffered in the client
+/// (in order), so waiting for several exits in any order never loses one.
+pub fn wait_exit(c: &mut Client, id: ContainerId, timeout: Duration) -> Event {
+    let is_exit =
+        |e: &Event| matches!(&e.kind, EventKind::ContainerExited { id: x, .. } if *x == id);
+    match c.take_event(timeout, is_exit).unwrap() {
+        Some(e) => e,
+        None => panic!("no ContainerExited for {id}"),
+    }
+}
+
+fn umount_tree(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for pod in rd.flatten() {
+            for ns in ["net", "ipc", "uts"] {
+                let _ = rustix::mount::unmount(
+                    pod.path().join(ns),
+                    rustix::mount::UnmountFlags::DETACH,
+                );
+            }
+        }
+    }
+}
+
+fn rm_cgroup_tree(p: &Path) {
+    if let Ok(rd) = fs::read_dir(p) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                rm_cgroup_tree(&e.path());
+            }
+        }
+    }
+    for _ in 0..50 {
+        if fs::remove_dir(p).is_ok() || !p.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        for fd in &self.kill_list {
+            let _ = rustix::process::pidfd_send_signal(fd, Signal::KILL);
+        }
+        if let Some(cg) = &self.cgroup {
+            let _ = fs::write(cg.join("cgroup.kill"), "1");
+        }
+        let _ = self.anchor.kill();
+        let _ = self.anchor.wait();
+        umount_tree(&self.run_dir.join("sandboxes"));
+        if let Some(cg) = &self.cgroup {
+            rm_cgroup_tree(cg);
+        }
+        if std::env::var_os("RK_TEST_KEEP").is_none() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Runs named cases sequentially; prints a summary; returns the exit code.
+/// `true` when invoked as `--list` (test discovery, e.g. by `cargo nextest`).
+pub fn listing() -> bool {
+    std::env::args().skip(1).any(|a| a == "--list")
+}
+
+/// Runs the selected cases (libtest-like filters; see body).
+pub fn run_cases(cases: &[(&str, fn())]) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // libtest CLI subset used by `cargo nextest`: `--list --format terse [--ignored]`
+    // lists `<name>: test` lines (no ignored cases); `--exact NAME` runs exactly NAME.
+    if listing() {
+        if !has("--ignored") {
+            for (name, _) in cases {
+                println!("{name}: test");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let exact = has("--exact");
+    let mut skip_value = false;
+    let filter: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            // Skip flags and the value of `--format`/`--test-threads`-style pairs.
+            let skip = std::mem::take(&mut skip_value);
+            if matches!(a.as_str(), "--format" | "--test-threads" | "--logfile") {
+                skip_value = true;
+            }
+            !skip && !a.starts_with('-')
+        })
+        .cloned()
+        .collect();
+    let mut failed = Vec::new();
+    let t0 = Instant::now();
+    for (name, f) in cases {
+        let selected = filter.is_empty()
+            || filter.iter().any(|x| {
+                if exact {
+                    name == x
+                } else {
+                    name.contains(x.as_str())
+                }
+            });
+        if !selected {
+            continue;
+        }
+        let t = Instant::now();
+        let ok = std::panic::catch_unwind(f).is_ok();
+        println!(
+            "test {name} ... {} ({} ms)",
+            if ok { "ok" } else { "FAILED" },
+            t.elapsed().as_millis()
+        );
+        if !ok {
+            failed.push(*name);
+        }
+    }
+    println!(
+        "\nresult: {} failed ({failed:?}); total {} ms",
+        failed.len(),
+        t0.elapsed().as_millis()
+    );
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

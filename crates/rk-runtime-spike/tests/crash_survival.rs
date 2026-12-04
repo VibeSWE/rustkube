@@ -211,7 +211,7 @@ fn resident_launchers() -> usize {
                 .to_str()
                 .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
                 && fs::read_to_string(e.path().join("comm"))
-                    .is_ok_and(|c| c.trim() == "rustkube-launch")
+                    .is_ok_and(|c| c.trim() == "rk-spike-launch")
         })
         .count()
 }
@@ -350,7 +350,7 @@ fn run_e2e(force_fallback: bool) {
     let cgroup = (root && ns == "root" && Path::new("/sys/fs/cgroup/cgroup.controllers").exists())
         .then(|| PathBuf::from("/sys/fs/cgroup").join(&tag));
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustkube-anchor"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rk-spike-anchor"));
     cmd.args([
         "--socket",
         &tag,
@@ -362,12 +362,12 @@ fn run_e2e(force_fallback: bool) {
         &CLIENT_SNDBUF.to_string(),
         "--",
     ])
-    .arg(env!("CARGO_BIN_EXE_rustkube-rt"))
+    .arg(env!("CARGO_BIN_EXE_rk-spike-rt"))
     .args([
         "--anchor",
         &tag,
         "--launch",
-        env!("CARGO_BIN_EXE_rustkube-launch"),
+        env!("CARGO_BIN_EXE_rk-spike-launch"),
     ])
     .args([
         "--count",
@@ -950,7 +950,7 @@ fn early_reaped_exit_status_via_store_ack_forced_fallback() {
     let cgroup = (root && ns == "root" && Path::new("/sys/fs/cgroup/cgroup.controllers").exists())
         .then(|| PathBuf::from("/sys/fs/cgroup").join(&tag));
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustkube-anchor"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rk-spike-anchor"));
     cmd.args([
         "--socket",
         &tag,
@@ -960,12 +960,12 @@ fn early_reaped_exit_status_via_store_ack_forced_fallback() {
         "3",
         "--",
     ])
-    .arg(env!("CARGO_BIN_EXE_rustkube-rt"))
+    .arg(env!("CARGO_BIN_EXE_rk-spike-rt"))
     .args([
         "--anchor",
         &tag,
         "--launch",
-        env!("CARGO_BIN_EXE_rustkube-launch"),
+        env!("CARGO_BIN_EXE_rk-spike-launch"),
     ])
     .args([
         "--count",

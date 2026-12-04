@@ -8,15 +8,15 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "rustkube-anchor"
+name = "rk-spike-anchor"
 path = "src/bin/rustkube-anchor.rs"
 
 [[bin]]
-name = "rustkube-rt"
+name = "rk-spike-rt"
 path = "src/bin/rustkube-rt.rs"
 
 [[bin]]
-name = "rustkube-launch"
+name = "rk-spike-launch"
 path = "src/bin/rustkube-launch.rs"
 
 # rustix only: zero async runtime, zero libc crate, zero allocator crates.
