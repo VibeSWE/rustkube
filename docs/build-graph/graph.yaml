@@ -1134,7 +1134,8 @@
   title: Upstream k8s storage correctness suite (Porcupine) against RustKube storage
   phase: 1
   track: test
-  status: in-progress
+  status: done
+  evidence: "t3/wave4-batch 846bf50 (Astra 6.2 R6 APPROVED; 10/10 upstream Porcupine TestCorrectness on rk-mvcc-cacher & rk-raft-store-single, 21/21 applicable reproduce.sh bugs detected, flock Unix socket guard, v2 checkpoints, 1467/1467 workspace tests)"
   owner: opus-5.5 (wave-5)
   depends_on:
   - rk-etcd-shim
