@@ -176,6 +176,8 @@ trap 'rm -rf "$py_cache_dir"' EXIT
 run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
 run_step "record-golden.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile scripts/record-golden.py
 run_step "record-golden.sh syntax check" bash -n scripts/record-golden.sh
+run_step "kubectl-discovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-discovery/test_discovery.py
+run_step "kubectl-discovery run.sh syntax check" bash -n tools/kubectl-discovery/run.sh
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release

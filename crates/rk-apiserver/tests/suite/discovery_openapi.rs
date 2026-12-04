@@ -2282,3 +2282,77 @@ fn http_head_watch_streams_nothing() {
         srv.shutdown().await;
     });
 }
+
+/// Legacy core discovery (`/api` and `/api/v1`) omits `apiVersion` in JSON
+/// like upstream `kube-apiserver` / K3s, while named groups (`/apis`,
+/// `/apis/{g}`, `/apis/{g}/{v}`) include `"apiVersion": "v1"`.
+#[test]
+fn legacy_core_discovery_omits_api_version_like_upstream() {
+    let api = api();
+    let root = body_json(&get(&api, "/api", "application/json", ""));
+    assert_eq!(root["kind"], "APIVersions");
+    assert!(root.get("apiVersion").is_none(), "/api: {root}");
+    assert_eq!(root["versions"], json!(["v1"]));
+
+    let core_v1 = body_json(&get(&api, "/api/v1", "application/json", ""));
+    assert_eq!(core_v1["kind"], "APIResourceList");
+    assert_eq!(core_v1["groupVersion"], "v1");
+    assert!(core_v1.get("apiVersion").is_none(), "/api/v1: {core_v1}");
+
+    for target in ["/apis", "/apis/apps", "/apis/apps/v1"] {
+        let doc = body_json(&get(&api, target, "application/json", ""));
+        assert_eq!(doc["apiVersion"], "v1", "{target}: {doc}");
+    }
+
+    // Protobuf legacy discovery for `/api` and `/api/v1` still carries its
+    // `runtime.Unknown` kind cleanly.
+    for (target, want_kind) in [("/api", "APIVersions"), ("/api/v1", "APIResourceList")] {
+        let p = get(&api, target, "application/vnd.kubernetes.protobuf", "");
+        assert_eq!(p.code, 200, "{target}");
+        assert_eq!(rk_wire::parse_unknown(&p.body).unwrap().kind, want_kind);
+    }
+}
+
+/// `ApiServer::with_request_observer` records wire request headers and
+/// response status codes including ETag `304 Not Modified` revalidation.
+#[test]
+fn http_request_observer_records_etag_and_304() {
+    rt().block_on(async {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let srv = ApiServer::new(Arc::new(api()))
+            .with_request_observer(move |r| {
+                sink.lock().unwrap().push(r.clone());
+            })
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        let (c1, h1, _) =
+            send_raw(addr, true, "GET", "/apis", &[("accept", AGGREGATED_JSON)]).await;
+        assert_eq!(c1, 200);
+        let etag = h1["etag"].to_str().unwrap().to_owned();
+        let (c2, _, b2) = send_raw(
+            addr,
+            true,
+            "GET",
+            "/apis",
+            &[("accept", AGGREGATED_JSON), ("if-none-match", &etag)],
+        )
+        .await;
+        assert_eq!(c2, 304);
+        assert!(b2.is_empty());
+        srv.shutdown().await;
+
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].method, "GET");
+        assert_eq!(recs[0].target, "/apis");
+        assert_eq!(recs[0].status, 200);
+        assert_eq!(recs[0].etag, etag);
+        assert!(recs[0].if_none_match.is_empty());
+        assert_eq!(recs[1].status, 304);
+        assert_eq!(recs[1].if_none_match, etag);
+        assert_eq!(recs[1].etag, etag);
+    });
+}

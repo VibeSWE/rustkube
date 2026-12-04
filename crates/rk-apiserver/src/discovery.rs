@@ -86,8 +86,11 @@ pub fn resource_list_of(
         api_resources(r, &mut resources);
     }
     resources.sort_by(|a, b| a.name.cmp(&b.name));
+    // Upstream `APIVersionHandler` omits `apiVersion` for legacy core `/api/v1`
+    // while setting `apiVersion: "v1"` for named groups `/apis/{g}/{v}`.
+    let api_version = if group.is_empty() { "" } else { "v1" };
     Ok(APIResourceList {
-        type_meta: TypeMeta::new("v1", "APIResourceList"),
+        type_meta: TypeMeta::new(api_version, "APIResourceList"),
         group_version: group_version_string(group, version),
         resources: Some(resources),
     })
@@ -156,8 +159,10 @@ pub fn group(name: &str) -> ApiResult<APIGroup> {
 /// `/api` of `snap`.
 #[must_use]
 pub fn api_versions_of(snap: &CatalogSnapshot) -> APIVersions {
+    // Upstream `LegacyRootAPIHandler` sets `kind: "APIVersions"` with empty
+    // `apiVersion` (omitted in JSON).
     APIVersions {
-        type_meta: TypeMeta::new("v1", "APIVersions"),
+        type_meta: TypeMeta::new("", "APIVersions"),
         versions: Some(
             snap.group("")
                 .map(|g| g.versions.iter().map(|v| v.version.clone()).collect())
