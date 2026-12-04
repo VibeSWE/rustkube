@@ -56,6 +56,9 @@ use crate::error::ServerError;
 const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 const EFFECT_NO_SCHEDULE: &str = "NoSchedule";
+/// Marks a `spec.unschedulable` cordon applied by the node controller to an
+/// abandoned former Node (lifted automatically if that Node becomes active again).
+pub const ANNOTATION_ABANDONED_CORDON: &str = "rustkube.io/abandoned-node-cordon";
 
 const RBAC_RETRY_INITIAL: Duration = Duration::from_millis(50);
 const RBAC_RETRY_MAX: Duration = Duration::from_secs(2);
@@ -372,13 +375,40 @@ async fn reconcile_node<C: RkClient>(
             });
             changed = true;
         }
+        let annotations = node
+            .0
+            .metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new);
         if !is_local && !node.0.spec.unschedulable {
             // Cordon abandoned former Nodes so API consumers observe
             // `NotReady,SchedulingDisabled` (the single-node scheduler itself
             // never admits any Node other than `local_node_name` as a binding
-            // candidate via `SchedulerOptions::allowed_node`).
+            // candidate via `SchedulerOptions::allowed_node`), recording that the
+            // cordon is controller-owned so a rename back can lift it.
             node.0.spec.unschedulable = true;
+            annotations.insert(ANNOTATION_ABANDONED_CORDON.to_owned(), "true".to_owned());
             changed = true;
+        } else if is_local
+            && annotations
+                .get(ANNOTATION_ABANDONED_CORDON)
+                .map(String::as_str)
+                == Some("true")
+        {
+            // Renamed back: lift ONLY our own abandoned-node cordon (an admin
+            // cordon carries no annotation and is preserved).
+            annotations.remove(ANNOTATION_ABANDONED_CORDON);
+            node.0.spec.unschedulable = false;
+            changed = true;
+        }
+        if node
+            .0
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(BTreeMap::is_empty)
+        {
+            node.0.metadata.annotations = None;
         }
         if !changed {
             return true;

@@ -4624,3 +4624,417 @@ async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
 
     handle2.shutdown().await.unwrap();
 }
+
+/// Opens the durable `RaftStore` under `<data-dir>/store` directly (server stopped).
+fn open_durable_store_direct(data_dir: &std::path::Path) -> RaftStore {
+    let store_dir = data_dir.join("store");
+    let mut wal_cfg = LinuxStoreConfig::new(store_dir.join("wal"));
+    wal_cfg.geometry = Geometry {
+        segment_len: 4 << 20,
+        slots: 4,
+    };
+    wal_cfg.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+    wal_cfg.allow_volatile = true;
+    RaftStore::open_linux(
+        wal_cfg,
+        store_dir.join("checkpoints"),
+        RaftConfig::default(),
+    )
+    .unwrap()
+    .0
+}
+
+fn durable_cfg(data_dir: &std::path::Path, node: &str) -> ServerConfig {
+    let mut cfg = ServerConfig::for_tests(data_dir);
+    cfg.storage = StorageMode::Durable;
+    node.clone_into(&mut cfg.node_name);
+    cfg
+}
+
+/// [R5 P1-1] Pre-marker upgrade narrows the PERSISTED `ClusterRole/system:node`
+/// rules in place (stripping `secrets` + `persistentvolumeclaims/status`) and
+/// never restores an admin-revoked grant from compiled defaults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_1_pre_marker_narrows_persisted_system_node_without_restoring_revoked_grants() {
+    let dir = TempDir::new().unwrap();
+    let handle1 = SingleNodeServer::start(durable_cfg(dir.path(), "narrow-node"))
+        .await
+        .unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    let has = |rules: &[rk_api_rbac::PolicyRule], res: &str, verb: &str| {
+        rules.iter().any(|r| {
+            r.resources.iter().any(|x| x == res)
+                && r.verbs
+                    .as_ref()
+                    .is_some_and(|v| v.iter().any(|x| x == verb))
+        })
+    };
+
+    // Broad upstream rules (with `secrets` + `persistentvolumeclaims/status`) where an
+    // admin REVOKED `delete` on `pods`.
+    let mut rules = rk_authz::bootstrap::node_rules();
+    for r in &mut rules {
+        if r.resources.iter().any(|x| x == "pods") {
+            if let Some(v) = r.verbs.as_mut() {
+                v.retain(|x| x != "delete");
+            }
+        }
+    }
+    assert!(has(&rules, "secrets", "get") && has(&rules, "persistentvolumeclaims/status", "get"));
+    assert!(has(&rules, "pods", "create") && !has(&rules, "pods", "delete"));
+    let mut node_cr = remote1
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    node_cr.0.rules = Some(rules);
+    remote1
+        .update_typed(&admin_ctx, &node_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+    handle1
+        .store()
+        .txn(TxnRequest::delete(KEY_BOOTSTRAP_MARKER, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        load_rbac_from_store_consistent(handle1.store())
+            .await
+            .unwrap()
+            .1,
+        BootstrapPlan::UpgradePreMarker
+    );
+    handle1.shutdown().await.unwrap();
+
+    let handle2 = SingleNodeServer::start(durable_cfg(dir.path(), "narrow-node"))
+        .await
+        .unwrap();
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let narrowed = remote2
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+        .0
+        .rules
+        .unwrap_or_default();
+    for res in [
+        "secrets",
+        "configmaps",
+        "persistentvolumeclaims",
+        "persistentvolumes",
+    ] {
+        assert!(
+            !narrowed.iter().any(|r| r
+                .resources
+                .iter()
+                .any(|x| x == res || x.starts_with(&format!("{res}/")))),
+            "pre-marker upgrade must strip `{res}` (and `{res}/*`) from persisted system:node: {narrowed:?}"
+        );
+    }
+    assert!(
+        !has(&narrowed, "pods", "delete"),
+        "pre-marker upgrade must NEVER restore the admin-revoked `delete pods` grant"
+    );
+    assert!(has(&narrowed, "pods", "create") && has(&narrowed, "nodes/status", "patch"));
+    assert!(
+        narrowed
+            .iter()
+            .all(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty())
+    );
+    let (marker, _) = handle2
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(marker.unwrap().value.as_ref(), MARKER_V2_COMPLETE);
+    handle2.shutdown().await.unwrap();
+}
+
+/// [R5 P1-2] Restarting with an undecodable RBAC entry on disk still binds HTTPS
+/// (degraded: `/readyz` `503`, non-admin RBAC `403`) so `system:masters` can
+/// break-glass delete it, after which bringup completes and `/readyz` is `200`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_2_restart_with_corrupt_rbac_serves_https_for_masters_repair() {
+    let dir = TempDir::new().unwrap();
+    let handle1 = SingleNodeServer::start(durable_cfg(dir.path(), "degraded-node"))
+        .await
+        .unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    remote1
+        .create_typed(
+            &admin_ctx,
+            &CrObj(ClusterRole {
+                type_meta: ClusterRole::type_meta(),
+                metadata: ObjectMeta {
+                    name: "carol-cm".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                rules: Some(vec![rk_api_rbac::PolicyRule {
+                    verbs: Some(vec!["list".to_owned()]),
+                    api_groups: vec![String::new()],
+                    resources: vec!["configmaps".to_owned()],
+                    resource_names: Vec::new(),
+                    non_resource_urls: Vec::new(),
+                }]),
+                aggregation_rule: None,
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote1
+        .create_typed(
+            &admin_ctx,
+            &CrbObj(ClusterRoleBinding {
+                type_meta: ClusterRoleBinding::type_meta(),
+                metadata: ObjectMeta {
+                    name: "carol-cm".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                subjects: vec![rk_api_rbac::Subject {
+                    kind: "User".to_owned(),
+                    api_group: "rbac.authorization.k8s.io".to_owned(),
+                    name: "carol".to_owned(),
+                    namespace: String::new(),
+                }],
+                role_ref: rk_api_rbac::RoleRef {
+                    api_group: "rbac.authorization.k8s.io".to_owned(),
+                    kind: "ClusterRole".to_owned(),
+                    name: "carol-cm".to_owned(),
+                },
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    handle1.shutdown().await.unwrap();
+
+    let corrupt_key = b"/registry/clusterroles/corrupt-rbac-entry";
+    let inject_corrupt = |data_dir: PathBuf| async move {
+        let store = open_durable_store_direct(&data_dir);
+        store
+            .txn(TxnRequest::put(
+                corrupt_key.as_slice(),
+                b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    };
+    inject_corrupt(dir.path().to_path_buf()).await;
+
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "degraded-node"))
+        .await
+        .expect("corrupt persisted RBAC must NOT abort startup (HTTPS repair must stay reachable)");
+    assert!(!handle.is_ready(), "degraded boot must not report Ready");
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (code, body) = raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+    assert_eq!(
+        code, 503,
+        "/readyz must be 503 while corrupt RBAC is on disk: {body}"
+    );
+
+    let lb = handle.loopback();
+    let carol_ctx = RequestContext::new(Identity::new("carol").with_group("system:authenticated"));
+    let ns_default = NamespaceScope::Namespaced("default".to_owned());
+    let denied = lb
+        .list_typed::<CmObj>(&carol_ctx, ns_default.clone(), &ListOptions::default())
+        .await
+        .expect_err("non-admin RBAC must fail closed during degraded boot");
+    assert_eq!(denied.status_code(), Some(403));
+    assert!(format!("{denied:?}").contains(RBAC_UNHEALTHY_DENY_REASON));
+
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "corrupt-rbac-entry",
+            &DeleteOptions {
+                ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+                ..DeleteOptions::default()
+            },
+        )
+        .await
+        .expect("system:masters must break-glass delete the corrupt entry over HTTPS");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (code, _) = raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+        if code == 200 && handle.is_ready() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/readyz must recover to 200 after repair (got {code})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    lb.list_typed::<CmObj>(&carol_ctx, ns_default, &ListOptions::default())
+        .await
+        .expect("persisted carol grant must be enforced again after recovery");
+    remote
+        .create_typed(
+            &admin_ctx,
+            &sample_pod("default", "after-repair"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod = wait_for_pod_running(
+        &remote,
+        &admin_ctx,
+        "default",
+        "after-repair",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(pod.spec.node_name, "degraded-node");
+    handle.shutdown().await.unwrap();
+
+    // Shutting down while still degraded cancels the background bringup cleanly
+    // and releases the WAL lock.
+    inject_corrupt(dir.path().to_path_buf()).await;
+    let degraded = SingleNodeServer::start(durable_cfg(dir.path(), "degraded-node"))
+        .await
+        .unwrap();
+    assert!(!degraded.is_ready());
+    tokio::time::timeout(Duration::from_secs(5), degraded.shutdown())
+        .await
+        .expect("degraded shutdown must not hang")
+        .unwrap();
+    drop(open_durable_store_direct(dir.path()));
+}
+
+async fn set_admin_cordon<C: RkClient>(client: &C, ctx: &RequestContext, node: &str) {
+    for _ in 0..20 {
+        let mut n = client
+            .get_typed::<NodeObj>(ctx, NamespaceScope::Cluster, node, &GetOptions::default())
+            .await
+            .unwrap();
+        n.0.spec.unschedulable = true;
+        match client
+            .update_typed(ctx, &n, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return,
+            Err(e) if e.is_conflict() => {}
+            Err(e) => panic!("cordon {node}: {e:?}"),
+        }
+    }
+    panic!("cordon {node}: too many conflicts");
+}
+
+/// [R5 P1-3] `alpha -> beta -> alpha`: the controller-applied abandoned-node
+/// cordon is lifted on rename back (ordinary Pods schedule onto `alpha`), while an
+/// administrator's own cordon (no controller annotation) is preserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_p1_3_rename_back_lifts_controller_cordon_but_preserves_admin_cordon() {
+    use rustkube_server_single::controllers::ANNOTATION_ABANDONED_CORDON;
+    let dir = TempDir::new().unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    let cordon_annotated = |n: &Node| {
+        n.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(ANNOTATION_ABANDONED_CORDON))
+            .is_some_and(|v| v == "true")
+    };
+    let get_alpha = |h: &rustkube_server_single::ServerHandle| {
+        let lb = h.loopback();
+        let ctx = RequestContext::new(Identity::apiserver());
+        async move {
+            lb.get_typed::<NodeObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                "alpha",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap()
+            .0
+        }
+    };
+
+    // (a) Controller cordon round trip.
+    SingleNodeServer::start(durable_cfg(dir.path(), "alpha"))
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    let beta = SingleNodeServer::start(durable_cfg(dir.path(), "beta"))
+        .await
+        .unwrap();
+    let alpha = get_alpha(&beta).await;
+    assert!(
+        alpha.spec.unschedulable && cordon_annotated(&alpha),
+        "abandoned alpha must carry the controller cordon"
+    );
+    beta.shutdown().await.unwrap();
+
+    let back = SingleNodeServer::start(durable_cfg(dir.path(), "alpha"))
+        .await
+        .unwrap();
+    let alpha = get_alpha(&back).await;
+    assert!(
+        !alpha.spec.unschedulable && !cordon_annotated(&alpha),
+        "renaming back must lift the controller-applied cordon: {:?}",
+        alpha.metadata.annotations
+    );
+    let remote = RemoteClient::from_kubeconfig_file(back.kubeconfig_path()).unwrap();
+    remote
+        .create_typed(
+            &admin_ctx,
+            &sample_pod("default", "back-on-alpha"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod = wait_for_pod_running(
+        &remote,
+        &admin_ctx,
+        "default",
+        "back-on-alpha",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(pod.spec.node_name, "alpha");
+
+    // (b) Admin cordon survives alpha -> beta -> alpha.
+    set_admin_cordon(&remote, &admin_ctx, "alpha").await;
+    back.shutdown().await.unwrap();
+    let beta = SingleNodeServer::start(durable_cfg(dir.path(), "beta"))
+        .await
+        .unwrap();
+    let alpha = get_alpha(&beta).await;
+    assert!(
+        alpha.spec.unschedulable && !cordon_annotated(&alpha),
+        "admin cordon must not be claimed by the controller"
+    );
+    beta.shutdown().await.unwrap();
+    let back = SingleNodeServer::start(durable_cfg(dir.path(), "alpha"))
+        .await
+        .unwrap();
+    let alpha = get_alpha(&back).await;
+    assert!(
+        alpha.spec.unschedulable,
+        "admin cordon on the active node must be preserved"
+    );
+    back.shutdown().await.unwrap();
+}

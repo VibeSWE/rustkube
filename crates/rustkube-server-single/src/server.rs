@@ -31,7 +31,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
-use crate::authz::{build_authorizer, load_rbac_from_store_consistent, node_controller_identity};
+use crate::authz::{
+    StartupRbac, build_authorizer, load_rbac_for_startup, node_controller_identity,
+};
 use crate::bootstrap::bootstrap_cluster;
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
@@ -170,9 +172,11 @@ pub struct ServerHandle {
     rbac_syncer_healthy: Arc<AtomicBool>,
     api_https: HttpsHandle,
     metrics_https: Option<HttpsHandle>,
-    kubelet: KubeletInstance,
+    kubelet: Arc<KubeletInstance>,
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
+    /// Degraded-boot background bringup (cancel + task returning its spawned tasks).
+    bringup: Option<(ShutdownController, JoinHandle<Vec<JoinHandle<()>>>)>,
 }
 
 impl core::fmt::Debug for ServerHandle {
@@ -300,15 +304,21 @@ impl SingleNodeServer {
         );
 
         // 4. Load persisted RBAC + private bootstrap marker (-> `BootstrapPlan`) from
-        //    storage at ONE consistent revision BEFORE any HTTPS accept.
-        let (persisted_rbac, bootstrap_plan) = match load_rbac_from_store_consistent(&store).await {
-            Ok(v) => v,
+        //    storage at ONE consistent revision BEFORE any HTTPS accept. An
+        //    undecodable RBAC entry does NOT abort startup: the server boots
+        //    DEGRADED (empty snapshot, RBAC fail-closed, `/readyz` 503) so a
+        //    `system:masters` admin can repair it over HTTPS.
+        let bootstrap_plan = match load_rbac_for_startup(&store).await {
+            Ok(StartupRbac::Loaded(persisted_rbac, plan)) => {
+                snapshot_store.store(persisted_rbac.compile());
+                plan
+            }
+            Ok(StartupRbac::Corrupt { plan, .. }) => plan,
             Err(e) => {
                 shutdown_store(store).await;
                 return Err(e);
             }
         };
-        snapshot_store.store(persisted_rbac.compile());
 
         // 5. Reserve TCP listener sockets to discover ephemeral ports WITHOUT accepting yet.
         let (api_listener, actual_addr) = match bind_tcp_listener(config.bind_addr).await {
@@ -349,18 +359,25 @@ impl SingleNodeServer {
 
         // Refresh SnapshotStore atomically from storage at ONE single consistent revision
         // so persisted RBAC (including restrictions and deletions) is 100% authoritative.
-        let (authoritative_rbac, _) = match load_rbac_from_store_consistent(&store).await {
-            Ok(v) => v,
+        // A corrupt entry keeps `degraded_rbac` (empty snapshot, fail closed).
+        let degraded_rbac = match load_rbac_for_startup(&store).await {
+            Ok(StartupRbac::Loaded(authoritative_rbac, _)) => {
+                snapshot_store.store(authoritative_rbac.compile());
+                false
+            }
+            Ok(StartupRbac::Corrupt { .. }) => {
+                snapshot_store.store(rk_authz::RbacObjectCache::new().compile());
+                true
+            }
             Err(e) => {
                 shutdown_store(store).await;
                 return Err(e);
             }
         };
-        snapshot_store.store(authoritative_rbac.compile());
         // The snapshot just published is authoritative at a single consistent
         // revision: RBAC may now be evaluated (the live syncer drops this flag
         // again on any refresh/decode fault, failing closed).
-        rbac_syncer_healthy.store(true, Ordering::Release);
+        rbac_syncer_healthy.store(!degraded_rbac, Ordering::Release);
         let rbac_authoritative = Arc::new(AtomicBool::new(true));
 
         // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
@@ -456,6 +473,56 @@ impl SingleNodeServer {
             bg_shutdown.signal(),
         ))];
 
+        // Degraded (corrupt RBAC at boot): HTTPS is already serving; return the
+        // not-ready handle NOW and finish bringup in the background once the
+        // syncer loads a clean snapshot after the admin repair.
+        if degraded_rbac {
+            let kubelet = match build_kubelet(&config, loopback.clone()) {
+                Ok(k) => Arc::new(k),
+                Err(e) => {
+                    cleanup_bg_and_listeners(
+                        bg_shutdown,
+                        bg_tasks,
+                        api_https,
+                        metrics_https,
+                        store,
+                    )
+                    .await;
+                    return Err(e);
+                }
+            };
+            let bringup_ctl = ShutdownController::new();
+            let bringup = tokio::spawn(degraded_bringup(
+                config.clone(),
+                loopback.clone(),
+                scheduler,
+                Arc::clone(&kubelet),
+                Arc::clone(&pipeline),
+                rbac_ready_rx,
+                bg_shutdown.signal(),
+                bringup_ctl.signal(),
+            ));
+            return Ok(ServerHandle {
+                data_dir: config.data_dir,
+                kubeconfig_path,
+                server_url,
+                node_name: config.node_name,
+                boot_duration: boot_started.elapsed(),
+                pki,
+                store,
+                pipeline,
+                loopback,
+                audit,
+                rbac_syncer_healthy,
+                api_https,
+                metrics_https,
+                kubelet,
+                bg_shutdown,
+                bg_tasks,
+                bringup: Some((bringup_ctl, bringup)),
+            });
+        }
+
         // Wait for the live RBAC syncer's initial consistent snapshot FIRST (the
         // RBAC authorizer fails closed while the syncer is unhealthy, e.g. during
         // transient initial-sync retries), THEN start the node/SA controllers and
@@ -479,7 +546,7 @@ impl SingleNodeServer {
             &config,
             &loopback,
             node_init_tx,
-            &bg_shutdown,
+            &bg_shutdown.signal(),
         ));
         let controllers_ready = tokio::select! {
             () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during controller sync")),
@@ -555,9 +622,10 @@ impl SingleNodeServer {
             rbac_syncer_healthy,
             api_https,
             metrics_https,
-            kubelet,
+            kubelet: Arc::new(kubelet),
             bg_shutdown,
             bg_tasks,
+            bringup: None,
         })
     }
 }
@@ -599,7 +667,15 @@ impl ServerHandle {
         &self.node_name
     }
 
-    /// Measured boot-to-Ready duration.
+    /// `true` once every startup gate passed (`/readyz` `200`); `false` while
+    /// booted DEGRADED on corrupt persisted RBAC (HTTPS up for `system:masters`
+    /// repair, background bringup pending) or during shutdown.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.pipeline.is_ready()
+    }
+
+    /// Measured boot-to-Ready duration (boot-to-HTTPS when started degraded).
     #[must_use]
     pub const fn boot_duration(&self) -> Duration {
         self.boot_duration
@@ -653,8 +729,16 @@ impl ServerHandle {
     ///
     /// # Errors
     /// [`ServerError`] if storage shutdown fails to join.
-    pub async fn shutdown(self) -> Result<(), ServerError> {
+    pub async fn shutdown(mut self) -> Result<(), ServerError> {
         self.pipeline.set_ready(false);
+
+        // 0. Cancel any degraded-boot bringup and adopt the tasks it spawned.
+        if let Some((ctl, task)) = self.bringup.take() {
+            ctl.shutdown();
+            if let Ok(spawned) = task.await {
+                self.bg_tasks.extend(spawned);
+            }
+        }
 
         // 1. Stop kubelet (drains workers & lease/status loops).
         self.kubelet.shutdown().await;
@@ -784,7 +868,7 @@ fn spawn_controllers(
     config: &ServerConfig,
     loopback: &SingleNodeLoopback,
     node_init_tx: oneshot::Sender<bool>,
-    bg_shutdown: &ShutdownController,
+    bg_signal: &ShutdownSignal,
 ) -> [JoinHandle<()>; 2] {
     [
         tokio::spawn(run_node_controller_with_ready(
@@ -792,14 +876,77 @@ fn spawn_controllers(
             config.node_name.clone(),
             config.pod_cidr,
             Some(node_init_tx),
-            bg_shutdown.signal(),
+            bg_signal.clone(),
         )),
         tokio::spawn(run_default_sa_controller(
             loopback.clone(),
             config.automount_default_sa_token,
-            bg_shutdown.signal(),
+            bg_signal.clone(),
         )),
     ]
+}
+
+/// Degraded-boot bringup: waits (unbounded, cancellable) for the live RBAC
+/// syncer's first clean snapshot after the admin repair, then starts the
+/// controllers, scheduler, and kubelet in the same gated order as healthy
+/// startup and flips `/readyz` to `200` once the Node is schedulable. Returns
+/// every task it spawned so [`ServerHandle::shutdown`] can join them.
+#[allow(clippy::too_many_arguments)]
+async fn degraded_bringup(
+    config: ServerConfig,
+    loopback: SingleNodeLoopback,
+    scheduler: Scheduler<SingleNodeLoopback>,
+    kubelet: Arc<KubeletInstance>,
+    pipeline: Arc<ApiPipeline<RaftStore>>,
+    rbac_ready_rx: oneshot::Receiver<bool>,
+    bg_signal: ShutdownSignal,
+    mut cancel: ShutdownSignal,
+) -> Vec<JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    let rbac_ok = tokio::select! {
+        () = cancel.cancelled() => false,
+        res = rbac_ready_rx => matches!(res, Ok(true)),
+    };
+    if !rbac_ok {
+        return tasks;
+    }
+    let (node_init_tx, node_init_rx) = oneshot::channel();
+    tasks.extend(spawn_controllers(
+        &config,
+        &loopback,
+        node_init_tx,
+        &bg_signal,
+    ));
+    let node_ok = tokio::select! {
+        () = cancel.cancelled() => false,
+        res = node_init_rx => matches!(res, Ok(true)),
+    };
+    if !node_ok {
+        return tasks;
+    }
+    let sched_sig = bg_signal.clone();
+    tasks.push(tokio::spawn(async move {
+        let _stats = scheduler.run(sched_sig).await;
+    }));
+    let started = tokio::select! {
+        () = cancel.cancelled() => false,
+        res = Box::pin(kubelet.start()) => res.is_ok(),
+    };
+    while started && !cancel.is_triggered() {
+        let waited = Box::pin(wait_node_schedulable(
+            &loopback,
+            &kubelet,
+            &config.node_name,
+            config.startup_timeout,
+            &mut cancel,
+        ))
+        .await;
+        if waited.is_ok() {
+            pipeline.set_ready(true);
+            break;
+        }
+    }
+    tasks
 }
 
 async fn shutdown_store(store: RaftStore) {

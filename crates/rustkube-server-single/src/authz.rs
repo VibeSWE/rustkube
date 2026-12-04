@@ -402,6 +402,22 @@ fn is_node_graph_scoped_resource(resource: &str) -> bool {
     )
 }
 
+/// Strips unrestricted core-group `secrets`, `configmaps`,
+/// `persistentvolumeclaims`, `persistentvolumes` (and every `<resource>/*`
+/// subresource) from `rules` IN PLACE, dropping rules left with neither
+/// `resources` nor `nonResourceURLs`. Every other (possibly admin-edited) rule
+/// is preserved verbatim, so narrowing a persisted `ClusterRole/system:node`
+/// never restores an admin-revoked grant.
+pub fn strip_node_scoped_resources(rules: &mut Vec<PolicyRule>) {
+    for rule in rules.iter_mut() {
+        if rule.api_groups.iter().any(String::is_empty) {
+            rule.resources
+                .retain(|r| !is_node_graph_scoped_resource(r.as_str()));
+        }
+    }
+    rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
+}
+
 /// Returns the bootstrap `ClusterRole`s with:
 /// * unrestricted `secrets`, `configmaps`, `persistentvolumeclaims`, and
 ///   `persistentvolumes` rules (including all `<resource>/*` subresources such
@@ -416,13 +432,7 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     for cr in &mut roles {
         if cr.metadata.name == "system:node" {
             if let Some(rules) = &mut cr.rules {
-                for rule in rules.iter_mut() {
-                    if rule.api_groups.iter().any(String::is_empty) {
-                        rule.resources
-                            .retain(|r| !is_node_graph_scoped_resource(r.as_str()));
-                    }
-                }
-                rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
+                strip_node_scoped_resources(rules);
             }
         }
     }
@@ -928,6 +938,75 @@ pub async fn load_rbac_snapshot_from_store(
 pub async fn load_rbac_from_store_consistent(
     store: &RaftStore,
 ) -> Result<(RbacObjectCache, BootstrapPlan), ServerError> {
+    match load_rbac_consistent_inner(store, false).await? {
+        StartupRbac::Loaded(cache, plan) => Ok((cache, plan)),
+        StartupRbac::Corrupt { detail, .. } => Err(err_storage(detail)),
+    }
+}
+
+/// Outcome of [`load_rbac_for_startup`].
+#[derive(Debug)]
+pub enum StartupRbac {
+    /// Authoritative RBAC snapshot + plan read at ONE consistent revision.
+    Loaded(RbacObjectCache, BootstrapPlan),
+    /// A persisted RBAC entry is undecodable: the server boots DEGRADED (empty
+    /// snapshot, RBAC fail-closed, `/readyz` `503`) with HTTPS bound so a
+    /// `system:masters` admin can break-glass delete it.
+    Corrupt {
+        /// Plan decided from the marker + RAW (undecoded) RBAC key count at the
+        /// same revision.
+        plan: BootstrapPlan,
+        /// Decode failure detail.
+        detail: String,
+    },
+}
+
+/// Like [`load_rbac_from_store_consistent`] but reports an undecodable RBAC
+/// entry as [`StartupRbac::Corrupt`] instead of aborting startup.
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn load_rbac_for_startup(store: &RaftStore) -> Result<StartupRbac, ServerError> {
+    load_rbac_consistent_inner(store, true).await
+}
+
+async fn count_prefix_at(
+    store: &RaftStore,
+    prefix: &[u8],
+    at: Revision,
+) -> Result<usize, StoreError> {
+    let (mut n, mut start_after) = (0usize, None::<Vec<u8>>);
+    loop {
+        let page = store
+            .list_page(prefix, start_after.as_deref(), 256, Some(at))
+            .await?;
+        n += page.entries.len();
+        let Some(next) = page.continue_after else {
+            return Ok(n);
+        };
+        start_after = Some(next.to_vec());
+    }
+}
+
+async fn raw_plan_at(store: &RaftStore, at: Revision) -> Result<BootstrapPlan, StoreError> {
+    let (marker_entry, _) = store.get(KEY_BOOTSTRAP_MARKER, Some(at)).await?;
+    let mut persisted = 0;
+    for prefix in [
+        PREFIX_CLUSTERROLES,
+        PREFIX_CLUSTERROLEBINDINGS,
+        PREFIX_ROLES,
+        PREFIX_ROLEBINDINGS,
+    ] {
+        persisted += count_prefix_at(store, prefix, at).await?;
+    }
+    let marker = marker_entry.map(|entry| parse_bootstrap_marker(&entry.value));
+    Ok(BootstrapPlan::decide(marker, persisted))
+}
+
+async fn load_rbac_consistent_inner(
+    store: &RaftStore,
+    tolerate_decode: bool,
+) -> Result<StartupRbac, ServerError> {
     let mut last_err: Option<StoreError> = None;
     for _ in 0..SNAPSHOT_MAX_RETRIES {
         let rev = store
@@ -963,7 +1042,7 @@ pub async fn load_rbac_from_store_consistent(
                 for rb in rbs {
                     cache.upsert_role_binding(rb);
                 }
-                return Ok((cache, plan));
+                return Ok(StartupRbac::Loaded(cache, plan));
             }
             Err(SnapshotLoadError::Store(e @ StoreError::Compacted { .. })) => {
                 last_err = Some(e);
@@ -972,6 +1051,17 @@ pub async fn load_rbac_from_store_consistent(
                 return Err(err_storage(format!(
                     "load persisted RBAC at rev {rev}: {e}"
                 )));
+            }
+            Err(SnapshotLoadError::Decode(detail)) if tolerate_decode => {
+                match raw_plan_at(store, rev).await {
+                    Ok(plan) => return Ok(StartupRbac::Corrupt { plan, detail }),
+                    Err(e @ StoreError::Compacted { .. }) => last_err = Some(e),
+                    Err(e) => {
+                        return Err(err_storage(format!(
+                            "count persisted RBAC at rev {rev}: {e}"
+                        )));
+                    }
+                }
             }
             Err(SnapshotLoadError::Decode(msg)) => {
                 return Err(err_storage(msg));

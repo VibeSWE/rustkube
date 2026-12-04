@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 use crate::authz::{
     BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER,
     ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, rbac_syncer_identity, write_bootstrap_marker,
+    bootstrap_identity, rbac_syncer_identity, strip_node_scoped_resources, write_bootstrap_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -370,14 +370,14 @@ fn is_server_managed_cluster_role(name: &str) -> bool {
     )
 }
 
-/// Creates a server-managed internal `ClusterRole` if absent, or reconciles its
-/// `rules` when upgrading from an older bootstrap version (e.g. narrowing
-/// `ClusterRole/system:node` from v1 to v2).
+/// Full (fresh / interrupted first boot) bootstrap only: creates a
+/// server-managed internal `ClusterRole` if absent, or reconciles its `rules`
+/// to the compiled defaults. Pre-marker upgrades use
+/// [`narrow_persisted_system_node_role`] instead.
 async fn upsert_server_managed_cluster_role<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     desired: ClusterRole,
-    create_if_missing: bool,
 ) -> Result<(), ServerError> {
     let name = desired.metadata.name.clone();
     let existing = match client
@@ -392,9 +392,6 @@ async fn upsert_server_managed_cluster_role<C: RkClient>(
     };
 
     let Some(mut existing) = existing else {
-        if !create_if_missing {
-            return Ok(());
-        }
         return create_if_absent(
             client,
             ctx,
@@ -412,6 +409,41 @@ async fn upsert_server_managed_cluster_role<C: RkClient>(
             .map_err(|e| err_bootstrap(format!("update ClusterRole/{name}: {e}")))?;
     }
     Ok(())
+}
+
+/// Pre-marker upgrade: applies [`strip_node_scoped_resources`] to the
+/// PERSISTED `ClusterRole/system:node` rules (no-op if absent or already
+/// narrow), preserving every other admin edit verbatim.
+async fn narrow_persisted_system_node_role<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+) -> Result<(), ServerError> {
+    let get = client
+        .get_typed::<ClusterRoleObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await;
+    let mut existing = match get {
+        Ok(cr) => cr,
+        Err(e) if e.is_not_found() => return Ok(()),
+        Err(e) => return Err(err_bootstrap(format!("get ClusterRole/system:node: {e}"))),
+    };
+    let Some(rules) = existing.0.rules.as_mut() else {
+        return Ok(());
+    };
+    let before = rules.clone();
+    strip_node_scoped_resources(rules);
+    if *rules == before {
+        return Ok(());
+    }
+    client
+        .update_typed(ctx, &existing, &UpdateOptions::default())
+        .await
+        .map(|_| ())
+        .map_err(|e| err_bootstrap(format!("update ClusterRole/system:node: {e}")))
 }
 
 /// Bootstraps namespaces, default ServiceAccounts, the `kubernetes` Service,
@@ -497,18 +529,12 @@ where
         wave2.spawn(async move { ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await });
     }
     if plan == BootstrapPlan::UpgradePreMarker {
-        // Narrow ONLY the server-managed `ClusterRole/system:node` (if it still
-        // exists); never create or resurrect anything else on a pre-marker store.
-        if let Some(cr) = bootstrap_cluster_roles()
-            .into_iter()
-            .find(|cr| cr.metadata.name == "system:node")
-        {
-            let c = client.clone();
-            let ctx = ctx.clone();
-            wave2.spawn(
-                async move { upsert_server_managed_cluster_role(&c, &ctx, cr, false).await },
-            );
-        }
+        // Narrow ONLY the PERSISTED `ClusterRole/system:node` rules in place (if
+        // it still exists); never replace them with compiled defaults (which
+        // would restore admin-revoked grants) or resurrect anything else.
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave2.spawn(async move { narrow_persisted_system_node_role(&c, &ctx).await });
     }
     if needs_full_bootstrap {
         for cr in bootstrap_cluster_roles() {
@@ -517,7 +543,7 @@ where
             wave2.spawn(async move {
                 let name = cr.metadata.name.clone();
                 if is_server_managed_cluster_role(&name) {
-                    upsert_server_managed_cluster_role(&c, &ctx, cr, true).await
+                    upsert_server_managed_cluster_role(&c, &ctx, cr).await
                 } else {
                     create_if_absent(
                         &c,

@@ -119,8 +119,13 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
+                let state = if handle.is_ready() {
+                    "ready"
+                } else {
+                    "DEGRADED (corrupt persisted RBAC; /readyz 503 until a system:masters repair)"
+                };
                 write_stdout(&format!(
-                    "rustkube-server-single ready in {}ms: api={} node={} kubeconfig={}\n",
+                    "rustkube-server-single {state} in {}ms: api={} node={} kubeconfig={}\n",
                     handle.boot_duration().as_millis(),
                     handle.server_url(),
                     handle.node_name(),
