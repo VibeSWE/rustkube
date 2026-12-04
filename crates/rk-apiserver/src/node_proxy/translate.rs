@@ -646,7 +646,7 @@ async fn forward_port(
                 // client learns it at once and the upload is cancelled.
                 Err(e) => {
                     error_done = true;
-                    failure = Some(format!("the error stream was reset: {e}"));
+                    failure = Some(error_reset(&e));
                 }
             },
         }
@@ -654,9 +654,15 @@ async fn forward_port(
     // The rest of the error text within the grace: after a failure (the
     // kubelet writes it, then closes the error stream; the upload is
     // cancelled — dropped with this frame), or trailing text once both
-    // directions ended cleanly (a copy that failed late).
+    // directions ended cleanly (a copy that failed late). A reset within the
+    // grace is a failure exactly as in the loop above: the client always gets
+    // an error on the port's error channel, never a silent normal Close.
     if !error_done {
-        drop(tokio::time::timeout(GRACE, read_error(&mut error, &mut text)).await);
+        if let Ok(Err(reason)) =
+            tokio::time::timeout(GRACE, read_error(&mut error, &mut text)).await
+        {
+            failure.get_or_insert(reason);
+        }
     }
     if text.is_empty() {
         if let Some(reason) = failure {
@@ -678,11 +684,23 @@ fn push_error(text: &mut Vec<u8>, chunk: &[u8]) {
     text.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
 }
 
-/// Reads the rest of a port's error stream into `text`.
-async fn read_error(error: &mut SpdyStream, text: &mut Vec<u8>) {
-    while let Ok(Some(chunk)) = error.recv().await {
-        push_error(text, &chunk);
+/// Reads the rest of a port's error stream into `text`. `Err(reason)`: the
+/// kubelet reset the stream — a failure, never a clean EOF.
+async fn read_error(error: &mut SpdyStream, text: &mut Vec<u8>) -> Result<(), String> {
+    loop {
+        match error.recv().await {
+            Ok(Some(chunk)) => push_error(text, &chunk),
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(error_reset(&e)),
+        }
     }
+}
+
+/// The failure reason for a reset port `error` stream.
+#[cold]
+#[inline(never)]
+fn error_reset(e: &dyn core::fmt::Display) -> String {
+    format!("the error stream was reset: {e}")
 }
 
 /// SPDY `portforward.k8s.io` client ⇄ kubelet SPDY session, restricted to
@@ -1290,6 +1308,90 @@ mod tests {
             .unwrap();
         let _sent = release_tx.send(());
         drop(kubelet.await);
+    }
+
+    /// R5 P1: the v5 client half-closes its upload (`[255, 0]`) and the
+    /// kubelet FINs the data stream, so the port waits out the post-data
+    /// grace on its error stream — where the kubelet then **resets** it. The
+    /// reset is a failure there too: the client gets an error on the port's
+    /// error channel before the normal Close, never a silent Close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn port_forward_reports_error_stream_reset_after_both_data_halves_fin() {
+        const PORT: u16 = 8080;
+        let (client_io, mut client_peer) = duplex(64 * 1024);
+        let (up_io, kubelet_io) = duplex(64 * 1024);
+        let kubelet = tokio::spawn(kubelet_pair(kubelet_io, |mut pair| async move {
+            // The client's half-close arrives as a data-stream FIN ...
+            while let Ok(Some(_)) = pair.data.recv().await {}
+            // ... then the kubelet FINs its half, and resets the error stream
+            // well inside the grace that both data halves ending opened.
+            pair.data.close().unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            pair.error
+                .reset(rk_stream::spdy::frame::rst::INTERNAL_ERROR);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(pair);
+        }));
+        let (_stop_tx, stop) = no_stop();
+        let bridge = tokio::spawn(port_forward(
+            client_io,
+            up_io,
+            vec![PORT],
+            true,
+            stop,
+            Duration::from_secs(30),
+        ));
+        let mut ws = WsCodec::new(Role::Client, MAX_WS_MESSAGE);
+        let mut out = BytesMut::new();
+        ws.encode(
+            &Message::Binary(Bytes::from_static(&[CLOSE_CHANNEL, 0])),
+            &mut out,
+        );
+        client_peer.write_all(&out).await.unwrap();
+        let mut codec = PortForwardCodec::new(Role::Client, vec![PORT]).unwrap();
+        let mut buf = BytesMut::new();
+        let (mut error, mut data_eof, mut closed) = (None, false, false);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !closed {
+                while let Some(msg) = ws.decode(&mut buf).unwrap() {
+                    match msg {
+                        Message::Binary(p) if p.as_ref() == [CLOSE_CHANNEL, 0] => {
+                            data_eof = true;
+                        }
+                        Message::Binary(p) if p.first() == Some(&CLOSE_CHANNEL) => {}
+                        Message::Binary(p) => {
+                            if let Some(PortForwardMsg::Error { index: 0, payload }) =
+                                codec.decode(p).unwrap()
+                            {
+                                if !payload.is_empty() && error.is_none() {
+                                    error = Some(payload);
+                                }
+                            }
+                        }
+                        Message::Close(_) => closed = true,
+                        _ => {}
+                    }
+                }
+                if !closed {
+                    let n = client_peer.read_buf(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "EOF before Close");
+                }
+            }
+        })
+        .await
+        .expect("the forward never closed");
+        assert!(data_eof, "the kubelet's data FIN never reached the client");
+        let payload = error.expect("a reset error stream ended in a silent normal Close");
+        let text = String::from_utf8_lossy(&payload);
+        assert!(
+            text.contains(&PORT.to_string()) && text.contains("reset"),
+            "{text:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), bridge)
+            .await
+            .expect("the forward did not end")
+            .unwrap();
+        kubelet.await.unwrap();
     }
 
     /// P1-4: the kubelet ends its error stream cleanly (empty EOF) right away,
