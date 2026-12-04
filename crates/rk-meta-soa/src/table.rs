@@ -16,9 +16,36 @@
 //!   UTF-8 `(namespace, name)` bytes rather than `SymId` insertion order.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::selector::{LabelSelector, Op, bloom_key_bit, bloom_may_match, bloom_pair_bits};
 use crate::symbol::{SymId, SymbolTable};
+
+/// Identity hasher for already-hashed `u64` keys (avoids SipHash overhead on
+/// pre-mixed internal `hash_label_pairs` keys).
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type PrehashedU64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
 
 /// Row flag: object has a deletion timestamp.
 pub const FLAG_TERMINATING: u16 = 1 << 0;
@@ -182,7 +209,7 @@ pub struct HotMetaTable {
     /// Deduplicated label sets; slot 0 is permanently the empty label set.
     label_sets: Vec<LabelSetEntry>,
     /// Hash -> list of live `label_sets` indices (handles rare 64-bit hash collisions).
-    label_set_by_hash: HashMap<u64, Vec<u32>>,
+    label_set_by_hash: PrehashedU64Map<Vec<u32>>,
     free_label_sets: Vec<u32>,
     garbage_labels: usize,
     /// Reusable writer scratch to eliminate per-`upsert` heap allocations.
@@ -214,7 +241,7 @@ impl HotMetaTable {
             index: BTreeMap::new(),
             labels: Vec::new(),
             label_sets: vec![empty_set],
-            label_set_by_hash: HashMap::new(),
+            label_set_by_hash: PrehashedU64Map::default(),
             free_label_sets: Vec::new(),
             garbage_labels: 0,
             scratch_pairs: Vec::new(),
@@ -264,7 +291,9 @@ impl HotMetaTable {
     #[inline]
     fn label_slice(&self, labels_ref: u64) -> &[(SymId, SymId)] {
         let (off, len) = unpack_ref(labels_ref);
-        &self.labels[off as usize..(off + len) as usize]
+        self.labels
+            .get(off as usize..(off + len) as usize)
+            .unwrap_or(&[])
     }
 
     fn intern_label_set(&mut self, syms: &SymbolTable) -> (u32, u64, u64) {
@@ -274,11 +303,15 @@ impl HotMetaTable {
         let hash = hash_label_pairs(&self.scratch_pairs);
         if let Some(bucket) = self.label_set_by_hash.get(&hash) {
             for &set_id in bucket {
-                let entry = self.label_sets[set_id as usize];
+                let Some(&entry) = self.label_sets.get(set_id as usize) else {
+                    continue;
+                };
                 if entry.refcount > 0
                     && self.label_slice(entry.labels_ref) == self.scratch_pairs.as_slice()
                 {
-                    self.label_sets[set_id as usize].refcount += 1;
+                    if let Some(slot) = self.label_sets.get_mut(set_id as usize) {
+                        slot.refcount += 1;
+                    }
                     return (set_id, entry.labels_ref, entry.bloom);
                 }
             }
@@ -301,7 +334,9 @@ impl HotMetaTable {
             hash,
         };
         let set_id = if let Some(id) = self.free_label_sets.pop() {
-            self.label_sets[id as usize] = entry;
+            if let Some(slot) = self.label_sets.get_mut(id as usize) {
+                *slot = entry;
+            }
             id
         } else {
             let id = u32::try_from(self.label_sets.len()).expect("label_sets overflow");
@@ -316,7 +351,9 @@ impl HotMetaTable {
         if set_id == 0 {
             return;
         }
-        let entry = &mut self.label_sets[set_id as usize];
+        let Some(entry) = self.label_sets.get_mut(set_id as usize) else {
+            return;
+        };
         debug_assert!(entry.refcount > 0);
         entry.refcount -= 1;
         if entry.refcount == 0 {
@@ -345,20 +382,14 @@ impl HotMetaTable {
             let (ks, vs) = (syms.intern(k), syms.intern(v));
             self.scratch_pairs.push((ks, vs));
         }
-        // Stable sort preserves input order for duplicate keys so keeping the last
-        // element of each equal-key run implements "last duplicate key wins" in O(L log L).
+        // Stable sort preserves input order for duplicate keys; reversing before
+        // `dedup_by_key` keeps the last element of each equal-key run ("last duplicate
+        // key wins") in O(L log L) with zero bounds checks.
         if self.scratch_pairs.len() > 1 {
             self.scratch_pairs.sort_by_key(|p| p.0);
-            let mut write = 0usize;
-            for read in 0..self.scratch_pairs.len() {
-                if read + 1 == self.scratch_pairs.len()
-                    || self.scratch_pairs[read].0 != self.scratch_pairs[read + 1].0
-                {
-                    self.scratch_pairs[write] = self.scratch_pairs[read];
-                    write += 1;
-                }
-            }
-            self.scratch_pairs.truncate(write);
+            self.scratch_pairs.reverse();
+            self.scratch_pairs.dedup_by_key(|p| p.0);
+            self.scratch_pairs.reverse();
         }
     }
 
@@ -378,12 +409,15 @@ impl HotMetaTable {
         };
         if let Some(&idx) = self.index.get(&key) {
             let i = idx as usize;
-            let old_set_id = self.col_label_set[i];
-            let old_ref = self.rows[i].labels_ref;
+            let (Some(&old_set_id), Some(&old_row)) = (self.col_label_set.get(i), self.rows.get(i))
+            else {
+                return false;
+            };
+            let old_ref = old_row.labels_ref;
             // Fast path for status/lease/heartbeat updates: labels unchanged!
             let (set_id, labels_ref, bloom) =
                 if self.label_slice(old_ref) == self.scratch_pairs.as_slice() {
-                    (old_set_id, old_ref, self.rows[i].label_bloom)
+                    (old_set_id, old_ref, old_row.label_bloom)
                 } else {
                     let (new_set, new_ref, new_bloom) = self.intern_label_set(syms);
                     self.release_label_set(old_set_id);
@@ -400,14 +434,26 @@ impl HotMetaTable {
                 label_bloom: bloom,
                 payload_ref: meta.payload_ref,
                 labels_ref,
-                owner_ref: self.rows[i].owner_ref,
+                owner_ref: old_row.owner_ref,
             };
-            self.rows[i] = row;
-            self.col_gvk[i] = meta.gvk;
-            self.col_flags[i] = meta.flags;
-            self.col_ns[i] = ns;
-            self.col_bloom[i] = bloom;
-            self.col_label_set[i] = set_id;
+            if let Some(slot) = self.rows.get_mut(i) {
+                *slot = row;
+            }
+            if let Some(slot) = self.col_gvk.get_mut(i) {
+                *slot = meta.gvk;
+            }
+            if let Some(slot) = self.col_flags.get_mut(i) {
+                *slot = meta.flags;
+            }
+            if let Some(slot) = self.col_ns.get_mut(i) {
+                *slot = ns;
+            }
+            if let Some(slot) = self.col_bloom.get_mut(i) {
+                *slot = bloom;
+            }
+            if let Some(slot) = self.col_label_set.get_mut(i) {
+                *slot = set_id;
+            }
             return false;
         }
 
@@ -461,8 +507,7 @@ impl HotMetaTable {
         self.col_bloom.swap_remove(idx);
         let removed_set = self.col_label_set.swap_remove(idx);
         self.release_label_set(removed_set);
-        if idx < self.rows.len() {
-            let moved = self.rows[idx];
+        if let Some(&moved) = self.rows.get(idx) {
             let mk = ObjectKey {
                 gvk: moved.gvk,
                 ns: moved.ns,
@@ -491,7 +536,9 @@ impl HotMetaTable {
             ns: syms.lookup(namespace)?,
             name: syms.lookup(name)?,
         };
-        self.index.get(&key).map(|&i| &self.rows[i as usize])
+        self.index
+            .get(&key)
+            .and_then(|&i| self.rows.get(i as usize))
     }
 
     /// Sorted label pairs of a row.
@@ -528,11 +575,15 @@ impl HotMetaTable {
             }
             let (off, len) = unpack_ref(set.labels_ref);
             let new_off = fresh.len() as u32;
-            fresh.extend_from_slice(&self.labels[off as usize..(off + len) as usize]);
+            if let Some(slice) = self.labels.get(off as usize..(off + len) as usize) {
+                fresh.extend_from_slice(slice);
+            }
             set.labels_ref = pack_ref(new_off, len);
         }
         for (row, &set_id) in self.rows.iter_mut().zip(&self.col_label_set) {
-            row.labels_ref = self.label_sets[set_id as usize].labels_ref;
+            if let Some(set) = self.label_sets.get(set_id as usize) {
+                row.labels_ref = set.labels_ref;
+            }
         }
         self.labels = fresh;
         self.garbage_labels = 0;
@@ -550,6 +601,7 @@ impl HotMetaTable {
                     out.push(CompiledReq {
                         key,
                         op: Op::Exists,
+                        // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for existence ops
                         values: Vec::new(),
                     });
                 }
@@ -559,6 +611,7 @@ impl HotMetaTable {
                         out.push(CompiledReq {
                             key,
                             op: Op::DoesNotExist,
+                            // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for non-existence ops
                             values: Vec::new(),
                         });
                     }
@@ -611,7 +664,8 @@ impl HotMetaTable {
                     labels
                         .binary_search_by_key(&k, |p| p.0)
                         .ok()
-                        .map(|i| labels[i].1)
+                        .and_then(|i| labels.get(i))
+                        .map(|&(_, lv)| lv)
                 }
             });
             let in_set = |v: SymId| r.values.contains(&v);
@@ -650,25 +704,30 @@ impl HotMetaTable {
             CompiledSelector::Active(r) => r,
         };
         let required = sel.required_bloom();
-        let n = self.rows.len();
-
-        // Scan compact SoA columns (`col_gvk`, `col_flags`, `col_ns`, `col_bloom`) so
-        // non-matching rows never pull the 64-byte `HotMetaRow` cache line.
-        for i in 0..n {
-            if (self.col_flags[i] & FLAG_DELETED) != 0 {
+        // Scan compact SoA columns (`col_gvk`, `col_flags`, `col_ns`, `col_bloom`) via
+        // zipped slices so non-matching rows never pull the 64-byte `HotMetaRow` cache line
+        // and LLVM hoists all length checks outside the inner loop.
+        for (i, ((((&flags, &row_gvk), &row_ns), &row_bloom), row)) in self
+            .col_flags
+            .iter()
+            .zip(&self.col_gvk)
+            .zip(&self.col_ns)
+            .zip(&self.col_bloom)
+            .zip(&self.rows)
+            .enumerate()
+        {
+            if (flags & FLAG_DELETED) != 0 {
                 continue;
             }
-            if gvk.is_some_and(|g| g != self.col_gvk[i])
-                || ns.is_some_and(|nid| nid != self.col_ns[i])
-            {
+            if gvk.is_some_and(|g| g != row_gvk) || ns.is_some_and(|nid| nid != row_ns) {
                 continue;
             }
             stats.scanned += 1;
-            if !bloom_may_match(self.col_bloom[i], required) {
+            if !bloom_may_match(row_bloom, required) {
                 continue;
             }
             stats.bloom_candidates += 1;
-            if reqs.is_empty() || self.eval_row(&reqs, &self.rows[i]) {
+            if reqs.is_empty() || self.eval_row(&reqs, row) {
                 stats.matched += 1;
                 out.push(i);
             }
@@ -744,15 +803,22 @@ impl HotMetaTable {
             None => None,
         };
         let mut entries: Vec<(&str, &str, usize)> = Vec::new();
-        for i in 0..self.rows.len() {
-            if (self.col_flags[i] & FLAG_DELETED) != 0 || self.col_gvk[i] != gvk {
+        for (i, (((&flags, &row_gvk), &row_ns), row)) in self
+            .col_flags
+            .iter()
+            .zip(&self.col_gvk)
+            .zip(&self.col_ns)
+            .zip(&self.rows)
+            .enumerate()
+        {
+            if (flags & FLAG_DELETED) != 0 || row_gvk != gvk {
                 continue;
             }
-            if ns_filter.is_some_and(|n| n != self.col_ns[i]) {
+            if ns_filter.is_some_and(|n| n != row_ns) {
                 continue;
             }
-            let ns_s = syms.resolve(self.col_ns[i]).unwrap_or("");
-            let name_s = syms.resolve(self.rows[i].name).unwrap_or("");
+            let ns_s = syms.resolve(row_ns).unwrap_or("");
+            let name_s = syms.resolve(row.name).unwrap_or("");
             if start_after.is_some_and(|(sa_ns, sa_name)| (ns_s, name_s) <= (sa_ns, sa_name)) {
                 continue;
             }

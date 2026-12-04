@@ -175,8 +175,18 @@ impl PluginExecutor {
         })?;
         let child_pid = child.id();
 
-        let (stdout_rx, stderr_rx, stdin_rx) =
-            spawn_plugin_io(&mut child, stdin_bytes.to_vec(), self.max_output_bytes);
+        let (stdout_rx, stderr_rx, stdin_rx) = match spawn_plugin_io(
+            &mut child,
+            plugin_type,
+            stdin_bytes.to_vec(),
+            self.max_output_bytes,
+        ) {
+            Ok(channels) => channels,
+            Err(err) => {
+                kill_child_process_group(&mut child, child_pid);
+                return Err(err);
+            }
+        };
 
         let (status, mut stdin_err) = self.wait_for_child(
             &mut child,
@@ -358,35 +368,72 @@ type PluginIoChannels = (
     mpsc::Receiver<Result<(), std::io::Error>>,
 );
 
-fn spawn_plugin_io(child: &mut Child, payload: Vec<u8>, max_bytes: usize) -> PluginIoChannels {
+/// Bounded OS thread stack for short-lived CNI pipe reader/writer helpers (256 KiB).
+const PLUGIN_IO_THREAD_STACK_BYTES: usize = 256 * 1024;
+
+fn spawn_plugin_io(
+    child: &mut Child,
+    plugin_type: &str,
+    payload: Vec<u8>,
+    max_bytes: usize,
+) -> Result<PluginIoChannels, CniError> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdin_pipe = child.stdin.take();
 
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    let (stdin_tx, stdin_rx) = mpsc::channel();
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
+    let (stdin_tx, stdin_rx) = mpsc::sync_channel(1);
 
-    thread::spawn(move || {
-        let _ = stdout_tx.send(read_bounded(stdout_pipe, max_bytes));
-    });
-    thread::spawn(move || {
-        let _ = stderr_tx.send(read_bounded(stderr_pipe, max_bytes));
-    });
-    thread::spawn(move || {
-        let res = if let Some(mut pipe) = stdin_pipe {
-            match pipe.write_all(&payload) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                Err(e) => Err(e),
-            }
-        } else {
-            Ok(())
-        };
-        let _ = stdin_tx.send(res);
-    });
+    thread::Builder::new()
+        .name(format!("cni-stdout-{plugin_type}"))
+        .stack_size(PLUGIN_IO_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let _ = stdout_tx.send(read_bounded(stdout_pipe, max_bytes));
+        })
+        .map_err(|e| {
+            CniError::io(
+                format!("spawn stdout reader for CNI plugin '{plugin_type}'"),
+                e,
+            )
+        })?;
 
-    (stdout_rx, stderr_rx, stdin_rx)
+    thread::Builder::new()
+        .name(format!("cni-stderr-{plugin_type}"))
+        .stack_size(PLUGIN_IO_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let _ = stderr_tx.send(read_bounded(stderr_pipe, max_bytes));
+        })
+        .map_err(|e| {
+            CniError::io(
+                format!("spawn stderr reader for CNI plugin '{plugin_type}'"),
+                e,
+            )
+        })?;
+
+    thread::Builder::new()
+        .name(format!("cni-stdin-{plugin_type}"))
+        .stack_size(PLUGIN_IO_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let res = if let Some(mut pipe) = stdin_pipe {
+                match pipe.write_all(&payload) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok(())
+            };
+            let _ = stdin_tx.send(res);
+        })
+        .map_err(|e| {
+            CniError::io(
+                format!("spawn stdin writer for CNI plugin '{plugin_type}'"),
+                e,
+            )
+        })?;
+
+    Ok((stdout_rx, stderr_rx, stdin_rx))
 }
 
 fn decode_plugin_failure(

@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","metadata":{"name":"bad-utf8","annotations":{"a":"x��y","b":"��","c":"���z","d":"��"}},"spec":{"containers":null},"status":{}}

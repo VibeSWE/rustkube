@@ -1,0 +1,82 @@
+{
+  "comment": "Pinned client tools for the kubectl skew harness. SHA256s are the publishers' own checksums (dl.k8s.io *.sha256, get.helm.sh *.sha256sum, GitHub release SHA256SUMS / checksums.txt), verified against the downloaded bytes on gboat on 2026-12-03. No v1.38 GA exists yet (dl.k8s.io stable-1.38.txt returns HTTP 404; latest-1.38.txt = v1.38.0-beta.0), so the 1.38 slot pins the newest published 1.38 build; bump it to v1.38.0 once released.",
+  "resolved_on": "2026-12-03",
+  "kubectl": {
+    "1.36": {
+      "version": "v1.36.7",
+      "source": "https://dl.k8s.io/release/stable-1.36.txt",
+      "artifacts": {
+        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.36.7/bin/linux/amd64/kubectl", "sha256": "b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26"},
+        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.36.7/bin/linux/arm64/kubectl", "sha256": "4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf"}
+      }
+    },
+    "1.37": {
+      "version": "v1.37.3",
+      "source": "https://dl.k8s.io/release/stable-1.37.txt",
+      "artifacts": {
+        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl", "sha256": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c"},
+        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/arm64/kubectl", "sha256": "da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f"}
+      }
+    },
+    "1.38": {
+      "version": "v1.38.0-beta.0",
+      "source": "https://dl.k8s.io/release/latest-1.38.txt (stable-1.38.txt not yet published)",
+      "prerelease": true,
+      "artifacts": {
+        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.38.0-beta.0/bin/linux/amd64/kubectl", "sha256": "5cea148bf42078452791993101772426acb92e8b857f311309b1909fafe09f84"},
+        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.38.0-beta.0/bin/linux/arm64/kubectl", "sha256": "cead386bdd349e14312543a796500bf36a1853154cbfd3cc5fa8bc559e0d2f11"}
+      }
+    }
+  },
+  "helm": {
+    "3": {
+      "version": "v3.22.1",
+      "artifacts": {
+        "linux/amd64": {"url": "https://get.helm.sh/helm-v3.22.1-linux-amd64.tar.gz", "sha256": "896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea", "member": "linux-amd64/helm"},
+        "linux/arm64": {"url": "https://get.helm.sh/helm-v3.22.1-linux-arm64.tar.gz", "sha256": "4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d", "member": "linux-arm64/helm"}
+      }
+    },
+    "4": {
+      "version": "v4.3.2",
+      "artifacts": {
+        "linux/amd64": {"url": "https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz", "sha256": "d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983", "member": "linux-amd64/helm"},
+        "linux/arm64": {"url": "https://get.helm.sh/helm-v4.3.2-linux-arm64.tar.gz", "sha256": "df31cb61680ef728f82c770e5280dd565617bee6b039d37e85c677288be4bbb0", "member": "linux-arm64/helm"}
+      }
+    }
+  },
+  "kustomize": {
+    "5": {
+      "version": "v5.8.3",
+      "artifacts": {
+        "linux/amd64": {"url": "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.3/kustomize_v5.8.3_linux_amd64.tar.gz", "sha256": "cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61", "member": "kustomize"},
+        "linux/arm64": {"url": "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.3/kustomize_v5.8.3_linux_arm64.tar.gz", "sha256": "9867b76482cfc6d25b546abc1d2b5a32bd137505aba640649b4b378f64f6d68f", "member": "kustomize"}
+      }
+    }
+  },
+  "control_plane": {
+    "comment": "Upstream control used to validate the suites in an ephemeral gboat sandbox (never the homelab). Only linux/amd64 is pinned.",
+    "kube-apiserver": {
+      "version": "v1.37.3",
+      "artifacts": {"linux/amd64": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kube-apiserver", "sha256": "2c834e8bdf2c75ecdf8688634da436eddd972a8222358189171f927ed3356fd9"}}
+    },
+    "kube-controller-manager": {
+      "version": "v1.37.3",
+      "artifacts": {"linux/amd64": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kube-controller-manager", "sha256": "8d42590658ec7bb39636429238207df0c6e2afeb034a49d70d068cc5d59fe507"}}
+    },
+    "etcd": {
+      "version": "v3.7.3",
+      "artifacts": {"linux/amd64": {"url": "https://github.com/etcd-io/etcd/releases/download/v3.7.3/etcd-v3.7.3-linux-amd64.tar.gz", "sha256": "5dfa9cc3b3ce3b4b491fbcc2057d3daa166bcc6676f743fcd20f8e5760cb9775", "member": "etcd-v3.7.3-linux-amd64/etcd"}}
+    },
+    "k3s": {
+      "comment": "Ephemeral full-cluster control (kubelet + containerd) for the pod-lifecycle groups, run only inside a throwaway gboat sandbox.",
+      "version": "v1.37.3+k3s1",
+      "artifacts": {"linux/amd64": {"url": "https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s", "sha256": "08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c"}}
+    }
+  },
+  "images": {
+    "comment": "Images used by full-cluster (nodes) steps. Override with --image NAME=REF.",
+    "pause": "registry.k8s.io/pause:3.10.1",
+    "busybox": "registry.k8s.io/e2e-test-images/busybox:1.37.0-1",
+    "agnhost": "registry.k8s.io/e2e-test-images/agnhost:2.67.0"
+  }
+}

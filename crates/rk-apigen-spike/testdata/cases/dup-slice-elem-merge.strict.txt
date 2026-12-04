@@ -1,0 +1,2 @@
+duplicate field "spec.containers"
+duplicate field "spec.tolerations"

@@ -92,12 +92,10 @@ impl Tree {
         let mut node = &*self.root;
         loop {
             match node {
-                Node::Leaf(v) => return leaf_search(v, key).ok().map(|i| &v[i]),
+                Node::Leaf(v) => return leaf_search(v, key).ok().and_then(|i| v.get(i)),
                 Node::Internal(c) => {
-                    if c.is_empty() {
-                        return None;
-                    }
-                    node = &c[child_index(c, key)].node;
+                    let child = c.get(child_index(c, key))?;
+                    node = &child.node;
                 }
             }
         }
@@ -134,9 +132,16 @@ impl Tree {
         // Collapse single-child / empty roots.
         loop {
             let collapse = match &*self.root {
-                Node::Internal(c) if c.len() == 1 => Some(c[0].node.clone()),
-                Node::Internal(c) if c.is_empty() => Some(Arc::new(Node::Leaf(Vec::new()))),
-                _ => None,
+                Node::Internal(c) => match c.as_slice() {
+                    [only] => Some(only.node.clone()),
+                    [] => {
+                        // PERF-ALLOW(hot-loop-alloc): terminal empty-root reset exits loop immediately (Vec::new() allocates 0 bytes)
+                        self.root = Arc::new(Node::Leaf(Vec::new()));
+                        break;
+                    }
+                    _ => None,
+                },
+                Node::Leaf(_) => None,
             };
             match collapse {
                 Some(n) => self.root = n,
@@ -163,12 +168,12 @@ impl Tree {
                         });
                 }
                 Node::Internal(c) => {
-                    if c.is_empty() {
-                        return acc;
-                    }
                     let i = child_index(c, key);
-                    acc += c[..i].iter().map(|c| c.count).sum::<usize>();
-                    node = &c[i].node;
+                    let Some(child) = c.get(i) else {
+                        return acc;
+                    };
+                    acc += c.iter().take(i).map(|c| c.count).sum::<usize>();
+                    node = &child.node;
                 }
             }
         }
@@ -190,15 +195,15 @@ impl Tree {
                     break;
                 }
                 Node::Internal(c) => {
-                    if c.is_empty() {
-                        break;
-                    }
                     let i = match lo {
                         Bound::Unbounded => 0,
                         Bound::Included(k) | Bound::Excluded(k) => child_index(c, k),
                     };
+                    let Some(child) = c.get(i) else {
+                        break;
+                    };
                     stack.push((node, i + 1));
-                    node = &c[i].node;
+                    node = &child.node;
                 }
             }
         }
@@ -257,12 +262,15 @@ impl Tree {
 fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, Option<Child>) {
     match Arc::make_mut(node) {
         Node::Leaf(v) => match leaf_search(v, &entry.key) {
-            Ok(i) => (Some(std::mem::replace(&mut v[i], entry)), None),
+            Ok(i) => (
+                v.get_mut(i).map(|slot| std::mem::replace(slot, entry)),
+                None,
+            ),
             Err(i) => {
                 v.insert(i, entry);
                 if v.len() > MAX {
                     let right = v.split_off(v.len() / 2);
-                    let min = right[0].key.clone();
+                    let min = right.first().map(|e| e.key.clone()).unwrap_or_default();
                     let count = right.len();
                     (
                         None,
@@ -279,18 +287,21 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
         },
         Node::Internal(c) => {
             let i = child_index(c, &entry.key);
-            let (replaced, split) = upsert(&mut c[i].node, entry);
+            let Some(child) = c.get_mut(i) else {
+                return (None, None);
+            };
+            let (replaced, split) = upsert(&mut child.node, entry);
             if replaced.is_none() {
-                c[i].count += 1;
+                child.count += 1;
             }
-            c[i].min = c[i].node.min_key();
+            child.min = child.node.min_key();
             if let Some(right) = split {
-                c[i].count -= right.count;
+                child.count -= right.count;
                 c.insert(i + 1, right);
             }
             if c.len() > MAX {
                 let right = c.split_off(c.len() / 2);
-                let min = right[0].min.clone();
+                let min = right.first().map(|ch| ch.min.clone()).unwrap_or_default();
                 let count = right.iter().map(|c| c.count).sum();
                 (
                     replaced,
@@ -311,16 +322,14 @@ fn remove(node: &mut Arc<Node>, key: &[u8]) -> Option<Arc<KvEntry>> {
     match Arc::make_mut(node) {
         Node::Leaf(v) => leaf_search(v, key).ok().map(|i| v.remove(i)),
         Node::Internal(c) => {
-            if c.is_empty() {
-                return None;
-            }
             let i = child_index(c, key);
-            let removed = remove(&mut c[i].node, key)?;
-            c[i].count -= 1;
-            if c[i].count == 0 {
+            let child = c.get_mut(i)?;
+            let removed = remove(&mut child.node, key)?;
+            child.count -= 1;
+            if child.count == 0 {
                 c.remove(i);
             } else {
-                c[i].min = c[i].node.min_key();
+                child.min = child.node.min_key();
                 maybe_merge(c, i);
             }
             Some(removed)
@@ -330,25 +339,39 @@ fn remove(node: &mut Arc<Node>, key: &[u8]) -> Option<Arc<KvEntry>> {
 
 /// Merge child `i` with a neighbour when it is underfull and the result fits.
 fn maybe_merge(c: &mut Vec<Child>, i: usize) {
-    if c[i].node.width() >= MIN {
+    let Some(cur_width) = c.get(i).map(|ch| ch.node.width()) else {
+        return;
+    };
+    if cur_width >= MIN {
         return;
     }
-    let (l, r) = if i + 1 < c.len() && c[i].node.width() + c[i + 1].node.width() <= MAX {
+    let (l, r) = if c
+        .get(i + 1)
+        .is_some_and(|next| cur_width + next.node.width() <= MAX)
+    {
         (i, i + 1)
-    } else if i > 0 && c[i - 1].node.width() + c[i].node.width() <= MAX {
+    } else if i > 0
+        && c.get(i - 1)
+            .is_some_and(|prev| prev.node.width() + cur_width <= MAX)
+    {
         (i - 1, i)
     } else {
         return;
     };
+    let (Some(left_node), Some(right_node)) = (c.get(l), c.get(r)) else {
+        return;
+    };
     if !matches!(
-        (&*c[l].node, &*c[r].node),
+        (&*left_node.node, &*right_node.node),
         (Node::Leaf(_), Node::Leaf(_)) | (Node::Internal(_), Node::Internal(_))
     ) {
         debug_assert!(false, "B+tree leaves are at uniform depth");
         return;
     }
     let right = c.remove(r);
-    let left = &mut c[l];
+    let Some(left) = c.get_mut(l) else {
+        return;
+    };
     left.count += right.count;
     match (Arc::make_mut(&mut left.node), &*right.node) {
         (Node::Leaf(a), Node::Leaf(b)) => a.extend(b.iter().cloned()),

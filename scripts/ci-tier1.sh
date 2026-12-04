@@ -3,13 +3,16 @@
 #
 # Runs:
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
-#   2. 4-tier DAG & ADR-020 dependency guardrails (`cargo --locked xtask dep-lint`)
-#   3. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
-#   4. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   5. Strict workspace clippy (`cargo clippy --locked --workspace --all-targets -- -D warnings`)
-#   6. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace`)
-#   7. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
-#   8. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+#   2. Strict no-markdown guardrail (`cargo --locked xtask doc-lint`)
+#   3. 4-tier DAG, hot-vs-cold bounds & ADR-020 dependency guardrails (`cargo --locked xtask dep-lint`)
+#   4. Hot-path performance guardrails (`cargo --locked xtask perf-lint`)
+#   5. Generated API code staleness gate (`cargo --locked xtask apigen --check`, < 2s)
+#   6. Conformance ratchet ledger check (`cargo --locked xtask ledger-check`)
+#   7. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
+#   8. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike --all-targets -- -D warnings`)
+#   9. Workspace unit, property, and guardrail integration tests (`cargo test --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike`)
+#  10. Python & shell harness checks (baseline-harness unittest, record-golden syntax)
+#  11. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -39,7 +42,14 @@ if [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
     run_step "rustfmt check" cargo fmt --all -- --check
 fi
 
-run_step "dep-lint (4-tier DAG + ADR-020)" cargo --locked xtask dep-lint
+doc_lint_args=(--locked xtask doc-lint)
+if [[ -n "${CI_BASE_REF:-}" ]]; then
+    doc_lint_args+=(--base-ref "$CI_BASE_REF")
+fi
+run_step "doc-lint (strict no-markdown guardrail)" cargo "${doc_lint_args[@]}"
+run_step "dep-lint (4-tier DAG + hot-cold bounds + ADR-020)" cargo --locked xtask dep-lint
+run_step "perf-lint (hot-path performance guardrails)" cargo --locked xtask perf-lint
+run_step "apigen --check (generated API code is fresh)" cargo --locked xtask apigen --check
 
 ledger_args=(--locked xtask ledger-check --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
@@ -55,8 +65,8 @@ if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
 fi
 
-run_step "clippy (--locked --all-targets -D warnings)" cargo clippy --locked --workspace --all-targets -- -D warnings
-run_step "workspace tests (--locked)" cargo test --locked --workspace
+run_step "clippy (--locked --exclude rk-etcd-shim --exclude rk-raft-spike --all-targets -D warnings)" cargo clippy --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike --all-targets -- -D warnings
+run_step "workspace tests (--locked --exclude rk-etcd-shim --exclude rk-raft-spike)" cargo test --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike
 
 py_cache_dir=$(mktemp -d)
 trap 'rm -rf "$py_cache_dir"' EXIT

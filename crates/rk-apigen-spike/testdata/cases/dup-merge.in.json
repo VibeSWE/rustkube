@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","metadata":{"name":"m","labels":{"a":"1"},"labels":{"b":"2"},"annotations":{"k":"v"},"annotations":null},"spec":{"containers":[{"name":"one"},{"name":"two"}],"containers":[{"name":"three"}],"securityContext":{"runAsUser":1},"securityContext":{"runAsGroup":2},"nodeName":"x","nodeName":"y"},"metadata":{"namespace":"ns"}}

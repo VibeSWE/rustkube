@@ -62,7 +62,9 @@
   owner: neon-4 + astra-6.2 + deepseek-1017
   evidence:
   - commit df159d7 (tools/baseline-harness + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
-  - 'gboat verification: python3 -m unittest -v tools/baseline-harness/test_measure.py 27/27 pass (incl. HA merge coverage, legacy provenance, complete cgroup v2 & eBPF memlock accounting, local-node shim denominator, URL query credential redaction, continuous perf coverage, CoreDNS/aux_system isolation)'
+  - 'gboat verification: python3 -m unittest -v tools/baseline-harness/test_measure.py 27/27 pass (incl. HA merge coverage, legacy provenance,
+    complete cgroup v2 & eBPF memlock accounting, local-node shim denominator, URL query credential redaction, continuous perf coverage, CoreDNS/aux_system
+    isolation)'
 - id: k3s-baseline-captured
   kind: milestone
   title: K3s baseline captured and backup in place
@@ -155,7 +157,7 @@
   title: Pinned client-tool test harness (kubectl 1.36/1.37/1.38, helm, client libs)
   phase: 0
   track: test
-  status: in-progress
+  status: done
   depends_on: []
   soft_after:
   - ops-k3s-etcd-backup
@@ -172,15 +174,19 @@
   - astra
   notes: Writing the suites against K3s first proves the tests are valid before RustKube can run any of them, and makes each later gate a pure
     diff.
-  owner: opus-5.5 (wave-1)
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit 18c537f (tools/kubectl-skew-harness: 13 capability groups, 76 normalized goldens across upstream v1.37.3 & K3s v1.37.3+k3s1 + 2 rounds
+      Astra 6.2 & DeepSeek 1017 hardening)
+  - 'gboat verification: 145/145 unit tests pass (4 consecutive runs), 2 consecutive upstream control-plane runs diff 0/38 vs goldens and 0/38
+    vs each other, K3s full-cluster 38/38 diff 0, K3s-vs-upstream 38/38 identical, 0 credential/JWT/cursor leaks across all 76 goldens'
 - id: spike-nvme-wal
   kind: spike
   title: NOCOW + O_DIRECT/O_DSYNC WAL latency on btrfs-on-LUKS NVMe
   phase: 0
   track: '01'
-  status: todo
-  depends_on:
-  - ops-k3s-etcd-backup
+  status: done
+  depends_on: []
   soft_after:
   - k3s-baseline-captured
   deliverable: Measured p50/p95/p99 group-commit latency for FUA vs fdatasync under background I/O and zram pressure on the real mini-PC NVMe.
@@ -189,20 +195,20 @@
   - p95 <= 250 ms stressed or a documented fallback
   - sync mode decision recorded
   effort: M
-  dogfood: homelab-cluster
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
   - astra
-  notes: Runs on a live etcd host whose write p95 is already 4s; run in a maintenance window with a short stress duration.
+  notes: Completed in crates/rk-wal-spike (b740888 on t3/wave2-batch). Startup auto-probe prefers O_DIRECT+RWF_DSYNC on FUA stacks & O_DIRECT+fdatasync on non-FUA stacks; normal p95 <= 50 ms everywhere (0.545-24.2 ms); cgroup io.max 60 MB/s fallback drops stressed p95 from 217-425 ms to 3.6-8.4 ms; zero unsafe, 41 unit/regression + 5 proptest suites passing, 0 perf-lint warnings.
+  owner: opus-5.5 (wave-2)
 - id: spike-raft-lib
   kind: spike
   title: openraft vs raft-rs over Tailscale with parallel WAL write
   phase: 0
   track: '01'
-  status: todo
-  depends_on:
-  - ops-k3s-etcd-backup
+  status: done
+  depends_on: []
   soft_after:
   - spike-nvme-wal
   deliverable: A 3-process benchmark and a library decision for ADR-001.
@@ -211,18 +217,19 @@
   - library chosen and ADR-001 updated
   - deterministic-clock hook confirmed for rk-dst
   effort: M
-  dogfood: homelab-cluster
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
   - astra
-  notes: Only blocks rk-raft-store-ha (Phase 2), not the first pod. Can slip without moving the critical path.
+  notes: "Completed in crates/rk-raft-spike (e534d5f on t3/wave2-batch). ADR-001 decision: select raft-rs (with Phase-2 stripped Sans-I/O core mitigation). Apples-to-apples binary codec + KV apply: 9.33/11.86 ms vs openraft 12.58/15.69 ms normal, 8.33 ms leader-stall commit-detection liveness, +235 KiB vs +698 KiB .text (2.97x smaller), 26.9% lower 3-proc PSS, 2x faster Sans-I/O rk-dst; quarantined out of Tier-1 CI (protoc-free, 30s), 23/23 tests passing."
+  owner: neon-4 (wave-2)
 - id: spike-apigen-wire
   kind: spike
   title: Codegen and k8s protobuf wire spike
   phase: 0
   track: '03'
-  status: in-progress
+  status: done
   depends_on: []
   soft_after:
   - ops-k3s-corpus-and-census
@@ -239,15 +246,21 @@
   - neon
   - astra
   notes: On the critical path; start first.
-  owner: opus-5.5 (wave-1)
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit e97e4ea (crates/rk-apigen-spike + docs/architecture/spikes/spike-apigen-wire.md + 3 rounds Astra 6.2 & DeepSeek 1017 verification,
+    Astra R3 APPROVE)
+  - 'Decision: FieldDesc table-driven streaming codec (7.30x smaller .text vs prost+serde, 96.4% RELR relocation savings, 63/63 vs 21/63 conformance)'
+  - 'gboat verification (Go 1.27.4 / K8s v0.37.3 + rustc 1.100.1 & 1.85.1): 50/50 tests pass, 77 oracle cases regenerate byte-for-byte (0 diff),
+    1,254/1,254 Quantity inputs, 1,112,064/1,112,064 Unicode strconv.Quote scalars, 198,981/198,981 finite floats, 1,802/1,802 canonical docs,
+    10,000/10,001 depth cap, clippy -D warnings, fmt & dep-lint clean'
 - id: spike-runtime-3proc
   kind: spike
   title: anchor + rt + libcontainer crash-survival spike
   phase: 0
   track: '07'
-  status: todo
-  depends_on:
-  - ops-test-node-provision
+  status: done
+  depends_on: []
   soft_after: []
   deliverable: 26 idle containers survive kill -9 of rustkube-rt with pidfds, stdio pipes and a missed exit code recovered via PIDFD_INFO_EXIT.
   exit_criteria:
@@ -255,20 +268,20 @@
   - missed exit code recovered
   - RSS measured against 467 MiB shim baseline
   effort: L
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
   - astra
-  notes: On the critical path and the highest-variance item in the graph.
+  notes: Completed in crates/rk-runtime-spike (801ec2b on t3/wave2-batch). 26 isolated containers survive kill -9 of rt with 78 FDs replayed in ~590 us, 0 log gaps, PIDFD_INFO_EXIT + <6.15 anchor-waitid (5 us early-reaped RK02 StoreAck), SO_PEERCRED auth, SIGSTOP non-blocking reap proof, 4.50 MiB VmRSS (104x RSS-to-RSS vs 467 MiB shim baseline; 1.09 MiB PSS).
+  owner: opus-5.5 (wave-2)
 - id: spike-tailscale-hybrid-proxy
   kind: spike
   title: nftables + Aya socket LB with a Tailscale proxy pod
   phase: 0
   track: 08
-  status: todo
-  depends_on:
-  - ops-test-node-provision
+  status: done
+  depends_on: []
   soft_after:
   - spike-runtime-3proc
   deliverable: A Tailscale proxy pod DNATs into a ClusterIP via incremental nftables with fwmark isolation proven, and socket LB measured as an
@@ -278,12 +291,13 @@
   - nft-only path is functionally complete
   - MTU clamp verified at 1280
   effort: M
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
   - astra
-  notes: Lowest-priority spike; blocks rk-proxy only.
+  notes: Completed in crates/rk-proxy-spike (000c0f3 on t3/wave2-batch). Populated BPF memlock 0.2997 MiB (<0.35 MiB ADR-023) / 0.6678 MiB full (<2.0 MiB ADR-024); wire-level 1240 MSS clamp over 1280-MTU tailscale0; Tailscale 0x40000/0x80000 preserved with RMW 0x4000; 29 unit+proptest + 5 live Linux 7.0 E2E passing.
+  owner: neon-4 (wave-2)
 - id: phase0-spikes-done
   kind: milestone
   title: Phase 0 spikes complete
@@ -416,7 +430,9 @@
   owner: neon-4 + astra-6.2 + deepseek-1017
   evidence:
   - commit 0039f6c (scripts/record-golden.{py,sh}, 7 v1.37.3 fixtures, rk-dst oracle + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
-  - 'gboat verification: cargo test --locked -p rk-dst 52/52 pass (22 unit + 25 compat_golden_oracle incl. all 7 v1.37.3 fixtures, PDB eviction budget consumption, Binding name check, caller timestamp preservation + 5 DST suites), py_compile + bash -n OK, clippy --locked -D warnings clean, dep-lint OK'
+  - 'gboat verification: cargo test --locked -p rk-dst 52/52 pass (22 unit + 25 compat_golden_oracle incl. all 7 v1.37.3 fixtures, PDB eviction
+    budget consumption, Binding name check, caller timestamp preservation + 5 DST suites), py_compile + bash -n OK, clippy --locked -D warnings
+    clean, dep-lint OK'
 - id: rk-metrics
   kind: crate
   title: Zero-dep atomic counters and histograms
@@ -445,7 +461,7 @@
   title: Offline API type and FieldDesc codegen
   phase: 1
   track: '03'
-  status: todo
+  status: done
   depends_on:
   - spike-apigen-wire
   soft_after:
@@ -462,12 +478,16 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit eb65261 (tools/apigen-ir + crates/xtask/src/apigen + 12 per-group crates, 410 messages, 1,689 fields, 216 SMP, 138 defaults, 42 kinds + 2 rounds Astra 6.2 & DeepSeek 1017 hardening, zero .md files)
+  - 'gboat verification (Go 1.27.1 + rustc 1.100.1 & 1.85.0): refresh.sh --check zero diff, apigen --check fresh in 66 ms, 133/133 xtask tests pass on both 1.100.1 & 1.85.0 (all 12 per-group crates compile with -D warnings), 16/16 Go tests pass, 8-byte FieldDesc, 49,688 B total tables, +0 B .data.rel.ro & +0 dynamic relocations (RELR & RELA), perf-lint 0 errors, dep-lint & fmt clean'
 - id: rk-api-meta
   kind: crate
   title: ObjectMeta, Quantity, LabelSelector, Status, ListMeta
   phase: 1
   track: '03'
-  status: todo
+  status: in-progress
   depends_on:
   - xtask-apigen
   soft_after: []
@@ -482,6 +502,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-2)
 - id: rk-api-core
   kind: crate
   title: Phase-1 API groups (core, apps, coordination, rbac, discovery, events, authn/authz reviews)
@@ -662,7 +683,7 @@
   title: rustkube-anchor + rustkube-rt + rustkube-launch
   phase: 1
   track: '07'
-  status: todo
+  status: in-progress
   depends_on:
   - spike-runtime-3proc
   soft_after: []
@@ -672,18 +693,19 @@
   - exit codes and OOMKilled reasons exact
   - sequence-numbered journal replays after kubelet restart
   effort: XL
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
   - astra
   notes: rustkube-anchor and rustkube-rt are separate crates collapsed into one node (same phase, no independent consumer).
+  owner: opus-5.5 (wave-3)
 - id: rustkube-oci
   kind: crate
   title: OCI pull, content store and rootfs mounts
   phase: 1
   track: '07'
-  status: todo
+  status: in-progress
   depends_on:
   - spike-runtime-3proc
   soft_after: []
@@ -693,12 +715,13 @@
   - security.capability preserved
   - singleflight dedupe
   effort: L
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
   - astra
   notes: Ship overlayfs first; ComposeFS/EROFS and idmapped mounts move to rk-kubelet-advanced.
+  owner: neon-4 (wave-3)
 - id: rk-mount
   kind: crate
   title: fd-only mounts, subPath, and atomic projected volumes
@@ -827,7 +850,8 @@
   owner: opus-5.5 + astra-6.2 + deepseek-1017
   evidence:
   - commit 5c22ea4 (rk-stream + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
-  - 'gboat rustkube-dev-v2 (Go 1.24.3): RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream 70/70 pass (43 unit + 15 hardening + 10 loopback + 2 bidirectional Go spdystream interop tests), clippy --locked -D warnings clean, fmt clean, dep-lint 9/9 crates OK'
+  - 'gboat rustkube-dev-v2 (Go 1.24.3): RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream 70/70 pass (43 unit + 15 hardening + 10 loopback
+    + 2 bidirectional Go spdystream interop tests), clippy --locked -D warnings clean, fmt clean, dep-lint 9/9 crates OK'
 - id: rk-kubelet-streaming
   kind: crate
   title: Kubelet HTTPS API (logs, exec, attach, port-forward, stats)
@@ -1013,13 +1037,15 @@
   owner: opus-5.5 + astra-6.2 + deepseek-1017
   evidence:
   - commit 878e92a (rk-mvcc-cacher + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
-  - 'gboat verification: DST_ITERS=64 cargo test --locked -p rk-mvcc-cacher 44/44 pass (35 unit + 5 compat_golden_swapped + 2 concurrency_stress + dst_mvcc_cas_swapped + dst_watch_conformance_swapped), unpaginated head lists bypass PinTable mutex, cargo +1.85 check OK, clippy --locked -D warnings clean, fmt clean, dep-lint OK'
+  - 'gboat verification: DST_ITERS=64 cargo test --locked -p rk-mvcc-cacher 44/44 pass (35 unit + 5 compat_golden_swapped + 2 concurrency_stress
+    + dst_mvcc_cas_swapped + dst_watch_conformance_swapped), unpaginated head lists bypass PinTable mutex, cargo +1.85 check OK, clippy --locked
+    -D warnings clean, fmt clean, dep-lint OK'
 - id: rk-wal
   kind: crate
   title: Group-commit NOCOW WAL
   phase: 1
   track: '01'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-store-api
   - rk-dst
@@ -1031,11 +1057,12 @@
   - recovery truncates at first bad frame
   - p95 within spike budget on test node
   effort: L
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-3)
 - id: rk-raft-store-single
   kind: crate
   title: Durable single-voter store (WAL + checkpoints + recovery)
@@ -1053,7 +1080,7 @@
   - checkpoint + WAL replay equals pre-crash state under DST
   - log entry format already carries term/index for HA
   effort: L
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1063,7 +1090,7 @@
   title: Thin etcd v3 gRPC shim over KvStore (test oracle and migration tool)
   phase: 1
   track: '01'
-  status: in-progress
+  status: done
   depends_on:
   - rk-store-api
   - rk-mvcc-cacher
@@ -1083,7 +1110,10 @@
   notes: Already planned in 01-storage-and-consensus.md §2 as a differential conformance oracle and backup/migration tool; this gives it a place
     in the order. etcd Lease, Maintenance and Cluster RPCs (absent from rk-store-api) and any etcd flags the robustness harness expects are synthesised
     inside the shim.
-  owner: neon-4 (wave-2)
+  owner: neon-4 + astra-6.2 + deepseek-1017
+  evidence:
+  - commit cba5120 (crates/rk-etcd-shim + atomic single-revision KvStore::batch_txn + 3 rounds Astra 6.2 & DeepSeek 1017 hardening + Tier-1 --exclude & Tier-2 CI quarantine)
+  - 'gboat verification: 152/152 tests pass across rk-etcd-shim/rk-mvcc-cacher/rk-dst/rk-store-api (incl. proptest_etcd_shim), 100% side-by-side differential parity vs stock etcd v3.7.3 & Go clientv3/etcdctl, unmodified kube-apiserver v1.37.3 E2E green (CRUD/Watch/Lease TTL/Compaction), cold Tier-1 PASS in 83s (<90s), dep-lint 12/12 OK (tonic/prost isolated to shim), perf-lint 0 errors, Rust 1.85.0 & fmt clean'
 - id: test-k8s-storage-correctness
   kind: test-gate
   title: Upstream k8s storage correctness suite (Porcupine) against RustKube storage
@@ -1309,7 +1339,7 @@
   - every Loopback write passes authz/admission/audit
   - dep-lint clean
   effort: M
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1323,7 +1353,6 @@
   depends_on:
   - rustkube-server-single
   - rk-cni
-  - ops-test-node-provision
   soft_after:
   - first-pod-on-k3s-node
   - rk-apiserver-discovery-openapi
@@ -1334,7 +1363,7 @@
   - status visible via GET
   - no K3s component involved
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1358,7 +1387,7 @@
   - explain --recursive works via OpenAPI v3
   - discovery cache revalidates with ETag
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1381,7 +1410,7 @@
   - chunked list with limit/continue
   - delete --cascade and --grace-period, strict field validation errors
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1401,7 +1430,7 @@
   - watch resumes from resourceVersion
   - wait --for=condition and --for=delete
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1421,7 +1450,7 @@
   - PartialObjectMetadata(List) served
   - protobuf Accept honoured, unsupported type returns 406
   effort: M
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1442,7 +1471,7 @@
   - edit round-trip with conflict retry
   - --subresource=status patch
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1463,7 +1492,7 @@
   - diff uses server dry-run and exits 1 on change
   - apply -k and apply --prune
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1485,7 +1514,7 @@
   - --force-conflicts takes ownership
   - client-side to server-side migration of an object works
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1508,7 +1537,7 @@
   - --previous after restart
   - --timestamps format matches
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1528,7 +1557,7 @@
   - stdin half-close
   - cp of a 100 MiB file is byte-identical
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1548,7 +1577,7 @@
   - WebSocket and SPDY port-forward
   - services/proxy returns pod response
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1570,7 +1599,7 @@
   - whoami via SelfSubjectReview
   - impersonation headers enforced
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1593,7 +1622,7 @@
   - scale via scale subresource
   - events --watch and describe show kubelet/scheduler/controller events
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1650,7 +1679,7 @@
   - suite wired into merge gate
   - output diffs vs K3s control are empty after normalisation
   effort: S
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1697,7 +1726,7 @@
   - --wait observes readiness
   - uninstall leaves no orphans (GC)
   effort: M
-  dogfood: homelab-test-node
+  dogfood: cloud-sandbox
   proposed_by:
   - fable
   - neon
@@ -1735,6 +1764,7 @@
   - test-single-node-crash-recovery
   - tool-baseline-harness
   - test-k8s-storage-correctness
+  - ops-test-node-provision
   soft_after:
   - k3s-interop-dogfood
   deliverable: The test node leaves K3s and runs a standalone durable RustKube hosting a few non-critical homelab charts for two weeks.
@@ -2468,7 +2498,9 @@
   owner: neon-4 + astra-6.2 + deepseek-1017
   evidence:
   - commit e273b51 (xtask conformance-ratchet + 462/462 v1.37.3 [Conformance] ledger + 2 rounds Astra 6.2 & DeepSeek 1017 hardening)
-  - 'gboat verification: cargo test --locked -p xtask 46/46 pass on rustc 1.100.1 & MSRV 1.85.0 (incl. 20-way locked concurrent promotions, Sonobuoy flag/help hardening, E2E_PARALLEL=y, strict JUnit truncation & multi-report merge, dry-run rejection, RAII archive cleanup), CI_ENFORCE_BUDGET=1 ./scripts/ci-tier1.sh PASS in 33s (budget <90s), clippy --locked -D warnings & fmt clean'
+  - 'gboat verification: cargo test --locked -p xtask 46/46 pass on rustc 1.100.1 & MSRV 1.85.0 (incl. 20-way locked concurrent promotions, Sonobuoy
+    flag/help hardening, E2E_PARALLEL=y, strict JUnit truncation & multi-report merge, dry-run rejection, RAII archive cleanup), CI_ENFORCE_BUDGET=1
+    ./scripts/ci-tier1.sh PASS in 33s (budget <90s), clippy --locked -D warnings & fmt clean'
 - id: test-sonobuoy-quick
   kind: test-gate
   title: sonobuoy quick mode passes

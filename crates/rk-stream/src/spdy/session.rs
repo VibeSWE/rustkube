@@ -50,7 +50,7 @@
 //! stream with `FLOW_CONTROL_ERROR` (or, for the session window, ends the session with
 //! `GOAWAY(PROTOCOL_ERROR)`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::ops::{Deref, DerefMut};
 use std::pin::{Pin, pin};
@@ -254,6 +254,7 @@ struct Inner {
     next_stream_id: u32,
     last_peer_stream_id: u32,
     next_ping_id: u32,
+    // PERF-ALLOW(siphash-internal-key): peer-supplied SPDY stream_id from untrusted wire frames requires HashDoS-resistant SipHash
     streams: HashMap<u32, Slot>,
     accept_queue: VecDeque<u32>,
     accept_waker: Option<Waker>,
@@ -270,7 +271,7 @@ struct Inner {
     session_recv_outstanding: u64,
     /// Received-but-unread bytes across all streams.
     recv_buffered: usize,
-    pings: HashMap<u32, Ping>,
+    pings: BTreeMap<u32, Ping>,
     goaway_sent: bool,
     goaway_received: bool,
     shutdown: bool,
@@ -560,7 +561,7 @@ impl Session {
             session_recv_unacked: 0,
             session_recv_outstanding: 0,
             recv_buffered: 0,
-            pings: HashMap::new(),
+            pings: BTreeMap::new(),
             goaway_sent: false,
             goaway_received: false,
             shutdown: false,

@@ -46,16 +46,17 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
+        id: rust-cache
         uses: Swatinem/rust-cache@v2
 
       - name: Run Tier-1 PR gate
         env:
-          CI_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+          CI_BASE_REF: ${{ github.event.pull_request.base.sha || '' }}
           CI_CONFORMANCE_REPORT: ${{ inputs.conformance_report || vars.CI_CONFORMANCE_REPORT || '' }}
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
           CI_TIER1_MAX_SECS: "90"
-          CI_ENFORCE_BUDGET: "1"
+          CI_ENFORCE_BUDGET: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: ./scripts/ci-tier1.sh
 
   # MSRV — Minimum Supported Rust Version (1.85.0)
@@ -76,7 +77,7 @@ jobs:
           prefix-key: msrv-1.85.0
 
       - name: Check workspace on MSRV 1.85.0
-        run: cargo check --locked --workspace --all-targets
+        run: cargo check --locked --workspace --exclude rk-raft-spike --all-targets
 
       - name: Test rk-metrics and xtask on MSRV 1.85.0
         run: cargo test --locked -p rk-metrics -p xtask
@@ -92,6 +93,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -121,6 +124,20 @@ jobs:
 
       - name: Run Go spdystream interop tests (rk-stream)
         run: RK_STREAM_REQUIRE_GO=1 cargo test --locked -p rk-stream --test go_interop
+
+      - name: Clippy & test quarantined etcd v3 gRPC shim (rk-etcd-shim)
+        run: |
+          cargo clippy --locked -p rk-etcd-shim --all-targets -- -D warnings
+          cargo test --locked -p rk-etcd-shim
+
+      - name: Install protobuf-compiler and clippy/test quarantined Raft spike (rk-raft-spike)
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+          fi
+          cargo clippy --locked -p rk-raft-spike --all-targets -- -D warnings
+          cargo test --locked -p rk-raft-spike
 
       - name: Pre-compile privileged test binaries as runner user
         run: cargo test --locked --no-run -p rk-cni --test cni_e2e -p rk-mount -p rk-projected

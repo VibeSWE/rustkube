@@ -12,6 +12,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use xtask::dep_lint::{self, RuleId};
+use xtask::doc_lint::{self, DocLintOptions};
 use xtask::ledger;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -384,5 +385,335 @@ status = "pending"
     assert!(
         stderr.contains("regressed from `pass` to `pending`"),
         "expected regression diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn dep_lint_enforces_hot_cold_crate_boundaries_on_synthetic_workspace() {
+    let ws = TempWorkspace::new("hot-cold-bounds");
+    ws.write_file(
+        "Cargo.toml",
+        r#"[workspace]
+resolver = "3"
+members = [
+    "crates/rk-metrics",
+    "crates/rk-wire",
+    "crates/rk-mvcc-cacher",
+    "crates/rk-leaf-bridge",
+]
+
+[profile.release]
+opt-level = "s"
+
+[profile.release.package.rk-metrics]
+opt-level = 3
+
+[profile.release.package.rk-mvcc-cacher]
+opt-level = 3
+"#,
+    );
+
+    for stub in ["tokio", "serde_json", "regex", "clap"] {
+        ws.add_stub_crate(
+            &format!("vendor/{stub}"),
+            &format!("[package]\nname = \"{stub}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        );
+    }
+
+    // Clean hot crate: opt-level = 3, zero normal deps, heavy dev-dep is allowed.
+    ws.add_stub_crate(
+        "crates/rk-metrics",
+        r#"[package]
+name = "rk-metrics"
+version = "0.1.0"
+edition = "2024"
+
+[dev-dependencies]
+serde_json = { path = "../../vendor/serde_json" }
+"#,
+    );
+    // Designated hot kernel missing opt-level = 3 in root Cargo.toml.
+    ws.add_stub_crate(
+        "crates/rk-wire",
+        "[package]\nname = \"rk-wire\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    // Intermediate leaf crate pulling serde_json + regex.
+    ws.add_stub_crate(
+        "crates/rk-leaf-bridge",
+        r#"[package]
+name = "rk-leaf-bridge"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde_json = { path = "../../vendor/serde_json" }
+regex = { path = "../../vendor/regex" }
+"#,
+    );
+    // Hot Tier-1 crate pulling tokio directly and serde_json/regex transitively.
+    ws.add_stub_crate(
+        "crates/rk-mvcc-cacher",
+        r#"[package]
+name = "rk-mvcc-cacher"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { path = "../../vendor/tokio" }
+clap = { path = "../../vendor/clap" }
+rk-leaf-bridge = { path = "../rk-leaf-bridge" }
+"#,
+    );
+
+    let metadata = dep_lint::load_cargo_metadata(Some(&ws.manifest_path()))
+        .expect("cargo metadata on hot-cold workspace");
+    let report = dep_lint::check_metadata(&metadata).expect("check hot-cold metadata");
+
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.rule == RuleId::HotCrateMissingOptLevel3 && v.crate_name == "rk-wire"),
+        "expected HotCrateMissingOptLevel3 for rk-wire, got: {:?}",
+        report.violations
+    );
+
+    let hot_cold_deps: BTreeSet<&str> = report
+        .violations
+        .iter()
+        .filter(|v| v.rule == RuleId::HotCrateColdDep && v.crate_name == "rk-mvcc-cacher")
+        .filter_map(|v| v.path.last().map(String::as_str))
+        .collect();
+    assert_eq!(
+        hot_cold_deps,
+        BTreeSet::from(["clap", "regex", "serde_json", "tokio"])
+    );
+
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.crate_name == "rk-metrics"),
+        "rk-metrics with dev-only serde_json must stay clean, got: {:?}",
+        report.violations
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["dep-lint", "--manifest-path"])
+        .arg(ws.manifest_path())
+        .output()
+        .expect("run xtask dep-lint CLI");
+    assert!(
+        !out.status.success(),
+        "xtask dep-lint CLI must fail on hot-cold boundary violations"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("hot-crate-missing-opt-level-3"));
+    assert!(stderr.contains("hot-crate-cold-dep"));
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_doc_lint_repo(label: &str) -> (TempWorkspace, String) {
+    let ws = TempWorkspace::new(label);
+    git_ok(&ws.root, &["init"]);
+    git_ok(&ws.root, &["config", "user.name", "RustKube Test"]);
+    git_ok(&ws.root, &["config", "user.email", "test@rustkube.local"]);
+
+    ws.write_file("README.md", "# RustKube\n");
+    ws.write_file("docs/architecture/decisions.md", "# Frozen ADR\n");
+    ws.write_file("src/lib.rs", "pub fn ok() {}\n");
+    git_ok(&ws.root, &["add", "."]);
+    git_ok(&ws.root, &["commit", "-m", "initial baseline"]);
+    let base_sha = git_ok(&ws.root, &["rev-parse", "HEAD"]);
+    (ws, base_sha)
+}
+
+#[test]
+fn doc_lint_enforces_strict_no_markdown_working_tree_and_allows_root_docs() {
+    let (ws, base_sha) = init_doc_lint_repo("doc-lint-wt");
+
+    // 1. Clean repo passes.
+    let clean = doc_lint::run_doc_lint(&DocLintOptions {
+        root: ws.root.clone(),
+        base_ref: None,
+    })
+    .expect("run doc-lint clean");
+    assert!(
+        clean.is_ok(),
+        "clean repo should pass: {:?}",
+        clean.violations
+    );
+
+    // 2. Creating root AGENTS.md and editing root README.md are explicitly allowed.
+    ws.write_file("AGENTS.md", "# Agent Rules\n");
+    ws.write_file("README.md", "# RustKube\nUpdated.\n");
+    let allowed_untracked = doc_lint::run_doc_lint(&DocLintOptions {
+        root: ws.root.clone(),
+        base_ref: None,
+    })
+    .expect("run doc-lint allowed working tree");
+    assert!(
+        allowed_untracked.is_ok(),
+        "root AGENTS.md + README.md should pass: {:?}",
+        allowed_untracked.violations
+    );
+
+    git_ok(&ws.root, &["add", "AGENTS.md", "README.md"]);
+    git_ok(
+        &ws.root,
+        &["commit", "-m", "allow root AGENTS.md and README.md"],
+    );
+    let allowed_committed = doc_lint::run_doc_lint(&DocLintOptions {
+        root: ws.root.clone(),
+        base_ref: Some(base_sha),
+    })
+    .expect("run doc-lint allowed committed");
+    assert!(
+        allowed_committed.is_ok(),
+        "committed root AGENTS.md + README.md should pass: {:?}",
+        allowed_committed.violations
+    );
+
+    // 3. Untracked `notes.md` is rejected.
+    ws.write_file("notes.md", "scratch\n");
+    let untracked_rep = doc_lint::run_doc_lint(&DocLintOptions {
+        root: ws.root.clone(),
+        base_ref: None,
+    })
+    .expect("run doc-lint untracked notes.md");
+    assert!(
+        untracked_rep
+            .violations
+            .iter()
+            .any(|v| v.path == "notes.md"),
+        "untracked notes.md must be rejected, got: {:?}",
+        untracked_rep.violations
+    );
+    fs::remove_file(ws.root.join("notes.md")).expect("remove notes.md");
+
+    // 4. Modifying frozen `docs/architecture/decisions.md` is rejected.
+    ws.write_file("docs/architecture/decisions.md", "# Edited ADR\n");
+    let mod_rep = doc_lint::run_doc_lint(&DocLintOptions {
+        root: ws.root.clone(),
+        base_ref: None,
+    })
+    .expect("run doc-lint modified decisions.md");
+    assert!(
+        mod_rep
+            .violations
+            .iter()
+            .any(|v| v.path == "docs/architecture/decisions.md"),
+        "modified docs/architecture/decisions.md must be rejected, got: {:?}",
+        mod_rep.violations
+    );
+}
+
+#[test]
+fn doc_lint_enforces_staged_committed_base_ref_and_renames() {
+    let (ws, base_sha) = init_doc_lint_repo("doc-lint-git");
+
+    // 1. Newly staged `docs/x.md` and `crates/foo/README.md` are rejected.
+    ws.write_file("docs/x.md", "# forbidden\n");
+    ws.write_file("crates/foo/README.md", "# forbidden nested readme\n");
+    git_ok(&ws.root, &["add", "docs/x.md", "crates/foo/README.md"]);
+    let staged_rep = doc_lint::run_doc_lint(&DocLintOptions {
+        root: ws.root.clone(),
+        base_ref: None,
+    })
+    .expect("run doc-lint staged forbidden md");
+    let staged_paths: BTreeSet<&str> = staged_rep
+        .violations
+        .iter()
+        .map(|v| v.path.as_str())
+        .collect();
+    assert_eq!(
+        staged_paths,
+        BTreeSet::from(["crates/foo/README.md", "docs/x.md"])
+    );
+
+    // 2. Commit forbidden files + a subsequent clean .rs commit, then verify
+    //    `--base-ref <base_sha>` and `CI_BASE_REF` CLI both catch them.
+    git_ok(&ws.root, &["commit", "-m", "bad md commit"]);
+    ws.write_file("src/lib.rs", "pub fn ok2() {}\n");
+    git_ok(&ws.root, &["add", "src/lib.rs"]);
+    git_ok(&ws.root, &["commit", "-m", "follow-up rust commit"]);
+
+    let cli_base_ref = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["doc-lint", "--root"])
+        .arg(&ws.root)
+        .args(["--base-ref", &base_sha])
+        .env_remove("CI_BASE_REF")
+        .output()
+        .expect("run xtask doc-lint --base-ref");
+    assert!(
+        !cli_base_ref.status.success(),
+        "xtask doc-lint --base-ref must reject historical branch md additions"
+    );
+    let stderr = String::from_utf8_lossy(&cli_base_ref.stderr);
+    assert!(stderr.contains("docs/x.md"));
+    assert!(stderr.contains("crates/foo/README.md"));
+
+    let cli_env = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["doc-lint", "--root"])
+        .arg(&ws.root)
+        .env("CI_BASE_REF", &base_sha)
+        .output()
+        .expect("run xtask doc-lint with CI_BASE_REF");
+    assert!(
+        !cli_env.status.success(),
+        "xtask doc-lint must honor CI_BASE_REF env var"
+    );
+
+    // 3. Deleting or renaming a frozen docs/**/*.md file is also rejected.
+    git_ok(
+        &ws.root,
+        &[
+            "mv",
+            "docs/architecture/decisions.md",
+            "docs/architecture/decisions.txt",
+        ],
+    );
+    let rename_rep = doc_lint::run_doc_lint(&DocLintOptions {
+        root: ws.root.clone(),
+        base_ref: None,
+    })
+    .expect("run doc-lint rename frozen md");
+    assert!(
+        rename_rep
+            .violations
+            .iter()
+            .any(|v| v.old_path.as_deref() == Some("docs/architecture/decisions.md")),
+        "renaming frozen markdown must be rejected, got: {:?}",
+        rename_rep.violations
+    );
+}
+
+#[test]
+fn doc_lint_passes_on_live_workspace() {
+    let root = repo_root();
+    let report = doc_lint::run_doc_lint(&DocLintOptions {
+        root,
+        base_ref: None,
+    })
+    .expect("run doc-lint on live workspace");
+    assert!(
+        report.is_ok(),
+        "live workspace must pass doc-lint, got: {:?}",
+        report.violations
     );
 }

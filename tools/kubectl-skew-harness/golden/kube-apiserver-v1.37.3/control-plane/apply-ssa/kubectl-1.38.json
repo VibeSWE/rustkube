@@ -1,0 +1,1095 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "apply-ssa",
+ "graph_node": "test-kubectl-apply-ssa",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.38",
+  "version": "v1.38.0-beta.0"
+ },
+ "kubectl_for_aux": "v1.38.0-beta.0",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 29,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "files",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "ssa-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "-f",
+    "<work>/s1.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/s1 serverside-applied\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/s1 serverside-applied'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "json",
+    "--show-managed-fields"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "managedFields": [
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:a": {},
+         "f:b": {}
+        }
+       },
+       "manager": "kubectl",
+       "operation": "Apply",
+       "time": "<timestamp>"
+      }
+     ],
+     "name": "s1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.managedFields[0].manager == \"kubectl\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.managedFields[0].operation == \"Apply\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.managedFields[0].fieldsType == \"FieldsV1\"",
+     "ok": true
+    },
+    {
+     "check": "kubectl owns .data.a",
+     "ok": true
+    },
+    {
+     "check": "metadata.annotations absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields-hidden",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "s1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.managedFields absent",
+     "ok": true
+    },
+    {
+     "check": "data == {\"a\": \"1\", \"b\": \"2\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields-hidden-yaml",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "yaml"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "apiVersion: v1\ndata:\n  a: \"1\"\n  b: \"2\"\nkind: ConfigMap\nmetadata:\n  creationTimestamp: \"<timestamp>\"\n  name: s1\n  namespace: <ns>\n  resourceVersion: \"<rv>\"\n  uid: <uid:1>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out lacks 'managedFields'",
+     "ok": true
+    },
+    {
+     "check": "out contains 'name: s1'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields-shown-yaml",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "yaml",
+    "--show-managed-fields"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "apiVersion: v1\ndata:\n  a: \"1\"\n  b: \"2\"\nkind: ConfigMap\nmetadata:\n  creationTimestamp: \"<timestamp>\"\n  managedFields:\n  - apiVersion: v1\n    fieldsType: FieldsV1\n    fieldsV1:\n      f:data:\n        f:a: {}\n        f:b: {}\n    manager: kubectl\n    operation: Apply\n    time: \"<timestamp>\"\n  name: s1\n  namespace: <ns>\n  resourceVersion: \"<rv>\"\n  uid: <uid:1>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'managedFields:', 'manager: kubectl', 'operation: Apply'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-managed-fields-raw",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps/s1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMap",
+     "apiVersion": "v1",
+     "metadata": {
+      "name": "s1",
+      "namespace": "<ns>",
+      "uid": "<uid:1>",
+      "resourceVersion": "<rv>",
+      "creationTimestamp": "<timestamp>",
+      "managedFields": [
+       {
+        "manager": "kubectl",
+        "operation": "Apply",
+        "apiVersion": "v1",
+        "time": "<timestamp>",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {
+         "f:data": {
+          "f:a": {},
+          "f:b": {}
+         }
+        }
+       }
+      ]
+     },
+     "data": {
+      "a": "1",
+      "b": "2"
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "API returns managedFields",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-reapply",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "-f",
+    "<work>/s1.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/s1 serverside-applied\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/s1 serverside-applied'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-conflict",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "--field-manager=other",
+    "-f",
+    "<work>/s1-other.json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: Apply failed with 1 conflict: conflict with \"kubectl\": .data.a\nPlease review the fields above--they currently have other managers. Here\nare the ways you can resolve this warning:\n* If you intend to manage all of these fields, please re-run the apply\n  command with the `--force-conflicts` flag.\n* If you do not intend to manage all of the fields, please edit your\n  manifest to remove references to the fields that should keep their\n  current managers.\n* You may co-own fields by updating your manifest to match the existing\n  value; in this case, you'll become the manager if the other manager(s)\n  stop managing the field (remove it from their configuration).\nSee https://kubernetes.io/docs/reference/using-api/server-side-apply/#conflicts\n",
+   "checks": [
+    {
+     "check": "err contains 'Apply failed with 1 conflict', 'conflict with \"kubectl\"', '.data.a'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-force-conflicts",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "--field-manager=other",
+    "--force-conflicts",
+    "-f",
+    "<work>/s1-other.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/s1 serverside-applied\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/s1 serverside-applied'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-force-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "json",
+    "--show-managed-fields"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "other",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "managedFields": [
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:b": {}
+        }
+       },
+       "manager": "kubectl",
+       "operation": "Apply",
+       "time": "<timestamp>"
+      },
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:a": {}
+        }
+       },
+       "manager": "other",
+       "operation": "Apply",
+       "time": "<timestamp>"
+      }
+     ],
+     "name": "s1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"other\", \"b\": \"2\"}",
+     "ok": true
+    },
+    {
+     "check": "other owns .data.a",
+     "ok": true
+    },
+    {
+     "check": "kubectl no longer owns .data.a",
+     "ok": true
+    },
+    {
+     "check": "kubectl owns .data.b",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-shared-ownership",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "--field-manager=third",
+    "-f",
+    "<work>/s1-b-only.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/s1 serverside-applied\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'serverside-applied'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-shared-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "json",
+    "--show-managed-fields"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "other",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "managedFields": [
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:b": {}
+        }
+       },
+       "manager": "third",
+       "operation": "Apply"
+      },
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:b": {}
+        }
+       },
+       "manager": "kubectl",
+       "operation": "Apply",
+       "time": "<timestamp>"
+      },
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:a": {}
+        }
+       },
+       "manager": "other",
+       "operation": "Apply",
+       "time": "<timestamp>"
+      }
+     ],
+     "name": "s1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kubectl owns .data.b",
+     "ok": true
+    },
+    {
+     "check": "third owns .data.b",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-release-field",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "-f",
+    "<work>/s1-empty.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/s1 serverside-applied\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'serverside-applied'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-release-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "json",
+    "--show-managed-fields"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "other",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "managedFields": [
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:b": {}
+        }
+       },
+       "manager": "third",
+       "operation": "Apply"
+      },
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {}
+       },
+       "manager": "kubectl",
+       "operation": "Apply",
+       "time": "<timestamp>"
+      },
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:a": {}
+        }
+       },
+       "manager": "other",
+       "operation": "Apply",
+       "time": "<timestamp>"
+      }
+     ],
+     "name": "s1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"other\", \"b\": \"2\"}",
+     "ok": true
+    },
+    {
+     "check": "kubectl no longer owns .data.b",
+     "ok": true
+    },
+    {
+     "check": "third owns .data.b",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-remove-field",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "--field-manager=third",
+    "-f",
+    "<work>/s1-empty.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/s1 serverside-applied\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'serverside-applied'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-remove-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "other"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "s1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"other\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-diff-changed",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "diff",
+    "--server-side",
+    "--field-manager=other",
+    "--force-conflicts",
+    "-f",
+    "<work>/s1-changed.json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "diff -u -N <work><tmp>/LIVE/v1.ConfigMap.<ns>.s1 <work><tmp>/MERGED/v1.ConfigMap.<ns>.s1\n--- <work><tmp>/LIVE/v1.ConfigMap.<ns>.s1\t<timestamp>\n+++ <work><tmp>/MERGED/v1.ConfigMap.<ns>.s1\t<timestamp>\n@@ -1,6 +1,6 @@\n apiVersion: v1\n data:\n-  a: other\n+  b: \"3\"\n kind: ConfigMap\n metadata:\n   creationTimestamp: \"<timestamp>\"\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '+  b: \"3\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-diff-unchanged",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "diff",
+    "--server-side",
+    "--field-manager=other",
+    "-f",
+    "<work>/s1-other.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-dry-run",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "--field-manager=other",
+    "--dry-run=server",
+    "-f",
+    "<work>/s1-changed.json",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "b": "3"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "s1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"b\": \"3\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-dry-run-not-persisted",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "s1",
+    "-o",
+    "jsonpath={.data}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "{\"a\":\"other\"}",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['{\"a\":\"other\"}']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-strict-validation",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "-f",
+    "<work>/bad.json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server: failed to create typed patch object (<ns>/bad; /v1, Kind=ConfigMap): .bogus: field not declared in schema\n",
+   "checks": [
+    {
+     "check": "err contains 'bogus'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-deployment",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "-f",
+    "<work>/dep.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/sd1 serverside-applied\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/sd1 serverside-applied'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "ssa-deployment-defaults",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "deployment",
+    "sd1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+     "annotations": {
+      "deployment.kubernetes.io/revision": "1"
+     },
+     "creationTimestamp": "<timestamp>",
+     "generation": 1,
+     "name": "sd1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:2>"
+    },
+    "spec": {
+     "progressDeadlineSeconds": 600,
+     "replicas": 0,
+     "revisionHistoryLimit": 10,
+     "selector": {
+      "matchLabels": {
+       "app": "sd1"
+      }
+     },
+     "strategy": {
+      "rollingUpdate": {
+       "maxSurge": "25%",
+       "maxUnavailable": "25%"
+      },
+      "type": "RollingUpdate"
+     },
+     "template": {
+      "metadata": {
+       "labels": {
+        "app": "sd1"
+       }
+      },
+      "spec": {
+       "containers": [
+        {
+         "image": "${img_pause}",
+         "imagePullPolicy": "IfNotPresent",
+         "name": "app",
+         "resources": {},
+         "terminationMessagePath": "/dev/termination-log",
+         "terminationMessagePolicy": "File"
+        }
+       ],
+       "dnsPolicy": "ClusterFirst",
+       "restartPolicy": "Always",
+       "schedulerName": "default-scheduler",
+       "securityContext": {},
+       "terminationGracePeriodSeconds": 1
+      }
+     }
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "spec.strategy.type == \"RollingUpdate\"",
+     "ok": true
+    },
+    {
+     "check": "spec.template.spec.dnsPolicy == \"ClusterFirst\"",
+     "ok": true
+    },
+    {
+     "check": "spec.template.spec.containers[0].terminationMessagePath == \"/dev/termination-log\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "migrate-csa-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/m1-v1.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/m1 created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/m1 created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "migrate-csa-managers",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "m1",
+    "-o",
+    "json",
+    "--show-managed-fields"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "x": "1",
+     "y": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "annotations": {
+      "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"data\":{\"x\":\"1\",\"y\":\"2\"},\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{},\"name\":\"m1\",\"namespace\":\"<ns>\"}}"
+     },
+     "creationTimestamp": "<timestamp>",
+     "managedFields": [
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         ".": {},
+         "f:x": {},
+         "f:y": {}
+        },
+        "f:metadata": {
+         "f:annotations": {
+          ".": {},
+          "f:kubectl.kubernetes.io/last-applied-configuration": {}
+         }
+        }
+       },
+       "manager": "kubectl-client-side-apply",
+       "operation": "Update",
+       "time": "<timestamp>"
+      }
+     ],
+     "name": "m1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.managedFields[0].manager == \"kubectl-client-side-apply\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.managedFields[0].operation == \"Update\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "migrate-to-ssa",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "--server-side",
+    "-f",
+    "<work>/m1-v2.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/m1 serverside-applied\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/m1 serverside-applied'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "migrate-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "m1",
+    "-o",
+    "json",
+    "--show-managed-fields"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "x": "1"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "annotations": {
+      "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"data\":{\"x\":\"1\"},\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"m1\",\"namespace\":\"<ns>\"}}"
+     },
+     "creationTimestamp": "<timestamp>",
+     "managedFields": [
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:metadata": {
+         "f:annotations": {
+          "f:kubectl.kubernetes.io/last-applied-configuration": {}
+         }
+        }
+       },
+       "manager": "kubectl-last-applied",
+       "operation": "Apply"
+      },
+      {
+       "apiVersion": "v1",
+       "fieldsType": "FieldsV1",
+       "fieldsV1": {
+        "f:data": {
+         "f:x": {}
+        }
+       },
+       "manager": "kubectl",
+       "operation": "Apply",
+       "time": "<timestamp>"
+      }
+     ],
+     "name": "m1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"x\": \"1\"}",
+     "ok": true
+    },
+    {
+     "check": "CSA manager migrated to kubectl + kubectl-last-applied (both Apply)",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "migrate-back-to-csa",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/m1-v1.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/m1 configured\n",
+   "stderr": "",
+   "checks": []
+  }
+ ]
+}

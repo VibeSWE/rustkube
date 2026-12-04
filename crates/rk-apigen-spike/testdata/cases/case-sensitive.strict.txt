@@ -1,0 +1,4 @@
+unknown field "Metadata"
+unknown field "metadata.Name"
+unknown field "metadata.NAME"
+unknown field "spec.Containers"

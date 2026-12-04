@@ -1,0 +1,5 @@
+duplicate field "metadata.name"
+duplicate field "metadata.labels.k"
+unknown field "foo"
+unknown field "spec.containers[0].bar"
+duplicate field "spec.containers[0].name"

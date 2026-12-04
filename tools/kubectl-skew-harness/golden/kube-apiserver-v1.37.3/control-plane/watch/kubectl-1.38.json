@@ -1,0 +1,1470 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "watch",
+ "graph_node": "test-kubectl-watch",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.38",
+  "version": "v1.38.0-beta.0"
+ },
+ "kubectl_for_aux": "v1.38.0-beta.0",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 44,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "crd-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apiextensions.k8s.io/v1",
+    "kind": "CustomResourceDefinition",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 1,
+     "labels": {
+      "skew.rustkube.dev/run-id": "<run-id>"
+     },
+     "name": "skewwidgets.<crdgroup>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "conversion": {
+      "strategy": "None"
+     },
+     "group": "<crdgroup>",
+     "names": {
+      "kind": "SkewWidget",
+      "listKind": "SkewWidgetList",
+      "plural": "skewwidgets",
+      "shortNames": [
+       "skw"
+      ],
+      "singular": "skewwidget"
+     },
+     "scope": "Namespaced",
+     "versions": [
+      {
+       "additionalPrinterColumns": [
+        {
+         "jsonPath": ".spec.color",
+         "name": "Color",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".spec.replicas",
+         "name": "Replicas",
+         "type": "integer"
+        },
+        {
+         "jsonPath": ".status.phase",
+         "name": "Phase",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".metadata.creationTimestamp",
+         "name": "Age",
+         "type": "date"
+        }
+       ],
+       "name": "v1",
+       "schema": {
+        "openAPIV3Schema": {
+         "properties": {
+          "spec": {
+           "properties": {
+            "color": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          },
+          "status": {
+           "properties": {
+            "conditions": {
+             "items": {
+              "type": "object",
+              "x-kubernetes-preserve-unknown-fields": true
+             },
+             "type": "array"
+            },
+            "phase": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          }
+         },
+         "type": "object"
+        }
+       },
+       "served": true,
+       "storage": true,
+       "subresources": {
+        "scale": {
+         "specReplicasPath": ".spec.replicas",
+         "statusReplicasPath": ".status.replicas"
+        },
+        "status": {}
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.name == \"skewwidgets.<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "spec.group == \"<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.labels.skew\\.rustkube\\.dev/run-id == \"<run-id>\"",
+     "ok": true
+    },
+    {
+     "check": "uid assigned",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-established",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=condition=Established",
+    "crd/skewwidgets.<crdgroup>",
+    "--timeout=60s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-served",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "watch",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "w=1",
+    "--watch",
+    "--output-watch-events",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "watch-settle",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "w1-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/w1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/w1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "w1-patch",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "w1",
+    "--type=merge",
+    "-p",
+    "{\"data\":{\"x\":\"2\"}}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/w1 patched\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/w1 patched'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "w1-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "w1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"w1\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"w1\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-drained",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "watch-stop",
+   "kind": "bg_stop",
+   "compare": "stdout",
+   "status": "pass",
+   "rc": 1,
+   "stdout": [
+    {
+     "type": "ADDED",
+     "object": {
+      "apiVersion": "v1",
+      "data": {
+       "x": "1"
+      },
+      "kind": "ConfigMap",
+      "metadata": {
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "1"
+       },
+       "managedFields": [
+        {
+         "apiVersion": "v1",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           ".": {},
+           "f:x": {}
+          },
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         },
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "time": "<timestamp>"
+        }
+       ],
+       "name": "w1",
+       "namespace": "<ns>",
+       "resourceVersion": "RV#1",
+       "uid": "<uid:2>"
+      }
+     }
+    },
+    {
+     "type": "MODIFIED",
+     "object": {
+      "apiVersion": "v1",
+      "data": {
+       "x": "2"
+      },
+      "kind": "ConfigMap",
+      "metadata": {
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "1"
+       },
+       "managedFields": [
+        {
+         "apiVersion": "v1",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {},
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         },
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "time": "<timestamp>"
+        },
+        {
+         "apiVersion": "v1",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           "f:x": {}
+          }
+         },
+         "manager": "kubectl-patch",
+         "operation": "Update",
+         "time": "<timestamp>"
+        }
+       ],
+       "name": "w1",
+       "namespace": "<ns>",
+       "resourceVersion": "RV#2",
+       "uid": "<uid:2>"
+      }
+     }
+    },
+    {
+     "type": "DELETED",
+     "object": {
+      "apiVersion": "v1",
+      "data": {
+       "x": "2"
+      },
+      "kind": "ConfigMap",
+      "metadata": {
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "1"
+       },
+       "managedFields": [
+        {
+         "apiVersion": "v1",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {},
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         },
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "time": "<timestamp>"
+        },
+        {
+         "apiVersion": "v1",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           "f:x": {}
+          }
+         },
+         "manager": "kubectl-patch",
+         "operation": "Update",
+         "time": "<timestamp>"
+        }
+       ],
+       "name": "w1",
+       "namespace": "<ns>",
+       "resourceVersion": "RV#3",
+       "uid": "<uid:2>"
+      }
+     }
+    }
+   ],
+   "stderr": null,
+   "checks": [
+    {
+     "check": "event types == ['ADDED', 'MODIFIED', 'DELETED']",
+     "ok": true
+    },
+    {
+     "check": "event resourceVersions strictly increase",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "w2-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "y": "0"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "labels": {
+      "w": "2"
+     },
+     "name": "w2",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:3>"
+    }
+   },
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "w2-patch-1",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "w2",
+    "--type=merge",
+    "-p",
+    "{\"data\":{\"y\":\"1\"}}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/w2 patched\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "w2-patch-2",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "w2",
+    "--type=merge",
+    "-p",
+    "{\"data\":{\"y\":\"2\"}}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/w2 patched\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "w2-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "w2"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"w2\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "watch-resume-rv",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=3&labelSelector=w%3D2&resourceVersion=<rv_w2>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": [
+    {
+     "type": "MODIFIED",
+     "object": {
+      "kind": "ConfigMap",
+      "apiVersion": "v1",
+      "metadata": {
+       "name": "w2",
+       "namespace": "<ns>",
+       "uid": "<uid:3>",
+       "resourceVersion": "RV#1",
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "2"
+       },
+       "managedFields": [
+        {
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {},
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         }
+        },
+        {
+         "manager": "kubectl-patch",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           "f:y": {}
+          }
+         }
+        }
+       ]
+      },
+      "data": {
+       "y": "1"
+      }
+     }
+    },
+    {
+     "type": "MODIFIED",
+     "object": {
+      "kind": "ConfigMap",
+      "apiVersion": "v1",
+      "metadata": {
+       "name": "w2",
+       "namespace": "<ns>",
+       "uid": "<uid:3>",
+       "resourceVersion": "RV#2",
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "2"
+       },
+       "managedFields": [
+        {
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {},
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         }
+        },
+        {
+         "manager": "kubectl-patch",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           "f:y": {}
+          }
+         }
+        }
+       ]
+      },
+      "data": {
+       "y": "2"
+      }
+     }
+    },
+    {
+     "type": "DELETED",
+     "object": {
+      "kind": "ConfigMap",
+      "apiVersion": "v1",
+      "metadata": {
+       "name": "w2",
+       "namespace": "<ns>",
+       "uid": "<uid:3>",
+       "resourceVersion": "RV#3",
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "2"
+       },
+       "managedFields": [
+        {
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {},
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         }
+        },
+        {
+         "manager": "kubectl-patch",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           "f:y": {}
+          }
+         }
+        }
+       ]
+      },
+      "data": {
+       "y": "2"
+      }
+     }
+    }
+   ],
+   "stderr": "",
+   "checks": [
+    {
+     "check": "event types == ['MODIFIED', 'MODIFIED', 'DELETED']",
+     "ok": true
+    },
+    {
+     "check": "event resourceVersions strictly increase",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-resume-rv-0",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=3&labelSelector=w%3D2&resourceVersion=0"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "event types == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "w3-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/w3a\nconfigmap/w3b\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "watch-list",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=3&labelSelector=w%3D3&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": [
+    {
+     "type": "ADDED",
+     "object": {
+      "kind": "ConfigMap",
+      "apiVersion": "v1",
+      "metadata": {
+       "name": "w3a",
+       "namespace": "<ns>",
+       "uid": "<uid:4>",
+       "resourceVersion": "RV#1",
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "3"
+       },
+       "managedFields": [
+        {
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "type": "ADDED",
+     "object": {
+      "kind": "ConfigMap",
+      "apiVersion": "v1",
+      "metadata": {
+       "name": "w3b",
+       "namespace": "<ns>",
+       "uid": "<uid:5>",
+       "resourceVersion": "RV#2",
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "3"
+       },
+       "managedFields": [
+        {
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "type": "BOOKMARK",
+     "object": {
+      "kind": "ConfigMap",
+      "apiVersion": "v1",
+      "metadata": {
+       "resourceVersion": "<initial-events-end>",
+       "annotations": {
+        "k8s.io/initial-events-end": "true"
+       }
+      }
+     }
+    }
+   ],
+   "stderr": "",
+   "checks": [
+    {
+     "check": "2 initial ADDED events then a BOOKMARK annotated k8s.io/initial-events-end=true",
+     "ok": true
+    },
+    {
+     "check": "initial-events-end bookmark RV >= every initial ADDED RV",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-expired-410",
+   "kind": "http",
+   "compare": "rc",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&resourceVersion=1&timeoutSeconds=5&labelSelector=w%3D4"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "watch from a too-old RV: exactly one ERROR event 410 Expired, or (history still held) an empty replay",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-relist",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=w%3D4"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "items": []
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "len(body.items) == 0",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "w4-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/w4\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/w4']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-resume-after-relist",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=3&labelSelector=w%3D4&resourceVersion=<rv_relist>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": [
+    {
+     "type": "ADDED",
+     "object": {
+      "kind": "ConfigMap",
+      "apiVersion": "v1",
+      "metadata": {
+       "name": "w4",
+       "namespace": "<ns>",
+       "uid": "<uid:6>",
+       "resourceVersion": "RV#1",
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "w": "4"
+       },
+       "managedFields": [
+        {
+         "manager": "kubectl-create",
+         "operation": "Update",
+         "apiVersion": "v1",
+         "time": "<timestamp>",
+         "fieldsType": "FieldsV1",
+         "fieldsV1": {
+          "f:data": {
+           ".": {},
+           "f:z": {}
+          },
+          "f:metadata": {
+           "f:labels": {
+            ".": {},
+            "f:w": {}
+           }
+          }
+         }
+        }
+       ]
+      },
+      "data": {
+       "z": "1"
+      }
+     }
+    }
+   ],
+   "stderr": "",
+   "checks": [
+    {
+     "check": "event types == ['ADDED']",
+     "ok": true
+    },
+    {
+     "check": "[0].object.metadata.name == \"w4\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "list-rv-exact",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=w%3D4&resourceVersion=<rv_relist>&resourceVersionMatch=Exact"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "items": []
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "len(body.items) == 0",
+     "ok": true
+    },
+    {
+     "check": "body.metadata.resourceVersion == \"<rv_relist>\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "list-rv-not-older-than",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=w%3D4&resourceVersion=<rv_relist>&resourceVersionMatch=NotOlderThan"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "items": [
+      {
+       "metadata": {
+        "name": "w4",
+        "namespace": "<ns>",
+        "uid": "<uid:6>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "w": "4"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:z": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:w": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "z": "1"
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "len(body.items) == 1",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "bookmark-start-rv",
+   "kind": "http",
+   "compare": "rc",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=w%3D5"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-bookmark",
+   "kind": "py",
+   "compare": "full",
+   "note": "GET /api/v1/namespaces/${ns}/configmaps?watch=1&allowWatchBookmarks=true&timeoutSeconds=8&labelSelector=w%3D5&resourceVersion=<rv_bm>",
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "types": [
+     "BOOKMARK"
+    ],
+    "bookmark": {
+     "kind": "ConfigMap",
+     "apiVersion": "v1",
+     "metadata_keys": [
+      "resourceVersion"
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "idle watch with allowWatchBookmarks gets only BOOKMARK events with RV >= the start RV",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "watch-bad-rv",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1/namespaces/<ns>/configmaps?watch=1&timeoutSeconds=3&resourceVersion=notanumber"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server: resourceVersion: Invalid value: \"notanumber\": strconv.ParseUint: parsing \"notanumber\": invalid syntax\n",
+   "checks": [
+    {
+     "check": "err contains 'Invalid value: \"notanumber\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "wd-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "configmap",
+    "wd"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/wd created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "wait-delete",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "wait",
+    "--for=delete",
+    "configmap/wd",
+    "--timeout=30s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "wait-delete-settle",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "wd-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "wd"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"wd\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "wait-delete-done",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "wait-delete-result",
+   "kind": "bg_stop",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/wd condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/wd condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "wait-delete-absent",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=delete",
+    "configmap/never-existed",
+    "--timeout=5s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "wid-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/wid1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "wait-condition",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "skewwidget.<crdgroup>/wid1",
+    "--timeout=30s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "wait-condition-settle",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "wid-ready",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "skewwidget.<crdgroup>",
+    "wid1",
+    "--subresource=status",
+    "--type=merge",
+    "-p",
+    "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"Test\"}]}}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/wid1 patched\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'patched'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "wait-condition-done",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "wait-condition-result",
+   "kind": "bg_stop",
+   "compare": "full",
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/wid1 condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'skewwidget.<crdgroup>/wid1 condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "wait-condition-already",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "skewwidget.<crdgroup>/wid1",
+    "--timeout=5s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/wid1 condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "wait-jsonpath",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=jsonpath={.spec.color}=red",
+    "skewwidget.<crdgroup>/wid1",
+    "--timeout=10s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidget.<crdgroup>/wid1 condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "wait-timeout",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "configmap/w3a",
+    "--timeout=2s"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: timed out waiting for the condition on configmaps/w3a\n",
+   "checks": [
+    {
+     "check": "err contains 'timed out waiting for the condition'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "wait-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=create",
+    "configmap/w3b",
+    "--timeout=5s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/w3b condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

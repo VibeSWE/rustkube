@@ -19,10 +19,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use serde::Deserialize;
+
+pub use crate::perf_lint::parse_hot_crates_from_cargo_toml;
 
 /// Architectural tier of a workspace crate in the RustKube 4-tier DAG.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -76,6 +79,10 @@ pub enum RuleId {
     /// Shipped crate pulling `aws-lc-rs` / `aws-lc-sys` without explicit `fips`
     /// feature.
     Adr020AwsLcWithoutFips,
+    /// Designated hot data-plane kernel crate missing `[profile.release.package.<name>] opt-level = 3`.
+    HotCrateMissingOptLevel3,
+    /// Hot `opt-level = 3` Tier-0/1 kernel crate transitively pulling a heavy/cold normal dependency.
+    HotCrateColdDep,
 }
 
 impl fmt::Display for RuleId {
@@ -90,6 +97,8 @@ impl fmt::Display for RuleId {
             Self::Adr020BannedCrate => "adr020-banned-crate",
             Self::Adr020SerdeJsonPreserveOrder => "adr020-serde-json-preserve-order",
             Self::Adr020AwsLcWithoutFips => "adr020-aws-lc-without-fips",
+            Self::HotCrateMissingOptLevel3 => "hot-crate-missing-opt-level-3",
+            Self::HotCrateColdDep => "hot-crate-cold-dep",
         };
         f.write_str(s)
     }
@@ -143,6 +152,9 @@ pub struct CargoMetadata {
     pub workspace_members: Vec<String>,
     /// Resolved dependency graph.
     pub resolve: Option<Resolve>,
+    /// Workspace root directory reported by `cargo metadata` (used to read root `Cargo.toml`).
+    #[serde(default)]
+    pub workspace_root: Option<String>,
 }
 
 /// Package entry in `cargo metadata`.
@@ -281,6 +293,53 @@ const TIER0_BANNED_ASYNC_RUNTIMES: &[&str] = &[
     "glommio",
     "compio",
 ];
+
+/// Designated hot data-plane kernel crates that MUST declare an explicit
+/// `[profile.release.package.<name>] opt-level = 3` override in root `Cargo.toml`.
+pub const DESIGNATED_HOT_KERNEL_CRATES: &[&str] = &[
+    "rk-meta-soa",
+    "rk-metrics",
+    "rk-mvcc-cacher",
+    "rk-wire",
+    "rk-wal",
+    "rk-scheduler-core",
+    "rk-authz-eval",
+    "rk-dns-wire",
+    "rk-cel",
+];
+
+/// Heavy/cold dependencies forbidden in normal dependencies of hot `opt-level = 3`
+/// Tier-0/1 kernel crates unless explicitly allowlisted below with written justification.
+pub const HOT_CRATE_BANNED_COLD_DEPS: &[&str] = &[
+    "tokio",
+    "serde_json",
+    "regex",
+    "hyper",
+    "tonic",
+    "prost",
+    "reqwest",
+    "clap",
+];
+
+/// Written allowlist of `(hot_crate, cold_dep, justification)` exemptions for
+/// [`RuleId::HotCrateColdDep`].
+///
+/// Currently empty: none of the hot Tier-0/1 kernel crates (`rk-meta-soa`,
+/// `rk-metrics`, `rk-mvcc-cacher`, `rk-store-api`, etc.) require any of
+/// [`HOT_CRATE_BANNED_COLD_DEPS`] in normal dependencies.
+const HOT_CRATE_COLD_DEP_ALLOWLIST: &[(&str, &str, &str)] = &[];
+
+/// Returns `true` if `name` is in [`DESIGNATED_HOT_KERNEL_CRATES`].
+#[must_use]
+pub fn is_designated_hot_kernel_crate(name: &str) -> bool {
+    DESIGNATED_HOT_KERNEL_CRATES.contains(&name)
+}
+
+fn is_hot_crate_cold_dep_allowlisted(hot_crate: &str, cold_dep: &str) -> bool {
+    HOT_CRATE_COLD_DEP_ALLOWLIST
+        .iter()
+        .any(|&(krate, dep, _justification)| krate == hot_crate && dep == cold_dep)
+}
 
 /// Classifies a workspace crate into its RustKube architectural tier using the
 /// explicit tier table plus prefix conventions so newly added Phase 1–3 crates
@@ -604,9 +663,36 @@ fn aws_lc_properly_fips_gated(pkg: &Package) -> bool {
     fips_mentions_aws
 }
 
-/// Validates a parsed [`CargoMetadata`] graph against all RustKube 4-tier DAG
-/// and ADR-020 dependency guardrails.
+/// Validates a parsed [`CargoMetadata`] graph against all RustKube 4-tier DAG,
+/// hot-vs-cold crate boundary, and ADR-020 dependency guardrails.
+///
+/// When [`CargoMetadata::workspace_root`] is populated (as returned by real
+/// `cargo metadata`), this automatically reads `<workspace_root>/Cargo.toml`
+/// to parse `[profile.release.package.<name>] opt-level = 3` overrides and
+/// enforce [`RuleId::HotCrateMissingOptLevel3`] and [`RuleId::HotCrateColdDep`].
 pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
+    let hot_crates = if let Some(ref ws_root) = metadata.workspace_root {
+        let manifest_path = Path::new(ws_root).join("Cargo.toml");
+        let raw = fs::read_to_string(&manifest_path).map_err(|err| {
+            format!(
+                "failed to read workspace manifest `{}` for hot-crate profile checks: {err}",
+                manifest_path.display()
+            )
+        })?;
+        Some(parse_hot_crates_from_cargo_toml(&raw))
+    } else {
+        None
+    };
+    check_metadata_with_hot_crates(metadata, hot_crates.as_ref())
+}
+
+/// Validates a parsed [`CargoMetadata`] graph using an explicitly supplied set
+/// of `opt-level = 3` hot crates (or `None` when no root `Cargo.toml` is
+/// available, as in minimal in-memory unit-test graphs).
+pub fn check_metadata_with_hot_crates(
+    metadata: &CargoMetadata,
+    hot_crates: Option<&BTreeSet<String>>,
+) -> Result<LintReport, String> {
     let resolve = metadata.resolve.as_ref().ok_or_else(|| {
         "cargo metadata JSON has no `resolve` graph (run without `--no-deps`)".to_owned()
     })?;
@@ -655,6 +741,18 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
         let include_build = root_tier == CrateTier::Tier0;
         let reachable = reachable_deps(member_id, &packages, &nodes, include_build);
         let shipped = is_shipped_crate(root_name, root_tier);
+
+        check_hot_crate_boundaries(
+            member_id,
+            root_name,
+            root_tier,
+            include_build,
+            hot_crates,
+            &reachable,
+            &packages,
+            &nodes,
+            &mut violations,
+        );
 
         check_declared_store_deps(
             root_pkg,
@@ -736,6 +834,70 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
         inspected,
         violations,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_hot_crate_boundaries(
+    member_id: &str,
+    root_name: &str,
+    root_tier: CrateTier,
+    include_build: bool,
+    hot_crates: Option<&BTreeSet<String>>,
+    reachable: &BTreeMap<&str, Vec<String>>,
+    packages: &BTreeMap<&str, &Package>,
+    nodes: &BTreeMap<&str, &ResolveNode>,
+    violations: &mut Vec<Violation>,
+) {
+    // Rule A: Every designated hot kernel crate present in the workspace MUST
+    // declare `[profile.release.package.<name>] opt-level = 3` in root Cargo.toml.
+    if let Some(hot_set) = hot_crates {
+        if is_designated_hot_kernel_crate(root_name) && !hot_set.contains(root_name) {
+            violations.push(Violation {
+                rule: RuleId::HotCrateMissingOptLevel3,
+                crate_name: root_name.to_owned(),
+                message: format!(
+                    "designated hot data-plane kernel crate `{root_name}` must declare `[profile.release.package.{root_name}] opt-level = 3` in root `Cargo.toml`"
+                ),
+                path: Vec::new(),
+            });
+        }
+    }
+
+    // Rule B: Every hot `opt-level = 3` (or designated hot) Tier-0/1 kernel
+    // crate MUST NOT transitively depend in normal deps on heavy/cold deps.
+    let is_hot_tier01 = matches!(root_tier, CrateTier::Tier0 | CrateTier::Tier1)
+        && (is_designated_hot_kernel_crate(root_name)
+            || hot_crates.is_some_and(|set| set.contains(root_name)));
+    if !is_hot_tier01 {
+        return;
+    }
+
+    let owned_normal;
+    let normal_reachable = if include_build {
+        owned_normal = reachable_deps(member_id, packages, nodes, false);
+        &owned_normal
+    } else {
+        reachable
+    };
+
+    for (dep_id, path) in normal_reachable {
+        let Some(dep_pkg) = packages.get(dep_id) else {
+            continue;
+        };
+        let dep_name = dep_pkg.name.as_str();
+        if HOT_CRATE_BANNED_COLD_DEPS.contains(&dep_name)
+            && !is_hot_crate_cold_dep_allowlisted(root_name, dep_name)
+        {
+            violations.push(Violation {
+                rule: RuleId::HotCrateColdDep,
+                crate_name: root_name.to_owned(),
+                message: format!(
+                    "hot `opt-level = 3` {root_tier} kernel crate `{root_name}` must not transitively depend on heavy/cold crate `{dep_name}` in normal dependencies"
+                ),
+                path: path.clone(),
+            });
+        }
+    }
 }
 
 fn check_declared_store_deps(
@@ -1005,6 +1167,7 @@ mod tests {
                 packages: self.packages,
                 workspace_members: self.workspace_members,
                 resolve: Some(Resolve { nodes: self.nodes }),
+                workspace_root: None,
             }
         }
     }
@@ -1176,6 +1339,98 @@ mod tests {
             report.is_ok(),
             "expected fips-gated aws-lc-rs to pass, got: {:?}",
             report.violations
+        );
+    }
+
+    #[test]
+    fn rejects_designated_hot_kernel_missing_opt_level_3() {
+        let mut g = MockGraph::new();
+        g.add_pkg("rk-meta-soa", true, &[], &[], &[]);
+        g.add_pkg("rk-wire", true, &[], &[], &[]);
+        g.add_pkg("rk-scheduler-core", true, &[], &[], &[]);
+
+        let meta = g.build();
+        let mut hot = BTreeSet::new();
+        hot.insert("rk-meta-soa".to_owned());
+
+        let report = check_metadata_with_hot_crates(&meta, Some(&hot)).expect("valid metadata");
+        let missing: BTreeSet<&str> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == RuleId::HotCrateMissingOptLevel3)
+            .map(|v| v.crate_name.as_str())
+            .collect();
+        assert_eq!(missing, BTreeSet::from(["rk-scheduler-core", "rk-wire"]));
+
+        hot.insert("rk-wire".to_owned());
+        hot.insert("rk-scheduler-core".to_owned());
+        let clean = check_metadata_with_hot_crates(&meta, Some(&hot)).expect("valid metadata");
+        assert!(
+            clean.is_ok(),
+            "expected clean report once opt-level = 3 is declared, got: {:?}",
+            clean.violations
+        );
+    }
+
+    #[test]
+    fn rejects_all_heavy_cold_deps_in_hot_tier01_crates_only() {
+        let mut g = MockGraph::new();
+        for cold_dep in HOT_CRATE_BANNED_COLD_DEPS {
+            g.add_pkg(cold_dep, false, &[], &[], &[]);
+        }
+        g.add_pkg("rk-helper-trans", true, &["reqwest", "clap"], &[], &[]);
+        g.add_pkg(
+            "rk-wal",
+            true,
+            &[
+                "tokio",
+                "serde_json",
+                "regex",
+                "hyper",
+                "tonic",
+                "prost",
+                "rk-helper-trans",
+            ],
+            &[],
+            &[],
+        );
+        // Hot crate with heavy deps ONLY in dev-dependencies must pass.
+        g.add_pkg("rk-metrics", true, &[], &["tokio", "serde_json"], &[]);
+        // Cold Tier-1 crate with tokio/serde_json/regex is allowed under hot-crate rule.
+        g.add_pkg(
+            "rk-cold-leaf",
+            true,
+            &["tokio", "serde_json", "regex"],
+            &[],
+            &[],
+        );
+
+        let meta = g.build();
+        let hot = BTreeSet::from(["rk-wal".to_owned(), "rk-metrics".to_owned()]);
+        let report = check_metadata_with_hot_crates(&meta, Some(&hot)).expect("valid metadata");
+
+        let caught_deps: BTreeSet<&str> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == RuleId::HotCrateColdDep && v.crate_name == "rk-wal")
+            .filter_map(|v| v.path.last().map(String::as_str))
+            .collect();
+        let expected: BTreeSet<&str> = HOT_CRATE_BANNED_COLD_DEPS.iter().copied().collect();
+        assert_eq!(caught_deps, expected);
+
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v.rule == RuleId::HotCrateColdDep && v.crate_name == "rk-metrics"),
+            "dev-dependencies must not trigger HotCrateColdDep"
+        );
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v.rule == RuleId::HotCrateColdDep && v.crate_name == "rk-cold-leaf"),
+            "cold crates must not trigger HotCrateColdDep"
         );
     }
 }

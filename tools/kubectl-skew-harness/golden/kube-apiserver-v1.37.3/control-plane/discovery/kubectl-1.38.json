@@ -1,0 +1,2303 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "discovery",
+ "graph_node": "test-kubectl-discovery",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.38",
+  "version": "v1.38.0-beta.0"
+ },
+ "kubectl_for_aux": "v1.38.0-beta.0",
+ "profile": "control-plane",
+ "features": [
+  "api",
+  "controllers"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 38,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "version-json",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "version",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "clientVersion": {
+     "major": "1",
+     "minor": "38+",
+     "gitVersion": "v1.38.0-beta.0"
+    },
+    "serverVersion": {
+     "major": "1",
+     "minor": "37",
+     "gitVersion": "v1.37.x"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "serverVersion.major == \"1\"",
+     "ok": true
+    },
+    {
+     "check": "client gitVersion v1.x",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "version-text",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "version"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains 'Client Version:', 'Server Version:'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "api-versions",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-versions"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "admissionregistration.k8s.io/v1\napiextensions.k8s.io/v1\napiregistration.k8s.io/v1\napps/v1\nauthentication.k8s.io/v1\nauthorization.k8s.io/v1\nautoscaling/v1\nautoscaling/v2\nbatch/v1\ncertificates.k8s.io/v1\ncoordination.k8s.io/v1\ndiscovery.k8s.io/v1\nevents.k8s.io/v1\nflowcontrol.apiserver.k8s.io/v1\nnetworking.k8s.io/v1\nnode.k8s.io/v1\npolicy/v1\nrbac.authorization.k8s.io/v1\nscheduling.k8s.io/v1\nstorage.k8s.io/v1\nv1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'admissionregistration.k8s.io/v1\\n', 'apiextensions.k8s.io/v1\\n', 'apiregistration.k8s.io/v1\\n', 'apps/v1\\n', 'authentication.k8s.io/v1\\n', 'authorization.k8s.io/v1\\n', 'autoscaling/v1\\n', 'autoscaling/v2\\n', 'batch/v1\\n', 'certificates.k8s.io/v1\\n', 'coordination.k8s.io/v1\\n', 'discovery.k8s.io/v1\\n', 'events.k8s.io/v1\\n', 'flowcontrol.apiserver.k8s.io/v1\\n', 'networking.k8s.io/v1\\n', 'node.k8s.io/v1\\n', 'policy/v1\\n', 'rbac.authorization.k8s.io/v1\\n', 'scheduling.k8s.io/v1\\n', 'storage.k8s.io/v1\\n', 'v1\\n'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "api-resources-core",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--api-group=",
+    "-o",
+    "wide"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME                     SHORTNAMES   APIVERSION   NAMESPACED   KIND                    VERBS                                                        CATEGORIES\nbindings                              v1           true         Binding                 create\ncomponentstatuses        cs           v1           false        ComponentStatus         get,list\nconfigmaps               cm           v1           true         ConfigMap               create,delete,deletecollection,get,list,patch,update,watch\nendpoints                ep           v1           true         Endpoints               create,delete,deletecollection,get,list,patch,update,watch\nevents                   ev           v1           true         Event                   create,delete,deletecollection,get,list,patch,update,watch\nlimitranges              limits       v1           true         LimitRange              create,delete,deletecollection,get,list,patch,update,watch\nnamespaces               ns           v1           false        Namespace               create,delete,get,list,patch,update,watch\nnodes                    no           v1           false        Node                    create,delete,deletecollection,get,list,patch,update,watch\npersistentvolumeclaims   pvc          v1           true         PersistentVolumeClaim   create,delete,deletecollection,get,list,patch,update,watch\npersistentvolumes        pv           v1           false        PersistentVolume        create,delete,deletecollection,get,list,patch,update,watch\npods                     po           v1           true         Pod                     create,delete,deletecollection,get,list,patch,update,watch   all\npodtemplates                          v1           true         PodTemplate             create,delete,deletecollection,get,list,patch,update,watch\nreplicationcontrollers   rc           v1           true         ReplicationController   create,delete,deletecollection,get,list,patch,update,watch   all\nresourcequotas           quota        v1           true         ResourceQuota           create,delete,deletecollection,get,list,patch,update,watch\nsecrets                               v1           true         Secret                  create,delete,deletecollection,get,list,patch,update,watch\nserviceaccounts          sa           v1           true         ServiceAccount          create,delete,deletecollection,get,list,patch,update,watch\nservices                 svc          v1           true         Service                 create,delete,deletecollection,get,list,patch,update,watch   all\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmaps', 'cm', 'pods', 'po', 'namespaces', 'ns'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "api-resources-apps",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--api-group=apps",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "controllerrevisions.apps\ndaemonsets.apps\ndeployments.apps\nreplicasets.apps\nstatefulsets.apps\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'controllerrevisions.apps', 'daemonsets.apps', 'deployments.apps', 'replicasets.apps', 'statefulsets.apps'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "api-resources-cluster-rbac",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--namespaced=false",
+    "--api-group=rbac.authorization.k8s.io",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "clusterrolebindings.rbac.authorization.k8s.io\nclusterroles.rbac.authorization.k8s.io\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'clusterrolebindings.rbac.authorization.k8s.io', 'clusterroles.rbac.authorization.k8s.io'",
+     "ok": true
+    },
+    {
+     "check": "out lacks 'roles.rbac.authorization.k8s.io\\nrolebindings'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "api-resources-verbs",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--verbs=list,watch",
+    "--api-group=batch",
+    "-o",
+    "wide"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME       SHORTNAMES   APIVERSION   NAMESPACED   KIND      VERBS                                                        CATEGORIES\ncronjobs   cj           batch/v1     true         CronJob   create,delete,deletecollection,get,list,patch,update,watch   all\njobs                    batch/v1     true         Job       create,delete,deletecollection,get,list,patch,update,watch   all\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'cronjobs', 'jobs'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "api-resources-sorted",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--api-group=networking.k8s.io",
+    "--sort-by=name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME              SHORTNAMES   APIVERSION             NAMESPACED   KIND\ningressclasses                 networking.k8s.io/v1   false        IngressClass\ningresses         ing          networking.k8s.io/v1   true         Ingress\nipaddresses       ip           networking.k8s.io/v1   false        IPAddress\nnetworkpolicies   netpol       networking.k8s.io/v1   true         NetworkPolicy\nservicecidrs                   networking.k8s.io/v1   false        ServiceCIDR\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "explain-configmap",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "explain",
+    "configmap"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "KIND:       ConfigMap\nVERSION:    v1\n\nDESCRIPTION:\n    ConfigMap holds configuration data for pods to consume.\n    \nFIELDS:\n  apiVersion\t<string>\n    APIVersion defines the versioned schema of this representation of an object.\n    Servers should convert recognized schemas to the latest internal value, and\n    may reject unrecognized values. More info:\n    https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources\n\n  binaryData\t<map[string]string>\n    BinaryData contains the binary data. Each key must consist of alphanumeric\n    characters, '-', '_' or '.'. BinaryData can contain byte sequences that are\n    not in the UTF-8 range. The keys stored in BinaryData must not overlap with\n    the ones in the Data field, this is enforced during validation process.\n    Using this field will require 1.10+ apiserver and kubelet. Note: BinaryData\n    keys are not currently propagated to container env vars via ConfigMapKeyRef\n    or ConfigMapRef env sources; only Data keys are used.\n\n  data\t<map[string]string>\n    Data contains the configuration data. Each key must consist of alphanumeric\n    characters, '-', '_' or '.'. Values with non-UTF-8 byte sequences must use\n    the BinaryData field. The keys stored in Data must not overlap with the keys\n    in the BinaryData field, this is enforced during validation process.\n\n  immutable\t<boolean>\n    Immutable, if set to true, ensures that data stored in the ConfigMap cannot\n    be updated (only object metadata can be modified). If not set to true, the\n    field can be modified at any time. Defaulted to nil.\n\n  kind\t<string>\n    Kind is a string value representing the REST resource this object\n    represents. Servers may infer this from the endpoint the client submits\n    requests to. Cannot be updated. In CamelCase. More info:\n    https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds\n\n  metadata\t<ObjectMeta>\n    Standard object's metadata. More info:\n    https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata\n\n\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'ConfigMap', 'data', 'binaryData', 'immutable'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "explain-field",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "explain",
+    "deployment.spec.strategy"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "GROUP:      apps\nKIND:       Deployment\nVERSION:    v1\n\nFIELD: strategy <DeploymentStrategy>\n\n\nDESCRIPTION:\n    The deployment strategy to use to replace existing pods with new ones.\n    DeploymentStrategy describes how to replace existing pods with new ones.\n    \nFIELDS:\n  rollingUpdate\t<RollingUpdateDeployment>\n    Rolling update config params. Present only if DeploymentStrategyType =\n    RollingUpdate.\n\n  type\t<string>\n  enum: Recreate, RollingUpdate\n    Type of deployment. Can be \"Recreate\" or \"RollingUpdate\". Default is\n    RollingUpdate.\n    \n    Possible enum values:\n     - `\"Recreate\"` Kill all existing pods before creating new ones.\n     - `\"RollingUpdate\"` Replace the old ReplicaSets by new one using rolling\n    update i.e gradually scale down the old ReplicaSets and scale up the new\n    one.\n\n\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'rollingUpdate', 'type'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "explain-recursive",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "explain",
+    "configmap",
+    "--recursive"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "KIND:       ConfigMap\nVERSION:    v1\n\nDESCRIPTION:\n    ConfigMap holds configuration data for pods to consume.\n    \nFIELDS:\n  apiVersion\t<string>\n  binaryData\t<map[string]string>\n  data\t<map[string]string>\n  immutable\t<boolean>\n  kind\t<string>\n  metadata\t<ObjectMeta>\n    annotations\t<map[string]string>\n    creationTimestamp\t<string>\n    deletionGracePeriodSeconds\t<integer>\n    deletionTimestamp\t<string>\n    finalizers\t<[]string>\n    generateName\t<string>\n    generation\t<integer>\n    labels\t<map[string]string>\n    managedFields\t<[]ManagedFieldsEntry>\n      apiVersion\t<string>\n      fieldsType\t<string>\n      fieldsV1\t<FieldsV1>\n      manager\t<string>\n      operation\t<string>\n      subresource\t<string>\n      time\t<string>\n    name\t<string>\n    namespace\t<string>\n    ownerReferences\t<[]OwnerReference>\n      apiVersion\t<string> -required-\n      blockOwnerDeletion\t<boolean>\n      controller\t<boolean>\n      kind\t<string> -required-\n      name\t<string> -required-\n      uid\t<string> -required-\n    resourceVersion\t<string>\n    selfLink\t<string>\n    uid\t<string>\n\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'binaryData', 'metadata'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "explain-api-version",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "explain",
+    "--api-version=autoscaling/v2",
+    "horizontalpodautoscalers.spec.metrics"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "GROUP:      autoscaling\nKIND:       HorizontalPodAutoscaler\nVERSION:    v2\n\nFIELD: metrics <[]MetricSpec>\n\n\nDESCRIPTION:\n    metrics contains the specifications for which to use to calculate the\n    desired replica count (the maximum replica count across all metrics will be\n    used).  The desired replica count is calculated multiplying the ratio\n    between the target value and the current value by the current number of\n    pods.  Ergo, metrics used must decrease as the pod count is increased, and\n    vice-versa.  See the individual metric source types for more information\n    about how each type of metric must respond. If not set, the default metric\n    will be set to 80% average CPU utilization.\n    MetricSpec specifies how to scale based on a single metric (only `type` and\n    one other matching field should be set at once).\n    \nFIELDS:\n  containerResource\t<ContainerResourceMetricSource>\n    containerResource refers to a resource metric (such as those specified in\n    requests and limits) known to Kubernetes describing a single container in\n    each pod of the current scale target (e.g. CPU or memory). Such metrics are\n    built in to Kubernetes, and have special scaling options on top of those\n    available to normal per-pod metrics using the \"pods\" source.\n\n  external\t<ExternalMetricSource>\n    external refers to a global metric that is not associated with any\n    Kubernetes object. It allows autoscaling based on information coming from\n    components running outside of cluster (for example length of queue in cloud\n    messaging service, or QPS from loadbalancer running outside of cluster).\n\n  object\t<ObjectMetricSource>\n    object refers to a metric describing a single kubernetes object (for\n    example, hits-per-second on an Ingress object).\n\n  pods\t<PodsMetricSource>\n    pods refers to a metric describing each pod in the current scale target (for\n    example, transactions-processed-per-second).  The values will be averaged\n    together before being compared to the target value.\n\n  resource\t<ResourceMetricSource>\n    resource refers to a resource metric (such as those specified in requests\n    and limits) known to Kubernetes describing each pod in the current scale\n    target (e.g. CPU or memory). Such metrics are built in to Kubernetes, and\n    have special scaling options on top of those available to normal per-pod\n    metrics using the \"pods\" source.\n\n  type\t<string> -required-\n    type is the type of metric source.  It should be one of \"ContainerResource\",\n    \"External\", \"Object\", \"Pods\" or \"Resource\", each mapping to a matching field\n    in the object.\n\n\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'containerResource'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "explain-unknown",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "explain",
+    "nosuchkind"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "the server doesn't have a resource type \"nosuchkind\"\n",
+   "checks": [
+    {
+     "check": "err contains 'nosuchkind'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "raw-api",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "APIVersions",
+    "versions": [
+     "v1"
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"APIVersions\"",
+     "ok": true
+    },
+    {
+     "check": "versions == [\"v1\"]",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "raw-apis",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/apis"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "APIGroupList",
+    "apiVersion": "v1",
+    "groups": [
+     {
+      "name": "apiregistration.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "apiregistration.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "apiregistration.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "apps",
+      "versions": [
+       {
+        "groupVersion": "apps/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "apps/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "events.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "events.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "events.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "authentication.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "authentication.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "authentication.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "authorization.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "authorization.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "authorization.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "autoscaling",
+      "versions": [
+       {
+        "groupVersion": "autoscaling/v2",
+        "version": "v2"
+       },
+       {
+        "groupVersion": "autoscaling/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "autoscaling/v2",
+       "version": "v2"
+      }
+     },
+     {
+      "name": "batch",
+      "versions": [
+       {
+        "groupVersion": "batch/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "batch/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "certificates.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "certificates.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "certificates.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "networking.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "networking.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "networking.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "policy",
+      "versions": [
+       {
+        "groupVersion": "policy/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "policy/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "rbac.authorization.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "rbac.authorization.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "rbac.authorization.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "storage.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "storage.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "storage.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "admissionregistration.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "admissionregistration.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "admissionregistration.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "apiextensions.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "apiextensions.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "apiextensions.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "scheduling.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "scheduling.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "scheduling.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "coordination.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "coordination.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "coordination.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "node.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "node.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "node.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "discovery.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "discovery.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "discovery.k8s.io/v1",
+       "version": "v1"
+      }
+     },
+     {
+      "name": "flowcontrol.apiserver.k8s.io",
+      "versions": [
+       {
+        "groupVersion": "flowcontrol.apiserver.k8s.io/v1",
+        "version": "v1"
+       }
+      ],
+      "preferredVersion": {
+       "groupVersion": "flowcontrol.apiserver.k8s.io/v1",
+       "version": "v1"
+      }
+     }
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"APIGroupList\"",
+     "ok": true
+    },
+    {
+     "check": "all GA groups served",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "raw-apis-apps",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/apis/apps"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "APIGroup",
+    "apiVersion": "v1",
+    "name": "apps",
+    "versions": [
+     {
+      "groupVersion": "apps/v1",
+      "version": "v1"
+     }
+    ],
+    "preferredVersion": {
+     "groupVersion": "apps/v1",
+     "version": "v1"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"APIGroup\"",
+     "ok": true
+    },
+    {
+     "check": "preferredVersion.groupVersion == \"apps/v1\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "raw-apis-apps-v1",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/apis/apps/v1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "APIResourceList",
+    "apiVersion": "v1",
+    "groupVersion": "apps/v1",
+    "resources": [
+     {
+      "name": "controllerrevisions",
+      "singularName": "controllerrevision",
+      "namespaced": true,
+      "kind": "ControllerRevision",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "storageVersionHash": "85nkx63pcBU="
+     },
+     {
+      "name": "daemonsets",
+      "singularName": "daemonset",
+      "namespaced": true,
+      "kind": "DaemonSet",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "ds"
+      ],
+      "categories": [
+       "all"
+      ],
+      "storageVersionHash": "dd7pWHUlMKQ="
+     },
+     {
+      "name": "daemonsets/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "DaemonSet",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "deployments",
+      "singularName": "deployment",
+      "namespaced": true,
+      "kind": "Deployment",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "deploy"
+      ],
+      "categories": [
+       "all"
+      ],
+      "storageVersionHash": "8aSe+NMegvE="
+     },
+     {
+      "name": "deployments/scale",
+      "singularName": "",
+      "namespaced": true,
+      "group": "autoscaling",
+      "version": "v1",
+      "kind": "Scale",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "deployments/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "Deployment",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "replicasets",
+      "singularName": "replicaset",
+      "namespaced": true,
+      "kind": "ReplicaSet",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "rs"
+      ],
+      "categories": [
+       "all"
+      ],
+      "storageVersionHash": "P1RzHs8/mWQ="
+     },
+     {
+      "name": "replicasets/scale",
+      "singularName": "",
+      "namespaced": true,
+      "group": "autoscaling",
+      "version": "v1",
+      "kind": "Scale",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "replicasets/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "ReplicaSet",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "statefulsets",
+      "singularName": "statefulset",
+      "namespaced": true,
+      "kind": "StatefulSet",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "sts"
+      ],
+      "categories": [
+       "all"
+      ],
+      "storageVersionHash": "H+vl74LkKdo="
+     },
+     {
+      "name": "statefulsets/scale",
+      "singularName": "",
+      "namespaced": true,
+      "group": "autoscaling",
+      "version": "v1",
+      "kind": "Scale",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "statefulsets/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "StatefulSet",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     }
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "kind == \"APIResourceList\"",
+     "ok": true
+    },
+    {
+     "check": "deployments/scale listed",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "raw-api-v1-resources",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/api/v1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "APIResourceList",
+    "groupVersion": "v1",
+    "resources": [
+     {
+      "name": "bindings",
+      "singularName": "binding",
+      "namespaced": true,
+      "kind": "Binding",
+      "verbs": [
+       "create"
+      ]
+     },
+     {
+      "name": "componentstatuses",
+      "singularName": "componentstatus",
+      "namespaced": false,
+      "kind": "ComponentStatus",
+      "verbs": [
+       "get",
+       "list"
+      ],
+      "shortNames": [
+       "cs"
+      ]
+     },
+     {
+      "name": "configmaps",
+      "singularName": "configmap",
+      "namespaced": true,
+      "kind": "ConfigMap",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "cm"
+      ],
+      "storageVersionHash": "qFsyl6wFWjQ="
+     },
+     {
+      "name": "endpoints",
+      "singularName": "endpoints",
+      "namespaced": true,
+      "kind": "Endpoints",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "ep"
+      ],
+      "storageVersionHash": "fWeeMqaN/OA="
+     },
+     {
+      "name": "events",
+      "singularName": "event",
+      "namespaced": true,
+      "kind": "Event",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "ev"
+      ],
+      "storageVersionHash": "r2yiGXH7wu8="
+     },
+     {
+      "name": "limitranges",
+      "singularName": "limitrange",
+      "namespaced": true,
+      "kind": "LimitRange",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "limits"
+      ],
+      "storageVersionHash": "EBKMFVe6cwo="
+     },
+     {
+      "name": "namespaces",
+      "singularName": "namespace",
+      "namespaced": false,
+      "kind": "Namespace",
+      "verbs": [
+       "create",
+       "delete",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "ns"
+      ],
+      "storageVersionHash": "Q3oi5N2YM8M="
+     },
+     {
+      "name": "namespaces/finalize",
+      "singularName": "",
+      "namespaced": false,
+      "kind": "Namespace",
+      "verbs": [
+       "update"
+      ]
+     },
+     {
+      "name": "namespaces/status",
+      "singularName": "",
+      "namespaced": false,
+      "kind": "Namespace",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "nodes",
+      "singularName": "node",
+      "namespaced": false,
+      "kind": "Node",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "no"
+      ],
+      "storageVersionHash": "XwShjMxG9Fs="
+     },
+     {
+      "name": "nodes/proxy",
+      "singularName": "",
+      "namespaced": false,
+      "kind": "NodeProxyOptions",
+      "verbs": [
+       "create",
+       "delete",
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "nodes/status",
+      "singularName": "",
+      "namespaced": false,
+      "kind": "Node",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "persistentvolumeclaims",
+      "singularName": "persistentvolumeclaim",
+      "namespaced": true,
+      "kind": "PersistentVolumeClaim",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "pvc"
+      ],
+      "storageVersionHash": "QWTyNDq0dC4="
+     },
+     {
+      "name": "persistentvolumeclaims/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "PersistentVolumeClaim",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "persistentvolumes",
+      "singularName": "persistentvolume",
+      "namespaced": false,
+      "kind": "PersistentVolume",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "pv"
+      ],
+      "storageVersionHash": "HN/zwEC+JgM="
+     },
+     {
+      "name": "persistentvolumes/status",
+      "singularName": "",
+      "namespaced": false,
+      "kind": "PersistentVolume",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "pods",
+      "singularName": "pod",
+      "namespaced": true,
+      "kind": "Pod",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "po"
+      ],
+      "categories": [
+       "all"
+      ],
+      "storageVersionHash": "xPOwRZ+Yhw8="
+     },
+     {
+      "name": "pods/attach",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "PodAttachOptions",
+      "verbs": [
+       "create",
+       "get"
+      ]
+     },
+     {
+      "name": "pods/binding",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "Binding",
+      "verbs": [
+       "create"
+      ]
+     },
+     {
+      "name": "pods/ephemeralcontainers",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "Pod",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "pods/eviction",
+      "singularName": "",
+      "namespaced": true,
+      "group": "policy",
+      "version": "v1",
+      "kind": "Eviction",
+      "verbs": [
+       "create"
+      ]
+     },
+     {
+      "name": "pods/exec",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "PodExecOptions",
+      "verbs": [
+       "create",
+       "get"
+      ]
+     },
+     {
+      "name": "pods/log",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "Pod",
+      "verbs": [
+       "get"
+      ]
+     },
+     {
+      "name": "pods/portforward",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "PodPortForwardOptions",
+      "verbs": [
+       "create",
+       "get"
+      ]
+     },
+     {
+      "name": "pods/proxy",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "PodProxyOptions",
+      "verbs": [
+       "create",
+       "delete",
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "pods/resize",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "Pod",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "pods/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "Pod",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "podtemplates",
+      "singularName": "podtemplate",
+      "namespaced": true,
+      "kind": "PodTemplate",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "storageVersionHash": "LIXB2x4IFpk="
+     },
+     {
+      "name": "replicationcontrollers",
+      "singularName": "replicationcontroller",
+      "namespaced": true,
+      "kind": "ReplicationController",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "rc"
+      ],
+      "categories": [
+       "all"
+      ],
+      "storageVersionHash": "Jond2If31h0="
+     },
+     {
+      "name": "replicationcontrollers/scale",
+      "singularName": "",
+      "namespaced": true,
+      "group": "autoscaling",
+      "version": "v1",
+      "kind": "Scale",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "replicationcontrollers/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "ReplicationController",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "resourcequotas",
+      "singularName": "resourcequota",
+      "namespaced": true,
+      "kind": "ResourceQuota",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "quota"
+      ],
+      "storageVersionHash": "8uhSgffRX6w="
+     },
+     {
+      "name": "resourcequotas/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "ResourceQuota",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "secrets",
+      "singularName": "secret",
+      "namespaced": true,
+      "kind": "Secret",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "storageVersionHash": "S6u1pOWzb84="
+     },
+     {
+      "name": "serviceaccounts",
+      "singularName": "serviceaccount",
+      "namespaced": true,
+      "kind": "ServiceAccount",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "sa"
+      ],
+      "storageVersionHash": "pbx9ZvyFpBE="
+     },
+     {
+      "name": "serviceaccounts/token",
+      "singularName": "",
+      "namespaced": true,
+      "group": "authentication.k8s.io",
+      "version": "v1",
+      "kind": "TokenRequest",
+      "verbs": [
+       "create"
+      ]
+     },
+     {
+      "name": "services",
+      "singularName": "service",
+      "namespaced": true,
+      "kind": "Service",
+      "verbs": [
+       "create",
+       "delete",
+       "deletecollection",
+       "get",
+       "list",
+       "patch",
+       "update",
+       "watch"
+      ],
+      "shortNames": [
+       "svc"
+      ],
+      "categories": [
+       "all"
+      ],
+      "storageVersionHash": "0/CO1lhkEBI="
+     },
+     {
+      "name": "services/proxy",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "ServiceProxyOptions",
+      "verbs": [
+       "create",
+       "delete",
+       "get",
+       "patch",
+       "update"
+      ]
+     },
+     {
+      "name": "services/status",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "Service",
+      "verbs": [
+       "get",
+       "patch",
+       "update"
+      ]
+     }
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "pods/exec listed",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v3-index",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/openapi/v3"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": [
+    "api/v1",
+    "apis/admissionregistration.k8s.io/v1",
+    "apis/apiextensions.k8s.io/v1",
+    "apis/apiregistration.k8s.io/v1",
+    "apis/apps/v1",
+    "apis/authentication.k8s.io/v1",
+    "apis/authorization.k8s.io/v1",
+    "apis/autoscaling/v1",
+    "apis/autoscaling/v2",
+    "apis/batch/v1",
+    "apis/certificates.k8s.io/v1",
+    "apis/coordination.k8s.io/v1",
+    "apis/discovery.k8s.io/v1",
+    "apis/events.k8s.io/v1",
+    "apis/flowcontrol.apiserver.k8s.io/v1",
+    "apis/networking.k8s.io/v1",
+    "apis/node.k8s.io/v1",
+    "apis/policy/v1",
+    "apis/rbac.authorization.k8s.io/v1",
+    "apis/scheduling.k8s.io/v1",
+    "apis/storage.k8s.io/v1"
+   ],
+   "stderr": "",
+   "checks": [
+    {
+     "check": "api/v1 and apis/apps/v1 published",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v3-core",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "--raw",
+    "/openapi/v3/api/v1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "type": "object",
+    "properties": [
+     "apiVersion",
+     "binaryData",
+     "data",
+     "immutable",
+     "kind",
+     "metadata"
+    ],
+    "x-kubernetes-group-version-kind": [
+     {
+      "group": "",
+      "kind": "ConfigMap",
+      "version": "v1"
+     }
+    ]
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "ConfigMap schema present",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "aggregated-apis",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/apis",
+    "Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "public",
+     "content-type": "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "body": {
+     "kind": "APIGroupDiscoveryList",
+     "apiVersion": "apidiscovery.k8s.io/v2",
+     "groups": [
+      {
+       "name": "apiregistration.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "apps",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "events.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "authentication.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "authorization.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "autoscaling",
+       "versions": [
+        "v2",
+        "v1"
+       ]
+      },
+      {
+       "name": "batch",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "certificates.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "networking.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "policy",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "rbac.authorization.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "storage.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "admissionregistration.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "apiextensions.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "scheduling.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "coordination.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "node.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "discovery.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      },
+      {
+       "name": "flowcontrol.apiserver.k8s.io",
+       "versions": [
+        "v1"
+       ]
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body.kind == \"APIGroupDiscoveryList\"",
+     "ok": true
+    },
+    {
+     "check": "ETag header present",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "aggregated-apis-304",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/apis",
+    "Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+    "If-None-Match: <etag>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 304,
+    "headers": {
+     "cache-control": "public",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "body": null
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 304",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "aggregated-api",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api",
+    "Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "public",
+     "content-type": "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "body": {
+     "kind": "APIGroupDiscoveryList",
+     "apiVersion": "apidiscovery.k8s.io/v2",
+     "groups": [
+      {
+       "name": "",
+       "versions": [
+        "v1"
+       ]
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body.kind == \"APIGroupDiscoveryList\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "aggregated-api-304",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api",
+    "Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+    "If-None-Match: <etag>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 304,
+    "headers": {
+     "cache-control": "public",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "body": null
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 304",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "aggregated-api-stale-etag",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api",
+    "Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+    "If-None-Match: <etag>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "public",
+     "content-type": "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "body": {
+     "kind": "APIGroupDiscoveryList",
+     "apiVersion": "apidiscovery.k8s.io/v2",
+     "groups": [
+      {
+       "name": "",
+       "versions": [
+        "v1"
+       ]
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "disco-cache-cold",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "api-resources",
+    "--cache-dir=<work>/disco",
+    "--api-group=apps",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "disco-cache-warm",
+   "kind": "kubectl",
+   "compare": "stdout",
+   "cmd": [
+    "api-resources",
+    "--cached",
+    "--cache-dir=<work>/disco",
+    "--api-group=apps",
+    "-o",
+    "name",
+    "-v=6"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "controllerrevisions.apps\ndaemonsets.apps\ndeployments.apps\nreplicasets.apps\nstatefulsets.apps\n",
+   "stderr": null,
+   "checks": [
+    {
+     "check": "out contains 'deployments.apps\\n'",
+     "ok": true
+    },
+    {
+     "check": "err lacks '/apis?timeout'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v2-json",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/openapi/v2",
+    "Accept: application/json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "swagger": "2.0",
+    "title": "Kubernetes",
+    "has_configmap": true,
+    "configmap_get": true
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body.swagger == \"2.0\"",
+     "ok": true
+    },
+    {
+     "check": "body.info.title == \"Kubernetes\"",
+     "ok": true
+    },
+    {
+     "check": "ConfigMap definition present",
+     "ok": true
+    },
+    {
+     "check": "ETag header present",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v2-json-304",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/openapi/v2",
+    "Accept: application/json",
+    "If-None-Match: <etag>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 304,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "swagger": null,
+    "title": null,
+    "has_configmap": false,
+    "configmap_get": false
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 304",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v2-protobuf",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/openapi/v2",
+    "Accept: application/com.github.proto-openapi.spec.v2@v1.0+protobuf"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/com.github.proto-openapi.spec.v2.v1.0+protobuf",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "swagger": "2.0",
+    "title": "Kubernetes",
+    "has_configmap": true,
+    "decodeError": null
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "headers.content-type == \"application/com.github.proto-openapi.spec.v2.v1.0+protobuf\"",
+     "ok": true
+    },
+    {
+     "check": "body.openapi.swagger == \"2.0\"",
+     "ok": true
+    },
+    {
+     "check": "body.openapi.title == \"Kubernetes\"",
+     "ok": true
+    },
+    {
+     "check": "ConfigMap definition decoded from protobuf",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "openapi-v2-protobuf-304",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/openapi/v2",
+    "Accept: application/com.github.proto-openapi.spec.v2@v1.0+protobuf",
+    "If-None-Match: <etag>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 304,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "etag": "<etag>",
+     "vary": "Accept"
+    },
+    "swagger": null,
+    "title": null,
+    "has_configmap": false,
+    "configmap_get": false
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 304",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "disco-crd-miss-cached",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--cached",
+    "--cache-dir=<work>/disco",
+    "--api-group=<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out lacks 'skewwidgets'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "apiextensions.k8s.io/v1",
+    "kind": "CustomResourceDefinition",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "generation": 1,
+     "labels": {
+      "skew.rustkube.dev/run-id": "<run-id>"
+     },
+     "name": "skewwidgets.<crdgroup>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    },
+    "spec": {
+     "conversion": {
+      "strategy": "None"
+     },
+     "group": "<crdgroup>",
+     "names": {
+      "kind": "SkewWidget",
+      "listKind": "SkewWidgetList",
+      "plural": "skewwidgets",
+      "shortNames": [
+       "skw"
+      ],
+      "singular": "skewwidget"
+     },
+     "scope": "Namespaced",
+     "versions": [
+      {
+       "additionalPrinterColumns": [
+        {
+         "jsonPath": ".spec.color",
+         "name": "Color",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".spec.replicas",
+         "name": "Replicas",
+         "type": "integer"
+        },
+        {
+         "jsonPath": ".status.phase",
+         "name": "Phase",
+         "type": "string"
+        },
+        {
+         "jsonPath": ".metadata.creationTimestamp",
+         "name": "Age",
+         "type": "date"
+        }
+       ],
+       "name": "v1",
+       "schema": {
+        "openAPIV3Schema": {
+         "properties": {
+          "spec": {
+           "properties": {
+            "color": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          },
+          "status": {
+           "properties": {
+            "conditions": {
+             "items": {
+              "type": "object",
+              "x-kubernetes-preserve-unknown-fields": true
+             },
+             "type": "array"
+            },
+            "phase": {
+             "type": "string"
+            },
+            "replicas": {
+             "type": "integer"
+            }
+           },
+           "type": "object"
+          }
+         },
+         "type": "object"
+        }
+       },
+       "served": true,
+       "storage": true,
+       "subresources": {
+        "scale": {
+         "specReplicasPath": ".spec.replicas",
+         "statusReplicasPath": ".status.replicas"
+        },
+        "status": {}
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.name == \"skewwidgets.<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "spec.group == \"<crdgroup>\"",
+     "ok": true
+    },
+    {
+     "check": "metadata.labels.skew\\.rustkube\\.dev/run-id == \"<run-id>\"",
+     "ok": true
+    },
+    {
+     "check": "uid assigned",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-established",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "wait",
+    "--for=condition=Established",
+    "crd/skewwidgets.<crdgroup>",
+    "--timeout=60s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "customresourcedefinition.apiextensions.k8s.io/skewwidgets.<crdgroup> condition met\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'condition met'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "crd-served",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "disco-crd-get-refreshes",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "skewwidgets.<crdgroup>",
+    "--cache-dir=<work>/disco",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "disco-crd-cached-after-refresh",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "api-resources",
+    "--cached",
+    "--cache-dir=<work>/disco",
+    "--api-group=<crdgroup>",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "skewwidgets.<crdgroup>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['skewwidgets.<crdgroup>']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "disco-crd-shortname",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "skw",
+    "--cache-dir=<work>/disco",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

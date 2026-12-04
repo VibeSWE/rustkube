@@ -1,0 +1,719 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "apply-client",
+ "graph_node": "test-kubectl-apply-client",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.38",
+  "version": "v1.38.0-beta.0"
+ },
+ "kubectl_for_aux": "v1.38.0-beta.0",
+ "profile": "full-cluster",
+ "features": [
+  "api",
+  "controllers",
+  "nodes"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 28,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "files",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "apply-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/a1-v1.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/a1 created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/a1 created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "apply-annotation",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "a1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "annotations": {
+      "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"data\":{\"a\":\"1\",\"b\":\"2\"},\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{},\"name\":\"a1\",\"namespace\":\"<ns>\"}}"
+     },
+     "creationTimestamp": "<timestamp>",
+     "name": "a1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "last-applied-configuration recorded",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "apply-unchanged",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/a1-v1.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/a1 unchanged\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/a1 unchanged'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "out-of-band-change",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "a1",
+    "--type=merge",
+    "-p",
+    "{\"data\":{\"oob\":\"kept\"}}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/a1 patched\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "apply-3way",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/a1-v2.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/a1 configured\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/a1 configured'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "apply-3way-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "a1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1",
+     "c": "3",
+     "oob": "kept"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "annotations": {
+      "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"data\":{\"a\":\"1\",\"c\":\"3\"},\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{},\"name\":\"a1\",\"namespace\":\"<ns>\"}}"
+     },
+     "creationTimestamp": "<timestamp>",
+     "name": "a1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"1\", \"c\": \"3\", \"oob\": \"kept\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "view-last-applied",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "view-last-applied",
+    "configmap/a1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1",
+     "c": "3"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "annotations": {},
+     "name": "a1",
+     "namespace": "<ns>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"1\", \"c\": \"3\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "diff-changed",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "diff",
+    "-f",
+    "<work>/a1-v3.json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "diff -u -N <work><tmp>/LIVE/v1.ConfigMap.<ns>.a1 <work><tmp>/MERGED/v1.ConfigMap.<ns>.a1\n--- <work><tmp>/LIVE/v1.ConfigMap.<ns>.a1\t<timestamp>\n+++ <work><tmp>/MERGED/v1.ConfigMap.<ns>.a1\t<timestamp>\n@@ -1,6 +1,6 @@\n apiVersion: v1\n data:\n-  a: \"1\"\n+  a: changed\n   c: \"3\"\n   oob: kept\n kind: ConfigMap\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '-  a: \"1\"', '+  a: changed'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "diff-unchanged",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "diff",
+    "-f",
+    "<work>/a1-v2.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "diff-new-object",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "diff",
+    "-f",
+    "<work>/new.json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "diff -u -N <work><tmp>/LIVE/v1.ConfigMap.<ns>.brand-new <work><tmp>/MERGED/v1.ConfigMap.<ns>.brand-new\n--- <work><tmp>/LIVE/v1.ConfigMap.<ns>.brand-new\t<timestamp>\n+++ <work><tmp>/MERGED/v1.ConfigMap.<ns>.brand-new\t<timestamp>\n@@ -0,0 +1,9 @@\n+apiVersion: v1\n+data:\n+  \"n\": \"1\"\n+kind: ConfigMap\n+metadata:\n+  creationTimestamp: \"<timestamp>\"\n+  name: brand-new\n+  namespace: <ns>\n+  uid: <uid:2>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '+  name: brand-new'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "diff-error",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "diff",
+    "-f",
+    "<work>/unknown-kind.json"
+   ],
+   "status": "pass",
+   "rc": 2,
+   "stdout": "",
+   "stderr": "error: resource mapping not found for name: \"x\" namespace: \"\" from \"<work>/unknown-kind.json\": no matches for kind \"NoSuchKind\" in version \"v1\"\nensure CRDs are installed first\n",
+   "checks": [
+    {
+     "check": "diff exits >1 on error",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "apply-dry-run-server",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/a1-v3.json",
+    "--dry-run=server",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "changed",
+     "c": "3",
+     "oob": "kept"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "annotations": {
+      "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"data\":{\"a\":\"changed\",\"c\":\"3\"},\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{},\"name\":\"a1\",\"namespace\":\"<ns>\"}}"
+     },
+     "creationTimestamp": "<timestamp>",
+     "name": "a1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data.a == \"changed\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "apply-dry-run-not-persisted",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "a1",
+    "-o",
+    "jsonpath={.data.a}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "1",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "apply-strict-validation",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/bad.json"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (BadRequest): error when creating \"<work>/bad.json\": ConfigMap in version \"v1\" cannot be handled as a ConfigMap: strict decoding error: unknown field \"bogus\"\n",
+   "checks": [
+    {
+     "check": "err contains 'unknown field \"bogus\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "edit-last-applied",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "set-last-applied",
+    "-f",
+    "<work>/a1-v3.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/a1 configured\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/a1 configured'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "set-last-applied-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "view-last-applied",
+    "configmap/a1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "changed",
+     "c": "3"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "name": "a1",
+     "namespace": "<ns>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data.a == \"changed\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "kubectl-kustomize",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "kustomize",
+    "<work>/kust"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "apiVersion: v1\ndata:\n  from: kustomize\nkind: ConfigMap\nmetadata:\n  labels:\n    app: kust\n  name: k-base\n---\napiVersion: v1\ndata:\n  color: blue\n  size: large\nkind: ConfigMap\nmetadata:\n  labels:\n    app: kust\n  name: k-gen-<hash>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'name: k-base', 'name: k-gen-'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "apply-k",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-k",
+    "<work>/kust"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/k-base created\nconfigmap/k-gen-<hash> created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/k-base created'",
+     "ok": true
+    },
+    {
+     "check": "out contains 'configmap/k-gen-'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "apply-k-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "app=kust",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "items": [
+     {
+      "apiVersion": "v1",
+      "data": {
+       "from": "kustomize"
+      },
+      "kind": "ConfigMap",
+      "metadata": {
+       "annotations": {
+        "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"data\":{\"from\":\"kustomize\"},\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{},\"labels\":{\"app\":\"kust\"},\"name\":\"k-base\",\"namespace\":\"<ns>\"}}"
+       },
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "app": "kust"
+       },
+       "name": "k-base",
+       "namespace": "<ns>",
+       "resourceVersion": "<rv>",
+       "uid": "<uid:3>"
+      }
+     },
+     {
+      "apiVersion": "v1",
+      "data": {
+       "color": "blue",
+       "size": "large"
+      },
+      "kind": "ConfigMap",
+      "metadata": {
+       "annotations": {
+        "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"data\":{\"color\":\"blue\",\"size\":\"large\"},\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{},\"labels\":{\"app\":\"kust\"},\"name\":\"k-gen-mfhfgct6b9\",\"namespace\":\"<ns>\"}}"
+       },
+       "creationTimestamp": "<timestamp>",
+       "labels": {
+        "app": "kust"
+       },
+       "name": "k-gen-mfhfgct6b9",
+       "namespace": "<ns>",
+       "resourceVersion": "<rv>",
+       "uid": "<uid:4>"
+      }
+     }
+    ],
+    "kind": "List",
+    "metadata": {
+     "resourceVersion": ""
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "k-base and hashed k-gen-*",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "standalone-build",
+   "kind": "kustomize",
+   "compare": "full",
+   "cmd": [
+    "build",
+    "<work>/kust"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "apiVersion: v1\ndata:\n  from: kustomize\nkind: ConfigMap\nmetadata:\n  labels:\n    app: kust\n  name: k-base\n---\napiVersion: v1\ndata:\n  color: blue\n  size: large\nkind: ConfigMap\nmetadata:\n  labels:\n    app: kust\n  name: k-gen-<hash>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'kind: ConfigMap', 'name: k-base'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "standalone-apply",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/k-base unchanged\nconfigmap/k-gen-<hash> unchanged\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/k-base unchanged'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete-k",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "-k",
+    "<work>/kust"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"k-base\" deleted from <ns> namespace\nconfigmap \"k-gen-<hash>\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"k-base\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "prune-apply-both",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/prune",
+    "--prune",
+    "-l",
+    "prune=yes",
+    "--prune-allowlist=core/v1/ConfigMap"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/p1 created\nconfigmap/p2 created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/p1 created', 'configmap/p2 created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "prune-remove-p2",
+   "kind": "py",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "prune-apply-one",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "apply",
+    "-f",
+    "<work>/prune",
+    "--prune",
+    "-l",
+    "prune=yes",
+    "--prune-allowlist=core/v1/ConfigMap"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/p1 configured\nconfigmap/p2 pruned\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/p1 ', 'configmap/p2 pruned'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "prune-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "prune=yes",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/p1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/p1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete-f",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "-f",
+    "<work>/a1-v1.json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"a1\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"a1\" deleted'",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

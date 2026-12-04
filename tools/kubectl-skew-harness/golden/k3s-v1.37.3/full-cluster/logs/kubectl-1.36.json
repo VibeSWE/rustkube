@@ -1,0 +1,572 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "logs",
+ "graph_node": "test-kubectl-logs",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.36",
+  "version": "v1.36.7"
+ },
+ "kubectl_for_aux": "v1.36.7",
+ "profile": "full-cluster",
+ "features": [
+  "api",
+  "controllers",
+  "nodes"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 30,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "mk-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/lp-pending created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod/lp-pending created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-pending",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp-pending",
+    "--pod-running-timeout=2s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "logs-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "nope"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: error from server (NotFound): pods \"nope\" not found in namespace \"<ns>\"\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"nope\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-bad-container",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp-pending",
+    "-c",
+    "nope"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: container nope is not valid for pod lp-pending out of: c\n",
+   "checks": [
+    {
+     "check": "err contains 'nope'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-pod",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/lp1 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "lp1-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/lp1",
+    "--timeout=180s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "logs-container",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "line-1\nline-2\nline-3\nline-4\nline-5\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['line-1', 'line-2', 'line-3', 'line-4', 'line-5']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-default-container",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "line-1\nline-2\nline-3\nline-4\nline-5\n",
+   "stderr": "Defaulted container \"c1\" out of: c1, c2\n",
+   "checks": [
+    {
+     "check": "out contains 'line-1'",
+     "ok": true
+    },
+    {
+     "check": "err contains 'Defaulted container \"c1\" out of: c1, c2'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-tail",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--tail=2"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "line-4\nline-5\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['line-4', 'line-5']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-since",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--since=1h"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "line-1\nline-2\nline-3\nline-4\nline-5\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['line-1', 'line-2', 'line-3', 'line-4', 'line-5']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-since-time",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--since-time=<timestamp>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "line-1\nline-2\nline-3\nline-4\nline-5\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'line-1'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-limit-bytes",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--limit-bytes=7"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "line-1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['line-1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-timestamps",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--timestamps"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "<timestamp> line-1\n<timestamp> line-2\n<timestamp> line-3\n<timestamp> line-4\n<timestamp> line-5\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out =~ /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{9}Z line-1$/",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-all-containers-prefix",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "--all-containers",
+    "--prefix"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "[pod/lp1/c1] line-1\n[pod/lp1/c1] line-2\n[pod/lp1/c1] line-3\n[pod/lp1/c1] line-4\n[pod/lp1/c1] line-5\n[pod/lp1/c2] c2-only\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains '[pod/lp1/c1] line-1', '[pod/lp1/c2] c2-only'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-selector",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "-l",
+    "app=lp1",
+    "-c",
+    "c2"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "c2-only\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['c2-only']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-previous-none",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp1",
+    "-c",
+    "c1",
+    "--previous"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (BadRequest): previous terminated container \"c1\" in pod \"lp1\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'previous terminated container \"c1\" in pod \"lp1\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-restarter",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/lp2 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "lp2-restarted",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pod",
+    "lp2",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "container restarted",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "logs-previous",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "logs",
+    "lp2",
+    "--previous"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "run-ok\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['run-ok']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "lp2-last-state",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pod",
+    "lp2",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "lastState exit code 3",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-follow",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/lp3 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "lp3-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/lp3",
+    "--timeout=180s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "follow",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "logs",
+    "-f",
+    "lp3"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "follow-wait",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "follow-stop",
+   "kind": "bg_stop",
+   "compare": "stdout",
+   "status": "pass",
+   "rc": 1,
+   "stdout": "seq-0\nseq-1\nseq-2\nseq-3\nseq-4\nseq-5\nseq-6\nseq-7\nseq-8\nseq-9\nseq-10\nseq-11\nseq-12\nseq-13\nseq-14\nseq-15\nseq-16\nseq-17\nseq-18\nseq-19\nseq-20\nseq-21\nseq-22\nseq-23\nseq-24\nseq-25\nseq-26\nseq-27\nseq-28\nseq-29\n",
+   "stderr": null,
+   "checks": [
+    {
+     "check": "stdout lines == ['seq-0', 'seq-1', 'seq-2', 'seq-3', 'seq-4', 'seq-5', 'seq-6', 'seq-7', 'seq-8', 'seq-9', 'seq-10', 'seq-11', 'seq-12', 'seq-13', 'seq-14', 'seq-15', 'seq-16', 'seq-17', 'seq-18', 'seq-19', 'seq-20', 'seq-21', 'seq-22', 'seq-23', 'seq-24', 'seq-25', 'seq-26', 'seq-27', 'seq-28', 'seq-29']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "mk-rotate",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/lp4 created\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "lp4-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/lp4",
+    "--timeout=180s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "follow-rotate",
+   "kind": "bg_start",
+   "compare": "none",
+   "cmd": [
+    "logs",
+    "-f",
+    "lp4"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "follow-rotate-wait",
+   "kind": "bg_wait",
+   "compare": "none",
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "follow-rotate-stop",
+   "kind": "bg_stop",
+   "compare": "rc",
+   "status": "pass",
+   "rc": 1,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "follow received 1..1200000 in order across rotation",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}

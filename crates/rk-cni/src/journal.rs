@@ -584,7 +584,7 @@ fn collision_free_key(network: &str, container_id: &str, ifname: &str) -> String
 
     let hash = sha256::hex_lower(&sha256::digest(&preimage));
 
-    let mut prefix: String = network
+    let raw_prefix: String = network
         .chars()
         .take(48)
         .map(|c| {
@@ -596,12 +596,8 @@ fn collision_free_key(network: &str, container_id: &str, ifname: &str) -> String
         })
         .collect();
     // Never allow a leading dot so a network name starting with '.' never looks hidden.
-    while prefix.starts_with('.') {
-        prefix.remove(0);
-    }
-    if prefix.is_empty() {
-        prefix.push_str("net");
-    }
+    let trimmed = raw_prefix.trim_start_matches('.');
+    let prefix = if trimmed.is_empty() { "net" } else { trimmed };
 
     format!("{prefix}-{hash}")
 }

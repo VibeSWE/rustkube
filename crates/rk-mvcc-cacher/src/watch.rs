@@ -188,10 +188,10 @@ impl Registry {
         let key = delta.key.as_ref();
         let mut overflowed = 0;
         for &len in self.lens.keys() {
-            if len > key.len() {
+            let Some(prefix) = key.get(..len) else {
                 break;
-            }
-            let Some(bucket) = self.buckets.get(&key[..len]) else {
+            };
+            let Some(bucket) = self.buckets.get(prefix) else {
                 continue;
             };
             for (id, slot) in bucket {
@@ -205,13 +205,84 @@ impl Registry {
                     st.queue = VecDeque::new();
                     slot.overflowed.store(true, Ordering::Release);
                     overflowed += 1;
-                    self.evict.push((Bytes::copy_from_slice(&key[..len]), *id));
+                    self.evict.push((Bytes::copy_from_slice(prefix), *id));
                 } else {
                     st.queue.push_back(Item::Delta(delta.clone()));
                 }
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
                 }
+            }
+        }
+        let evict = std::mem::take(&mut self.evict);
+        for (prefix, id) in &evict {
+            self.deregister(prefix, *id);
+        }
+        self.evict = evict;
+        self.evict.clear();
+        overflowed
+    }
+
+    /// Push all deltas of one atomic single-revision batch to matching watchers,
+    /// enqueuing all matching deltas of a watcher under a single `slot.state` lock
+    /// so live consumers never observe a half-enqueued revision.
+    pub(crate) fn fanout_batch(&mut self, deltas: &[Arc<Delta>], wakers: &mut Vec<Waker>) -> u64 {
+        let Some(first_delta) = deltas.first() else {
+            return 0;
+        };
+        if let [single] = deltas {
+            return self.fanout(single, wakers);
+        }
+        let rev = first_delta.rev;
+        let mut matches: Vec<(u64, usize)> = Vec::with_capacity(deltas.len());
+        let mut slots: BTreeMap<u64, (Bytes, Arc<Slot>)> = BTreeMap::new();
+        for (delta_idx, delta) in deltas.iter().enumerate() {
+            let key = delta.key.as_ref();
+            for &len in self.lens.keys() {
+                let Some(prefix) = key.get(..len) else {
+                    break;
+                };
+                let Some(bucket) = self.buckets.get(prefix) else {
+                    continue;
+                };
+                for (id, slot) in bucket {
+                    matches.push((*id, delta_idx));
+                    slots
+                        .entry(*id)
+                        .or_insert_with(|| (Bytes::copy_from_slice(prefix), slot.clone()));
+                }
+            }
+        }
+        // Stable sort groups by watcher id while preserving original delta order.
+        matches.sort_by_key(|&(id, _)| id);
+
+        let mut overflowed = 0;
+        for group in matches.chunk_by(|a, b| a.0 == b.0) {
+            let Some(&(id, _)) = group.first() else {
+                continue;
+            };
+            let Some((prefix, slot)) = slots.remove(&id) else {
+                continue;
+            };
+            let mut st = lock(&slot.state);
+            if st.overflow.is_some() || rev <= st.skip_through {
+                continue;
+            }
+            if st.queue.len().saturating_add(group.len()) > st.cap {
+                st.overflow = Some(rev);
+                st.queue = VecDeque::new();
+                slot.overflowed.store(true, Ordering::Release);
+                overflowed += 1;
+                self.evict.push((prefix, id));
+            } else {
+                for &(_, delta_idx) in group {
+                    if let Some(delta) = deltas.get(delta_idx) {
+                        st.queue.push_back(Item::Delta(delta.clone()));
+                    }
+                }
+            }
+            if let Some(w) = st.waker.take() {
+                wakers.push(w);
             }
         }
         let evict = std::mem::take(&mut self.evict);
@@ -453,13 +524,19 @@ impl MvccWatch {
             return;
         }
         let mut pos = scanned;
-        for d in ring.range(scanned, until).take(SCAN_BUDGET) {
-            pos = d.rev;
-            if d.key.starts_with(&self.prefix) {
-                self.buf.push_back(Item::Delta(d.clone()));
-                if self.buf.len() >= BATCH {
-                    break;
+        let mut scanned_deltas = 0usize;
+        for (rev, deltas) in ring.range_revs(scanned, until) {
+            // Consume an entire atomic revision before checking batch/scan budgets so
+            // multi-key single-revision commits are never split across catch-up steps.
+            for d in deltas {
+                scanned_deltas += 1;
+                if d.key.starts_with(&self.prefix) {
+                    self.buf.push_back(Item::Delta(d.clone()));
                 }
+            }
+            pos = rev;
+            if self.buf.len() >= BATCH || scanned_deltas >= SCAN_BUDGET {
+                break;
             }
         }
         drop(ring);
@@ -474,9 +551,11 @@ impl MvccWatch {
     }
 
     /// Pop exactly one live item (no prefetch: undelivered live events stay in the
-    /// bounded shared queue where the writer accounts for them). `None` = pending
-    /// (or overflowed: the caller's [`Self::check_overflow`] then fails the cursor).
-    pub(crate) fn poll_live(&mut self, cx: &mut Context<'_>) -> Option<Item> {
+    /// bounded shared queue where the writer accounts for them). Returns
+    /// `Some((item, advance_pos))` where `advance_pos` is `false` while additional
+    /// events of the same revision remain queued. `None` = pending (or overflowed:
+    /// the caller's [`Self::check_overflow`] then fails the cursor).
+    pub(crate) fn poll_live(&mut self, cx: &mut Context<'_>) -> Option<(Item, bool)> {
         // Load the fanned-out head *before* inspecting the queue: if the queue is
         // empty afterwards, every event `<= head` for this prefix was delivered.
         let head = self.core.rev.load(Ordering::Acquire);
@@ -488,7 +567,11 @@ impl MvccWatch {
             return None;
         }
         if let Some(item) = st.queue.pop_front() {
-            return Some(item);
+            let more_same_rev = matches!(
+                (&item, st.queue.front()),
+                (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
+            );
+            return Some((item, !more_same_rev));
         }
         match &st.waker {
             Some(w) if w.will_wake(cx.waker()) => {}
@@ -499,10 +582,12 @@ impl MvccWatch {
         None
     }
 
-    fn deliver(&mut self, item: Item) -> Poll<Result<WatchEvent, StoreError>> {
+    fn deliver(&mut self, item: Item, advance_pos: bool) -> Poll<Result<WatchEvent, StoreError>> {
         let (ev, rev) = item.into_event();
-        if let Some(rev) = rev {
-            self.pos = self.pos.max(rev);
+        if advance_pos {
+            if let Some(rev) = rev {
+                self.pos = self.pos.max(rev);
+            }
         }
         Poll::Ready(Ok(ev))
     }
@@ -515,7 +600,11 @@ impl WatchCursor for MvccWatch {
             // catch-up deltas and WatchList initial events included).
             self.check_overflow();
             if let Some(item) = self.buf.pop_front() {
-                return self.deliver(item);
+                let more_same_rev = matches!(
+                    (&item, self.buf.front()),
+                    (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
+                );
+                return self.deliver(item, !more_same_rev);
             }
             match &self.phase {
                 Phase::Failed(e) => return Poll::Ready(Err(e.clone())),
@@ -523,7 +612,7 @@ impl WatchCursor for MvccWatch {
                 &Phase::CatchUp { scanned, until } => self.fill_catch_up(scanned, until),
                 Phase::Live => {
                     return match self.poll_live(cx) {
-                        Some(item) => self.deliver(item),
+                        Some((item, advance_pos)) => self.deliver(item, advance_pos),
                         None => {
                             // An overflow racing the empty-queue check must not be
                             // missed: re-check after registering the waker.

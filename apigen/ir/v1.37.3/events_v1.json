@@ -1,0 +1,41 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "events/v1",
+ "group": "events.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/events/v1",
+ "proto_package": "k8s.io.api.events.v1",
+ "messages": [
+  {"name":"Event","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","optional":true},
+   {"go":"EventTime","json":"eventTime","tag":2,"proto_name":"eventTime","type":{"shape":"value","kind":"micro_time"},"go_type":"v1.MicroTime"},
+   {"go":"Series","json":"series","tag":3,"proto_name":"series","type":{"shape":"ptr","kind":"msg","msg":"events/v1.EventSeries"},"go_type":"*v1.EventSeries","omit_empty":true,"optional":true},
+   {"go":"ReportingController","json":"reportingController","tag":4,"proto_name":"reportingController","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"ReportingInstance","json":"reportingInstance","tag":5,"proto_name":"reportingInstance","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Action","json":"action","tag":6,"proto_name":"action","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Reason","json":"reason","tag":7,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Regarding","json":"regarding","tag":8,"proto_name":"regarding","type":{"shape":"value","kind":"msg","msg":"core/v1.ObjectReference"},"go_type":"v1.ObjectReference","omit_empty":true,"optional":true},
+   {"go":"Related","json":"related","tag":9,"proto_name":"related","type":{"shape":"ptr","kind":"msg","msg":"core/v1.ObjectReference"},"go_type":"*v1.ObjectReference","omit_empty":true,"optional":true},
+   {"go":"Note","json":"note","tag":10,"proto_name":"note","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Type","json":"type","tag":11,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"DeprecatedSource","json":"deprecatedSource","tag":12,"proto_name":"deprecatedSource","type":{"shape":"value","kind":"msg","msg":"core/v1.EventSource"},"go_type":"v1.EventSource","omit_empty":true,"optional":true},
+   {"go":"DeprecatedFirstTimestamp","json":"deprecatedFirstTimestamp","tag":13,"proto_name":"deprecatedFirstTimestamp","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"DeprecatedLastTimestamp","json":"deprecatedLastTimestamp","tag":14,"proto_name":"deprecatedLastTimestamp","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"DeprecatedCount","json":"deprecatedCount","tag":15,"proto_name":"deprecatedCount","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"EventList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"events/v1.Event"},"go_type":"[]v1.Event","nullable":true}
+  ]},
+  {"name":"EventSeries","fields": [
+   {"go":"Count","json":"count","tag":1,"proto_name":"count","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"LastObservedTime","json":"lastObservedTime","tag":2,"proto_name":"lastObservedTime","type":{"shape":"value","kind":"micro_time"},"go_type":"v1.MicroTime"}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"Event","msg":"events/v1.Event","list_kind":"EventList","list_msg":"events/v1.EventList","plural":"events","singular":"event","namespaced":true,"short_names":["ev"],"categories":[],"subresources":[]}
+ ],
+ "defaults": []
+}

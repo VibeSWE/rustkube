@@ -15,6 +15,12 @@
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #   Test tooling (dev-only, never linked into shipped binaries):
 #     crates/rk-dst         deterministic simulation + Kubernetes compatibility property harness
+#   Phase-0 spikes (throwaway evidence crates, never linked into shipped binaries):
+#     crates/rk-apigen-spike  generated Pod/ObjectMeta + FieldDesc JSON/k8s\0 protobuf codec
+#     crates/rk-proxy-spike   ADR-008/023 nftables concatenated DNAT, fwmark, 1280-MTU & BPF probe
+#     crates/rk-raft-spike    Phase-0 consensus spike (openraft vs raft-rs) for ADR-001
+#     crates/rk-runtime-spike ADR-007 anchor + rt + launch 3-process zero-shim crash-survival spike
+#     crates/rk-wal-spike     NOCOW recycled-segment WAL, epoch frames, group commit, sync-mode probe
 [workspace]
 resolver = "3"
 members = [
@@ -28,6 +34,31 @@ members = [
     "crates/rk-stream",
     "crates/xtask",
     "crates/rk-cni",
+    "crates/rk-apigen-spike",
+    "crates/rk-proxy-spike",
+    "crates/rk-runtime-spike",
+    "crates/rk-etcd-shim",
+    "crates/rk-raft-spike",
+    "crates/rk-wal-spike",
+]
+# Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim) and `rk-raft-spike`
+# (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`) out of
+# default workspace builds while keeping `cargo test -p <crate>` working.
+default-members = [
+    "crates/rk-metrics",
+    "crates/rk-store-api",
+    "crates/rk-meta-soa",
+    "crates/rk-mvcc-cacher",
+    "crates/rk-mount",
+    "crates/rk-projected",
+    "crates/rk-dst",
+    "crates/rk-stream",
+    "crates/xtask",
+    "crates/rk-cni",
+    "crates/rk-apigen-spike",
+    "crates/rk-proxy-spike",
+    "crates/rk-runtime-spike",
+    "crates/rk-wal-spike",
 ]
 
 [workspace.package]
@@ -91,8 +122,15 @@ redundant_allocation = "deny"
 zero_sized_map_values = "deny"
 format_push_string = "deny"
 format_collect = "deny"
+needless_range_loop = "deny"
+manual_memcpy = "deny"
+manual_slice_fill = "deny"
+implicit_clone = "deny"
+string_add = "deny"
+vec_init_then_push = "deny"
 
 # Correctness, concurrency & panic-safety (`panic = "abort"`).
+disallowed_methods = "deny"
 unwrap_used = "deny"
 panic = "deny"
 unimplemented = "deny"

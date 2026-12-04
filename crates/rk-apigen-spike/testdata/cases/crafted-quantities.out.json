@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","metadata":{"name":"quantities"},"spec":{"volumes":[{"name":"v","emptyDir":{"sizeLimit":"0"}}],"containers":[{"name":"c","image":"img","resources":{}}],"overhead":{"big":"10e399","bin":"1536Mi","empty":"0","half":"500m","lead":"010","milli":"1","plus":"+1","tiny":"1n","twice":"2Ki","unknown":"3k"}},"status":{}}

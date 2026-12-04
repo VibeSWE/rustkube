@@ -398,7 +398,7 @@ pub fn discover_network_configs(conf_dir: &Path) -> Result<Vec<NetworkConfigList
 /// valid `.conflist`, `.conf`, or `.json` file in lexicographical filename order.
 pub fn discover_default_network(conf_dir: &Path) -> Result<NetworkConfigList, CniError> {
     let mut all = discover_network_configs(conf_dir)?;
-    Ok(all.remove(0))
+    Ok(all.swap_remove(0))
 }
 
 pub(crate) fn validate_plugin_type(plugin_type: &str) -> Result<(), CniError> {

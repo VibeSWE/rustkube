@@ -1,0 +1,69 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "authentication/v1",
+ "group": "authentication.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/authentication/v1",
+ "proto_package": "k8s.io.api.authentication.v1",
+ "messages": [
+  {"name":"BoundObjectReference","fields": [
+   {"go":"Kind","json":"kind","tag":1,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"APIVersion","json":"apiVersion","tag":2,"proto_name":"apiVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Name","json":"name","tag":3,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"UID","json":"uid","tag":4,"proto_name":"uID","type":{"shape":"value","kind":"str"},"go_type":"types.UID","omit_empty":true,"optional":true}
+  ]},
+  {"name":"SelfSubjectReview","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"authentication/v1.SelfSubjectReviewStatus"},"go_type":"v1.SelfSubjectReviewStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"SelfSubjectReviewStatus","fields": [
+   {"go":"UserInfo","json":"userInfo","tag":1,"proto_name":"userInfo","type":{"shape":"value","kind":"msg","msg":"authentication/v1.UserInfo"},"go_type":"v1.UserInfo","omit_empty":true,"optional":true}
+  ]},
+  {"name":"TokenRequest","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"authentication/v1.TokenRequestSpec"},"go_type":"v1.TokenRequestSpec","optional":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"authentication/v1.TokenRequestStatus"},"go_type":"v1.TokenRequestStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"TokenRequestSpec","fields": [
+   {"go":"Audiences","json":"audiences","tag":1,"proto_name":"audiences","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"optional":true,"list_type":"atomic"},
+   {"go":"ExpirationSeconds","json":"expirationSeconds","tag":4,"proto_name":"expirationSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","optional":true},
+   {"go":"BoundObjectRef","json":"boundObjectRef","tag":3,"proto_name":"boundObjectRef","type":{"shape":"ptr","kind":"msg","msg":"authentication/v1.BoundObjectReference"},"go_type":"*v1.BoundObjectReference","optional":true},
+   {"go":"Attestations","json":"attestations","tag":5,"proto_name":"attestations","type":{"shape":"map_list","kind":"str"},"go_type":"map[string]v1.AttestationValue","omit_empty":true,"nullable":true,"nullable_value":true,"proto_wrapped":true,"optional":true}
+  ]},
+  {"name":"TokenRequestStatus","fields": [
+   {"go":"Token","json":"token","tag":1,"proto_name":"token","type":{"shape":"value","kind":"str"},"go_type":"string","optional":true},
+   {"go":"ExpirationTimestamp","json":"expirationTimestamp","tag":2,"proto_name":"expirationTimestamp","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","optional":true}
+  ]},
+  {"name":"TokenReview","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"authentication/v1.TokenReviewSpec"},"go_type":"v1.TokenReviewSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"authentication/v1.TokenReviewStatus"},"go_type":"v1.TokenReviewStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"TokenReviewSpec","fields": [
+   {"go":"Token","json":"token","tag":1,"proto_name":"token","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Audiences","json":"audiences","tag":2,"proto_name":"audiences","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"TokenReviewStatus","fields": [
+   {"go":"Authenticated","json":"authenticated","tag":1,"proto_name":"authenticated","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"User","json":"user","tag":2,"proto_name":"user","type":{"shape":"value","kind":"msg","msg":"authentication/v1.UserInfo"},"go_type":"v1.UserInfo","omit_empty":true,"optional":true},
+   {"go":"Audiences","json":"audiences","tag":4,"proto_name":"audiences","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Error","json":"error","tag":3,"proto_name":"error","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"UserInfo","fields": [
+   {"go":"Username","json":"username","tag":1,"proto_name":"username","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"UID","json":"uid","tag":2,"proto_name":"uid","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Groups","json":"groups","tag":3,"proto_name":"groups","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Extra","json":"extra","tag":4,"proto_name":"extra","type":{"shape":"map_list","kind":"str"},"go_type":"map[string]v1.ExtraValue","omit_empty":true,"nullable":true,"nullable_value":true,"proto_wrapped":true,"optional":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"SelfSubjectReview","msg":"authentication/v1.SelfSubjectReview","plural":"selfsubjectreviews","singular":"selfsubjectreview","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"TokenReview","msg":"authentication/v1.TokenReview","plural":"tokenreviews","singular":"tokenreview","namespaced":false,"short_names":[],"categories":[],"subresources":[]}
+ ],
+ "defaults": [
+  {"msg":"authentication/v1.TokenRequestSpec","field":"expirationSeconds","op":"set_if_nil","value":"3600","source":"set_defaults","func":"SetDefaults_TokenRequestSpec"}
+ ]
+}

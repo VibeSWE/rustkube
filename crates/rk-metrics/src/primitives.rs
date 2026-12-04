@@ -138,26 +138,26 @@ impl<const SHARDS: usize> ShardedCounter<SHARDS> {
     /// Increments `worker_id % SHARDS` by 1 using a single relaxed atomic op.
     #[inline]
     pub fn inc(&self, worker_id: usize) {
-        self.shards[worker_id % SHARDS].inc();
+        if let Some(shard) = self.shards.get(worker_id % SHARDS) {
+            shard.inc();
+        }
     }
 
     /// Increments `worker_id % SHARDS` by `delta` using a single relaxed atomic op.
     #[inline]
     pub fn inc_by(&self, worker_id: usize, delta: u64) {
-        self.shards[worker_id % SHARDS].inc_by(delta);
+        if let Some(shard) = self.shards.get(worker_id % SHARDS) {
+            shard.inc_by(delta);
+        }
     }
 
     /// Sums all shards to produce the aggregate counter value.
     #[inline]
     #[must_use]
     pub fn get(&self) -> u64 {
-        let mut total = 0u64;
-        let mut i = 0usize;
-        while i < SHARDS {
-            total = total.wrapping_add(self.shards[i].get());
-            i += 1;
-        }
-        total
+        self.shards
+            .iter()
+            .fold(0u64, |total, shard| total.wrapping_add(shard.get()))
     }
 }
 
@@ -329,6 +329,8 @@ impl<const N: usize> BucketSpec<N> {
         }
     }
 
+    // BCE: `const fn` compile-time validation loop with `1 <= i < N`.
+    #[allow(clippy::indexing_slicing)]
     const fn assert_strictly_ascending(bounds: &[u64; N]) {
         let mut i = 1usize;
         while i < N {
@@ -340,6 +342,8 @@ impl<const N: usize> BucketSpec<N> {
         }
     }
 
+    // BCE: `const fn` compile-time validation loop with `0 <= i < N` matching both `[_; N]` arrays.
+    #[allow(clippy::indexing_slicing)]
     const fn assert_labels_match_bounds(
         bounds: &[u64; N],
         le_labels: &[&'static str; N],
@@ -361,16 +365,14 @@ impl<const N: usize> BucketSpec<N> {
     #[inline]
     #[must_use]
     pub fn bucket_index(&self, value: u64) -> usize {
-        let mut idx = 0usize;
-        let mut i = 0usize;
-        while i < N {
-            idx += usize::from(value > self.bounds[i]);
-            i += 1;
-        }
-        idx
+        self.bounds
+            .iter()
+            .fold(0usize, |idx, &bound| idx + usize::from(value > bound))
     }
 }
 
+// BCE: `const fn` byte loop with `i < bytes.len()` (iterators are not `const` on MSRV 1.85).
+#[allow(clippy::indexing_slicing)]
 const fn parse_le_label_fixed(label: &str, scale: FixedScale) -> u64 {
     let bytes = label.as_bytes();
     assert!(!bytes.is_empty(), "histogram le label must not be empty");
@@ -529,8 +531,8 @@ impl<const N: usize> Histogram<N> {
     #[inline]
     pub fn observe_raw(&self, spec: &BucketSpec<N>, value: u64) {
         let idx = spec.bucket_index(value);
-        if idx < N {
-            saturating_inc_u32(&self.finite[idx]);
+        if let Some(bucket) = self.finite.get(idx) {
+            saturating_inc_u32(bucket);
         } else {
             self.inc_inf();
         }
@@ -596,14 +598,8 @@ impl<const N: usize> Histogram<N> {
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        let mut i = 0usize;
-        while i < N {
-            if self.finite[i].load(Ordering::Relaxed) != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        self.inf.load(Ordering::Relaxed) == 0
+        self.finite.iter().all(|b| b.load(Ordering::Relaxed) == 0)
+            && self.inf.load(Ordering::Relaxed) == 0
     }
 
     /// Takes a prefix-summed scrape snapshot.
@@ -611,11 +607,9 @@ impl<const N: usize> Histogram<N> {
     pub fn snapshot(&self) -> HistogramSnapshot<N> {
         let mut cumulative_buckets = [0u64; N];
         let mut acc = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            acc = acc.saturating_add(u64::from(self.finite[i].load(Ordering::Relaxed)));
-            cumulative_buckets[i] = acc;
-            i += 1;
+        for (src, dst) in self.finite.iter().zip(&mut cumulative_buckets) {
+            acc = acc.saturating_add(u64::from(src.load(Ordering::Relaxed)));
+            *dst = acc;
         }
         let count = acc.saturating_add(u64::from(self.inf.load(Ordering::Relaxed)));
         let sum_fixed = if count == 0 {
@@ -708,8 +702,8 @@ impl<const N: usize> Histogram64<N> {
     #[inline]
     pub fn observe_raw(&self, spec: &BucketSpec<N>, value: u64) {
         let idx = spec.bucket_index(value);
-        if idx < N {
-            self.finite[idx].fetch_add(1, Ordering::Relaxed);
+        if let Some(bucket) = self.finite.get(idx) {
+            bucket.fetch_add(1, Ordering::Relaxed);
         } else {
             self.inc_inf();
         }
@@ -774,14 +768,8 @@ impl<const N: usize> Histogram64<N> {
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        let mut i = 0usize;
-        while i < N {
-            if self.finite[i].load(Ordering::Relaxed) != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        self.inf.load(Ordering::Relaxed) == 0
+        self.finite.iter().all(|b| b.load(Ordering::Relaxed) == 0)
+            && self.inf.load(Ordering::Relaxed) == 0
     }
 
     /// Takes a prefix-summed scrape snapshot.
@@ -789,11 +777,9 @@ impl<const N: usize> Histogram64<N> {
     pub fn snapshot(&self) -> HistogramSnapshot<N> {
         let mut cumulative_buckets = [0u64; N];
         let mut acc = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            acc = acc.saturating_add(self.finite[i].load(Ordering::Relaxed));
-            cumulative_buckets[i] = acc;
-            i += 1;
+        for (src, dst) in self.finite.iter().zip(&mut cumulative_buckets) {
+            acc = acc.saturating_add(src.load(Ordering::Relaxed));
+            *dst = acc;
         }
         let count = acc.saturating_add(self.inf.load(Ordering::Relaxed));
         let sum_fixed = if count == 0 {
@@ -879,8 +865,8 @@ impl<const N: usize> FastHistogram<N> {
     #[inline]
     pub fn observe_raw(&self, spec: &BucketSpec<N>, value: u64) {
         let idx = spec.bucket_index(value);
-        if idx < N {
-            self.finite[idx].fetch_add(1, Ordering::Relaxed);
+        if let Some(bucket) = self.finite.get(idx) {
+            bucket.fetch_add(1, Ordering::Relaxed);
         } else {
             self.inf.fetch_add(1, Ordering::Relaxed);
         }
@@ -923,14 +909,8 @@ impl<const N: usize> FastHistogram<N> {
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        let mut i = 0usize;
-        while i < N {
-            if self.finite[i].load(Ordering::Relaxed) != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        self.inf.load(Ordering::Relaxed) == 0
+        self.finite.iter().all(|b| b.load(Ordering::Relaxed) == 0)
+            && self.inf.load(Ordering::Relaxed) == 0
     }
 
     /// Takes an exact bucket-only prefix-summed snapshot (`sum_fixed == 0`).
@@ -938,11 +918,9 @@ impl<const N: usize> FastHistogram<N> {
     pub fn snapshot_buckets(&self) -> HistogramSnapshot<N> {
         let mut cumulative_buckets = [0u64; N];
         let mut acc = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            acc = acc.saturating_add(self.finite[i].load(Ordering::Relaxed));
-            cumulative_buckets[i] = acc;
-            i += 1;
+        for (src, dst) in self.finite.iter().zip(&mut cumulative_buckets) {
+            acc = acc.saturating_add(src.load(Ordering::Relaxed));
+            *dst = acc;
         }
         let count = acc.saturating_add(self.inf.load(Ordering::Relaxed));
         HistogramSnapshot {
@@ -960,21 +938,23 @@ impl<const N: usize> FastHistogram<N> {
         let mut acc = 0u64;
         let mut est_sum = 0u64;
         let mut prev_bound = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            let bucket_count = self.finite[i].load(Ordering::Relaxed);
+        for ((src, dst), &bound) in self
+            .finite
+            .iter()
+            .zip(&mut cumulative_buckets)
+            .zip(&spec.bounds)
+        {
+            let bucket_count = src.load(Ordering::Relaxed);
             acc = acc.saturating_add(bucket_count);
-            cumulative_buckets[i] = acc;
-            let bound = spec.bounds[i];
+            *dst = acc;
             let midpoint = prev_bound.saturating_add(bound.saturating_sub(prev_bound) / 2);
             est_sum = est_sum.saturating_add(bucket_count.saturating_mul(midpoint));
             prev_bound = bound;
-            i += 1;
         }
         let inf_count = self.inf.load(Ordering::Relaxed);
         let count = acc.saturating_add(inf_count);
-        if N > 0 {
-            est_sum = est_sum.saturating_add(inf_count.saturating_mul(spec.bounds[N - 1]));
+        if let Some(&last_bound) = spec.bounds.last() {
+            est_sum = est_sum.saturating_add(inf_count.saturating_mul(last_bound));
         }
         HistogramSnapshot {
             cumulative_buckets,

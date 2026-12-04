@@ -22,6 +22,7 @@
 //! [`core::task::Waker`] only for events on its own prefix.
 
 #![warn(missing_docs)]
+#![deny(clippy::indexing_slicing)]
 
 mod btree;
 mod index;
@@ -38,8 +39,9 @@ use std::time::Instant;
 use bytes::Bytes;
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{
-    Clock, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, MAX_REVISION, REVISION_DIGITS,
-    Revision, RevisionError, StoreError, TxnOutcome, TxnRequest, WriteOp,
+    BatchOpResult, BatchTxnRequest, BatchTxnResponse, Clock, ExpectRev, INITIAL_REVISION, KvEntry,
+    KvStore, ListPage, MAX_REVISION, REVISION_DIGITS, Revision, RevisionError, StoreError,
+    TxnOutcome, TxnRequest, WriteOp,
 };
 
 use crate::btree::{Tree, prefix_end};
@@ -518,15 +520,7 @@ impl MvccCacher {
             WriteOp::Put {
                 value, rv_offset, ..
             } => {
-                let value = match rv_offset {
-                    Some(off) => {
-                        let mut buf = value.to_vec();
-                        rev.patch_fixed_ascii(&mut buf, off as usize)
-                            .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
-                        Bytes::from(buf)
-                    }
-                    None => value,
-                };
+                let value = patch_rv(value, rev, rv_offset)?;
                 Some(Arc::new(KvEntry {
                     key: req.key.clone(),
                     value,
@@ -601,6 +595,108 @@ impl MvccCacher {
             } else {
                 None
             },
+        })
+    }
+
+    /// Synchronous atomic multi-key batch transaction committing all mutations at
+    /// ONE single revision (`head + 1`).
+    pub fn batch_txn_sync(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        let core = &*self.core;
+        let mut w = lock(&core.writer);
+        let snap = read(&core.current).clone();
+
+        if req.ops.is_empty() {
+            return Ok(BatchTxnResponse {
+                rev: Revision(snap.rev),
+                mutated: false,
+                results: Vec::new(),
+            });
+        }
+
+        // Fast check: if every operation is a delete of an absent key, nothing mutates
+        // and the revision does not advance.
+        let any_mutates = req.ops.iter().any(|op| match op.op {
+            WriteOp::Put { .. } => true,
+            WriteOp::Delete => snap.tree.get(&op.key).is_some(),
+        });
+        if !any_mutates {
+            let results = req
+                .ops
+                .iter()
+                .map(|_| BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                })
+                .collect();
+            return Ok(BatchTxnResponse {
+                rev: Revision(snap.rev),
+                mutated: false,
+                results,
+            });
+        }
+
+        if snap.rev >= MAX_REVISION {
+            return Err(StoreError::Transient("revision space exhausted"));
+        }
+        let rev = Revision(snap.rev + 1);
+        let StagedBatch {
+            tree,
+            deltas,
+            results,
+        } = stage_batch_ops(&snap.tree, req, rev)?;
+
+        // Run label extractors *before* mutating shared state for panic safety.
+        let prepared: Vec<_> = match &core.index {
+            Some(ix) => {
+                let ix = read(ix);
+                deltas
+                    .iter()
+                    .map(|d| ix.prepare(&d.key, d.cur.as_deref()))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+
+        drop(snap);
+
+        // 1. History first: single revision entry in DeltaRing.
+        let floor = write(&core.ring).push_batch(deltas.clone());
+        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
+        if floor > prev_floor {
+            lock(&core.pins).prune_below(floor);
+        }
+
+        // 2. Publish snapshot atomically with secondary index.
+        let next = Arc::new(Snapshot {
+            rev: rev.get(),
+            tree,
+        });
+        match &core.index {
+            Some(ix) => {
+                let mut ix = write(ix);
+                for (delta, prep) in deltas.iter().zip(prepared) {
+                    ix.apply(&delta.key, delta.cur.as_deref(), prep);
+                }
+                *write(&core.current) = next;
+            }
+            None => *write(&core.current) = next,
+        }
+
+        // 3. Fan out all deltas of this atomic revision to scoped watchers.
+        let mut wakers = std::mem::take(&mut w.wakers);
+        let overflowed = lock(&core.hub).fanout_batch(&deltas, &mut wakers);
+        if overflowed > 0 {
+            core.overflows.fetch_add(overflowed, Ordering::Relaxed);
+        }
+        core.rev.store(rev.get(), Ordering::Release);
+        drop(w);
+        self.wake(wakers);
+
+        Ok(BatchTxnResponse {
+            rev,
+            mutated: true,
+            results,
         })
     }
 
@@ -924,6 +1020,106 @@ impl MvccCacher {
     }
 }
 
+/// Patch a fixed-width ASCII resourceVersion into `value` at `rv_offset`,
+/// reusing the buffer in place when uniquely owned.
+fn patch_rv(value: Bytes, rev: Revision, rv_offset: Option<u32>) -> Result<Bytes, StoreError> {
+    let Some(off) = rv_offset else {
+        return Ok(value);
+    };
+    let mut buf = match value.try_into_mut() {
+        Ok(m) => m,
+        Err(shared) => bytes::BytesMut::from(shared.as_ref()),
+    };
+    rev.patch_fixed_ascii(&mut buf, off as usize)
+        .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+    Ok(buf.freeze())
+}
+
+struct StagedBatch {
+    tree: Tree,
+    deltas: Vec<Arc<Delta>>,
+    results: Vec<BatchOpResult>,
+}
+
+/// Stage all operations of a [`BatchTxnRequest`] onto a CoW copy of `base`,
+/// returning the mutated tree, revision deltas, and per-op results.
+fn stage_batch_ops(
+    base: &Tree,
+    req: BatchTxnRequest,
+    rev: Revision,
+) -> Result<StagedBatch, StoreError> {
+    let flags = req.return_flags;
+    let mut tree = base.clone();
+    let mut deltas = Vec::with_capacity(req.ops.len());
+    let mut results = Vec::with_capacity(req.ops.len());
+
+    for op in req.ops {
+        let prev = tree.get(&op.key).cloned();
+        match op.op {
+            WriteOp::Put {
+                value, rv_offset, ..
+            } => {
+                let value = patch_rv(value, rev, rv_offset)?;
+                let cur = Arc::new(KvEntry {
+                    key: op.key.clone(),
+                    value,
+                    create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
+                    mod_rev: rev,
+                    version: prev.as_ref().map_or(1, |p| p.version + 1),
+                });
+                tree.upsert(cur.clone());
+                let prev_ret = flags
+                    .return_prev
+                    .then(|| prev.as_deref().cloned())
+                    .flatten();
+                let cur_ret = flags.return_current.then(|| KvEntry::clone(&cur));
+                deltas.push(Arc::new(Delta {
+                    rev: rev.get(),
+                    key: op.key,
+                    prev,
+                    cur: Some(cur),
+                }));
+                results.push(BatchOpResult {
+                    mutated: true,
+                    prev: prev_ret,
+                    current: cur_ret,
+                });
+            }
+            WriteOp::Delete => {
+                if prev.is_some() {
+                    tree.remove(&op.key);
+                    let prev_ret = flags
+                        .return_prev
+                        .then(|| prev.as_deref().cloned())
+                        .flatten();
+                    deltas.push(Arc::new(Delta {
+                        rev: rev.get(),
+                        key: op.key,
+                        prev,
+                        cur: None,
+                    }));
+                    results.push(BatchOpResult {
+                        mutated: true,
+                        prev: prev_ret,
+                        current: None,
+                    });
+                } else {
+                    results.push(BatchOpResult {
+                        mutated: false,
+                        prev: None,
+                        current: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(StagedBatch {
+        tree,
+        deltas,
+        results,
+    })
+}
+
 /// Collect up to `limit` live entries of `prefix` from `lo`, merging the reverse
 /// overlay when reading a historical revision. Returns `(entries, more)`.
 fn scan_page(
@@ -1019,11 +1215,11 @@ pub fn encode_continue(rev: Revision, last_key: &[u8]) -> Result<Bytes, Revision
 /// Decode a token produced by [`encode_continue`] into `(rev, start_after)`.
 /// An empty `start_after` (the empty storage key) round-trips.
 pub fn decode_continue(token: &[u8]) -> Result<(Revision, Bytes), RevisionError> {
-    if token.len() < REVISION_DIGITS {
+    let Some((head, tail)) = token.split_at_checked(REVISION_DIGITS) else {
         return Err(RevisionError::BadWidth(token.len()));
-    }
-    let rev = Revision::parse_fixed(&token[..REVISION_DIGITS])?;
-    Ok((rev, Bytes::copy_from_slice(&token[REVISION_DIGITS..])))
+    };
+    let rev = Revision::parse_fixed(head)?;
+    Ok((rev, Bytes::copy_from_slice(tail)))
 }
 
 impl KvStore for MvccCacher {
@@ -1062,6 +1258,10 @@ impl KvStore for MvccCacher {
 
     async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {
         self.txn_sync(req)
+    }
+
+    async fn batch_txn(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
+        self.batch_txn_sync(req)
     }
 
     async fn compact(&self, rev: Revision) -> Result<Revision, StoreError> {

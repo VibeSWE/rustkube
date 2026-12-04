@@ -1,0 +1,101 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "authorization/v1",
+ "group": "authorization.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/authorization/v1",
+ "proto_package": "k8s.io.api.authorization.v1",
+ "messages": [
+  {"name":"FieldSelectorAttributes","fields": [
+   {"go":"RawSelector","json":"rawSelector","tag":1,"proto_name":"rawSelector","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Requirements","json":"requirements","tag":2,"proto_name":"requirements","type":{"shape":"list","kind":"msg","msg":"meta/v1.FieldSelectorRequirement"},"go_type":"[]v1.FieldSelectorRequirement","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"LabelSelectorAttributes","fields": [
+   {"go":"RawSelector","json":"rawSelector","tag":1,"proto_name":"rawSelector","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Requirements","json":"requirements","tag":2,"proto_name":"requirements","type":{"shape":"list","kind":"msg","msg":"meta/v1.LabelSelectorRequirement"},"go_type":"[]v1.LabelSelectorRequirement","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"LocalSubjectAccessReview","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"authorization/v1.SubjectAccessReviewSpec"},"go_type":"v1.SubjectAccessReviewSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"authorization/v1.SubjectAccessReviewStatus"},"go_type":"v1.SubjectAccessReviewStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NonResourceAttributes","fields": [
+   {"go":"Path","json":"path","tag":1,"proto_name":"path","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Verb","json":"verb","tag":2,"proto_name":"verb","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"NonResourceRule","fields": [
+   {"go":"Verbs","json":"verbs","tag":1,"proto_name":"verbs","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"atomic"},
+   {"go":"NonResourceURLs","json":"nonResourceURLs","tag":2,"proto_name":"nonResourceURLs","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"ResourceAttributes","fields": [
+   {"go":"Namespace","json":"namespace","tag":1,"proto_name":"namespace","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Verb","json":"verb","tag":2,"proto_name":"verb","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Group","json":"group","tag":3,"proto_name":"group","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Version","json":"version","tag":4,"proto_name":"version","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Resource","json":"resource","tag":5,"proto_name":"resource","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Subresource","json":"subresource","tag":6,"proto_name":"subresource","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Name","json":"name","tag":7,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"FieldSelector","json":"fieldSelector","tag":8,"proto_name":"fieldSelector","type":{"shape":"ptr","kind":"msg","msg":"authorization/v1.FieldSelectorAttributes"},"go_type":"*v1.FieldSelectorAttributes","omit_empty":true,"optional":true},
+   {"go":"LabelSelector","json":"labelSelector","tag":9,"proto_name":"labelSelector","type":{"shape":"ptr","kind":"msg","msg":"authorization/v1.LabelSelectorAttributes"},"go_type":"*v1.LabelSelectorAttributes","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ResourceRule","fields": [
+   {"go":"Verbs","json":"verbs","tag":1,"proto_name":"verbs","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"atomic"},
+   {"go":"APIGroups","json":"apiGroups","tag":2,"proto_name":"apiGroups","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Resources","json":"resources","tag":3,"proto_name":"resources","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"ResourceNames","json":"resourceNames","tag":4,"proto_name":"resourceNames","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"SelfSubjectAccessReview","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"authorization/v1.SelfSubjectAccessReviewSpec"},"go_type":"v1.SelfSubjectAccessReviewSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"authorization/v1.SubjectAccessReviewStatus"},"go_type":"v1.SubjectAccessReviewStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"SelfSubjectAccessReviewSpec","fields": [
+   {"go":"ResourceAttributes","json":"resourceAttributes","tag":1,"proto_name":"resourceAttributes","type":{"shape":"ptr","kind":"msg","msg":"authorization/v1.ResourceAttributes"},"go_type":"*v1.ResourceAttributes","omit_empty":true,"optional":true},
+   {"go":"NonResourceAttributes","json":"nonResourceAttributes","tag":2,"proto_name":"nonResourceAttributes","type":{"shape":"ptr","kind":"msg","msg":"authorization/v1.NonResourceAttributes"},"go_type":"*v1.NonResourceAttributes","omit_empty":true,"optional":true}
+  ]},
+  {"name":"SelfSubjectRulesReview","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"authorization/v1.SelfSubjectRulesReviewSpec"},"go_type":"v1.SelfSubjectRulesReviewSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"authorization/v1.SubjectRulesReviewStatus"},"go_type":"v1.SubjectRulesReviewStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"SelfSubjectRulesReviewSpec","fields": [
+   {"go":"Namespace","json":"namespace","tag":1,"proto_name":"namespace","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true}
+  ]},
+  {"name":"SubjectAccessReview","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"authorization/v1.SubjectAccessReviewSpec"},"go_type":"v1.SubjectAccessReviewSpec"},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"authorization/v1.SubjectAccessReviewStatus"},"go_type":"v1.SubjectAccessReviewStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"SubjectAccessReviewSpec","fields": [
+   {"go":"ResourceAttributes","json":"resourceAttributes","tag":1,"proto_name":"resourceAttributes","type":{"shape":"ptr","kind":"msg","msg":"authorization/v1.ResourceAttributes"},"go_type":"*v1.ResourceAttributes","omit_empty":true,"optional":true},
+   {"go":"NonResourceAttributes","json":"nonResourceAttributes","tag":2,"proto_name":"nonResourceAttributes","type":{"shape":"ptr","kind":"msg","msg":"authorization/v1.NonResourceAttributes"},"go_type":"*v1.NonResourceAttributes","omit_empty":true,"optional":true},
+   {"go":"User","json":"user","tag":3,"proto_name":"user","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Groups","json":"groups","tag":4,"proto_name":"groups","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Extra","json":"extra","tag":5,"proto_name":"extra","type":{"shape":"map_list","kind":"str"},"go_type":"map[string]v1.ExtraValue","omit_empty":true,"nullable":true,"nullable_value":true,"proto_wrapped":true,"optional":true},
+   {"go":"UID","json":"uid","tag":6,"proto_name":"uid","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"SubjectAccessReviewStatus","fields": [
+   {"go":"Allowed","json":"allowed","tag":1,"proto_name":"allowed","type":{"shape":"value","kind":"bool"},"go_type":"bool"},
+   {"go":"Denied","json":"denied","tag":4,"proto_name":"denied","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":2,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"EvaluationError","json":"evaluationError","tag":3,"proto_name":"evaluationError","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"SubjectRulesReviewStatus","fields": [
+   {"go":"ResourceRules","json":"resourceRules","tag":1,"proto_name":"resourceRules","type":{"shape":"list","kind":"msg","msg":"authorization/v1.ResourceRule"},"go_type":"[]v1.ResourceRule","nullable":true,"list_type":"atomic"},
+   {"go":"NonResourceRules","json":"nonResourceRules","tag":2,"proto_name":"nonResourceRules","type":{"shape":"list","kind":"msg","msg":"authorization/v1.NonResourceRule"},"go_type":"[]v1.NonResourceRule","nullable":true,"list_type":"atomic"},
+   {"go":"Incomplete","json":"incomplete","tag":3,"proto_name":"incomplete","type":{"shape":"value","kind":"bool"},"go_type":"bool"},
+   {"go":"EvaluationError","json":"evaluationError","tag":4,"proto_name":"evaluationError","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"LocalSubjectAccessReview","msg":"authorization/v1.LocalSubjectAccessReview","plural":"localsubjectaccessreviews","singular":"localsubjectaccessreview","namespaced":true,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"SelfSubjectAccessReview","msg":"authorization/v1.SelfSubjectAccessReview","plural":"selfsubjectaccessreviews","singular":"selfsubjectaccessreview","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"SelfSubjectRulesReview","msg":"authorization/v1.SelfSubjectRulesReview","plural":"selfsubjectrulesreviews","singular":"selfsubjectrulesreview","namespaced":false,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"SubjectAccessReview","msg":"authorization/v1.SubjectAccessReview","plural":"subjectaccessreviews","singular":"subjectaccessreview","namespaced":false,"short_names":[],"categories":[],"subresources":[]}
+ ],
+ "defaults": []
+}

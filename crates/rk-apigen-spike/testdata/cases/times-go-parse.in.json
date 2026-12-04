@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","metadata":{"name":"times","creationTimestamp":"2024-01-01T00:00:00,5Z","deletionTimestamp":"2024-01-01T1:02:03+24:00"},"status":{"startTime":"2024-02-29T23:59:59,999999999999-01:60","conditions":[{"type":"Ready","status":"True","lastTransitionTime":"2024-01-01T00:00:00.123+05:30","lastProbeTime":"0001-01-01T00:00:00Z"}]}}

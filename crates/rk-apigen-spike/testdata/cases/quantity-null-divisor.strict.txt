@@ -1,0 +1,4 @@
+duplicate field "spec.containers[0].env[0].valueFrom.resourceFieldRef.divisor"
+duplicate field "spec.containers[0].env[1].valueFrom.resourceFieldRef.divisor"
+duplicate field "spec.containers[0].env[2].valueFrom.resourceFieldRef.divisor"
+duplicate field "spec.volumes[0].emptyDir.sizeLimit"

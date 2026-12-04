@@ -13,6 +13,7 @@ rk-meta-soa.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 rk-dst.workspace = true
 serde_json.workspace = true
 

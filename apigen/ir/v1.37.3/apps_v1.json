@@ -1,0 +1,237 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "apps/v1",
+ "group": "apps",
+ "version": "v1",
+ "go_package": "k8s.io/api/apps/v1",
+ "proto_package": "k8s.io.api.apps.v1",
+ "messages": [
+  {"name":"ControllerRevision","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Data","json":"data","tag":2,"proto_name":"data","type":{"shape":"value","kind":"raw_extension"},"go_type":"runtime.RawExtension"},
+   {"go":"Revision","json":"revision","tag":3,"proto_name":"revision","type":{"shape":"value","kind":"i64"},"go_type":"int64","optional":true}
+  ]},
+  {"name":"ControllerRevisionList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"apps/v1.ControllerRevision"},"go_type":"[]v1.ControllerRevision","nullable":true}
+  ]},
+  {"name":"DaemonSet","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"apps/v1.DaemonSetSpec"},"go_type":"v1.DaemonSetSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"apps/v1.DaemonSetStatus"},"go_type":"v1.DaemonSetStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DaemonSetCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.DaemonSetConditionType","optional":true},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus","optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":3,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":4,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":5,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DaemonSetList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"apps/v1.DaemonSet"},"go_type":"[]v1.DaemonSet","nullable":true}
+  ]},
+  {"name":"DaemonSetSpec","fields": [
+   {"go":"Selector","json":"selector","tag":1,"proto_name":"selector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector"},
+   {"go":"Template","json":"template","tag":2,"proto_name":"template","type":{"shape":"value","kind":"msg","msg":"core/v1.PodTemplateSpec"},"go_type":"v1.PodTemplateSpec"},
+   {"go":"UpdateStrategy","json":"updateStrategy","tag":3,"proto_name":"updateStrategy","type":{"shape":"value","kind":"msg","msg":"apps/v1.DaemonSetUpdateStrategy"},"go_type":"v1.DaemonSetUpdateStrategy","omit_empty":true,"optional":true},
+   {"go":"MinReadySeconds","json":"minReadySeconds","tag":4,"proto_name":"minReadySeconds","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"RevisionHistoryLimit","json":"revisionHistoryLimit","tag":6,"proto_name":"revisionHistoryLimit","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DaemonSetStatus","fields": [
+   {"go":"CurrentNumberScheduled","json":"currentNumberScheduled","tag":1,"proto_name":"currentNumberScheduled","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"NumberMisscheduled","json":"numberMisscheduled","tag":2,"proto_name":"numberMisscheduled","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"DesiredNumberScheduled","json":"desiredNumberScheduled","tag":3,"proto_name":"desiredNumberScheduled","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"NumberReady","json":"numberReady","tag":4,"proto_name":"numberReady","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":5,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"UpdatedNumberScheduled","json":"updatedNumberScheduled","tag":6,"proto_name":"updatedNumberScheduled","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"NumberAvailable","json":"numberAvailable","tag":7,"proto_name":"numberAvailable","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"NumberUnavailable","json":"numberUnavailable","tag":8,"proto_name":"numberUnavailable","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"CollisionCount","json":"collisionCount","tag":9,"proto_name":"collisionCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Conditions","json":"conditions","tag":10,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"apps/v1.DaemonSetCondition"},"go_type":"[]v1.DaemonSetCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]},
+  {"name":"DaemonSetUpdateStrategy","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.DaemonSetUpdateStrategyType","omit_empty":true,"optional":true},
+   {"go":"RollingUpdate","json":"rollingUpdate","tag":2,"proto_name":"rollingUpdate","type":{"shape":"ptr","kind":"msg","msg":"apps/v1.RollingUpdateDaemonSet"},"go_type":"*v1.RollingUpdateDaemonSet","omit_empty":true,"optional":true}
+  ]},
+  {"name":"Deployment","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"apps/v1.DeploymentSpec"},"go_type":"v1.DeploymentSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"apps/v1.DeploymentStatus"},"go_type":"v1.DeploymentStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeploymentCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.DeploymentConditionType","optional":true},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus","optional":true},
+   {"go":"LastUpdateTime","json":"lastUpdateTime","tag":6,"proto_name":"lastUpdateTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":7,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":4,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":5,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeploymentList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"apps/v1.Deployment"},"go_type":"[]v1.Deployment","nullable":true}
+  ]},
+  {"name":"DeploymentSpec","fields": [
+   {"go":"Replicas","json":"replicas","tag":1,"proto_name":"replicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Selector","json":"selector","tag":2,"proto_name":"selector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector"},
+   {"go":"Template","json":"template","tag":3,"proto_name":"template","type":{"shape":"value","kind":"msg","msg":"core/v1.PodTemplateSpec"},"go_type":"v1.PodTemplateSpec"},
+   {"go":"Strategy","json":"strategy","tag":4,"proto_name":"strategy","type":{"shape":"value","kind":"msg","msg":"apps/v1.DeploymentStrategy"},"go_type":"v1.DeploymentStrategy","omit_empty":true,"optional":true,"patch_strategy":"retainKeys"},
+   {"go":"MinReadySeconds","json":"minReadySeconds","tag":5,"proto_name":"minReadySeconds","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"RevisionHistoryLimit","json":"revisionHistoryLimit","tag":6,"proto_name":"revisionHistoryLimit","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Paused","json":"paused","tag":7,"proto_name":"paused","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"ProgressDeadlineSeconds","json":"progressDeadlineSeconds","tag":9,"proto_name":"progressDeadlineSeconds","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeploymentStatus","fields": [
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":1,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"Replicas","json":"replicas","tag":2,"proto_name":"replicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"UpdatedReplicas","json":"updatedReplicas","tag":3,"proto_name":"updatedReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"ReadyReplicas","json":"readyReplicas","tag":7,"proto_name":"readyReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"AvailableReplicas","json":"availableReplicas","tag":4,"proto_name":"availableReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"UnavailableReplicas","json":"unavailableReplicas","tag":5,"proto_name":"unavailableReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"TerminatingReplicas","json":"terminatingReplicas","tag":9,"proto_name":"terminatingReplicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Conditions","json":"conditions","tag":6,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"apps/v1.DeploymentCondition"},"go_type":"[]v1.DeploymentCondition","omit_empty":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]},
+   {"go":"CollisionCount","json":"collisionCount","tag":8,"proto_name":"collisionCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeploymentStrategy","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.DeploymentStrategyType","omit_empty":true,"optional":true},
+   {"go":"RollingUpdate","json":"rollingUpdate","tag":2,"proto_name":"rollingUpdate","type":{"shape":"ptr","kind":"msg","msg":"apps/v1.RollingUpdateDeployment"},"go_type":"*v1.RollingUpdateDeployment","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ReplicaSet","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"apps/v1.ReplicaSetSpec"},"go_type":"v1.ReplicaSetSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"apps/v1.ReplicaSetStatus"},"go_type":"v1.ReplicaSetStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ReplicaSetCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.ReplicaSetConditionType","optional":true},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus","optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":3,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":4,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":5,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ReplicaSetList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"apps/v1.ReplicaSet"},"go_type":"[]v1.ReplicaSet","nullable":true}
+  ]},
+  {"name":"ReplicaSetSpec","fields": [
+   {"go":"Replicas","json":"replicas","tag":1,"proto_name":"replicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"MinReadySeconds","json":"minReadySeconds","tag":4,"proto_name":"minReadySeconds","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"Selector","json":"selector","tag":2,"proto_name":"selector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector"},
+   {"go":"Template","json":"template","tag":3,"proto_name":"template","type":{"shape":"value","kind":"msg","msg":"core/v1.PodTemplateSpec"},"go_type":"v1.PodTemplateSpec","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ReplicaSetStatus","fields": [
+   {"go":"Replicas","json":"replicas","tag":1,"proto_name":"replicas","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"FullyLabeledReplicas","json":"fullyLabeledReplicas","tag":2,"proto_name":"fullyLabeledReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"ReadyReplicas","json":"readyReplicas","tag":4,"proto_name":"readyReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"AvailableReplicas","json":"availableReplicas","tag":5,"proto_name":"availableReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"TerminatingReplicas","json":"terminatingReplicas","tag":7,"proto_name":"terminatingReplicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":3,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"Conditions","json":"conditions","tag":6,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"apps/v1.ReplicaSetCondition"},"go_type":"[]v1.ReplicaSetCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]}
+  ]},
+  {"name":"RollingUpdateDaemonSet","fields": [
+   {"go":"MaxUnavailable","json":"maxUnavailable","tag":1,"proto_name":"maxUnavailable","type":{"shape":"ptr","kind":"int_or_string"},"go_type":"*intstr.IntOrString","omit_empty":true,"optional":true},
+   {"go":"MaxSurge","json":"maxSurge","tag":2,"proto_name":"maxSurge","type":{"shape":"ptr","kind":"int_or_string"},"go_type":"*intstr.IntOrString","omit_empty":true,"optional":true}
+  ]},
+  {"name":"RollingUpdateDeployment","fields": [
+   {"go":"MaxUnavailable","json":"maxUnavailable","tag":1,"proto_name":"maxUnavailable","type":{"shape":"ptr","kind":"int_or_string"},"go_type":"*intstr.IntOrString","omit_empty":true,"optional":true},
+   {"go":"MaxSurge","json":"maxSurge","tag":2,"proto_name":"maxSurge","type":{"shape":"ptr","kind":"int_or_string"},"go_type":"*intstr.IntOrString","omit_empty":true,"optional":true}
+  ]},
+  {"name":"RollingUpdateStatefulSetStrategy","fields": [
+   {"go":"Partition","json":"partition","tag":1,"proto_name":"partition","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"MaxUnavailable","json":"maxUnavailable","tag":2,"proto_name":"maxUnavailable","type":{"shape":"ptr","kind":"int_or_string"},"go_type":"*intstr.IntOrString","omit_empty":true,"optional":true}
+  ]},
+  {"name":"StatefulSet","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"apps/v1.StatefulSetSpec"},"go_type":"v1.StatefulSetSpec","omit_empty":true},
+   {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"apps/v1.StatefulSetStatus"},"go_type":"v1.StatefulSetStatus","omit_empty":true,"optional":true}
+  ]},
+  {"name":"StatefulSetCondition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.StatefulSetConditionType","optional":true},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus","optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":3,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":4,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":5,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"StatefulSetList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"apps/v1.StatefulSet"},"go_type":"[]v1.StatefulSet","nullable":true}
+  ]},
+  {"name":"StatefulSetOrdinals","fields": [
+   {"go":"Start","json":"start","tag":1,"proto_name":"start","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true}
+  ]},
+  {"name":"StatefulSetPersistentVolumeClaimRetentionPolicy","fields": [
+   {"go":"WhenDeleted","json":"whenDeleted","tag":1,"proto_name":"whenDeleted","type":{"shape":"value","kind":"str"},"go_type":"v1.PersistentVolumeClaimRetentionPolicyType","omit_empty":true,"optional":true},
+   {"go":"WhenScaled","json":"whenScaled","tag":2,"proto_name":"whenScaled","type":{"shape":"value","kind":"str"},"go_type":"v1.PersistentVolumeClaimRetentionPolicyType","omit_empty":true,"optional":true}
+  ]},
+  {"name":"StatefulSetSpec","fields": [
+   {"go":"Replicas","json":"replicas","tag":1,"proto_name":"replicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Selector","json":"selector","tag":2,"proto_name":"selector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector"},
+   {"go":"Template","json":"template","tag":3,"proto_name":"template","type":{"shape":"value","kind":"msg","msg":"core/v1.PodTemplateSpec"},"go_type":"v1.PodTemplateSpec"},
+   {"go":"VolumeClaimTemplates","json":"volumeClaimTemplates","tag":4,"proto_name":"volumeClaimTemplates","type":{"shape":"list","kind":"msg","msg":"core/v1.PersistentVolumeClaim"},"go_type":"[]v1.PersistentVolumeClaim","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"ServiceName","json":"serviceName","tag":5,"proto_name":"serviceName","type":{"shape":"value","kind":"str"},"go_type":"string","optional":true},
+   {"go":"PodManagementPolicy","json":"podManagementPolicy","tag":6,"proto_name":"podManagementPolicy","type":{"shape":"value","kind":"str"},"go_type":"v1.PodManagementPolicyType","omit_empty":true,"optional":true},
+   {"go":"UpdateStrategy","json":"updateStrategy","tag":7,"proto_name":"updateStrategy","type":{"shape":"value","kind":"msg","msg":"apps/v1.StatefulSetUpdateStrategy"},"go_type":"v1.StatefulSetUpdateStrategy","omit_empty":true,"optional":true},
+   {"go":"RevisionHistoryLimit","json":"revisionHistoryLimit","tag":8,"proto_name":"revisionHistoryLimit","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"MinReadySeconds","json":"minReadySeconds","tag":9,"proto_name":"minReadySeconds","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
+   {"go":"PersistentVolumeClaimRetentionPolicy","json":"persistentVolumeClaimRetentionPolicy","tag":10,"proto_name":"persistentVolumeClaimRetentionPolicy","type":{"shape":"ptr","kind":"msg","msg":"apps/v1.StatefulSetPersistentVolumeClaimRetentionPolicy"},"go_type":"*v1.StatefulSetPersistentVolumeClaimRetentionPolicy","omit_empty":true,"optional":true},
+   {"go":"Ordinals","json":"ordinals","tag":11,"proto_name":"ordinals","type":{"shape":"ptr","kind":"msg","msg":"apps/v1.StatefulSetOrdinals"},"go_type":"*v1.StatefulSetOrdinals","omit_empty":true,"optional":true}
+  ]},
+  {"name":"StatefulSetStatus","fields": [
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":1,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"Replicas","json":"replicas","tag":2,"proto_name":"replicas","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
+   {"go":"ReadyReplicas","json":"readyReplicas","tag":3,"proto_name":"readyReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true},
+   {"go":"CurrentReplicas","json":"currentReplicas","tag":4,"proto_name":"currentReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true},
+   {"go":"UpdatedReplicas","json":"updatedReplicas","tag":5,"proto_name":"updatedReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true},
+   {"go":"CurrentRevision","json":"currentRevision","tag":6,"proto_name":"currentRevision","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"UpdateRevision","json":"updateRevision","tag":7,"proto_name":"updateRevision","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"CollisionCount","json":"collisionCount","tag":9,"proto_name":"collisionCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Conditions","json":"conditions","tag":10,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"apps/v1.StatefulSetCondition"},"go_type":"[]v1.StatefulSetCondition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]},
+   {"go":"AvailableReplicas","json":"availableReplicas","tag":11,"proto_name":"availableReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true}
+  ]},
+  {"name":"StatefulSetUpdateStrategy","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.StatefulSetUpdateStrategyType","omit_empty":true,"optional":true},
+   {"go":"RollingUpdate","json":"rollingUpdate","tag":2,"proto_name":"rollingUpdate","type":{"shape":"ptr","kind":"msg","msg":"apps/v1.RollingUpdateStatefulSetStrategy"},"go_type":"*v1.RollingUpdateStatefulSetStrategy","omit_empty":true,"optional":true}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"ControllerRevision","msg":"apps/v1.ControllerRevision","list_kind":"ControllerRevisionList","list_msg":"apps/v1.ControllerRevisionList","plural":"controllerrevisions","singular":"controllerrevision","namespaced":true,"short_names":[],"categories":[],"subresources":[]},
+  {"kind":"DaemonSet","msg":"apps/v1.DaemonSet","list_kind":"DaemonSetList","list_msg":"apps/v1.DaemonSetList","plural":"daemonsets","singular":"daemonset","namespaced":true,"short_names":["ds"],"categories":["all"],"subresources":["status"]},
+  {"kind":"Deployment","msg":"apps/v1.Deployment","list_kind":"DeploymentList","list_msg":"apps/v1.DeploymentList","plural":"deployments","singular":"deployment","namespaced":true,"short_names":["deploy"],"categories":["all"],"subresources":["scale","status"]},
+  {"kind":"ReplicaSet","msg":"apps/v1.ReplicaSet","list_kind":"ReplicaSetList","list_msg":"apps/v1.ReplicaSetList","plural":"replicasets","singular":"replicaset","namespaced":true,"short_names":["rs"],"categories":["all"],"subresources":["scale","status"]},
+  {"kind":"StatefulSet","msg":"apps/v1.StatefulSet","list_kind":"StatefulSetList","list_msg":"apps/v1.StatefulSetList","plural":"statefulsets","singular":"statefulset","namespaced":true,"short_names":["sts"],"categories":["all"],"subresources":["scale","status"]}
+ ],
+ "defaults": [
+  {"msg":"apps/v1.DaemonSetSpec","field":"revisionHistoryLimit","op":"set_if_nil","value":"10","source":"set_defaults","func":"SetDefaults_DaemonSet"},
+  {"msg":"apps/v1.DaemonSetUpdateStrategy","field":"rollingUpdate","op":"computed","value":"{}","source":"set_defaults","func":"SetDefaults_DaemonSet","rule":"daemonSet.allocateRollingUpdate"},
+  {"msg":"apps/v1.DaemonSetUpdateStrategy","field":"type","op":"set_if_empty","value":"\"RollingUpdate\"","source":"set_defaults","func":"SetDefaults_DaemonSet"},
+  {"msg":"apps/v1.DeploymentSpec","field":"progressDeadlineSeconds","op":"set_if_nil","value":"600","source":"set_defaults","func":"SetDefaults_Deployment"},
+  {"msg":"apps/v1.DeploymentSpec","field":"replicas","op":"set_if_nil","value":"1","source":"set_defaults","func":"SetDefaults_Deployment"},
+  {"msg":"apps/v1.DeploymentSpec","field":"revisionHistoryLimit","op":"set_if_nil","value":"10","source":"set_defaults","func":"SetDefaults_Deployment"},
+  {"msg":"apps/v1.DeploymentStrategy","field":"rollingUpdate","op":"computed","value":"{}","source":"set_defaults","func":"SetDefaults_Deployment","rule":"deployment.allocateRollingUpdate"},
+  {"msg":"apps/v1.DeploymentStrategy","field":"type","op":"set_if_empty","value":"\"RollingUpdate\"","source":"set_defaults","func":"SetDefaults_Deployment"},
+  {"msg":"apps/v1.ReplicaSetSpec","field":"replicas","op":"set_if_nil","value":"1","source":"set_defaults","func":"SetDefaults_ReplicaSet"},
+  {"msg":"apps/v1.RollingUpdateDaemonSet","field":"maxSurge","op":"set_if_nil","value":"0","source":"set_defaults","func":"SetDefaults_DaemonSet"},
+  {"msg":"apps/v1.RollingUpdateDaemonSet","field":"maxUnavailable","op":"set_if_nil","value":"1","source":"set_defaults","func":"SetDefaults_DaemonSet"},
+  {"msg":"apps/v1.RollingUpdateDeployment","field":"maxSurge","op":"set_if_nil","value":"\"25%\"","source":"set_defaults","func":"SetDefaults_Deployment"},
+  {"msg":"apps/v1.RollingUpdateDeployment","field":"maxUnavailable","op":"set_if_nil","value":"\"25%\"","source":"set_defaults","func":"SetDefaults_Deployment"},
+  {"msg":"apps/v1.RollingUpdateStatefulSetStrategy","field":"maxUnavailable","op":"computed","value":"1","source":"set_defaults","func":"SetDefaults_StatefulSet","rule":"statefulSet.maxUnavailable","gate":"MaxUnavailableStatefulSet"},
+  {"msg":"apps/v1.RollingUpdateStatefulSetStrategy","field":"partition","op":"set_if_nil","value":"0","source":"set_defaults","func":"SetDefaults_StatefulSet"},
+  {"msg":"apps/v1.StatefulSetPersistentVolumeClaimRetentionPolicy","field":"whenDeleted","op":"set_if_empty","value":"\"Retain\"","source":"set_defaults","func":"SetDefaults_StatefulSet"},
+  {"msg":"apps/v1.StatefulSetPersistentVolumeClaimRetentionPolicy","field":"whenScaled","op":"set_if_empty","value":"\"Retain\"","source":"set_defaults","func":"SetDefaults_StatefulSet"},
+  {"msg":"apps/v1.StatefulSetSpec","field":"persistentVolumeClaimRetentionPolicy","op":"allocate_if_nil","value":"{}","source":"set_defaults","func":"SetDefaults_StatefulSet"},
+  {"msg":"apps/v1.StatefulSetSpec","field":"podManagementPolicy","op":"set_if_empty","value":"\"OrderedReady\"","source":"set_defaults","func":"SetDefaults_StatefulSet"},
+  {"msg":"apps/v1.StatefulSetSpec","field":"replicas","op":"set_if_nil","value":"1","source":"set_defaults","func":"SetDefaults_StatefulSet"},
+  {"msg":"apps/v1.StatefulSetSpec","field":"revisionHistoryLimit","op":"set_if_nil","value":"10","source":"set_defaults","func":"SetDefaults_StatefulSet"},
+  {"msg":"apps/v1.StatefulSetUpdateStrategy","field":"rollingUpdate","op":"computed","value":"{}","source":"set_defaults","func":"SetDefaults_StatefulSet","rule":"statefulSet.allocateRollingUpdateWhenTypeDefaulted"},
+  {"msg":"apps/v1.StatefulSetUpdateStrategy","field":"type","op":"set_if_empty","value":"\"RollingUpdate\"","source":"set_defaults","func":"SetDefaults_StatefulSet"}
+ ]
+}

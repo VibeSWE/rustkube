@@ -1,0 +1,6 @@
+duplicate field "metadata.labels"
+duplicate field "metadata.annotations"
+duplicate field "spec.containers"
+duplicate field "spec.securityContext"
+duplicate field "spec.nodeName"
+duplicate field "metadata"

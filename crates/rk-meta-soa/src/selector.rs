@@ -82,17 +82,24 @@ impl fmt::Display for SelectorParseError {
 
 impl std::error::Error for SelectorParseError {}
 
+#[cold]
+#[inline(never)]
+fn err_unbalanced(ch: char, input: &str) -> SelectorParseError {
+    SelectorParseError(format!("unbalanced '{ch}' in {input:?}"))
+}
+
 fn is_alnum(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 
 fn valid_label_segment(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 63 {
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
         return false;
-    }
-    is_alnum(bytes[0])
-        && is_alnum(bytes[bytes.len() - 1])
+    };
+    bytes.len() <= 63
+        && is_alnum(first)
+        && is_alnum(last)
         && bytes
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -104,11 +111,12 @@ fn valid_dns_subdomain(s: &str) -> bool {
     }
     s.split('.').all(|part| {
         let bytes = part.as_bytes();
-        !bytes.is_empty()
-            && bytes.len() <= 63
-            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-            && (bytes[bytes.len() - 1].is_ascii_lowercase()
-                || bytes[bytes.len() - 1].is_ascii_digit())
+        let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+            return false;
+        };
+        bytes.len() <= 63
+            && (first.is_ascii_lowercase() || first.is_ascii_digit())
+            && (last.is_ascii_lowercase() || last.is_ascii_digit())
             && bytes
                 .iter()
                 .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -154,14 +162,14 @@ impl LabelSelector {
                 _ => {}
             }
             if depth < 0 {
-                return Err(SelectorParseError(format!("unbalanced ')' in {input:?}")));
+                return Err(err_unbalanced(')', input));
             }
         }
         if depth != 0 {
-            return Err(SelectorParseError(format!("unbalanced '(' in {input:?}")));
+            return Err(err_unbalanced('(', input));
         }
         parts.push(&input[start..]);
-        if parts.len() == 1 && parts[0].trim().is_empty() {
+        if parts.len() == 1 && parts.first().is_some_and(|p| p.trim().is_empty()) {
             return Ok(Self::everything());
         }
         let mut reqs = Vec::with_capacity(parts.len());
@@ -257,10 +265,13 @@ impl LabelSelector {
         let mut mask = 0;
         for r in &self.requirements {
             match r.op {
-                Op::Eq | Op::In if r.values.len() == 1 => {
-                    mask |= bloom_key_bit(&r.key) | bloom_pair_bits(&r.key, &r.values[0]);
+                Op::Eq | Op::In => {
+                    mask |= bloom_key_bit(&r.key);
+                    if let [val] = r.values.as_slice() {
+                        mask |= bloom_pair_bits(&r.key, val);
+                    }
                 }
-                Op::Eq | Op::In | Op::Exists => mask |= bloom_key_bit(&r.key),
+                Op::Exists => mask |= bloom_key_bit(&r.key),
                 _ => {}
             }
         }
@@ -275,8 +286,20 @@ impl fmt::Display for LabelSelector {
                 f.write_str(",")?;
             }
             match r.op {
-                Op::Eq => write!(f, "{}={}", r.key, r.values[0])?,
-                Op::NotEq => write!(f, "{}!={}", r.key, r.values[0])?,
+                Op::Eq => write!(
+                    f,
+                    "{}={}",
+                    r.key,
+                    r.values.first().map_or("", String::as_str)
+                )?,
+                Op::NotEq => {
+                    write!(
+                        f,
+                        "{}!={}",
+                        r.key,
+                        r.values.first().map_or("", String::as_str)
+                    )?;
+                }
                 Op::In => write!(f, "{} in ({})", r.key, r.values.join(","))?,
                 Op::NotIn => write!(f, "{} notin ({})", r.key, r.values.join(","))?,
                 Op::Exists => write!(f, "{}", r.key)?,

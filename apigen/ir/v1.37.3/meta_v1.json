@@ -1,0 +1,250 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "meta/v1",
+ "group": "meta.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/apimachinery/pkg/apis/meta/v1",
+ "proto_package": "k8s.io.apimachinery.pkg.apis.meta.v1",
+ "messages": [
+  {"name":"APIGroup","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Versions","json":"versions","tag":2,"proto_name":"versions","type":{"shape":"list","kind":"msg","msg":"meta/v1.GroupVersionForDiscovery"},"go_type":"[]v1.GroupVersionForDiscovery","nullable":true,"list_type":"atomic"},
+   {"go":"PreferredVersion","json":"preferredVersion","tag":3,"proto_name":"preferredVersion","type":{"shape":"value","kind":"msg","msg":"meta/v1.GroupVersionForDiscovery"},"go_type":"v1.GroupVersionForDiscovery","omit_empty":true,"optional":true},
+   {"go":"ServerAddressByClientCIDRs","json":"serverAddressByClientCIDRs","tag":4,"proto_name":"serverAddressByClientCIDRs","type":{"shape":"list","kind":"msg","msg":"meta/v1.ServerAddressByClientCIDR"},"go_type":"[]v1.ServerAddressByClientCIDR","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"APIGroupList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"Groups","json":"groups","tag":1,"proto_name":"groups","type":{"shape":"list","kind":"msg","msg":"meta/v1.APIGroup"},"go_type":"[]v1.APIGroup","nullable":true,"list_type":"atomic"}
+  ]},
+  {"name":"APIResource","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"SingularName","json":"singularName","tag":6,"proto_name":"singularName","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Namespaced","json":"namespaced","tag":2,"proto_name":"namespaced","type":{"shape":"value","kind":"bool"},"go_type":"bool"},
+   {"go":"Group","json":"group","tag":8,"proto_name":"group","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Version","json":"version","tag":9,"proto_name":"version","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Kind","json":"kind","tag":3,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Verbs","json":"verbs","tag":4,"proto_name":"verbs","type":{"shape":"list","kind":"str"},"go_type":"v1.Verbs","nullable":true,"proto_wrapped":true},
+   {"go":"ShortNames","json":"shortNames","tag":5,"proto_name":"shortNames","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"list_type":"atomic"},
+   {"go":"Categories","json":"categories","tag":7,"proto_name":"categories","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"list_type":"atomic"},
+   {"go":"StorageVersionHash","json":"storageVersionHash","tag":10,"proto_name":"storageVersionHash","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"APIResourceList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"GroupVersion","json":"groupVersion","tag":1,"proto_name":"groupVersion","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"APIResources","json":"resources","tag":2,"proto_name":"resources","type":{"shape":"list","kind":"msg","msg":"meta/v1.APIResource"},"go_type":"[]v1.APIResource","nullable":true,"list_type":"atomic"}
+  ]},
+  {"name":"APIVersions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"Versions","json":"versions","tag":1,"proto_name":"versions","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"atomic"},
+   {"go":"ServerAddressByClientCIDRs","json":"serverAddressByClientCIDRs","tag":2,"proto_name":"serverAddressByClientCIDRs","type":{"shape":"list","kind":"msg","msg":"meta/v1.ServerAddressByClientCIDR"},"go_type":"[]v1.ServerAddressByClientCIDR","nullable":true,"list_type":"atomic"}
+  ]},
+  {"name":"ApplyOptions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"DryRun","json":"dryRun","tag":1,"proto_name":"dryRun","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Force","json":"force","tag":2,"proto_name":"force","type":{"shape":"value","kind":"bool"},"go_type":"bool"},
+   {"go":"FieldManager","json":"fieldManager","tag":3,"proto_name":"fieldManager","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"Condition","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus"},
+   {"go":"ObservedGeneration","json":"observedGeneration","tag":3,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"LastTransitionTime","json":"lastTransitionTime","tag":4,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time"},
+   {"go":"Reason","json":"reason","tag":5,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Message","json":"message","tag":6,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"CreateOptions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"DryRun","json":"dryRun","tag":1,"proto_name":"dryRun","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"FieldManager","json":"fieldManager","tag":3,"proto_name":"fieldManager","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"FieldValidation","json":"fieldValidation","tag":4,"proto_name":"fieldValidation","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"DeleteOptions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"GracePeriodSeconds","json":"gracePeriodSeconds","tag":1,"proto_name":"gracePeriodSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"Preconditions","json":"preconditions","tag":2,"proto_name":"preconditions","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.Preconditions"},"go_type":"*v1.Preconditions","omit_empty":true,"optional":true},
+   {"go":"OrphanDependents","json":"orphanDependents","tag":3,"proto_name":"orphanDependents","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"PropagationPolicy","json":"propagationPolicy","tag":4,"proto_name":"propagationPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.DeletionPropagation","omit_empty":true,"optional":true},
+   {"go":"DryRun","json":"dryRun","tag":5,"proto_name":"dryRun","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"IgnoreStoreReadErrorWithClusterBreakingPotential","json":"ignoreStoreReadErrorWithClusterBreakingPotential","tag":6,"proto_name":"ignoreStoreReadErrorWithClusterBreakingPotential","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true}
+  ]},
+  {"name":"FieldSelectorRequirement","fields": [
+   {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Operator","json":"operator","tag":2,"proto_name":"operator","type":{"shape":"value","kind":"str"},"go_type":"v1.FieldSelectorOperator"},
+   {"go":"Values","json":"values","tag":3,"proto_name":"values","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"GetOptions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ResourceVersion","json":"resourceVersion","tag":1,"proto_name":"resourceVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"GroupVersionForDiscovery","fields": [
+   {"go":"GroupVersion","json":"groupVersion","tag":1,"proto_name":"groupVersion","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Version","json":"version","tag":2,"proto_name":"version","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"LabelSelector","struct_type":"atomic","fields": [
+   {"go":"MatchLabels","json":"matchLabels","tag":1,"proto_name":"matchLabels","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"MatchExpressions","json":"matchExpressions","tag":2,"proto_name":"matchExpressions","type":{"shape":"list","kind":"msg","msg":"meta/v1.LabelSelectorRequirement"},"go_type":"[]v1.LabelSelectorRequirement","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"LabelSelectorRequirement","fields": [
+   {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Operator","json":"operator","tag":2,"proto_name":"operator","type":{"shape":"value","kind":"str"},"go_type":"v1.LabelSelectorOperator"},
+   {"go":"Values","json":"values","tag":3,"proto_name":"values","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"List","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"raw_extension"},"go_type":"[]runtime.RawExtension","nullable":true}
+  ]},
+  {"name":"ListMeta","fields": [
+   {"go":"SelfLink","json":"selfLink","tag":1,"proto_name":"selfLink","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"ResourceVersion","json":"resourceVersion","tag":2,"proto_name":"resourceVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Continue","json":"continue","tag":3,"proto_name":"continue","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"RemainingItemCount","json":"remainingItemCount","tag":4,"proto_name":"remainingItemCount","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"ShardInfo","json":"shardInfo","tag":5,"proto_name":"shardInfo","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.ShardInfo"},"go_type":"*v1.ShardInfo","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ListOptions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"LabelSelector","json":"labelSelector","tag":1,"proto_name":"labelSelector","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"FieldSelector","json":"fieldSelector","tag":2,"proto_name":"fieldSelector","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Watch","json":"watch","tag":3,"proto_name":"watch","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"AllowWatchBookmarks","json":"allowWatchBookmarks","tag":9,"proto_name":"allowWatchBookmarks","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"ResourceVersion","json":"resourceVersion","tag":4,"proto_name":"resourceVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"ResourceVersionMatch","json":"resourceVersionMatch","tag":10,"proto_name":"resourceVersionMatch","type":{"shape":"value","kind":"str"},"go_type":"v1.ResourceVersionMatch","omit_empty":true,"optional":true},
+   {"go":"TimeoutSeconds","json":"timeoutSeconds","tag":5,"proto_name":"timeoutSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"Limit","json":"limit","tag":7,"proto_name":"limit","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true},
+   {"go":"Continue","json":"continue","tag":8,"proto_name":"continue","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"SendInitialEvents","json":"sendInitialEvents","tag":11,"proto_name":"sendInitialEvents","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"ShardSelector","json":"shardSelector","tag":15,"proto_name":"shardSelector","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"ManagedFieldsEntry","fields": [
+   {"go":"Manager","json":"manager","tag":1,"proto_name":"manager","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Operation","json":"operation","tag":2,"proto_name":"operation","type":{"shape":"value","kind":"str"},"go_type":"v1.ManagedFieldsOperationType","omit_empty":true},
+   {"go":"APIVersion","json":"apiVersion","tag":3,"proto_name":"apiVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"Time","json":"time","tag":4,"proto_name":"time","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true},
+   {"go":"FieldsType","json":"fieldsType","tag":6,"proto_name":"fieldsType","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},
+   {"go":"FieldsV1","json":"fieldsV1","tag":7,"proto_name":"fieldsV1","type":{"shape":"ptr","kind":"fields_v1"},"go_type":"*v1.FieldsV1","omit_empty":true,"optional":true},
+   {"go":"Subresource","json":"subresource","tag":8,"proto_name":"subresource","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true}
+  ]},
+  {"name":"ObjectMeta","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"GenerateName","json":"generateName","tag":2,"proto_name":"generateName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Namespace","json":"namespace","tag":3,"proto_name":"namespace","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"SelfLink","json":"selfLink","tag":4,"proto_name":"selfLink","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"UID","json":"uid","tag":5,"proto_name":"uid","type":{"shape":"value","kind":"str"},"go_type":"types.UID","omit_empty":true,"optional":true},
+   {"go":"ResourceVersion","json":"resourceVersion","tag":6,"proto_name":"resourceVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Generation","json":"generation","tag":7,"proto_name":"generation","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
+   {"go":"CreationTimestamp","json":"creationTimestamp","tag":8,"proto_name":"creationTimestamp","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"omit_zero":true,"optional":true},
+   {"go":"DeletionTimestamp","json":"deletionTimestamp","tag":9,"proto_name":"deletionTimestamp","type":{"shape":"ptr","kind":"time"},"go_type":"*v1.Time","omit_empty":true,"optional":true},
+   {"go":"DeletionGracePeriodSeconds","json":"deletionGracePeriodSeconds","tag":10,"proto_name":"deletionGracePeriodSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true},
+   {"go":"Labels","json":"labels","tag":11,"proto_name":"labels","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"Annotations","json":"annotations","tag":12,"proto_name":"annotations","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true},
+   {"go":"OwnerReferences","json":"ownerReferences","tag":13,"proto_name":"ownerReferences","type":{"shape":"list","kind":"msg","msg":"meta/v1.OwnerReference"},"go_type":"[]v1.OwnerReference","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"uid","list_type":"map","list_map_keys":["uid"]},
+   {"go":"Finalizers","json":"finalizers","tag":14,"proto_name":"finalizers","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"patch_strategy":"merge","list_type":"set"},
+   {"go":"ManagedFields","json":"managedFields","tag":17,"proto_name":"managedFields","type":{"shape":"list","kind":"msg","msg":"meta/v1.ManagedFieldsEntry"},"go_type":"[]v1.ManagedFieldsEntry","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"OwnerReference","struct_type":"atomic","fields": [
+   {"go":"APIVersion","json":"apiVersion","tag":5,"proto_name":"apiVersion","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Kind","json":"kind","tag":1,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Name","json":"name","tag":3,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"UID","json":"uid","tag":4,"proto_name":"uid","type":{"shape":"value","kind":"str"},"go_type":"types.UID"},
+   {"go":"Controller","json":"controller","tag":6,"proto_name":"controller","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"BlockOwnerDeletion","json":"blockOwnerDeletion","tag":7,"proto_name":"blockOwnerDeletion","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PartialObjectMetadata","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PartialObjectMetadataList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"meta/v1.PartialObjectMetadata"},"go_type":"[]v1.PartialObjectMetadata","nullable":true}
+  ]},
+  {"name":"PatchOptions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"DryRun","json":"dryRun","tag":1,"proto_name":"dryRun","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Force","json":"force","tag":2,"proto_name":"force","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true},
+   {"go":"FieldManager","json":"fieldManager","tag":3,"proto_name":"fieldManager","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"FieldValidation","json":"fieldValidation","tag":4,"proto_name":"fieldValidation","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"Preconditions","fields": [
+   {"go":"UID","json":"uid","tag":1,"proto_name":"uid","type":{"shape":"ptr","kind":"str"},"go_type":"*types.UID","omit_empty":true,"optional":true},
+   {"go":"ResourceVersion","json":"resourceVersion","tag":2,"proto_name":"resourceVersion","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"RootPaths","fields": [
+   {"go":"Paths","json":"paths","tag":1,"proto_name":"paths","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"list_type":"atomic"}
+  ]},
+  {"name":"ServerAddressByClientCIDR","fields": [
+   {"go":"ClientCIDR","json":"clientCIDR","tag":1,"proto_name":"clientCIDR","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ServerAddress","json":"serverAddress","tag":2,"proto_name":"serverAddress","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"ShardInfo","fields": [
+   {"go":"Selector","json":"selector","tag":1,"proto_name":"selector","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
+  {"name":"Status","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Status","json":"status","tag":2,"proto_name":"status","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":3,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Reason","json":"reason","tag":4,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"v1.StatusReason","omit_empty":true,"optional":true},
+   {"go":"Details","json":"details","tag":5,"proto_name":"details","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.StatusDetails"},"go_type":"*v1.StatusDetails","omit_empty":true,"optional":true},
+   {"go":"Code","json":"code","tag":6,"proto_name":"code","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"StatusCause","fields": [
+   {"go":"Type","json":"reason","tag":1,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"v1.CauseType","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","tag":2,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Field","json":"field","tag":3,"proto_name":"field","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"StatusDetails","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Group","json":"group","tag":2,"proto_name":"group","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Kind","json":"kind","tag":3,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"UID","json":"uid","tag":6,"proto_name":"uid","type":{"shape":"value","kind":"str"},"go_type":"types.UID","omit_empty":true,"optional":true},
+   {"go":"Causes","json":"causes","tag":4,"proto_name":"causes","type":{"shape":"list","kind":"msg","msg":"meta/v1.StatusCause"},"go_type":"[]v1.StatusCause","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"RetryAfterSeconds","json":"retryAfterSeconds","tag":5,"proto_name":"retryAfterSeconds","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"Table","object":true,"json_only":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"ColumnDefinitions","json":"columnDefinitions","type":{"shape":"list","kind":"msg","msg":"meta/v1.TableColumnDefinition"},"go_type":"[]v1.TableColumnDefinition","nullable":true,"list_type":"atomic"},
+   {"go":"Rows","json":"rows","type":{"shape":"list","kind":"msg","msg":"meta/v1.TableRow"},"go_type":"[]v1.TableRow","nullable":true,"list_type":"atomic"}
+  ]},
+  {"name":"TableColumnDefinition","json_only":true,"fields": [
+   {"go":"Name","json":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Type","json":"type","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Format","json":"format","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Description","json":"description","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Priority","json":"priority","type":{"shape":"value","kind":"i32"},"go_type":"int32"}
+  ]},
+  {"name":"TableOptions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"IncludeObject","json":"includeObject","tag":1,"proto_name":"includeObject","type":{"shape":"value","kind":"str"},"go_type":"v1.IncludeObjectPolicy","omit_empty":true}
+  ]},
+  {"name":"TableRow","json_only":true,"fields": [
+   {"go":"Cells","json":"cells","type":{"shape":"list","kind":"any"},"go_type":"[]interface {}","nullable":true,"list_type":"atomic"},
+   {"go":"Conditions","json":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.TableRowCondition"},"go_type":"[]v1.TableRowCondition","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"Object","json":"object","type":{"shape":"value","kind":"raw_extension"},"go_type":"runtime.RawExtension","omit_empty":true,"optional":true}
+  ]},
+  {"name":"TableRowCondition","json_only":true,"fields": [
+   {"go":"Type","json":"type","type":{"shape":"value","kind":"str"},"go_type":"v1.RowConditionType"},
+   {"go":"Status","json":"status","type":{"shape":"value","kind":"str"},"go_type":"v1.ConditionStatus"},
+   {"go":"Reason","json":"reason","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"Message","json":"message","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"TypeMeta","fields": [
+   {"go":"Kind","json":"kind","tag":1,"proto_name":"kind","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"APIVersion","json":"apiVersion","tag":2,"proto_name":"apiVersion","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"UpdateOptions","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"DryRun","json":"dryRun","tag":1,"proto_name":"dryRun","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
+   {"go":"FieldManager","json":"fieldManager","tag":2,"proto_name":"fieldManager","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"FieldValidation","json":"fieldValidation","tag":3,"proto_name":"fieldValidation","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"WatchEvent","fields": [
+   {"go":"Type","json":"type","tag":1,"proto_name":"type","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Object","json":"object","tag":2,"proto_name":"object","type":{"shape":"value","kind":"raw_extension"},"go_type":"runtime.RawExtension"}
+  ]}
+ ],
+ "kinds": [],
+ "defaults": []
+}

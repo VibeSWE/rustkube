@@ -103,7 +103,9 @@ impl SymbolTable {
     #[inline]
     fn slot_bytes(&self, slot: Slot) -> &[u8] {
         let start = slot.off as usize;
-        &self.arena[start..start + slot.len as usize]
+        self.arena
+            .get(start..start + slot.len as usize)
+            .unwrap_or(&[])
     }
 
     #[inline]
@@ -115,31 +117,32 @@ impl SymbolTable {
     fn find_slot(&self, bytes: &[u8]) -> Option<SymId> {
         let mask = self.table.len() - 1;
         let mut idx = (hash_bytes(bytes) as usize) & mask;
-        loop {
-            let entry = self.table[idx];
+        while let Some(&entry) = self.table.get(idx) {
             if entry == BUCKET_EMPTY {
                 return None;
             }
             if entry != BUCKET_TOMBSTONE {
-                let slot = self.slots[entry as usize];
-                if slot.live && self.slot_bytes(slot) == bytes {
-                    return Some(SymId(entry));
+                if let Some(&slot) = self.slots.get(entry as usize) {
+                    if slot.live && self.slot_bytes(slot) == bytes {
+                        return Some(SymId(entry));
+                    }
                 }
             }
             idx = (idx + 1) & mask;
         }
+        None
     }
 
     fn insert_bucket(&mut self, bytes: &[u8], raw_id: u32) {
         let mask = self.table.len() - 1;
         let mut idx = (hash_bytes(bytes) as usize) & mask;
-        loop {
-            let entry = self.table[idx];
+        while let Some(bucket) = self.table.get_mut(idx) {
+            let entry = *bucket;
             if entry == BUCKET_EMPTY || entry == BUCKET_TOMBSTONE {
                 if entry == BUCKET_TOMBSTONE {
                     self.tombstones -= 1;
                 }
-                self.table[idx] = raw_id;
+                *bucket = raw_id;
                 return;
             }
             idx = (idx + 1) & mask;
@@ -149,13 +152,13 @@ impl SymbolTable {
     fn remove_bucket(&mut self, bytes: &[u8], raw_id: u32) {
         let mask = self.table.len() - 1;
         let mut idx = (hash_bytes(bytes) as usize) & mask;
-        loop {
-            let entry = self.table[idx];
+        while let Some(bucket) = self.table.get_mut(idx) {
+            let entry = *bucket;
             if entry == BUCKET_EMPTY {
                 return;
             }
             if entry == raw_id {
-                self.table[idx] = BUCKET_TOMBSTONE;
+                *bucket = BUCKET_TOMBSTONE;
                 self.tombstones += 1;
                 return;
             }
@@ -182,10 +185,12 @@ impl SymbolTable {
             }
             let bytes = self.slot_bytes(slot);
             let mut idx = (hash_bytes(bytes) as usize) & mask;
-            while next[idx] != BUCKET_EMPTY {
+            while next.get(idx).copied() != Some(BUCKET_EMPTY) {
                 idx = (idx + 1) & mask;
             }
-            next[idx] = raw_id as u32;
+            if let Some(bucket) = next.get_mut(idx) {
+                *bucket = raw_id as u32;
+            }
         }
         self.table = next;
         self.tombstones = 0;
@@ -209,7 +214,9 @@ impl SymbolTable {
             live: true,
         };
         let id = if let Some(idx) = self.free.pop() {
-            self.slots[idx as usize] = new_slot;
+            if let Some(dst) = self.slots.get_mut(idx as usize) {
+                *dst = new_slot;
+            }
             SymId(idx)
         } else {
             let idx = u32::try_from(self.slots.len()).expect("SymId space exhausted");
@@ -267,28 +274,27 @@ impl SymbolTable {
     /// prevents `SymId` ABA recycling while concurrent snapshots remain pinned.
     pub fn sweep_before(&mut self, watermark_epoch: u64) -> usize {
         let mut freed = 0;
-        for idx in 1..self.slots.len() {
-            let slot = self.slots[idx];
+        let mask = self.table.len() - 1;
+        for (idx, slot) in self.slots.iter_mut().enumerate().skip(1) {
             if slot.live && slot.epoch < watermark_epoch {
                 // Remove from open-addressed table using arena bytes before marking dead.
                 let start = slot.off as usize;
                 let end = start + slot.len as usize;
-                let h = hash_bytes(&self.arena[start..end]);
-                let mask = self.table.len() - 1;
+                let h = hash_bytes(self.arena.get(start..end).unwrap_or(&[]));
                 let mut pos = (h as usize) & mask;
-                loop {
-                    let entry = self.table[pos];
+                while let Some(bucket) = self.table.get_mut(pos) {
+                    let entry = *bucket;
                     if entry == BUCKET_EMPTY {
                         break;
                     }
                     if entry == idx as u32 {
-                        self.table[pos] = BUCKET_TOMBSTONE;
+                        *bucket = BUCKET_TOMBSTONE;
                         self.tombstones += 1;
                         break;
                     }
                     pos = (pos + 1) & mask;
                 }
-                self.slots[idx].live = false;
+                slot.live = false;
                 self.live_count -= 1;
                 self.dead_bytes += slot.len as usize;
                 self.free.push(idx as u32);
@@ -314,7 +320,9 @@ impl SymbolTable {
                 let start = slot.off as usize;
                 let end = start + slot.len as usize;
                 let new_off = fresh.len() as u32;
-                fresh.extend_from_slice(&self.arena[start..end]);
+                if let Some(slice) = self.arena.get(start..end) {
+                    fresh.extend_from_slice(slice);
+                }
                 slot.off = new_off;
             }
             self.arena = fresh;
@@ -327,7 +335,7 @@ impl SymbolTable {
         // Trim trailing dead slots when possible so `slots` and `free` don't stay
         // permanently inflated after transient spikes.
         let mut trimmed_tail = false;
-        while self.slots.len() > 1 && !self.slots[self.slots.len() - 1].live {
+        while self.slots.len() > 1 && self.slots.last().is_some_and(|s| !s.live) {
             self.slots.pop();
             trimmed_tail = true;
         }

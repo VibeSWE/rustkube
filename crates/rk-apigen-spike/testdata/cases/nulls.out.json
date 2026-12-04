@@ -1,0 +1,1 @@
+{"kind":"Pod","apiVersion":"v1","metadata":{"namespace":"default","annotations":{"a":"","b":"x"},"ownerReferences":[{"apiVersion":"","kind":"","name":"","uid":""}],"managedFields":[{"manager":"m"}]},"spec":{"volumes":[{"name":"v","hostPath":{"path":"/x"}}],"containers":null,"affinity":{},"tolerations":[{},{"key":"k"}],"overhead":{"cpu":"0"}},"status":{}}

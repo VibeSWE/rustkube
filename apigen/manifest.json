@@ -1,0 +1,113 @@
+{
+  "ir": "apigen/ir/v1.37.3",
+  "crates": [
+    {
+      "name": "rk-api-meta",
+      "out_dir": "apigen/out/rk-api-meta",
+      "rust_path": "rk_api_meta::generated",
+      "schema_module": true,
+      "schema_path": "super::schema",
+      "wellknown_path": "crate::wellknown",
+      "groups": ["meta/v1"]
+    },
+    {
+      "name": "rk-api-core",
+      "out_dir": "apigen/out/rk-api-core",
+      "rust_path": "rk_api_core::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["core/v1"]
+    },
+    {
+      "name": "rk-api-apps",
+      "out_dir": "apigen/out/rk-api-apps",
+      "rust_path": "rk_api_apps::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["apps/v1"]
+    },
+    {
+      "name": "rk-api-authentication",
+      "out_dir": "apigen/out/rk-api-authentication",
+      "rust_path": "rk_api_authentication::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["authentication/v1"]
+    },
+    {
+      "name": "rk-api-authorization",
+      "out_dir": "apigen/out/rk-api-authorization",
+      "rust_path": "rk_api_authorization::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["authorization/v1"]
+    },
+    {
+      "name": "rk-api-autoscaling",
+      "out_dir": "apigen/out/rk-api-autoscaling",
+      "rust_path": "rk_api_autoscaling::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["autoscaling/v1"]
+    },
+    {
+      "name": "rk-api-coordination",
+      "out_dir": "apigen/out/rk-api-coordination",
+      "rust_path": "rk_api_coordination::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["coordination/v1"]
+    },
+    {
+      "name": "rk-api-discovery",
+      "out_dir": "apigen/out/rk-api-discovery",
+      "rust_path": "rk_api_discovery::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["discovery/v1"]
+    },
+    {
+      "name": "rk-api-events",
+      "out_dir": "apigen/out/rk-api-events",
+      "rust_path": "rk_api_events::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["events/v1"]
+    },
+    {
+      "name": "rk-api-networking",
+      "out_dir": "apigen/out/rk-api-networking",
+      "rust_path": "rk_api_networking::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta", "rk-api-core"],
+      "groups": ["networking/v1"]
+    },
+    {
+      "name": "rk-api-policy",
+      "out_dir": "apigen/out/rk-api-policy",
+      "rust_path": "rk_api_policy::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["policy/v1"]
+    },
+    {
+      "name": "rk-api-rbac",
+      "out_dir": "apigen/out/rk-api-rbac",
+      "rust_path": "rk_api_rbac::generated",
+      "schema_path": "rk_api_meta::generated::schema",
+      "wellknown_path": "rk_api_meta::wellknown",
+      "deps": ["rk-api-meta"],
+      "groups": ["rbac/v1"]
+    }
+  ]
+}

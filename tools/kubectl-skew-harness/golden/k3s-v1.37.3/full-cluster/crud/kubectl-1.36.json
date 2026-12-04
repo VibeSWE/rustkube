@@ -1,0 +1,2166 @@
+{
+ "harness": "kubectl-skew-harness/1",
+ "group": "crud",
+ "graph_node": "test-kubectl-crud",
+ "client": {
+  "tool": "kubectl",
+  "slot": "1.36",
+  "version": "v1.36.7"
+ },
+ "kubectl_for_aux": "v1.36.7",
+ "profile": "full-cluster",
+ "features": [
+  "api",
+  "controllers",
+  "nodes"
+ ],
+ "namespace": "<ns>",
+ "status": "PASS",
+ "counts": {
+  "pass": 71,
+  "fail": 0,
+  "skip": 0
+ },
+ "steps": [
+  {
+   "id": "create-literal",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "configmap",
+    "cm1",
+    "--from-literal=a=1",
+    "--from-literal=b=2",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "ConfigMap",
+    "apiVersion": "v1",
+    "metadata": {
+     "name": "cm1",
+     "namespace": "<ns>",
+     "uid": "<uid:1>",
+     "resourceVersion": "<rv>",
+     "creationTimestamp": "<timestamp>"
+    },
+    "data": {
+     "a": "1",
+     "b": "2"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"1\", \"b\": \"2\"}",
+     "ok": true
+    },
+    {
+     "check": "uid assigned",
+     "ok": true
+    },
+    {
+     "check": "resourceVersion assigned",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "create-stdin",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/cm2\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/cm2']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "create-secret",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "secret",
+    "generic",
+    "s1",
+    "--from-literal=password=hunter2",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "Secret",
+    "apiVersion": "v1",
+    "metadata": {
+     "name": "s1",
+     "namespace": "<ns>",
+     "uid": "<uid:2>",
+     "resourceVersion": "<rv>",
+     "creationTimestamp": "<timestamp>"
+    },
+    "data": {
+     "password": "aHVudGVyMg=="
+    },
+    "type": "Opaque"
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "type == \"Opaque\"",
+     "ok": true
+    },
+    {
+     "check": "data.password == \"aHVudGVyMg==\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "create-service",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "service",
+    "clusterip",
+    "svc1",
+    "--tcp=80:8080",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "Service",
+    "apiVersion": "v1",
+    "metadata": {
+     "name": "svc1",
+     "namespace": "<ns>",
+     "uid": "<uid:3>",
+     "resourceVersion": "<rv>",
+     "creationTimestamp": "<timestamp>",
+     "labels": {
+      "app": "svc1"
+     }
+    },
+    "spec": {
+     "ports": [
+      {
+       "name": "80-8080",
+       "protocol": "TCP",
+       "port": 80,
+       "targetPort": 8080
+      }
+     ],
+     "selector": {
+      "app": "svc1"
+     },
+     "clusterIP": "<ip>",
+     "clusterIPs": [
+      "<ip>"
+     ],
+     "type": "ClusterIP",
+     "sessionAffinity": "None",
+     "ipFamilies": [
+      "IPv4"
+     ],
+     "ipFamilyPolicy": "SingleStack",
+     "internalTrafficPolicy": "Cluster"
+    },
+    "status": {
+     "loadBalancer": {}
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "spec.ports[0].targetPort == 8080",
+     "ok": true
+    },
+    {
+     "check": "spec.type == \"ClusterIP\"",
+     "ok": true
+    },
+    {
+     "check": "clusterIP allocated",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "create-duplicate",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "configmap",
+    "cm1",
+    "--from-literal=a=1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: failed to create configmap: configmaps \"cm1\" already exists\n",
+   "checks": [
+    {
+     "check": "err contains 'configmaps \"cm1\" already exists'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-json",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "cm1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "1",
+     "b": "2"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "cm1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.name == \"cm1\"",
+     "ok": true
+    },
+    {
+     "check": "data.b == \"2\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-yaml",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "cm1",
+    "-o",
+    "yaml"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "apiVersion: v1\ndata:\n  a: \"1\"\n  b: \"2\"\nkind: ConfigMap\nmetadata:\n  creationTimestamp: \"<timestamp>\"\n  name: cm1\n  namespace: <ns>\n  resourceVersion: \"<rv>\"\n  uid: <uid:1>\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'a: \"1\"', 'kind: ConfigMap'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-jsonpath",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "cm1",
+    "-o",
+    "jsonpath={.data.a}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "1",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-go-template",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "cm1",
+    "-o",
+    "go-template={{.data.b}}"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "2",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['2']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-custom-columns",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "cm1",
+    "cm2",
+    "-o",
+    "custom-columns=NAME:.metadata.name,A:.data.a,K:.data.k"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   A        K\ncm1    1        <none>\ncm2    <none>   v\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "get-label-selector",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "tier=web",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/cm2\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/cm2']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-label-selector-set",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "tier in (web,db),tier!=db",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/cm2\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/cm2']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-field-selector",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "--field-selector=metadata.name=cm1",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/cm1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/cm1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-field-selector-bad",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "--field-selector=data.a=1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (BadRequest): Unable to find \"/v1, Resource=configmaps\" that match label selector \"\", field selector \"data.a=1\": \"data.a\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\"\n",
+   "checks": [
+    {
+     "check": "err contains 'BadRequest', '\"data.a\" is not a known field selector'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "nope"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): configmaps \"nope\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'configmaps \"nope\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-ignore-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "nope",
+    "--ignore-not-found"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-table",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "cm1",
+    "cm2"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "NAME   DATA   AGE\ncm1    2      <age>\ncm2    1      <age>\n",
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "get-multi-kind",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap/cm1",
+    "secret/s1",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/cm1\nsecret/s1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/cm1', 'secret/s1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "create-list",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/chunk-0\nconfigmap/chunk-1\nconfigmap/chunk-2\nconfigmap/chunk-3\nconfigmap/chunk-4\nconfigmap/chunk-5\nconfigmap/chunk-6\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/chunk-0', 'configmap/chunk-1', 'configmap/chunk-2', 'configmap/chunk-3', 'configmap/chunk-4', 'configmap/chunk-5', 'configmap/chunk-6']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "get-chunked",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmaps",
+    "-l",
+    "chunk=yes",
+    "--chunk-size=2",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/chunk-0\nconfigmap/chunk-1\nconfigmap/chunk-2\nconfigmap/chunk-3\nconfigmap/chunk-4\nconfigmap/chunk-5\nconfigmap/chunk-6\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/chunk-0', 'configmap/chunk-1', 'configmap/chunk-2', 'configmap/chunk-3', 'configmap/chunk-4', 'configmap/chunk-5', 'configmap/chunk-6']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "page-1",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=chunk%3Dyes&limit=3"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>",
+      "continue": "<continue>"
+     },
+     "items": [
+      {
+       "metadata": {
+        "name": "chunk-0",
+        "namespace": "<ns>",
+        "uid": "<uid:4>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "chunk": "yes"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:i": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:chunk": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "i": "0"
+       }
+      },
+      {
+       "metadata": {
+        "name": "chunk-1",
+        "namespace": "<ns>",
+        "uid": "<uid:5>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "chunk": "yes"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:i": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:chunk": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "i": "1"
+       }
+      },
+      {
+       "metadata": {
+        "name": "chunk-2",
+        "namespace": "<ns>",
+        "uid": "<uid:6>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "chunk": "yes"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:i": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:chunk": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "i": "2"
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "len(body.items) == 3",
+     "ok": true
+    },
+    {
+     "check": "body.metadata.remainingItemCount absent",
+     "ok": true
+    },
+    {
+     "check": "continue token set",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "page-2",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=chunk%3Dyes&limit=3&continue=<cont1>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>",
+      "continue": "<continue>"
+     },
+     "items": [
+      {
+       "metadata": {
+        "name": "chunk-3",
+        "namespace": "<ns>",
+        "uid": "<uid:7>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "chunk": "yes"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:i": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:chunk": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "i": "3"
+       }
+      },
+      {
+       "metadata": {
+        "name": "chunk-4",
+        "namespace": "<ns>",
+        "uid": "<uid:8>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "chunk": "yes"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:i": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:chunk": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "i": "4"
+       }
+      },
+      {
+       "metadata": {
+        "name": "chunk-5",
+        "namespace": "<ns>",
+        "uid": "<uid:9>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "chunk": "yes"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:i": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:chunk": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "i": "5"
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "len(body.items) == 3",
+     "ok": true
+    },
+    {
+     "check": "body.items[0].metadata.name == \"chunk-3\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "page-3",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=chunk%3Dyes&limit=3&continue=<cont2>"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "ConfigMapList",
+     "apiVersion": "v1",
+     "metadata": {
+      "resourceVersion": "<rv>"
+     },
+     "items": [
+      {
+       "metadata": {
+        "name": "chunk-6",
+        "namespace": "<ns>",
+        "uid": "<uid:10>",
+        "resourceVersion": "<rv>",
+        "creationTimestamp": "<timestamp>",
+        "labels": {
+         "chunk": "yes"
+        },
+        "managedFields": [
+         {
+          "manager": "kubectl-create",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "<timestamp>",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+           "f:data": {
+            ".": {},
+            "f:i": {}
+           },
+           "f:metadata": {
+            "f:labels": {
+             ".": {},
+             "f:chunk": {}
+            }
+           }
+          }
+         }
+        ]
+       },
+       "data": {
+        "i": "6"
+       }
+      }
+     ]
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "len(body.items) == 1",
+     "ok": true
+    },
+    {
+     "check": "body.metadata.continue absent",
+     "ok": true
+    },
+    {
+     "check": "body.items[0].metadata.name == \"chunk-6\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "page-unfiltered-remaining",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?limit=1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "status": 200,
+    "n": 1,
+    "remaining": true,
+    "continue": true
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "len(body.items) == 1",
+     "ok": true
+    },
+    {
+     "check": "remainingItemCount set without selectors",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "page-bad-continue",
+   "kind": "http",
+   "compare": "full",
+   "cmd": [
+    "GET",
+    "/api/v1/namespaces/<ns>/configmaps?labelSelector=chunk%3Dyes&limit=3&continue=garbage"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": {
+    "status": 400,
+    "headers": {
+     "cache-control": "no-cache, private",
+     "content-type": "application/json"
+    },
+    "body": {
+     "kind": "Status",
+     "apiVersion": "v1",
+     "metadata": {},
+     "status": "Failure",
+     "message": "invalid continue token: continue key is not valid: invalid character '\\u0081' looking for beginning of value",
+     "reason": "BadRequest",
+     "code": 400
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "status == 400",
+     "ok": true
+    },
+    {
+     "check": "body.reason == \"BadRequest\"",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "replace",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "replace",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/cm1 replaced\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/cm1 replaced'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "replace-verify",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "cm1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "a": "10"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "name": "cm1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:1>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data == {\"a\": \"10\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "replace-stale-rv",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "replace",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (Conflict): error when replacing \"STDIN\": Operation cannot be fulfilled on configmaps \"cm1\": the object has been modified; please apply your changes to the latest version and try again\n",
+   "checks": [
+    {
+     "check": "err contains 'the object has been modified'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "replace-force",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "replace",
+    "--force",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"cm1\" deleted from <ns> namespace\nconfigmap/cm1 replaced\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/cm1 replaced'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "validate-strict",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "--validate=strict"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (BadRequest): error when creating \"STDIN\": ConfigMap in version \"v1\" cannot be handled as a ConfigMap: strict decoding error: unknown field \"bogus\"\n",
+   "checks": [
+    {
+     "check": "err contains 'unknown field \"bogus\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "validate-warn",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "--validate=warn"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/bad2 created\n",
+   "stderr": "Warning: unknown field \"bogus\"\n",
+   "checks": [
+    {
+     "check": "out contains 'configmap/bad2 created'",
+     "ok": true
+    },
+    {
+     "check": "err contains 'unknown field \"bogus\"'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "validate-ignore",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "--validate=ignore"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/bad3 created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/bad3 created'",
+     "ok": true
+    },
+    {
+     "check": "err lacks 'bogus'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "validate-invalid-name",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "configmap",
+    "Bad_Name"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "error: failed to create configmap: ConfigMap \"Bad_Name\" is invalid: metadata.name: Invalid value: \"Bad_Name\": a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')\n",
+   "checks": [
+    {
+     "check": "err contains 'Invalid value', 'Bad_Name'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "dry-run-server",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "configmap",
+    "dry",
+    "--from-literal=x=1",
+    "--dry-run=server",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "ConfigMap",
+    "apiVersion": "v1",
+    "metadata": {
+     "name": "dry",
+     "namespace": "<ns>",
+     "uid": "<uid:11>",
+     "creationTimestamp": "<timestamp>"
+    },
+    "data": {
+     "x": "1"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "data.x == \"1\"",
+     "ok": true
+    },
+    {
+     "check": "dry-run assigns uid",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "dry-run-not-persisted",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "dry"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): configmaps \"dry\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "dry-run-client",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "configmap",
+    "dry2",
+    "--from-literal=x=1",
+    "--dry-run=client",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "ConfigMap",
+    "apiVersion": "v1",
+    "metadata": {
+     "name": "dry2",
+     "namespace": "<ns>"
+    },
+    "data": {
+     "x": "1"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.uid absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "cm2"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"cm2\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"cm2\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete-force",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "cm1",
+    "--grace-period=0",
+    "--force"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"cm1\" force deleted from <ns> namespace\n",
+   "stderr": "Warning: Immediate deletion does not wait for confirmation that the running resource has been terminated. The resource may continue to run on the cluster indefinitely.\n",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"cm1\" force deleted'",
+     "ok": true
+    },
+    {
+     "check": "err contains 'Immediate deletion'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete-selector",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmaps",
+    "-l",
+    "chunk=yes"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"chunk-0\" deleted from <ns> namespace\nconfigmap \"chunk-1\" deleted from <ns> namespace\nconfigmap \"chunk-2\" deleted from <ns> namespace\nconfigmap \"chunk-3\" deleted from <ns> namespace\nconfigmap \"chunk-4\" deleted from <ns> namespace\nconfigmap \"chunk-5\" deleted from <ns> namespace\nconfigmap \"chunk-6\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"chunk-0\" deleted', 'configmap \"chunk-1\" deleted', 'configmap \"chunk-2\" deleted', 'configmap \"chunk-3\" deleted', 'configmap \"chunk-4\" deleted', 'configmap \"chunk-5\" deleted', 'configmap \"chunk-6\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "nope"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): configmaps \"nope\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'configmaps \"nope\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete-ignore-not-found",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "nope",
+    "--ignore-not-found"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete-dry-run",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "secret",
+    "s1",
+    "--dry-run=server"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "secret \"s1\" deleted from <ns> namespace (server dry run)\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'secret \"s1\" deleted', '(server dry run)'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "delete-dry-run-kept",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "secret",
+    "s1",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "secret/s1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['secret/s1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "cascade-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps/cas created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps/cas created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "cascade-rs-exists",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "replicasets",
+    "-l",
+    "app=cas",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "one ReplicaSet created",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "cascade-orphan",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "deployment",
+    "cas",
+    "--cascade=orphan"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "deployment.apps \"cas\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'deployment.apps \"cas\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "cascade-orphan-rs-kept",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "replicasets",
+    "-l",
+    "app=cas",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "items": [
+     {
+      "apiVersion": "apps/v1",
+      "kind": "ReplicaSet",
+      "metadata": {
+       "creationTimestamp": "<timestamp>",
+       "generation": 1,
+       "labels": {
+        "app": "cas",
+        "pod-template-hash": "<hash>"
+       },
+       "name": "cas-<hash>",
+       "namespace": "<ns>",
+       "resourceVersion": "<rv>",
+       "uid": "<uid:12>"
+      },
+      "spec": {
+       "replicas": 0,
+       "selector": {
+        "matchLabels": {
+         "app": "cas",
+         "pod-template-hash": "<hash>"
+        }
+       },
+       "template": {
+        "metadata": {
+         "labels": {
+          "app": "cas",
+          "pod-template-hash": "<hash>"
+         }
+        },
+        "spec": {
+         "containers": [
+          {
+           "image": "registry.k8s.io/pause:3.10.1",
+           "imagePullPolicy": "IfNotPresent",
+           "name": "app",
+           "resources": {},
+           "terminationMessagePath": "/dev/termination-log",
+           "terminationMessagePolicy": "File"
+          }
+         ],
+         "dnsPolicy": "ClusterFirst",
+         "restartPolicy": "Always",
+         "schedulerName": "default-scheduler",
+         "securityContext": {},
+         "terminationGracePeriodSeconds": 1
+        }
+       }
+      }
+     }
+    ],
+    "kind": "List",
+    "metadata": {
+     "resourceVersion": ""
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "len(items) == 1",
+     "ok": true
+    },
+    {
+     "check": "items[0].metadata.ownerReferences absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "cascade-foreground",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "replicasets",
+    "-l",
+    "app=cas",
+    "--cascade=foreground",
+    "--timeout=60s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "replicaset.apps \"cas-<hash>\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "replicaset deleted",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "cascade-foreground-gone",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "replicasets",
+    "-l",
+    "app=cas",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == []",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "gc-owner",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "configmap",
+    "owner",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "kind": "ConfigMap",
+    "apiVersion": "v1",
+    "metadata": {
+     "name": "owner",
+     "namespace": "<ns>",
+     "uid": "<uid:13>",
+     "resourceVersion": "<rv>",
+     "creationTimestamp": "<timestamp>"
+    }
+   },
+   "stderr": "",
+   "checks": []
+  },
+  {
+   "id": "gc-dependent",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/dependent\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['configmap/dependent']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "gc-delete-owner",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "owner"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"owner\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"owner\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "gc-dependent-collected",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "dependent"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): configmaps \"dependent\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "k": "v"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "finalizers": [
+      "skew.rustkube.dev/hold"
+     ],
+     "name": "fin1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:14>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "metadata.finalizers == [\"skew.rustkube.dev/hold\"]",
+     "ok": true
+    },
+    {
+     "check": "metadata.deletionTimestamp absent",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "fin1",
+    "--wait=false"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"fin1\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"fin1\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-terminating",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "fin1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": {
+    "apiVersion": "v1",
+    "data": {
+     "k": "v"
+    },
+    "kind": "ConfigMap",
+    "metadata": {
+     "creationTimestamp": "<timestamp>",
+     "deletionGracePeriodSeconds": 0,
+     "deletionTimestamp": "<timestamp>",
+     "finalizers": [
+      "skew.rustkube.dev/hold"
+     ],
+     "name": "fin1",
+     "namespace": "<ns>",
+     "resourceVersion": "<rv>",
+     "uid": "<uid:14>"
+    }
+   },
+   "stderr": "",
+   "checks": [
+    {
+     "check": "deletionTimestamp set",
+     "ok": true
+    },
+    {
+     "check": "metadata.deletionGracePeriodSeconds == 0",
+     "ok": true
+    },
+    {
+     "check": "metadata.finalizers == [\"skew.rustkube.dev/hold\"]",
+     "ok": true
+    },
+    {
+     "check": "data == {\"k\": \"v\"}",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-update-while-terminating",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "label",
+    "configmap",
+    "fin1",
+    "still=here"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/fin1 labeled\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/fin1 labeled'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-add-finalizer-rejected",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "fin1",
+    "--type=json",
+    "-p",
+    "[{\"op\":\"add\",\"path\":\"/metadata/finalizers/-\",\"value\":\"skew.rustkube.dev/late\"}]"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "The ConfigMap \"fin1\" is invalid: metadata.finalizers: Forbidden: no new finalizers can be added if the object is being deleted, found new finalizers []string{\"skew.rustkube.dev/late\"}\n",
+   "checks": [
+    {
+     "check": "err contains 'Forbidden', 'no new finalizers can be added if the object is being deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-delete-again",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "configmap",
+    "fin1",
+    "--wait=false"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap \"fin1\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap \"fin1\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-remove-finalizer",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "patch",
+    "configmap",
+    "fin1",
+    "--type=json",
+    "-p",
+    "[{\"op\":\"remove\",\"path\":\"/metadata/finalizers\"}]"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "configmap/fin1 patched\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'configmap/fin1 patched'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "fin-gone",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "configmap",
+    "fin1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): configmaps \"fin1\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'configmaps \"fin1\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pending-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/grace-pending created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod/grace-pending created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pending-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "pod",
+    "grace-pending",
+    "--grace-period=30",
+    "--wait=false"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod \"grace-pending\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod \"grace-pending\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pending-gone",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "pod",
+    "grace-pending"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): pods \"grace-pending\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"grace-pending\" not found'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pod-create",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "create",
+    "-f",
+    "-"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/grace1 created\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod/grace1 created'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pod-ready",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "wait",
+    "--for=condition=Ready",
+    "pod/grace1",
+    "--timeout=180s"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": []
+  },
+  {
+   "id": "grace-pod-delete",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "delete",
+    "pod",
+    "grace1",
+    "--grace-period=60",
+    "--wait=false"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod \"grace1\" deleted from <ns> namespace\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "out contains 'pod \"grace1\" deleted'",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pod-terminating",
+   "kind": "kubectl",
+   "compare": "rc",
+   "cmd": [
+    "get",
+    "pod",
+    "grace1",
+    "-o",
+    "json"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "deletionTimestamp set",
+     "ok": true
+    },
+    {
+     "check": "metadata.deletionGracePeriodSeconds == 60",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pod-still-there",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "pod",
+    "grace1",
+    "-o",
+    "name"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": "pod/grace1\n",
+   "stderr": "",
+   "checks": [
+    {
+     "check": "stdout lines == ['pod/grace1']",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pod-shorten",
+   "kind": "http",
+   "compare": "rc",
+   "cmd": [
+    "DELETE",
+    "/api/v1/namespaces/<ns>/pods/grace1"
+   ],
+   "status": "pass",
+   "rc": 0,
+   "stdout": null,
+   "stderr": null,
+   "checks": [
+    {
+     "check": "status == 200",
+     "ok": true
+    },
+    {
+     "check": "body.metadata.deletionGracePeriodSeconds == 1",
+     "ok": true
+    },
+    {
+     "check": "deletionTimestamp set",
+     "ok": true
+    }
+   ]
+  },
+  {
+   "id": "grace-pod-gone",
+   "kind": "kubectl",
+   "compare": "full",
+   "cmd": [
+    "get",
+    "pod",
+    "grace1"
+   ],
+   "status": "pass",
+   "rc": 1,
+   "stdout": "",
+   "stderr": "Error from server (NotFound): pods \"grace1\" not found\n",
+   "checks": [
+    {
+     "check": "err contains 'pods \"grace1\" not found'",
+     "ok": true
+    }
+   ]
+  }
+ ]
+}
