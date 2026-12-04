@@ -14,27 +14,33 @@
 //! 4. **Reserve** — [`VolumeBinder::assume_pod_volumes`] writes assumed PV
 //!    `claimRef`s / PVC `selected-node` annotations into the
 //!    [`AssumeCache`]s, so a concurrent cycle can never match the same PV.
-//! 5. **Unreserve** — [`VolumeBinder::revert`] on bind failure / preemption.
+//! 5. **Unreserve** — [`VolumeBinder::revert`] on bind failure / preemption
+//!    (only the entries the plan's [`AssumeOwner`] assumed are released).
 //! 6. **PreBind** — the caller persists the [`BindPlan`] and polls
-//!    [`check_static_binding`] / [`check_provisioned_claim`] until the PV
-//!    controller (or provisioner) completed every binding.
+//!    [`check_static_binding`] / [`check_provisioned_claim`] (against the
+//!    **current** node labels) until the PV controller (or provisioner)
+//!    completed every binding — both halves, with the expected UIDs.
+//!
+//! A pod mounting one claim through several volumes references it once:
+//! claims are validated per reference, then deduplicated by name.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
-use rk_api_storage::{CSIDriver, CSINode, CSIStorageCapacity, StorageClass};
+use rk_api_storage::{CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment};
 
-use crate::assume::AssumeCache;
+use crate::assume::{AssumeCache, AssumeOwner};
 use crate::claims::{
     annotation, bind_volume_to_claim, claim_class, claim_is_for_pod, claim_request_nanos,
     is_claim_fully_bound, is_delay_binding_mode, pod_claim_names, pv_capacity_nanos, pv_class,
     set_annotation,
 };
 use crate::consts::{
-    ANN_SELECTED_NODE, ERR_REASON_BIND_CONFLICT, ERR_REASON_MAX_VOLUME_COUNT,
-    ERR_REASON_NODE_CONFLICT, ERR_REASON_NOT_ENOUGH_SPACE, ERR_REASON_PV_NOT_EXIST,
-    ERR_UNBOUND_IMMEDIATE, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE,
+    ANN_SELECTED_NODE, CLAIM_BOUND, CLAIM_LOST, ERR_REASON_BIND_CONFLICT,
+    ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT, ERR_REASON_NOT_ENOUGH_SPACE,
+    ERR_REASON_PV_NOT_EXIST, ERR_UNBOUND_IMMEDIATE, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE,
+    VOLUME_BOUND,
 };
 use crate::matching::{MatchNode, find_matching_volume};
 use crate::topology::{pv_node_affinity_matches, topology_terms_match};
@@ -131,6 +137,14 @@ pub enum PreFilterError {
     },
     /// [`ERR_UNBOUND_IMMEDIATE`].
     UnboundImmediate,
+    /// The claim is `Lost` (its volume vanished or is bound elsewhere) —
+    /// rejected even while `spec.volumeName` / `bind-completed` remain set.
+    ClaimLost {
+        /// Claim name.
+        claim: String,
+        /// `spec.volumeName` (may be empty).
+        volume: String,
+    },
 }
 
 impl PreFilterError {
@@ -144,6 +158,9 @@ impl PreFilterError {
                 format!("PVC {claim} was not created for pod {pod} (pod is not owner)")
             }
             Self::UnboundImmediate => ERR_UNBOUND_IMMEDIATE.to_owned(),
+            Self::ClaimLost { claim, volume } => format!(
+                "persistentvolumeclaim \"{claim}\" bound to non-existent persistentvolume \"{volume}\""
+            ),
         }
     }
 }
@@ -183,28 +200,41 @@ impl PodVolumes {
     }
 }
 
-/// Reserved bindings to persist in PreBind.
+/// One reserved static binding.
+#[derive(Clone, Debug)]
+pub struct PlannedBinding {
+    /// The PV with `claimRef` pointing at [`Self::pvc`].
+    pub pv: PersistentVolume,
+    /// The claim (cache version at Reserve).
+    pub pvc: Arc<PersistentVolumeClaim>,
+    /// `true` when this plan assumed (owns) the PV and PreBind must write
+    /// it; `false` when the PV already pointed at the claim (e.g. another
+    /// pod sharing the claim reserved it): PreBind only waits.
+    pub owned: bool,
+}
+
+/// One reserved dynamic provisioning.
+#[derive(Clone, Debug)]
+pub struct PlannedProvision {
+    /// The claim annotated with `volume.kubernetes.io/selected-node`.
+    pub pvc: PersistentVolumeClaim,
+    /// `true` when this plan assumed (owns) the annotation and PreBind must
+    /// write it; `false` when the claim already selected the node.
+    pub owned: bool,
+}
+
+/// Reserved bindings to persist in PreBind. PreBind re-resolves the node's
+/// **current** labels for every completion check (never Reserve-time ones).
 #[derive(Clone, Debug)]
 pub struct BindPlan {
     /// Selected node.
     pub node: String,
-    /// Node labels at Reserve time (PreBind re-checks PV node affinity).
-    pub node_labels: BTreeMap<String, String>,
-    /// `(assumed PV with claimRef, claim)` per static binding.
-    pub static_bindings: Vec<(PersistentVolume, Arc<PersistentVolumeClaim>)>,
-    /// Assumed claims annotated with `volume.kubernetes.io/selected-node`.
-    pub provisions: Vec<PersistentVolumeClaim>,
-}
-
-impl BindPlan {
-    /// Node view of the plan's node.
-    #[must_use]
-    pub fn node_view(&self) -> NodeView<'_> {
-        NodeView {
-            name: &self.node,
-            labels: &self.node_labels,
-        }
-    }
+    /// The reserving attempt (Unreserve releases only its own entries).
+    pub owner: AssumeOwner,
+    /// Static bindings.
+    pub static_bindings: Vec<PlannedBinding>,
+    /// Dynamic provisionings.
+    pub provisions: Vec<PlannedProvision>,
 }
 
 /// Result of a PreBind completion check.
@@ -221,9 +251,36 @@ pub enum BindingCheck {
 #[derive(Clone, Debug, Default)]
 struct PodRefs {
     namespace: String,
+    /// Deduplicated claim names.
     claims: Vec<String>,
     /// `(driver, handle)` of inline CSI volumes.
     inline: Vec<(String, String)>,
+    /// claim → `(driver, handle)` chosen at Reserve for a not-yet-bound
+    /// claim (static: the chosen PV's `spec.csi`; dynamic: provisioner).
+    planned: BTreeMap<String, (String, String)>,
+}
+
+impl PodRefs {
+    fn of(pod: &Pod) -> Self {
+        let mut claims: Vec<String> = pod_claim_names(pod).into_iter().map(|c| c.claim).collect();
+        claims.sort_unstable();
+        claims.dedup();
+        Self {
+            namespace: pod.metadata.namespace.clone(),
+            claims,
+            inline: inline_csi(pod),
+            planned: BTreeMap::new(),
+        }
+    }
+}
+
+/// A live `VolumeAttachment` (CSI limit accounting).
+#[derive(Clone, Debug)]
+struct VaRef {
+    node: String,
+    driver: String,
+    pv: Option<String>,
+    inline_handle: Option<String>,
 }
 
 /// `namespace/name` cache key.
@@ -250,6 +307,8 @@ pub struct VolumeBinder {
     node_pods: HashMap<String, BTreeMap<String, PodRefs>>,
     /// pod UID -> node.
     pod_nodes: HashMap<String, String>,
+    /// `VolumeAttachment` name -> attachment (occupies a CSI slot).
+    attachments: HashMap<String, VaRef>,
 }
 
 impl VolumeBinder {
@@ -301,6 +360,30 @@ impl VolumeBinder {
         set_or_remove(&mut self.capacities, key, cap);
     }
 
+    /// Informer add / update / delete (`None`) of a `VolumeAttachment`: a
+    /// live attachment occupies a CSI slot on its node (even with no pod).
+    pub fn set_attachment(&mut self, name: &str, va: Option<&VolumeAttachment>) {
+        let Some(va) = va else {
+            self.attachments.remove(name);
+            return;
+        };
+        let src = &va.spec.source;
+        let inline_handle = src
+            .inline_volume_spec
+            .as_deref()
+            .and_then(|s| s.persistent_volume_source.csi.as_deref())
+            .map(|c| c.volume_handle.clone());
+        self.attachments.insert(
+            name.to_owned(),
+            VaRef {
+                node: va.spec.node_name.clone(),
+                driver: va.spec.attacher.clone(),
+                pv: src.persistent_volume_name.clone(),
+                inline_handle,
+            },
+        );
+    }
+
     /// Latest (possibly assumed) PV.
     #[must_use]
     pub fn pv(&self, name: &str) -> Option<&Arc<PersistentVolume>> {
@@ -325,28 +408,53 @@ impl VolumeBinder {
         self.pvcs.is_assumed(&pvc_key(namespace, name))
     }
 
+    /// Owner of the PV's assumed version.
+    #[must_use]
+    pub fn pv_owner(&self, name: &str) -> Option<&AssumeOwner> {
+        self.pvs.owner(name)
+    }
+
+    /// Owner of the PVC's assumed version.
+    #[must_use]
+    pub fn pvc_owner(&self, namespace: &str, name: &str) -> Option<&AssumeOwner> {
+        self.pvcs.owner(&pvc_key(namespace, name))
+    }
+
     /// StorageClass by name.
     #[must_use]
     pub fn class(&self, name: &str) -> Option<&Arc<StorageClass>> {
         self.classes.get(name)
     }
 
-    /// Records that `pod` runs (or is assumed) on `node` (CSI limits).
+    /// Records that `pod` runs (or is assumed) on `node` (CSI limits). The
+    /// volumes planned at Reserve are kept for the same incarnation on the
+    /// same node (the claims may not be observed bound yet).
     pub fn set_pod_node(&mut self, pod: &Pod, node: &str) {
         let uid = pod.metadata.uid.clone();
         if self.pod_nodes.get(&uid).is_some_and(|n| n != node) {
             self.remove_pod(&uid);
         }
-        let refs = PodRefs {
-            namespace: pod.metadata.namespace.clone(),
-            claims: pod_claim_names(pod).into_iter().map(|c| c.claim).collect(),
-            inline: inline_csi(pod),
-        };
-        self.node_pods
-            .entry(node.to_owned())
-            .or_default()
-            .insert(uid.clone(), refs);
+        let mut refs = PodRefs::of(pod);
+        let pods = self.node_pods.entry(node.to_owned()).or_default();
+        if let Some(old) = pods.get_mut(&uid) {
+            refs.planned = core::mem::take(&mut old.planned);
+        }
+        pods.insert(uid.clone(), refs);
         self.pod_nodes.insert(uid, node.to_owned());
+    }
+
+    /// Reserve: records `pod` on `node` with the CSI volumes `vols` plans
+    /// for its not-yet-bound claims, so later cycles charge them.
+    pub fn reserve_pod_node(&mut self, pod: &Pod, node: &str, vols: &PodVolumes) {
+        let planned = self.planned_volumes(&pod.metadata.namespace, vols);
+        self.set_pod_node(pod, node);
+        if let Some(refs) = self
+            .node_pods
+            .get_mut(node)
+            .and_then(|p| p.get_mut(&pod.metadata.uid))
+        {
+            refs.planned = planned;
+        }
     }
 
     /// Forgets a pod's node volume usage.
@@ -374,9 +482,10 @@ impl VolumeBinder {
         let ns = &pod.metadata.namespace;
         let mut out = PodClaims::default();
         let mut immediate = false;
-        for c in names {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for c in &names {
             let Some(pvc) = self.pvcs.get(&pvc_key(ns, &c.claim)) else {
-                return Err(PreFilterError::ClaimNotFound(c.claim));
+                return Err(PreFilterError::ClaimNotFound(c.claim.clone()));
             };
             if c.ephemeral && !claim_is_for_pod(pod, pvc) {
                 return Err(PreFilterError::ClaimNotOwned {
@@ -385,7 +494,17 @@ impl VolumeBinder {
                 });
             }
             if pvc.metadata.deletion_timestamp.is_some() {
-                return Err(PreFilterError::ClaimBeingDeleted(c.claim));
+                return Err(PreFilterError::ClaimBeingDeleted(c.claim.clone()));
+            }
+            if pvc.status.phase == CLAIM_LOST {
+                return Err(PreFilterError::ClaimLost {
+                    claim: c.claim.clone(),
+                    volume: pvc.spec.volume_name.clone(),
+                });
+            }
+            // Every reference is validated; each claim is classified once.
+            if !seen.insert(c.claim.as_str()) {
+                continue;
             }
             if is_claim_fully_bound(pvc) {
                 out.bound.push(Arc::clone(pvc));
@@ -414,6 +533,10 @@ impl VolumeBinder {
         let mut reasons = ConflictReasons::default();
         let mut vols = PodVolumes::default();
         for pvc in &claims.bound {
+            if pvc.status.phase == CLAIM_LOST {
+                reasons.insert(ConflictReasons::PV_NOT_EXIST);
+                break;
+            }
             match self.pvs.get(&pvc.spec.volume_name) {
                 None => {
                     reasons.insert(ConflictReasons::PV_NOT_EXIST);
@@ -575,34 +698,117 @@ impl VolumeBinder {
         })
     }
 
-    /// `(driver, handle)` of one claim for CSI limit accounting.
-    fn csi_volume_of(&self, ns: &str, claim: &str) -> Option<(String, String)> {
-        let pvc = self.pvcs.get(&pvc_key(ns, claim))?;
-        if !pvc.spec.volume_name.is_empty() {
-            let pv = self.pvs.get(&pvc.spec.volume_name)?;
-            let csi = pv.spec.persistent_volume_source.csi.as_deref()?;
-            return Some((csi.driver.clone(), csi.volume_handle.clone()));
-        }
+    /// `(provisioner, unbound-<key>)` of a claim left to dynamic
+    /// provisioning (`None` for static-only / unknown classes).
+    fn provisioner_volume(
+        &self,
+        ns: &str,
+        pvc: &PersistentVolumeClaim,
+    ) -> Option<(String, String)> {
         let class = self.classes.get(claim_class(pvc))?;
+        let prov = class.provisioner.as_str();
+        if prov.is_empty() || prov == NOT_SUPPORTED_PROVISIONER {
+            return None;
+        }
         Some((
-            class.provisioner.clone(),
-            format!("unbound-{}", pvc_key(ns, claim)),
+            prov.to_owned(),
+            format!("unbound-{}", pvc_key(ns, &pvc.metadata.name)),
         ))
+    }
+
+    /// claim → `(driver, handle)` planned by `vols`: the chosen PV's
+    /// `spec.csi` for static bindings (never the class provisioner, which is
+    /// `kubernetes.io/no-provisioner` for static classes), the provisioner
+    /// for dynamic provisionings.
+    fn planned_volumes(&self, ns: &str, vols: &PodVolumes) -> BTreeMap<String, (String, String)> {
+        let mut out = BTreeMap::new();
+        for b in &vols.static_bindings {
+            if let Some(csi) = b.pv.spec.persistent_volume_source.csi.as_deref() {
+                out.insert(
+                    b.pvc.metadata.name.clone(),
+                    (csi.driver.clone(), csi.volume_handle.clone()),
+                );
+            }
+        }
+        for c in &vols.dynamic_provisions {
+            if let Some(v) = self.provisioner_volume(ns, c) {
+                out.insert(c.metadata.name.clone(), v);
+            }
+        }
+        out
+    }
+
+    /// `(driver, handle)` of one claim for CSI limit accounting: the bound
+    /// PV, else the Reserve-time plan, else the class provisioner.
+    fn csi_volume_of(&self, refs: &PodRefs, claim: &str) -> Option<(String, String)> {
+        let pvc = self.pvcs.get(&pvc_key(&refs.namespace, claim));
+        if let Some(pvc) = pvc.filter(|p| !p.spec.volume_name.is_empty()) {
+            if let Some(pv) = self.pvs.get(&pvc.spec.volume_name) {
+                let csi = pv.spec.persistent_volume_source.csi.as_deref()?;
+                return Some((csi.driver.clone(), csi.volume_handle.clone()));
+            }
+        }
+        if let Some(v) = refs.planned.get(claim) {
+            return Some(v.clone());
+        }
+        let pvc = pvc?;
+        if !pvc.spec.volume_name.is_empty() {
+            return None;
+        }
+        self.provisioner_volume(&refs.namespace, pvc)
     }
 
     fn pod_csi_volumes(&self, refs: &PodRefs, out: &mut BTreeSet<(String, String)>) {
         for c in &refs.claims {
-            if let Some(v) = self.csi_volume_of(&refs.namespace, c) {
+            if let Some(v) = self.csi_volume_of(refs, c) {
                 out.insert(v);
             }
         }
         out.extend(refs.inline.iter().cloned());
     }
 
+    /// `(driver, handle)` occupied by an attachment.
+    fn attachment_volume(&self, name: &str, va: &VaRef) -> (String, String) {
+        if let Some(h) = &va.inline_handle {
+            return (va.driver.clone(), h.clone());
+        }
+        if let Some(pv) = &va.pv {
+            let csi = self
+                .pvs
+                .get(pv)
+                .and_then(|p| p.spec.persistent_volume_source.csi.as_deref());
+            return match csi {
+                Some(c) => (c.driver.clone(), c.volume_handle.clone()),
+                None => (va.driver.clone(), format!("pv:{pv}")),
+            };
+        }
+        (va.driver.clone(), format!("va:{name}"))
+    }
+
+    /// Deduplicated union of every CSI volume occupying a slot on `node`:
+    /// live `VolumeAttachment`s, assigned pods' volumes and active scheduler
+    /// reservations (assumed pods with their planned volumes), except the
+    /// pod `skip_uid`.
+    fn node_volumes(&self, node: &str, skip_uid: &str) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        for (name, va) in &self.attachments {
+            if va.node == node {
+                out.insert(self.attachment_volume(name, va));
+            }
+        }
+        for (uid, refs) in self.node_pods.get(node).into_iter().flatten() {
+            if uid != skip_uid {
+                self.pod_csi_volumes(refs, &mut out);
+            }
+        }
+        out
+    }
+
     /// `NodeVolumeLimits` (CSI): `false` when adding the pod's new unique CSI
-    /// volumes would exceed a driver's `CSINode` `allocatable.count`.
+    /// volumes (with `vols`, the claims' static / dynamic plan on this node)
+    /// would exceed a driver's `CSINode` `allocatable.count`.
     #[must_use]
-    pub fn volume_limits_ok(&self, pod: &Pod, node: NodeView<'_>) -> bool {
+    pub fn volume_limits_ok(&self, pod: &Pod, node: NodeView<'_>, vols: &PodVolumes) -> bool {
         let Some(drivers) = self
             .csi_nodes
             .get(node.name)
@@ -610,22 +816,14 @@ impl VolumeBinder {
         else {
             return true;
         };
-        let mine = PodRefs {
-            namespace: pod.metadata.namespace.clone(),
-            claims: pod_claim_names(pod).into_iter().map(|c| c.claim).collect(),
-            inline: inline_csi(pod),
-        };
+        let mut mine = PodRefs::of(pod);
+        mine.planned = self.planned_volumes(&pod.metadata.namespace, vols);
         let mut new_vols = BTreeSet::new();
         self.pod_csi_volumes(&mine, &mut new_vols);
         if new_vols.is_empty() {
             return true;
         }
-        let mut attached = BTreeSet::new();
-        for (uid, refs) in self.node_pods.get(node.name).into_iter().flatten() {
-            if *uid != pod.metadata.uid {
-                self.pod_csi_volumes(refs, &mut attached);
-            }
-        }
+        let attached = self.node_volumes(node.name, &pod.metadata.uid);
         drivers.iter().all(|d| {
             let Some(limit) = d.allocatable.as_deref().and_then(|a| a.count) else {
                 return true;
@@ -666,59 +864,77 @@ impl VolumeBinder {
         i64::try_from(total / n).unwrap_or(0)
     }
 
-    /// Reserve (`AssumePodVolumes`): assumes every static binding's
-    /// `claimRef` and every provisioned claim's `selected-node`. Returns
-    /// `None` when every claim is already bound.
+    /// Reserve (`AssumePodVolumes`): assumes, owned by `owner`, every
+    /// static binding's `claimRef` and every provisioned claim's
+    /// `selected-node`. An entry that already carries the wanted state
+    /// (e.g. reserved by another pod sharing the claim) is planned but not
+    /// owned. Returns `None` when every claim is already bound.
     ///
     /// # Errors
     ///
-    /// An assumption conflicted (everything assumed so far is reverted).
+    /// An assumption conflicted with another owner's reservation or an
+    /// out-of-sync version (everything assumed so far is reverted).
     pub fn assume_pod_volumes(
         &mut self,
         node: NodeView<'_>,
         vols: &PodVolumes,
+        owner: &AssumeOwner,
     ) -> Result<Option<BindPlan>, String> {
         if vols.is_empty() {
             return Ok(None);
         }
         let mut plan = BindPlan {
             node: node.name.to_owned(),
-            node_labels: node.labels.clone(),
+            owner: owner.clone(),
             static_bindings: Vec::with_capacity(vols.static_bindings.len()),
             provisions: Vec::with_capacity(vols.dynamic_provisions.len()),
         };
         for b in &vols.static_bindings {
             let (pv, dirty) = bind_volume_to_claim(&b.pv, &b.pvc);
             if dirty {
-                if let Err(e) = self.pvs.assume(&pv.metadata.name, pv.clone()) {
+                if let Err(e) = self.pvs.assume(&pv.metadata.name, pv.clone(), owner) {
                     self.revert(&plan);
                     return Err(e.0);
                 }
             }
-            plan.static_bindings.push((pv, Arc::clone(&b.pvc)));
+            plan.static_bindings.push(PlannedBinding {
+                pv,
+                pvc: Arc::clone(&b.pvc),
+                owned: dirty,
+            });
         }
         for c in &vols.dynamic_provisions {
+            let already = annotation(&c.metadata, ANN_SELECTED_NODE) == Some(node.name);
             let mut pvc = PersistentVolumeClaim::clone(c);
-            set_annotation(&mut pvc.metadata, ANN_SELECTED_NODE, node.name);
-            let key = pvc_key(&pvc.metadata.namespace, &pvc.metadata.name);
-            if let Err(e) = self.pvcs.assume(&key, pvc.clone()) {
-                self.revert(&plan);
-                return Err(e.0);
+            if !already {
+                set_annotation(&mut pvc.metadata, ANN_SELECTED_NODE, node.name);
+                let key = pvc_key(&pvc.metadata.namespace, &pvc.metadata.name);
+                if let Err(e) = self.pvcs.assume(&key, pvc.clone(), owner) {
+                    self.revert(&plan);
+                    return Err(e.0);
+                }
             }
-            plan.provisions.push(pvc);
+            plan.provisions.push(PlannedProvision {
+                pvc,
+                owned: !already,
+            });
         }
         Ok(Some(plan))
     }
 
-    /// Unreserve (`RevertAssumedPodVolumes`).
-    pub fn revert(&mut self, plan: &BindPlan) {
-        for (pv, _) in &plan.static_bindings {
-            self.pvs.restore(&pv.metadata.name);
+    /// Unreserve (`RevertAssumedPodVolumes`): restores only the entries
+    /// `plan.owner` assumed. Returns `true` when any assumption was released
+    /// (pods parked on those volumes should be woken).
+    pub fn revert(&mut self, plan: &BindPlan) -> bool {
+        let mut released = false;
+        for b in plan.static_bindings.iter().filter(|b| b.owned) {
+            released |= self.pvs.restore(&b.pv.metadata.name, &plan.owner);
         }
-        for pvc in &plan.provisions {
-            self.pvcs
-                .restore(&pvc_key(&pvc.metadata.namespace, &pvc.metadata.name));
+        for p in plan.provisions.iter().filter(|p| p.owned) {
+            let key = pvc_key(&p.pvc.metadata.namespace, &p.pvc.metadata.name);
+            released |= self.pvcs.restore(&key, &plan.owner);
         }
+        released
     }
 }
 
@@ -750,11 +966,61 @@ fn rv(meta: &rk_api_meta::ObjectMeta) -> u64 {
     crate::assume::rv_of(meta)
 }
 
-/// PreBind `checkBindings` for one static binding: `expected` is the PV as
-/// written by PreBind (its `resourceVersion` is the floor for `api_pv`).
+fn claim_ref_matches(pv: &PersistentVolume, pvc: &PersistentVolumeClaim) -> bool {
+    pv.spec.claim_ref.as_deref().is_some_and(|r| {
+        !r.uid.is_empty()
+            && r.uid == pvc.metadata.uid
+            && r.name == pvc.metadata.name
+            && r.namespace == pvc.metadata.namespace
+    })
+}
+
+/// Completion of one bound pair: both halves of the bidirectional binding,
+/// both phases `Bound`, and the PV's node affinity against the **current**
+/// node labels.
+fn check_bound_pair(
+    pv: &PersistentVolume,
+    pvc: &PersistentVolumeClaim,
+    node: NodeView<'_>,
+) -> BindingCheck {
+    if pvc.spec.volume_name != pv.metadata.name {
+        return BindingCheck::Failed(format!(
+            "claim {:?} bound to volume {:?}, not {:?}",
+            pvc.metadata.name, pvc.spec.volume_name, pv.metadata.name
+        ));
+    }
+    if !claim_ref_matches(pv, pvc) {
+        return BindingCheck::Failed(format!(
+            "pv {:?} claimRef does not match claim {:?} (uid {:?})",
+            pv.metadata.name, pvc.metadata.name, pvc.metadata.uid
+        ));
+    }
+    if !pv_node_affinity_matches(pv, node.labels, node.name) {
+        return BindingCheck::Failed(format!(
+            "pv {:?} node affinity doesn't match node {:?}",
+            pv.metadata.name, node.name
+        ));
+    }
+    if pv.status.phase == VOLUME_BOUND && pvc.status.phase == CLAIM_BOUND {
+        BindingCheck::Complete
+    } else {
+        BindingCheck::Pending
+    }
+}
+
+/// PreBind `checkBindings` for one static binding: `expected_pv` is the PV
+/// as written by PreBind (its `resourceVersion` is the floor for `api_pv`),
+/// `expected_pvc` the claim it was reserved for; `node` carries the node's
+/// **current** labels.
+///
+/// Fails when either object vanished or was recreated (UID), the claim is
+/// `Lost`, `claimRef` was reset or points elsewhere, the claim bound
+/// another volume, or the PV's node affinity no longer admits the node.
+/// Complete only once both halves and both phases are `Bound`.
 #[must_use]
 pub fn check_static_binding(
-    expected: &PersistentVolume,
+    expected_pv: &PersistentVolume,
+    expected_pvc: &PersistentVolumeClaim,
     api_pv: Option<&PersistentVolume>,
     api_pvc: Option<&PersistentVolumeClaim>,
     node: NodeView<'_>,
@@ -762,11 +1028,26 @@ pub fn check_static_binding(
     let (Some(pv), Some(pvc)) = (api_pv, api_pvc) else {
         return BindingCheck::Failed(format!(
             "failed to check binding: pv {:?} or its claim not found",
-            expected.metadata.name
+            expected_pv.metadata.name
         ));
     };
-    if rv(&expected.metadata) > rv(&pv.metadata) {
+    if pv.metadata.uid != expected_pv.metadata.uid {
+        return BindingCheck::Failed(format!(
+            "pv {:?} was recreated (uid {:?}, expected {:?})",
+            pv.metadata.name, pv.metadata.uid, expected_pv.metadata.uid
+        ));
+    }
+    if pvc.metadata.uid != expected_pvc.metadata.uid {
+        return BindingCheck::Failed(format!(
+            "claim {:?} was recreated (uid {:?}, expected {:?})",
+            pvc.metadata.name, pvc.metadata.uid, expected_pvc.metadata.uid
+        ));
+    }
+    if rv(&expected_pv.metadata) > rv(&pv.metadata) {
         return BindingCheck::Pending;
+    }
+    if pvc.status.phase == CLAIM_LOST {
+        return BindingCheck::Failed(format!("claim {:?} is Lost", pvc.metadata.name));
     }
     if !pv_node_affinity_matches(pv, node.labels, node.name) {
         return BindingCheck::Failed(format!(
@@ -782,15 +1063,26 @@ pub fn check_static_binding(
     {
         return BindingCheck::Failed(format!("ClaimRef got reset for pv {:?}", pv.metadata.name));
     }
-    if is_claim_fully_bound(pvc) {
-        BindingCheck::Complete
-    } else {
-        BindingCheck::Pending
+    if !claim_ref_matches(pv, pvc) {
+        return BindingCheck::Failed(format!(
+            "pv {:?} is bound to another claim",
+            pv.metadata.name
+        ));
     }
+    if !is_claim_fully_bound(pvc) {
+        return BindingCheck::Pending;
+    }
+    check_bound_pair(pv, pvc, node)
 }
 
 /// PreBind `checkBindings` for one provisioned claim: `expected` is the PVC
-/// as written by PreBind.
+/// as written by PreBind; `api_pv` the PV named by the live claim's
+/// `spec.volumeName`; `node` carries the node's **current** labels.
+///
+/// Fails when the claim vanished or was recreated (UID), is `Lost`, lost /
+/// changed its `selected-node`, or bound a PV whose `claimRef` or node
+/// affinity does not match. Complete only once both halves and both phases
+/// are `Bound`.
 #[must_use]
 pub fn check_provisioned_claim(
     expected: &PersistentVolumeClaim,
@@ -804,8 +1096,17 @@ pub fn check_provisioned_claim(
             expected.metadata.name
         ));
     };
+    if pvc.metadata.uid != expected.metadata.uid {
+        return BindingCheck::Failed(format!(
+            "claim {:?} was recreated (uid {:?}, expected {:?})",
+            pvc.metadata.name, pvc.metadata.uid, expected.metadata.uid
+        ));
+    }
     if rv(&expected.metadata) > rv(&pvc.metadata) {
         return BindingCheck::Pending;
+    }
+    if pvc.status.phase == CLAIM_LOST {
+        return BindingCheck::Failed(format!("claim {:?} is Lost", pvc.metadata.name));
     }
     match annotation(&pvc.metadata, ANN_SELECTED_NODE) {
         None => {
@@ -822,21 +1123,27 @@ pub fn check_provisioned_claim(
         }
         Some(_) => {}
     }
-    if !pvc.spec.volume_name.is_empty() {
-        // A PV not yet observed is tolerated (API propagation delay).
-        let Some(pv) = api_pv else {
-            return BindingCheck::Pending;
-        };
-        if !pv_node_affinity_matches(pv, node.labels, node.name) {
-            return BindingCheck::Failed(format!(
-                "pv {:?} node affinity doesn't match node {:?}",
-                pv.metadata.name, node.name
-            ));
-        }
+    if pvc.spec.volume_name.is_empty() {
+        return BindingCheck::Pending;
     }
-    if is_claim_fully_bound(pvc) {
-        BindingCheck::Complete
-    } else {
-        BindingCheck::Pending
+    // A PV not yet observed is tolerated (API propagation delay).
+    let Some(pv) = api_pv.filter(|pv| pv.metadata.name == pvc.spec.volume_name) else {
+        return BindingCheck::Pending;
+    };
+    if !pv_node_affinity_matches(pv, node.labels, node.name) {
+        return BindingCheck::Failed(format!(
+            "pv {:?} node affinity doesn't match node {:?}",
+            pv.metadata.name, node.name
+        ));
     }
+    if pv.spec.claim_ref.is_some() && !claim_ref_matches(pv, pvc) {
+        return BindingCheck::Failed(format!(
+            "pv {:?} is bound to another claim",
+            pv.metadata.name
+        ));
+    }
+    if !is_claim_fully_bound(pvc) || pv.spec.claim_ref.is_none() {
+        return BindingCheck::Pending;
+    }
+    check_bound_pair(pv, pvc, node)
 }

@@ -9,17 +9,25 @@
 //!   every node that passed `NodeResourcesFit`, memoizing each node's
 //!   [`PodVolumes`] for Reserve, plus the weighted `VolumeBinding` Score.
 //! * [`bind_pod_volumes`]: the async PreBind — persists the reserved
-//!   [`BindPlan`] (PV `claimRef` + `bound-by-controller`, PVC
-//!   `volume.kubernetes.io/selected-node`) with `resourceVersion`
+//!   [`BindPlan`] entries it owns (PV `claimRef` + `bound-by-controller`,
+//!   PVC `volume.kubernetes.io/selected-node`) with `resourceVersion`
 //!   preconditions, then polls until the PV controller / provisioner
-//!   completed every binding (`checkBindings`), failing (→ Unreserve +
-//!   retry) when a binding can no longer complete or `bind_timeout` expires.
+//!   completed every binding (`checkBindings` against the node's
+//!   **current** labels, re-read on every pass), failing (→ Unreserve +
+//!   retry) when a binding can no longer complete, the node vanished, or
+//!   `bind_timeout` expires — the whole write-and-poll operation (every API
+//!   call included) runs under one `timeout_at(deadline)`.
+//!
+//! Storage informer events pass a per-kind `(uid, resourceVersion)` tracker
+//! whose floor is sealed at each kind's seed list `resourceVersion`, so a
+//! startup replay never regresses the seeded snapshot.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rk_api_core::{PersistentVolumeClaim, Pod};
+use rk_api_core::Pod;
+use rk_api_meta::ObjectMeta;
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions};
 use rk_informer::InformerEvent;
 use rk_scheduler_core::{ExtVerdict, FailReason, NodeExtension, NodeId};
@@ -29,10 +37,11 @@ use rk_volume_binding::{
 };
 
 use crate::objects::{
-    CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, PvObject, PvcObject,
-    StorageClassObject,
+    CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, NodeObject, PvObject, PvcObject,
+    StorageClassObject, VolumeAttachmentObject,
 };
 use crate::queue::ClusterEvent;
+use crate::rv::RvTracker;
 
 /// `VolumeBindingArgs` (+ the score weight of the default profile entry).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -72,6 +81,27 @@ pub enum VolumeEvent {
     CsiDriver(InformerEvent<CsiDriverObject>),
     /// `CSIStorageCapacity`.
     Capacity(InformerEvent<CsiStorageCapacityObject>),
+    /// `VolumeAttachment`.
+    Attachment(InformerEvent<VolumeAttachmentObject>),
+}
+
+/// The storage kind of a [`VolumeEvent`] (one `resourceVersion` floor each).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum VolumeKind {
+    /// `PersistentVolumeClaim`.
+    Pvc,
+    /// `PersistentVolume`.
+    Pv,
+    /// `StorageClass`.
+    StorageClass,
+    /// `CSINode`.
+    CsiNode,
+    /// `CSIDriver`.
+    CsiDriver,
+    /// `CSIStorageCapacity`.
+    Capacity,
+    /// `VolumeAttachment`.
+    Attachment,
 }
 
 fn split<T>(ev: &InformerEvent<T>) -> (&Arc<T>, bool) {
@@ -83,12 +113,59 @@ fn split<T>(ev: &InformerEvent<T>) -> (&Arc<T>, bool) {
     }
 }
 
+impl VolumeEvent {
+    /// `(kind, metadata, is_delete)`.
+    fn parts(&self) -> (VolumeKind, &ObjectMeta, bool) {
+        fn p<T>(e: &InformerEvent<T>, m: fn(&T) -> &ObjectMeta) -> (&ObjectMeta, bool) {
+            let (o, del) = split(e);
+            (m(o), del)
+        }
+        let (kind, (meta, del)) = match self {
+            Self::Pvc(e) => (VolumeKind::Pvc, p(e, |o| &o.0.metadata)),
+            Self::Pv(e) => (VolumeKind::Pv, p(e, |o| &o.0.metadata)),
+            Self::StorageClass(e) => (VolumeKind::StorageClass, p(e, |o| &o.0.metadata)),
+            Self::CsiNode(e) => (VolumeKind::CsiNode, p(e, |o| &o.0.metadata)),
+            Self::CsiDriver(e) => (VolumeKind::CsiDriver, p(e, |o| &o.0.metadata)),
+            Self::Capacity(e) => (VolumeKind::Capacity, p(e, |o| &o.0.metadata)),
+            Self::Attachment(e) => (VolumeKind::Attachment, p(e, |o| &o.0.metadata)),
+        };
+        (kind, meta, del)
+    }
+}
+
+/// Per-kind `(uid, resourceVersion)` admission of storage events.
+#[derive(Debug, Default)]
+struct VolumeRv {
+    pvc: RvTracker,
+    pv: RvTracker,
+    class: RvTracker,
+    csi_node: RvTracker,
+    csi_driver: RvTracker,
+    capacity: RvTracker,
+    attachment: RvTracker,
+}
+
+impl VolumeRv {
+    fn get(&mut self, kind: VolumeKind) -> &mut RvTracker {
+        match kind {
+            VolumeKind::Pvc => &mut self.pvc,
+            VolumeKind::Pv => &mut self.pv,
+            VolumeKind::StorageClass => &mut self.class,
+            VolumeKind::CsiNode => &mut self.csi_node,
+            VolumeKind::CsiDriver => &mut self.csi_driver,
+            VolumeKind::Capacity => &mut self.capacity,
+            VolumeKind::Attachment => &mut self.attachment,
+        }
+    }
+}
+
 /// Scheduler-side volume state.
 #[derive(Debug, Default)]
 pub struct VolumeState {
     binder: VolumeBinder,
     node_labels: HashMap<String, Arc<BTreeMap<String, String>>>,
     options: VolumeBindingOptions,
+    rv: VolumeRv,
 }
 
 impl VolumeState {
@@ -99,7 +176,14 @@ impl VolumeState {
             binder: VolumeBinder::new(),
             node_labels: HashMap::new(),
             options,
+            rv: VolumeRv::default(),
         }
+    }
+
+    /// Raises `kind`'s `resourceVersion` floor to its seed list's
+    /// `resourceVersion` (after the lister snapshot was applied).
+    pub fn seal(&mut self, kind: VolumeKind, list_rv: &str) {
+        self.rv.get(kind).seal(list_rv);
     }
 
     /// Options.
@@ -138,8 +222,26 @@ impl VolumeState {
     }
 
     /// Applies a storage informer event; returns the cluster event that may
-    /// make unschedulable pods schedulable.
-    pub fn apply(&mut self, ev: &VolumeEvent) -> ClusterEvent {
+    /// make unschedulable pods schedulable, or `None` when the event was
+    /// dropped as stale (not newer than the last applied / seeded version
+    /// of its key, or a delete of another incarnation).
+    pub fn apply(&mut self, ev: &VolumeEvent) -> Option<ClusterEvent> {
+        let (kind, meta, del) = ev.parts();
+        let key = if meta.namespace.is_empty() {
+            meta.name.clone()
+        } else {
+            rk_volume_binding::pvc_key(&meta.namespace, &meta.name)
+        };
+        let tracker = self.rv.get(kind);
+        let admitted = if del {
+            tracker.admit_delete(&key, &meta.uid, &meta.resource_version)
+        } else {
+            tracker.admit_upsert(&key, &meta.uid, &meta.resource_version)
+        };
+        admitted.then(|| self.apply_admitted(ev))
+    }
+
+    fn apply_admitted(&mut self, ev: &VolumeEvent) -> ClusterEvent {
         let b = &mut self.binder;
         match ev {
             VolumeEvent::Pvc(e) => {
@@ -180,6 +282,15 @@ impl VolumeState {
                 let key = rk_volume_binding::pvc_key(&o.0.metadata.namespace, &o.0.metadata.name);
                 b.set_capacity(&key, (!del).then(|| Arc::new(o.0.clone())));
                 ClusterEvent::CSI_CAPACITY_CHANGE
+            }
+            VolumeEvent::Attachment(e) => {
+                let (o, del) = split(e);
+                b.set_attachment(&o.0.metadata.name, (!del).then_some(&o.0));
+                if del {
+                    ClusterEvent::VOLUME_ATTACHMENT_DELETE
+                } else {
+                    ClusterEvent::NONE
+                }
             }
         }
     }
@@ -243,10 +354,13 @@ impl<'a> VolumeFilter<'a> {
                 name,
                 labels: &labels,
             };
-            if !state.binder.volume_limits_ok(pod, view) {
+            // The node's static / dynamic plan first, so `NodeVolumeLimits`
+            // charges a statically matched PV's own CSI driver.
+            let (reasons, vols) = state.binder.find_pod_volumes(claims, view);
+            if !state.binder.volume_limits_ok(pod, view, &vols) {
                 return (ConflictReasons::MAX_VOLUME_COUNT, PodVolumes::default());
             }
-            state.binder.find_pod_volumes(claims, view)
+            (reasons, vols)
         })
     }
 
@@ -286,8 +400,11 @@ fn prebind_err(what: &str, err: &rk_client_api::ClientError) -> String {
     format!("binding volumes: {what}: {}", err.message())
 }
 
-/// Persists the plan's API updates (upstream `bindAPIUpdate`), returning the
-/// written objects (their `resourceVersion`s are the floor for completion).
+/// Persists the plan's owned API updates (upstream `bindAPIUpdate`),
+/// returning the expected objects per entry: the written object (its
+/// `resourceVersion` is the floor for completion) or, for an entry another
+/// reservation already wrote / owns, the planned object (PreBind only
+/// waits for it).
 async fn write_plan<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -295,22 +412,45 @@ async fn write_plan<C: RkClient>(
 ) -> Result<(Vec<PvObject>, Vec<PvcObject>), String> {
     let opts = UpdateOptions::default();
     let mut pvs = Vec::with_capacity(plan.static_bindings.len());
-    for (pv, _) in &plan.static_bindings {
+    for b in &plan.static_bindings {
+        if !b.owned {
+            pvs.push(PvObject(b.pv.clone()));
+            continue;
+        }
         let out = client
-            .update_typed(ctx, &PvObject(pv.clone()), &opts)
+            .update_typed(ctx, &PvObject(b.pv.clone()), &opts)
             .await
-            .map_err(|e| prebind_err(&format!("update pv {:?}", pv.metadata.name), &e))?;
+            .map_err(|e| prebind_err(&format!("update pv {:?}", b.pv.metadata.name), &e))?;
         pvs.push(out);
     }
     let mut pvcs = Vec::with_capacity(plan.provisions.len());
-    for pvc in &plan.provisions {
+    for p in &plan.provisions {
+        if !p.owned {
+            pvcs.push(PvcObject(p.pvc.clone()));
+            continue;
+        }
         let out = client
-            .update_typed(ctx, &PvcObject(pvc.clone()), &opts)
+            .update_typed(ctx, &PvcObject(p.pvc.clone()), &opts)
             .await
-            .map_err(|e| prebind_err(&format!("update pvc {:?}", pvc.metadata.name), &e))?;
+            .map_err(|e| prebind_err(&format!("update pvc {:?}", p.pvc.metadata.name), &e))?;
         pvcs.push(out);
     }
     Ok((pvs, pvcs))
+}
+
+async fn get_node<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    name: &str,
+) -> Result<Option<NodeObject>, String> {
+    match client
+        .get_typed::<NodeObject>(ctx, NamespaceScope::cluster(), name, &GetOptions::default())
+        .await
+    {
+        Ok(o) => Ok(Some(o)),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(prebind_err("get node", &e)),
+    }
 }
 
 async fn get_pv<C: RkClient>(
@@ -361,66 +501,59 @@ fn fold_check(all: &mut BindingCheck, c: BindingCheck) -> Option<BindingCheck> {
     }
 }
 
-/// Live state of one static binding.
-async fn check_static<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    expected: &PvObject,
-    pvc: &PersistentVolumeClaim,
-    node: NodeView<'_>,
-) -> Result<BindingCheck, String> {
-    let api_pv = get_pv(client, ctx, &expected.0.metadata.name).await?;
-    let api_pvc = get_pvc(client, ctx, &pvc.metadata.namespace, &pvc.metadata.name).await?;
-    Ok(check_static_binding(
-        &expected.0,
-        api_pv.as_ref().map(|o| &o.0),
-        api_pvc.as_ref().map(|o| &o.0),
-        node,
-    ))
-}
-
-/// Live state of one dynamic provisioning.
-async fn check_provision<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    expected: &PvcObject,
-    node: NodeView<'_>,
-) -> Result<BindingCheck, String> {
-    let m = &expected.0.metadata;
-    let api_pvc = get_pvc(client, ctx, &m.namespace, &m.name).await?;
-    let vol = api_pvc
-        .as_ref()
-        .map_or("", |p| p.0.spec.volume_name.as_str());
-    let api_pv = if vol.is_empty() {
-        None
-    } else {
-        get_pv(client, ctx, vol).await?
-    };
-    Ok(check_provisioned_claim(
-        &expected.0,
-        api_pvc.as_ref().map(|o| &o.0),
-        api_pv.as_ref().map(|o| &o.0),
-        node,
-    ))
-}
-
-/// One `checkBindings` pass over live API objects.
+/// One `checkBindings` pass over live API objects: the node is re-read
+/// first, so node affinity is always checked against its current labels
+/// (a vanished node fails the PreBind).
 async fn check_once<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &BindPlan,
     written: &(Vec<PvObject>, Vec<PvcObject>),
 ) -> Result<BindingCheck, String> {
-    let node = plan.node_view();
+    let Some(node_obj) = get_node(client, ctx, &plan.node).await? else {
+        return Ok(BindingCheck::Failed(format!(
+            "node {:?} not found",
+            plan.node
+        )));
+    };
+    let empty = BTreeMap::new();
+    let node = NodeView {
+        name: &plan.node,
+        labels: node_obj.0.metadata.labels.as_ref().unwrap_or(&empty),
+    };
     let mut all = BindingCheck::Complete;
-    for (pv, (_, pvc)) in written.0.iter().zip(plan.static_bindings.iter()) {
-        let c = check_static(client, ctx, pv, pvc, node).await?;
+    for (expected, b) in written.0.iter().zip(plan.static_bindings.iter()) {
+        let api_pv = get_pv(client, ctx, &expected.0.metadata.name).await?;
+        let m = &b.pvc.metadata;
+        let api_pvc = get_pvc(client, ctx, &m.namespace, &m.name).await?;
+        let c = check_static_binding(
+            &expected.0,
+            &b.pvc,
+            api_pv.as_ref().map(|o| &o.0),
+            api_pvc.as_ref().map(|o| &o.0),
+            node,
+        );
         if let Some(failed) = fold_check(&mut all, c) {
             return Ok(failed);
         }
     }
-    for pvc in &written.1 {
-        let c = check_provision(client, ctx, pvc, node).await?;
+    for expected in &written.1 {
+        let m = &expected.0.metadata;
+        let api_pvc = get_pvc(client, ctx, &m.namespace, &m.name).await?;
+        let vol = api_pvc
+            .as_ref()
+            .map_or("", |p| p.0.spec.volume_name.as_str());
+        let api_pv = if vol.is_empty() {
+            None
+        } else {
+            get_pv(client, ctx, vol).await?
+        };
+        let c = check_provisioned_claim(
+            &expected.0,
+            api_pvc.as_ref().map(|o| &o.0),
+            api_pv.as_ref().map(|o| &o.0),
+            node,
+        );
         if let Some(failed) = fold_check(&mut all, c) {
             return Ok(failed);
         }
@@ -428,22 +561,13 @@ async fn check_once<C: RkClient>(
     Ok(all)
 }
 
-/// PreBind (`BindPodVolumes`): writes `plan`, then waits (polling every
-/// `poll_interval`, bounded by `bind_timeout`) until every binding is
-/// complete. Any error means the pod must be unreserved and retried.
-///
-/// # Errors
-///
-/// A write / read failed, a binding can no longer complete (PV `claimRef`
-/// reset, provisioning failed and `selected-node` was cleared, node affinity
-/// changed) or the timeout expired.
-pub async fn bind_pod_volumes<C: RkClient>(
+/// Writes the plan, then polls every `poll_interval` until complete.
+async fn write_and_wait<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &BindPlan,
-    options: VolumeBindingOptions,
+    poll_interval: Duration,
 ) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + options.bind_timeout;
     let written = Box::pin(write_plan(client, ctx, plan)).await?;
     loop {
         match Box::pin(check_once(client, ctx, plan, &written)).await? {
@@ -451,10 +575,39 @@ pub async fn bind_pod_volumes<C: RkClient>(
             BindingCheck::Failed(m) => return Err(format!("binding volumes: {m}")),
             BindingCheck::Pending => {}
         }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err("binding volumes: timed out waiting for the condition".to_owned());
-        }
-        tokio::time::sleep(options.poll_interval.min(deadline - now)).await;
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+/// Message of an expired PreBind.
+pub const PREBIND_TIMEOUT: &str = "binding volumes: timed out waiting for the condition";
+
+/// PreBind (`BindPodVolumes`): writes `plan`, then waits (polling every
+/// `poll_interval`) until every binding is complete. The **entire**
+/// write-and-poll operation — every PV / PVC update and every Node / PV /
+/// PVC `GET` — runs under `timeout_at(now + bind_timeout)`, so a stalled
+/// API call can never hang the bind task. Any error means the pod must be
+/// unreserved and retried.
+///
+/// # Errors
+///
+/// A write / read failed, a binding can no longer complete (PV `claimRef`
+/// reset, a UID changed, provisioning failed and `selected-node` was
+/// cleared, the node vanished or no longer satisfies node affinity) or the
+/// timeout ([`PREBIND_TIMEOUT`]) expired.
+pub async fn bind_pod_volumes<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &BindPlan,
+    options: VolumeBindingOptions,
+) -> Result<(), String> {
+    let work = Box::pin(write_and_wait(client, ctx, plan, options.poll_interval));
+    // An unrepresentable deadline (absurd `bind_timeout`) means "no bound".
+    let Some(deadline) = tokio::time::Instant::now().checked_add(options.bind_timeout) else {
+        return work.await;
+    };
+    match tokio::time::timeout_at(deadline, work).await {
+        Ok(r) => r,
+        Err(_) => Err(PREBIND_TIMEOUT.to_owned()),
     }
 }

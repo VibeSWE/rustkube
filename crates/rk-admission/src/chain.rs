@@ -12,6 +12,8 @@
 //!   6. `TaintNodesByCondition` (add `not-ready:NoSchedule` taint to new Nodes)
 //!   7. `Priority` (resolve `priorityClassName` / default class on Create; preserve on Update)
 //!   8. `DefaultTolerationSeconds` (inject 300s `not-ready` / `unreachable` tolerations)
+//!   9. `StorageObjectInUseProtection` (opt-in: `kubernetes.io/pvc-protection` /
+//!      `kubernetes.io/pv-protection` finalizers on PVC / PV Create)
 //! * **Phase 2 — Validating (`admit_validate`):**
 //!   1. `LimitRanger` (enforce `Container`, `Pod`, and `PersistentVolumeClaim` bounds)
 //!   2. `ServiceAccount` (validate mirror pods, SA existence, mountable secrets, ephemeral containers)
@@ -25,10 +27,10 @@ use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject};
 use crate::plugins::{
     default_toleration_seconds, limit_ranger, namespace_lifecycle, node_restriction, priority,
-    service_account, taint_nodes_by_condition,
+    service_account, storage_object_in_use_protection, taint_nodes_by_condition,
 };
 
-/// Identifiers for every built-in Phase-1 admission plugin and hook.
+/// Identifiers for every built-in admission plugin and hook.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum BuiltinPlugin {
@@ -48,6 +50,9 @@ pub enum BuiltinPlugin {
     DefaultTolerationSeconds = 6,
     /// `NodeRestriction` (`system:node:<name>` node/label/taint/pod/token/lease/PVC isolation).
     NodeRestriction = 7,
+    /// `StorageObjectInUseProtection` (PVC / PV protection finalizers on Create).
+    /// Opt-in: not part of [`AdmissionConfig::all`].
+    StorageObjectInUseProtection = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<BuiltinPlugin>() == 1);
@@ -66,12 +71,13 @@ impl BuiltinPlugin {
             Self::Priority => priority::PLUGIN_NAME,
             Self::DefaultTolerationSeconds => default_toleration_seconds::PLUGIN_NAME,
             Self::NodeRestriction => node_restriction::PLUGIN_NAME,
+            Self::StorageObjectInUseProtection => storage_object_in_use_protection::PLUGIN_NAME,
         }
     }
 
     #[inline]
-    const fn bit(self) -> u8 {
-        1u8 << (self as u8)
+    const fn bit(self) -> u16 {
+        1u16 << (self as u8)
     }
 }
 
@@ -84,8 +90,9 @@ impl fmt::Display for BuiltinPlugin {
 /// Configuration for [`AdmissionChain`] (zero heap allocations, `Copy`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AdmissionConfig {
-    /// Bitmask of enabled [`BuiltinPlugin`]s (all 8 enabled by default).
-    enabled_mask: u8,
+    /// Bitmask of enabled [`BuiltinPlugin`]s (the 8 Phase-1 plugins by
+    /// default; opt-in plugins start disabled).
+    enabled_mask: u16,
     /// Global `ServiceAccount.LimitSecretReferences` override (default `false`;
     /// individual SAs may still opt in via `kubernetes.io/enforce-mountable-secrets: "true"`).
     pub limit_secret_references: bool,
@@ -99,6 +106,9 @@ pub struct AdmissionConfig {
 
 const _: () = assert!(core::mem::size_of::<AdmissionConfig>() <= 32);
 
+/// The 8 Phase-1 plugins [`AdmissionConfig::all`] enables.
+const PHASE1_MASK: u16 = 0x00FF;
+
 impl Default for AdmissionConfig {
     fn default() -> Self {
         Self::all()
@@ -106,11 +116,13 @@ impl Default for AdmissionConfig {
 }
 
 impl AdmissionConfig {
-    /// Configuration with all Phase-1 built-in plugins enabled and upstream defaults.
+    /// Configuration with all Phase-1 built-in plugins enabled and upstream
+    /// defaults (opt-in plugins such as
+    /// [`BuiltinPlugin::StorageObjectInUseProtection`] stay disabled).
     #[must_use]
     pub const fn all() -> Self {
         Self {
-            enabled_mask: u8::MAX,
+            enabled_mask: PHASE1_MASK,
             limit_secret_references: false,
             default_not_ready_toleration_seconds:
                 default_toleration_seconds::DEFAULT_TOLERATION_SECONDS,
@@ -281,6 +293,13 @@ impl AdmissionChain {
                 self.config.default_not_ready_toleration_seconds,
                 self.config.default_unreachable_toleration_seconds,
             );
+        }
+
+        if self
+            .config
+            .is_enabled(BuiltinPlugin::StorageObjectInUseProtection)
+        {
+            storage_object_in_use_protection::mutate(attrs, obj);
         }
 
         Ok(outcome)

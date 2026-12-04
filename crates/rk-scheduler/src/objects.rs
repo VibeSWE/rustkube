@@ -3,7 +3,8 @@
 //! `apps/v1` `ReplicaSet` / `StatefulSet` sources of the system-default
 //! topology-spread selector, and the Track 09 `VolumeBinding` inputs
 //! `PersistentVolumeClaim` / `PersistentVolume` / `StorageClass` /
-//! `CSINode` / `CSIDriver` / `CSIStorageCapacity`) and writes (`Binding`,
+//! `CSINode` / `CSIDriver` / `CSIStorageCapacity` / `VolumeAttachment`) and
+//! writes (`Binding`,
 //! `Event`, PreBind PV / PVC updates), encoded with
 //! `rk-wire` (Kubernetes protobuf envelope or JSON).
 
@@ -12,7 +13,7 @@ use rk_api_core::core_v1::{ReplicationController, Service};
 use rk_api_core::{Binding, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
 use rk_api_meta::schema::Message;
-use rk_api_storage::{CSIDriver, CSINode, CSIStorageCapacity, StorageClass};
+use rk_api_storage::{CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
 };
@@ -233,4 +234,14 @@ typed_object!(
     "csistoragecapacities",
     "CSIStorageCapacity",
     true
+);
+typed_object!(
+    /// `storage.k8s.io/v1` `VolumeAttachment` (`volumeattachments`): a live
+    /// attachment occupies a CSI slot on its node (`NodeVolumeLimits`).
+    VolumeAttachmentObject(VolumeAttachment),
+    "storage.k8s.io",
+    "v1",
+    "volumeattachments",
+    "VolumeAttachment",
+    false
 );

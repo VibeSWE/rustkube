@@ -64,15 +64,15 @@ use rk_scheduler_core::{
     ClusterSnapshot, GenericScheduler, NodeInput, Plugin, PluginSet, PodInfo, PodInput,
     ScheduleOutcome, ScheduleResult, ScheduleScratch, SchedulerConfig,
 };
-use rk_volume_binding::{BindPlan, NodeView, PodVolumes};
-use tokio::sync::mpsc;
+use rk_volume_binding::{AssumeOwner, BindPlan, NodeView, PodVolumes};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::defaults::{DefaultSpreadSources, SpreadSourceEvent, SpreadSourceKind};
 use crate::objects::{
     CsiDriverObject, CsiNodeObject, CsiStorageCapacityObject, NamespaceObject, NodeObject,
     PodObject, PvObject, PvcObject, ReplicaSetObject, ReplicationControllerObject, ServiceObject,
-    StatefulSetObject, StorageClassObject,
+    StatefulSetObject, StorageClassObject, VolumeAttachmentObject,
 };
 use crate::queue::{BackoffPolicy, Clock, ClusterEvent, SchedulingQueue, TokioClock};
 use crate::report::{
@@ -86,7 +86,7 @@ use crate::translate::{
     pod_key, pod_to_input, responsible_for,
 };
 use crate::volume::{
-    VolumeBindingOptions, VolumeEvent, VolumeFilter, VolumeState, bind_pod_volumes,
+    VolumeBindingOptions, VolumeEvent, VolumeFilter, VolumeKind, VolumeState, bind_pod_volumes,
 };
 
 /// Scheduler configuration.
@@ -239,6 +239,10 @@ pub struct BindRequest {
     /// Reserved volume bindings to persist in PreBind (`VolumeBinding`)
     /// before `pods/binding`; `None` when every claim is already bound.
     pub volumes: Option<Arc<BindPlan>>,
+    /// Closed when the pod's bind ticket is retired (pod deleted, replaced
+    /// or no longer ours): an in-flight PreBind is cancelled at once.
+    /// `None` when there is no PreBind work.
+    pub retired: Option<watch::Receiver<()>>,
 }
 
 /// A pod with no feasible node.
@@ -334,6 +338,8 @@ struct BindTicket {
     confirmed: bool,
     /// Reserved volume bindings (reverted on Unreserve).
     volumes: Option<Arc<BindPlan>>,
+    /// Dropped with the ticket: cancels the bind task's in-flight PreBind.
+    _retire: Option<watch::Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -415,19 +421,54 @@ impl<K: Clock> SchedulerCore<K> {
 
     /// Applies a storage informer event (no-op when `VolumeBinding` is
     /// disabled); wakes pods whose failing plugins registered for it.
+    /// Returns `false` when disabled or the event was dropped as stale (per
+    /// kind `(uid, resourceVersion)`, floored at the seed list).
     pub fn on_volume_event(&mut self, event: &VolumeEvent) -> bool {
         let Some(v) = self.volumes.as_mut() else {
             return false;
         };
-        let ce = v.apply(event);
+        let Some(ce) = v.apply(event) else {
+            return false;
+        };
         if !ce.is_empty() {
             self.queue.on_event(ce);
         }
         true
     }
 
+    /// Seeds one storage kind from a lister snapshot listed at `list_rv`
+    /// (raising that kind's `resourceVersion` floor, so a buffered stale
+    /// replay can never regress the seeded state).
+    pub fn seed_volumes(
+        &mut self,
+        kind: VolumeKind,
+        events: impl IntoIterator<Item = VolumeEvent>,
+        list_rv: &str,
+    ) {
+        for e in events {
+            self.on_volume_event(&e);
+        }
+        if let Some(v) = self.volumes.as_mut() {
+            v.seal(kind, list_rv);
+        }
+    }
+
+    /// Releases `plan`'s own assumptions; wakes pods parked on PV / PVC
+    /// changes when any was released (rollback may precede any API write,
+    /// so no informer event would wake them).
+    fn release_volumes(&mut self, plan: &BindPlan) {
+        let released = self
+            .volumes
+            .as_mut()
+            .is_some_and(|v| v.binder_mut().revert(plan));
+        if released {
+            self.queue
+                .on_event(ClusterEvent::PV_CHANGE.union(ClusterEvent::PVC_CHANGE));
+        }
+    }
+
     /// Unreserve: reverts a dropped (never confirmed) ticket's volume
-    /// assumptions.
+    /// assumptions. Dropping the ticket also cancels its in-flight PreBind.
     fn unreserve(&mut self, ticket: Option<BindTicket>) {
         let Some(t) = ticket else {
             return;
@@ -435,8 +476,8 @@ impl<K: Clock> SchedulerCore<K> {
         if t.confirmed {
             return;
         }
-        if let (Some(v), Some(plan)) = (self.volumes.as_mut(), t.volumes.as_deref()) {
-            v.binder_mut().revert(plan);
+        if let Some(plan) = t.volumes.as_deref() {
+            self.release_volumes(plan);
         }
     }
 
@@ -1100,7 +1141,12 @@ impl<K: Clock> SchedulerCore<K> {
             .node_name(res.node)
             .unwrap_or_default()
             .to_owned();
-        let plan = match self.reserve_volumes(&obj.0, &node, vols) {
+        // The attempt is this cycle's reservation generation: every volume
+        // assumption below is owned by `(pod uid, attempt)`.
+        self.next_attempt += 1;
+        let attempt = self.next_attempt;
+        let owner = AssumeOwner::new(&*info.uid, attempt);
+        let plan = match self.reserve_volumes(&obj.0, &node, vols, &owner) {
             Ok(p) => p,
             Err(message) => {
                 self.queue.requeue_backoff(&key);
@@ -1117,12 +1163,10 @@ impl<K: Clock> SchedulerCore<K> {
         // from the latest observed `status.nominatedNodeName`.
         let was_nominated = self.snapshot.nominated_node(&uid).is_some();
         if self.snapshot.assume_pod(info, res.node).is_err() {
-            if let Some(v) = self.volumes.as_mut() {
-                if let Some(p) = plan.as_deref() {
-                    v.binder_mut().revert(p);
-                }
-                v.binder_mut().remove_pod(&uid);
+            if let Some(p) = plan.as_deref() {
+                self.release_volumes(p);
             }
+            self.forget_pod_volumes(&uid);
             self.queue.requeue_backoff(&key);
             return CycleOutcome::Skipped(key);
         }
@@ -1133,8 +1177,13 @@ impl<K: Clock> SchedulerCore<K> {
             // (host port, resources): wake them now.
             self.queue.on_event(ClusterEvent::NOMINATED_POD_REMOVED);
         }
-        self.next_attempt += 1;
-        let attempt = self.next_attempt;
+        let (retire, retired) = match plan {
+            Some(_) => {
+                let (tx, rx) = watch::channel(());
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
         self.tickets.insert(
             Arc::clone(&key),
             BindTicket {
@@ -1146,6 +1195,7 @@ impl<K: Clock> SchedulerCore<K> {
                 completed: false,
                 confirmed: false,
                 volumes: plan.clone(),
+                _retire: retire,
             },
         );
         CycleOutcome::Bind(BindRequest {
@@ -1158,18 +1208,25 @@ impl<K: Clock> SchedulerCore<K> {
             evaluated_nodes: res.evaluated_nodes,
             feasible_nodes: res.feasible_nodes,
             volumes: plan,
+            retired,
         })
     }
 
-    /// `VolumeBinding` Reserve: assumes the node's static bindings /
-    /// provisions and accounts the pod's volumes on the node.
+    /// `VolumeBinding` Reserve: assumes (owned by `owner`) the node's static
+    /// bindings / provisions and accounts the pod's volumes — including the
+    /// planned CSI volumes of its not-yet-bound claims — on the node.
     fn reserve_volumes(
         &mut self,
         pod: &Pod,
         node: &str,
         vols: Option<PodVolumes>,
+        owner: &AssumeOwner,
     ) -> Result<Option<Arc<BindPlan>>, String> {
-        let (Some(v), Some(vols)) = (self.volumes.as_mut(), vols) else {
+        let Some(v) = self.volumes.as_mut() else {
+            return Ok(None);
+        };
+        let Some(vols) = vols else {
+            v.binder_mut().set_pod_node(pod, node);
             return Ok(None);
         };
         let labels = v.node_labels(node);
@@ -1177,8 +1234,8 @@ impl<K: Clock> SchedulerCore<K> {
             name: node,
             labels: &labels,
         };
-        let plan = v.binder_mut().assume_pod_volumes(view, &vols)?;
-        v.binder_mut().set_pod_node(pod, node);
+        let plan = v.binder_mut().assume_pod_volumes(view, &vols, owner)?;
+        v.binder_mut().reserve_pod_node(pod, node, &vols);
         Ok(plan.map(Arc::new))
     }
 
@@ -1613,6 +1670,7 @@ struct VolumeInformers {
     csi_nodes: SharedIndexInformer<CsiNodeObject>,
     csi_drivers: SharedIndexInformer<CsiDriverObject>,
     capacities: SharedIndexInformer<CsiStorageCapacityObject>,
+    attachments: SharedIndexInformer<VolumeAttachmentObject>,
 }
 
 /// Storage subscriptions.
@@ -1623,6 +1681,7 @@ struct VolumeSubs {
     csi_nodes: EventSubscription<CsiNodeObject>,
     csi_drivers: EventSubscription<CsiDriverObject>,
     capacities: EventSubscription<CsiStorageCapacityObject>,
+    attachments: EventSubscription<VolumeAttachmentObject>,
 }
 
 impl VolumeInformers {
@@ -1637,6 +1696,7 @@ impl VolumeInformers {
             csi_nodes: factory.informer::<CsiNodeObject>()?,
             csi_drivers: factory.informer::<CsiDriverObject>()?,
             capacities: factory.informer::<CsiStorageCapacityObject>()?,
+            attachments: factory.informer::<VolumeAttachmentObject>()?,
         };
         let subs = VolumeSubs {
             pvcs: i.pvcs.subscribe(sub)?,
@@ -1645,33 +1705,61 @@ impl VolumeInformers {
             csi_nodes: i.csi_nodes.subscribe(sub)?,
             csi_drivers: i.csi_drivers.subscribe(sub)?,
             capacities: i.capacities.subscribe(sub)?,
+            attachments: i.attachments.subscribe(sub)?,
         };
         Ok((i, subs))
     }
 
-    /// Seeds the binder from the lister snapshots (before any pod).
+    /// Seeds the binder from the lister snapshots (before any pod), sealing
+    /// each kind's `resourceVersion` floor at its snapshot's list RV.
     fn seed<K: Clock>(&self, core: &mut SchedulerCore<K>) {
-        fn added<T>(l: &Lister<T>, f: fn(InformerEvent<T>) -> VolumeEvent) -> Vec<VolumeEvent>
-        where
+        fn seed_kind<T, K: Clock>(
+            core: &mut SchedulerCore<K>,
+            kind: VolumeKind,
+            l: &Lister<T>,
+            f: fn(InformerEvent<T>) -> VolumeEvent,
+        ) where
             T: ResourceObject,
         {
-            l.snapshot()
+            let snap = l.snapshot();
+            let events = snap
                 .list_all()
                 .into_iter()
-                .map(|o| f(InformerEvent::Added(o)))
-                .collect()
+                .map(|o| f(InformerEvent::Added(o)));
+            core.seed_volumes(kind, events, snap.last_resource_version());
         }
-        let events = [
-            added(&self.classes.lister(), VolumeEvent::StorageClass),
-            added(&self.csi_drivers.lister(), VolumeEvent::CsiDriver),
-            added(&self.csi_nodes.lister(), VolumeEvent::CsiNode),
-            added(&self.capacities.lister(), VolumeEvent::Capacity),
-            added(&self.pvs.lister(), VolumeEvent::Pv),
-            added(&self.pvcs.lister(), VolumeEvent::Pvc),
-        ];
-        for e in events.iter().flatten() {
-            core.on_volume_event(e);
-        }
+        seed_kind(
+            core,
+            VolumeKind::StorageClass,
+            &self.classes.lister(),
+            VolumeEvent::StorageClass,
+        );
+        seed_kind(
+            core,
+            VolumeKind::CsiDriver,
+            &self.csi_drivers.lister(),
+            VolumeEvent::CsiDriver,
+        );
+        seed_kind(
+            core,
+            VolumeKind::CsiNode,
+            &self.csi_nodes.lister(),
+            VolumeEvent::CsiNode,
+        );
+        seed_kind(
+            core,
+            VolumeKind::Capacity,
+            &self.capacities.lister(),
+            VolumeEvent::Capacity,
+        );
+        seed_kind(core, VolumeKind::Pv, &self.pvs.lister(), VolumeEvent::Pv);
+        seed_kind(core, VolumeKind::Pvc, &self.pvcs.lister(), VolumeEvent::Pvc);
+        seed_kind(
+            core,
+            VolumeKind::Attachment,
+            &self.attachments.lister(),
+            VolumeEvent::Attachment,
+        );
     }
 }
 
@@ -1684,6 +1772,7 @@ impl VolumeSubs {
             Some(e) = self.csi_nodes.recv() => Some(VolumeEvent::CsiNode(e)),
             Some(e) = self.csi_drivers.recv() => Some(VolumeEvent::CsiDriver(e)),
             Some(e) = self.capacities.recv() => Some(VolumeEvent::Capacity(e)),
+            Some(e) = self.attachments.recv() => Some(VolumeEvent::Attachment(e)),
             else => None,
         }
     }
@@ -1972,6 +2061,19 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     stats
 }
 
+/// Message of a PreBind cancelled by its ticket's retirement.
+pub const PREBIND_CANCELLED: &str =
+    "binding volumes: cancelled (the pod's scheduling ticket was retired)";
+
+/// Resolves once the bind ticket owning `rx`'s sender is retired (never
+/// without a receiver).
+async fn ticket_retired(rx: Option<watch::Receiver<()>>) {
+    let Some(mut rx) = rx else {
+        return std::future::pending().await;
+    };
+    while rx.changed().await.is_ok() {}
+}
+
 /// Earliest of the next `backoffQ` expiry and ambiguous-bind deadline
 /// (`None`: no timer needs to be armed).
 fn next_wake<K: Clock>(core: &mut SchedulerCore<K>) -> Option<Duration> {
@@ -2228,10 +2330,18 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         async move {
             // `VolumeBinding` PreBind: persist the reserved bindings and wait
             // for the PV controller / provisioner before `pods/binding`.
+            // The whole PreBind is bounded by `bind_timeout` and cancelled
+            // as soon as the pod's ticket is retired.
             let prebind = match (req.volumes.clone(), volume_opts) {
-                (Some(plan), Some(opts)) => Box::pin(bind_pod_volumes(&client, &ctx, &plan, opts))
-                    .await
-                    .err(),
+                (Some(plan), Some(opts)) => {
+                    let work = Box::pin(bind_pod_volumes(&client, &ctx, &plan, opts));
+                    tokio::select! {
+                        r = work => r.err(),
+                        () = ticket_retired(req.retired.clone()) => {
+                            Some(PREBIND_CANCELLED.to_owned())
+                        }
+                    }
+                }
                 _ => None,
             };
             if let Some(m) = prebind {

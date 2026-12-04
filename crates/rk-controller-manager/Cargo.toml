@@ -24,6 +24,9 @@ rk-wire.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
+# Track 09: the built-in `StorageObjectInUseProtection` admission plugin on
+# the fake server's create path.
+rk-admission.workspace = true
 rk-client-api = { workspace = true, features = ["testutil"] }
 # Track 09 end-to-end: the real scheduler's `VolumeBinding` drives WFFC binding.
 rk-scheduler.workspace = true

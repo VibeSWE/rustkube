@@ -963,6 +963,10 @@ struct Router {
     bind_gate: Option<Arc<Semaphore>>,
     /// Blocks pod `GET`s (bind reconciliation) until permits are added.
     get_gate: Option<Arc<Semaphore>>,
+    /// Blocks `GET`s and updates of `stall_resource` until permits are added.
+    stall_gate: Option<Arc<Semaphore>>,
+    /// Resource stalled by `stall_gate`.
+    stall_resource: &'static str,
     /// Event creations currently in flight / their high-water mark.
     event_inflight: Arc<std::sync::atomic::AtomicUsize>,
     event_peak: Arc<std::sync::atomic::AtomicUsize>,
@@ -1013,6 +1017,8 @@ impl RkClient for Router {
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let gate = if target.gvr.resource == "pods" {
             self.get_gate.clone()
+        } else if target.gvr.resource == self.stall_resource {
+            self.stall_gate.clone()
         } else {
             None
         };
@@ -1074,7 +1080,15 @@ impl RkClient for Router {
         body: EncodedBody,
         opts: &UpdateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.route(&target.gvr).update(ctx, target, body, opts)
+        let gate = (target.gvr.resource == self.stall_resource)
+            .then(|| self.stall_gate.clone())
+            .flatten();
+        let mock = self.route(&target.gvr).clone();
+        let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
+        async move {
+            pass(gate).await;
+            mock.update(&ctx, &target, body, &opts).await
+        }
     }
 
     fn patch(
@@ -3549,11 +3563,17 @@ mod volume_binding {
         CSIPersistentVolumeSource, ObjectReference, PersistentVolume, PersistentVolumeClaim,
         PersistentVolumeClaimVolumeSource, Volume, VolumeNodeAffinity,
     };
-    use rk_api_storage::{CSINode, CSINodeDriver, CSINodeSpec, StorageClass, VolumeNodeResources};
-    use rk_scheduler::{
-        CsiNodeObject, PvObject, PvcObject, StorageClassObject, VolumeBindingOptions, VolumeEvent,
+    use rk_api_storage::{
+        CSINode, CSINodeDriver, CSINodeSpec, StorageClass, VolumeAttachment,
+        VolumeAttachmentSource, VolumeAttachmentSpec, VolumeNodeResources,
     };
-    use rk_volume_binding::{ANN_BIND_COMPLETED, ANN_SELECTED_NODE, annotation};
+    use rk_scheduler::{
+        CsiNodeObject, PREBIND_TIMEOUT, PvObject, PvcObject, StorageClassObject,
+        VolumeAttachmentObject, VolumeBindingOptions, VolumeEvent, VolumeKind, bind_pod_volumes,
+    };
+    use rk_volume_binding::{
+        ANN_BIND_COMPLETED, ANN_SELECTED_NODE, AssumeOwner, BindPlan, PlannedBinding, annotation,
+    };
 
     const ZONE: &str = "topology.kubernetes.io/zone";
     const DRIVER: &str = "csi.example.com";
@@ -3701,7 +3721,8 @@ mod volume_binding {
         assert_eq!(req.node, "b1", "only the volume's zone is feasible");
         let plan = req.volumes.clone().expect("a VolumeBinding plan");
         assert_eq!(plan.static_bindings.len(), 1);
-        assert_eq!(plan.static_bindings[0].0.metadata.name, "pv-b");
+        assert_eq!(plan.static_bindings[0].pv.metadata.name, "pv-b");
+        assert!(plan.static_bindings[0].owned);
         let binder = c.volume_state().unwrap().binder();
         assert!(binder.pv_is_assumed("pv-b"));
 
@@ -3737,7 +3758,7 @@ mod volume_binding {
         let plan = req.volumes.clone().expect("plan");
         assert_eq!(plan.provisions.len(), 1);
         assert_eq!(
-            annotation(&plan.provisions[0].metadata, ANN_SELECTED_NODE),
+            annotation(&plan.provisions[0].pvc.metadata, ANN_SELECTED_NODE),
             Some("a1")
         );
         assert!(c.volume_state().unwrap().binder().pvc_is_assumed("ns", "d"));
@@ -3815,6 +3836,344 @@ mod volume_binding {
         let msg = unschedulable_message(&mut c);
         assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
         assert!(msg.contains("volume node affinity conflict"), "{msg}");
+    }
+
+    fn expect_bind(c: &mut Core) -> rk_scheduler::BindRequest {
+        match c.schedule_one() {
+            Some(CycleOutcome::Bind(r)) => r,
+            other => panic!("expected bind, got {other:?}"),
+        }
+    }
+
+    /// R1 P1-9 + P2-2: two pods sharing one WFFC claim. The second pod's
+    /// plan does not own the PV the first reserved, so its Unreserve keeps
+    /// the first reservation; the first pod's Unreserve (before any API
+    /// write) wakes pods parked on the released volume.
+    #[test]
+    fn unreserve_releases_only_its_own_reservation_and_wakes_parked_pods() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pv(&mut c, pv("pv-b", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("shared", "5Gi", "wffc"));
+        add_pvc(&mut c, pvc("other", "5Gi", "wffc"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p1", "100m", "64Mi"), &["shared"]),
+        );
+        let r1 = expect_bind(&mut c);
+        let owner1 = AssumeOwner::new(&*r1.uid, r1.attempt);
+        assert_eq!(r1.volumes.as_ref().unwrap().owner, owner1);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p2", "100m", "64Mi"), &["shared"]),
+        );
+        let r2 = expect_bind(&mut c);
+        let plan2 = r2.volumes.clone().unwrap();
+        assert!(!plan2.static_bindings[0].owned, "shared claim: not owned");
+        // A third pod with another claim parks on the reserved volume.
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p3", "100m", "64Mi"), &["other"]),
+        );
+        let _ = unschedulable_message(&mut c);
+        assert_eq!(
+            c.queue().location("ns/p3"),
+            Some(QueueLocation::Unschedulable)
+        );
+        // Pod 2's failed PreBind never releases pod 1's reservation.
+        c.on_bind_completion(&r2.key, &r2.uid, r2.attempt, BindOutcome::Failed, None);
+        let b = c.volume_state().unwrap().binder();
+        assert_eq!(b.pv_owner("pv-b"), Some(&owner1));
+        assert_eq!(
+            c.queue().location("ns/p3"),
+            Some(QueueLocation::Unschedulable),
+            "nothing was released"
+        );
+        // Pod 1's failure releases it and wakes pod 3 immediately.
+        c.on_bind_completion(&r1.key, &r1.uid, r1.attempt, BindOutcome::Failed, None);
+        assert!(!c.volume_state().unwrap().binder().pv_is_assumed("pv-b"));
+        assert!(matches!(
+            c.queue().location("ns/p3"),
+            Some(QueueLocation::Active | QueueLocation::Backoff)
+        ));
+    }
+
+    /// R1 P1-8: retiring a pod's bind ticket (here: the pod is deleted)
+    /// closes its PreBind cancellation channel, so the in-flight PreBind
+    /// stops at once.
+    #[test]
+    fn retired_ticket_cancels_in_flight_prebind() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pv(&mut c, pv("pv-b", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("c1", "5Gi", "wffc"));
+        let p = with_claims(pod("ns", "p1", "100m", "64Mi"), &["c1"]);
+        add_pod(&mut c, p.clone());
+        let req = expect_bind(&mut c);
+        let rx = req.retired.clone().expect("a PreBind cancellation channel");
+        assert!(rx.has_changed().is_ok(), "live while the ticket lives");
+        c.on_pod_event(&deleted(PodObject(bump(p))));
+        assert!(rx.has_changed().is_err(), "closed once the ticket retired");
+        assert!(!c.volume_state().unwrap().binder().pv_is_assumed("pv-b"));
+    }
+
+    /// R1 P1-11: a pod mounting one WFFC claim twice binds one PV once.
+    #[test]
+    fn pod_mounting_one_claim_twice_plans_one_binding() {
+        let mut c = vcore();
+        zoned(&mut c);
+        add_pv(&mut c, pv("pv-b1", "10Gi", "wffc", "b"));
+        add_pv(&mut c, pv("pv-b2", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("data", "5Gi", "wffc"));
+        let mut p = with_claims(pod("ns", "twice", "100m", "64Mi"), &["data", "data"]);
+        p.spec.volumes[1].name = "again".to_owned();
+        add_pod(&mut c, p);
+        let req = expect_bind(&mut c);
+        let plan = req.volumes.unwrap();
+        assert_eq!(plan.static_bindings.len(), 1);
+        let b = c.volume_state().unwrap().binder();
+        assert_eq!(
+            usize::from(b.pv_is_assumed("pv-b1")) + usize::from(b.pv_is_assumed("pv-b2")),
+            1
+        );
+    }
+
+    /// R1 P1-6: a `Lost` claim is rejected even with `volumeName` and
+    /// `bind-completed` still set.
+    #[test]
+    fn lost_claim_is_rejected_in_prefilter() {
+        let mut c = vcore();
+        zoned(&mut c);
+        let mut v = pv("v", "1Gi", "wffc", "a");
+        let mut lost = bound(pvc("gone", "1Gi", "wffc"), &mut v);
+        lost.status.phase = "Lost".to_owned();
+        add_pv(&mut c, v);
+        add_pvc(&mut c, lost);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p", "100m", "64Mi"), &["gone"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains("bound to non-existent persistentvolume"),
+            "{msg}"
+        );
+    }
+
+    fn attachment(name: &str, pv_name: &str, node: &str) -> VolumeAttachment {
+        VolumeAttachment {
+            metadata: rk_api_meta::ObjectMeta {
+                name: name.to_owned(),
+                uid: format!("uid-{name}"),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: VolumeAttachmentSpec {
+                attacher: DRIVER.to_owned(),
+                source: VolumeAttachmentSource {
+                    persistent_volume_name: Some(pv_name.to_owned()),
+                    inline_volume_spec: None,
+                },
+                node_name: node.to_owned(),
+            },
+            ..VolumeAttachment::default()
+        }
+    }
+
+    /// R1 P1-10: a leftover `VolumeAttachment` (no pod) occupies the node's
+    /// only CSI slot; a static no-provisioner claim is charged to its PV's
+    /// CSI driver; deleting the attachment wakes the blocked pod.
+    #[test]
+    fn volume_attachments_occupy_slots_and_their_delete_wakes_pods() {
+        let mut c = vcore();
+        zoned(&mut c);
+        c.on_volume_event(&VolumeEvent::CsiNode(added(CsiNodeObject(CSINode {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "b1".to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSINodeSpec {
+                drivers: Some(vec![CSINodeDriver {
+                    name: DRIVER.to_owned(),
+                    node_id: "b1".to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                    ..CSINodeDriver::default()
+                }]),
+            },
+            ..CSINode::default()
+        }))));
+        let mut old = pv("old", "1Gi", "gone", "b");
+        old.status.phase = "Released".to_owned();
+        add_pv(&mut c, old);
+        let va = attachment("csi-old", "old", "b1");
+        c.on_volume_event(&VolumeEvent::Attachment(added(VolumeAttachmentObject(
+            va.clone(),
+        ))));
+        add_pv(&mut c, pv("pv-b", "10Gi", "wffc", "b"));
+        add_pvc(&mut c, pvc("c1", "5Gi", "wffc"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "p1", "100m", "64Mi"), &["c1"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
+        assert_eq!(
+            c.queue().location("ns/p1"),
+            Some(QueueLocation::Unschedulable)
+        );
+        c.on_volume_event(&VolumeEvent::Attachment(deleted(VolumeAttachmentObject(
+            va,
+        ))));
+        assert!(matches!(
+            c.queue().location("ns/p1"),
+            Some(QueueLocation::Active | QueueLocation::Backoff)
+        ));
+    }
+
+    /// R1 P2-1: storage informers are floored at each kind's seed list RV:
+    /// a stale replay never regresses the seeded snapshot.
+    #[test]
+    fn seeded_storage_snapshot_never_regresses_on_replay() {
+        let mut c = vcore();
+        zoned(&mut c);
+        let mut seeded = pv("pv-b", "10Gi", "wffc", "b");
+        seeded.metadata.resource_version = "100".to_owned();
+        seeded.status.phase = "Bound".to_owned();
+        c.seed_volumes(
+            VolumeKind::Pv,
+            [VolumeEvent::Pv(added(PvObject(seeded)))],
+            "100",
+        );
+        let mut stale = pv("pv-b", "10Gi", "wffc", "b");
+        stale.metadata.resource_version = "90".to_owned();
+        assert!(!c.on_volume_event(&VolumeEvent::Pv(added(PvObject(stale.clone())))));
+        let mut gone = stale.clone();
+        gone.metadata.name = "never-listed".to_owned();
+        assert!(!c.on_volume_event(&VolumeEvent::Pv(added(PvObject(gone)))));
+        assert_eq!(
+            c.volume_state()
+                .unwrap()
+                .binder()
+                .pv("pv-b")
+                .unwrap()
+                .status
+                .phase,
+            "Bound"
+        );
+        let mut newer = stale;
+        newer.metadata.resource_version = "101".to_owned();
+        assert!(c.on_volume_event(&VolumeEvent::Pv(added(PvObject(newer)))));
+    }
+
+    fn prebind_plan(owned: bool) -> (BindPlan, PersistentVolume, PersistentVolumeClaim) {
+        let mut v = pv("pv-a", "1Gi", "wffc", "a");
+        let claim = bound(pvc("c", "1Gi", "wffc"), &mut v);
+        let plan = BindPlan {
+            node: "n1".to_owned(),
+            owner: AssumeOwner::new("uid-p", 1),
+            static_bindings: vec![PlannedBinding {
+                pv: v.clone(),
+                pvc: Arc::new(claim.clone()),
+                owned,
+            }],
+            provisions: Vec::new(),
+        };
+        (plan, v, claim)
+    }
+
+    fn seed_storage(router: &Router, v: &PersistentVolume, claim: &PersistentVolumeClaim) {
+        router
+            .rest
+            .seed_object(
+                &ObjectRef::cluster(PvObject::gvr(), &v.metadata.name),
+                raw(&PvObject(v.clone())),
+            )
+            .unwrap();
+        router
+            .rest
+            .seed_object(
+                &ObjectRef::namespaced(PvcObject::gvr(), "ns", &claim.metadata.name),
+                raw(&PvcObject(claim.clone())),
+            )
+            .unwrap();
+    }
+
+    fn seed_node(router: &Router, zone: &str) {
+        let n = label_node(node("n1", "4", "8Gi"), ZONE, zone);
+        router
+            .nodes
+            .seed_object(
+                &ObjectRef::cluster(NodeObject::gvr(), "n1"),
+                raw(&NodeObject(n)),
+            )
+            .unwrap();
+    }
+
+    fn prebind_opts() -> VolumeBindingOptions {
+        VolumeBindingOptions {
+            bind_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(100),
+            score_weight: 0,
+        }
+    }
+
+    /// R1 P1-8: the whole PreBind (writes AND completion `GET`s) is bounded
+    /// by `bind_timeout`: a stalled PV update or Node `GET` cannot hang it.
+    #[tokio::test(start_paused = true)]
+    async fn prebind_timeout_bounds_stalled_writes_and_reads() {
+        let ctx = RequestContext::new(Identity::anonymous());
+        for (resource, owned) in [("persistentvolumes", true), ("nodes", false)] {
+            let router = Router {
+                stall_gate: Some(Arc::new(Semaphore::new(0))),
+                stall_resource: resource,
+                ..Router::default()
+            };
+            let (plan, v, claim) = prebind_plan(owned);
+            seed_storage(&router, &v, &claim);
+            seed_node(&router, "a");
+            let started = tokio::time::Instant::now();
+            let err = bind_pod_volumes(&router, &ctx, &plan, prebind_opts())
+                .await
+                .unwrap_err();
+            assert_eq!(err, PREBIND_TIMEOUT, "{resource}");
+            let waited = started.elapsed();
+            assert!(
+                waited >= Duration::from_secs(5) && waited < Duration::from_secs(6),
+                "{resource}: {waited:?}"
+            );
+        }
+    }
+
+    /// R1 P1-7: PreBind checks node affinity against the node's CURRENT
+    /// labels (re-read on every pass) and fails cleanly when the node is
+    /// gone.
+    #[tokio::test(start_paused = true)]
+    async fn prebind_rechecks_current_node_labels_and_existence() {
+        let ctx = RequestContext::new(Identity::anonymous());
+        let (plan, v, claim) = prebind_plan(false);
+
+        let ok = Router::default();
+        seed_storage(&ok, &v, &claim);
+        seed_node(&ok, "a");
+        bind_pod_volumes(&ok, &ctx, &plan, prebind_opts())
+            .await
+            .unwrap();
+
+        let relabeled = Router::default();
+        seed_storage(&relabeled, &v, &claim);
+        seed_node(&relabeled, "b");
+        let err = bind_pod_volumes(&relabeled, &ctx, &plan, prebind_opts())
+            .await
+            .unwrap_err();
+        assert!(err.contains("node affinity"), "{err}");
+
+        let vanished = Router::default();
+        seed_storage(&vanished, &v, &claim);
+        let err = bind_pod_volumes(&vanished, &ctx, &plan, prebind_opts())
+            .await
+            .unwrap_err();
+        assert!(err.contains("node \"n1\" not found"), "{err}");
     }
 
     #[test]

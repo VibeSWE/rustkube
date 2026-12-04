@@ -6,9 +6,10 @@
 //!   removed only when no pod uses it — checked against the informer cache
 //!   AND a live quorum `LIST` of the namespace's pods (a pod created just
 //!   before the deletion must never lose its volume). A pod uses a claim
-//!   when it is scheduled, not terminal (`Succeeded` / `Failed`: the kubelet
-//!   has torn its volumes down) and references it directly or through a
-//!   generic ephemeral volume it owns.
+//!   when it is not terminal (`Succeeded` / `Failed`: the kubelet has torn
+//!   its volumes down) and references it directly or through a generic
+//!   ephemeral volume it owns — **including a `Pending` pod not scheduled
+//!   yet** (it may bind to a node and mount the claim at any moment).
 //! * [`PvProtectionController`]: adds `kubernetes.io/pv-protection` to
 //!   every live volume and removes it once a deleted volume is no longer
 //!   `Bound`.
@@ -65,12 +66,10 @@ async fn write<S: WriteSink, T: ApiKind>(
     }
 }
 
-/// `podUsesPVC`.
+/// `podUsesPVC`: every non-terminal pod referencing the claim, scheduled
+/// or not.
 fn pod_uses_claim(pod: &Pod, pvc: &PersistentVolumeClaim) -> bool {
-    if pod.spec.node_name.is_empty()
-        || pod_is_terminal(pod)
-        || pod.metadata.namespace != pvc.metadata.namespace
-    {
+    if pod_is_terminal(pod) || pod.metadata.namespace != pvc.metadata.namespace {
         return false;
     }
     pod_claim_names(pod)

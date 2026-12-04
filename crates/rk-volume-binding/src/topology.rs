@@ -71,8 +71,10 @@ pub fn pv_node_affinity_matches(
 }
 
 /// `MatchTopologySelectorTerms`: no terms match everything; otherwise some
-/// term must have every `matchLabelExpressions` key present with an allowed
-/// value.
+/// **non-empty** term must have every `matchLabelExpressions` key present
+/// with an allowed value. An empty term (`allowedTopologies: [{}]`) matches
+/// nothing (like an empty `NodeSelectorTerm`), so it can never admit every
+/// node.
 #[must_use]
 pub fn topology_terms_match(
     terms: &[TopologySelectorTerm],
@@ -81,15 +83,18 @@ pub fn topology_terms_match(
     if terms.is_empty() {
         return true;
     }
-    terms.iter().any(|t| {
-        t.match_label_expressions.iter().all(|r| {
-            labels.get(&r.key).is_some_and(|v| {
-                r.values
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|x| x == v)
+    terms
+        .iter()
+        .filter(|t| !t.match_label_expressions.is_empty())
+        .any(|t| {
+            t.match_label_expressions.iter().all(|r| {
+                labels.get(&r.key).is_some_and(|v| {
+                    r.values
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|x| x == v)
+                })
             })
         })
-    })
 }

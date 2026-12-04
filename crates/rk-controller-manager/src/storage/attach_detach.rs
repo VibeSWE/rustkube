@@ -3,30 +3,47 @@
 //!
 //! * **Desired state** (rebuilt from live caches on every sync, so a restart
 //!   loses nothing): for each non-terminal pod scheduled to the node, each
-//!   claim → bound PV → CSI source whose `CSIDriver.attachRequired` is not
-//!   `false` needs `VolumeAttachment`
+//!   claim that is **fully bound** (`status.phase == Bound`,
+//!   `spec.volumeName` names the PV, and the PV's `claimRef` carries the
+//!   claim's namespace, name and non-empty UID) → CSI source whose
+//!   `CSIDriver.attachRequired` is not `false` needs `VolumeAttachment`
 //!   `csi-<sha256(handle + driver + node)>` (`spec.attacher` = driver,
 //!   `spec.source.persistentVolumeName`). A deleted node desires nothing.
 //! * **Actual state**: the node's `VolumeAttachment` objects.
+//! * **Identity**: every attachment's CSI `(driver, handle)` is resolved
+//!   from (1) the in-process cache, (2) the node's `volumesInUse` /
+//!   `volumesAttached` entries whose hash matches the attachment name,
+//!   (3) the PV, (4) the inline spec. An attachment whose identity stays
+//!   unknown is treated as **mounted**: it is never detached from a
+//!   `Ready` node (only force-detached once the node is unhealthy for
+//!   `max_wait_for_unmount`, out of service, or gone).
 //! * **Attach**: create missing attachments, never exceeding the node's
 //!   `CSINode` driver `allocatable.count` (counting existing attachments of
-//!   that driver).
-//! * **Detach**: delete an attachment no pod needs any more — but only once
+//!   that driver). A single-node volume (`ReadWriteOnce` /
+//!   `ReadWriteOncePod`) is coordinated globally by `(driver, handle)`: it
+//!   is never attached to a node while ANY attachment (pending, attached
+//!   or deleting) of it exists on another node, or another node still
+//!   lists it in `volumesInUse` / `volumesAttached`.
+//! * **Detach**: an attachment no pod needs any more is detached only once
 //!   the kubelet stopped reporting the volume in `Node.status.volumesInUse`
 //!   (confirmed by a live quorum read of the node, never a stale cache),
 //!   unless the node carries the `node.kubernetes.io/out-of-service` taint
 //!   (immediate force detach) or is not `Ready` and the detach has been
-//!   pending for `max_wait_for_unmount` (6 minutes). A healthy node that
-//!   still mounts the volume is never force-detached.
+//!   pending for `max_wait_for_unmount` (6 minutes). A detach (1) removes
+//!   the volume from `Node.status.volumesAttached` (a
+//!   `resourceVersion`-preconditioned status write that must succeed), (2)
+//!   re-reads the node and aborts if the kubelet started using the volume
+//!   meanwhile, (3) deletes the exact attachment (`preconditions.uid`).
 //! * **Report**: `Node.status.volumesAttached` lists the attachments whose
-//!   `status.attached` is true (`kubernetes.io/csi/<driver>^<handle>`).
+//!   `status.attached` is true and that are neither deleting nor being
+//!   detached (`kubernetes.io/csi/<driver>^<handle>`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rk_api_core::{Node, PersistentVolume, Pod};
-use rk_api_meta::{DeleteOptions, write_json_string};
+use rk_api_core::{AttachedVolume, Node, PersistentVolume, PersistentVolumeClaim, Pod};
+use rk_api_meta::{DeleteOptions, Preconditions, write_json_string};
 use rk_api_storage::{VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec};
 use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, RkClient};
 use rk_controller_runtime::{
@@ -41,24 +58,76 @@ use rk_volume_binding::{
 
 use super::{CsiNodeObj, DriverObj, NodeObj, PodObj, PvObj, PvcObj, VaObj};
 use crate::resource::Kube;
-use crate::util::{ControllerContext, client_err, is_already_exists, is_not_found};
+use crate::util::{ControllerContext, client_err, is_already_exists, is_conflict, is_not_found};
 
 /// Upstream `maxWaitForUnmountDuration`.
 pub const DEFAULT_MAX_WAIT_FOR_UNMOUNT: Duration =
     Duration::from_secs(rk_volume_binding::MAX_WAIT_FOR_UNMOUNT_SECS);
 
+/// Re-check interval while a single-node volume is still attached (or
+/// attaching / detaching) elsewhere.
+pub const ATTACH_ELSEWHERE_RETRY: Duration = Duration::from_secs(1);
+
+/// CSI identity of a volume.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct VolumeId {
+    driver: String,
+    handle: String,
+}
+
+impl VolumeId {
+    fn new(driver: &str, handle: &str) -> Self {
+        Self {
+            driver: driver.to_owned(),
+            handle: handle.to_owned(),
+        }
+    }
+
+    /// `kubernetes.io/csi/<driver>^<handle>`.
+    fn unique(&self) -> String {
+        csi_unique_volume_name(&self.driver, &self.handle)
+    }
+
+    /// The deterministic attachment name of this volume on `node`.
+    fn attachment_on(&self, node: &str) -> String {
+        volume_attachment_name(&self.handle, &self.driver, node)
+    }
+
+    /// Parses `kubernetes.io/csi/<driver>^<handle>`.
+    fn parse(unique: &str) -> Option<Self> {
+        let rest = unique.strip_prefix("kubernetes.io/csi/")?;
+        let (driver, handle) = rest.split_once('^')?;
+        Some(Self::new(driver, handle))
+    }
+}
+
 /// One desired attachment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Desired {
     pv: String,
-    driver: String,
+    id: VolumeId,
+    /// `ReadWriteOnce` / `ReadWriteOncePod` (no multi-node mode).
+    single_node: bool,
 }
 
 /// Detach verdict for one stale attachment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Detach {
-    Now,
+    /// Detach now; `force`: skip the "kubelet still mounts it" guard
+    /// (out of service, unhealthy past the unmount timeout, node gone).
+    Now { force: bool },
     /// Wait; `Some(d)`: re-check after `d` (force-detach deadline).
     Wait(Option<Duration>),
+}
+
+/// Result of [`AttachDetachController::detach_stale`].
+#[derive(Debug, Default)]
+struct DetachPass {
+    requeue: Option<Duration>,
+    /// Attachments deleted (or being deleted) by this pass.
+    detached: BTreeSet<String>,
+    /// The latest live node read by this pass, if any (`Some(None)`: gone).
+    live: Option<Option<Node>>,
 }
 
 /// Shared informers the controller reads.
@@ -93,6 +162,14 @@ pub struct AttachDetachController<C, S> {
     /// Attachment name → when its detach was first wanted while the
     /// volume was still in use.
     detach_wanted: Mutex<BTreeMap<String, RuntimeInstant>>,
+    /// Attachment name → `(node, identity)`, recorded when this process
+    /// creates it or verifies its identity against the name hash, so an
+    /// attachment whose PV disappears keeps a known identity.
+    ids: Mutex<BTreeMap<String, (String, VolumeId)>>,
+    /// Single-node volume → `(node, attachment)` this process attached (or
+    /// is attaching): closes the window before the attachment reaches the
+    /// informer cache, so two node workers never attach it twice.
+    claims: Mutex<BTreeMap<VolumeId, (String, String)>>,
     max_wait: Duration,
 }
 
@@ -131,19 +208,66 @@ fn csi_of(pv: &PersistentVolume) -> Option<(&str, &str)> {
         .map(|c| (c.driver.as_str(), c.volume_handle.as_str()))
 }
 
-/// Merge patch replacing `status.volumesAttached`.
-fn volumes_attached_patch(names: &[String]) -> Vec<u8> {
-    let mut out = br#"{"status":{"volumesAttached":["#.to_vec();
-    for (i, n) in names.iter().enumerate() {
+/// `true` unless the PV allows multi-node access (`ReadOnlyMany` /
+/// `ReadWriteMany`) without `ReadWriteOncePod`.
+fn single_node_volume(pv: &PersistentVolume) -> bool {
+    let has = |m: &str| pv.spec.access_modes.iter().any(|x| x == m);
+    has("ReadWriteOncePod") || !(has("ReadOnlyMany") || has("ReadWriteMany"))
+}
+
+/// `pvc` and `pv` are bound to each other: claim phase `Bound`,
+/// `spec.volumeName == pv`, and `pv.spec.claimRef` matches the claim's
+/// namespace, name and (non-empty) UID.
+fn fully_bound(pvc: &PersistentVolumeClaim, pv: &PersistentVolume) -> bool {
+    pvc.status.phase == "Bound"
+        && !pvc.metadata.uid.is_empty()
+        && pvc.spec.volume_name == pv.metadata.name
+        && pv.spec.claim_ref.as_deref().is_some_and(|r| {
+            r.namespace == pvc.metadata.namespace
+                && r.name == pvc.metadata.name
+                && r.uid == pvc.metadata.uid
+        })
+}
+
+/// Whether `node` lists `unique` in `volumesInUse` or `volumesAttached`.
+fn node_lists(node: &Node, unique: &str) -> bool {
+    node.status.volumes_in_use.iter().any(|u| u == unique)
+        || node
+            .status
+            .volumes_attached
+            .iter()
+            .any(|v| v.name == unique)
+}
+
+/// Merge patch replacing `status.volumesAttached`; with `rv`, the write is
+/// preconditioned on the node's `resourceVersion`.
+fn volumes_attached_patch(rv: Option<&str>, entries: &[AttachedVolume]) -> Vec<u8> {
+    let mut out = b"{".to_vec();
+    if let Some(rv) = rv {
+        out.extend_from_slice(br#""metadata":{"resourceVersion":"#);
+        write_json_string(rv, &mut out);
+        out.extend_from_slice(b"},");
+    }
+    out.extend_from_slice(br#""status":{"volumesAttached":["#);
+    for (i, v) in entries.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
         out.extend_from_slice(br#"{"name":"#);
-        write_json_string(n, &mut out);
-        out.extend_from_slice(br#","devicePath":""}"#);
+        write_json_string(&v.name, &mut out);
+        out.extend_from_slice(br#","devicePath":"#);
+        write_json_string(&v.device_path, &mut out);
+        out.push(b'}');
     }
     out.extend_from_slice(b"]}}");
     out
+}
+
+fn merge_requeue(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 impl<C, S> AttachDetachController<C, S>
@@ -164,6 +288,8 @@ where
             csi_nodes: inf.csi_nodes.lister(),
             attachments: inf.attachments.lister(),
             detach_wanted: Mutex::new(BTreeMap::new()),
+            ids: Mutex::new(BTreeMap::new()),
+            claims: Mutex::new(BTreeMap::new()),
             max_wait: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
         }
     }
@@ -182,7 +308,7 @@ where
         inf: &AttachDetachInformers,
     ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
         let (pods, nodes) = (self.pods.clone(), self.nodes.clone());
-        let pods2 = self.pods.clone();
+        let (pods2, pods3, pvs3) = (self.pods.clone(), self.pods.clone(), self.pvs.clone());
         let ctrl = Controller::new(self, config)?;
         ctrl.watch_informer(&inf.nodes, |ev: &InformerEvent<NodeObj>| {
             node_key(&ev.object().metadata.name)
@@ -190,8 +316,27 @@ where
         ctrl.watch_informer(&inf.pods, |ev: &InformerEvent<PodObj>| {
             node_key(&ev.object().spec.node_name)
         });
-        ctrl.watch_informer(&inf.attachments, |ev: &InformerEvent<VaObj>| {
-            node_key(&ev.object().spec.node_name)
+        // An attachment change re-syncs its node AND every node whose pods
+        // use the same volume (a deleted attachment unblocks a
+        // single-node volume waiting elsewhere).
+        ctrl.watch_informer_many(&inf.attachments, move |ev: &InformerEvent<VaObj>| {
+            let va = ev.object();
+            let mut out: Vec<ObjectKey> = node_key(&va.spec.node_name).into_iter().collect();
+            let claim = va
+                .spec
+                .source
+                .persistent_volume_name
+                .as_deref()
+                .and_then(|n| pvs3.get_cluster(n))
+                .and_then(|pv| pv.spec.claim_ref.as_deref().cloned());
+            if let Some(r) = claim {
+                for k in nodes_using_claim(&pods3, &r.namespace, &r.name) {
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+            out
         });
         ctrl.watch_informer(&inf.csi_nodes, |ev: &InformerEvent<CsiNodeObj>| {
             node_key(&ev.object().metadata.name)
@@ -242,6 +387,11 @@ where
             let Some(pv) = self.pvs.get_cluster(&pvc.spec.volume_name) else {
                 continue;
             };
+            // Only a claim bound in BOTH directions (and `Bound`) is ever
+            // attached: a half-bound or stolen PV never reaches a node.
+            if !fully_bound(&pvc, &pv) {
+                continue;
+            }
             let Some((driver, handle)) = csi_of(&pv) else {
                 continue;
             };
@@ -249,33 +399,75 @@ where
             if !attach_required(d.as_deref().map(|d| &d.0)) {
                 continue;
             }
+            let id = VolumeId::new(driver, handle);
             out.insert(
-                volume_attachment_name(handle, driver, node),
+                id.attachment_on(node),
                 Desired {
                     pv: pv.metadata.name.clone(),
-                    driver: driver.to_owned(),
+                    single_node: single_node_volume(&pv),
+                    id,
                 },
             );
         }
     }
 
-    /// `kubernetes.io/csi/<driver>^<handle>` of an attachment.
-    fn unique_name(&self, va: &VolumeAttachment) -> Option<String> {
-        let src = &va.spec.source;
-        let handle = match (&src.persistent_volume_name, &src.inline_volume_spec) {
-            (Some(pv), _) => {
-                let pv = self.pvs.get_cluster(pv)?;
-                csi_of(&pv)?.1.to_owned()
+    /// CSI identity of `va`, or `None` when it cannot be established.
+    fn identity(&self, va: &VolumeAttachment, node: Option<&Node>) -> Option<VolumeId> {
+        let name = &va.metadata.name;
+        let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((n, id)) = ids.get(name) {
+            if *n == va.spec.node_name && id.driver == va.spec.attacher {
+                return Some(id.clone());
             }
-            (None, Some(spec)) => spec
-                .persistent_volume_source
-                .csi
-                .as_deref()?
-                .volume_handle
-                .clone(),
-            (None, None) => return None,
-        };
-        Some(csi_unique_volume_name(&va.spec.attacher, &handle))
+        }
+        let (id, verified) = self.resolve_identity(va, node)?;
+        if verified {
+            ids.insert(name.clone(), (va.spec.node_name.clone(), id.clone()));
+        }
+        Some(id)
+    }
+
+    /// `(identity, verified against the name hash)`.
+    fn resolve_identity(
+        &self,
+        va: &VolumeAttachment,
+        node: Option<&Node>,
+    ) -> Option<(VolumeId, bool)> {
+        let attacher = &va.spec.attacher;
+        let hashed = |id: &VolumeId| id.attachment_on(&va.spec.node_name) == va.metadata.name;
+        // The node's own reports: an entry hashing to this attachment name
+        // IS this attachment's volume (even when its PV is gone).
+        if let Some(n) = node {
+            let reported = n
+                .status
+                .volumes_in_use
+                .iter()
+                .chain(n.status.volumes_attached.iter().map(|v| &v.name));
+            for u in reported {
+                if let Some(id) = VolumeId::parse(u) {
+                    if id.driver == *attacher && hashed(&id) {
+                        return Some((id, true));
+                    }
+                }
+            }
+        }
+        let src = &va.spec.source;
+        let from_pv = src
+            .persistent_volume_name
+            .as_deref()
+            .and_then(|pv| self.pvs.get_cluster(pv))
+            .and_then(|pv| csi_of(&pv).map(|(d, h)| VolumeId::new(d, h)));
+        let from_inline = src
+            .inline_volume_spec
+            .as_deref()
+            .and_then(|s| s.persistent_volume_source.csi.as_deref())
+            .map(|c| VolumeId::new(&c.driver, &c.volume_handle));
+        let id = from_pv.or(from_inline)?;
+        if id.driver != *attacher {
+            return None;
+        }
+        let verified = hashed(&id);
+        Some((id, verified))
     }
 
     fn may_detach(
@@ -285,13 +477,18 @@ where
         now: RuntimeInstant,
     ) -> Detach {
         let Some(node) = node else {
-            return Detach::Now;
+            return Detach::Now { force: true };
         };
+        if out_of_service(node) {
+            return Detach::Now { force: true };
+        }
+        // An attachment whose volume identity is unknown is treated as
+        // mounted: never detach a disk we cannot prove is unused.
         let in_use = self
-            .unique_name(va)
-            .is_some_and(|u| node.status.volumes_in_use.contains(&u));
-        if !in_use || out_of_service(node) {
-            return Detach::Now;
+            .identity(va, Some(node))
+            .is_none_or(|id| node.status.volumes_in_use.contains(&id.unique()));
+        if !in_use {
+            return Detach::Now { force: false };
         }
         let mut wanted = self
             .detach_wanted
@@ -306,7 +503,7 @@ where
         }
         let waited = now.saturating_duration_since(since);
         if waited >= self.max_wait {
-            Detach::Now
+            Detach::Now { force: true }
         } else {
             Detach::Wait(Some(self.max_wait.saturating_sub(waited)))
         }
@@ -332,38 +529,57 @@ where
             .into_iter()
             .filter(|va| va.spec.node_name == node_name)
             .collect();
-        let detach_requeue = Box::pin(self.detach_stale(
+        let pass = Box::pin(self.detach_stale(
             node_name,
             node.as_deref().map(|n| &n.0),
             &actual,
             &desired,
         ))
         .await?;
-        if node.is_some() {
-            Box::pin(self.attach_missing(node_name, &actual, &desired)).await?;
+        let mut requeue = pass.requeue;
+        if node.is_some() && Box::pin(self.attach_missing(node_name, &actual, &desired)).await? {
+            requeue = merge_requeue(requeue, Some(ATTACH_ELSEWHERE_RETRY));
         }
-        if let Some(n) = &node {
-            Box::pin(self.report_attached(n, &actual)).await?;
+        // Report from the freshest node view (the live read when the
+        // detach pass made one).
+        let latest = match pass.live {
+            Some(live) => live,
+            None => node.as_deref().map(|n| n.0.clone()),
+        };
+        if let Some(n) = &latest {
+            Box::pin(self.report_attached(n, &actual, &pass.detached)).await?;
         }
-        Ok(detach_requeue.map_or(ReconcileAction::Done, ReconcileAction::RequeueAfter))
+        self.prune_ids(node_name, &actual, &desired);
+        Ok(requeue.map_or(ReconcileAction::Done, ReconcileAction::RequeueAfter))
     }
 
-    /// Deletes attachments nothing needs once safe; returns the earliest
-    /// force-detach re-check. A detach the cache allows is confirmed
-    /// against a live quorum `GET` of the node first: the pod deletion may
-    /// be observed before the kubelet's `volumesInUse` update reaches the
-    /// node cache, and a mounted volume must never be detached on a stale
-    /// read.
+    /// Drops cached identities of `node`'s attachments that no longer
+    /// exist and are not wanted.
+    fn prune_ids(&self, node: &str, actual: &[Arc<VaObj>], desired: &BTreeMap<String, Desired>) {
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|name, (n, _)| {
+                n != node
+                    || desired.contains_key(name)
+                    || actual.iter().any(|va| va.metadata.name == *name)
+            });
+    }
+
+    /// Detaches the attachments nothing needs once safe. A detach the
+    /// cache allows is confirmed against a live quorum `GET` of the node
+    /// first: the pod deletion may be observed before the kubelet's
+    /// `volumesInUse` update reaches the node cache, and a mounted volume
+    /// must never be detached on a stale read.
     async fn detach_stale(
         &self,
         node_name: &str,
         node: Option<&Node>,
         actual: &[Arc<VaObj>],
         desired: &BTreeMap<String, Desired>,
-    ) -> Result<Option<Duration>, ControllerError> {
+    ) -> Result<DetachPass, ControllerError> {
         let now = self.ctx.clock.now_monotonic();
-        let mut requeue: Option<Duration> = None;
-        let mut live: Option<Option<Node>> = None;
+        let mut pass = DetachPass::default();
         for va in actual {
             let name = &va.metadata.name;
             if desired.contains_key(name) {
@@ -374,23 +590,61 @@ where
                 continue;
             }
             let mut verdict = self.may_detach(node, va, now);
-            if matches!(verdict, Detach::Now) {
-                if live.is_none() {
-                    live = Some(self.live_node(node_name).await?);
+            if matches!(verdict, Detach::Now { .. }) {
+                if pass.live.is_none() {
+                    pass.live = Some(self.live_node(node_name).await?);
                 }
-                verdict = self.may_detach(live.as_ref().and_then(Option::as_ref), va, now);
+                verdict = self.may_detach(pass.live.as_ref().and_then(Option::as_ref), va, now);
             }
             match verdict {
-                Detach::Wait(d) => {
-                    requeue = match (requeue, d) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
+                Detach::Wait(d) => pass.requeue = merge_requeue(pass.requeue, d),
+                Detach::Now { force } => {
+                    if Box::pin(self.detach(node_name, &mut pass.live, va, force)).await? {
+                        pass.detached.insert(name.clone());
+                    }
                 }
-                Detach::Now => self.delete_attachment(name).await?,
             }
         }
-        Ok(requeue)
+        Ok(pass)
+    }
+
+    /// One detach: withdraw from `volumesAttached` (must succeed), re-read
+    /// the node and abort if the kubelet uses the volume (unless `force`),
+    /// then delete the exact attachment. Returns `false` when aborted.
+    async fn detach(
+        &self,
+        node_name: &str,
+        live: &mut Option<Option<Node>>,
+        va: &VolumeAttachment,
+        force: bool,
+    ) -> Result<bool, ControllerError> {
+        let current = live.as_ref().and_then(Option::as_ref);
+        if let (Some(n), Some(id)) = (current, self.identity(va, current)) {
+            let unique = id.unique();
+            if n.status.volumes_attached.iter().any(|v| v.name == unique) {
+                let keep: Vec<AttachedVolume> = n
+                    .status
+                    .volumes_attached
+                    .iter()
+                    .filter(|v| v.name != unique)
+                    .cloned()
+                    .collect();
+                // The kubelet only mounts a volume listed here: withdraw it
+                // first, preconditioned on the node version we checked.
+                Box::pin(self.write_volumes_attached(n, Some(&n.metadata.resource_version), &keep))
+                    .await?;
+                *live = Some(self.live_node(node_name).await?);
+            }
+            let fresh = live.as_ref().and_then(Option::as_ref);
+            if !force && fresh.is_some_and(|n| n.status.volumes_in_use.contains(&unique)) {
+                // A mount started before the withdrawal landed: keep it
+                // (the report re-lists it; a `volumesInUse` change
+                // re-triggers the sync).
+                return Ok(false);
+            }
+        }
+        Box::pin(self.delete_attachment(va)).await?;
+        Ok(true)
     }
 
     /// Quorum read of `name` (`None`: deleted).
@@ -412,24 +666,47 @@ where
         }
     }
 
-    async fn delete_attachment(&self, name: &str) -> Result<(), ControllerError> {
+    /// Deletes exactly `va` (UID precondition): a same-name replacement is
+    /// never deleted on the strength of its predecessor's checks.
+    async fn delete_attachment(&self, va: &VolumeAttachment) -> Result<(), ControllerError> {
+        let name = &va.metadata.name;
+        let opts = DeleteOptions {
+            preconditions: (!va.metadata.uid.is_empty()).then(|| {
+                Box::new(Preconditions {
+                    uid: Some(va.metadata.uid.clone()),
+                    resource_version: None,
+                })
+            }),
+            ..DeleteOptions::default()
+        };
         let res = self
             .ctx
             .sink
-            .delete_typed::<VaObj>(
-                &self.ctx.request,
-                NamespaceScope::cluster(),
-                name,
-                &DeleteOptions::default(),
-            )
+            .delete_typed::<VaObj>(&self.ctx.request, NamespaceScope::cluster(), name, &opts)
             .await;
         match res {
             Ok(_) => {}
-            Err(e) if is_not_found(&e) => {}
+            Err(e) if is_not_found(&e) || is_conflict(&e) => {}
             Err(e) => return Err(e),
         }
         self.forget_wanted(name);
+        let id = self
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name)
+            .map(|(_, id)| id);
+        if let Some(id) = id {
+            self.release_claim(&id, &va.spec.node_name, name);
+        }
         Ok(())
+    }
+
+    fn release_claim(&self, id: &VolumeId, node: &str, name: &str) {
+        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        if claims.get(id).is_some_and(|(n, v)| n == node && v == name) {
+            claims.remove(id);
+        }
     }
 
     /// `allocatable.count` of `driver` on `node` (`None`: unlimited).
@@ -445,12 +722,84 @@ where
         Some(usize::try_from(count).unwrap_or(0))
     }
 
+    /// Whether single-node volume `d` is attached, attaching, detaching or
+    /// still in use on a node other than `node` (cache, node reports and
+    /// this process's in-flight attaches). Claims it for `node` otherwise.
+    async fn attached_elsewhere(
+        &self,
+        node: &str,
+        name: &str,
+        d: &Desired,
+    ) -> Result<bool, ControllerError> {
+        let unique = d.id.unique();
+        let elsewhere = self.attachments.list_all().into_iter().any(|va| {
+            va.spec.node_name != node
+                && va.spec.attacher == d.id.driver
+                && (va.spec.source.persistent_volume_name.as_deref() == Some(d.pv.as_str())
+                    || va.metadata.name == d.id.attachment_on(&va.spec.node_name)
+                    || self.identity(&va, None).as_ref() == Some(&d.id))
+        });
+        if elsewhere
+            || self
+                .nodes
+                .list_all()
+                .iter()
+                .any(|n| n.metadata.name != node && node_lists(n, &unique))
+        {
+            return Ok(true);
+        }
+        let held = {
+            let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+            match claims.get(&d.id) {
+                Some((n, v)) if n != node => Some((n.clone(), v.clone())),
+                _ => {
+                    claims.insert(d.id.clone(), (node.to_owned(), name.to_owned()));
+                    None
+                }
+            }
+        };
+        let Some((other, other_va)) = held else {
+            return Ok(false);
+        };
+        // Another worker attached it, but the attachment is not cached:
+        // ask the server whether it still exists.
+        match self
+            .ctx
+            .client
+            .get_typed::<VaObj>(
+                &self.ctx.request,
+                NamespaceScope::cluster(),
+                &other_va,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_not_found() => {
+                let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+                let still = claims
+                    .get(&d.id)
+                    .is_some_and(|(n, v)| *n == other && *v == other_va);
+                if still || !claims.contains_key(&d.id) {
+                    claims.insert(d.id.clone(), (node.to_owned(), name.to_owned()));
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
+            Err(e) => Err(client_err(e)),
+        }
+    }
+
+    /// Creates the missing attachments; returns `true` when a single-node
+    /// volume waits for its attachment elsewhere to go away.
     async fn attach_missing(
         &self,
         node: &str,
         actual: &[Arc<VaObj>],
         desired: &BTreeMap<String, Desired>,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<bool, ControllerError> {
+        let mut blocked = false;
         let mut per_driver: BTreeMap<&str, usize> = BTreeMap::new();
         for va in actual {
             *per_driver.entry(va.spec.attacher.as_str()).or_default() += 1;
@@ -459,21 +808,29 @@ where
             if actual.iter().any(|va| va.metadata.name == *name) {
                 continue;
             }
-            let used = per_driver.get(d.driver.as_str()).copied().unwrap_or(0);
+            let used = per_driver.get(d.id.driver.as_str()).copied().unwrap_or(0);
             if self
-                .attach_limit(node, &d.driver)
+                .attach_limit(node, &d.id.driver)
                 .is_some_and(|limit| used >= limit)
             {
                 // CSINode limit reached: an attachment deletion re-syncs.
                 continue;
             }
+            if d.single_node && Box::pin(self.attached_elsewhere(node, name, d)).await? {
+                blocked = true;
+                continue;
+            }
+            self.ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(name.clone(), (node.to_owned(), d.id.clone()));
             let va = VolumeAttachment {
                 metadata: rk_api_meta::ObjectMeta {
                     name: name.clone(),
                     ..Default::default()
                 },
                 spec: VolumeAttachmentSpec {
-                    attacher: d.driver.clone(),
+                    attacher: d.id.driver.clone(),
                     source: VolumeAttachmentSource {
                         persistent_volume_name: Some(d.pv.clone()),
                         inline_volume_spec: None,
@@ -490,37 +847,24 @@ where
             {
                 Ok(_) => {}
                 Err(e) if is_already_exists(&e) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.release_claim(&d.id, node, name);
+                    return Err(e);
+                }
             }
-            *per_driver.entry(d.driver.as_str()).or_default() += 1;
+            *per_driver.entry(d.id.driver.as_str()).or_default() += 1;
         }
-        Ok(())
+        Ok(blocked)
     }
 
-    /// Patches `Node.status.volumesAttached` when it differs.
-    async fn report_attached(
+    /// Writes `Node.status.volumesAttached`.
+    async fn write_volumes_attached(
         &self,
         node: &Node,
-        actual: &[Arc<VaObj>],
+        rv: Option<&str>,
+        entries: &[AttachedVolume],
     ) -> Result<(), ControllerError> {
-        let mut names: Vec<String> = actual
-            .iter()
-            .filter(|va| va.status.attached)
-            .filter_map(|va| self.unique_name(va))
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        let mut current: Vec<&str> = node
-            .status
-            .volumes_attached
-            .iter()
-            .map(|v| v.name.as_str())
-            .collect();
-        current.sort_unstable();
-        if current.iter().copied().eq(names.iter().map(String::as_str)) {
-            return Ok(());
-        }
-        let patch = PatchBody::merge_patch(volumes_attached_patch(&names));
+        let patch = PatchBody::merge_patch(volumes_attached_patch(rv, entries));
         match self
             .ctx
             .sink
@@ -534,9 +878,54 @@ where
             .await
         {
             Ok(_) => Ok(()),
-            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) if is_not_found(&e) && rv.is_none() => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Patches `Node.status.volumesAttached` when it differs. Deleting
+    /// attachments and the ones this pass detached are never (re-)listed.
+    async fn report_attached(
+        &self,
+        node: &Node,
+        actual: &[Arc<VaObj>],
+        detached: &BTreeSet<String>,
+    ) -> Result<(), ControllerError> {
+        let mut names: Vec<String> = actual
+            .iter()
+            .filter(|va| {
+                va.status.attached
+                    && va.metadata.deletion_timestamp.is_none()
+                    && !detached.contains(&va.metadata.name)
+            })
+            .filter_map(|va| self.identity(va, Some(node)).map(|id| id.unique()))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut current: Vec<&str> = node
+            .status
+            .volumes_attached
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        current.sort_unstable();
+        if current.iter().copied().eq(names.iter().map(String::as_str)) {
+            return Ok(());
+        }
+        let entries: Vec<AttachedVolume> = names
+            .into_iter()
+            .map(|name| {
+                let device_path = node
+                    .status
+                    .volumes_attached
+                    .iter()
+                    .find(|v| v.name == name)
+                    .map(|v| v.device_path.clone())
+                    .unwrap_or_default();
+                AttachedVolume { name, device_path }
+            })
+            .collect();
+        Box::pin(self.write_volumes_attached(node, None, &entries)).await
     }
 }
 

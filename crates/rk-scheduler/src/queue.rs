@@ -139,8 +139,10 @@ impl ClusterEvent {
     pub const CSI_DRIVER_CHANGE: Self = Self(1 << 14);
     /// `CSIStorageCapacity/Add|Update`.
     pub const CSI_CAPACITY_CHANGE: Self = Self(1 << 15);
+    /// `VolumeAttachment/Delete`: a CSI attach slot on the node was freed.
+    pub const VOLUME_ATTACHMENT_DELETE: Self = Self(1 << 16);
     /// Every event (`UnschedulableTimeout` / explicit flush).
-    pub const ALL: Self = Self((1 << 16) - 1);
+    pub const ALL: Self = Self((1 << 17) - 1);
 
     /// Union.
     #[must_use]
@@ -227,12 +229,14 @@ pub const fn plugin_interest(plugin: Plugin) -> ClusterEvent {
                 | ClusterEvent::CSI_CAPACITY_CHANGE.0
         }
         // `nodevolumelimits.CSILimits.EventsToRegister`.
+        // (+ `VolumeAttachment/Delete`: attachments occupy slots too.)
         Plugin::NodeVolumeLimits => {
             ClusterEvent::NODE_ADD.0
                 | ClusterEvent::POD_DELETE.0
                 | ClusterEvent::PVC_CHANGE.0
                 | ClusterEvent::PV_CHANGE.0
                 | ClusterEvent::CSI_NODE_CHANGE.0
+                | ClusterEvent::VOLUME_ATTACHMENT_DELETE.0
         }
     };
     ClusterEvent(e)

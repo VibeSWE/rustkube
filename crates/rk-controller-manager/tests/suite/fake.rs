@@ -249,7 +249,14 @@ struct KindStore {
     /// models arbitrary page envelopes (empty collection RVs, continuation
     /// tokens, `410` on page 2+, UID-less items at chosen RVs).
     scripted_lists: VecDeque<Result<ListResult<RawObject>, ClientError>>,
+    /// While `Some`, watch events of the kind are queued here instead of
+    /// being delivered (a lagging informer: the server state moves on, the
+    /// caches do not); released in order by `release_watch_events`.
+    held: Option<Vec<HeldEvent>>,
 }
+
+/// A held watch event: `(rv, kind, namespace, body, malformed)`.
+type HeldEvent = (u64, u8, String, EncodedBody, bool);
 
 impl KindStore {
     fn new(decode: DecodeFn, namespaced: bool) -> Self {
@@ -274,6 +281,7 @@ impl KindStore {
             empty_first_page: false,
             not_found_continue: false,
             scripted_lists: VecDeque::new(),
+            held: None,
         }
     }
 }
@@ -368,6 +376,9 @@ pub(crate) type CollectionDelete = (String, Option<String>);
 pub(crate) struct FakeServer {
     state: Arc<Mutex<State>>,
     kubelet: Arc<AtomicBool>,
+    /// Runs the `rk-admission` `StorageObjectInUseProtection` plugin on
+    /// every create (off by default, like the real chain).
+    storage_admission: Arc<AtomicBool>,
     observer: Arc<Mutex<Option<Observer>>>,
     rs_observer: Arc<Mutex<Option<RsObserver>>>,
     /// Fenced writes rejected because the token was stale.
@@ -533,6 +544,7 @@ impl FakeServer {
                 kinds,
             })),
             kubelet: Arc::new(AtomicBool::new(true)),
+            storage_admission: Arc::default(),
             observer: Arc::default(),
             rs_observer: Arc::default(),
             fenced_rejections: Arc::default(),
@@ -576,6 +588,24 @@ impl FakeServer {
             ks.corrupt.retain(|n| n != name);
             if on {
                 ks.corrupt.push(name.to_owned());
+            }
+        });
+    }
+
+    /// Holds every watch event of `group/resource` (open watchers see
+    /// nothing; reads and LISTs stay current) until
+    /// [`Self::release_watch_events`].
+    pub(crate) fn hold_watch_events(&self, group: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            ks.held.get_or_insert_with(Vec::new);
+        });
+    }
+
+    /// Delivers the held watch events in order and stops holding.
+    pub(crate) fn release_watch_events(&self, group: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            for (rv, ev, ns, body, malformed) in ks.held.take().unwrap_or_default() {
+                Self::deliver(&mut ks.watchers, rv, ev, &ns, &body, malformed);
             }
         });
     }
@@ -1005,6 +1035,38 @@ impl FakeServer {
         self.kubelet.store(on, Ordering::SeqCst);
     }
 
+    /// Enables the built-in `StorageObjectInUseProtection` mutating
+    /// admission plugin (`rk-admission`) on the create path.
+    pub(crate) fn set_storage_admission(&self, on: bool) {
+        self.storage_admission.store(on, Ordering::SeqCst);
+    }
+
+    /// Runs the opt-in mutating admission chain on a create.
+    fn admit_create(&self, gvr: &rk_client_api::GroupVersionResource, obj: &mut Box<dyn Obj>) {
+        if !self.storage_admission.load(Ordering::SeqCst) {
+            return;
+        }
+        use rk_admission::{
+            AdmissionAttributes, AdmissionChain, AdmissionConfig, AdmissionObject,
+            AdmissionOperation, BuiltinPlugin, FakeClusterState,
+        };
+        let chain = AdmissionChain::with_config(AdmissionConfig::only(
+            BuiltinPlugin::StorageObjectInUseProtection,
+        ));
+        let attrs = AdmissionAttributes::new(
+            gvr.clone(),
+            AdmissionOperation::Create,
+            rk_client_api::Identity::apiserver(),
+        )
+        .with_namespace(obj.meta().namespace.clone())
+        .with_name(obj.meta().name.clone());
+        let mut adm = AdmissionObject::other(obj.meta().clone());
+        chain
+            .admit_mutate(&attrs, &mut adm, None, &FakeClusterState::with_defaults())
+            .expect("StorageObjectInUseProtection never rejects");
+        *obj.meta_mut() = adm.metadata().clone();
+    }
+
     /// Synchronous typed `/status` update (no `resourceVersion` check).
     pub(crate) fn update_status_now<T: ApiKind>(&self, mut obj: T) -> T
     where
@@ -1029,6 +1091,9 @@ impl FakeServer {
     /// `pods/<name>/binding`: sets `spec.nodeName` once (`409` when bound).
     fn bind_pod(&self, target: &ObjectRef, body: &EncodedBody) -> Result<RawObject, ClientError> {
         let binding = rk_scheduler::BindingObject::decode(body)?;
+        // `on_write("", "pods/binding", name, ..)` observes the state the
+        // binding is about to commit against.
+        self.fire_write_hook(&gvr_key("", "pods/binding"), &target.name);
         let ns = scope_ns(&target.namespace).unwrap_or_default();
         let Some(mut pod) = self.get::<Pod>(&ns, &target.name) else {
             return Err(not_found(&format!("pods {:?}", target.name)));
@@ -1262,7 +1327,22 @@ impl FakeServer {
         };
         let ns = obj.meta().namespace.clone();
         let malformed = ks.codec_watch.contains(&name);
-        ks.watchers.retain(|(filter, _, h)| {
+        match ks.held.as_mut() {
+            Some(q) => q.push((rv, ev, ns.clone(), body.clone(), malformed)),
+            None => Self::deliver(&mut ks.watchers, rv, ev, &ns, &body, malformed),
+        }
+        ks.events.push((rv, ev, ns, name, body));
+    }
+
+    fn deliver(
+        watchers: &mut Vec<Watcher>,
+        rv: u64,
+        ev: u8,
+        ns: &str,
+        body: &EncodedBody,
+        malformed: bool,
+    ) {
+        watchers.retain(|(filter, _, h)| {
             if filter.as_ref().is_some_and(|f| *f != ns) {
                 return true;
             }
@@ -1277,7 +1357,6 @@ impl FakeServer {
             };
             h.push_event(event)
         });
-        ks.events.push((rv, ev, ns, name, body));
     }
 
     fn notify(&self, key: &str) {
@@ -1393,6 +1472,7 @@ impl FakeServer {
         } else {
             obj.meta_mut().namespace.clear();
         }
+        self.admit_create(&collection.gvr, &mut obj);
         st.uid_seq += 1;
         let seq = st.uid_seq;
         if obj.meta().name.is_empty() {

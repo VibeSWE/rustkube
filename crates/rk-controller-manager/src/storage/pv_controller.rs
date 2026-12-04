@@ -23,6 +23,13 @@
 //!   workers racing for one volume lose with `Conflict` and retry.
 //! * [`PvKey::PendingClaims`] retries every unbound claim when a volume
 //!   becomes available or a class changes (upstream's periodic resync).
+//! * A claim naming a StorageClass that is not (yet) cached, or whose
+//!   class carries an unrecognised `volumeBindingMode`, is never matched
+//!   statically: it stays `Pending` until the class is known (a
+//!   `WaitForFirstConsumer` class seen late must not bind immediately).
+//! * A volume is released only after its claim is proven gone: a cache
+//!   miss or a cached claim with another UID is confirmed with a live
+//!   quorum `GET` first.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,13 +44,13 @@ use rk_controller_runtime::{
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use rk_volume_binding::{
     ANN_BETA_STORAGE_PROVISIONER, ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER,
-    ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, ANN_STORAGE_PROVISIONER, CLAIM_BOUND,
-    CLAIM_LOST, CLAIM_PENDING, NOT_SUPPORTED_PROVISIONER, RECLAIM_DELETE, RECLAIM_RECYCLE,
-    VOLUME_AVAILABLE, VOLUME_BOUND, VOLUME_FAILED, VOLUME_RELEASED, access_modes_satisfied,
-    annotation, attributes_class_matches, bind_claim_to_volume, bind_volume_to_claim, claim_class,
-    claim_request_nanos, find_best_match_for_claim, has_annotation, is_delay_binding_mode,
-    is_volume_bound_to_claim, pv_capacity_nanos, pv_class, remove_annotation, set_annotation,
-    volume_mode_mismatch,
+    ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, ANN_STORAGE_PROVISIONER, BINDING_IMMEDIATE,
+    BINDING_WAIT_FOR_FIRST_CONSUMER, CLAIM_BOUND, CLAIM_LOST, CLAIM_PENDING,
+    NOT_SUPPORTED_PROVISIONER, RECLAIM_DELETE, RECLAIM_RECYCLE, VOLUME_AVAILABLE, VOLUME_BOUND,
+    VOLUME_FAILED, VOLUME_RELEASED, access_modes_satisfied, annotation, attributes_class_matches,
+    bind_claim_to_volume, bind_volume_to_claim, claim_class, claim_request_nanos,
+    find_best_match_for_claim, has_annotation, is_delay_binding_mode, is_volume_bound_to_claim,
+    pv_capacity_nanos, pv_class, remove_annotation, set_annotation, volume_mode_mismatch,
 };
 
 use super::{ClassObj, PvObj, PvcObj};
@@ -88,6 +95,33 @@ fn volume_satisfies_claim(pv: &PersistentVolume, pvc: &PersistentVolumeClaim) ->
         && access_modes_satisfied(pvc, pv)
         && !volume_mode_mismatch(pvc, pv)
         && attributes_class_matches(pvc, pv)
+}
+
+/// Binding mode of a claim's class as far as the caches know it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClassMode {
+    /// Empty class name, or a cached class with `Immediate` (or unset).
+    Immediate,
+    /// A cached `WaitForFirstConsumer` class.
+    Delay,
+    /// Class not cached, or an unrecognised binding mode: defer.
+    Unknown,
+}
+
+fn mode_of(class: &StorageClass) -> ClassMode {
+    match class.volume_binding_mode.as_deref() {
+        None => ClassMode::Immediate,
+        Some(m) if m == BINDING_IMMEDIATE => ClassMode::Immediate,
+        Some(m) if m == BINDING_WAIT_FOR_FIRST_CONSUMER => ClassMode::Delay,
+        Some(_) => ClassMode::Unknown,
+    }
+}
+
+/// `true` when the PV is a static CSI volume or was dynamically
+/// provisioned: its `Delete` reclaim belongs to the external deleter.
+fn external_deleter(pv: &PersistentVolume) -> bool {
+    has_annotation(&pv.metadata, ANN_DYNAMICALLY_PROVISIONED)
+        || pv.spec.persistent_volume_source.csi.is_some()
 }
 
 fn claim_keys(ev: &InformerEvent<PvcObj>) -> Vec<PvKey> {
@@ -156,12 +190,19 @@ where
         Ok(ctrl)
     }
 
-    fn class_of(&self, pvc: &PersistentVolumeClaim) -> Option<Arc<ClassObj>> {
+    /// The claim's class (if cached) and its binding mode.
+    fn class_of(&self, pvc: &PersistentVolumeClaim) -> (Option<Arc<ClassObj>>, ClassMode) {
         let name = claim_class(pvc);
         if name.is_empty() {
-            return None;
+            return (None, ClassMode::Immediate);
         }
-        self.classes.get_cluster(name)
+        match self.classes.get_cluster(name) {
+            Some(c) => {
+                let mode = mode_of(&c);
+                (Some(c), mode)
+            }
+            None => (None, ClassMode::Unknown),
+        }
     }
 
     async fn sync(&self, key: &PvKey) -> Result<ReconcileAction, ControllerError> {
@@ -200,8 +241,16 @@ where
         pvc: &PersistentVolumeClaim,
     ) -> Result<ReconcileAction, ControllerError> {
         if pvc.spec.volume_name.is_empty() {
-            let class = self.class_of(pvc);
-            let delay = is_delay_binding_mode(class.as_deref().map(|c| &c.0));
+            let (class, mode) = self.class_of(pvc);
+            if mode == ClassMode::Unknown {
+                // The class (or its mode) is not known yet: binding now
+                // could bind a `WaitForFirstConsumer` claim immediately.
+                // A class event re-syncs every pending claim.
+                self.set_claim_phase(pvc, CLAIM_PENDING).await?;
+                return Ok(ReconcileAction::RequeueAfter(PENDING_CLAIM_RESYNC));
+            }
+            let delay = mode == ClassMode::Delay;
+            debug_assert_eq!(delay, is_delay_binding_mode(class.as_deref().map(|c| &c.0)));
             let pvs = self.pvs.list_all();
             let refs: Vec<&PersistentVolume> = pvs.iter().map(|p| &p.0).collect();
             return match find_best_match_for_claim(pvc, &refs, delay) {
@@ -327,15 +376,17 @@ where
         Ok(ReconcileAction::Done)
     }
 
-    /// The live claim `claimRef` points at (cache first, then a quorum
-    /// `GET`); a claim with another UID is a different (recreated) claim.
+    /// The live claim `claimRef` points at: the cache when it holds the
+    /// same UID, otherwise a quorum `GET` (a cache miss or a cached claim
+    /// with another UID may just be a lagging informer); a claim with
+    /// another UID is a different (recreated) claim.
     async fn referenced_claim(
         &self,
         ns: &str,
         name: &str,
         uid: &str,
     ) -> Result<Option<PersistentVolumeClaim>, ControllerError> {
-        let found = match self.pvcs.get(ns, name) {
+        let found = match self.pvcs.get(ns, name).filter(|c| c.metadata.uid == uid) {
             Some(c) => Some(c.0.clone()),
             None => match self
                 .ctx
@@ -433,8 +484,10 @@ where
                 )
                 .await?;
             }
-            // CSI / external provisioners delete their own volumes.
-            RECLAIM_DELETE if !has_annotation(&pv.metadata, ANN_DYNAMICALLY_PROVISIONED) => {
+            // CSI / external provisioners delete their own volumes (a
+            // static `spec.csi` volume stays `Released` for the external
+            // deleter).
+            RECLAIM_DELETE if !external_deleter(pv) => {
                 let msg = format!(
                     "error getting deleter volume plugin for volume {:?}: no deletable volume plugin matched",
                     pv.metadata.name
@@ -493,23 +546,25 @@ where
         Ok(())
     }
 
-    /// `Bound` + the volume's access modes and capacity.
+    /// `Bound` + the volume's access modes; `status.capacity` is
+    /// initialised only on the transition to `Bound` (afterwards it belongs
+    /// to volume expansion and is never reset to the PV size).
     async fn set_claim_bound(
         &self,
         pvc: &PersistentVolumeClaim,
         pv: &PersistentVolume,
     ) -> Result<(), ControllerError> {
         let s = &pvc.status;
-        if s.phase == CLAIM_BOUND
-            && s.access_modes == pv.spec.access_modes
-            && s.capacity == pv.spec.capacity
-        {
+        let to_bound = s.phase != CLAIM_BOUND;
+        if !to_bound && s.access_modes == pv.spec.access_modes {
             return Ok(());
         }
         let mut c = pvc.clone();
         CLAIM_BOUND.clone_into(&mut c.status.phase);
         c.status.access_modes.clone_from(&pv.spec.access_modes);
-        c.status.capacity.clone_from(&pv.spec.capacity);
+        if to_bound {
+            c.status.capacity.clone_from(&pv.spec.capacity);
+        }
         self.ctx
             .sink
             .update_status(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())

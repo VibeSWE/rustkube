@@ -1753,6 +1753,7 @@ dependencies = [
 name = "rk-controller-manager"
 version = "0.0.1"
 dependencies = [
+ "rk-admission",
  "rk-api-apps",
  "rk-api-coordination",
  "rk-api-core",

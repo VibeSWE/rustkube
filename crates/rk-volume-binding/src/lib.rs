@@ -46,11 +46,12 @@ pub mod consts;
 pub mod matching;
 pub mod topology;
 
-pub use assume::AssumeCache;
+pub use assume::{AssumeCache, AssumeOwner};
 pub use attach::{attach_required, csi_unique_volume_name, volume_attachment_name};
 pub use binder::{
-    BindPlan, BindingCheck, ConflictReasons, NodeView, PodClaims, PodVolumes, PreFilterError,
-    StaticBinding, VolumeBinder, check_provisioned_claim, check_static_binding, pvc_key,
+    BindPlan, BindingCheck, ConflictReasons, NodeView, PlannedBinding, PlannedProvision, PodClaims,
+    PodVolumes, PreFilterError, StaticBinding, VolumeBinder, check_provisioned_claim,
+    check_static_binding, pvc_key,
 };
 pub use claims::{
     PodClaimName, access_modes_satisfied, annotation, attributes_class_matches,
