@@ -242,6 +242,7 @@ pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
         content_type: ct,
         body,
         is_status: true,
+        headers: vec![("Cache-Control", "no-cache, private".to_owned())],
         ..RestResponse::default()
     }
 }
@@ -273,6 +274,8 @@ fn status_reply(n: Negotiated, pretty: bool, code: u16, s: &Status) -> ApiResult
     let mut r = message_reply(n, pretty, code, s)?;
     if let RestReply::Response(resp) = &mut r {
         resp.is_status = true;
+        resp.headers
+            .push(("Cache-Control", "no-cache, private".to_owned()));
     }
     Ok(r)
 }
@@ -945,7 +948,13 @@ where
             Ok(info) => self.dispatch(&info, req).await,
             Err(e) => Err(ApiError::wire(&e)),
         };
-        res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)))
+        let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
+        if !req.raw_items {
+            if let RestReply::Response(resp) = &mut reply {
+                maybe_gzip_response(resp, req.accept_encoding);
+            }
+        }
+        reply
     }
 
     async fn dispatch(
@@ -1241,13 +1250,20 @@ where
         Err(ApiError::conflict_modified(qr::<K>(), c.name()))
     }
 
-    fn table_opts(&self, c: &Call<'_, '_>, n: Negotiated) -> TableOptions {
-        TableOptions {
-            include_object: c.q().include_object,
+    fn table_opts(&self, c: &Call<'_, '_>, n: Negotiated) -> ApiResult<TableOptions> {
+        let include_object = if n.target == Target::Table {
+            c.q()
+                .table_include_object()
+                .map_err(|e| ApiError::wire(&e))?
+        } else {
+            c.q().include_object
+        };
+        Ok(TableOptions {
+            include_object,
             meta_version: n.meta_version,
             no_headers: false,
             now_unix: self.now().unix_seconds(),
-        }
+        })
     }
 
     fn object_reply<K: ApiKind>(
@@ -1262,7 +1278,8 @@ where
         let body = match n.target {
             Target::Object => encode_msg(obj, n.format, pretty)?,
             Target::Table => {
-                let t = K::table(core::slice::from_ref(obj), None, &self.table_opts(c, n))
+                let opts = self.table_opts(c, n)?;
+                let t = K::table(core::slice::from_ref(obj), None, &opts)
                     .map_err(|e| ApiError::wire(&e))?;
                 encode_msg(&t, n.format, pretty)?
             }
@@ -1284,7 +1301,7 @@ where
             warnings,
             resource_version: obj.meta().resource_version.clone(),
             is_status: false,
-            headers: Vec::new(),
+            headers: vec![("Cache-Control", "no-cache, private".to_owned())],
         }))
     }
 
@@ -1310,9 +1327,9 @@ where
         let body = match n.target {
             Target::Object => encode_msg(&K::new_list(meta, items), n.format, pretty)?,
             Target::Table => {
+                let opts = self.table_opts(c, n)?;
                 items.iter_mut().for_each(ApiKind::stamp_type_meta);
-                let t = K::table(&items, Some(&meta), &self.table_opts(c, n))
-                    .map_err(|e| ApiError::wire(&e))?;
+                let t = K::table(&items, Some(&meta), &opts).map_err(|e| ApiError::wire(&e))?;
                 encode_msg(&t, n.format, pretty)?
             }
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
@@ -1331,6 +1348,7 @@ where
             code: 200,
             content_type: n.content_type(),
             body,
+            headers: vec![("Cache-Control", "no-cache, private".to_owned())],
             ..RestResponse::default()
         }))
     }
@@ -1361,6 +1379,7 @@ where
             send_initial_events: q.send_initial_events(),
             allow_bookmarks: q.allow_watch_bookmarks(),
         };
+        let table = self.table_opts(c, n)?;
         let inner = self.watch::<K>(ns, &p)?;
         let timeout = q
             .timeout_seconds()
@@ -1373,7 +1392,7 @@ where
                 inner,
                 format: n.format,
                 target: n.target,
-                table: self.table_opts(c, n),
+                table,
             }),
             timeout,
         }))
@@ -1630,6 +1649,46 @@ pub const PATCH_MEDIA_TYPES: [&str; 4] = [
     "application/apply-patch+yaml",
 ];
 
+/// Applies gzip content-coding to large non-cached responses (`>= 128 KiB`,
+/// upstream `defaultGzipThresholdBytes`) when `Accept-Encoding` admits `gzip`.
+/// Discovery / OpenAPI responses served via [`crate::httpcache::serve`] already
+/// carry `ETag` and handle their own gzip + ETag suffix, so they are left
+/// untouched here.
+fn maybe_gzip_response(resp: &mut RestResponse, accept_encoding: &str) {
+    if resp.code == 304
+        || resp.body.len() < crate::httpcache::GZIP_MIN_BYTES
+        || !crate::httpcache::accepts_gzip(accept_encoding)
+    {
+        return;
+    }
+    if resp
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Content-Encoding") || k.eq_ignore_ascii_case("ETag"))
+    {
+        return;
+    }
+    resp.body = crate::httpcache::gzip(&resp.body);
+    resp.headers.push(("Content-Encoding", "gzip".to_owned()));
+    if let Some((_, vary)) = resp
+        .headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Vary"))
+    {
+        if !vary
+            .split(',')
+            .any(|v| v.trim().eq_ignore_ascii_case("Accept-Encoding"))
+        {
+            if !vary.is_empty() {
+                vary.push_str(", ");
+            }
+            vary.push_str("Accept-Encoding");
+        }
+    } else {
+        resp.headers.push(("Vary", "Accept-Encoding".to_owned()));
+    }
+}
+
 /// `405 Method Not Allowed` (`Allow: GET, HEAD`) for the read-only
 /// discovery, `/version` and OpenAPI documents, decided **after**
 /// authorization so an unauthorized caller still gets `403`.
@@ -1789,5 +1848,52 @@ mod tests {
         assert!(PATCH_MEDIA_TYPES.contains(&"application/apply-patch+yaml"));
         assert!(patch_kind("application/apply-patch+cbor").is_err());
         assert!(!PATCH_MEDIA_TYPES.contains(&"application/apply-patch+cbor"));
+    }
+
+    #[test]
+    fn maybe_gzip_respects_threshold_and_headers() {
+        let mut small = RestResponse {
+            code: 200,
+            content_type: "application/json",
+            body: vec![b'a'; 1024],
+            ..RestResponse::default()
+        };
+        maybe_gzip_response(&mut small, "gzip");
+        assert!(small.headers.is_empty());
+        assert_eq!(small.body.len(), 1024);
+
+        let payload = vec![b'x'; crate::httpcache::GZIP_MIN_BYTES + 1024];
+        let mut large = RestResponse {
+            code: 200,
+            content_type: "application/json",
+            body: payload.clone(),
+            ..RestResponse::default()
+        };
+        maybe_gzip_response(&mut large, "gzip");
+        assert!(
+            large
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Content-Encoding" && v == "gzip")
+        );
+        assert!(
+            large
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Vary" && v == "Accept-Encoding")
+        );
+        let mut dec = flate2::read::GzDecoder::new(large.body.as_slice());
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut plain).unwrap();
+        assert_eq!(plain, payload);
+
+        let mut refused = RestResponse {
+            code: 200,
+            content_type: "application/json",
+            body: payload,
+            ..RestResponse::default()
+        };
+        maybe_gzip_response(&mut refused, "gzip;q=0");
+        assert!(refused.headers.is_empty());
     }
 }

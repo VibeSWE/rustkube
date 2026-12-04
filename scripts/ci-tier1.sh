@@ -186,6 +186,8 @@ run_step "kubectl-watch syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" py
 run_step "kubectl-watch run.sh syntax check" bash -n tools/kubectl-watch/run.sh
 run_step "kubectl-apply-client syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-apply-client/test_apply_client.py
 run_step "kubectl-apply-client run.sh syntax check" bash -n tools/kubectl-apply-client/run.sh
+run_step "kubectl-table-and-negotiation syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-table-and-negotiation/test_table_negotiation.py
+run_step "kubectl-table-and-negotiation run.sh syntax check" bash -n tools/kubectl-table-and-negotiation/run.sh
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release

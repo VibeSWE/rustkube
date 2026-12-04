@@ -59,6 +59,7 @@ pub mod selector;
 pub mod server;
 pub mod ssa;
 pub mod subresource;
+pub(crate) mod table;
 pub mod watch;
 
 pub use admission::AdmissionPlugin;
