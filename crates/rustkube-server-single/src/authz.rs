@@ -50,6 +50,12 @@ pub const KEY_BOOTSTRAP_MARKER: &[u8] = b"/registry/rustkube.internal/single-nod
 pub const MARKER_IN_PROGRESS: &[u8] = b"in-progress";
 /// Marker payload written ONLY AFTER Waves 1-3 completed cleanly.
 pub const MARKER_V2_COMPLETE: &[u8] = b"v2-complete";
+/// Marker payload persisted BEFORE any HTTPS accept whenever startup plans
+/// [`BootstrapPlan::UpgradePreMarker`], so a restart after the admin deleted
+/// the LAST (e.g. corrupt) RBAC entry but before `"v2-complete"` committed
+/// still plans `UpgradePreMarker` (never `Full`, which would recreate every
+/// admin-deleted default role/binding).
+pub const MARKER_UPGRADE_PENDING: &[u8] = b"v2-upgrade-pending";
 /// Key name of the legacy (R3) `bootstrap-version=<v>` marker payload.
 pub const BOOTSTRAP_VERSION_KEY: &str = "bootstrap-version";
 /// Current durable bootstrap version (v2 adds the private marker + narrowed
@@ -64,6 +70,10 @@ pub enum BootstrapMarker {
     InProgress,
     /// `"v2-complete"` (or legacy `bootstrap-version=<v >= 2>`): Waves 1-3 completed.
     Complete,
+    /// `"v2-upgrade-pending"`: a pre-marker upgrade was planned but never
+    /// committed `"v2-complete"` (always [`BootstrapPlan::UpgradePreMarker`],
+    /// even once zero RBAC objects remain persisted).
+    UpgradePending,
     /// Legacy `bootstrap-version=<v < 2>` (or unrecognized payload): an older
     /// completed store that must be upgraded conservatively (never resurrecting
     /// admin-deleted RBAC).
@@ -100,7 +110,9 @@ impl BootstrapPlan {
             Some(BootstrapMarker::Complete) => Self::Steady,
             Some(BootstrapMarker::InProgress) => Self::Full,
             None if persisted_rbac_objects == 0 => Self::Full,
-            Some(BootstrapMarker::Legacy) | None => Self::UpgradePreMarker,
+            Some(BootstrapMarker::UpgradePending | BootstrapMarker::Legacy) | None => {
+                Self::UpgradePreMarker
+            }
         }
     }
 }
@@ -114,8 +126,9 @@ pub fn encode_legacy_bootstrap_marker(version: u32) -> Vec<u8> {
 
 /// Parses the server-private bootstrap marker payload.
 ///
-/// `"in-progress"` -> [`BootstrapMarker::InProgress`]; `"v2-complete"` or a
-/// legacy `bootstrap-version=<v>` with `v >= CURRENT_BOOTSTRAP_VERSION` ->
+/// `"in-progress"` -> [`BootstrapMarker::InProgress`];
+/// `"v2-upgrade-pending"` -> [`BootstrapMarker::UpgradePending`];
+/// `"v2-complete"` or a legacy `bootstrap-version=<v>` with `v >= CURRENT_BOOTSTRAP_VERSION` ->
 /// [`BootstrapMarker::Complete`]; anything else -> [`BootstrapMarker::Legacy`].
 #[must_use]
 pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
@@ -125,6 +138,9 @@ pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
     }
     if trimmed == MARKER_V2_COMPLETE {
         return BootstrapMarker::Complete;
+    }
+    if trimmed == MARKER_UPGRADE_PENDING {
+        return BootstrapMarker::UpgradePending;
     }
     let legacy = core::str::from_utf8(trimmed)
         .ok()
@@ -137,7 +153,9 @@ pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
     }
 }
 
-/// Persists `payload` ([`MARKER_IN_PROGRESS`] / [`MARKER_V2_COMPLETE`])
+/// Persists `payload` ([`MARKER_IN_PROGRESS`] / [`MARKER_UPGRADE_PENDING`] /
+/// [`MARKER_V2_COMPLETE`]) as an unconditional put (so `"v2-complete"`
+/// cleanly overwrites `"v2-upgrade-pending"`)
 /// directly in `RaftStore` under [`KEY_BOOTSTRAP_MARKER`] (outside all
 /// Kubernetes API resource prefixes).
 ///

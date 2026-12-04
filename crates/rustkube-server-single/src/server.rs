@@ -32,8 +32,9 @@ use tokio::task::JoinHandle;
 
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
-    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, StartupRbac, build_authorizer,
-    load_rbac_for_startup, load_rbac_snapshot_from_store, node_controller_identity,
+    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, MARKER_UPGRADE_PENDING, StartupRbac,
+    build_authorizer, load_rbac_for_startup, load_rbac_snapshot_from_store,
+    node_controller_identity, write_bootstrap_marker,
 };
 use crate::bootstrap::bootstrap_cluster;
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
@@ -338,6 +339,17 @@ impl SingleNodeServer {
                 return Err(e);
             }
         };
+        // 4b. Durably pin an `UpgradePreMarker` plan BEFORE any HTTPS accept:
+        //     otherwise a restart after the admin deleted the LAST (corrupt)
+        //     RBAC entry but before `"v2-complete"` commits would see an empty
+        //     RBAC store with no marker and re-plan `Full` (recreating every
+        //     admin-deleted default role/binding).
+        if bootstrap_plan == BootstrapPlan::UpgradePreMarker {
+            if let Err(e) = write_bootstrap_marker(&store, MARKER_UPGRADE_PENDING).await {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        }
 
         // 5. Reserve TCP listener sockets to discover ephemeral ports WITHOUT accepting yet.
         let (api_listener, actual_addr) = match bind_tcp_listener(config.bind_addr).await {

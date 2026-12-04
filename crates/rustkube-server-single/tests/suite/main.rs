@@ -44,8 +44,8 @@ use rk_store_api::{KvStore as _, Revision, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
     BOOTSTRAP_VERSION_KEY, BootstrapMarker, BootstrapPhaseGate, BootstrapPlan,
-    CURRENT_BOOTSTRAP_VERSION, KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE,
-    RBAC_AWAITING_BOOTSTRAP_DENY_REASON, RBAC_UNHEALTHY_DENY_REASON,
+    CURRENT_BOOTSTRAP_VERSION, KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_UPGRADE_PENDING,
+    MARKER_V2_COMPLETE, RBAC_AWAITING_BOOTSTRAP_DENY_REASON, RBAC_UNHEALTHY_DENY_REASON,
     bootstrap_cluster_role_bindings, bootstrap_cluster_roles, bootstrap_identity,
     encode_legacy_bootstrap_marker, load_rbac_from_store_consistent, load_rbac_snapshot_from_store,
     node_controller_identity, parse_bootstrap_marker, rbac_syncer_identity,
@@ -2943,6 +2943,20 @@ fn r4_p1_1_bootstrap_marker_and_plan_contract() {
         BootstrapPlan::decide(Some(BootstrapMarker::Legacy), 0),
         BootstrapPlan::UpgradePreMarker
     );
+    // [R8 P1-3] Persisted `v2-upgrade-pending` is NEVER `Steady` and stays
+    // `UpgradePreMarker` even once zero RBAC objects remain.
+    assert_eq!(
+        parse_bootstrap_marker(MARKER_UPGRADE_PENDING),
+        BootstrapMarker::UpgradePending
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::UpgradePending), 0),
+        BootstrapPlan::UpgradePreMarker
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::UpgradePending), 40),
+        BootstrapPlan::UpgradePreMarker
+    );
 }
 
 /// Barrier-gated fault-injecting [`RbacSnapshotSource`] wired directly into a
@@ -5773,6 +5787,223 @@ async fn r7_p1_3_pre_marker_corrupt_last_rbac_delete_keeps_upgrade_plan_not_full
     tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
         .await
         .expect("shutdown must not hang while bringup retries")
+        .unwrap();
+}
+
+/// [R8 P1-3] The `UpgradePreMarker` plan is DURABLE across restarts: a
+/// pre-marker store whose only RBAC entry is corrupt persists
+/// `"v2-upgrade-pending"` before HTTPS accepts; after the admin break-glass
+/// deletes that entry and the server restarts BEFORE deferred bootstrap
+/// commits `"v2-complete"` (held by a mismatched `default/kubernetes`
+/// Service), the now-empty store must still plan `UpgradePreMarker` (never
+/// `Full`, which would recreate every admin-deleted default role/binding).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_p1_3_pre_marker_restart_after_deleting_last_corrupt_rbac_before_v2_complete_stays_upgrade_not_full()
+ {
+    const SVC_KEY: &[u8] = b"/registry/services/specs/default/kubernetes";
+    let node = "r8-premarker-node";
+    let dir = TempDir::new().unwrap();
+    let admin = RequestContext::new(Identity::default());
+    let default_ns = NamespaceScope::Namespaced("default".to_owned());
+    {
+        // Blocker: a `default/kubernetes` Service with a mismatched clusterIP
+        // makes every (deferred) bootstrap attempt fail before `v2-complete`.
+        let h1 = SingleNodeServer::start(durable_cfg(dir.path(), node))
+            .await
+            .unwrap();
+        let r1 = RemoteClient::from_kubeconfig_file(h1.kubeconfig_path()).unwrap();
+        let svc = r1
+            .get_typed::<SvcObj>(
+                &admin,
+                default_ns.clone(),
+                "kubernetes",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        r1.delete_typed::<SvcObj>(
+            &admin,
+            default_ns.clone(),
+            "kubernetes",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut mismatched = svc.clone();
+        mismatched.0.metadata = ObjectMeta {
+            name: "kubernetes".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        };
+        mismatched.0.spec.cluster_ip = "10.96.0.51".to_owned();
+        mismatched.0.spec.cluster_ips = vec!["10.96.0.51".to_owned()];
+        r1.create_typed(&admin, &mismatched, &CreateOptions::default())
+            .await
+            .unwrap();
+        h1.shutdown().await.unwrap();
+    }
+    // Pre-marker store: drop the marker and EVERY RBAC object, keep one corrupt entry.
+    let store = open_durable_store_direct(dir.path());
+    store
+        .txn(TxnRequest::delete(KEY_BOOTSTRAP_MARKER, None))
+        .await
+        .unwrap();
+    for prefix in [
+        b"/registry/clusterroles/".as_slice(),
+        b"/registry/clusterrolebindings/".as_slice(),
+        b"/registry/roles/".as_slice(),
+        b"/registry/rolebindings/".as_slice(),
+    ] {
+        loop {
+            let page = store.list_page(prefix, None, 256, None).await.unwrap();
+            if page.entries.is_empty() {
+                break;
+            }
+            for e in &page.entries {
+                store
+                    .txn(TxnRequest::delete(e.key.to_vec(), None))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    store
+        .txn(TxnRequest::put(
+            b"/registry/clusterrolebindings/r8-only-corrupt".as_slice(),
+            CORRUPT_PROTOBUF,
+        ))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+
+    // Boot #2 (degraded): plan `UpgradePreMarker` is persisted pre-HTTPS.
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), node))
+        .await
+        .expect("corrupt-only pre-marker store must boot degraded");
+    assert!(!handle.is_ready() && !handle.bootstrap_reconciled());
+    let marker = handle
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        marker.map(|e| e.value.to_vec()),
+        Some(MARKER_UPGRADE_PENDING.to_vec()),
+        "UpgradePreMarker plan must be persisted before HTTPS accepts"
+    );
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    remote
+        .delete_typed::<CrbObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            "r8-only-corrupt",
+            &break_glass(),
+        )
+        .await
+        .expect("break-glass delete of the only RBAC entry");
+    let healthy = Arc::clone(handle.rbac_syncer_healthy());
+    wait_until(
+        "RBAC syncer publishes the repaired (empty) snapshot",
+        || {
+            let healthy = Arc::clone(&healthy);
+            async move { healthy.load(Ordering::Acquire) }
+        },
+    )
+    .await;
+    // Let several deferred bootstrap attempts run against the blocker.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let marker = handle
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        marker.map(|e| e.value.to_vec()),
+        Some(MARKER_UPGRADE_PENDING.to_vec()),
+        "deferred bootstrap is held: v2-complete must NOT be committed yet"
+    );
+    assert!(!handle.bootstrap_reconciled());
+    tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("shutdown must not hang while bringup retries")
+        .unwrap();
+
+    // Remove the blocker offline; the RBAC store is now completely EMPTY.
+    let store = open_durable_store_direct(dir.path());
+    store.txn(TxnRequest::delete(SVC_KEY, None)).await.unwrap();
+    let mut rbac_left = 0;
+    for prefix in [
+        b"/registry/clusterroles/".as_slice(),
+        b"/registry/clusterrolebindings/".as_slice(),
+        b"/registry/roles/".as_slice(),
+        b"/registry/rolebindings/".as_slice(),
+    ] {
+        rbac_left += store
+            .list_page(prefix, None, 256, None)
+            .await
+            .unwrap()
+            .entries
+            .len();
+    }
+    assert_eq!(rbac_left, 0, "precondition: zero persisted RBAC objects");
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+
+    // Boot #3 on the SAME data dir: must stay `UpgradePreMarker`, never `Full`.
+    // `UpgradePreMarker` bootstrap runs pre-HTTPS (as `system:rk-bootstrap`)
+    // and commits `v2-complete`, but with ZERO RBAC (the admin deleted it all)
+    // the node controller can never be authorized, so startup itself fails
+    // closed -- exactly like R7 P1-3's never-Ready node. Under the old
+    // in-memory-only plan this boot re-planned `Full`, recreated every default
+    // role/binding, and started successfully.
+    // (`v2-complete` commits pre-HTTPS, BEFORE the startup deadline starts.)
+    let mut cfg3 = durable_cfg(dir.path(), node);
+    cfg3.startup_timeout = Duration::from_secs(2);
+    let boot3 = SingleNodeServer::start(cfg3).await;
+    assert!(
+        boot3.is_err(),
+        "zero-RBAC store must never be silently re-bootstrapped with default RBAC"
+    );
+    let store = open_durable_store_direct(dir.path());
+    let marker = store.get(KEY_BOOTSTRAP_MARKER, None).await.unwrap().0;
+    assert_eq!(
+        marker.map(|e| e.value.to_vec()),
+        Some(MARKER_V2_COMPLETE.to_vec()),
+        "UpgradePreMarker bootstrap converges to v2-complete"
+    );
+    let (cache, _) = load_rbac_from_store_consistent(&store).await.unwrap();
+    let mut rbac_after = Vec::new();
+    for prefix in [
+        b"/registry/clusterroles/".as_slice(),
+        b"/registry/clusterrolebindings/".as_slice(),
+        b"/registry/roles/".as_slice(),
+        b"/registry/rolebindings/".as_slice(),
+    ] {
+        for e in store
+            .list_page(prefix, None, 256, None)
+            .await
+            .unwrap()
+            .entries
+        {
+            rbac_after.push(String::from_utf8_lossy(&e.key).into_owned());
+        }
+    }
+    assert!(
+        rbac_after.is_empty(),
+        "restart must never re-plan Full and recreate admin-deleted RBAC (got {rbac_after:?}: {cache:?})"
+    );
+    // Bootstrap still re-ensured the (blocker-free) `default/kubernetes` Service.
+    assert!(
+        store.get(SVC_KEY, None).await.unwrap().0.is_some(),
+        "UpgradePreMarker bootstrap recreates default/kubernetes"
+    );
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
         .unwrap();
 }
 
