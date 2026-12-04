@@ -7,6 +7,9 @@
 //! `escalate` / `bind` shortcuts consult the pipeline's configured
 //! [`Authorizer`](crate::auth::Authorizer) with the full caller identity.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_authz::RbacObjectCache;
 use rk_authz::escalation::{
@@ -16,12 +19,31 @@ use rk_authz::escalation::{
 };
 use rk_authz_eval::RbacSnapshot;
 use rk_client_api::Identity;
-use rk_store_api::{KvStore, StoreError};
+use rk_store_api::{KvStore, Revision, StoreError};
 
 use crate::auth::AuthzBridge;
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, RbacObject};
 use crate::pipeline::{ApiPipeline, MAX_RETRIES};
+
+/// Monotonic RBAC snapshot publication and dirty-retry state for an
+/// [`ApiPipeline`].
+///
+/// * `refresh_lock` serializes async read-and-publish refreshes so concurrent
+///   RBAC writes cannot race an older read past a newer revocation.
+/// * `publish_lock` + `last_published_rv` enforce strictly monotonic
+///   publication by source storage revision even if snapshots are published
+///   outside `refresh_lock`.
+/// * `required_rv` tracks the highest committed RBAC write revision; while
+///   `required_rv > last_published_rv`, subsequent authorization checks retry
+///   the refresh and fail closed (`503`) if the store cannot be read.
+#[derive(Debug, Default)]
+pub(crate) struct RbacSyncState {
+    refresh_lock: tokio::sync::Mutex<()>,
+    publish_lock: Mutex<()>,
+    last_published_rv: AtomicU64,
+    required_rv: AtomicU64,
+}
 
 #[cold]
 #[inline(never)]
@@ -33,17 +55,23 @@ fn forbidden(e: &ForbiddenError) -> ApiError {
     )
 }
 
+#[cold]
+#[inline(never)]
+fn rbac_refresh_unavailable() -> ApiError {
+    ApiError::unavailable("RBAC authorization state is temporarily unavailable; refresh failed")
+}
+
 impl<S: KvStore> ApiPipeline<S> {
     /// Compiles the RBAC snapshot of every stored Role / ClusterRole /
-    /// binding, all four collections read at **one** storage revision (the
-    /// first read's), so a concurrent role downgrade + new binding can never
-    /// combine into a torn snapshot. A pinned read that hits compaction
+    /// binding along with the single storage revision at which all four
+    /// collections were read, so a concurrent role downgrade + new binding can
+    /// never combine into a torn snapshot. A pinned read that hits compaction
     /// restarts from a fresh head; other storage errors propagate.
-    pub(crate) async fn rbac_snapshot(&self) -> ApiResult<RbacSnapshot> {
+    pub(crate) async fn rbac_snapshot_with_rev(&self) -> ApiResult<(RbacSnapshot, Revision)> {
         let mut last = None;
         for _ in 0..MAX_RETRIES {
             match self.rbac_objects_at_one_revision().await {
-                Ok(cache) => return cache.map(|c| c.compile()),
+                Ok(cache) => return cache.map(|(c, rev)| (c.compile(), rev)),
                 Err(e @ StoreError::Compacted { .. }) => last = Some(e),
                 Err(e) => return Err(ApiError::store(gr("rbac.authorization.k8s.io", ""), "", &e)),
             }
@@ -54,9 +82,17 @@ impl<S: KvStore> ApiPipeline<S> {
         ))
     }
 
+    /// Compiles the RBAC snapshot of every stored Role / ClusterRole /
+    /// binding at one storage revision.
+    pub(crate) async fn rbac_snapshot(&self) -> ApiResult<RbacSnapshot> {
+        self.rbac_snapshot_with_rev().await.map(|(snap, _)| snap)
+    }
+
     /// One pinned pass over the four RBAC collections (decode errors as
     /// `Ok(Err)`, storage errors raw for the compaction retry).
-    async fn rbac_objects_at_one_revision(&self) -> Result<ApiResult<RbacObjectCache>, StoreError> {
+    async fn rbac_objects_at_one_revision(
+        &self,
+    ) -> Result<ApiResult<(RbacObjectCache, Revision)>, StoreError> {
         let mut cache = RbacObjectCache::new();
         let (crs, rev) = self.list_all_at::<ClusterRole>("", None).await?;
         let at = Some(rev);
@@ -72,18 +108,81 @@ impl<S: KvStore> ApiPipeline<S> {
             rbs?.into_iter().for_each(|r| cache.upsert_role_binding(r));
             Ok(())
         })();
-        Ok(decoded.map(|()| cache))
+        Ok(decoded.map(|()| (cache, rev)))
+    }
+
+    /// Marks the live RBAC snapshot store dirty at `committed_rev` so any
+    /// subsequent authorization must observe a published snapshot at
+    /// `>= committed_rev`.
+    pub(crate) fn mark_rbac_dirty(&self, committed_rev: Revision) {
+        if self.rbac_store.is_some() {
+            self.rbac_sync
+                .required_rv
+                .fetch_max(committed_rev.get(), Ordering::AcqRel);
+        }
+    }
+
+    /// `true` while a committed RBAC write has not yet been published into the
+    /// configured [`rk_authz::SnapshotStore`].
+    #[must_use]
+    pub(crate) fn rbac_is_dirty(&self) -> bool {
+        self.rbac_store.is_some()
+            && self.rbac_sync.required_rv.load(Ordering::Acquire)
+                > self.rbac_sync.last_published_rv.load(Ordering::Acquire)
+    }
+
+    /// Monotonically publishes `snap` compiled at `source_rev` into the
+    /// configured [`rk_authz::SnapshotStore`]. Returns `false` (no-op) when no
+    /// store is configured or when a strictly newer revision was already
+    /// published so an older snapshot can never restore revoked permissions.
+    pub(crate) fn publish_rbac_snapshot(&self, snap: RbacSnapshot, source_rev: Revision) -> bool {
+        let Some(store) = &self.rbac_store else {
+            return false;
+        };
+        let _publish_guard = self
+            .rbac_sync
+            .publish_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let rev = source_rev.get();
+        let cur = self.rbac_sync.last_published_rv.load(Ordering::Acquire);
+        if rev < cur {
+            return false;
+        }
+        let _generation = store.store(snap);
+        self.rbac_sync
+            .last_published_rv
+            .store(rev, Ordering::Release);
+        true
     }
 
     /// Publishes a freshly compiled RBAC snapshot into the configured
     /// [`rk_authz::SnapshotStore`] (if any) immediately after a committed
-    /// `rbac.authorization.k8s.io` write.
+    /// `rbac.authorization.k8s.io` write. Serializes read-and-publish and
+    /// gates publication monotonically by source storage revision.
     pub(crate) async fn refresh_rbac_snapshot(&self) -> ApiResult<()> {
-        let Some(store) = &self.rbac_store else {
+        if self.rbac_store.is_none() {
             return Ok(());
-        };
-        let snap = self.rbac_snapshot().await?;
-        let _generation = store.store(snap);
+        }
+        let _guard = self.rbac_sync.refresh_lock.lock().await;
+        let (snap, rev) = self.rbac_snapshot_with_rev().await?;
+        let _published = self.publish_rbac_snapshot(snap, rev);
+        Ok(())
+    }
+
+    /// Ensures the live RBAC snapshot reflects every committed RBAC write.
+    ///
+    /// Fast path (clean): two atomic loads, zero locks, zero storage reads.
+    /// Dirty path (a prior post-commit refresh failed): retries the refresh
+    /// and fails closed with `503 ServiceUnavailable` if the store still cannot
+    /// be read or remains behind the committed RBAC revision.
+    pub async fn ensure_rbac_fresh(&self) -> ApiResult<()> {
+        if !self.rbac_is_dirty() {
+            return Ok(());
+        }
+        if self.refresh_rbac_snapshot().await.is_err() || self.rbac_is_dirty() {
+            return Err(rbac_refresh_unavailable());
+        }
         Ok(())
     }
 
@@ -100,6 +199,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let Some(obj) = new.rbac() else {
             return Ok(());
         };
+        self.ensure_rbac_fresh().await?;
         let snap = self.rbac_snapshot().await?;
         let authz = AuthzBridge(&*self.authz);
         let (create, update) = (RequestScope::create(ns), RequestScope::update(ns, url_name));

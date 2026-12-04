@@ -322,6 +322,9 @@ where
     /// Request authenticator.
     #[must_use]
     pub fn with_authenticator(mut self, authn: impl Authenticator + 'static) -> Self {
+        if let Some(chain) = authn.token_review_chain() {
+            self.pipeline.set_token_authenticator(chain);
+        }
         self.authn = Arc::new(authn);
         self
     }
@@ -787,6 +790,7 @@ where
         .map(str::to_owned);
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     let mut imp = ImpersonationRequest::default();
+    let mut imp_err: Option<ApiError> = None;
     for (name, value) in req.headers() {
         let name = name.as_str();
         if !name.starts_with(IMPERSONATE_PREFIX) {
@@ -805,18 +809,33 @@ where
                 meta.head,
             );
         };
-        imp.add_header(name, v);
+        if let Err(e) = imp.add_header(name, v) {
+            if imp_err.is_none() {
+                imp_err = Some(e);
+            }
+        }
     }
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
     };
     let identity = match shared.authn.authenticate(&creds).await {
-        Ok(i) if imp.is_empty() => i,
-        Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
-            Ok(i) => i,
-            Err(e) => return build(error_response(meta.accept, &e), meta.head),
-        },
+        Ok(caller) => {
+            if let Some(e) = imp_err {
+                return build(error_response(meta.accept, &e), meta.head);
+            }
+            if imp.is_empty() {
+                caller
+            } else {
+                if let Err(e) = shared.pipeline.ensure_rbac_fresh().await {
+                    return build(error_response(meta.accept, &e), meta.head);
+                }
+                match shared.pipeline.impersonate(&caller, &imp) {
+                    Ok(i) => i,
+                    Err(e) => return build(error_response(meta.accept, &e), meta.head),
+                }
+            }
+        }
         Err(e) => return build(error_response(meta.accept, &e), meta.head),
     };
     // Long-running connect/proxy subresources bypass APF seat acquisition

@@ -33,8 +33,20 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     build_json_file=$(mktemp)
 
     cleanup_build() {
-        if [[ -n "${cargo_pid}" ]] && kill -0 "${cargo_pid}" 2>/dev/null; then
-            kill -TERM "${cargo_pid}" 2>/dev/null || true
+        if [[ -n "${cargo_pid}" ]]; then
+            if kill -0 -- "-${cargo_pid}" 2>/dev/null || kill -0 "${cargo_pid}" 2>/dev/null; then
+                kill -TERM -- "-${cargo_pid}" 2>/dev/null || kill -TERM "${cargo_pid}" 2>/dev/null || true
+                local i
+                for i in 1 2 3 4 5 6 7 8 9 10; do
+                    if ! kill -0 -- "-${cargo_pid}" 2>/dev/null && ! kill -0 "${cargo_pid}" 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.1
+                done
+                if kill -0 -- "-${cargo_pid}" 2>/dev/null || kill -0 "${cargo_pid}" 2>/dev/null; then
+                    kill -KILL -- "-${cargo_pid}" 2>/dev/null || kill -KILL "${cargo_pid}" 2>/dev/null || true
+                fi
+            fi
             wait "${cargo_pid}" 2>/dev/null || true
         fi
         cargo_pid=""
@@ -55,10 +67,12 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     trap 'on_build_signal 130' INT
     trap 'on_build_signal 143' TERM
 
+    set -m
     (cd "$repo_root" && exec cargo "${cargo_args[@]}") >"$build_json_file" &
     cargo_pid=$!
     build_rc=0
     wait "$cargo_pid" || build_rc=$?
+    set +m
     cargo_pid=""
     if [[ "$build_rc" -ne 0 ]]; then
         exit "$build_rc"

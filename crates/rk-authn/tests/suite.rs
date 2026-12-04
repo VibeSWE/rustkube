@@ -2247,3 +2247,56 @@ proptest! {
         prop_assert!(res.is_err());
     }
 }
+
+#[test]
+fn token_review_sanitizes_internal_error_details() {
+    let clock = FixedClock::new(BASE_TIME);
+    let key = SigningKey::generate().expect("key");
+    let ring = Arc::new(SigningKeyRing::new(key));
+    let sa_authn = Arc::new(ServiceAccountTokenAuthenticator::new(ISSUER, ring).expect("SA authn"));
+    let chain = AuthenticatorChain::new().with_service_account(Arc::clone(&sa_authn));
+
+    // 1. Unknown kid must not leak the kid string or verifier details.
+    let fake_hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(br#"{"alg":"ES256","kid":"internal-secret-kid-42","typ":"JWT"}"#);
+    let fake_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"{}");
+    let fake_tok = format!("{fake_hdr}.{fake_payload}.AAAA");
+    let review = TokenReview {
+        spec: TokenReviewSpec {
+            token: fake_tok,
+            audiences: Vec::new(),
+        },
+        ..TokenReview::default()
+    };
+
+    for resp in [
+        sa_authn.handle_token_review(&review, &AllowAllBoundObjects, &clock),
+        chain.handle_token_review(&review, &AllowAllBoundObjects, &clock),
+    ] {
+        assert!(!resp.status.authenticated);
+        assert_eq!(resp.status.error, "token authentication failed");
+        assert!(!resp.status.error.contains("internal-secret-kid-42"));
+        assert!(!resp.status.error.contains("kid"));
+    }
+
+    // 2. Revoked bound ServiceAccount must not leak SA namespace/name/UID.
+    let params = IssueTokenParams::new("prod-ns", "billing-sa", "sensitive-sa-uid-999");
+    let issued = sa_authn.issue_token(&params, &clock).expect("issue");
+    let empty_store = InMemoryBoundObjectStore::new();
+    let revoked_review = TokenReview {
+        spec: TokenReviewSpec {
+            token: issued.token,
+            audiences: Vec::new(),
+        },
+        ..TokenReview::default()
+    };
+    for resp in [
+        sa_authn.handle_token_review(&revoked_review, &empty_store, &clock),
+        chain.handle_token_review(&revoked_review, &empty_store, &clock),
+    ] {
+        assert!(!resp.status.authenticated);
+        assert_eq!(resp.status.error, "token authentication failed");
+        assert!(!resp.status.error.contains("sensitive-sa-uid-999"));
+        assert!(!resp.status.error.contains("billing-sa"));
+    }
+}

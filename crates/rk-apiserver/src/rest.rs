@@ -939,6 +939,7 @@ where
         info: &RequestInfo<'_>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
+        self.ensure_rbac_fresh().await?;
         match info.kind {
             RequestKind::NonResource => self.non_resource(info, req),
             RequestKind::Discovery => self.discovery(info, req),
@@ -1050,8 +1051,12 @@ where
         if let Some(reply) = Box::pin(self.try_auth_review(info, req)).await? {
             return Ok(reply);
         }
-        let def = registry::lookup(info.api_group, info.api_version, info.resource)
-            .ok_or_else(ApiError::route_not_found)?;
+        let Some(def) = registry::lookup(info.api_group, info.api_version, info.resource) else {
+            if let Some(reply) = self.try_empty_crd_list(info, req)? {
+                return Ok(reply);
+            }
+            return Err(ApiError::route_not_found());
+        };
         if !route_ok(def, info, self.token_issuer.is_some()) {
             return Err(ApiError::route_not_found());
         }
@@ -1402,8 +1407,11 @@ where
     async fn sa_token_reply(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("CreateOptions", c.q().field_manager)?;
-        let (tr, warnings) = decode_body::<rk_api_authentication::TokenRequest>(c.req, c.q())?;
-        let out = self.create_sa_token_request(ns, c.name(), &tr).await?;
+        let (tr, mut warnings) = decode_body::<rk_api_authentication::TokenRequest>(c.req, c.q())?;
+        let (out, clamp_warnings) = self
+            .create_sa_token_request(ns, c.name(), tr, &c.write_opts())
+            .await?;
+        warnings.extend(clamp_warnings);
         with_warnings(message_reply(n, c.pretty(n), 201, &out), warnings)
     }
 

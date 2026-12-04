@@ -14,8 +14,9 @@ use rk_admission::{
     AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, ClusterStateLookup,
     ConnectOptions, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
 };
-use rk_api_core::{LimitRange, Namespace, ServiceAccount};
-use rk_api_meta::ObjectMeta;
+use rk_api_authentication::TokenRequest;
+use rk_api_core::{LimitRange, Namespace, Pod, ServiceAccount};
+use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
 use rk_api_scheduling::PriorityClass;
 use rk_client_api::Identity;
 use rk_client_api::{GroupVersionResource, Subresource};
@@ -82,6 +83,7 @@ pub(crate) struct Admit<'a> {
 pub(crate) struct Snapshot {
     namespace: Option<(String, NamespaceState)>,
     service_account: Option<(String, String, ServiceAccountInfo)>,
+    pod: Option<(String, String, Pod)>,
     limit_ranges: Vec<LimitRange>,
     priority_classes: Option<Vec<PriorityClassInfo>>,
 }
@@ -140,6 +142,13 @@ impl ClusterStateLookup for Snapshot {
     fn get_limit_ranges(&self, _namespace: &str) -> Vec<LimitRange> {
         self.limit_ranges.clone()
     }
+
+    fn get_pod(&self, namespace: &str, name: &str) -> Option<Pod> {
+        self.pod
+            .as_ref()
+            .filter(|(ns, n, _)| ns == namespace && n == name)
+            .map(|(_, _, p)| p.clone())
+    }
 }
 
 fn subresource(sub: &str) -> Option<Subresource> {
@@ -170,6 +179,15 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         if pod.is_some() || obj.as_pvc().is_some() {
             snap.limit_ranges = self.list_all::<LimitRange>(ns).await?;
+        }
+        if let Some(tr) = obj.as_token_request() {
+            if let Some(bound) = tr.spec.bound_object_ref.as_deref() {
+                if bound.kind == "Pod" && !bound.name.is_empty() && !ns.is_empty() {
+                    if let Some(bound_pod) = self.lookup::<Pod>(ns, &bound.name).await? {
+                        snap.pod = Some((ns.to_owned(), bound.name.clone(), bound_pod));
+                    }
+                }
+            }
         }
         let Some(pod) = pod else {
             return Ok(snap);
@@ -338,7 +356,85 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(obj)
     }
 
-    /// `CONNECT` admission (mutating, then validating) of a connect
+    /// CREATE admission (mutating + validating) of a `serviceaccounts/token`
+    /// (`TokenRequest`) subresource request.
+    pub(crate) async fn admit_sa_token_request(
+        &self,
+        ns: &str,
+        name: &str,
+        tr: TokenRequest,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<TokenRequest> {
+        if !self.admits() {
+            return Ok(tr);
+        }
+        let a = Admit {
+            op: AdmissionOperation::Create,
+            ns,
+            name,
+            sub: "token",
+        };
+        let mut obj = AdmissionObject::token_request(tr);
+        self.admit_mutate_raw(&registry::SERVICEACCOUNTS, &a, &mut obj, None, w)
+            .await?;
+        self.admit_validate_raw(&registry::SERVICEACCOUNTS, &a, &obj, None, w)
+            .await?;
+        match obj {
+            AdmissionObject::TokenRequest(tr) => Ok(*tr),
+            _ => Err(ApiError::internal(
+                "serviceaccounts/token admission replaced the TokenRequest object",
+            )),
+        }
+    }
+
+    /// CREATE admission (mutating + validating) of a virtual auth/authz review
+    /// object (`SelfSubjectReview`, `TokenReview`, `SelfSubjectAccessReview`,
+    /// `SelfSubjectRulesReview`, `SubjectAccessReview`,
+    /// `LocalSubjectAccessReview`).
+    pub(crate) async fn admit_review_create(
+        &self,
+        group: &str,
+        resource: &str,
+        ns: &str,
+        type_meta: TypeMeta,
+        meta: &mut ObjectMeta,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        if !self.admits() {
+            return Ok(());
+        }
+        let gvr = GroupVersionResource::new(group, "v1", resource);
+        let attrs = AdmissionAttributes::new(gvr, AdmissionOperation::Create, w.identity.clone())
+            .with_namespace(ns)
+            .with_name(meta.name.as_str())
+            .with_dry_run(w.dry_run);
+        let mut obj = AdmissionObject::Other(Box::new(PartialObjectMetadata {
+            type_meta,
+            metadata: meta.clone(),
+        }));
+        if let Some(chain) = self.cfg.admission {
+            let snap = self.snapshot(ns, &obj).await?;
+            chain
+                .admit_mutate(&attrs, &mut obj, None, &snap)
+                .map_err(|e| rejected(&e))?;
+        }
+        for p in &self.admission_plugins {
+            p.admit(&attrs, &mut obj, None).map_err(|e| rejected(&e))?;
+        }
+        if let Some(chain) = self.cfg.admission {
+            let snap = self.snapshot(ns, &obj).await?;
+            chain
+                .admit_validate(&attrs, &obj, None, &snap)
+                .map_err(|e| rejected(&e))?;
+        }
+        for p in &self.admission_plugins {
+            p.validate(&attrs, &obj, None).map_err(|e| rejected(&e))?;
+        }
+        if let AdmissionObject::Other(pm) = obj {
+            *meta = pm.metadata;
+        }
+        Ok(())
+    }
     /// subresource (upstream `ConnectResource`, `rest.go`): the decoded
     /// options object (`PodExecOptions` with its `command` / `container` /
     /// stream flags, `PodPortForwardOptions` with its `ports`, `*ProxyOptions`

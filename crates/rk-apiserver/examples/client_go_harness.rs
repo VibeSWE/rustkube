@@ -741,7 +741,7 @@ fn main() -> Result<(), String> {
         )
         .await?;
         if let Some(store) = &rbac_store {
-            seed_bootstrap_rbac(&pipeline).await?;
+            Box::pin(seed_bootstrap_rbac(&pipeline)).await?;
             sync_rbac_snapshot(&pipeline, store).await?;
         }
 

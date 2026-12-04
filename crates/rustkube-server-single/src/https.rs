@@ -555,6 +555,7 @@ where
         .map(str::to_owned);
     let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     let mut imp = ImpersonationRequest::default();
+    let mut imp_err: Option<ApiError> = None;
     for (name, value) in req.headers() {
         let name = name.as_str();
         if !name.starts_with(IMPERSONATE_PREFIX) {
@@ -571,17 +572,19 @@ where
                 reason,
             };
         };
-        imp.add_header(name, v);
+        if let Err(e) = imp.add_header(name, v) {
+            if imp_err.is_none() {
+                imp_err = Some(e);
+            }
+        }
     }
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
     };
     let identity = match shared.authn.authenticate(&creds).await {
-        Ok(i) if imp.is_empty() => i,
-        Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
-            Ok(i) => i,
-            Err(e) => {
+        Ok(caller) => {
+            if let Some(e) = imp_err {
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
@@ -591,7 +594,34 @@ where
                     reason,
                 };
             }
-        },
+            if imp.is_empty() {
+                caller
+            } else {
+                if let Err(e) = shared.pipeline.ensure_rbac_fresh().await {
+                    let code = e.code();
+                    let reason = e.status().message.clone();
+                    return HandleOutcome {
+                        response: full(error_response(&accept, &e)),
+                        identity: Some(caller),
+                        status_code: code,
+                        reason,
+                    };
+                }
+                match shared.pipeline.impersonate(&caller, &imp) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        let code = e.code();
+                        let reason = e.status().message.clone();
+                        return HandleOutcome {
+                            response: full(error_response(&accept, &e)),
+                            identity: Some(caller),
+                            status_code: code,
+                            reason,
+                        };
+                    }
+                }
+            }
+        }
         Err(e) => {
             let code = e.code();
             let reason = e.status().message.clone();

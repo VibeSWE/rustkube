@@ -53,6 +53,13 @@ pub trait Authenticator: Send + Sync {
     /// Resolves the caller, or fails with `401 Unauthorized` (or the
     /// storage error that prevented bound-object validation).
     fn authenticate<'a>(&'a self, creds: &'a Credentials<'a>) -> AuthFuture<'a>;
+
+    /// Underlying [`AuthenticatorChain`] used for audience-aware
+    /// `authentication.k8s.io/v1` `TokenReview` so `TokenReview` and HTTPS
+    /// bearer authentication evaluate the exact same authenticators.
+    fn token_review_chain(&self) -> Option<Arc<AuthenticatorChain>> {
+        None
+    }
 }
 
 /// Every request is `system:anonymous`.
@@ -128,7 +135,7 @@ pub fn peek_bound_claims(authorization: Option<&str>) -> Option<KubernetesClaims
 /// [`rk_authn::AuthenticatorChain`] adapter (x509 → SA JWT → bootstrap token
 /// → optional anonymous) over a live [`BoundObjectSource`].
 pub struct ChainAuthenticator {
-    chain: AuthenticatorChain,
+    chain: Arc<AuthenticatorChain>,
     source: Arc<dyn BoundObjectSource>,
 }
 
@@ -145,7 +152,32 @@ impl ChainAuthenticator {
     /// `source` (typically the serving [`ApiPipeline`](crate::ApiPipeline)).
     #[must_use]
     pub fn new(chain: AuthenticatorChain, source: Arc<dyn BoundObjectSource>) -> Self {
-        Self { chain, source }
+        Self {
+            chain: Arc::new(chain),
+            source,
+        }
+    }
+
+    /// Returns the shared [`AuthenticatorChain`] backing this authenticator.
+    #[must_use]
+    pub fn authenticator_chain(&self) -> Arc<AuthenticatorChain> {
+        Arc::clone(&self.chain)
+    }
+
+    /// Evaluates a Kubernetes `authentication.k8s.io/v1`
+    /// [`TokenReview`](rk_api_authentication::TokenReview) through the full
+    /// audience-aware [`AuthenticatorChain`] (ServiceAccount JWTs and
+    /// bootstrap/static bearer tokens) with live bound-object lookup.
+    pub async fn authenticate_token_with_audiences(
+        &self,
+        review: &rk_api_authentication::TokenReview,
+    ) -> ApiResult<rk_api_authentication::TokenReview> {
+        let bearer = format!("Bearer {}", review.spec.token);
+        let bound = match peek_bound_claims(Some(&bearer)) {
+            Some(claims) => self.source.prefetch(&claims).await?,
+            None => BoundObjects::default(),
+        };
+        Ok(self.chain.handle_token_review(review, &bound, &SystemClock))
     }
 }
 
@@ -182,6 +214,10 @@ impl Authenticator for ChainAuthenticator {
                 .map(|o| o.identity)
                 .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
         })
+    }
+
+    fn token_review_chain(&self) -> Option<Arc<AuthenticatorChain>> {
+        Some(Arc::clone(&self.chain))
     }
 }
 
@@ -297,16 +333,39 @@ impl ImpersonationRequest {
         }
     }
 
-    /// Adds one header (`name` lower-cased). Returns `false` for headers
-    /// that are not impersonation headers.
-    pub fn add_header(&mut self, name: &str, value: &str) -> bool {
+    /// Adds one header (`name` lower-cased). Returns `Ok(false)` for headers
+    /// that are not impersonation headers, and `Err(400 Bad Request)` when a
+    /// singleton impersonation header (`Impersonate-User` or
+    /// `Impersonate-Uid`) is repeated or `Impersonate-User` is empty so
+    /// malformed headers can never silently discard impersonation and fall
+    /// back to the un-impersonated caller.
+    pub fn add_header(&mut self, name: &str, value: &str) -> ApiResult<bool> {
         match name {
-            IMPERSONATE_USER => value.clone_into(&mut self.user),
-            IMPERSONATE_UID => self.uid = Some(value.to_owned()),
+            IMPERSONATE_USER => {
+                if !self.user.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "multiple Impersonate-User headers are not allowed",
+                    ));
+                }
+                if value.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "Impersonate-User header must not be empty",
+                    ));
+                }
+                value.clone_into(&mut self.user);
+            }
+            IMPERSONATE_UID => {
+                if self.uid.is_some() {
+                    return Err(ApiError::bad_request(
+                        "multiple Impersonate-Uid headers are not allowed",
+                    ));
+                }
+                self.uid = Some(value.to_owned());
+            }
             IMPERSONATE_GROUP => self.groups.push(value.to_owned()),
             _ => {
                 let Some(key) = name.strip_prefix(IMPERSONATE_EXTRA_PREFIX) else {
-                    return false;
+                    return Ok(false);
                 };
                 self.extra
                     .entry(percent_decode(key).to_lowercase())
@@ -314,7 +373,7 @@ impl ImpersonationRequest {
                     .push(value.to_owned());
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -462,7 +521,7 @@ pub trait Authorizer: Send + Sync {
         match self.authorize(attrs) {
             Decision::Allow => rk_authz::AuthorizerResult::bare(rk_authz::Decision::Allow),
             Decision::Deny(reason) => rk_authz::AuthorizerResult {
-                decision: rk_authz::Decision::NoOpinion,
+                decision: rk_authz::Decision::Deny,
                 reason,
                 error: String::new(),
             },
@@ -695,10 +754,13 @@ mod tests {
     #[test]
     fn impersonation_headers_and_identity() {
         let mut r = ImpersonationRequest::default();
-        assert!(r.add_header("impersonate-user", "system:serviceaccount:ns:sa"));
-        assert!(r.add_header("impersonate-extra-Scopes%2Fx", "a"));
-        assert!(r.add_header("impersonate-uid", "u-1"));
-        assert!(!r.add_header("accept", "x"));
+        assert!(
+            r.add_header("impersonate-user", "system:serviceaccount:ns:sa")
+                .unwrap()
+        );
+        assert!(r.add_header("impersonate-extra-Scopes%2Fx", "a").unwrap());
+        assert!(r.add_header("impersonate-uid", "u-1").unwrap());
+        assert!(!r.add_header("accept", "x").unwrap());
         assert_eq!(r.extra.get("scopes/x"), Some(&vec!["a".to_owned()]));
         let caller = Identity::new("root");
         let id = impersonate(&AlwaysAllow, &caller, &r).unwrap();
@@ -718,6 +780,79 @@ mod tests {
             e.message()
                 .contains("cannot impersonate resource \"serviceaccounts\"")
         );
+    }
+
+    #[test]
+    fn impersonation_rejects_empty_and_repeated_singleton_headers() {
+        // Present-but-empty Impersonate-User is a 400 Bad Request.
+        let mut empty_user = ImpersonationRequest::default();
+        assert_eq!(
+            empty_user
+                .add_header("impersonate-user", "")
+                .unwrap_err()
+                .code(),
+            400
+        );
+
+        // Repeated Impersonate-User (including ["alice", ""] and ["alice", "bob"]) -> 400.
+        let mut rep_empty = ImpersonationRequest::default();
+        assert!(rep_empty.add_header("impersonate-user", "alice").unwrap());
+        assert_eq!(
+            rep_empty
+                .add_header("impersonate-user", "")
+                .unwrap_err()
+                .code(),
+            400
+        );
+        assert_eq!(rep_empty.user, "alice");
+
+        let mut rep_bob = ImpersonationRequest::default();
+        assert!(rep_bob.add_header("impersonate-user", "alice").unwrap());
+        assert_eq!(
+            rep_bob
+                .add_header("impersonate-user", "bob")
+                .unwrap_err()
+                .code(),
+            400
+        );
+
+        // Repeated Impersonate-Uid -> 400.
+        let mut rep_uid = ImpersonationRequest::default();
+        assert!(rep_uid.add_header("impersonate-uid", "u-1").unwrap());
+        assert_eq!(
+            rep_uid
+                .add_header("impersonate-uid", "u-2")
+                .unwrap_err()
+                .code(),
+            400
+        );
+    }
+
+    #[test]
+    fn default_explain_authz_maps_deny_to_denied() {
+        struct ReasonDeny;
+        impl Authorizer for ReasonDeny {
+            fn authorize(&self, _attrs: &AuthzAttributes<'_>) -> Decision {
+                Decision::Deny("explicit policy deny".to_owned())
+            }
+        }
+
+        let id = Identity::new("alice");
+        let a = AuthzAttributes {
+            identity: &id,
+            verb: "get",
+            resource_request: true,
+            api_group: "",
+            resource: "pods",
+            subresource: "",
+            namespace: "ns",
+            name: "p",
+            path: "/api/v1/namespaces/ns/pods/p",
+        };
+        assert_eq!(DenyAll.explain_authz(&a).decision, rk_authz::Decision::Deny);
+        let res = ReasonDeny.explain_authz(&a);
+        assert_eq!(res.decision, rk_authz::Decision::Deny);
+        assert_eq!(res.reason, "explicit policy deny");
     }
 
     #[test]

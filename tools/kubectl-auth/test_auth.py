@@ -60,6 +60,26 @@ def expect(cond: object, msg: object = "assertion failed") -> None:
         raise AssertionError(str(msg))
 
 
+def expect_denied_rc(
+    res: subprocess.CompletedProcess[str],
+    context: str,
+    *,
+    exact: int | None = None,
+) -> None:
+    """Asserts a negative/denial exit code is a genuine kubectl failure,
+    never a timeout (`124`), signal termination (`< 0` / `>= 128`), or `0`."""
+    if exact is not None:
+        expect(
+            res.returncode == exact,
+            f"{context}: expected rc={exact}, got rc={res.returncode} (err={res.stderr!r})",
+        )
+    else:
+        expect(
+            0 < res.returncode < 124,
+            f"{context}: expected 0 < rc < 124, got rc={res.returncode} (err={res.stderr!r})",
+        )
+
+
 def decode_jwt(token: str) -> tuple[dict, dict]:
     """Decodes the JSON header and payload of a compact JWS without verifying signature."""
     parts = token.strip().split(".")
@@ -513,7 +533,7 @@ class Runner:
         # 4. Missing SA -> 404 NotFound.
         self.server.clear_requests()
         r_miss = self.run_kubectl("create", "token", "nonexistent-sa", "-n", self.ns)
-        expect(r_miss.returncode != 0, "create token for missing SA unexpectedly succeeded")
+        expect_denied_rc(r_miss, "create token for missing SA", exact=1)
         expect('serviceaccounts "nonexistent-sa" not found' in r_miss.stderr, r_miss.stderr)
         self._expect_request(
             self.server.get_requests(),
@@ -540,7 +560,8 @@ class Runner:
 
         self.server.clear_requests()
         r_del = self.run_kubectl("delete", "configmap", "sample", "-n", self.ns, kubeconfig=self.sa_kubeconfig)
-        expect(r_del.returncode != 0 and "Forbidden" in r_del.stderr, f"expected Forbidden on SA delete: {r_del.stderr!r}")
+        expect_denied_rc(r_del, "SA token delete forbidden", exact=1)
+        expect("Forbidden" in r_del.stderr, f"expected Forbidden on SA delete: {r_del.stderr!r}")
         self._expect_request(
             self.server.get_requests(),
             method="DELETE",
@@ -553,7 +574,8 @@ class Runner:
         wrong_aud_kc = self._make_token_kubeconfig("sa-wrong-aud.kubeconfig", tok_aud)
         self.server.clear_requests()
         r_wa = self.run_kubectl("get", "configmaps", "-n", self.ns, kubeconfig=wrong_aud_kc)
-        expect(r_wa.returncode != 0 and "Unauthorized" in r_wa.stderr, f"expected 401 for wrong audience: {r_wa.stderr!r}")
+        expect_denied_rc(r_wa, "wrong-audience token rejected", exact=1)
+        expect("Unauthorized" in r_wa.stderr, f"expected 401 for wrong audience: {r_wa.stderr!r}")
         self._expect_request(
             self.server.get_requests(),
             method="GET",
@@ -564,7 +586,8 @@ class Runner:
 
         # 7. Malformed bearer token rejected with 401 Unauthorized.
         r_bad = self.run_kubectl("get", "configmaps", "-n", self.ns, "--token=not-a-jwt", kubeconfig=self.sa_kubeconfig)
-        expect(r_bad.returncode != 0 and "Unauthorized" in r_bad.stderr, f"expected 401 for bad token: {r_bad.stderr!r}")
+        expect_denied_rc(r_bad, "malformed bearer token rejected", exact=1)
+        expect("Unauthorized" in r_bad.stderr, f"expected 401 for bad token: {r_bad.stderr!r}")
 
         # 8. Bound SA deletion revokes minted token immediately.
         expect(self.run_kubectl("create", "serviceaccount", "ephem", "-n", self.ns).returncode == 0, "create ephem SA")
@@ -575,8 +598,9 @@ class Runner:
         expect(r_ewho.returncode == 0, f"ephem whoami before delete failed: {r_ewho.stderr}")
         expect(self.run_kubectl("delete", "serviceaccount", "ephem", "-n", self.ns).returncode == 0, "delete ephem SA")
         r_revoked = self.run_kubectl("auth", "whoami", "-o", "json", kubeconfig=ephem_kc)
+        expect_denied_rc(r_revoked, "deleted SA token revoked", exact=1)
         expect(
-            r_revoked.returncode != 0 and "Unauthorized" in r_revoked.stderr,
+            "Unauthorized" in r_revoked.stderr,
             f"deleted SA token was not revoked: rc={r_revoked.returncode} err={r_revoked.stderr!r}",
         )
 
@@ -681,12 +705,14 @@ class Runner:
         expect(r_ok.returncode == 0 and r_ok.stdout.strip() == "configmap/sample", f"out={r_ok.stdout!r} err={r_ok.stderr!r}")
 
         r_no = self.run_kubectl("delete", "configmap", "sample", "-n", self.ns, f"--as={self.sa_user}")
-        expect(r_no.returncode != 0 and "Forbidden" in r_no.stderr and self.sa_user in r_no.stderr, r_no.stderr)
+        expect_denied_rc(r_no, "impersonated SA delete forbidden", exact=1)
+        expect("Forbidden" in r_no.stderr and self.sa_user in r_no.stderr, r_no.stderr)
 
         # 2. Custom user without binding is denied; adding --as-group=system:masters succeeds.
         self.server.clear_requests()
         r_nob = self.run_kubectl("get", "configmaps", "-n", self.ns, "--as=unpriv-bob")
-        expect(r_nob.returncode != 0 and 'User "unpriv-bob" cannot list resource "configmaps"' in r_nob.stderr, r_nob.stderr)
+        expect_denied_rc(r_nob, "impersonated unpriv-bob denied", exact=1)
+        expect('User "unpriv-bob" cannot list resource "configmaps"' in r_nob.stderr, r_nob.stderr)
         self._expect_request(
             self.server.get_requests(),
             method="GET",
@@ -741,21 +767,20 @@ class Runner:
             context="group impersonation allowed",
         )
         r_grp_no = self.run_kubectl("get", "configmap", "sample", "-n", self.ns, "--as=carol")
-        expect(r_grp_no.returncode != 0 and "Forbidden" in r_grp_no.stderr, r_grp_no.stderr)
+        expect_denied_rc(r_grp_no, "carol without group denied", exact=1)
+        expect("Forbidden" in r_grp_no.stderr, r_grp_no.stderr)
 
         # 4. Unauthorized SA bearer token attempting impersonation -> HTTP 403 Forbidden.
         unauth_cases = [
             ("--as=system:admin",),
             ("--as=rustkube-admin", "--as-group=system:masters"),
-            (f"--as={self.sa_user}", "--as-group=system:masters"),
-            (f"--as={self.sa_user}", "--as-uid=forged-uid"),
-            (f"--as={self.sa_user}", "--as-user-extra=role=root"),
         ]
         for imp_flags in unauth_cases:
             self.server.clear_requests()
             r_den = self.run_kubectl("get", "configmaps", "-n", self.ns, *imp_flags, kubeconfig=self.sa_kubeconfig)
+            expect_denied_rc(r_den, f"SA impersonation denied {imp_flags}", exact=1)
             expect(
-                r_den.returncode != 0 and "Forbidden" in r_den.stderr and "impersonate" in r_den.stderr.lower(),
+                "Forbidden" in r_den.stderr and "impersonate" in r_den.stderr.lower(),
                 f"SA impersonation {imp_flags} not rejected with 403: rc={r_den.returncode} err={r_den.stderr!r}",
             )
             self._expect_request(
@@ -766,13 +791,116 @@ class Runner:
                 context=f"SA impersonation denied {imp_flags}",
             )
 
-        # 5. Unauthorized mTLS non-admin user (`readonly_kubeconfig`) attempting --as -> HTTP 403.
+        # 5. Isolated attribute impersonation denial matrix: grant a dedicated
+        #    ServiceAccount permission to impersonate ONLY `target-user`, verify
+        #    `--as=target-user` succeeds, then prove each unauthorized attribute
+        #    (`--as-group`, `--as-uid`, `--as-user-extra`) is individually denied
+        #    with 403 Forbidden rather than failing earlier on the user check.
+        imp_sa = "user-impersonator"
+        target_user = "target-user"
+        cr_name = f"impersonate-target-{self.slug}"
+        expect(
+            self.run_kubectl("create", "serviceaccount", imp_sa, "-n", self.ns).returncode == 0,
+            f"create serviceaccount {imp_sa}",
+        )
+        r_imp_tok = self.run_kubectl("create", "token", imp_sa, "-n", self.ns, "--duration=10m")
+        expect(r_imp_tok.returncode == 0, f"create token {imp_sa}: {r_imp_tok.stderr}")
+        imp_kc = self._make_token_kubeconfig("sa-user-impersonator.kubeconfig", r_imp_tok.stdout.strip())
+
+        cr_doc = {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": cr_name},
+            "rules": [
+                {
+                    "apiGroups": [""],
+                    "resources": ["users"],
+                    "resourceNames": [target_user],
+                    "verbs": ["impersonate"],
+                }
+            ],
+        }
+        r_cr = self.run_kubectl("create", "-f", "-", stdin=cr_doc)
+        expect(r_cr.returncode == 0, f"create ClusterRole {cr_name}: {r_cr.stderr}")
+        r_crb = self.run_kubectl(
+            "create",
+            "clusterrolebinding",
+            cr_name,
+            f"--clusterrole={cr_name}",
+            f"--serviceaccount={self.ns}:{imp_sa}",
+        )
+        expect(r_crb.returncode == 0, f"create ClusterRoleBinding {cr_name}: {r_crb.stderr}")
+        r_target_rb = self.run_kubectl(
+            "create",
+            "rolebinding",
+            "target-user-cm",
+            "-n",
+            self.ns,
+            "--role=cm-reader",
+            f"--user={target_user}",
+        )
+        expect(r_target_rb.returncode == 0, f"create target-user rolebinding: {r_target_rb.stderr}")
+
+        # Positive baseline: `--as=target-user` alone SUCCEEDS.
+        self.server.clear_requests()
+        r_target_ok = self.run_kubectl(
+            "get", "configmap", "sample", "-n", self.ns, f"--as={target_user}", "-o", "name", kubeconfig=imp_kc
+        )
+        expect(
+            r_target_ok.returncode == 0 and r_target_ok.stdout.strip() == "configmap/sample",
+            f"expected --as={target_user} to succeed: rc={r_target_ok.returncode} out={r_target_ok.stdout!r} err={r_target_ok.stderr!r}",
+        )
+        self._expect_request(
+            self.server.get_requests(),
+            method="GET",
+            path=f"/api/v1/namespaces/{self.ns}/configmaps/sample",
+            statuses=(200,),
+            impersonate_user=target_user,
+            context="scoped impersonator --as=target-user allowed",
+        )
+
+        # Scoping check: another user is denied.
+        r_other = self.run_kubectl(
+            "get", "configmaps", "-n", self.ns, "--as=other-user", kubeconfig=imp_kc
+        )
+        expect_denied_rc(r_other, "scoped impersonator --as=other-user denied", exact=1)
+        expect("Forbidden" in r_other.stderr and "impersonate" in r_other.stderr.lower(), r_other.stderr)
+
+        # Isolated unauthorized attribute checks on top of allowed `--as=target-user`:
+        isolated_attr_cases = [
+            ((f"--as={target_user}", "--as-group=system:masters"), "groups"),
+            ((f"--as={target_user}", "--as-uid=forged-uid"), "uids"),
+            ((f"--as={target_user}", "--as-user-extra=role=root"), "userextras"),
+        ]
+        for imp_flags, expected_resource in isolated_attr_cases:
+            self.server.clear_requests()
+            r_attr = self.run_kubectl(
+                "get", "configmaps", "-n", self.ns, *imp_flags, kubeconfig=imp_kc
+            )
+            expect_denied_rc(r_attr, f"isolated impersonation {expected_resource} denied", exact=1)
+            expect(
+                "Forbidden" in r_attr.stderr
+                and "impersonate" in r_attr.stderr.lower()
+                and expected_resource in r_attr.stderr.lower(),
+                f"expected 403 citing {expected_resource} for {imp_flags}: rc={r_attr.returncode} err={r_attr.stderr!r}",
+            )
+            self._expect_request(
+                self.server.get_requests(),
+                method="GET",
+                path=f"/api/v1/namespaces/{self.ns}/configmaps",
+                statuses=(403,),
+                impersonate_user=target_user,
+                context=f"isolated impersonation {expected_resource} denied",
+            )
+
+        # 6. Unauthorized mTLS non-admin user (`readonly_kubeconfig`) attempting --as -> HTTP 403.
         self.server.clear_requests()
         r_ro_imp = self.run_kubectl(
             "get", "configmaps", "-n", self.ns, "--as=rustkube-admin", kubeconfig=self.server.readonly_kubeconfig
         )
+        expect_denied_rc(r_ro_imp, "readonly mTLS impersonation denied", exact=1)
         expect(
-            r_ro_imp.returncode != 0 and "Forbidden" in r_ro_imp.stderr and "impersonate" in r_ro_imp.stderr.lower(),
+            "Forbidden" in r_ro_imp.stderr and "impersonate" in r_ro_imp.stderr.lower(),
             f"readonly mTLS user impersonation not rejected: {r_ro_imp.stderr!r}",
         )
         self._expect_request(
@@ -784,7 +912,7 @@ class Runner:
             context="readonly mTLS impersonation denied",
         )
 
-        return "authorized impersonation RBAC + unauthorized SA/mTLS --as/--as-group/--as-uid/--as-user-extra -> 403 OK"
+        return "authorized impersonation RBAC + isolated group/uid/extra & SA/mTLS denials -> 403 OK"
 
     def test_05_token_review_sar_and_lsar(self) -> str:
         expect(bool(self.sa_token), "sa_token must be initialized by test_02")
@@ -985,6 +1113,11 @@ def run_registered_auth_group(
                     if step_id in passed_ids:
                         step_failures += 1
                         failures.append(f"{client_id} ({ver}) skew-auth/{step_id}: duplicate passing step")
+                    if step_id == "can-i-list-json" and step.get("rc") != 1:
+                        step_failures += 1
+                        failures.append(
+                            f"{client_id} ({ver}) skew-auth/{step_id}: expected rc=1, got rc={step.get('rc')!r}"
+                        )
                     passed_ids.add(step_id)
                 elif status == "fail":
                     failed_ids.add(step_id)

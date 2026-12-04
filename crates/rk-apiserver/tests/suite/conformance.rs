@@ -130,12 +130,12 @@ fn impersonation_is_authorized_before_identity_switch() {
     ]));
     let admin = Identity::new("admin");
     let mut r = rk_apiserver::ImpersonationRequest::default();
-    r.add_header("impersonate-user", "alice");
-    r.add_header("impersonate-group", "devs");
+    r.add_header("impersonate-user", "alice").unwrap();
+    r.add_header("impersonate-group", "devs").unwrap();
     let id = a.impersonate(&admin, &r).unwrap();
     assert_eq!(id.username, "alice");
     assert_eq!(id.groups, ["devs", "system:authenticated"]);
-    r.add_header("impersonate-group", "system:masters");
+    r.add_header("impersonate-group", "system:masters").unwrap();
     assert_eq!(a.impersonate(&admin, &r).unwrap_err().code(), 403);
     let bob = Identity::new("bob");
     let r = rk_apiserver::ImpersonationRequest {

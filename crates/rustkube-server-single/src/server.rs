@@ -447,8 +447,9 @@ impl SingleNodeServer {
         };
         let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
             Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
-        let authn: Arc<dyn rk_apiserver::Authenticator> =
-            Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
+        let chain_authn = ChainAuthenticator::new(authn_chain, bound_source);
+        pipeline.set_token_authenticator(chain_authn.authenticator_chain());
+        let authn: Arc<dyn rk_apiserver::Authenticator> = Arc::new(chain_authn);
 
         let api_https = match serve_https(
             api_listener,
