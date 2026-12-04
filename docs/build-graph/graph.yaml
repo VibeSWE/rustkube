@@ -1487,7 +1487,7 @@
   title: kubectl patch (json/merge/strategic), edit, label, annotate, set
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-kubectl-crud
   - rk-ssa-patch
