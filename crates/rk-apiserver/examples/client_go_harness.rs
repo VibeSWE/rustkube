@@ -44,9 +44,69 @@ use tokio::net::{TcpListener, TcpStream};
 const BOOTSTRAP_ID: &str = "rktest";
 const BOOTSTRAP_SECRET: &str = "0123456789abcdef";
 const MAX_OBSERVED_REQUESTS: usize = 4096;
+const MAX_OBSERVED_BYTES: usize = 256 * 1024;
 const DEMO_GROUP: &str = "discovery-demo.rustkube.dev";
 
-type RequestLog = Arc<Mutex<VecDeque<ObservedRequest>>>;
+struct RequestRing {
+    entries: VecDeque<ObservedRequest>,
+    retained_bytes: usize,
+}
+
+impl RequestRing {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(cap),
+            retained_bytes: 0,
+        }
+    }
+
+    fn observed_bytes(rec: &ObservedRequest) -> usize {
+        core::mem::size_of::<ObservedRequest>()
+            + rec.method.len()
+            + rec.target.len()
+            + rec.accept.len()
+            + rec.if_none_match.len()
+            + rec.accept_encoding.len()
+            + rec.content_type.len()
+            + rec.etag.len()
+            + rec.content_encoding.len()
+            + rec.cache_control.len()
+    }
+
+    fn push(&mut self, rec: ObservedRequest) {
+        let bytes = Self::observed_bytes(&rec);
+        if bytes > MAX_OBSERVED_BYTES {
+            self.entries.clear();
+            self.retained_bytes = 0;
+            return;
+        }
+        while self.entries.len() >= MAX_OBSERVED_REQUESTS
+            || self.retained_bytes.saturating_add(bytes) > MAX_OBSERVED_BYTES
+        {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(Self::observed_bytes(&old));
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        self.entries.push_back(rec);
+    }
+
+    fn snapshot(&self) -> Vec<ObservedRequest> {
+        self.entries.iter().cloned().collect()
+    }
+
+    fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        self.retained_bytes = 0;
+        n
+    }
+}
+
+type RequestLog = Arc<Mutex<RequestRing>>;
 
 fn demo_version_info() -> VersionInfo {
     VersionInfo {
@@ -274,28 +334,29 @@ async fn handle_admin_conn(
             ("200 OK", json, false)
         }
         ("GET", "/requests") => {
-            let entries: Vec<serde_json::Value> = {
+            let snapshot = {
                 let guard = requests
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard
-                    .iter()
-                    .map(|r| {
-                        serde_json::json!({
-                            "method": r.method,
-                            "target": r.target,
-                            "accept": r.accept,
-                            "if_none_match": r.if_none_match,
-                            "accept_encoding": r.accept_encoding,
-                            "status": r.status,
-                            "content_type": r.content_type,
-                            "etag": r.etag,
-                            "content_encoding": r.content_encoding,
-                            "cache_control": r.cache_control,
-                        })
-                    })
-                    .collect()
+                guard.snapshot()
             };
+            let entries: Vec<serde_json::Value> = snapshot
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "method": r.method,
+                        "target": r.target,
+                        "accept": r.accept,
+                        "if_none_match": r.if_none_match,
+                        "accept_encoding": r.accept_encoding,
+                        "status": r.status,
+                        "content_type": r.content_type,
+                        "etag": r.etag,
+                        "content_encoding": r.content_encoding,
+                        "cache_control": r.cache_control,
+                    })
+                })
+                .collect();
             (
                 "200 OK",
                 serde_json::Value::Array(entries).to_string(),
@@ -307,9 +368,7 @@ async fn handle_admin_conn(
                 let mut guard = requests
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let n = guard.len();
-                guard.clear();
-                n
+                guard.clear()
             };
             (
                 "200 OK",
@@ -401,7 +460,7 @@ fn main() -> Result<(), String> {
         let admin_listener =
             TcpListener::from_std(admin_std).map_err(|e| format!("tokio admin listener: {e}"))?;
 
-        let requests: RequestLog = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+        let requests: RequestLog = Arc::new(Mutex::new(RequestRing::with_capacity(256)));
         let obs_log = Arc::clone(&requests);
         let server = ApiServer::new(Arc::clone(&pipeline))
             .with_authenticator(authn)
@@ -412,10 +471,7 @@ fn main() -> Result<(), String> {
                 let mut guard = obs_log
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.len() >= MAX_OBSERVED_REQUESTS {
-                    guard.pop_front();
-                }
-                guard.push_back(rec.clone());
+                guard.push(rec.clone());
             })
             .serve(api_listener)
             .map_err(|e| format!("serve API server: {e}"))?;

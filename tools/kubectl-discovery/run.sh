@@ -20,13 +20,35 @@ repo_root=$(git -C "$script_dir/../.." rev-parse --show-toplevel 2>/dev/null || 
 profile="${RK_HARNESS_PROFILE:-debug}"
 if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
     echo "==> [test-kubectl-discovery] building rk-apiserver example client_go_harness (profile=${profile})"
+    cargo_args=(build --locked -p rk-apiserver --example client_go_harness --message-format=json-render-diagnostics)
     if [[ "$profile" == "release" ]]; then
-        (cd "$repo_root" && cargo build --locked -p rk-apiserver --example client_go_harness --release)
-        harness_bin="${repo_root}/target/release/examples/client_go_harness"
-    else
-        (cd "$repo_root" && cargo build --locked -p rk-apiserver --example client_go_harness)
-        harness_bin="${repo_root}/target/debug/examples/client_go_harness"
+        cargo_args+=(--release)
+    elif [[ "$profile" != "debug" ]]; then
+        echo "ERROR: unsupported RK_HARNESS_PROFILE=${profile} (expected debug or release)" >&2
+        exit 1
     fi
+    build_json=$(cd "$repo_root" && cargo "${cargo_args[@]}")
+    harness_bin=$(
+        env -u PYTHONOPTIMIZE python3 -c '
+import json, sys
+exe = ""
+for line in sys.stdin:
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    msg = json.loads(line)
+    if (
+        msg.get("reason") == "compiler-artifact"
+        and msg.get("target", {}).get("name") == "client_go_harness"
+        and "example" in msg.get("target", {}).get("kind", [])
+        and msg.get("executable")
+    ):
+        exe = msg["executable"]
+if not exe:
+    raise SystemExit("ERROR: cargo did not report client_go_harness executable path")
+print(exe)
+' <<< "$build_json"
+    )
 else
     harness_bin="${RK_APISERVER_HARNESS_BIN}"
 fi
@@ -41,4 +63,4 @@ if [[ -n "${KUBECTL_SLOTS:-}" ]]; then
     extra_args+=(--kubectl "$KUBECTL_SLOTS")
 fi
 
-exec python3 "${script_dir}/test_discovery.py" --harness-bin "$harness_bin" "${extra_args[@]}" "$@"
+exec env -u PYTHONOPTIMIZE python3 "${script_dir}/test_discovery.py" --harness-bin "$harness_bin" "${extra_args[@]}" "$@"

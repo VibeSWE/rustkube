@@ -586,8 +586,11 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let method_str = req.method().as_str().to_owned();
-    let method = Method::parse(&method_str);
+    let method = Method::parse(req.method().as_str());
+    let observed_method = shared
+        .observer
+        .is_some()
+        .then(|| req.method().as_str().to_owned());
     let target = req
         .uri()
         .path_and_query()
@@ -609,7 +612,7 @@ where
         accept_encoding: &accept_encoding,
     };
     let resp = handle_request(&shared, &certs, req, &meta).await;
-    if let Some(obs) = &shared.observer {
+    if let (Some(obs), Some(method_str)) = (&shared.observer, observed_method) {
         obs(&ObservedRequest {
             method: method_str,
             target,
