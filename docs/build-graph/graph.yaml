@@ -891,7 +891,7 @@
   title: Service proxy, nftables mode (rk-proxy-model + rk-proxy-nft + rk-proxy)
   phase: 1
   track: 08
-  status: in-progress
+  status: done
   owner: neon-4 (wave-5)
   depends_on:
   - rk-informer
