@@ -1,0 +1,2315 @@
+//! [`RaftCore`]: the synchronous, single-owner, single-voter state machine.
+//!
+//! Every method runs on the caller's thread and is deterministic given its inputs, so
+//! the deterministic-simulation suite drives it directly; [`crate::RaftStore`] runs the
+//! very same core on a dedicated writer thread.
+//!
+//! ## Write round (one group commit)
+//! 1. [`RaftCore::stage`] pre-evaluates every proposal **sequentially** against the
+//!    tentative state (applied MVCC snapshot + this round's earlier writes, Track 01
+//!    §2.1). A failed CAS / `NotFound` / no-op compaction writes nothing and burns no
+//!    revision. If no earlier proposal of the round was staged its outcome is final
+//!    immediately ([`Slot::early`]); otherwise it depended on not-yet-durable state
+//!    and is only released once that state is durable.
+//! 2. [`RaftCore::commit_staged`] writes all staged entries in **one** `rk-wal` batch
+//!    (consecutive indexes, one durable write per frame).
+//! 3. Only after the WAL acknowledged durability are the entries applied to
+//!    `rk-mvcc-cacher` (and so published to readers and watchers), each one verified
+//!    against the revision / version recorded in its entry.
+//! 4. A WAL failure applies **nothing**: a poisoning I/O error fails every proposal
+//!    waiting on that commit — staged entries *and* outcomes evaluated against their
+//!    tentative state — with `UncertainWrite` (`504`; bytes may be on media and
+//!    resurface after restart, never before) and refuses further writes until reopen;
+//!    `RingFull` wrote nothing and is returned to the caller, which checkpoints and
+//!    re-stages. A round that does not fit even a relieved ring commits its largest
+//!    fitting prefix (in order) and continues with the suffix ([`RaftCore::propose`]).
+//!
+//! ## Checkpoint publication
+//! Background jobs ([`CheckpointJob::run`] on another thread) and inline `RingFull`
+//! checkpoints publish through the same ordered gate: a per-instance high-water mark of
+//! the newest durable checkpoint, checked under exclusive access to the
+//! [`CheckpointStore`] right before the write. A job older than an already published
+//! checkpoint is dropped ([`CheckpointRun::Superseded`]) and never lands on disk below
+//! a WAL floor a newer checkpoint already advanced. The gate is seeded at open from the
+//! newest **verified** checkpoint only (a corrupt `.chk` name never raises it). A job
+//! publishes only through the [`CheckpointStore`] handle bound to its own core at open
+//! ([`CheckpointStore::bind`]); only a published job mints the opaque
+//! [`CheckpointDone`] token; [`RaftCore::finish_checkpoint`] accepts tokens of its own
+//! instance only and never raises the WAL floor past the token's index.
+//!
+//! ## Open
+//! Load the newest valid checkpoint into a fresh `rk-mvcc-cacher`, open `rk-wal` with
+//! the retained-checkpoint floor, replay every durable entry above the checkpoint
+//! (contiguous index, non-decreasing term, exact revisions), then start a new term with a
+//! durable `Noop`.
+
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use bytes::{Bytes, BytesMut};
+use rk_mvcc_cacher::{
+    CountedPage, MAX_KEY_VERSION, MvccCacher, MvccConfig, MvccStats, MvccWatch, Snapshot,
+    WatchOptions,
+};
+use rk_store_api::{
+    BatchOp, BatchOpResult, BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, KvStore,
+    MAX_REVISION, Revision, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
+};
+use rk_wal::{
+    BatchBuf, BlockStore, ChainBreakPolicy, EngineOptions, RecordRef, RecoveryReport, WalEngine,
+    WalErrorKind, WalRecordKind,
+};
+
+use crate::checkpoint::{
+    CHECKPOINT_HEADER_LEN, Checkpoint, CheckpointMeta, CheckpointStore,
+    DEFAULT_MAX_CHECKPOINT_BYTES, encode_checkpoint, load_latest, too_large,
+};
+use crate::codec::{BatchMutation, EntryKind, LogEntry, PutEntry};
+use crate::error::{Error, ErrorKind, Result, codec_err, err, io_err, wal_err};
+
+/// Store tuning knobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaftConfig {
+    /// `rk-mvcc-cacher` configuration (history ring, watch queues, pins).
+    pub mvcc: MvccConfig,
+    /// Start a periodic checkpoint once this many entries were applied since the last
+    /// one (`0` disables periodic checkpoints; `RingFull` still forces one).
+    pub checkpoint_every_entries: u64,
+    /// Checkpoints kept on disk (`>= 1`). The WAL never recycles a record that any of
+    /// them needs, so a corrupt newest checkpoint falls back to an older one.
+    pub retain_checkpoints: usize,
+    /// Threaded store: maximum proposals drained into one group commit.
+    pub max_batch: usize,
+    /// Threaded store: bounded request queue capacity (full queue = `503`).
+    pub queue_capacity: usize,
+    /// Threaded store: stack size of the writer and checkpoint threads.
+    pub thread_stack_bytes: usize,
+    /// What `rk-wal` does on a chain break / corrupt segment header at open. The
+    /// single-voter default refuses and touches nothing (operator decides);
+    /// `TruncateToPrefix` keeps the valid prefix, which after a power cut during a
+    /// segment activation holds every acknowledged entry.
+    pub chain_break: ChainBreakPolicy,
+    /// Largest checkpoint file accepted. A larger checkpoint is never published, and a
+    /// larger file on disk is skipped at open **without being read into memory** (a
+    /// huge corrupt or sparse file falls back to an older checkpoint instead of OOM).
+    pub max_checkpoint_bytes: u64,
+    /// Threaded store: pending [`crate::RaftStore::checkpoint`] requests beyond this are
+    /// refused with a retryable `503` (no unbounded waiter growth).
+    pub max_checkpoint_waiters: usize,
+}
+
+impl Default for RaftConfig {
+    fn default() -> Self {
+        RaftConfig {
+            mvcc: MvccConfig::default(),
+            checkpoint_every_entries: 16_384,
+            retain_checkpoints: 2,
+            max_batch: 256,
+            queue_capacity: 4096,
+            thread_stack_bytes: 512 * 1024,
+            chain_break: ChainBreakPolicy::Refuse,
+            max_checkpoint_bytes: DEFAULT_MAX_CHECKPOINT_BYTES,
+            max_checkpoint_waiters: 64,
+        }
+    }
+}
+
+impl RaftConfig {
+    fn validated(self) -> Result<Self> {
+        if self.retain_checkpoints == 0
+            || self.max_batch == 0
+            || self.queue_capacity == 0
+            || self.thread_stack_bytes < 64 * 1024
+            || self.max_checkpoint_bytes < (CHECKPOINT_HEADER_LEN as u64) + 4
+            || self.max_checkpoint_waiters == 0
+        {
+            return Err(err(ErrorKind::InvalidConfig, "invalid RaftConfig"));
+        }
+        Ok(self)
+    }
+}
+
+/// A write proposed to the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proposal {
+    /// Single-key conditional transaction.
+    Txn(TxnRequest),
+    /// Atomic multi-key batch at one revision.
+    Batch(BatchTxnRequest),
+    /// Replicated compaction to `min(rev, head)`.
+    Compact(Revision),
+}
+
+/// The successful result of a [`Proposal`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalResult {
+    /// Result of [`Proposal::Txn`].
+    Txn(TxnOutcome),
+    /// Result of [`Proposal::Batch`].
+    Batch(BatchTxnResponse),
+    /// New compaction floor for [`Proposal::Compact`].
+    Compact(Revision),
+}
+
+/// Final answer to a proposal.
+pub type ProposalOutcome = core::result::Result<ProposalResult, StoreError>;
+
+/// One proposal of a write round and, once known, its outcome.
+#[derive(Clone, Debug)]
+pub struct Slot {
+    /// The proposal.
+    pub proposal: Proposal,
+    /// `Some` once final. Slots already answered are skipped by [`RaftCore::stage`].
+    pub outcome: Option<ProposalOutcome>,
+    /// `true` when `outcome` was final at staging time (it read only durable, applied
+    /// state) and may be released before the round's WAL write.
+    pub early: bool,
+}
+
+impl Slot {
+    /// An unanswered slot.
+    #[must_use]
+    pub fn new(proposal: Proposal) -> Self {
+        Slot {
+            proposal,
+            outcome: None,
+            early: false,
+        }
+    }
+}
+
+/// Result of [`RaftCore::commit_staged`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Round {
+    /// Every slot now holds its outcome.
+    Done,
+    /// The WAL ring is full: nothing was written or applied, staged slots are still
+    /// unanswered. Checkpoint (to raise the WAL floor), then [`RaftCore::stage`] again.
+    RingFull,
+}
+
+/// What [`RaftCore::open`] found.
+#[derive(Clone, Debug)]
+pub struct OpenReport {
+    /// Index of the checkpoint the state was restored from.
+    pub checkpoint_index: Option<u64>,
+    /// Published checkpoints skipped as unreadable / corrupt (newest first).
+    pub skipped_checkpoints: Vec<u64>,
+    /// WAL compaction floor used at open (oldest checkpoint on disk, capped at the
+    /// restored one).
+    pub wal_floor: u64,
+    /// Entries replayed from the WAL.
+    pub replayed_entries: u64,
+    /// Index of the last replayed entry (or the checkpoint index when none).
+    pub last_replayed_index: u64,
+    /// The new term started by this open.
+    pub term: u64,
+    /// What `rk-wal` recovery found.
+    pub wal: RecoveryReport,
+}
+
+/// Process-unique [`RaftCore`] instance ids (`0` is never minted).
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Ordered checkpoint-publication gate shared by one [`RaftCore`] and every job it
+/// begins (background or inline).
+#[derive(Debug)]
+struct PublishGate {
+    /// The owning core's instance id, stamped into every [`CheckpointDone`].
+    instance_id: u64,
+    /// Index of the newest **verified** checkpoint known durable on disk (seeded at open
+    /// from the newest checkpoint that decoded and passed its CRC — never from a skipped
+    /// file name). Read and raised only while the job holds exclusive (`&mut`) access to
+    /// the bound [`CheckpointStore`], so the check and the publish it guards are atomic
+    /// with respect to every other job.
+    high_water: AtomicU64,
+    /// Checkpoint files open could not verify (skipped as corrupt / unreadable, or stale
+    /// and never read) **and** failed to remove (sorted). Retention never counts them
+    /// toward `retain`: only the just-published checkpoint and older *verified* ones
+    /// (verified at open, or published by this core) do. An index leaves the set once a
+    /// job of this core durably publishes (replaces) it: the file is then verified, so
+    /// a later job's retention keeps it instead of pruning it as unverified.
+    unverified: Mutex<Vec<u64>>,
+}
+
+impl PublishGate {
+    fn new(instance_id: u64, high_water: u64, unverified: Vec<u64>) -> Self {
+        PublishGate {
+            instance_id,
+            high_water: AtomicU64::new(high_water),
+            unverified: Mutex::new(unverified),
+        }
+    }
+
+    fn is_unverified(&self, index: u64) -> bool {
+        let set = self
+            .unverified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        set.binary_search(&index).is_ok()
+    }
+
+    /// `index` was just durably published by a job of this core: no longer unverified.
+    fn mark_verified(&self, index: u64) {
+        let mut set = self
+            .unverified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Ok(at) = set.binary_search(&index) {
+            set.remove(at);
+        }
+    }
+}
+
+/// A pinned, immutable checkpoint to serialize off the writer thread.
+#[derive(Debug)]
+pub struct CheckpointJob {
+    meta: CheckpointMeta,
+    snapshot: Arc<Snapshot>,
+    gate: Arc<PublishGate>,
+    retain: u32,
+    max_bytes: u64,
+}
+
+/// Opaque proof that a checkpoint is durable on disk. Minted **only** by
+/// [`CheckpointJob::run`] after the publish succeeded, bound to the [`RaftCore`]
+/// instance that began the job; [`RaftCore::finish_checkpoint`] refuses foreign tokens
+/// and never raises the WAL floor beyond [`Self::index`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointDone {
+    pub(crate) store_instance_id: u64,
+    pub(crate) applied_index: u64,
+    pub(crate) floor: u64,
+    pub(crate) bytes: u64,
+    pub(crate) pruned: u32,
+}
+
+impl CheckpointDone {
+    /// Applied index the checkpoint covers.
+    #[must_use]
+    pub fn index(&self) -> u64 {
+        self.applied_index
+    }
+
+    /// Safe WAL compaction floor: the oldest checkpoint still retained (`<= index`).
+    #[must_use]
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+
+    /// Encoded size in bytes.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Older checkpoints removed.
+    #[must_use]
+    pub fn pruned(&self) -> u32 {
+        self.pruned
+    }
+}
+
+/// Result of [`CheckpointJob::run`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointRun {
+    /// The checkpoint is durable; hand the token to [`RaftCore::finish_checkpoint`].
+    Published(CheckpointDone),
+    /// A newer checkpoint (this index) was already published: nothing was written or
+    /// pruned. The newer checkpoint covers everything this job would have.
+    Superseded(u64),
+}
+
+const _: () = assert!(core::mem::size_of::<RaftConfig>() <= 128);
+const _: () = assert!(core::mem::size_of::<CheckpointDone>() <= 40);
+const _: () = assert!(core::mem::size_of::<CheckpointRun>() <= 48);
+const _: () = assert!(core::mem::size_of::<CheckpointJob>() <= 64);
+const _: () = assert!(core::mem::size_of::<Slot>() <= 384);
+
+impl CheckpointJob {
+    /// Applied index this job covers.
+    #[must_use]
+    pub fn index(&self) -> u64 {
+        self.meta.applied_index
+    }
+
+    /// Serializes the pinned snapshot, publishes it atomically and durably, then prunes
+    /// older checkpoints down to `retain`. Runs on any thread; touches no store state,
+    /// so writers never stall on it.
+    ///
+    /// **Retention never prunes what it acknowledges:** the checkpoint at
+    /// [`Self::index`] is always kept, together with at most `retain - 1` *verified*
+    /// checkpoints strictly older than it; only entries strictly below [`Self::index`]
+    /// are ever removed. A file named **above** it is never valid (a valid newer one
+    /// would have made this job [`CheckpointRun::Superseded`]) — e.g. a corrupt `.chk`
+    /// whose removal failed at open — so it is neither counted toward `retain` nor
+    /// touched, and can never push the just-published checkpoint out of the window.
+    ///
+    /// **Ordered:** right before the write, under the exclusive `store` borrow, a job
+    /// older than the newest checkpoint its core already published returns
+    /// [`CheckpointRun::Superseded`] and touches nothing — an older background job can
+    /// never land behind a newer inline checkpoint that already advanced the WAL floor.
+    ///
+    /// **Bound:** `store` must be the handle its core was opened with
+    /// ([`CheckpointStore::bind`]); any other handle is refused with
+    /// [`ErrorKind::ForeignCheckpoint`] before anything is written, so a job can never
+    /// publish into another core's directory and mint a token its own core accepts.
+    pub fn run(self, store: &mut dyn CheckpointStore) -> Result<CheckpointRun> {
+        if store.bound_owner() != self.gate.instance_id {
+            return Err(err(
+                ErrorKind::ForeignCheckpoint,
+                "checkpoint job run against a store its core is not bound to",
+            ));
+        }
+        let index = self.meta.applied_index;
+        let newest = self.gate.high_water.load(Ordering::Acquire);
+        if index < newest {
+            return Ok(CheckpointRun::Superseded(newest));
+        }
+        let mut buf = Vec::with_capacity(64 + self.snapshot.len() * 64);
+        let mut entries = self.snapshot.iter_prefix(b"").map(|e| &**e);
+        encode_checkpoint(&self.meta, &mut entries, &mut buf)
+            .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "encode checkpoint", e))?;
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > self.max_bytes {
+            // Never publish what a later open would refuse to read.
+            return Err(io_err("publish checkpoint", too_large()));
+        }
+        // Re-check right before the write (still under the exclusive store borrow).
+        let newest = self.gate.high_water.load(Ordering::Acquire);
+        if index < newest {
+            return Ok(CheckpointRun::Superseded(newest));
+        }
+        store
+            .publish(index, &buf)
+            .map_err(|e| io_err("publish checkpoint", e))?;
+        self.gate.high_water.fetch_max(index, Ordering::AcqRel);
+        // A corrupt file open could not remove at `index` was just replaced by this
+        // valid checkpoint: retention of later jobs must count (and keep) it.
+        self.gate.mark_verified(index);
+        let mut all = store.list().map_err(|e| io_err("list checkpoints", e))?;
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.dedup();
+        let keep = usize::try_from(self.retain.max(1)).unwrap_or(usize::MAX);
+        // `index` itself is always retained and counts as the first kept checkpoint.
+        let mut kept = 1usize;
+        let mut floor = index;
+        let mut pruned = 0u32;
+        // Strictly older entries only (`all` is descending): `index` and anything named
+        // above it are never counted toward `retain` nor removed.
+        for &old in all.iter().filter(|&&i| i < index) {
+            if kept < keep && !self.gate.is_unverified(old) {
+                kept += 1;
+                floor = floor.min(old);
+                continue;
+            }
+            // A checkpoint that refuses removal stays on disk, so the floor must keep
+            // covering it (floor invariant, see `checkpoint`).
+            if store.remove(old).is_ok() {
+                pruned = pruned.saturating_add(1);
+            } else {
+                floor = floor.min(old);
+            }
+        }
+        Ok(CheckpointRun::Published(CheckpointDone {
+            store_instance_id: self.gate.instance_id,
+            applied_index: index,
+            floor: floor.min(index),
+            bytes: u64::try_from(buf.len()).unwrap_or(u64::MAX),
+            pruned,
+        }))
+    }
+}
+
+/// Read-only view of the applied state machine: reads, snapshots, watches and stats.
+///
+/// Deliberately exposes **no** mutating method (`txn_sync`, `batch_txn_sync`,
+/// `compact_sync`, …): every mutation must go through a durable WAL record, so no
+/// caller of [`RaftCore::mvcc`] / [`crate::RaftStore::mvcc`] can bypass the log.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadOnlyMvcc<'a>(&'a MvccCacher);
+
+impl<'a> ReadOnlyMvcc<'a> {
+    pub(crate) fn new(mvcc: &'a MvccCacher) -> Self {
+        ReadOnlyMvcc(mvcc)
+    }
+
+    /// Head revision.
+    #[must_use]
+    pub fn current_revision(&self) -> Revision {
+        KvStore::current_revision(self.0)
+    }
+
+    /// Live compaction floor (explicit compactions and the restore floor).
+    #[must_use]
+    pub fn compacted_revision(&self) -> Revision {
+        KvStore::compacted_revision(self.0)
+    }
+
+    /// The latest published snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.0.snapshot()
+    }
+
+    /// Counters.
+    #[must_use]
+    pub fn stats(&self) -> MvccStats {
+        self.0.stats()
+    }
+
+    /// Effective configuration.
+    #[must_use]
+    pub fn config(&self) -> MvccConfig {
+        self.0.config()
+    }
+
+    /// Point read at `at` (head when `None`).
+    pub fn get_sync(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> core::result::Result<(Option<KvEntry>, Revision), StoreError> {
+        self.0.get_sync(key, at)
+    }
+
+    /// Paginated prefix read with the total count.
+    pub fn list_page_counted(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> core::result::Result<CountedPage, StoreError> {
+        self.0.list_page_counted(prefix, start_after, limit, at)
+    }
+
+    /// Watch `prefix` for events after `from_rev`.
+    pub fn subscribe(
+        &self,
+        prefix: &[u8],
+        from_rev: Revision,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        KvStore::subscribe(self.0, prefix, from_rev)
+    }
+
+    /// [`Self::subscribe`] with explicit options.
+    pub fn subscribe_with(
+        &self,
+        prefix: &[u8],
+        from_rev: Revision,
+        opts: WatchOptions,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.0.subscribe_with(prefix, from_rev, opts)
+    }
+
+    /// `sendInitialEvents=true` WatchList over `prefix`.
+    pub fn watch_list(&self, prefix: &[u8]) -> core::result::Result<MvccWatch, StoreError> {
+        KvStore::watch_list(self.0, prefix)
+    }
+}
+
+/// The single-voter store core over an `rk-wal` engine on block store `S`.
+#[derive(Debug)]
+pub struct RaftCore<S: BlockStore> {
+    wal: WalEngine<S>,
+    mvcc: MvccCacher,
+    cfg: RaftConfig,
+    term: u64,
+    applied_index: u64,
+    /// The explicit, *replicated* compaction floor: the highest `Compact` entry ever
+    /// committed (checkpoint meta + replay + apply). Distinct from the cacher's live
+    /// floor, which after a checkpoint restore also includes the implicit restore floor:
+    /// a `compact(target)` above this floor is always logged, so falling back to an
+    /// older checkpoint + replay still reproduces every acknowledged compaction.
+    replicated_compacted_rev: Revision,
+    checkpoint_index: u64,
+    gate: Arc<PublishGate>,
+    since_checkpoint: u64,
+    poisoned: bool,
+    batch: BatchBuf,
+    scratch: Vec<u8>,
+    staged: Vec<Staged>,
+}
+
+#[derive(Debug)]
+struct Staged {
+    slot: usize,
+    plan: Plan,
+}
+
+#[derive(Debug)]
+enum Plan {
+    /// Apply this durable entry, answering with `flags`.
+    Apply(EntryKind, TxnReturnFlags),
+    /// An outcome that read tentative state: released only if the round commits.
+    Deferred(ProposalOutcome),
+}
+
+/// Tentative state of one write round.
+struct Tentative {
+    snap: Arc<Snapshot>,
+    overlay: BTreeMap<Bytes, Option<KvEntry>>,
+    rev: u64,
+    /// Tentative replicated compaction floor.
+    floor: u64,
+    /// Tentative live compaction floor (what a no-op `compact` answers).
+    live_floor: u64,
+    next_index: u64,
+    dirty: bool,
+}
+
+impl Tentative {
+    fn get(&self, key: &[u8]) -> Option<&KvEntry> {
+        match self.overlay.get(key) {
+            Some(v) => v.as_ref(),
+            None => self.snap.get(key).map(|e| &**e),
+        }
+    }
+
+    fn next_rev(&self) -> Option<u64> {
+        (self.rev < MAX_REVISION).then_some(self.rev + 1)
+    }
+}
+
+impl<S: BlockStore> RaftCore<S> {
+    /// Recovers the store: newest valid checkpoint → `rk-wal` open → replay → new term.
+    ///
+    /// Binds `ckpts` to the new instance ([`CheckpointStore::bind`]): every later
+    /// checkpoint of this core must go through that very handle. The binding happens
+    /// only once every recovery step that can be refused (checkpoint load + sync, WAL
+    /// open / `flock` / recovery, replay) succeeded, and the previous owner is restored
+    /// if the term-start noop then fails: a failed open never steals the handle from
+    /// the live core it is bound to.
+    pub fn open(
+        wal_store: S,
+        ckpts: &mut dyn CheckpointStore,
+        cfg: RaftConfig,
+    ) -> Result<(Self, OpenReport)> {
+        let cfg = cfg.validated()?;
+        let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let loaded = load_latest(ckpts, cfg.retain_checkpoints, cfg.max_checkpoint_bytes)?;
+        // A `.chk` renamed into place right before a crash may be visible without its
+        // directory entry being durable: make it durable before it becomes the floor.
+        ckpts
+            .sync()
+            .map_err(|e| io_err("sync checkpoint store", e))?;
+        // The newest *verified* checkpoint: it alone seeds the publication gate. A
+        // corrupt / unreadable `.chk` (possibly named above the WAL head) is skipped and
+        // must never make every later checkpoint look `Superseded`.
+        let base_index = loaded.latest.as_ref().map_or(0, |c| c.meta.applied_index);
+        // Floor invariant (see `checkpoint`): every checkpoint file on disk is at or above
+        // the WAL floor, so their minimum (capped at the restored one) is always servable.
+        let floor = loaded
+            .retained_valid
+            .iter()
+            .chain(&loaded.skipped)
+            .chain(&loaded.stale)
+            .copied()
+            .fold(base_index, u64::min);
+        let base = restore_base(cfg.mvcc, loaded.latest)?;
+        let opts = EngineOptions {
+            chain_break: cfg.chain_break,
+            compacted_index: floor,
+        };
+        let wal = WalEngine::open(wal_store, opts).map_err(|e| wal_err("open WAL", e))?;
+        if base.index > wal.durable_index() {
+            return Err(err(
+                ErrorKind::Replay,
+                "WAL ends below the checkpoint index",
+            ));
+        }
+        let mut core = RaftCore {
+            wal,
+            mvcc: base.mvcc,
+            cfg,
+            term: base.term,
+            applied_index: base.index,
+            replicated_compacted_rev: base.compacted_rev,
+            checkpoint_index: base.index,
+            gate: Arc::new(PublishGate::new(instance_id, base_index, Vec::new())),
+            since_checkpoint: 0,
+            poisoned: false,
+            batch: BatchBuf::new(),
+            scratch: Vec::new(),
+            staged: Vec::new(),
+        };
+        let replayed = core.replay(base.index)?;
+        // Only now that the WAL accepted (its exclusive lock is held) and replayed is
+        // the handle bound: a refused open never touched the live owner's binding.
+        let mut bound = BindGuard::bind(ckpts, instance_id);
+        // Drop corrupt checkpoints and those older than the retained window. One that
+        // refuses removal stays at or above `floor`, keeping the invariant, and is
+        // remembered as unverified so retention never counts it toward `retain`.
+        let mut unverified: Vec<u64> = loaded
+            .skipped
+            .iter()
+            .chain(&loaded.stale)
+            .copied()
+            .filter(|&old| bound.ckpts.remove(old).is_err())
+            .collect();
+        unverified.sort_unstable();
+        unverified.dedup();
+        // No job of this core exists yet: install the final gate.
+        core.gate = Arc::new(PublishGate::new(instance_id, base_index, unverified));
+        core.term = core.term.saturating_add(1);
+        core.append_noop(&mut *bound.ckpts)?;
+        // Open succeeded: the new binding stays.
+        bound.disarm();
+        let report = OpenReport {
+            checkpoint_index: (base.index > 0).then_some(base.index),
+            skipped_checkpoints: loaded.skipped,
+            wal_floor: floor,
+            replayed_entries: replayed,
+            last_replayed_index: base.index + replayed,
+            term: core.term,
+            wal: *core.wal.recovery(),
+        };
+        Ok((core, report))
+    }
+
+    /// Replays every durable entry above `from_index`; returns the count.
+    fn replay(&mut self, from_index: u64) -> Result<u64> {
+        let mut st = ReplayState {
+            expect: from_index.saturating_add(1),
+            term: self.term,
+            compacted: self.replicated_compacted_rev,
+            failure: None,
+        };
+        let mvcc = &self.mvcc;
+        self.wal
+            .replay(st.expect, u64::MAX, |rec| replay_one(mvcc, &mut st, rec))
+            .map_err(|e| wal_err("replay WAL", e))?;
+        if let Some(e) = st.failure {
+            return Err(e);
+        }
+        let last = st.expect - 1;
+        if last != self.wal.durable_index().max(from_index) {
+            return Err(err(
+                ErrorKind::Replay,
+                "replay stopped before the durable index",
+            ));
+        }
+        self.applied_index = last;
+        self.term = st.term;
+        self.replicated_compacted_rev = st.compacted;
+        Ok(last - from_index)
+    }
+
+    /// Durably starts the current term with a `Noop` (forcing a checkpoint on `RingFull`).
+    fn append_noop(&mut self, ckpts: &mut dyn CheckpointStore) -> Result<()> {
+        for _ in 0..3 {
+            self.batch.clear();
+            self.scratch.clear();
+            let entry = LogEntry {
+                term: self.term,
+                index: self.wal.next_index(),
+                kind: EntryKind::Noop,
+            };
+            entry
+                .encode_into(&mut self.scratch)
+                .map_err(|e| codec_err(ErrorKind::EntryCorrupt, "encode noop", e))?;
+            if !self.batch.push(WalRecordKind::Entry, &self.scratch) {
+                return Err(err(ErrorKind::EntryCorrupt, "noop over the record limit"));
+            }
+            match self.wal.commit(&self.batch) {
+                Ok(info) => {
+                    self.applied_index = info.last_index;
+                    self.since_checkpoint = self.since_checkpoint.saturating_add(1);
+                    return Ok(());
+                }
+                Err(e) if e.kind() == WalErrorKind::RingFull && !self.wal.is_poisoned() => {
+                    self.checkpoint_sync_retaining(ckpts, 1)?;
+                }
+                Err(e) => return Err(wal_err("append term-start noop", e)),
+            }
+        }
+        Err(err(
+            ErrorKind::Wal,
+            "WAL ring stays full after checkpointing",
+        ))
+    }
+
+    // ------------------------------------------------------------------ accessors
+
+    /// Read-only view of the applied state machine (reads, snapshots, watches, stats).
+    /// Never a mutable handle: every mutation must go through the WAL.
+    #[must_use]
+    pub fn mvcc(&self) -> ReadOnlyMvcc<'_> {
+        ReadOnlyMvcc::new(&self.mvcc)
+    }
+
+    /// Shared handle for the threaded front-end (crate-internal: never handed out).
+    pub(crate) fn mvcc_handle(&self) -> &MvccCacher {
+        &self.mvcc
+    }
+
+    /// Process-unique id of this instance (stamped into its [`CheckpointDone`] tokens).
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.gate.instance_id
+    }
+
+    /// Current term.
+    #[must_use]
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+
+    /// Last applied (and durable) log index.
+    #[must_use]
+    pub fn applied_index(&self) -> u64 {
+        self.applied_index
+    }
+
+    /// Index the next entry will get.
+    #[must_use]
+    pub fn next_index(&self) -> u64 {
+        self.wal.next_index()
+    }
+
+    /// Highest index `rk-wal` reports durable (can exceed [`Self::applied_index`] only
+    /// after a partial, poisoning write).
+    #[must_use]
+    pub fn wal_durable_index(&self) -> u64 {
+        self.wal.durable_index()
+    }
+
+    /// Current WAL compaction floor.
+    #[must_use]
+    pub fn wal_compacted_index(&self) -> u64 {
+        self.wal.compacted_index()
+    }
+
+    /// Explicit (replicated) compaction floor: the highest committed `Compact` entry.
+    #[must_use]
+    pub fn compacted_rev(&self) -> Revision {
+        self.replicated_compacted_rev
+    }
+
+    /// Newest durable checkpoint index (`0` when none).
+    #[must_use]
+    pub fn checkpoint_index(&self) -> u64 {
+        self.checkpoint_index
+    }
+
+    /// `true` after a WAL I/O failure: writes are refused until reopen.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Configuration.
+    #[must_use]
+    pub fn config(&self) -> &RaftConfig {
+        &self.cfg
+    }
+
+    /// Engine access (inspection / tests).
+    #[must_use]
+    pub fn wal(&self) -> &WalEngine<S> {
+        &self.wal
+    }
+
+    // ------------------------------------------------------------------ writes
+
+    /// Pre-evaluates every unanswered slot against the tentative state and stages the
+    /// valid ones into this round's WAL batch (see the module docs).
+    pub fn stage(&mut self, slots: &mut [Slot]) {
+        self.staged.clear();
+        self.batch.clear();
+        let snap = self.mvcc.snapshot();
+        let replicated = self.replicated_compacted_rev.get();
+        let mut t = Tentative {
+            rev: snap.revision().get(),
+            snap,
+            overlay: BTreeMap::new(),
+            floor: replicated,
+            live_floor: self.mvcc.compacted_revision().get().max(replicated),
+            next_index: self.wal.next_index(),
+            dirty: false,
+        };
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if slot.outcome.is_some() {
+                continue;
+            }
+            let early = if self.poisoned {
+                Some(Err(StoreError::Transient(
+                    "store poisoned by a WAL failure; reopen",
+                )))
+            } else {
+                match &slot.proposal {
+                    Proposal::Txn(req) => self.stage_txn(&mut t, i, req),
+                    Proposal::Batch(req) => self.stage_batch(&mut t, i, req),
+                    Proposal::Compact(rev) => self.stage_compact(&mut t, i, *rev),
+                }
+            };
+            if let Some(outcome) = early {
+                if t.dirty {
+                    self.staged.push(Staged {
+                        slot: i,
+                        plan: Plan::Deferred(outcome),
+                    });
+                } else {
+                    slot.outcome = Some(outcome);
+                    slot.early = true;
+                }
+            }
+        }
+    }
+
+    fn stage_txn(
+        &mut self,
+        t: &mut Tentative,
+        slot: usize,
+        req: &TxnRequest,
+    ) -> Option<ProposalOutcome> {
+        let prev = t.get(&req.key).cloned();
+        let holds = match req.expect {
+            ExpectRev::Any => true,
+            ExpectRev::Absent => prev.is_none(),
+            ExpectRev::Exact(r) => prev.as_ref().is_some_and(|p| p.mod_rev == r),
+        };
+        if !holds {
+            return Some(Ok(ProposalResult::Txn(TxnOutcome::Conflict {
+                rev: Revision(t.rev),
+                current: prev,
+            })));
+        }
+        if matches!(req.op, WriteOp::Delete) && prev.is_none() {
+            return Some(Err(StoreError::NotFound));
+        }
+        let Some(rev) = t.next_rev() else {
+            return Some(Err(StoreError::Transient("revision space exhausted")));
+        };
+        let (kind, cur) = match &req.op {
+            WriteOp::Put {
+                value,
+                ttl_secs,
+                rv_offset,
+            } => {
+                let p = match put_entry(&req.key, value, *ttl_secs, *rv_offset, prev.as_ref(), rev)
+                {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(e)),
+                };
+                let cur = kv_of(&p);
+                (EntryKind::Put(p), Some(cur))
+            }
+            WriteOp::Delete => (
+                EntryKind::Delete {
+                    key: req.key.clone(),
+                    mod_rev: Revision(rev),
+                },
+                None,
+            ),
+        };
+        let kind = match self.push_entry(t, kind) {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        t.rev = rev;
+        t.overlay.insert(req.key.clone(), cur);
+        self.staged.push(Staged {
+            slot,
+            plan: Plan::Apply(kind, req.return_flags),
+        });
+        None
+    }
+
+    fn stage_batch(
+        &mut self,
+        t: &mut Tentative,
+        slot: usize,
+        req: &BatchTxnRequest,
+    ) -> Option<ProposalOutcome> {
+        let mutates = req.ops.iter().any(|op| match op.op {
+            WriteOp::Put { .. } => true,
+            WriteOp::Delete => t.get(&op.key).is_some(),
+        });
+        if !mutates {
+            let results = req
+                .ops
+                .iter()
+                .map(|_| BatchOpResult {
+                    mutated: false,
+                    prev: None,
+                    current: None,
+                })
+                .collect();
+            return Some(Ok(ProposalResult::Batch(BatchTxnResponse {
+                rev: Revision(t.rev),
+                mutated: false,
+                results,
+            })));
+        }
+        let Some(rev) = t.next_rev() else {
+            return Some(Err(StoreError::Transient("revision space exhausted")));
+        };
+        let (ops, changes) = match plan_batch(t, &req.ops, rev) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let kind = EntryKind::Batch {
+            rev: Revision(rev),
+            ops,
+        };
+        let kind = match self.push_entry(t, kind) {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        t.rev = rev;
+        t.overlay.extend(changes);
+        self.staged.push(Staged {
+            slot,
+            plan: Plan::Apply(kind, req.return_flags),
+        });
+        None
+    }
+
+    fn stage_compact(
+        &mut self,
+        t: &mut Tentative,
+        slot: usize,
+        rev: Revision,
+    ) -> Option<ProposalOutcome> {
+        let target = rev.get().min(t.rev);
+        // Compare against the *replicated* floor, never the live one: after restoring
+        // checkpoint B the live floor is B's head, but a fallback to an older checkpoint
+        // A + replay must still reproduce this acknowledged compaction.
+        if target <= t.floor {
+            return Some(Ok(ProposalResult::Compact(Revision(t.live_floor))));
+        }
+        let kind = EntryKind::Compact {
+            compacted_rev: Revision(target),
+        };
+        let kind = match self.push_entry(t, kind) {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        t.floor = target;
+        t.live_floor = t.live_floor.max(target);
+        self.staged.push(Staged {
+            slot,
+            plan: Plan::Apply(kind, TxnReturnFlags::default()),
+        });
+        None
+    }
+
+    /// Encodes `kind` at the next tentative index into the round's WAL batch.
+    fn push_entry(
+        &mut self,
+        t: &mut Tentative,
+        kind: EntryKind,
+    ) -> core::result::Result<EntryKind, StoreError> {
+        let entry = LogEntry {
+            term: self.term,
+            index: t.next_index,
+            kind,
+        };
+        self.scratch.clear();
+        let too_large = StoreError::Transient("entry exceeds the WAL record limit");
+        if entry.encode_into(&mut self.scratch).is_err() {
+            return Err(too_large);
+        }
+        let len = u64::try_from(self.scratch.len()).unwrap_or(u64::MAX);
+        if len > self.wal.max_record_len() || !self.batch.push(WalRecordKind::Entry, &self.scratch)
+        {
+            return Err(too_large);
+        }
+        t.next_index += 1;
+        t.dirty = true;
+        Ok(entry.kind)
+    }
+
+    /// Commits the staged batch (one `rk-wal` write), applies it, answers every slot.
+    pub fn commit_staged(&mut self, slots: &mut [Slot]) -> Round {
+        if self.batch.is_empty() {
+            self.finish_round(slots, None);
+            return Round::Done;
+        }
+        let first = self.wal.next_index();
+        match self.wal.commit(&self.batch) {
+            Ok(info) => {
+                debug_assert_eq!(info.first_index, first, "single writer owns the indexes");
+                self.apply_round(slots, info.last_index);
+                Round::Done
+            }
+            Err(e) if e.kind() == WalErrorKind::RingFull && !self.wal.is_poisoned() => {
+                self.staged.clear();
+                self.batch.clear();
+                Round::RingFull
+            }
+            Err(e) => {
+                let uncertain = self.wal.is_poisoned() || e.kind().is_sticky();
+                let fail = if uncertain {
+                    self.poisoned = true;
+                    // Bytes may be on media: every waiter of this commit is uncertain.
+                    StoreError::UncertainWrite
+                } else {
+                    e.to_store_error()
+                };
+                self.finish_round(slots, Some(&fail));
+                Round::Done
+            }
+        }
+    }
+
+    fn apply_round(&mut self, slots: &mut [Slot], last_index: u64) {
+        let staged = core::mem::take(&mut self.staged);
+        let mut count = 0u64;
+        for Staged { slot, plan } in staged {
+            let outcome = match plan {
+                Plan::Deferred(o) => o,
+                Plan::Apply(kind, flags) => {
+                    count += 1;
+                    match apply_entry(&self.mvcc, &kind, flags) {
+                        Ok(Applied::Result(r)) => {
+                            if let EntryKind::Compact { compacted_rev } = kind {
+                                self.replicated_compacted_rev =
+                                    self.replicated_compacted_rev.max(compacted_rev);
+                            }
+                            Ok(r)
+                        }
+                        Ok(Applied::Noop) => Err(StoreError::UncertainWrite),
+                        Err(_diverged) => {
+                            self.poisoned = true;
+                            Err(StoreError::UncertainWrite)
+                        }
+                    }
+                }
+            };
+            if let Some(s) = slots.get_mut(slot) {
+                s.outcome = Some(outcome);
+            }
+        }
+        self.applied_index = last_index;
+        self.since_checkpoint = self.since_checkpoint.saturating_add(count);
+        self.batch.clear();
+    }
+
+    /// Answers every staged slot without applying: `fail` for entries (or `Done` for an
+    /// empty batch). An outcome that read the failed tentative state gets the same
+    /// `UncertainWrite` when the commit may have reached media (its tentative premise
+    /// may resurface after restart), else a retryable `Transient`.
+    fn finish_round(&mut self, slots: &mut [Slot], fail: Option<&StoreError>) {
+        for Staged { slot, plan } in self.staged.drain(..) {
+            let outcome = match (plan, fail) {
+                (Plan::Deferred(o), None) => o,
+                (Plan::Deferred(_), Some(StoreError::UncertainWrite)) => {
+                    Err(StoreError::UncertainWrite)
+                }
+                (Plan::Deferred(_), Some(_)) => Err(StoreError::Transient(
+                    "evaluated against a failed write round",
+                )),
+                (Plan::Apply(..), Some(f)) => Err(f.clone()),
+                (Plan::Apply(..), None) => Err(StoreError::Transient("unstaged entry")),
+            };
+            if let Some(s) = slots.get_mut(slot) {
+                s.outcome = Some(outcome);
+            }
+        }
+        self.batch.clear();
+    }
+
+    /// Runs rounds until every slot is answered, checkpointing into `ckpts` whenever the
+    /// WAL ring is full (synchronous driver: tests, DST, tools). See [`Self::drive`].
+    pub fn propose(&mut self, slots: &mut [Slot], ckpts: &mut dyn CheckpointStore) {
+        self.drive(
+            slots,
+            &mut |core: &mut Self, retain: usize| {
+                core.checkpoint_sync_retaining(ckpts, retain).is_ok()
+            },
+            &mut |_: usize, _: &[Slot], _: bool| {},
+        );
+    }
+
+    /// Answers every slot of `slots`, in order, through as many group commits as needed.
+    ///
+    /// On `RingFull` it first `relieve`s the ring (an inline checkpoint keeping the
+    /// configured retention, then keeping only the newest so the WAL floor reaches the
+    /// applied index). If the window **still** does not fit, it commits the largest
+    /// fitting prefix (halving the window) and continues with the suffix, staged against
+    /// the state the prefix produced — never retrying an oversized group as a whole. A
+    /// single entry that fits no relieved ring, or a failed relief, answers the rest
+    /// `Transient("WAL ring full")`. `release(offset, window, poisoned)` runs after each
+    /// staging so the threaded writer can release early outcomes of `slots[offset..]`
+    /// before the WAL write (`poisoned`: [`Self::is_poisoned`], so it can fence readers
+    /// before answering anyone).
+    pub(crate) fn drive(
+        &mut self,
+        slots: &mut [Slot],
+        relieve: &mut dyn FnMut(&mut Self, usize) -> bool,
+        release: &mut dyn FnMut(usize, &[Slot], bool),
+    ) {
+        let len = slots.len();
+        let mut start = 0usize;
+        let mut end = len;
+        let mut reliefs = 0u32;
+        while start < len {
+            let Some(window) = slots.get_mut(start..end) else {
+                break;
+            };
+            self.stage(window);
+            release(start, window, self.poisoned);
+            if self.commit_staged(window) == Round::Done {
+                start = end;
+                end = len;
+                reliefs = 0;
+                continue;
+            }
+            if reliefs < 2 {
+                let retain = if reliefs == 0 {
+                    self.cfg.retain_checkpoints
+                } else {
+                    1
+                };
+                reliefs += 1;
+                if !relieve(self, retain) {
+                    break;
+                }
+            } else if end - start > 1 {
+                // The ring is as relieved as it gets: commit a fitting prefix first.
+                end = start + (end - start) / 2;
+            } else {
+                if let Some(s) = slots.get_mut(start) {
+                    s.outcome = Some(Err(StoreError::Transient("WAL ring full")));
+                }
+                start += 1;
+                end = len;
+            }
+        }
+        for s in slots.iter_mut().filter(|s| s.outcome.is_none()) {
+            s.outcome = Some(Err(StoreError::Transient("WAL ring full")));
+        }
+    }
+
+    // ------------------------------------------------------------------ checkpoints
+
+    /// `true` when the periodic checkpoint threshold was reached.
+    #[must_use]
+    pub fn checkpoint_due(&self) -> bool {
+        self.cfg.checkpoint_every_entries > 0
+            && self.since_checkpoint >= self.cfg.checkpoint_every_entries
+    }
+
+    /// Pins the applied state (an `Arc` snapshot, O(1)) for serialization elsewhere.
+    #[must_use]
+    pub fn begin_checkpoint(&mut self) -> CheckpointJob {
+        self.begin_checkpoint_retaining(self.cfg.retain_checkpoints)
+    }
+
+    fn begin_checkpoint_retaining(&mut self, retain: usize) -> CheckpointJob {
+        self.since_checkpoint = 0;
+        let snapshot = self.mvcc.snapshot();
+        CheckpointJob {
+            meta: CheckpointMeta {
+                term: self.term,
+                applied_index: self.applied_index,
+                current_rev: snapshot.revision(),
+                compacted_rev: self.replicated_compacted_rev,
+            },
+            snapshot,
+            gate: Arc::clone(&self.gate),
+            retain: u32::try_from(retain).unwrap_or(u32::MAX),
+            max_bytes: self.cfg.max_checkpoint_bytes,
+        }
+    }
+
+    /// Records a durable checkpoint and raises the WAL compaction floor to the oldest
+    /// retained checkpoint, so `rk-wal` may recycle segments below it.
+    ///
+    /// Accepts only tokens minted by a job of **this** instance
+    /// ([`ErrorKind::ForeignCheckpoint`] otherwise, nothing changed) and never raises
+    /// the floor past the token's own index or the durable index; a token older than a
+    /// floor already advanced is harmless (`rk-wal` ignores lower floors).
+    pub fn finish_checkpoint(&mut self, done: CheckpointDone) -> Result<()> {
+        if done.store_instance_id != self.gate.instance_id {
+            return Err(err(
+                ErrorKind::ForeignCheckpoint,
+                "checkpoint token minted by another store instance",
+            ));
+        }
+        self.checkpoint_index = self.checkpoint_index.max(done.applied_index);
+        let floor = done
+            .floor
+            .min(done.applied_index)
+            .min(self.wal.durable_index());
+        self.wal
+            .advance_compacted_index(floor)
+            .map_err(|e| wal_err("advance WAL compaction floor", e))
+    }
+
+    /// [`Self::begin_checkpoint`] + [`CheckpointJob::run`] + [`Self::finish_checkpoint`].
+    pub fn checkpoint_sync(&mut self, ckpts: &mut dyn CheckpointStore) -> Result<CheckpointDone> {
+        self.checkpoint_sync_retaining(ckpts, self.cfg.retain_checkpoints)
+    }
+
+    /// [`Self::checkpoint_sync`] keeping only `retain` checkpoints (`RingFull` relief).
+    /// Fails ([`ErrorKind::CheckpointIo`]) if a newer checkpoint than the applied index
+    /// was somehow already published (only possible through a job begun elsewhere).
+    pub fn checkpoint_sync_retaining(
+        &mut self,
+        ckpts: &mut dyn CheckpointStore,
+        retain: usize,
+    ) -> Result<CheckpointDone> {
+        match self.begin_checkpoint_retaining(retain).run(ckpts)? {
+            CheckpointRun::Published(done) => {
+                self.finish_checkpoint(done)?;
+                Ok(done)
+            }
+            CheckpointRun::Superseded(_) => Err(err(
+                ErrorKind::CheckpointIo,
+                "inline checkpoint superseded by a newer one",
+            )),
+        }
+    }
+}
+
+/// Temporarily binds a [`CheckpointStore`] to an opening core. Unless
+/// [`Self::disarm`]ed once the open succeeded, `Drop` restores the previous owner — on
+/// an `Err` return **and** on a panic unwinding out of the term-start noop (e.g. a
+/// panicking [`BlockStore::write_durable`]), so a failed open never leaves the live
+/// core's handle rebound.
+struct BindGuard<'a> {
+    ckpts: &'a mut dyn CheckpointStore,
+    prev_owner: u64,
+    armed: bool,
+}
+
+impl<'a> BindGuard<'a> {
+    fn bind(ckpts: &'a mut dyn CheckpointStore, owner: u64) -> Self {
+        let prev_owner = ckpts.bound_owner();
+        let guard = BindGuard {
+            ckpts,
+            prev_owner,
+            armed: true,
+        };
+        guard.ckpts.bind(owner);
+        guard
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BindGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ckpts.bind(self.prev_owner);
+        }
+    }
+}
+
+/// Restored starting point of an open.
+struct Base {
+    mvcc: MvccCacher,
+    index: u64,
+    term: u64,
+    compacted_rev: Revision,
+}
+
+fn restore_base(cfg: MvccConfig, latest: Option<Checkpoint>) -> Result<Base> {
+    let Some(c) = latest else {
+        let mvcc = MvccCacher::with_config(cfg);
+        return Ok(Base {
+            compacted_rev: mvcc.compacted_revision(),
+            mvcc,
+            index: 0,
+            term: 0,
+        });
+    };
+    let mvcc = MvccCacher::builder()
+        .config(cfg)
+        .restore(c.meta.current_rev, c.entries)
+        .map_err(|_rejected| {
+            err(
+                ErrorKind::CheckpointCorrupt,
+                "checkpoint rejected by restore",
+            )
+        })?;
+    Ok(Base {
+        mvcc,
+        index: c.meta.applied_index,
+        term: c.meta.term,
+        compacted_rev: c.meta.compacted_rev,
+    })
+}
+
+struct ReplayState {
+    expect: u64,
+    term: u64,
+    compacted: Revision,
+    failure: Option<Error>,
+}
+
+fn replay_one(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) -> ControlFlow<()> {
+    match replay_record(mvcc, st, rec) {
+        Ok(()) => {
+            st.expect += 1;
+            ControlFlow::Continue(())
+        }
+        Err(e) => {
+            st.failure = Some(e);
+            ControlFlow::Break(())
+        }
+    }
+}
+
+fn replay_record(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) -> Result<()> {
+    if rec.kind != WalRecordKind::Entry {
+        return Err(err(ErrorKind::Replay, "unexpected WAL record kind"));
+    }
+    let entry = LogEntry::decode(rec.data)
+        .map_err(|e| codec_err(ErrorKind::EntryCorrupt, "decode log entry", e))?;
+    if entry.index != rec.index || entry.index != st.expect {
+        return Err(err(ErrorKind::Replay, "log index not contiguous"));
+    }
+    if entry.term < st.term {
+        return Err(err(ErrorKind::Replay, "log term regressed"));
+    }
+    st.term = entry.term;
+    let flags = TxnReturnFlags {
+        return_prev: false,
+        return_current: false,
+    };
+    apply_entry(mvcc, &entry.kind, flags)?;
+    if let EntryKind::Compact { compacted_rev } = entry.kind {
+        st.compacted = st.compacted.max(compacted_rev);
+    }
+    Ok(())
+}
+
+enum Applied {
+    Noop,
+    Result(ProposalResult),
+}
+
+/// Applies one durable entry to the state machine and verifies the result against the
+/// entry (exact revision, `create_rev`, `version`): a mismatch is [`ErrorKind::Diverged`].
+fn apply_entry(mvcc: &MvccCacher, kind: &EntryKind, flags: TxnReturnFlags) -> Result<Applied> {
+    let verify = TxnReturnFlags {
+        return_prev: flags.return_prev,
+        return_current: true,
+    };
+    match kind {
+        EntryKind::Noop => Ok(Applied::Noop),
+        EntryKind::Put(p) => {
+            let req = TxnRequest {
+                key: p.key.clone(),
+                expect: ExpectRev::Any,
+                op: WriteOp::Put {
+                    value: p.value.clone(),
+                    ttl_secs: p.lease_ttl_secs,
+                    rv_offset: None,
+                },
+                return_flags: verify,
+            };
+            match mvcc.txn_sync(req) {
+                Ok(TxnOutcome::Committed { rev, prev, current }) if rev == p.mod_rev => {
+                    let ok = current
+                        .as_ref()
+                        .is_some_and(|c| c.create_rev == p.create_rev && c.version == p.version);
+                    if !ok {
+                        return Err(diverged());
+                    }
+                    let current = current.filter(|_| flags.return_current);
+                    Ok(Applied::Result(ProposalResult::Txn(
+                        TxnOutcome::Committed { rev, prev, current },
+                    )))
+                }
+                _ => Err(diverged()),
+            }
+        }
+        EntryKind::Delete { key, mod_rev } => {
+            let req = TxnRequest {
+                key: key.clone(),
+                expect: ExpectRev::Any,
+                op: WriteOp::Delete,
+                return_flags: flags,
+            };
+            match mvcc.txn_sync(req) {
+                Ok(out @ TxnOutcome::Committed { rev, .. }) if rev == *mod_rev => {
+                    Ok(Applied::Result(ProposalResult::Txn(out)))
+                }
+                _ => Err(diverged()),
+            }
+        }
+        EntryKind::Compact { compacted_rev } => {
+            let floor = mvcc.compact_sync(*compacted_rev);
+            Ok(Applied::Result(ProposalResult::Compact(floor)))
+        }
+        EntryKind::Batch { rev, ops } => apply_batch(mvcc, *rev, ops, flags),
+    }
+}
+
+fn apply_batch(
+    mvcc: &MvccCacher,
+    rev: Revision,
+    ops: &[BatchMutation],
+    flags: TxnReturnFlags,
+) -> Result<Applied> {
+    let req = BatchTxnRequest {
+        ops: ops
+            .iter()
+            .map(|op| match op {
+                BatchMutation::Put(p) => BatchOp {
+                    key: p.key.clone(),
+                    op: WriteOp::Put {
+                        value: p.value.clone(),
+                        ttl_secs: p.lease_ttl_secs,
+                        rv_offset: None,
+                    },
+                },
+                BatchMutation::Delete { key } => BatchOp {
+                    key: key.clone(),
+                    op: WriteOp::Delete,
+                },
+            })
+            .collect(),
+        return_flags: TxnReturnFlags {
+            return_prev: flags.return_prev,
+            return_current: true,
+        },
+    };
+    let mut resp = match mvcc.batch_txn_sync(req) {
+        Ok(r) if r.mutated && r.rev == rev && r.results.len() == ops.len() => r,
+        _ => return Err(diverged()),
+    };
+    for (op, res) in ops.iter().zip(&mut resp.results) {
+        if let BatchMutation::Put(p) = op {
+            let ok = res
+                .current
+                .as_ref()
+                .is_some_and(|c| c.create_rev == p.create_rev && c.version == p.version);
+            if !ok {
+                return Err(diverged());
+            }
+        }
+        if !flags.return_current {
+            res.current = None;
+        }
+    }
+    Ok(Applied::Result(ProposalResult::Batch(resp)))
+}
+
+#[cold]
+#[inline(never)]
+fn diverged() -> Error {
+    err(
+        ErrorKind::Diverged,
+        "applied revision / version differs from the durable entry",
+    )
+}
+
+/// Overlay changes of one planned batch, in op order.
+type BatchChanges = Vec<(Bytes, Option<KvEntry>)>;
+/// A planned batch: the entry's ops plus its overlay changes.
+type BatchPlan = (Vec<BatchMutation>, BatchChanges);
+
+/// Plans a mutating batch against the tentative state, sequentially: returns the
+/// entry's ops and the resulting overlay changes (nothing is changed on error).
+fn plan_batch(
+    t: &Tentative,
+    ops: &[BatchOp],
+    rev: u64,
+) -> core::result::Result<BatchPlan, StoreError> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut changes: BatchChanges = Vec::new();
+    for op in ops {
+        let prev = match changes.iter().rev().find(|(k, _)| *k == op.key) {
+            Some((_, v)) => v.clone(),
+            None => t.get(&op.key).cloned(),
+        };
+        match &op.op {
+            WriteOp::Put {
+                value,
+                ttl_secs,
+                rv_offset,
+            } => {
+                let p = put_entry(&op.key, value, *ttl_secs, *rv_offset, prev.as_ref(), rev)?;
+                changes.push((op.key.clone(), Some(kv_of(&p))));
+                out.push(BatchMutation::Put(p));
+            }
+            WriteOp::Delete => {
+                if prev.is_some() {
+                    changes.push((op.key.clone(), None));
+                }
+                out.push(BatchMutation::Delete {
+                    key: op.key.clone(),
+                });
+            }
+        }
+    }
+    Ok((out, changes))
+}
+
+/// The exact post-image of a put at `rev` over `prev`.
+fn put_entry(
+    key: &Bytes,
+    value: &Bytes,
+    ttl: Option<u32>,
+    rv_offset: Option<u32>,
+    prev: Option<&KvEntry>,
+    rev: u64,
+) -> core::result::Result<PutEntry, StoreError> {
+    let rev = Revision(rev);
+    let version = match prev {
+        None => 1,
+        // Exactly what `rk-mvcc-cacher` would refuse at apply (one shared ceiling,
+        // [`MAX_KEY_VERSION`], also enforced by checkpoint decode and restore): fail
+        // cleanly here, before anything is logged, instead of writing an entry that
+        // could never apply or never recover.
+        Some(p) => p
+            .version
+            .checked_add(1)
+            .filter(|&v| v <= MAX_KEY_VERSION)
+            .ok_or(StoreError::Transient("key version space exhausted"))?,
+    };
+    Ok(PutEntry {
+        key: key.clone(),
+        value: patch_rv(value, rev, rv_offset)?,
+        create_rev: prev.map_or(rev, |p| p.create_rev),
+        mod_rev: rev,
+        version,
+        lease_ttl_secs: ttl,
+    })
+}
+
+fn kv_of(p: &PutEntry) -> KvEntry {
+    KvEntry {
+        key: p.key.clone(),
+        value: p.value.clone(),
+        create_rev: p.create_rev,
+        mod_rev: p.mod_rev,
+        version: p.version,
+    }
+}
+
+/// Stamps the 13-digit `resourceVersion` at `rv_offset` (ADR-013) into a copy of
+/// `value`, exactly as `rk-mvcc-cacher` would, so the log records the final bytes.
+fn patch_rv(
+    value: &Bytes,
+    rev: Revision,
+    rv_offset: Option<u32>,
+) -> core::result::Result<Bytes, StoreError> {
+    let Some(off) = rv_offset else {
+        return Ok(value.clone());
+    };
+    let invalid = StoreError::Transient("invalid rv_offset");
+    let off = usize::try_from(off).ok().ok_or_else(|| invalid.clone())?;
+    let mut buf = BytesMut::from(value.as_ref());
+    if rev.patch_fixed_ascii(&mut buf, off).is_err() {
+        return Err(invalid);
+    }
+    Ok(buf.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use rk_store_api::INITIAL_REVISION;
+    use rk_wal::{Geometry, MemStore};
+
+    use super::*;
+    use crate::checkpoint::MemCheckpointStore;
+
+    fn mem(segment_len: u64, slots: u32) -> MemStore {
+        MemStore::new(Geometry { segment_len, slots }).unwrap()
+    }
+
+    fn cfg(retain: usize) -> RaftConfig {
+        RaftConfig {
+            checkpoint_every_entries: 0,
+            retain_checkpoints: retain,
+            ..RaftConfig::default()
+        }
+    }
+
+    fn put<S: BlockStore>(
+        core: &mut RaftCore<S>,
+        ck: &mut dyn CheckpointStore,
+        k: &str,
+        v: &[u8],
+    ) -> Revision {
+        let mut slots = vec![Slot::new(Proposal::Txn(TxnRequest::put(
+            k.to_owned(),
+            v.to_vec(),
+        )))];
+        core.propose(&mut slots, ck);
+        match slots[0].outcome.take() {
+            Some(Ok(ProposalResult::Txn(TxnOutcome::Committed { rev, .. }))) => rev,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn compact<S: BlockStore>(
+        core: &mut RaftCore<S>,
+        ck: &mut dyn CheckpointStore,
+        rev: Revision,
+    ) -> Revision {
+        let mut slots = vec![Slot::new(Proposal::Compact(rev))];
+        core.propose(&mut slots, ck);
+        match slots[0].outcome.take() {
+            Some(Ok(ProposalResult::Compact(r))) => r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn stale_background_checkpoint_never_lands_behind_a_newer_inline_one() {
+        let mut wal = mem(16 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+        for i in 0..5 {
+            put(&mut core, &mut ck, &format!("/a/{i}"), b"1");
+        }
+        // Background job A pinned, but delayed (still queued on the checkpoint thread).
+        let job_a = core.begin_checkpoint();
+        for i in 0..5 {
+            put(&mut core, &mut ck, &format!("/b/{i}"), b"2");
+        }
+        // Inline (RingFull-style) checkpoint B publishes first and advances the floor.
+        let b = core.checkpoint_sync_retaining(&mut ck, 1).unwrap();
+        assert!(b.index() > job_a.index());
+        assert_eq!(core.wal_compacted_index(), b.index());
+        // The older job is dropped cleanly: nothing written, nothing pruned.
+        assert_eq!(
+            job_a.run(&mut ck).unwrap(),
+            CheckpointRun::Superseded(b.index())
+        );
+        assert_eq!(ck.list().unwrap(), vec![b.index()]);
+        let rev = core.mvcc().current_revision();
+        drop(core);
+        let (core, report) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+        assert_eq!(report.checkpoint_index, Some(b.index()));
+        assert_eq!(core.mvcc().current_revision(), rev);
+    }
+
+    #[test]
+    fn foreign_checkpoint_token_is_refused() {
+        let (mut w1, mut w2) = (mem(64 * 1024, 4), mem(64 * 1024, 4));
+        let (mut c1, mut c2) = (MemCheckpointStore::default(), MemCheckpointStore::default());
+        let (mut core1, _) = RaftCore::open(&mut w1, &mut c1, cfg(2)).unwrap();
+        let (mut core2, _) = RaftCore::open(&mut w2, &mut c2, cfg(2)).unwrap();
+        assert_ne!(core1.instance_id(), core2.instance_id());
+        for i in 0..4 {
+            put(&mut core1, &mut c1, &format!("/x/{i}"), b"v");
+        }
+        let done = core1.checkpoint_sync(&mut c1).unwrap();
+        let floor = core2.wal_compacted_index();
+        let e = core2.finish_checkpoint(done).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ForeignCheckpoint);
+        assert_eq!(core2.wal_compacted_index(), floor);
+        assert_eq!(core2.checkpoint_index(), 0);
+        // Its own token is accepted (idempotently).
+        core1.finish_checkpoint(done).unwrap();
+        assert!(core1.wal_compacted_index() <= done.index());
+    }
+
+    #[test]
+    fn explicit_compaction_survives_fallback_from_newest_to_older_checkpoint() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let mut revs = Vec::new();
+        let (a, b) = {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            for i in 0..5 {
+                revs.push(put(&mut core, &mut ck, &format!("/c/{i}"), b"1"));
+            }
+            let a = core.checkpoint_sync(&mut ck).unwrap().index();
+            for i in 5..8 {
+                revs.push(put(&mut core, &mut ck, &format!("/c/{i}"), b"1"));
+            }
+            let b = core.checkpoint_sync(&mut ck).unwrap().index();
+            (a, b)
+        };
+        // Restored from B: the live floor is B's head (implicit restore floor), the
+        // replicated floor is still the initial one.
+        let target = revs[5];
+        {
+            let (mut core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            assert_eq!(report.checkpoint_index, Some(b));
+            assert!(core.mvcc().compacted_revision() >= revs[7]);
+            assert_eq!(core.compacted_rev(), Revision(INITIAL_REVISION));
+            let next = core.next_index();
+            let floor = compact(&mut core, &mut ck, target);
+            assert!(floor >= target);
+            // Logged although the live floor already covered it.
+            assert_eq!(core.next_index(), next + 1, "a Compact entry was written");
+            assert_eq!(core.compacted_rev(), target);
+            // A repeat at or below the replicated floor writes nothing.
+            compact(&mut core, &mut ck, target);
+            assert_eq!(core.next_index(), next + 1);
+        }
+        // B rots: fall back to A + WAL replay, which must reproduce the compaction.
+        let raw = ck.bytes_mut(b).unwrap();
+        raw[20] ^= 0x10;
+        let (core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.checkpoint_index, Some(a));
+        assert_eq!(report.skipped_checkpoints, vec![b]);
+        assert!(core.mvcc().compacted_revision() >= target);
+        assert_eq!(core.compacted_rev(), target);
+        assert!(matches!(
+            core.mvcc().get_sync(b"/c/0", Some(revs[4])),
+            Err(StoreError::Compacted { .. })
+        ));
+    }
+
+    /// `MemStore` whose durable writes fail with `EIO` once armed.
+    struct Flaky<'a> {
+        inner: &'a mut MemStore,
+        fail: Rc<Cell<bool>>,
+    }
+
+    impl BlockStore for Flaky<'_> {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> rk_wal::Result<()> {
+            self.inner.read_at(slot, offset, buf)
+        }
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            if self.fail.get() {
+                return Err(rk_wal::error::err(WalErrorKind::Io, "injected EIO"));
+            }
+            self.inner.write_durable(slot, offset, data)
+        }
+    }
+
+    #[test]
+    fn eio_fails_every_waiter_of_the_commit_with_uncertain_write() {
+        let mut wal = mem(64 * 1024, 4);
+        let fail = Rc::new(Cell::new(false));
+        let mut ck = MemCheckpointStore::default();
+        let flaky = Flaky {
+            inner: &mut wal,
+            fail: Rc::clone(&fail),
+        };
+        let (mut core, _) = RaftCore::open(flaky, &mut ck, cfg(2)).unwrap();
+        let prior = put(&mut core, &mut ck, "/e/0", b"0");
+        fail.set(true);
+        let mut slots = vec![
+            // Read only durable state: answered early, before the WAL write.
+            Slot::new(Proposal::Txn(TxnRequest::create("/e/0", "dup"))),
+            Slot::new(Proposal::Txn(TxnRequest::put("/e/1", "1"))),
+            // Conflicts with the tentative put above: waits on the same WAL commit.
+            Slot::new(Proposal::Txn(TxnRequest::create("/e/1", "2"))),
+            Slot::new(Proposal::Txn(TxnRequest::delete("/e/missing", None))),
+        ];
+        core.propose(&mut slots, &mut ck);
+        assert!(matches!(
+            slots[0].outcome,
+            Some(Ok(ProposalResult::Txn(TxnOutcome::Conflict { .. })))
+        ));
+        assert!(slots[0].early);
+        for s in &slots[1..] {
+            assert_eq!(s.outcome, Some(Err(StoreError::UncertainWrite)), "{s:?}");
+        }
+        assert!(core.is_poisoned());
+        assert_eq!(core.mvcc().current_revision(), prior, "nothing applied");
+    }
+
+    #[test]
+    fn oversized_round_commits_its_largest_fitting_prefixes_in_order() {
+        // 3 x 16 KiB ring: 48 proposals of ~1.5 KiB can never share one WAL write.
+        let mut wal = mem(16 * 1024, 3);
+        let mut ck = MemCheckpointStore::default();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        let base = core.mvcc().current_revision().get();
+        let mut slots: Vec<Slot> = (0..48u32)
+            .map(|i| {
+                Slot::new(Proposal::Txn(TxnRequest::put(
+                    format!("/o/{}", i % 5),
+                    vec![b'x'; 1500],
+                )))
+            })
+            .collect();
+        core.propose(&mut slots, &mut ck);
+        for (i, s) in slots.iter().enumerate() {
+            match &s.outcome {
+                Some(Ok(ProposalResult::Txn(TxnOutcome::Committed { rev, .. }))) => {
+                    assert_eq!(rev.get(), base + 1 + i as u64, "in order, dense");
+                }
+                other => panic!("slot {i}: {other:?}"),
+            }
+        }
+        assert!(core.wal().stats().ring_full > 0);
+        let snap = core.mvcc().snapshot();
+        assert_eq!(snap.get(b"/o/0").unwrap().version, 10);
+    }
+
+    #[test]
+    fn max_version_entry_is_refused_past_the_ceiling_and_checkpoints_and_recovers() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let head = Revision(INITIAL_REVISION + 3);
+        let entry = KvEntry {
+            key: Bytes::from_static(b"/v"),
+            value: Bytes::from_static(b"x"),
+            create_rev: Revision(INITIAL_REVISION + 1),
+            mod_rev: head,
+            version: MAX_KEY_VERSION - 1,
+        };
+        let meta = CheckpointMeta {
+            term: 1,
+            applied_index: 0,
+            current_rev: head,
+            compacted_rev: Revision(INITIAL_REVISION),
+        };
+        let mut raw = Vec::new();
+        encode_checkpoint(&meta, &mut [entry].iter(), &mut raw).unwrap();
+        ck.publish(0, &raw).unwrap();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        put(&mut core, &mut ck, "/v", b"y");
+        assert_eq!(
+            core.mvcc().snapshot().get(b"/v").unwrap().version,
+            MAX_KEY_VERSION
+        );
+        let next = core.next_index();
+        let rev = core.mvcc().current_revision();
+        let mut slots = vec![Slot::new(Proposal::Txn(TxnRequest::put("/v", "z")))];
+        core.propose(&mut slots, &mut ck);
+        assert!(matches!(
+            slots[0].outcome,
+            Some(Err(StoreError::Transient(_)))
+        ));
+        assert_eq!(core.next_index(), next, "nothing logged");
+        assert_eq!(core.mvcc().current_revision(), rev, "no revision burnt");
+        assert!(!core.is_poisoned());
+        // The committed max-version entry checkpoints, and both recovery paths (from
+        // that checkpoint, and from the older one + WAL replay) accept it.
+        let done = core.checkpoint_sync(&mut ck).unwrap();
+        drop(core);
+        let (core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.checkpoint_index, Some(done.index()));
+        assert_eq!(
+            core.mvcc().snapshot().get(b"/v").unwrap().version,
+            MAX_KEY_VERSION
+        );
+        assert_eq!(core.mvcc().current_revision(), rev);
+        drop(core);
+        ck.bytes_mut(done.index()).unwrap()[20] ^= 0x01;
+        let (core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.skipped_checkpoints, vec![done.index()]);
+        assert_eq!(
+            core.mvcc().snapshot().get(b"/v").unwrap().version,
+            MAX_KEY_VERSION
+        );
+    }
+
+    #[test]
+    fn corrupt_checkpoint_above_wal_head_never_poisons_the_publish_gate() {
+        // 3 x 16 KiB ring: RingFull relief needs a working inline checkpoint.
+        let mut wal = mem(16 * 1024, 3);
+        let mut ck = MemCheckpointStore::default();
+        {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            put(&mut core, &mut ck, "/g/0", b"0");
+        }
+        // Garbage named far above the WAL head (bit rot / a foreign file).
+        let bogus = 1_000_000;
+        ck.publish(bogus, b"not a checkpoint").unwrap();
+        let (mut core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.skipped_checkpoints, vec![bogus]);
+        assert!(core.wal_durable_index() < bogus);
+        // A checkpoint below the bogus index still publishes (not `Superseded`).
+        let done = core.checkpoint_sync(&mut ck).unwrap();
+        assert!(done.index() < bogus);
+        assert_eq!(core.checkpoint_index(), done.index());
+        // And ring relief keeps working: far more data than the ring holds commits.
+        for i in 0..64u32 {
+            put(&mut core, &mut ck, &format!("/g/{}", i % 7), &[b'x'; 1500]);
+        }
+        assert!(core.wal().stats().ring_full > 0);
+        assert!(core.checkpoint_index() > done.index());
+        assert!(!ck.list().unwrap().contains(&bogus));
+    }
+
+    /// Checkpoint store whose `remove` of the `sticky` indexes always fails (a
+    /// read-only / immutable file the pruner cannot unlink).
+    struct StickyCkpts {
+        inner: MemCheckpointStore,
+        sticky: Vec<u64>,
+    }
+
+    impl CheckpointStore for StickyCkpts {
+        fn bind(&mut self, owner: u64) {
+            self.inner.bind(owner);
+        }
+        fn bound_owner(&self) -> u64 {
+            self.inner.bound_owner()
+        }
+        fn list(&mut self) -> std::io::Result<Vec<u64>> {
+            self.inner.list()
+        }
+        fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+            self.inner.read(index, max_len)
+        }
+        fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.publish(index, bytes)
+        }
+        fn remove(&mut self, index: u64) -> std::io::Result<()> {
+            if self.sticky.contains(&index) {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            self.inner.remove(index)
+        }
+    }
+
+    #[test]
+    fn pruning_never_deletes_the_checkpoint_it_just_published() {
+        // 3 x 16 KiB ring: RingFull relief (`retain = 1`) must recycle the WAL.
+        let mut wal = mem(16 * 1024, 3);
+        let bogus = 1_000_000;
+        let mut ck = StickyCkpts {
+            inner: MemCheckpointStore::default(),
+            sticky: vec![bogus],
+        };
+        {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+            put(&mut core, &mut ck, "/r/0", b"0");
+        }
+        // A corrupt `.chk` named far above the WAL head that open cannot remove.
+        ck.inner.publish(bogus, b"not a checkpoint").unwrap();
+        let (mut core, report) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+        assert_eq!(report.skipped_checkpoints, vec![bogus]);
+        assert!(
+            ck.list().unwrap().contains(&bogus),
+            "removal failed: still listed"
+        );
+        // Inline `retain = 1`: the just-published checkpoint survives its own pruning.
+        let done = core.checkpoint_sync_retaining(&mut ck, 1).unwrap();
+        assert!(done.index() < bogus);
+        let listed = ck.list().unwrap();
+        assert!(
+            listed.contains(&done.index()),
+            "acknowledged checkpoint pruned: {listed:?}"
+        );
+        assert!(
+            listed.contains(&bogus),
+            "never touches entries above the published one"
+        );
+        assert_eq!(core.wal_compacted_index(), done.index());
+        // RingFull relief (`retain = 1`) over and over: every acknowledged checkpoint
+        // stays on disk while the WAL floor advances to it and segments recycle.
+        for i in 0..96u32 {
+            put(&mut core, &mut ck, &format!("/r/{}", i % 7), &[b'x'; 1500]);
+            let at = core.checkpoint_index();
+            assert!(
+                ck.list().unwrap().contains(&at),
+                "relief checkpoint {at} pruned"
+            );
+            assert!(core.wal_compacted_index() <= at);
+        }
+        assert!(core.wal().stats().ring_full > 0);
+        let last = core.checkpoint_index();
+        assert!(last > done.index());
+        assert!(core.wal_compacted_index() > done.index(), "WAL recycled");
+        let rev = core.mvcc().current_revision();
+        let value = core.mvcc().snapshot().get(b"/r/0").unwrap().value.clone();
+        drop(core);
+        // Recovery after the WAL recycled: restored from the newest acknowledged
+        // checkpoint, the corrupt one skipped again.
+        let (core, report) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+        assert_eq!(report.checkpoint_index, Some(last));
+        assert_eq!(report.skipped_checkpoints, vec![bogus]);
+        assert_eq!(core.mvcc().current_revision(), rev);
+        assert_eq!(core.mvcc().snapshot().get(b"/r/0").unwrap().value, value);
+    }
+
+    #[test]
+    fn retention_counts_only_verified_checkpoints() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = StickyCkpts {
+            inner: MemCheckpointStore::default(),
+            sticky: Vec::new(),
+        };
+        let (a, b) = {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            put(&mut core, &mut ck, "/q/0", b"0");
+            let a = core.checkpoint_sync(&mut ck).unwrap().index();
+            put(&mut core, &mut ck, "/q/1", b"1");
+            let b = core.checkpoint_sync(&mut ck).unwrap().index();
+            (a, b)
+        };
+        // B rots and cannot be removed: A is the only verified fallback.
+        ck.inner.bytes_mut(b).unwrap()[20] ^= 0x10;
+        ck.sticky.push(b);
+        let (mut core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.checkpoint_index, Some(a));
+        assert_eq!(report.skipped_checkpoints, vec![b]);
+        put(&mut core, &mut ck, "/q/2", b"2");
+        let c = core.checkpoint_sync(&mut ck).unwrap();
+        // `retain = 2` = C + the newest *verified* older one (A), never corrupt B.
+        let listed = ck.list().unwrap();
+        assert!(
+            listed.contains(&c.index()) && listed.contains(&a),
+            "{listed:?}"
+        );
+        assert_eq!(
+            c.floor(),
+            a,
+            "floor covers A (and the undeletable B above it)"
+        );
+    }
+
+    #[test]
+    fn checkpoint_republished_over_an_unverified_file_counts_as_verified() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = StickyCkpts {
+            inner: MemCheckpointStore::default(),
+            sticky: Vec::new(),
+        };
+        let n = {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            put(&mut core, &mut ck, "/n/0", b"0");
+            // Reopen adds a noop, then two puts reach `n`.
+            core.next_index() + 2
+        };
+        // Garbage at `n` (above the WAL head) that open cannot remove: unverified.
+        ck.inner.publish(n, b"not a checkpoint").unwrap();
+        ck.sticky.push(n);
+        let (mut core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.skipped_checkpoints, vec![n]);
+        while core.next_index() <= n {
+            let key = format!("/n/{}", core.next_index());
+            put(&mut core, &mut ck, &key, b"1");
+        }
+        // A valid checkpoint now replaces the corrupt file at `n`.
+        let at_n = core.checkpoint_sync(&mut ck).unwrap();
+        assert_eq!(at_n.index(), n);
+        ck.sticky.clear();
+        put(&mut core, &mut ck, "/n/next", b"2");
+        let next = core.checkpoint_sync(&mut ck).unwrap();
+        assert_eq!(next.index(), n + 1);
+        // `retain = 2` = N + 1 and the (now verified) N: never pruned as unverified.
+        let listed = ck.list().unwrap();
+        assert_eq!(listed, vec![n, n + 1], "repaired checkpoint pruned");
+        assert_eq!(next.floor(), n);
+        drop(core);
+        // N + 1 rots: recovery falls back to the repaired N + WAL replay.
+        ck.inner.bytes_mut(n + 1).unwrap()[20] ^= 0x10;
+        let (_core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.checkpoint_index, Some(n));
+    }
+
+    /// WAL store whose durable writes **panic** once armed.
+    struct PanicWal {
+        inner: MemStore,
+        armed: Rc<Cell<bool>>,
+    }
+
+    impl BlockStore for PanicWal {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> rk_wal::Result<()> {
+            self.inner.read_at(slot, offset, buf)
+        }
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            if self.armed.get() {
+                panic!("injected WAL device panic during the term-start noop");
+            }
+            self.inner.write_durable(slot, offset, data)
+        }
+    }
+
+    /// Checkpoint handle recording every `bind` it receives.
+    struct BindLog<'a> {
+        inner: &'a mut MemCheckpointStore,
+        binds: Vec<u64>,
+    }
+
+    impl CheckpointStore for BindLog<'_> {
+        fn bind(&mut self, owner: u64) {
+            self.binds.push(owner);
+            self.inner.bind(owner);
+        }
+        fn bound_owner(&self) -> u64 {
+            self.inner.bound_owner()
+        }
+        fn list(&mut self) -> std::io::Result<Vec<u64>> {
+            self.inner.list()
+        }
+        fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+            self.inner.read(index, max_len)
+        }
+        fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.publish(index, bytes)
+        }
+        fn remove(&mut self, index: u64) -> std::io::Result<()> {
+            self.inner.remove(index)
+        }
+    }
+
+    #[test]
+    fn panicking_open_restores_the_checkpoint_handle_binding() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        put(&mut core, &mut ck, "/b/0", b"0");
+        let owner = core.instance_id();
+        assert_eq!(ck.bound_owner(), owner);
+        // A second open sharing the handle recovers fine, binds, then its device
+        // panics in `write_durable` while appending the term-start noop.
+        let armed = Rc::new(Cell::new(false));
+        let other = {
+            let mut inner = mem(64 * 1024, 4);
+            let mut scratch = MemCheckpointStore::default();
+            drop(RaftCore::open(&mut inner, &mut scratch, cfg(2)).unwrap());
+            PanicWal {
+                inner,
+                armed: Rc::clone(&armed),
+            }
+        };
+        armed.set(true);
+        let mut log = BindLog {
+            inner: &mut ck,
+            binds: Vec::new(),
+        };
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(RaftCore::open(other, &mut log, cfg(2)));
+        }));
+        assert!(unwound.is_err(), "the noop write panicked");
+        // Bound to the opening core (recovery succeeded), then restored by the unwind.
+        assert_eq!(log.binds.len(), 2, "{:?}", log.binds);
+        assert_ne!(log.binds[0], owner);
+        assert_eq!(log.binds[1], owner);
+        assert_eq!(ck.bound_owner(), owner, "binding restored on unwind");
+        // The live core still checkpoints through its handle.
+        let done = core.checkpoint_sync(&mut ck).unwrap();
+        assert_eq!(core.checkpoint_index(), done.index());
+    }
+
+    #[test]
+    fn panicking_bind_restores_previous_owner_on_unwind() {
+        /// Checkpoint store that assigns the new owner and panics once before returning.
+        struct PanicOnceBind<'a> {
+            inner: &'a mut MemCheckpointStore,
+            panic_next: bool,
+        }
+        impl CheckpointStore for PanicOnceBind<'_> {
+            fn bind(&mut self, owner: u64) {
+                self.inner.bind(owner);
+                if self.panic_next {
+                    self.panic_next = false;
+                    panic!("injected panic after owner assignment in bind");
+                }
+            }
+            fn bound_owner(&self) -> u64 {
+                self.inner.bound_owner()
+            }
+            fn list(&mut self) -> std::io::Result<Vec<u64>> {
+                self.inner.list()
+            }
+            fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+                self.inner.read(index, max_len)
+            }
+            fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+                self.inner.publish(index, bytes)
+            }
+            fn remove(&mut self, index: u64) -> std::io::Result<()> {
+                self.inner.remove(index)
+            }
+        }
+
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        let owner = core.instance_id();
+        put(&mut core, &mut ck, "/b/0", b"v");
+        let mut panic_ck = PanicOnceBind {
+            inner: &mut ck,
+            panic_next: true,
+        };
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(RaftCore::open(mem(64 * 1024, 4), &mut panic_ck, cfg(2)));
+        }));
+        assert!(unwound.is_err(), "bind panicked after recording new owner");
+        assert_eq!(ck.bound_owner(), owner, "unwind restored previous owner");
+        let done = core.checkpoint_sync(&mut ck).unwrap();
+        assert_eq!(core.checkpoint_index(), done.index());
+    }
+
+    /// WAL store whose every read fails: `WalEngine::open` (recovery) is refused.
+    struct UnreadableWal(MemStore);
+
+    impl BlockStore for UnreadableWal {
+        fn geometry(&self) -> Geometry {
+            self.0.geometry()
+        }
+        fn read_at(&mut self, _: u32, _: u64, _: &mut [u8]) -> rk_wal::Result<()> {
+            Err(rk_wal::error::err(WalErrorKind::Io, "injected read EIO"))
+        }
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            self.0.write_durable(slot, offset, data)
+        }
+    }
+
+    #[test]
+    fn failed_open_never_steals_the_checkpoint_handle_from_the_live_core() {
+        let mut wal = mem(16 * 1024, 3);
+        let mut ck = MemCheckpointStore::default();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+        put(&mut core, &mut ck, "/s/0", b"0");
+        assert_eq!(ck.bound_owner(), core.instance_id());
+        // A second open sharing the handle fails in WAL recovery (stand-in for a
+        // contended `flock` or a corrupt WAL).
+        assert!(RaftCore::open(UnreadableWal(mem(16 * 1024, 3)), &mut ck, cfg(1)).is_err());
+        assert_eq!(ck.bound_owner(), core.instance_id(), "binding untouched");
+        // The live core still checkpoints, inline and through RingFull relief.
+        let done = core.checkpoint_sync(&mut ck).unwrap();
+        assert_eq!(core.checkpoint_index(), done.index());
+        for i in 0..64u32 {
+            put(&mut core, &mut ck, &format!("/s/{}", i % 5), &[b'y'; 1500]);
+        }
+        assert!(core.wal().stats().ring_full > 0);
+        assert!(core.checkpoint_index() > done.index());
+    }
+
+    #[test]
+    fn checkpoint_job_never_publishes_into_another_cores_store() {
+        let (mut w1, mut w2) = (mem(64 * 1024, 4), mem(64 * 1024, 4));
+        let (mut c1, mut c2) = (MemCheckpointStore::default(), MemCheckpointStore::default());
+        let (mut core1, _) = RaftCore::open(&mut w1, &mut c1, cfg(2)).unwrap();
+        let (_core2, _) = RaftCore::open(&mut w2, &mut c2, cfg(2)).unwrap();
+        for i in 0..4 {
+            put(&mut core1, &mut c1, &format!("/j/{i}"), b"v");
+        }
+        let before = c2.list().unwrap();
+        let e = core1.begin_checkpoint().run(&mut c2).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ForeignCheckpoint);
+        assert_eq!(c2.list().unwrap(), before, "nothing published into B");
+        // An unbound handle (e.g. a copy of A's own store) is refused the same way.
+        let mut copy = c1.clone();
+        let e = core1.begin_checkpoint().run(&mut copy).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ForeignCheckpoint);
+        // Its own bound handle works.
+        assert!(matches!(
+            core1.begin_checkpoint().run(&mut c1).unwrap(),
+            CheckpointRun::Published(_)
+        ));
+    }
+
+    #[test]
+    fn oversized_checkpoint_is_never_published() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let small = RaftConfig {
+            max_checkpoint_bytes: 128,
+            ..cfg(2)
+        };
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, small).unwrap();
+        put(&mut core, &mut ck, "/big", &[7u8; 512]);
+        let e = core.checkpoint_sync(&mut ck).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo);
+        assert!(ck.list().unwrap().is_empty());
+    }
+}

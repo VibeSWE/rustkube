@@ -31,7 +31,7 @@ mod watch;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::Waker;
 use std::time::Instant;
@@ -49,6 +49,16 @@ use crate::index::SecondaryIndex;
 pub use crate::index::{IndexSpec, LabelExtractor};
 pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing};
 pub use crate::watch::{MvccWatch, WatchOptions};
+
+/// Largest `version` a key may ever hold (`1..=MAX_KEY_VERSION`).
+///
+/// One invariant shared by every write path ([`MvccCacher::txn_sync`],
+/// [`MvccCacher::batch_txn_sync`]), [`MvccCacherBuilder::restore`] and
+/// `rk-raft-store`'s log pre-evaluation and checkpoint decoder: a put that would
+/// produce a larger version is refused cleanly (retryable `503`, nothing staged), so
+/// every committed version is accepted again by restore and checkpoint recovery.
+/// `u64::MAX` itself is never valid.
+pub const MAX_KEY_VERSION: u64 = u64::MAX - 1;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -316,6 +326,8 @@ pub(crate) struct Core {
     index: Option<RwLock<SecondaryIndex>>,
     /// WatchList cursors currently holding an initial-events snapshot.
     pub(crate) watchlists: AtomicUsize,
+    /// Set once by [`MvccCacher::close_watches`]: new watches are refused.
+    watches_closed: AtomicBool,
     /// Head revision whose watch fan-out has completed.
     pub(crate) rev: AtomicU64,
     floor: AtomicU64,
@@ -379,29 +391,87 @@ impl MvccCacherBuilder {
 
     /// Build an empty store at [`INITIAL_REVISION`].
     pub fn build(self) -> MvccCacher {
+        self.build_at(INITIAL_REVISION, Tree::default(), None)
+    }
+
+    /// Build a store restored from a durable checkpoint (`rk-raft-store`): the live
+    /// keyspace `entries` (any order) at head revision `rev`, with their exact
+    /// `create_rev` / `mod_rev` / `version`.
+    ///
+    /// No history before `rev` exists in memory, so the compaction floor **is** `rev`:
+    /// reads and watches at older revisions get `410 Gone` (the caller relists). Fails
+    /// with [`StoreError::Transient`] — nothing built — when `rev` is not a fixed-width
+    /// revision, a key repeats, or an entry is impossible at `rev`
+    /// (`INITIAL_REVISION < create_rev <= mod_rev <= rev`,
+    /// `1 <= version <= `[`MAX_KEY_VERSION`] — exactly the versions a write can commit).
+    pub fn restore(
+        self,
+        rev: Revision,
+        entries: impl IntoIterator<Item = KvEntry>,
+    ) -> Result<MvccCacher, StoreError> {
+        self.restore_dyn(rev, &mut entries.into_iter())
+    }
+
+    /// Non-generic core of [`Self::restore`] (one monomorphisation).
+    fn restore_dyn(
+        self,
+        rev: Revision,
+        entries: &mut dyn Iterator<Item = KvEntry>,
+    ) -> Result<MvccCacher, StoreError> {
+        if !rev.is_fixed_width() {
+            return Err(StoreError::Transient(
+                "restore: revision outside fixed width",
+            ));
+        }
+        let mut tree = Tree::default();
+        for e in entries {
+            let ok = e.create_rev.get() > INITIAL_REVISION
+                && e.create_rev <= e.mod_rev
+                && e.mod_rev <= rev
+                && (1..=MAX_KEY_VERSION).contains(&e.version);
+            if !ok {
+                return Err(StoreError::Transient(
+                    "restore: entry impossible at revision",
+                ));
+            }
+            if tree.upsert(Arc::new(e)).is_some() {
+                return Err(StoreError::Transient("restore: duplicate key"));
+            }
+        }
+        let mut index = self.index.map(|(specs, ex)| SecondaryIndex::new(specs, ex));
+        if let Some(ix) = index.as_mut() {
+            for e in tree.range_from(Bound::Unbounded) {
+                let entry: &KvEntry = e;
+                let prepared = ix.prepare(&entry.key, Some(entry));
+                ix.apply(&entry.key, Some(entry), prepared);
+            }
+        }
+        let builder = MvccCacherBuilder {
+            cfg: self.cfg,
+            clock: self.clock,
+            index: None,
+        };
+        Ok(builder.build_at(rev.get(), tree, index))
+    }
+
+    fn build_at(self, rev: u64, tree: Tree, built_index: Option<SecondaryIndex>) -> MvccCacher {
         let cfg = self.cfg;
-        let empty = Arc::new(Snapshot {
-            rev: INITIAL_REVISION,
-            tree: Tree::default(),
-        });
+        let head = Arc::new(Snapshot { rev, tree });
+        let index =
+            built_index.or_else(|| self.index.map(|(specs, ex)| SecondaryIndex::new(specs, ex)));
         MvccCacher {
             core: Arc::new(Core {
                 cfg,
                 writer: Mutex::new(WriterState::default()),
-                current: RwLock::new(empty),
-                ring: RwLock::new(DeltaRing::new(
-                    INITIAL_REVISION,
-                    cfg.ring_max_events,
-                    cfg.ring_max_bytes,
-                )),
+                current: RwLock::new(head),
+                ring: RwLock::new(DeltaRing::new(rev, cfg.ring_max_events, cfg.ring_max_bytes)),
                 hub: Mutex::new(watch::Registry::default()),
                 pins: Mutex::new(PinTable::default()),
-                index: self
-                    .index
-                    .map(|(specs, ex)| RwLock::new(SecondaryIndex::new(specs, ex))),
+                index: index.map(RwLock::new),
                 watchlists: AtomicUsize::new(0),
-                rev: AtomicU64::new(INITIAL_REVISION),
-                floor: AtomicU64::new(INITIAL_REVISION),
+                watches_closed: AtomicBool::new(false),
+                rev: AtomicU64::new(rev),
+                floor: AtomicU64::new(rev),
                 clock: self
                     .clock
                     .unwrap_or_else(|| Arc::new(StdClock(Instant::now()))),
@@ -520,13 +590,14 @@ impl MvccCacher {
             WriteOp::Put {
                 value, rv_offset, ..
             } => {
+                let version = next_version(prev.as_deref())?;
                 let value = patch_rv(value, rev, rv_offset)?;
                 Some(Arc::new(KvEntry {
                     key: req.key.clone(),
                     value,
                     create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
                     mod_rev: rev,
-                    version: prev.as_ref().map_or(1, |p| p.version + 1),
+                    version,
                 }))
             }
             WriteOp::Delete => None,
@@ -723,6 +794,31 @@ impl MvccCacher {
         core.floor.store(floor, Ordering::Release);
         lock(&core.pins).prune_below(floor);
         Revision(floor)
+    }
+
+    /// Fails every active watch cursor with a retryable [`StoreError::Transient`]
+    /// (`503`, waking any task parked on it) and refuses new `subscribe` / `watch_list`
+    /// calls from now on. Used by a durable front-end (`rk-raft-store`) whose writer
+    /// shut down or was poisoned, so no watcher hangs forever on a store that will
+    /// never publish again. Reads and snapshots are unaffected. Idempotent; returns how
+    /// many cursors this call closed.
+    pub fn close_watches(&self) -> usize {
+        let mut wakers = Vec::new();
+        let closed = {
+            let _w = lock(&self.core.writer);
+            self.core.watches_closed.store(true, Ordering::Release);
+            lock(&self.core.hub).close_all(&mut wakers)
+        };
+        // Wake outside every lock: a waker may run arbitrary code.
+        for w in wakers {
+            w.wake();
+        }
+        closed
+    }
+
+    /// `true` once [`Self::close_watches`] ran.
+    pub fn watches_closed(&self) -> bool {
+        self.core.watches_closed.load(Ordering::Acquire)
     }
 
     /// Queue a progress `BOOKMARK` at the head revision for every watcher that
@@ -990,6 +1086,9 @@ impl MvccCacher {
         opts: WatchOptions,
     ) -> Result<MvccWatch, StoreError> {
         let _w = lock(&self.core.writer);
+        if self.core.watches_closed.load(Ordering::Acquire) {
+            return Err(StoreError::Transient("watch closed: store shut down"));
+        }
         let head = read(&self.core.current).rev;
         if from_rev.get() > head {
             return Err(StoreError::Transient("requested revision is in the future"));
@@ -1008,6 +1107,9 @@ impl MvccCacher {
         opts: WatchOptions,
     ) -> Result<MvccWatch, StoreError> {
         let _w = lock(&self.core.writer);
+        if self.core.watches_closed.load(Ordering::Acquire) {
+            return Err(StoreError::Transient("watch closed: store shut down"));
+        }
         let snap = read(&self.core.current).clone();
         MvccWatch::watch_list_locked(&self.core, snap, prefix, opts)
     }
@@ -1017,6 +1119,21 @@ impl MvccCacher {
             queue_capacity: self.core.cfg.watch_queue_capacity,
             bookmarks: false,
         }
+    }
+}
+
+/// `version` of the next put over `prev`: `1` for a create, `prev.version + 1` otherwise.
+/// A key whose `version` would exceed [`MAX_KEY_VERSION`] fails cleanly with
+/// [`StoreError::Transient`] (nothing staged) instead of committing a version that
+/// restore / checkpoint recovery would refuse, panicking or wrapping.
+fn next_version(prev: Option<&KvEntry>) -> Result<u64, StoreError> {
+    match prev {
+        None => Ok(1),
+        Some(p) => p
+            .version
+            .checked_add(1)
+            .filter(|&v| v <= MAX_KEY_VERSION)
+            .ok_or(StoreError::Transient("key version space exhausted")),
     }
 }
 
@@ -1060,13 +1177,14 @@ fn stage_batch_ops(
             WriteOp::Put {
                 value, rv_offset, ..
             } => {
+                let version = next_version(prev.as_deref())?;
                 let value = patch_rv(value, rev, rv_offset)?;
                 let cur = Arc::new(KvEntry {
                     key: op.key.clone(),
                     value,
                     create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
                     mod_rev: rev,
-                    version: prev.as_ref().map_or(1, |p| p.version + 1),
+                    version,
                 });
                 tree.upsert(cur.clone());
                 let prev_ret = flags

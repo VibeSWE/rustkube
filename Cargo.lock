@@ -1585,6 +1585,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-raft-store"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "proptest",
+ "rk-dst",
+ "rk-mvcc-cacher",
+ "rk-store-api",
+ "rk-wal",
+]
+
+[[package]]
 name = "rk-runtime-spike"
 version = "0.0.1"
 dependencies = [

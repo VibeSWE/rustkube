@@ -16,6 +16,8 @@
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
 #   Tier 1 (storage hot kernel, zero async runtime, rustix-only I/O):
 #     crates/rk-wal         NOCOW recycled segment ring, CRC32C epoch frames, group commit, seal-on-open recovery
+#   Tier 1 (durable store, zero async runtime, dedicated writer/checkpoint OS threads):
+#     crates/rk-raft-store  single-voter (term, index) CRC log over rk-wal -> rk-mvcc-cacher, CRC32C checkpoints
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
 #     crates/rk-mount       openat2 RESOLVE_BENEATH subPath, open_tree/move_mount, tmpfs, fsGroup walker
 #     crates/rk-projected   atomic ..data writer (ConfigMap/Secret/downwardAPI/SA token/projected), emptyDir, hostPath
@@ -54,6 +56,7 @@ members = [
     "crates/rk-api-rbac",
     "crates/rk-mvcc-cacher",
     "crates/rk-wal",
+    "crates/rk-raft-store",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -97,6 +100,7 @@ default-members = [
     "crates/rk-api-rbac",
     "crates/rk-mvcc-cacher",
     "crates/rk-wal",
+    "crates/rk-raft-store",
     "crates/rk-mount",
     "crates/rk-projected",
     "crates/rk-dst",
@@ -127,6 +131,8 @@ rk-dyndoc = { path = "crates/rk-dyndoc" }
 rk-schema = { path = "crates/rk-schema" }
 rk-api-core = { path = "crates/rk-api-core" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
+rk-wal = { path = "crates/rk-wal" }
+rk-raft-store = { path = "crates/rk-raft-store" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
 rk-mount = { path = "crates/rk-mount" }

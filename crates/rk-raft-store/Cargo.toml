@@ -1,0 +1,25 @@
+[package]
+name = "rk-raft-store"
+description = "Tier 1 durable store (ADR-001/013, Track 01): single-voter (term, index) CRC32C log over rk-wal, leader-side CAS pre-evaluation, adaptive group commit, apply-after-durable into rk-mvcc-cacher, atomic CRC32C checkpoints, checkpoint-gated WAL compaction and crash recovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# rk-wal: the durable log (BlockStore seam, CRC32C kernel, durable dir creation).
+# rk-mvcc-cacher: the applied state machine + watch cache. bytes: zero-copy values.
+# No async runtime: writes run on a dedicated bounded writer thread and checkpoints on
+# a dedicated checkpoint thread; the KvStore futures are hand-written state machines.
+[dependencies]
+rk-store-api.workspace = true
+rk-wal.workspace = true
+rk-mvcc-cacher.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+rk-dst.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
