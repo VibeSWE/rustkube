@@ -1203,7 +1203,9 @@ impl Quantity {
     /// string) becomes `"0"`.
     pub fn unmarshal_json_null(&mut self) {
         if self.cached {
-            self.exact = Some(Box::new(Num::zero()));
+            if !self.is_zero() {
+                self.exact = Some(Box::new(Num::zero()));
+            }
         } else {
             *self = Self {
                 format: self.format,
@@ -1216,6 +1218,20 @@ impl Quantity {
     #[must_use]
     pub fn is_cached_input(&self) -> bool {
         self.cached
+    }
+
+    /// Whether [`Quantity::as_str`] accurately encodes the numeric value (i.e.
+    /// `Quantity::parse(self.as_str()) == Ok(self.clone())`).
+    ///
+    /// Upstream `k8s.io/apimachinery` v0.37.3 `CanonicalizeBytes` silently drops
+    /// `DecimalSI` exponents `>= 21` (past `E`, so `"1000E"` displays as `"1"`
+    /// while remaining `10^21`) and `BinarySI` powers of `1024` past `Ei`
+    /// (`>= 2^70`), and JSON `null` over a cached non-zero input keeps the
+    /// cached text while zeroing the amount. In those cases this returns
+    /// `false` while [`Quantity`] still preserves the exact numeric value.
+    #[must_use]
+    pub fn display_is_exact(&self) -> bool {
+        self.exact.is_none()
     }
 }
 
@@ -1260,7 +1276,26 @@ impl Hash for Quantity {
 
 impl fmt::Debug for Quantity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Quantity({:?}, {:?})", self.as_str(), self.format)
+        match &self.exact {
+            None => write!(f, "Quantity({:?}, {:?})", self.as_str(), self.format),
+            Some(n) => {
+                write!(f, "Quantity({:?}, {:?}, exact=", self.as_str(), self.format)?;
+                if n.digits.is_empty() {
+                    f.write_str("0")?;
+                } else {
+                    if n.neg {
+                        f.write_str("-")?;
+                    }
+                    for &d in &n.digits {
+                        write!(f, "{}", char::from(b'0' + d))?;
+                    }
+                    if n.exp != 0 {
+                        write!(f, "e{}", n.exp)?;
+                    }
+                }
+                f.write_str(")")
+            }
+        }
     }
 }
 
@@ -1360,6 +1395,7 @@ mod tests {
     fn magnitude_is_independent_of_display() {
         let big = q("1000E");
         assert_eq!(big.as_str(), "1");
+        assert!(!big.display_is_exact());
         assert!(big > q("1"));
         assert_ne!(big, q("1"));
         assert_eq!(big, q("1e21"));
@@ -1367,11 +1403,58 @@ mod tests {
         assert_eq!(q("100000000000000000000").as_str(), "100E");
         let huge = q("3000000000000000000000000000000E");
         assert_eq!(huge.as_str(), "3");
+        assert!(!huge.display_is_exact());
         assert!(huge > q("1e48") && huge < q("4e48"));
         let sum = big.checked_add(&big).unwrap();
         assert_eq!(sum.as_str(), "2");
+        assert!(!sum.display_is_exact());
         assert_eq!(sum, q("2e21"));
-        assert_eq!(big.checked_sub(&big).unwrap().as_str(), "0");
+        let diff = big.checked_sub(&big).unwrap();
+        assert_eq!(diff.as_str(), "0");
+        assert!(diff.display_is_exact());
+    }
+
+    /// Regression coverage for `DecimalSI` magnitudes past `E` (`>= 10^21`) vs
+    /// `DecimalExponent` inputs matching upstream Go `k8s.io/apimachinery` v0.37.3.
+    #[test]
+    fn decimal_si_beyond_exa_and_exponent_regressions() {
+        for (input, want_str, want_fmt, want_exact) in [
+            ("1000E", "1", Format::DecimalSI, false),
+            ("-1000E", "-1", Format::DecimalSI, false),
+            ("1000000E", "1", Format::DecimalSI, false),
+            ("1000000000000000000000", "1", Format::DecimalSI, false),
+            ("1001E", "1001E", Format::DecimalSI, true),
+            ("1e21", "1e21", Format::DecimalExponent, true),
+            ("-1e21", "-1e21", Format::DecimalExponent, true),
+            ("1e24", "1e24", Format::DecimalExponent, true),
+        ] {
+            let v = q(input);
+            assert_eq!(v.as_str(), want_str, "{input}");
+            assert_eq!(v.format(), want_fmt, "{input}");
+            assert_eq!(v.display_is_exact(), want_exact, "{input}");
+            let reparsed = Quantity::parse(v.as_str()).unwrap();
+            assert_eq!(reparsed.as_str(), v.as_str(), "{input}");
+            if want_exact {
+                assert_eq!(reparsed, v, "{input}");
+            } else {
+                assert_ne!(reparsed, v, "{input}");
+            }
+        }
+        assert_eq!(q("1000E"), q("1e21"));
+        assert_eq!(q("-1000E"), q("-1e21"));
+        assert_eq!(q("1000000E"), q("1e24"));
+        assert_eq!(q("1000000000000000000000"), q("1e21"));
+        assert!(q("1000000E") > q("1000E"));
+        assert!(q("1001E") > q("1000E"));
+        assert!(q("-1000E") < q("-1"));
+        assert_eq!(
+            format!("{:?}", q("1000E")),
+            "Quantity(\"1\", DecimalSI, exact=1e21)"
+        );
+        assert_eq!(
+            format!("{:?}", q("1e21")),
+            "Quantity(\"1e21\", DecimalExponent)"
+        );
     }
 
     #[test]
@@ -1380,14 +1463,24 @@ mod tests {
         v.read_json(b"null").unwrap();
         assert_eq!(v.as_str(), "1m");
         assert!(v.is_zero());
+        assert!(!v.display_is_exact());
         assert_eq!(v.as_milli_i64(), Some(0));
         assert_eq!(v, Quantity::default());
         let mut out = Vec::new();
         v.write_json(&mut out);
         assert_eq!(out, br#""1m""#);
+        let mut z = q("0");
+        z.read_json(b"null").unwrap();
+        assert_eq!(
+            (z.as_str(), z.is_zero(), z.display_is_exact()),
+            ("0", true, true)
+        );
         let mut w = q("0.5");
         w.read_json(b"null").unwrap();
-        assert_eq!((w.as_str(), w.is_zero()), ("0", true));
+        assert_eq!(
+            (w.as_str(), w.is_zero(), w.display_is_exact()),
+            ("0", true, true)
+        );
     }
 
     #[test]
