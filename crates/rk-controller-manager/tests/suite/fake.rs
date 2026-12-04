@@ -230,6 +230,10 @@ struct KindStore {
     /// snapshot: they report it as `resourceVersion` and omit every object
     /// whose `resourceVersion` is newer.
     stale_continue_rv: Option<u64>,
+    /// Namespace-scoped client LISTs that start at page 1 answer an EMPTY
+    /// page carrying a `continue` token (the matching objects are all on
+    /// page 2+) whenever any object matches.
+    empty_first_page: bool,
 }
 
 impl KindStore {
@@ -252,6 +256,7 @@ impl KindStore {
             list_log: Vec::new(),
             paged_collection_delete: false,
             stale_continue_rv: None,
+            empty_first_page: false,
         }
     }
 }
@@ -293,6 +298,9 @@ type PausedGet = (String, String, Arc<tokio::sync::Notify>);
 type WriteHook = Box<dyn FnOnce(&FakeServer) + Send>;
 /// `(kind key, namespace)` of an injected LIST failure.
 type ListFault = (String, Option<String>);
+/// `(kind key, name, rewrite)`: GETs of that object return its metadata
+/// passed through `rewrite` (e.g. a cleared UID or another name).
+type MangledGet = (String, String, fn(&mut ObjectMeta));
 
 /// Internal write error: an API status, or a commit-boundary fencing
 /// rejection (only produced for [`FencedWriteClient`] calls).
@@ -377,6 +385,8 @@ pub(crate) struct FakeServer {
     /// `(kind key, name)`: GETs return the object WITHOUT a
     /// `resourceVersion`.
     rv_less_gets: Arc<Mutex<Vec<(String, String)>>>,
+    /// GETs answered with rewritten metadata (see [`Self::mangle_get`]).
+    mangled_gets: Arc<Mutex<Vec<MangledGet>>>,
     /// Requests answered `404` because their version is not served.
     pub(crate) unserved_hits: Arc<AtomicUsize>,
 }
@@ -467,6 +477,7 @@ impl FakeServer {
             collection_delete_hook: Arc::default(),
             paused_gets: Arc::default(),
             rv_less_gets: Arc::default(),
+            mangled_gets: Arc::default(),
             unserved_hits: Arc::default(),
         };
         server.create_now(Node {
@@ -610,6 +621,29 @@ impl FakeServer {
         if on {
             v.push(key);
         }
+    }
+
+    /// GETs of `group/resource` `name` (through ANY served version) return
+    /// its metadata passed through `rewrite` (`None` stops doing so).
+    pub(crate) fn mangle_get(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+        rewrite: Option<fn(&mut ObjectMeta)>,
+    ) {
+        let key = gvr_key(group, resource);
+        let mut v = self.mangled_gets.lock().unwrap();
+        v.retain(|(k, n, _)| !(*k == key && n == name));
+        if let Some(f) = rewrite {
+            v.push((key, name.to_owned(), f));
+        }
+    }
+
+    /// Namespace-scoped client LISTs of the kind start with an EMPTY page
+    /// carrying a `continue` token when objects match (or stop doing so).
+    pub(crate) fn empty_first_page(&self, group: &str, resource: &str, on: bool) {
+        self.with_kind(group, resource, |ks| ks.empty_first_page = on);
     }
 
     /// Installs a one-shot hook run when the next collection DELETE arrives
@@ -1584,6 +1618,26 @@ impl FakeServer {
             Ok(l) if l > 0 => l,
             _ => usize::MAX,
         };
+        if client.is_some()
+            && ks.empty_first_page
+            && cont.is_empty()
+            && ns.is_some()
+            && ks
+                .objects
+                .keys()
+                .any(|(n, _)| ns.as_ref().is_some_and(|want| want == n))
+        {
+            // "/" sorts before every `(namespace, name)` key: page 2 starts
+            // at the first object.
+            return Ok(ListResult::new(
+                ListMeta {
+                    resource_version: rv.to_string(),
+                    continue_: "/".to_owned(),
+                    ..ListMeta::default()
+                },
+                Vec::new(),
+            ));
+        }
         let stale = ks
             .stale_continue_rv
             .filter(|_| client.is_some() && !cont.is_empty());
@@ -1764,11 +1818,21 @@ impl RkClient for FakeServer {
             .unwrap()
             .iter()
             .any(|(k, n)| *k == key && *n == target.name);
+        let mangle = self
+            .mangled_gets
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, n, _)| *k == key && *n == target.name)
+            .map(|(_, _, f)| *f);
         let st = self.lock();
         if let Some(ks) = st.kinds.get(&key) {
             self.check_version(ks, &target.gvr)?;
         }
-        let o = Self::existing(&st, &key, target)?;
+        let mut o = Self::existing(&st, &key, target)?;
+        if let Some(f) = mangle {
+            f(o.meta_mut());
+        }
         if rv_less {
             return Ok(RawObject::from_body(rv_less_body(o.as_ref())));
         }

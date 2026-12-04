@@ -9,7 +9,9 @@
 //!    touched);
 //! 3. deletes every object of every namespaced resource in the
 //!    [`ResourceRegistry`] (honouring objects already being deleted), then
-//!    re-lists to estimate what remains and which finalizers block it. A
+//!    re-lists to estimate what remains and which finalizers block it.
+//!    Both listings follow `metadata.continue` through EVERY page (an
+//!    empty page 1 with a `continue` token proves nothing). A
 //!    resource whose `LIST` answers `405 MethodNotAllowed` is NOT assumed
 //!    empty: its content is removed with a collection `DELETE`, whose OWN
 //!    response is the verification — every object it returns (deleted or
@@ -63,6 +65,35 @@ enum DeletePass {
 }
 
 type NsObj = Kube<Namespace>;
+
+/// Items requested per namespace-content `LIST` page.
+const CONTENT_PAGE_SIZE: i64 = 500;
+/// Safety cap on the pages of ONE content listing: a server that keeps
+/// handing out `continue` tokens never makes the namespace look empty.
+const MAX_CONTENT_PAGES: usize = 10_000;
+/// `410 Expired` continuations tolerated (each restarts from page 1).
+const MAX_EXPIRED_RESTARTS: usize = 3;
+
+/// Why a paged namespace-content listing did not complete.
+#[derive(Debug)]
+enum ContentListError {
+    /// The API returned an error.
+    Client(rk_client_api::ClientError),
+    /// More than [`MAX_CONTENT_PAGES`] pages: the listing never ended.
+    Truncated,
+}
+
+impl core::fmt::Display for ContentListError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Client(e) => write!(f, "{e}"),
+            Self::Truncated => write!(
+                f,
+                "listing did not terminate within {MAX_CONTENT_PAGES} pages"
+            ),
+        }
+    }
+}
 
 /// `kubernetes` namespace spec finalizer.
 pub const FINALIZER_KUBERNETES: &str = "kubernetes";
@@ -429,22 +460,65 @@ where
         }
     }
 
+    /// Lists EVERY page of `info` in `ns`, following `metadata.continue`
+    /// until the server reports no more pages (upstream reflector-style
+    /// paging, [`CONTENT_PAGE_SIZE`] items per page). A `410 Expired`
+    /// continuation restarts from page 1 (at most
+    /// [`MAX_EXPIRED_RESTARTS`] times); a listing that does not terminate
+    /// within [`MAX_CONTENT_PAGES`] pages is reported as
+    /// [`ContentListError::Truncated`] — never as complete.
+    async fn list_all(
+        &self,
+        info: &ResourceInfo,
+        ns: &str,
+    ) -> Result<Vec<RawObject>, ContentListError> {
+        let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
+        let mut expired_restarts = 0usize;
+        'restart: loop {
+            let mut items = Vec::new();
+            let mut cont = String::new();
+            for _ in 0..MAX_CONTENT_PAGES {
+                let opts = ListOptions {
+                    limit: CONTENT_PAGE_SIZE,
+                    continue_: cont.clone(),
+                    ..ListOptions::default()
+                };
+                let page = match self
+                    .ctx
+                    .client
+                    .list(&self.ctx.request, &collection, &opts)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) if !cont.is_empty() && e.is_gone() => {
+                        expired_restarts += 1;
+                        if expired_restarts > MAX_EXPIRED_RESTARTS {
+                            return Err(ContentListError::Client(e));
+                        }
+                        continue 'restart;
+                    }
+                    Err(e) => return Err(ContentListError::Client(e)),
+                };
+                items.extend(page.items);
+                if page.metadata.continue_.is_empty() {
+                    return Ok(items);
+                }
+                cont = page.metadata.continue_;
+            }
+            return Err(ContentListError::Truncated);
+        }
+    }
+
     async fn delete_resource(
         &self,
         info: &ResourceInfo,
         ns: &str,
         report: &mut DeletionReport,
     ) -> DeletePass {
-        let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
-        let list = match self
-            .ctx
-            .client
-            .list(&self.ctx.request, &collection, &ListOptions::default())
-            .await
-        {
-            Ok(l) => l,
-            Err(e) if e.is_not_found() => return DeletePass::NotServed,
-            Err(e) if e.is_method_not_allowed() => {
+        let items = match self.list_all(info, ns).await {
+            Ok(items) => items,
+            Err(ContentListError::Client(e)) if e.is_not_found() => return DeletePass::NotServed,
+            Err(ContentListError::Client(e)) if e.is_method_not_allowed() => {
                 return self.delete_unlistable(info, ns, report).await;
             }
             Err(e) => {
@@ -458,7 +532,7 @@ where
             propagation_policy: Some(self.propagation.clone()),
             ..DeleteOptions::default()
         };
-        for raw in &list.items {
+        for raw in &items {
             let meta = match decode_object_meta(&raw.body) {
                 Ok(m) => m,
                 Err(e) => {
@@ -517,16 +591,10 @@ where
         if pass == DeletePass::CollectionDeleted {
             return;
         }
-        let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
-        let list = match self
-            .ctx
-            .client
-            .list(&self.ctx.request, &collection, &ListOptions::default())
-            .await
-        {
-            Ok(l) => l,
-            Err(e) if e.is_not_found() => return,
-            Err(e) if e.is_method_not_allowed() => {
+        let items = match self.list_all(info, ns).await {
+            Ok(items) => items,
+            Err(ContentListError::Client(e)) if e.is_not_found() => return,
+            Err(ContentListError::Client(e)) if e.is_method_not_allowed() => {
                 match pass {
                     DeletePass::Unsupported | DeletePass::NotServed | DeletePass::Failed => {}
                     DeletePass::Listed | DeletePass::CollectionDeleted => {
@@ -546,8 +614,7 @@ where
                 return;
             }
         };
-        record_remaining(info, &list.items, report);
-        record_unseen_pages(info, &list.metadata, report);
+        record_remaining(info, &items, report);
     }
 
     /// Upstream `deleteAllContent` (v1.37 `namespaced_resources_deleter.go`):
