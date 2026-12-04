@@ -1199,7 +1199,7 @@
   title: Built-in admission (NamespaceLifecycle, ServiceAccount, defaults, Priority)
   phase: 1
   track: '04'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-core
   soft_after: []
@@ -1213,6 +1213,7 @@
   proposed_by:
   - fable
   owner: neon-4 (wave-4)
+  notes: "Landed in 5a3620d (all 7 Phase-1 admission plugins: NamespaceLifecycle, LimitRanger, ServiceAccount, NodeRestriction, TaintNodesByCondition, Priority, DefaultTolerationSeconds w/ canonical wire subresource dispatch, v1.37.3 NodeRestriction audience/podcertificaterequests/Connect checks, 256-bit Quantity ratio math, Astra 6.2 R3 verified, 33/33 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-apiserver-core
   kind: crate
   title: API server request pipeline and built-in resource registry
