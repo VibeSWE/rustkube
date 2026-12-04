@@ -1728,6 +1728,10 @@ fn va_for(vol: &str, node: &str) -> VolumeAttachment {
 /// * `gone`: the `500` DID commit (informer lagging). The live `GET` reads
 ///   `404`: the record stays and the deleted attachment is never
 ///   re-advertised.
+///
+/// A `500` is unanswered (the DELETE may still commit): the live `GET`
+/// only happens once the (here shortened, real-time) resolve fence
+/// elapsed; see `unanswered_delete_fences_resolution_until_it_can_no_longer_commit`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_retry_never_bypasses_live_eligibility() {
     let server = FakeServer::new();
@@ -1736,7 +1740,9 @@ async fn delete_retry_never_bypasses_live_eligibility() {
     put_node(&server, "node-b", "z1", true);
     bound_pair(&server, "elig", "keep", DRIVER);
     bound_pair(&server, "elig", "gone", DRIVER);
-    let h = start(&server, ad_config()).await;
+    let mut cfg = ad_config();
+    cfg.ambiguous_create_fence = Duration::from_millis(1500);
+    let h = start(&server, cfg).await;
     server.create_now(pod_on("elig", "app1", &["keep"], FAKE_NODE));
     server.create_now(pod_on("elig", "app2", &["gone"], "node-b"));
     let (keep, gone) = (
@@ -2028,7 +2034,8 @@ async fn unanswered_create_then_move_to_b(
 /// R4 P1-4a: while A's unanswered create may still commit, B never takes
 /// over -- not even on a genuine live `404` (it does not even ask) --
 /// until the fence elapsed. When A's delayed POST then commits, there is
-/// still only one attachment, and B only attaches after A's is detached.
+/// still only one attachment, and B only attaches after A's is detached
+/// AND the fence elapsed (the detach keeps the fenced reservation).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unanswered_create_fences_takeover_until_it_can_no_longer_commit() {
     let server = FakeServer::new();
@@ -2057,10 +2064,25 @@ async fn unanswered_create_fences_takeover_until_it_can_no_longer_commit() {
         never_both,
     )
     .await;
-    // A's (unwanted) attachment is detached, which hands the volume to B.
-    eventually(&server, "fence", "B attached once A's is gone", || {
-        never_both() && uid_of(&server, &a).is_none() && uid_of(&server, &b).is_some()
+    // A's (unwanted) attachment is detached; its reservation stays fenced
+    // (the detach never drops it) until the fence elapsed.
+    eventually(&server, "fence", "A's delayed attachment detached", || {
+        never_both() && uid_of(&server, &a).is_none()
     })
+    .await;
+    consistently(
+        "B still blocked until the fence elapses",
+        Duration::from_millis(800),
+        || attachments(&server).is_empty(),
+    )
+    .await;
+    clock.advance(Duration::from_secs(1));
+    eventually(
+        &server,
+        "fence",
+        "B attached once the fence elapsed",
+        || never_both() && uid_of(&server, &a).is_none() && uid_of(&server, &b).is_some(),
+    )
     .await;
     stop(h).await;
 }
@@ -2080,6 +2102,177 @@ async fn unanswered_create_takeover_after_the_fence_elapsed() {
     .await;
     clock.advance(DEFAULT_AMBIGUOUS_CREATE_FENCE);
     eventually(&server, "fenced", "B took over after a live 404", || {
+        server.gets_of(VA_GROUP, VA_RESOURCE, &a) >= 1 && uid_of(&server, &b).is_some()
+    })
+    .await;
+    consistently("only B's attachment", Duration::from_millis(600), || {
+        let vas = attachments(&server);
+        vas.len() == 1 && vas.iter().all(|va| va.metadata.name == b)
+    })
+    .await;
+    stop(h).await;
+}
+
+/// R5 P1-1: a detach DELETE ends unanswered (`500`: the server may still
+/// be processing it) and the volume is wanted again on the same node. A
+/// live `GET` would show the same UID without `deletionTimestamp`, but the
+/// outstanding DELETE may still commit against that UID: until the resolve
+/// fence elapsed (on the controller clock) no `GET` is issued, the deleting
+/// record stays and the attachment is never re-advertised in
+/// `volumesAttached`. Once it elapsed, a fresh live `GET` resolves the
+/// record and the attachment is reported again -- with no further DELETE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanswered_delete_fences_resolution_until_it_can_no_longer_commit() {
+    let server = FakeServer::new();
+    make_ns(&server, "dfence").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "dfence", "vol", DRIVER);
+    let clock = ManualRuntimeClock::paused();
+    let mut cfg = ad_config();
+    cfg.clock = RuntimeClock::Manual(Arc::clone(&clock));
+    assert_eq!(cfg.ambiguous_create_fence, DEFAULT_AMBIGUOUS_CREATE_FENCE);
+    let h = start(&server, cfg).await;
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    let u = unique_of("vol");
+    server.create_now(pod_on("dfence", "first", &["vol"], FAKE_NODE));
+    eventually(&server, "dfence", "attachment created", || {
+        uid_of(&server, &a).is_some()
+    })
+    .await;
+    mark_attached(&server, &a);
+    eventually(&server, "dfence", "reported attached", || {
+        node_attached(&server, FAKE_NODE, &u)
+    })
+    .await;
+    let uid = uid_of(&server, &a).unwrap();
+    // Every DELETE of the attachment ends with a `500` (unanswered).
+    let failed = server.fail_deletes_of(VA_GROUP, VA_RESOURCE, &a, DeleteFault::Before);
+    server.delete_now::<Pod>("dfence", "first");
+    eventually(&server, "dfence", "withdrawn, DELETE unanswered", || {
+        failed.load(Ordering::SeqCst) >= 1 && !node_attached(&server, FAKE_NODE, &u)
+    })
+    .await;
+    // The volume is wanted again on the same node.
+    server.create_now(pod_on("dfence", "second", &["vol"], FAKE_NODE));
+    server.clear_node_reports();
+    let fenced = || {
+        server.gets_of(VA_GROUP, VA_RESOURCE, &a) == 0
+            && !node_attached(&server, FAKE_NODE, &u)
+            && uid_of(&server, &a).as_ref() == Some(&uid)
+    };
+    consistently(
+        "within the fence: no resolving GET, never re-advertised",
+        Duration::from_millis(1500),
+        fenced,
+    )
+    .await;
+    let deletes = server.deletes_of(VA_GROUP, VA_RESOURCE, &a);
+    clock.advance(DEFAULT_AMBIGUOUS_CREATE_FENCE - Duration::from_secs(1));
+    // The kubelet starts using the volume (re-syncs the node).
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&u));
+    consistently(
+        "still fenced one second before it elapses",
+        Duration::from_millis(1500),
+        fenced,
+    )
+    .await;
+    assert!(
+        server
+            .node_reports(FAKE_NODE)
+            .iter()
+            .all(|r| !r.contains(&u)),
+        "re-advertised under an outstanding DELETE"
+    );
+    server.clear_delete_faults();
+    clock.advance(Duration::from_secs(1));
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&u));
+    eventually(
+        &server,
+        "dfence",
+        "fresh live GET resolves the record; re-reported",
+        || server.gets_of(VA_GROUP, VA_RESOURCE, &a) >= 1 && node_attached(&server, FAKE_NODE, &u),
+    )
+    .await;
+    consistently(
+        "the same incarnation stays attached; no further DELETE",
+        Duration::from_millis(800),
+        || {
+            uid_of(&server, &a).as_ref() == Some(&uid)
+                && node_attached(&server, FAKE_NODE, &u)
+                && server.deletes_of(VA_GROUP, VA_RESOURCE, &a) == deletes
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R5 P1-4: A's first create times out (fencing the handle: the POST may
+/// still commit), A's retry succeeds, then A's pod goes away and A's
+/// attachment is detached and observed gone. The detach never drops A's
+/// fenced reservation: B's pod wanting the same RWO volume stays blocked
+/// (zero attachments, not even a `GET`) until the fence elapsed on the
+/// controller clock; only then does B's live `GET` -> `404` take over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detach_keeps_a_fenced_reservation_until_the_fence_elapsed() {
+    let server = FakeServer::new();
+    make_ns(&server, "rfence").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "rfence", "vol", DRIVER);
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    let b = va_name("vol", DRIVER, "node-b");
+    let clock = ManualRuntimeClock::paused();
+    let mut cfg = ad_config();
+    cfg.clock = RuntimeClock::Manual(Arc::clone(&clock));
+    assert_eq!(cfg.ambiguous_create_fence, DEFAULT_AMBIGUOUS_CREATE_FENCE);
+    let h = start(&server, cfg).await;
+    let timeouts = server.fail_creates_of(VA_GROUP, VA_RESOURCE, &a, CreateFault::Timeout);
+    server.create_now(pod_on("rfence", "first", &["vol"], FAKE_NODE));
+    eventually(&server, "rfence", "A's first create timed out", || {
+        timeouts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    server.clear_create_faults();
+    eventually(
+        &server,
+        "rfence",
+        "A's retry created the attachment",
+        || uid_of(&server, &a).is_some(),
+    )
+    .await;
+    server.delete_now::<Pod>("rfence", "first");
+    eventually(
+        &server,
+        "rfence",
+        "A's attachment detached and gone",
+        || attachments(&server).is_empty() && server.deletes_of(VA_GROUP, VA_RESOURCE, &a) >= 1,
+    )
+    .await;
+    // Let the informer observe the deletion before B wants the volume.
+    consistently(
+        "A's attachment stays gone",
+        Duration::from_millis(300),
+        || attachments(&server).is_empty(),
+    )
+    .await;
+    server.create_now(pod_on("rfence", "second", &["vol"], "node-b"));
+    let blocked =
+        || attachments(&server).is_empty() && server.gets_of(VA_GROUP, VA_RESOURCE, &a) == 0;
+    consistently(
+        "B blocked within the fence: zero attachments, no GET",
+        Duration::from_millis(1500),
+        blocked,
+    )
+    .await;
+    clock.advance(DEFAULT_AMBIGUOUS_CREATE_FENCE - Duration::from_secs(1));
+    consistently(
+        "still blocked one second before the fence elapses",
+        Duration::from_millis(1500),
+        blocked,
+    )
+    .await;
+    clock.advance(Duration::from_secs(1));
+    eventually(&server, "rfence", "B took over after a live 404", || {
         server.gets_of(VA_GROUP, VA_RESOURCE, &a) >= 1 && uid_of(&server, &b).is_some()
     })
     .await;

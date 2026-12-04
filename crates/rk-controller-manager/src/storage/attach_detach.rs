@@ -40,7 +40,10 @@
 //!   `had_ambiguous` for its whole lifetime: it may have committed, so
 //!   another node only takes over after a live `404`. A definitive
 //!   non-commit rejection (`400` / `403` / `404` / `405` / `422`) only
-//!   releases a reservation that never had an ambiguous attempt. An attempt
+//!   releases a reservation that never had an ambiguous attempt. Detaching
+//!   the owner's attachment never drops a reservation that is in flight or
+//!   still fenced: another node waits out the fence and a live `404`. An
+//!   attempt
 //!   that ended WITHOUT a server answer (timeout / transport / `5xx` /
 //!   cancellation: the server may still be processing the POST) also
 //!   fences the reservation for `ambiguous_create_fence` (65 s, beyond the
@@ -70,7 +73,12 @@
 //!   a live `GET` decides -- the exact incarnation still there without
 //!   `deletionTimestamp` proves the earlier DELETE did not commit (record
 //!   dropped, the attachment is handled normally); a `404`, another UID or
-//!   a `deletionTimestamp` keeps the record.
+//!   a `deletionTimestamp` keeps the record. A DELETE attempt that ended
+//!   WITHOUT a server answer (timeout / transport / `5xx` / cancellation)
+//!   fences its record for `ambiguous_create_fence`: until then the record
+//!   is never resolved (no `GET`, the attachment stays unreported), since
+//!   the outstanding DELETE may still commit against the same UID after a
+//!   live read showed it alive.
 //! * **Report**: `Node.status.volumesAttached` lists the attachments whose
 //!   `status.attached` is true and that are neither deleting (observed
 //!   `deletionTimestamp`, OR an exact `(name, uid)` this process issued the
@@ -337,6 +345,44 @@ fn delete_definitely_not_applied(e: &ControllerError) -> bool {
 /// `(attachment name, uid)` of an issued DELETE.
 type DeletingKey = (String, String);
 
+/// Record of an issued DELETE (see [`AttachDetachController::deleting`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Deleting {
+    /// Owning node: only its (serialized) sync prunes the record.
+    node: String,
+    /// Some attempt ended without a server answer (timeout / transport /
+    /// `5xx` / cancellation): it may still commit until this instant, so a
+    /// live read showing the incarnation alive proves nothing before it.
+    resolve_not_before: Option<RuntimeInstant>,
+}
+
+type DeletingMap = Mutex<BTreeMap<DeletingKey, Deleting>>;
+
+/// Settles one DELETE attempt on drop: unless the server answered
+/// (`answered`, set from the response before the guard drops; stays
+/// `false` on cancellation), the record's resolve fence is extended to
+/// `now + fence` (monotonic: never shortened).
+struct DeleteInFlight<'a> {
+    deleting: &'a DeletingMap,
+    clock: &'a RuntimeClock,
+    fence: Duration,
+    key: DeletingKey,
+    answered: bool,
+}
+
+impl Drop for DeleteInFlight<'_> {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        let until = self.clock.now_monotonic().saturating_add(self.fence);
+        let mut deleting = self.deleting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(d) = deleting.get_mut(&self.key) {
+            d.resolve_not_before = Some(d.resolve_not_before.map_or(until, |u| u.max(until)));
+        }
+    }
+}
+
 fn deleting_key(va: &VolumeAttachment) -> DeletingKey {
     (va.metadata.name.clone(), va.metadata.uid.clone())
 }
@@ -394,11 +440,11 @@ pub struct AttachDetachController<C, S> {
     claims: Reservations,
     /// Source of [`Reservation::attempt_gen`] (monotonic, never reused).
     attempt_seq: AtomicU64,
-    /// `(name, uid)` → owning node of the attachments this process issued
-    /// (or is issuing) a DELETE for, until the owning node's sync sees the
+    /// `(name, uid)` → record of the attachments this process issued (or
+    /// is issuing) a DELETE for, until the owning node's sync sees the
     /// informer show them gone or replaced: never re-reported in
     /// `volumesAttached` (the cache may still show them live).
-    deleting: Mutex<BTreeMap<DeletingKey, String>>,
+    deleting: DeletingMap,
     max_wait: Duration,
     /// See [`DEFAULT_AMBIGUOUS_CREATE_FENCE`].
     create_fence: Duration,
@@ -810,8 +856,8 @@ where
         self.deleting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(name, uid), owner| {
-                owner != node
+            .retain(|(name, uid), d| {
+                d.node != node
                     || self
                         .attachments
                         .get_cluster(name)
@@ -917,7 +963,10 @@ where
     ///   `deletionTimestamp` proves it did not: the record is dropped and
     ///   `false` returned (handle `va` normally -- it stays attached and
     ///   reported). A `404`, another UID or a `deletionTimestamp` proves it
-    ///   did: the record stays.
+    ///   did: the record stays. While an unanswered attempt may still
+    ///   commit (its resolve fence has not elapsed) no `GET` is issued: the
+    ///   record stays, so the volume is not re-advertised under a DELETE
+    ///   that can still land on the same UID.
     ///
     /// Returns `true` when `va` stays deleting (it is then in
     /// `pass.detached`, never re-advertised by this sync).
@@ -941,6 +990,19 @@ where
                 }
                 Detach::Wait(d) => pass.requeue = merge_requeue(pass.requeue, d),
             }
+        }
+        let at = self.ctx.clock.now_monotonic();
+        let fenced = self
+            .deleting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&deleting_key(va))
+            .and_then(|d| d.resolve_not_before)
+            .filter(|&until| at < until);
+        if let Some(until) = fenced {
+            pass.detached.insert(name.clone());
+            pass.requeue = merge_requeue(pass.requeue, Some(until.saturating_duration_since(at)));
+            return Ok(true);
         }
         let live = match self
             .ctx
@@ -1039,16 +1101,30 @@ where
     /// re-advertised. Only a definitive non-delete rejection of a FIRST
     /// attempt rolls the record back: on a retry an earlier ambiguous
     /// DELETE may have committed, so the record stays until the informer
-    /// (or a live `GET`, see [`Self::retry_delete`]) settles it.
+    /// (or a live `GET`, see [`Self::retry_delete`]) settles it. An
+    /// attempt without a server answer fences the record (see
+    /// [`DeleteInFlight`]).
     async fn delete_attachment(&self, va: &VolumeAttachment) -> Result<(), ControllerError> {
         let name = &va.metadata.name;
         let key = deleting_key(va);
-        let was_already_marked = self
-            .deleting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), va.spec.node_name.clone())
-            .is_some();
+        let was_already_marked = {
+            let mut deleting = self.deleting.lock().unwrap_or_else(PoisonError::into_inner);
+            let marked = deleting.contains_key(&key);
+            deleting.entry(key.clone()).or_insert_with(|| Deleting {
+                node: va.spec.node_name.clone(),
+                resolve_not_before: None,
+            });
+            marked
+        };
+        // Fences the record on drop unless the server answered (even when
+        // this future is cancelled mid-DELETE).
+        let mut attempt = DeleteInFlight {
+            deleting: &self.deleting,
+            clock: &self.ctx.clock,
+            fence: self.create_fence,
+            key: key.clone(),
+            answered: false,
+        };
         let opts = DeleteOptions {
             preconditions: (!va.metadata.uid.is_empty()).then(|| {
                 Box::new(Preconditions {
@@ -1063,6 +1139,8 @@ where
             .sink
             .delete_typed::<VaObj>(&self.ctx.request, NamespaceScope::cluster(), name, &opts)
             .await;
+        attempt.answered = res.as_ref().err().is_none_or(server_finished);
+        drop(attempt);
         match res {
             // Held by a finalizer (external attacher), the attachment may
             // stay visible -- without `deletionTimestamp` -- in the cache
@@ -1094,13 +1172,16 @@ where
         Ok(())
     }
 
-    /// Releases `node`'s reservation of `id` for attachment `name`.
+    /// Releases `node`'s reservation of `id` for attachment `name` -- unless
+    /// a create attempt of it may still commit (in flight, or fenced by an
+    /// unanswered attempt): it then stays (idle), so another node stays
+    /// blocked until the fence elapsed and must still see a live `404`.
     fn release_claim(&self, id: &VolumeId, node: &str, name: &str) {
+        let now = self.ctx.clock.now_monotonic();
         let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
-        if claims
-            .get(id)
-            .is_some_and(|r| r.node == node && r.attachment == name)
-        {
+        if claims.get(id).is_some_and(|r| {
+            r.node == node && r.attachment == name && !r.in_flight && !r.fenced(now)
+        }) {
             claims.remove(id);
         }
     }
@@ -1578,6 +1659,53 @@ mod tests {
             r.fenced(clock.now_monotonic()),
             "fence extended to 30s + 65s"
         );
+    }
+
+    /// An unanswered DELETE attempt fences its record for the full window
+    /// (monotonically); an answered one never touches the fence.
+    #[test]
+    fn unanswered_delete_fences_the_record() {
+        let (m, clock) = manual();
+        let deleting: DeletingMap = Mutex::new(BTreeMap::new());
+        let key: DeletingKey = ("va".to_owned(), "u".to_owned());
+        deleting.lock().unwrap().insert(
+            key.clone(),
+            Deleting {
+                node: "a".to_owned(),
+                resolve_not_before: None,
+            },
+        );
+        let attempt = |answered: bool| {
+            drop(DeleteInFlight {
+                deleting: &deleting,
+                clock: &clock,
+                fence: FENCE,
+                key: key.clone(),
+                answered,
+            });
+        };
+        let fence = || {
+            deleting
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .resolve_not_before
+        };
+        attempt(true);
+        assert!(fence().is_none(), "an answered DELETE never fences");
+        m.advance(Duration::from_secs(10));
+        attempt(false);
+        let until = fence().unwrap();
+        assert!(clock.now_monotonic() < until);
+        m.advance(Duration::from_secs(5));
+        attempt(true);
+        assert!(
+            fence() == Some(until),
+            "an answered retry never shortens it"
+        );
+        m.advance(FENCE - Duration::from_secs(5));
+        assert!(clock.now_monotonic() >= until);
     }
 
     /// A definitive rejection releases a fresh reservation, but never one
