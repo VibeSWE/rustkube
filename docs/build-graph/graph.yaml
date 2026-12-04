@@ -2034,7 +2034,7 @@
   title: 3-voter Raft store with ReadIndex and snapshots
   phase: 2
   track: '01'
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-single
   - spike-raft-lib
