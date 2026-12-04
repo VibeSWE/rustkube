@@ -1,0 +1,50 @@
+[package]
+name = "rk-raft-spike"
+description = "Phase-0 spike (spike-raft-lib): empirical openraft vs raft-rs 3-node parallel WAL/TCP latency, stalled-disk fault injection, rk-dst deterministic-clock hook verification, and binary-size/dependency audit for ADR-001."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["openraft-engine", "raft-rs-engine"]
+openraft-engine = ["dep:openraft"]
+raft-rs-engine = ["dep:raft", "dep:prost", "dep:slog"]
+
+[dependencies]
+rand = "0.8.5"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+# Candidate A: openraft 0.9.x (latest 0.9 compatible with Rust 1.85 MSRV; 0.10 requires Rust 1.88).
+openraft = { version = "0.9.26", optional = true, features = ["serde", "storage-v2"] }
+
+# Candidate B: raft-rs (TiKV) 0.7.x with prost-codec (default protobuf-codec needs protoc-gen-rust).
+# Note: raft 0.7.0 unconditionally pulls `protobuf = "2"` and `slog = "2"` regardless of features.
+raft = { version = "0.7.0", optional = true, default-features = false, features = ["prost-codec"] }
+prost = { version = "0.11.9", optional = true }
+slog = { version = "2.7.0", optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rk-dst = { workspace = true }
+rk-store-api = { workspace = true }
+
+[[bin]]
+name = "baseline-probe"
+path = "src/bin/baseline_probe.rs"
+
+[[bin]]
+name = "openraft-probe"
+path = "src/bin/openraft_probe.rs"
+required-features = ["openraft-engine"]
+
+[[bin]]
+name = "raft-rs-probe"
+path = "src/bin/raft_rs_probe.rs"
+required-features = ["raft-rs-engine"]
+
+[lints]
+workspace = true

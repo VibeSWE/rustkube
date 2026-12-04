@@ -76,7 +76,7 @@ jobs:
           prefix-key: msrv-1.85.0
 
       - name: Check workspace on MSRV 1.85.0
-        run: cargo check --locked --workspace --all-targets
+        run: cargo check --locked --workspace --exclude rk-raft-spike --all-targets
 
       - name: Test rk-metrics and xtask on MSRV 1.85.0
         run: cargo test --locked -p rk-metrics -p xtask
@@ -128,6 +128,15 @@ jobs:
         run: |
           cargo clippy --locked -p rk-etcd-shim --all-targets -- -D warnings
           cargo test --locked -p rk-etcd-shim
+
+      - name: Install protobuf-compiler and clippy/test quarantined Raft spike (rk-raft-spike)
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+          fi
+          cargo clippy --locked -p rk-raft-spike --all-targets -- -D warnings
+          cargo test --locked -p rk-raft-spike
 
       - name: Pre-compile privileged test binaries as runner user
         run: cargo test --locked --no-run -p rk-cni --test cni_e2e -p rk-mount -p rk-projected

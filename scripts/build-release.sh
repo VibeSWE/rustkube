@@ -80,5 +80,6 @@ fi
 # binaries (e.g. rk-runtime-spike's rustkube-anchor/rt/launch, rk-wal-spike's
 # rk-wal-spike-bench) out of release artifacts.
 exec cargo build --locked --workspace \
-    --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike \
+    --exclude rk-apigen-spike --exclude rk-proxy-spike --exclude rk-raft-spike \
+    --exclude rk-runtime-spike --exclude rk-wal-spike \
     --target "$target" --profile "$profile" "$@"
