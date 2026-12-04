@@ -613,6 +613,90 @@ class ControlPlaneRollback(unittest.TestCase):
         self.addCleanup(lambda: os.kill(worker, signal.SIGKILL) if controlplane._alive(worker) else None)
         self.assertTrue(wait_dead(worker))
 
+    def test_control_plane_up_sigterm_between_spawn_and_register(self):
+        real_popen = subprocess.Popen
+        real_rollback = controlplane.rollback_started
+        spawned: list[subprocess.Popen] = []
+        sleep = shutil.which("sleep") or "/bin/sleep"
+
+        def cleanup_spawned():
+            for p in spawned:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        self.addCleanup(cleanup_spawned)
+
+        class UnhandledSigterm(BaseException):
+            pass
+
+        def outer_sigterm(signum, frame):
+            raise UnhandledSigterm(signum)
+
+        old_handler = signal.signal(signal.SIGTERM, outer_sigterm)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_handler)
+
+        for action, inner_name, daemon in (("up", "_up", "etcd"), ("k3s-up", "_k3s_up", "k3s")):
+            with self.subTest(action=action):
+                run_dir = self.tmp / action
+                events: list[str] = []
+                active_guards_during_spawn: list[int] = []
+                rollback_stopped: list[list[str]] = []
+                case_spawned: list[subprocess.Popen] = []
+
+                class TrackingList(list):
+                    def append(self, item):
+                        super().append(item)
+                        events.append("registered")
+
+                def racing_popen(*args, **kwargs):
+                    active_guards_during_spawn.append(len(util._ACTIVE_GUARDS))
+                    proc = real_popen(*args, **kwargs)
+                    spawned.append(proc)
+                    case_spawned.append(proc)
+                    events.append("spawned")
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    events.append("sigterm_sent")
+                    return proc
+
+                def spying_rollback(d=None, grace=10):
+                    events.append("rollback")
+                    stopped = real_rollback(d, grace=grace)
+                    rollback_stopped.append(stopped)
+                    return stopped
+
+                def fake_inner(d, *_rest):
+                    controlplane._spawn(d, daemon, [sleep, "60"])
+                    raise AssertionError("Interrupted should have been raised on exit from _spawn")
+
+                tracked = TrackingList()
+                with mock.patch.dict(os.environ, {"SKEW_HARNESS_SANDBOX": "1"}), \
+                        mock.patch.object(controlplane, "_STARTED", tracked), \
+                        mock.patch.object(controlplane, inner_name, fake_inner), \
+                        mock.patch.object(controlplane, "_require_ports_free", lambda ports: None), \
+                        mock.patch.object(controlplane.subprocess, "Popen", side_effect=racing_popen), \
+                        mock.patch.object(controlplane, "rollback_started", side_effect=spying_rollback), \
+                        _redirect(io.StringIO()):
+                    rc = cli.main(["control-plane", action, "--dir", str(run_dir)])
+
+                self.assertEqual(rc, 128 + signal.SIGTERM)
+                self.assertEqual(active_guards_during_spawn, [1])
+                self.assertEqual(util._ACTIVE_GUARDS, [])
+                self.assertEqual(events, ["spawned", "sigterm_sent", "registered", "rollback"])
+                self.assertEqual(rollback_stopped, [[daemon]])
+                self.assertEqual(len(case_spawned), 1)
+                proc = case_spawned[0]
+                self.assertIsNotNone(proc.poll(), f"spawned {daemon} daemon was not reaped on rollback")
+                self.assertTrue(wait_dead(proc.pid), f"spawned {daemon} daemon survived SIGTERM rollback")
+                self.assertFalse(util.group_alive(proc.pid), f"spawned {daemon} process group survived rollback")
+                self.assertEqual(tracked, [])
+                self.assertFalse((run_dir / f"{daemon}.pid").exists())
+
 
 # ---- 5. protobuf strictness --------------------------------------------------------------
 

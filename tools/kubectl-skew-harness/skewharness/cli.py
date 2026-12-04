@@ -574,10 +574,17 @@ def cmd_diff(args) -> int:
 
 def cmd_control_plane(args) -> int:
     d = Path(args.dir)
-    if args.action == "up":
-        print(controlplane.up(d, Path(args.cache_dir), controllers=not args.no_controllers))
-    elif args.action == "k3s-up":
-        print(controlplane.k3s_up(d, Path(args.cache_dir)))
+    if args.action in ("up", "k3s-up"):
+        with SignalGuard():
+            try:
+                if args.action == "up":
+                    print(controlplane.up(d, Path(args.cache_dir), controllers=not args.no_controllers))
+                else:
+                    print(controlplane.k3s_up(d, Path(args.cache_dir)))
+            except Interrupted as e:
+                print(f"kubectl-skew-harness: interrupted by {signal.Signals(e.signum).name}; control-plane rolled back",
+                      file=sys.stderr)
+                return e.exit_code
     else:
         controlplane.down(d)
     return 0
