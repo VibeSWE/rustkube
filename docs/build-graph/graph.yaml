@@ -1075,7 +1075,7 @@
   title: Durable single-voter store (WAL + checkpoints + recovery)
   phase: 1
   track: '01'
-  status: in-progress
+  status: done
   depends_on:
   - rk-wal
   - rk-mvcc-cacher
@@ -1092,7 +1092,8 @@
   - fable
   - neon
   - astra
-  owner: opus-5.5 (wave-3)
+  owner: opus-5.5 (wave-4)
+  notes: "Landed in 131e1d3 (single-voter rk-raft-store over rk-wal + rk-mvcc-cacher, term/index WAL frames, durable checkpoints w/ CRC & verified retention, BindGuard unwind-safe handle binding, pre-reply read/watch fencing, MAX_KEY_VERSION=u64::MAX-1 ceiling, Astra 6.2 R5 verified, 42 unit + 2 DST + 9 linux_e2e + 57 mvcc-cacher tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-etcd-shim
   kind: crate
   title: Thin etcd v3 gRPC shim over KvStore (test oracle and migration tool)
