@@ -187,27 +187,18 @@ pub(crate) fn set_at_path(doc: &mut DynDoc, path: &str, val_id: NodeId) -> Resul
                     ));
                 };
                 if idx >= span.len as usize {
-                    return Err(err_cold(
-                        ErrorKind::InvalidPath,
-                        format!("array index {idx} out of bounds (len {})", span.len),
-                    ));
+                    return Err(err_index_oob_len(idx, span.len));
                 }
                 if i < last_idx {
                     let Some(&child_id) = doc.element_slice(span).get(idx) else {
-                        return Err(err_cold(
-                            ErrorKind::InvalidPath,
-                            format!("array index {idx} out of bounds"),
-                        ));
+                        return Err(err_index_oob(idx));
                     };
                     ancestors.push(child_id);
                     cur = Some(child_id);
                 }
             }
             (PathSegment::Index(idx), None) => {
-                return Err(err_cold(
-                    ErrorKind::InvalidPath,
-                    format!("array index {idx} cannot traverse missing intermediate object"),
-                ));
+                return Err(err_index_missing_parent(idx));
             }
         }
     }
@@ -255,14 +246,38 @@ fn ensure_intermediate_segment(
         }
         PathSegment::Index(idx) => {
             let Some(existing) = doc.get(parent).and_then(|v| v.index(idx)) else {
-                return Err(err_cold(
-                    ErrorKind::InvalidPath,
-                    format!("array index {idx} out of bounds"),
-                ));
+                return Err(err_index_oob(idx));
             };
             Ok(existing.node_id())
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn err_index_oob_len(idx: usize, len: u32) -> Error {
+    err_cold(
+        ErrorKind::InvalidPath,
+        format!("array index {idx} out of bounds (len {len})"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn err_index_oob(idx: usize) -> Error {
+    err_cold(
+        ErrorKind::InvalidPath,
+        format!("array index {idx} out of bounds"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn err_index_missing_parent(idx: usize) -> Error {
+    err_cold(
+        ErrorKind::InvalidPath,
+        format!("array index {idx} cannot traverse missing intermediate object"),
+    )
 }
 
 /// Strictly iterative deep subtree equality between `doc_a[a]` and `doc_b[b]`.

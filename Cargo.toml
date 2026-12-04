@@ -405,6 +405,9 @@ opt-level = 3
 [profile.release.package.rk-cel]
 opt-level = 3
 
+[profile.release.package.rk-dyndoc]
+opt-level = 3
+
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
 # Leave symbols intact during build so BOLT/objcopy can split debuginfo and strip post-link.
 [profile.release-pgo]

@@ -6,8 +6,8 @@
 #   2. Single-process xtask Tier-1 guardrails (`cargo --locked xtask ci-fast`:
 #      doc-lint, dep-lint, perf-lint, apigen --check, ledger-check)
 #   3. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   4. Strict workspace clippy (`cargo clippy --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --all-targets -- -D warnings`)
-#   5. Workspace unit, property, guardrail, and doc tests (auto-detects `cargo-nextest` + `cargo test --doc`, falls back to `cargo test`)
+#   4. Strict workspace clippy (`cargo clippy --locked --workspace --exclude <quarantined/spikes> --all-targets -- -D warnings`)
+#   5. Workspace unit, property, guardrail, and scoped doc tests (auto-detects `cargo-nextest` + scoped `cargo test --doc`, falls back to `cargo test`)
 #   6. Python & shell harness checks (baseline-harness unittest, record-golden/verify-crate syntax)
 #   7. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
 set -euo pipefail
@@ -56,7 +56,20 @@ configure_fast_linker() {
     export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=${ld_name}"
 }
 
+configure_incremental_inner_loop() {
+    # Ephemeral single-VM inner loops benefit more from Cargo incremental
+    # compilation than a local-only sccache wrapper (which disables incremental).
+    local cargo_cfg="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
+    if [[ "${RUSTC_WRAPPER:-}" == *sccache* || "${CARGO_BUILD_RUSTC_WRAPPER:-}" == *sccache* ]] \
+        || { [[ -r "$cargo_cfg" ]] && grep -Eq '^[^#]*rustc-wrapper[[:space:]]*=.*sccache' "$cargo_cfg" 2>/dev/null; }; then
+        export RUSTC_WRAPPER=""
+        export CARGO_BUILD_RUSTC_WRAPPER=""
+        export CARGO_INCREMENTAL=1
+    fi
+}
+
 configure_fast_linker
+configure_incremental_inner_loop
 
 run_step() {
     local label=$1
@@ -88,7 +101,59 @@ if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
 fi
 
-workspace_excludes=(--exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike)
+workspace_exclude_pkgs=(
+    rk-etcd-shim
+    rk-raft-spike
+    rk-apigen-spike
+    rk-runtime-spike
+    rk-wal-spike
+    rk-proxy-spike
+)
+workspace_excludes=()
+for pkg in "${workspace_exclude_pkgs[@]}"; do
+    workspace_excludes+=(--exclude "$pkg")
+done
+
+discover_doctest_pkg_flags() {
+    # Dynamically find non-excluded workspace library crates containing doc-test
+    # code fences (`/// ``` ` or `//! ``` `) so `cargo test --doc` skips empty
+    # crates (and generated `rk-api-*` crates with no doctests) while picking up
+    # any newly added doctest automatically.
+    doctest_pkg_flags=()
+    local manifest crate_dir pkg excluded skip
+    for manifest in crates/*/Cargo.toml; do
+        [[ -f "$manifest" ]] || continue
+        crate_dir=$(dirname "$manifest")
+        pkg=$(awk '
+            /^[[:space:]]*\[/ { in_pkg = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/); next }
+            in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
+                val = $0
+                sub(/^[[:space:]]*name[[:space:]]*=[[:space:]]*/, "", val)
+                sub(/[[:space:]]*(#.*)?$/, "", val)
+                gsub(/^["'\'']|["'\'']$/, "", val)
+                print val
+                exit
+            }
+        ' "$manifest")
+        [[ -n "$pkg" ]] || continue
+        skip=0
+        for excluded in "${workspace_exclude_pkgs[@]}"; do
+            if [[ "$pkg" == "$excluded" ]]; then
+                skip=1
+                break
+            fi
+        done
+        (( skip == 0 )) || continue
+        # `cargo test --doc -p <pkg>` errors if the package has no library target.
+        if [[ ! -f "$crate_dir/src/lib.rs" ]] && ! grep -Eq '^[[:space:]]*\[lib\]([[:space:]]*(#.*)?)?$' "$manifest"; then
+            continue
+        fi
+        if [[ -d "$crate_dir/src" ]] && grep -Erq --include='*.rs' '^[[:space:]]*//[/!].*```' "$crate_dir/src"; then
+            doctest_pkg_flags+=(-p "$pkg")
+        fi
+    done
+}
+
 run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
 # Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
 # before running integration tests so warm snapshots never leak pre-rename binaries.
@@ -96,7 +161,12 @@ rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
 run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
 if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
     run_step "workspace tests (nextest)" cargo nextest run --locked --workspace "${workspace_excludes[@]}"
-    run_step "workspace doctests" cargo test --doc --locked --workspace "${workspace_excludes[@]}"
+    discover_doctest_pkg_flags
+    if (( ${#doctest_pkg_flags[@]} > 0 )); then
+        run_step "workspace doctests ($(( ${#doctest_pkg_flags[@]} / 2 )) crates)" cargo test --doc --locked "${doctest_pkg_flags[@]}"
+    else
+        echo "==> [tier1] workspace doctests (no library crates with doc fences; skipped)"
+    fi
 else
     run_step "workspace tests (cargo test)" cargo test --locked --workspace "${workspace_excludes[@]}"
 fi

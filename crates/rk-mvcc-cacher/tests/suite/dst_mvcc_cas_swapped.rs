@@ -3,7 +3,7 @@
 //! Identical scenario, actors and oracles to `crates/rk-dst/tests/dst_mvcc_cas.rs`
 //! (seeded `TransientRead` / `WriteNotCommitted` / `CommittedThenError` faults,
 //! `RetryOnConflict` CAS loops, ambiguous-write resolution by re-read). The store
-//! under test is `MvccCacher` behind the fault-injecting [`common::DstMvcc`] adapter;
+//! under test is `MvccCacher` behind the fault-injecting [`crate::common::DstMvcc`] adapter;
 //! the final watch replay from `INITIAL_REVISION` exercises `MvccCacher`'s
 //! `DeltaRing` catch-up path.
 //!
@@ -30,9 +30,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-mod common;
-
-use common::DstMvcc;
+use crate::common::DstMvcc;
 use rk_dst::{DstCtx, Fault, FaultPlan, Sweep, block_on, dst_always, dst_sometimes};
 use rk_mvcc_cacher::MvccCacher;
 use rk_store_api::{

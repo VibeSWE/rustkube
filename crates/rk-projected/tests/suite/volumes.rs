@@ -3,12 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-#[path = "../../rk-mount/tests/common/mod.rs"]
-mod common;
-
 use std::os::unix::fs::PermissionsExt;
 
-use common::{TempDir, privileged};
+use crate::common::{self, TempDir, privileged};
 use rk_mount::rustix::fs as rfs;
 use rk_projected::{
     AtomicWriter, EmptyDirMedium, Error, FileProjection, HostPathType, Payload,

@@ -25,13 +25,13 @@ use rk_dst::{
 };
 use serde_json::{Value, json};
 
-const CRUD: &str = include_str!("golden/configmap_crud.json");
-const WATCH: &str = include_str!("golden/watch_semantics.json");
-const WATCHLIST: &str = include_str!("golden/watchlist.json");
-const COMPACTION_410: &str = include_str!("golden/compaction_410.json");
-const PODS_STATUS: &str = include_str!("golden/pods_status.json");
-const BINDING: &str = include_str!("golden/binding.json");
-const EVICTION: &str = include_str!("golden/eviction.json");
+const CRUD: &str = include_str!("../golden/configmap_crud.json");
+const WATCH: &str = include_str!("../golden/watch_semantics.json");
+const WATCHLIST: &str = include_str!("../golden/watchlist.json");
+const COMPACTION_410: &str = include_str!("../golden/compaction_410.json");
+const PODS_STATUS: &str = include_str!("../golden/pods_status.json");
+const BINDING: &str = include_str!("../golden/binding.json");
+const EVICTION: &str = include_str!("../golden/eviction.json");
 
 fn rustkube() -> StoreBackedApi<SimKvStore> {
     StoreBackedApi::new(SimKvStore::quiet())

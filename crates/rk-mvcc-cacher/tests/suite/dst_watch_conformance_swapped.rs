@@ -3,7 +3,7 @@
 //! Identical writers, compactor (+ seeded `CompactionJump`), unfiltered and
 //! `app=web` informers, WatchList relists, resumes and oracles as
 //! `crates/rk-dst/tests/dst_watch_conformance.rs`. The store under test is
-//! `MvccCacher` behind [`common::DstMvcc`], configured with a small seeded per-watcher
+//! `MvccCacher` behind [`crate::common::DstMvcc`], configured with a small seeded per-watcher
 //! queue capacity (2–6 events) so paused informers overflow their bounded queue and
 //! must observe a deterministic mid-stream `410 Gone` — and still never miss or
 //! duplicate an event across resumes (exit criterion 2).
@@ -32,10 +32,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use crate::common::DstMvcc;
 use rk_dst::oracle::FilteredEvent;
-mod common;
-
-use common::DstMvcc;
 use rk_dst::{
     DstCtx, DstRng, Fault, FaultPlan, SelectorWatchFilter, Sweep, dst_always, dst_sometimes,
     dst_unreachable, yield_now, yield_ticks,

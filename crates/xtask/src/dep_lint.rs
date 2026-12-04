@@ -306,6 +306,7 @@ pub const DESIGNATED_HOT_KERNEL_CRATES: &[&str] = &[
     "rk-authz-eval",
     "rk-dns-wire",
     "rk-cel",
+    "rk-dyndoc",
 ];
 
 /// Heavy/cold dependencies forbidden in normal dependencies of hot `opt-level = 3`

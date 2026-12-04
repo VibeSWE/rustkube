@@ -4,12 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-mod common;
-
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
-use common::{TempDir, privileged};
+use crate::common::{self, TempDir, privileged};
 use rk_mount::rustix::fs::{self, FileType, Mode};
 use rk_mount::{Error, FsGroupChangePolicy, FsGroupOptions, apply_fs_group, remove_tree_at};
 
@@ -209,7 +207,7 @@ fn non_directory_root_is_rejected() {
 /// The walker is pure syscalls: no `std::process::Command`, no `chown -R`.
 #[test]
 fn walker_never_forks() {
-    let src = include_str!("../src/fsgroup.rs");
+    let src = include_str!("../../src/fsgroup.rs");
     for banned in ["Command", "process::", "\"chown\"", "fork", "exec"] {
         let code: String = src
             .lines()

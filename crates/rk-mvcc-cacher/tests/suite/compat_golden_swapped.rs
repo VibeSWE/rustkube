@@ -11,9 +11,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-mod common;
-
-use common::DstMvcc;
+use crate::common::DstMvcc;
 use rk_dst::oracle::{
     ApiResponse, GoldenStep, ReplayOptions, WatchRecord, replay, resolve_placeholders,
 };
@@ -24,8 +22,8 @@ use rk_dst::{
 use rk_mvcc_cacher::MvccCacher;
 use serde_json::json;
 
-const CRUD: &str = include_str!("../../rk-dst/tests/golden/configmap_crud.json");
-const WATCH: &str = include_str!("../../rk-dst/tests/golden/watch_semantics.json");
+const CRUD: &str = include_str!("../../../rk-dst/tests/golden/configmap_crud.json");
+const WATCH: &str = include_str!("../../../rk-dst/tests/golden/watch_semantics.json");
 
 fn rustkube() -> StoreBackedApi<MvccCacher> {
     StoreBackedApi::new(MvccCacher::new())

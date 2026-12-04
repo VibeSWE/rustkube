@@ -5,16 +5,13 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-#[path = "../../rk-mount/tests/common/mod.rs"]
-mod common;
-
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{TempDir, ino, privileged};
+use crate::common::{self, TempDir, ino, privileged};
 use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
 use rk_mount::{MountAttrs, clone_tree, resolve_subpath_beneath};
 use rk_projected::{

@@ -3,11 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-mod common;
-
 use std::os::unix::fs::symlink;
 
-use common::{TempDir, ino, mountinfo_line, privileged};
+use crate::common::{TempDir, ino, mountinfo_line, privileged};
 use rk_mount::rustix::fs::{self, RenameFlags, StatVfsMountFlags};
 use rk_mount::rustix::mount::MountFlags;
 use rk_mount::{

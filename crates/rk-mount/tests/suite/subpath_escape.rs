@@ -4,13 +4,11 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-mod common;
-
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::{TempDir, fd_ino, ino};
+use crate::common::{self, TempDir, fd_ino, ino};
 use rk_mount::rustix::fs::{self, Mode, OFlags, RenameFlags};
 use rk_mount::{
     Errno, Error, ensure_dir_beneath, open_beneath, resolve_internal_in_root,
