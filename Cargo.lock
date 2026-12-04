@@ -1369,6 +1369,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-client-api"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "proptest",
+ "rk-api-meta",
+ "rk-client-api",
+]
+
+[[package]]
 name = "rk-cni"
 version = "0.0.1"
 dependencies = [

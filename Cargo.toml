@@ -5,6 +5,7 @@
 #     crates/rk-store-api   KvStore trait, Revision, TxnRequest, WatchEvent, StoreError, Clock
 #     crates/rk-meta-soa    SymId interner, 64-byte HotMetaRow SoA table, label Bloom + selectors
 #     crates/rk-api-meta    generated meta/v1 types + Quantity/Time/MicroTime/Duration/IntOrString codecs
+#     crates/rk-client-api  RkClient RPITIT trait, Identity, Subresource, WatchStream, ClientError, TransportClient
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
 #   Tier 1 (node, Linux-only, fd-only syscalls via rustix, zero async runtime):
@@ -29,6 +30,7 @@ members = [
     "crates/rk-store-api",
     "crates/rk-meta-soa",
     "crates/rk-api-meta",
+    "crates/rk-client-api",
     "crates/rk-mvcc-cacher",
     "crates/rk-mount",
     "crates/rk-projected",
@@ -56,6 +58,7 @@ default-members = [
     "crates/rk-store-api",
     "crates/rk-meta-soa",
     "crates/rk-api-meta",
+    "crates/rk-client-api",
     "crates/rk-mvcc-cacher",
     "crates/rk-mount",
     "crates/rk-projected",
@@ -83,6 +86,7 @@ rk-metrics = { path = "crates/rk-metrics" }
 rk-store-api = { path = "crates/rk-store-api" }
 rk-meta-soa = { path = "crates/rk-meta-soa" }
 rk-api-meta = { path = "crates/rk-api-meta" }
+rk-client-api = { path = "crates/rk-client-api" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-dst = { path = "crates/rk-dst" }
 rk-cni = { path = "crates/rk-cni" }
