@@ -1,0 +1,313 @@
+//! Self-contained live `rk-apiserver` harness for the `tools/client-go-core`
+//! Go `client-go` compatibility suite (`test-client-go-core`).
+//!
+//! Launches a real [`rk_apiserver::ApiServer`] over ephemeral localhost HTTPS
+//! (HTTP/2 ALPN `h2` / `http/1.1`) backed by [`rk_mvcc_cacher::MvccCacher`] and
+//! [`rk_authn::AuthenticatorChain`] (mTLS X.509 client certificates plus a
+//! constant-time bootstrap bearer token; anonymous requests are rejected with
+//! `401 Unauthorized`).
+//!
+//! Writes a stock `kubectl`-compatible admin kubeconfig (`CN=rustkube-admin`,
+//! `O=system:masters`) to `--kubeconfig <path>`, prints a single flushed
+//! `READY {...}` JSON line to stdout once serving, and exposes a separate
+//! localhost admin control listener (`POST /compact`, `GET /stats`,
+//! `POST /shutdown`) so `client-go` tests can deterministically trigger
+//! compaction (`410 Gone` relist recovery) and clean shutdown.
+
+#![forbid(unsafe_code)]
+
+use std::io::{self, Write as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rk_api_core::Namespace;
+use rk_api_meta::ObjectMeta;
+use rk_apiserver::{ApiPipeline, ApiServer, ChainAuthenticator, TlsConfig, WriteOpts};
+use rk_authn::{
+    AdminKubeconfig, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
+    CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, SystemClock, X509Authenticator,
+};
+use rk_client_api::Identity;
+use rk_mvcc_cacher::{MvccCacher, MvccConfig};
+use rk_store_api::KvStore as _;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+const BOOTSTRAP_ID: &str = "rktest";
+const BOOTSTRAP_SECRET: &str = "0123456789abcdef";
+
+struct Args {
+    kubeconfig: PathBuf,
+    bookmark_interval_ms: u64,
+    watch_queue_capacity: usize,
+    ring_max_events: usize,
+    ring_max_bytes: usize,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut kubeconfig: Option<PathBuf> = None;
+    let mut bookmark_interval_ms: u64 = 500;
+    let mut watch_queue_capacity: usize = 16_384;
+    let mut ring_max_events: usize = 65_536;
+    let mut ring_max_bytes: usize = 16 << 20;
+
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let next_val =
+            |name: &str, iter: &mut std::iter::Skip<std::env::Args>| -> Result<String, String> {
+                iter.next()
+                    .ok_or_else(|| format!("missing value for {name}"))
+            };
+        match flag.as_str() {
+            "--kubeconfig" => kubeconfig = Some(PathBuf::from(next_val("--kubeconfig", &mut it)?)),
+            "--bookmark-interval-ms" => {
+                bookmark_interval_ms = next_val("--bookmark-interval-ms", &mut it)?
+                    .parse()
+                    .map_err(|e| format!("invalid --bookmark-interval-ms: {e}"))?;
+            }
+            "--watch-queue-capacity" => {
+                watch_queue_capacity = next_val("--watch-queue-capacity", &mut it)?
+                    .parse()
+                    .map_err(|e| format!("invalid --watch-queue-capacity: {e}"))?;
+            }
+            "--ring-max-events" => {
+                ring_max_events = next_val("--ring-max-events", &mut it)?
+                    .parse()
+                    .map_err(|e| format!("invalid --ring-max-events: {e}"))?;
+            }
+            "--ring-max-bytes" => {
+                ring_max_bytes = next_val("--ring-max-bytes", &mut it)?
+                    .parse()
+                    .map_err(|e| format!("invalid --ring-max-bytes: {e}"))?;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    let Some(kubeconfig) = kubeconfig else {
+        return Err("missing required --kubeconfig <path>".to_owned());
+    };
+    Ok(Args {
+        kubeconfig,
+        bookmark_interval_ms,
+        watch_queue_capacity,
+        ring_max_events,
+        ring_max_bytes,
+    })
+}
+
+struct PreparedMaterial {
+    tls: TlsConfig,
+    ca_der: Vec<u8>,
+    bootstrap_token: BootstrapToken,
+    server_url: String,
+    admin_url: String,
+}
+
+fn prepare_tls_and_kubeconfig(
+    api_addr: SocketAddr,
+    admin_addr: SocketAddr,
+    kubeconfig_path: &std::path::Path,
+) -> Result<PreparedMaterial, String> {
+    let clock = SystemClock;
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock)
+        .map_err(|e| format!("generate CA: {e}"))?;
+    let server_cert = ca
+        .sign_leaf(
+            &LeafCertSpec::server(
+                "localhost",
+                vec!["localhost".to_owned()],
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ),
+            &clock,
+        )
+        .map_err(|e| format!("sign server cert: {e}"))?;
+    let server_url = format!("https://127.0.0.1:{}", api_addr.port());
+    let admin_url = format!("http://127.0.0.1:{}", admin_addr.port());
+
+    let kubeconfig = AdminKubeconfig::generate(&ca, &server_url, &clock)
+        .map_err(|e| format!("generate admin kubeconfig: {e}"))?;
+    kubeconfig
+        .write_atomic(kubeconfig_path)
+        .map_err(|e| format!("write kubeconfig: {e}"))?;
+
+    let ca_der = ca.cert_der().to_vec();
+    let tls = TlsConfig {
+        cert_chain: vec![CertificateDer::from(server_cert.cert_der)],
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_pkcs8_der.to_vec())),
+        client_ca: vec![CertificateDer::from(ca_der.clone())],
+    };
+    let bootstrap_token = BootstrapToken::new(BOOTSTRAP_ID, BOOTSTRAP_SECRET)
+        .map_err(|e| format!("bootstrap token: {e}"))?;
+
+    Ok(PreparedMaterial {
+        tls,
+        ca_der,
+        bootstrap_token,
+        server_url,
+        admin_url,
+    })
+}
+
+fn bind_ephemeral() -> Result<StdTcpListener, String> {
+    let l = StdTcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .map_err(|e| format!("bind ephemeral port: {e}"))?;
+    l.set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking: {e}"))?;
+    Ok(l)
+}
+
+async fn seed_namespaces(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), String> {
+    let admin = Identity::new("system:apiserver").with_group("system:masters");
+    let opts = WriteOpts {
+        identity: &admin,
+        dry_run: false,
+    };
+    for name in ["default", "kube-system"] {
+        let ns = Namespace {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        pipeline
+            .create::<Namespace>("", ns, &opts)
+            .await
+            .map_err(|e| format!("seed namespace {name}: {e}"))?;
+    }
+    Ok(())
+}
+
+async fn handle_admin_conn(mut stream: TcpStream, pipeline: &ApiPipeline<MvccCacher>) -> bool {
+    let mut buf = vec![0_u8; 4096];
+    let n = match stream.read(&mut buf).await {
+        Ok(0) | Err(_) => return false,
+        Ok(n) => n,
+    };
+    let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let (status, body, should_shutdown) = match (method, path) {
+        ("POST", "/compact") => {
+            let head_rev = pipeline.store().current_revision();
+            let compacted = pipeline.store().compact_sync(head_rev);
+            let json = serde_json::json!({
+                "compacted": compacted.get().to_string(),
+                "head": head_rev.get().to_string(),
+            })
+            .to_string();
+            ("200 OK", json, false)
+        }
+        ("GET", "/stats") => {
+            let st = pipeline.store().stats();
+            let json = serde_json::json!({
+                "rev": st.rev.get().to_string(),
+                "compacted": st.compacted.get().to_string(),
+                "live_keys": st.live_keys,
+                "ring_events": st.ring_events,
+                "ring_bytes": st.ring_bytes,
+                "watchers": st.watchers,
+                "watch_overflows": st.watch_overflows,
+                "pins": st.pins,
+            })
+            .to_string();
+            ("200 OK", json, false)
+        }
+        ("POST", "/shutdown") => ("200 OK", r#"{"ok":true}"#.to_owned(), true),
+        _ => (
+            "404 Not Found",
+            r#"{"error":"not found"}"#.to_owned(),
+            false,
+        ),
+    };
+
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    drop(stream.write_all(resp.as_bytes()).await);
+    drop(stream.shutdown().await);
+    should_shutdown
+}
+
+fn main() -> Result<(), String> {
+    let args = parse_args()?;
+    let api_std = bind_ephemeral()?;
+    let admin_std = bind_ephemeral()?;
+    let api_addr = api_std.local_addr().map_err(|e| format!("api addr: {e}"))?;
+    let admin_addr = admin_std
+        .local_addr()
+        .map_err(|e| format!("admin addr: {e}"))?;
+
+    let material = prepare_tls_and_kubeconfig(api_addr, admin_addr, &args.kubeconfig)?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("build tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let cfg = MvccConfig {
+            ring_max_events: args.ring_max_events,
+            ring_max_bytes: args.ring_max_bytes,
+            watch_queue_capacity: args.watch_queue_capacity,
+            ..MvccConfig::default()
+        };
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::with_config(cfg)));
+        seed_namespaces(&pipeline).await?;
+
+        let ca_bundle =
+            CaBundle::from_single_der(&material.ca_der).map_err(|e| format!("CA bundle: {e}"))?;
+        let token_str = material.bootstrap_token.as_token_str().to_owned();
+        let chain = AuthenticatorChain::new()
+            .with_x509(Arc::new(X509Authenticator::new(ca_bundle)))
+            .with_bootstrap(Arc::new(BootstrapTokenAuthenticator::new(vec![
+                material.bootstrap_token,
+            ])));
+        let bound_pipeline = Arc::clone(&pipeline);
+        let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> = bound_pipeline;
+        let authn = ChainAuthenticator::new(chain, bound_source);
+
+        let api_listener =
+            TcpListener::from_std(api_std).map_err(|e| format!("tokio api listener: {e}"))?;
+        let admin_listener =
+            TcpListener::from_std(admin_std).map_err(|e| format!("tokio admin listener: {e}"))?;
+
+        let server = ApiServer::new(Arc::clone(&pipeline))
+            .with_authenticator(authn)
+            .with_tls(material.tls)
+            .map_err(|e| format!("configure TLS: {e}"))?
+            .with_bookmark_interval(Duration::from_millis(args.bookmark_interval_ms))
+            .serve(api_listener)
+            .map_err(|e| format!("serve API server: {e}"))?;
+
+        let ready_line = serde_json::json!({
+            "url": material.server_url,
+            "admin_url": material.admin_url,
+            "kubeconfig": args.kubeconfig.display().to_string(),
+            "bootstrap_token": token_str,
+        });
+        let mut out = io::stdout().lock();
+        writeln!(out, "READY {ready_line}").map_err(|e| format!("write stdout: {e}"))?;
+        out.flush().map_err(|e| format!("flush stdout: {e}"))?;
+        drop(out);
+
+        while let Ok((stream, _)) = admin_listener.accept().await {
+            if handle_admin_conn(stream, &pipeline).await {
+                break;
+            }
+        }
+
+        server.shutdown().await;
+        Ok(())
+    })
+}
