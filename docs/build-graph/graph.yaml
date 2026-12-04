@@ -789,7 +789,7 @@
   title: Kubelet core (register, lease, pod workers, probes, status)
   phase: 1
   track: '07'
-  status: in-progress
+  status: done
   owner: opus-5.5-fast (wave-5)
   depends_on:
   - rk-informer
