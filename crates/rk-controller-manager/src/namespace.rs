@@ -86,6 +86,10 @@ impl DeletionReport {
     }
 }
 
+fn is_pods(info: &ResourceInfo) -> bool {
+    info.gvr.group.is_empty() && info.gvr.resource == "pods"
+}
+
 fn group_resource(info: &ResourceInfo) -> String {
     if info.gvr.group.is_empty() {
         info.gvr.resource.clone()
@@ -342,15 +346,30 @@ where
         }
     }
 
+    /// Re-lists `info` in `ns` to count what remains (upstream
+    /// `deleteAllContentForGroupVersionResource` verification pass).
+    ///
+    /// Fails closed: any LIST error other than "resource not served"
+    /// (`NotFound` / `MethodNotAllowed`) is recorded as a content error, so the
+    /// namespace is NEVER declared empty (and the `kubernetes` finalizer is
+    /// never removed) while children may still exist.
     async fn estimate_remaining(&self, info: &ResourceInfo, ns: &str, report: &mut DeletionReport) {
         let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
-        let Ok(list) = self
+        let list = match self
             .ctx
             .client
             .list(&self.ctx.request, &collection, &ListOptions::default())
             .await
-        else {
-            return;
+        {
+            Ok(l) => l,
+            Err(e) if e.is_not_found() || e.is_method_not_allowed() => return,
+            Err(e) => {
+                report.content_errors.push(format!(
+                    "{}: unable to verify remaining content: {e}",
+                    group_resource(info)
+                ));
+                return;
+            }
         };
         if list.items.is_empty() {
             return;
@@ -360,25 +379,45 @@ where
             .entry(group_resource(info))
             .or_insert(0) += list.items.len();
         for raw in &list.items {
-            if let Ok(meta) = decode_object_meta(&raw.body) {
-                for f in &meta.finalizers {
-                    *report.remaining_finalizers.entry(f.clone()).or_insert(0) += 1;
+            match decode_object_meta(&raw.body) {
+                Ok(meta) => {
+                    for f in &meta.finalizers {
+                        *report.remaining_finalizers.entry(f.clone()).or_insert(0) += 1;
+                    }
                 }
+                Err(e) => report
+                    .content_errors
+                    .push(format!("{}: {e}", group_resource(info))),
             }
         }
     }
 
-    /// Upstream `deleteAllContent`.
+    /// Upstream `deleteAllContent` (v1.37 `namespaced_resources_deleter.go`):
+    ///
+    /// 1. Pods are deleted (and verified) FIRST. While any Pod remains (e.g.
+    ///    still inside its termination grace period) — or the Pod pass could
+    ///    not be verified — the pass returns early WITHOUT deleting Services,
+    ///    Secrets, ConfigMaps, or any other resource, so terminating Pods
+    ///    never lose the objects they depend on.
+    /// 2. Only then is every other namespaced resource deleted and verified.
     pub async fn delete_all_content(&self, ns: &str) -> DeletionReport {
         let mut report = DeletionReport {
             discovery_error: self.registry.discovery_error(),
             ..DeletionReport::default()
         };
-        let resources = self.registry.namespaced();
-        for info in &resources {
+        let (pods, rest): (Vec<ResourceInfo>, Vec<ResourceInfo>) =
+            self.registry.namespaced().into_iter().partition(is_pods);
+        for info in &pods {
+            self.delete_resource(info, ns, &mut report).await;
+            self.estimate_remaining(info, ns, &mut report).await;
+        }
+        if !report.remaining_resources.is_empty() || !report.content_errors.is_empty() {
+            return report;
+        }
+        for info in &rest {
             self.delete_resource(info, ns, &mut report).await;
         }
-        for info in &resources {
+        for info in &rest {
             self.estimate_remaining(info, ns, &mut report).await;
         }
         report
@@ -486,6 +525,9 @@ where
             Err(e) if is_not_found(&e) => return Ok(ReconcileAction::Done),
             Err(e) => return Err(e),
         };
+        // Fail closed: discovery/content errors (including failed verification
+        // LISTs) keep `kubernetes` in place; the conditions above record why and
+        // the namespace is retried on a bounded delay.
         if !report.content_gone() {
             return Ok(ReconcileAction::RequeueAfter(self.requeue));
         }

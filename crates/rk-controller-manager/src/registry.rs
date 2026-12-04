@@ -8,10 +8,16 @@
 //! simulated discovery failure ([`ResourceRegistry::set_discovery_error`])
 //! surfaces as `NamespaceDeletionDiscoveryFailure` exactly like a partial
 //! upstream discovery error.
+//!
+//! Every [`ResourceRegistry::register`] bumps a generation published on a
+//! [`tokio::sync::watch`] channel ([`ResourceRegistry::subscribe`]) so the
+//! garbage collector attaches a metadata monitor for kinds registered at any
+//! time (upstream `GraphBuilder.syncMonitors` on discovery changes).
 
 use std::sync::{Arc, PoisonError, RwLock};
 
 use rk_client_api::GroupVersionResource;
+use tokio::sync::watch;
 
 /// One discoverable resource.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,9 +152,19 @@ struct RegistryState {
 }
 
 /// Shared, cloneable resource registry.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ResourceRegistry {
     state: Arc<RwLock<RegistryState>>,
+    generation: Arc<watch::Sender<u64>>,
+}
+
+impl Default for ResourceRegistry {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            generation: Arc::new(watch::Sender::new(0)),
+        }
+    }
 }
 
 impl ResourceRegistry {
@@ -168,11 +184,31 @@ impl ResourceRegistry {
         reg
     }
 
-    /// Registers (or replaces) a resource.
+    /// Registers (or replaces) a resource and notifies subscribers (the
+    /// garbage collector attaches a monitor for it, even while running).
     pub fn register(&self, info: ResourceInfo) {
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        st.resources.retain(|r| r.gvr != info.gvr);
-        st.resources.push(info);
+        {
+            let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            st.resources.retain(|r| r.gvr != info.gvr);
+            st.resources.push(info);
+        }
+        self.generation.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Subscribes to registration changes (the value is a generation counter).
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    /// Every registered resource (namespaced and cluster-scoped).
+    #[must_use]
+    pub fn all(&self) -> Vec<ResourceInfo> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resources
+            .clone()
     }
 
     /// Sets (or clears) a simulated partial discovery failure.
@@ -236,5 +272,22 @@ mod tests {
         assert!(reg.namespaced().iter().all(|r| r.namespaced));
         reg.set_discovery_error(Some("boom".to_owned()));
         assert_eq!(reg.discovery_error().as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn register_notifies_subscribers() {
+        let reg = ResourceRegistry::empty();
+        let mut rx = reg.subscribe();
+        assert!(!rx.has_changed().unwrap_or(true));
+        reg.register(ResourceInfo::new(
+            "example.com",
+            "v1",
+            "widgets",
+            "Widget",
+            true,
+        ));
+        assert!(rx.has_changed().unwrap_or(false));
+        assert_eq!(*rx.borrow_and_update(), 1);
+        assert_eq!(reg.all().len(), 1);
     }
 }

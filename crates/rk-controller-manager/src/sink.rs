@@ -5,6 +5,14 @@
 //! current [`LeaseTerm`] lives in a shared [`TermSlot`] that the leased /
 //! fenced variants read on every mutation, so a write issued after the term
 //! is revoked (or before one is acquired) fails closed with `LeaseLost`.
+//!
+//! The two elected variants differ in WHERE the term is enforced:
+//! [`ManagerWriteSink::Leased`] only gates writes *before dispatch* (a write
+//! already in flight when the term ends can still commit), whereas
+//! [`ManagerWriteSink::Fenced`] carries the full [`FencingToken`] to the API
+//! server, which validates it atomically with the mutation (commit-boundary
+//! fencing). Managers built with `ControllerManager::new_fenced` (or
+//! `with_fencing`) use the fenced variant by default.
 
 use core::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -152,7 +160,8 @@ fn not_leading() -> ControllerError {
 pub enum ManagerWriteSink<C, F = NoFencing> {
     /// Unfenced live `RkClient` writes (leader election disabled).
     Live(LiveWriteSink<C>),
-    /// Live writes behind the current term's pre-dispatch write gate.
+    /// Live writes behind the current term's pre-dispatch write gate only
+    /// (no commit-boundary validation; prefer [`Self::Fenced`]).
     Leased {
         /// Write client.
         client: C,

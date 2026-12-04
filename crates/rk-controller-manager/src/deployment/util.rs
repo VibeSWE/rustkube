@@ -429,14 +429,24 @@ fn round_div(n: i64, d: i64) -> i64 {
     }
 }
 
-/// `getReplicaSetFraction(rs, d)`.
+/// `getReplicaSetFraction(rs, d)` (v1.37 `deployment_util.go`).
+///
+/// A missing OR zero `max-replicas` annotation falls back to the
+/// Deployment's current `status.replicas`; when that is also `0` the fraction
+/// is neutral (`0`), never a division by zero or a negative scale-up step.
 #[must_use]
 pub fn rs_fraction(rs: &ReplicaSet, d: &Deployment) -> i32 {
     if d_replicas(d) == 0 {
         return -rs_spec_replicas(rs);
     }
     let deployment_replicas = i64::from(d_replicas(d)) + i64::from(max_surge(d));
-    let annotated = max_replicas_annotation(rs).unwrap_or(d.status.replicas);
+    let annotated = match max_replicas_annotation(rs) {
+        Some(v) if v != 0 => v,
+        _ => d.status.replicas,
+    };
+    if annotated == 0 {
+        return 0;
+    }
     let new_size = round_div(
         i64::from(rs_spec_replicas(rs)) * deployment_replicas,
         i64::from(annotated),
@@ -602,6 +612,25 @@ mod tests {
         assert_eq!(rs_proportion(&rs, &d, 1, 0), 1);
         assert_eq!(round_div(-5, 2), -3);
         assert_eq!(round_div(5, 2), 3);
+    }
+
+    #[test]
+    fn zero_max_replicas_annotation_falls_back_and_is_never_negative() {
+        let mut d = deployment(10, 0.into(), 0.into());
+        let mut rs = ReplicaSet::default();
+        rs.spec.replicas = Some(4);
+        set_replicas_annotations(&mut rs, 5, 0);
+        // Annotation 0 and status.replicas 0: neutral, not -4.
+        d.status.replicas = 0;
+        assert_eq!(rs_fraction(&rs, &d), 0);
+        assert_eq!(rs_proportion(&rs, &d, 5, 0), 0);
+        // Annotation 0 falls back to status.replicas (5): 4 * 10 / 5 = 8 => +4.
+        d.status.replicas = 5;
+        assert_eq!(rs_fraction(&rs, &d), 4);
+        // Missing annotation behaves the same.
+        let mut bare = ReplicaSet::default();
+        bare.spec.replicas = Some(4);
+        assert_eq!(rs_fraction(&bare, &d), 4);
     }
 
     #[test]

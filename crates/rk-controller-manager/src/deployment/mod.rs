@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use rk_api_apps::{Deployment, DeploymentStatus, ReplicaSet, ReplicaSetSpec};
 use rk_api_core::Pod;
-use rk_api_meta::{DeleteOptions, LabelSelector, Time};
+use rk_api_meta::{DeleteOptions, LabelSelector, Preconditions, Time};
 use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -40,7 +40,8 @@ use self::util::{
 use crate::resource::Kube;
 use crate::util::{
     ClaimDecision, ControllerContext, classify_claim, client_err, compute_hash, controller_ref,
-    is_already_exists, is_not_found, new_controller_ref, selector_matches, time_add_secs,
+    is_already_exists, is_conflict, is_not_found, new_controller_ref, selector_matches,
+    time_add_secs,
 };
 
 type DObj = Kube<Deployment>;
@@ -148,6 +149,18 @@ fn all_rs<'a>(old: &'a [RsObj], new_rs: Option<&'a RsObj>) -> Vec<&'a ReplicaSet
         .collect()
 }
 
+/// Upstream `GetTerminatingReplicaCountForReplicaSets`: sum of every owned
+/// ReplicaSet's `status.terminatingReplicas` (`None` while any ReplicaSet has
+/// not reported it yet).
+#[must_use]
+pub fn terminating_replica_sum<'a>(rss: impl IntoIterator<Item = &'a ReplicaSet>) -> Option<i32> {
+    let mut sum = 0i32;
+    for rs in rss {
+        sum = sum.saturating_add(rs.status.terminating_replicas?);
+    }
+    Some(sum)
+}
+
 /// Upstream `calculateStatus(allRSs, newRS, d)`.
 #[must_use]
 pub fn calculate_status(
@@ -165,7 +178,7 @@ pub fn calculate_status(
         ready_replicas: ready_replica_sum(all.iter().copied()),
         available_replicas: available,
         unavailable_replicas: (total - available).max(0),
-        terminating_replicas: d.status.terminating_replicas,
+        terminating_replicas: terminating_replica_sum(all.iter().copied()),
         conditions: d.status.conditions.clone(),
         collision_count: d.status.collision_count,
     };
@@ -615,6 +628,15 @@ where
             {
                 continue;
             }
+            // UID precondition: a same-name ReplicaSet recreated after the
+            // cache snapshot is never deleted.
+            let opts = DeleteOptions {
+                preconditions: Some(Box::new(Preconditions {
+                    uid: Some(rs.metadata.uid.clone()),
+                    resource_version: None,
+                })),
+                ..DeleteOptions::default()
+            };
             match self
                 .ctx
                 .sink
@@ -622,12 +644,12 @@ where
                     &self.ctx.request,
                     NamespaceScope::namespaced(rs.metadata.namespace.clone()),
                     &rs.metadata.name,
-                    &DeleteOptions::default(),
+                    &opts,
                 )
                 .await
             {
                 Ok(_) => {}
-                Err(e) if is_not_found(&e) => {}
+                Err(e) if is_not_found(&e) || is_conflict(&e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -956,6 +978,12 @@ where
         self.sync_rollout_status(d, &old, Some(&new_rs)).await
     }
 
+    /// Upstream `oldPodsRunning` over `getPodMapForDeployment`: `true` while
+    /// any old ReplicaSet reports replicas, or any Pod CONTROLLED (by
+    /// `controllerRef` UID) by an old ReplicaSet is not yet terminal —
+    /// including Pods still terminating and Pods whose labels no longer match
+    /// the Deployment selector. A `Recreate` rollout never starts the new
+    /// revision while such a Pod is alive.
     fn old_pods_running(
         &self,
         d: &Deployment,
@@ -966,16 +994,15 @@ where
         if actual_replica_sum(old.iter().map(|r| &r.0)) > 0 {
             return true;
         }
-        let selector = d.spec.selector.as_deref();
         let uids: Vec<&str> = rs_list
             .iter()
-            .filter(|r| new_rs.is_none_or(|n| !same_rs(r, n)))
+            .chain(old.iter())
+            .filter(|r| new_rs.is_none_or(|n| !same_rs(r, n) && r.metadata.uid != n.metadata.uid))
             .map(|r| r.metadata.uid.as_str())
             .collect();
         self.pod_lister
             .list_namespace(&d.metadata.namespace)
             .iter()
-            .filter(|p| selector_matches(selector, p.metadata.labels_or_empty()))
             .filter(|p| controller_ref(&p.metadata).is_some_and(|c| uids.contains(&c.uid.as_str())))
             .any(|p| !crate::util::is_pod_terminal(p))
     }

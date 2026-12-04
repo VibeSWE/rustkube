@@ -2,7 +2,8 @@
 //! rootcacertpublisher/publisher.go`): publishes the cluster CA bundle as the
 //! `kube-root-ca.crt` ConfigMap (`data["ca.crt"]`) in every active namespace
 //! and heals drift — deletion, tampered data, or missing description
-//! annotation — on the next event.
+//! annotation — on the next event. Repairs replace only `data` (exactly
+//! `{"ca.crt": <bundle>}`, like upstream) and preserve `binaryData`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,7 +17,9 @@ use rk_controller_runtime::{
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::resource::Kube;
-use crate::util::{ControllerContext, is_already_exists, is_conflict, is_forbidden, is_not_found};
+use crate::util::{
+    ControllerContext, is_already_exists, is_conflict, is_namespace_terminating, is_not_found,
+};
 
 type NsObj = Kube<Namespace>;
 type CmObj = Kube<ConfigMap>;
@@ -109,6 +112,9 @@ where
         }
         let res = match self.cm_lister.get(ns_name, ROOT_CA_CONFIGMAP) {
             None => {
+                // Upstream: don't retry a create if the namespace doesn't exist
+                // or is terminating — but every other error (quota, RBAC) is
+                // returned and retried with backoff.
                 let mut cm = ConfigMap::default();
                 ROOT_CA_CONFIGMAP.clone_into(&mut cm.metadata.name);
                 ns_name.clone_into(&mut cm.metadata.namespace);
@@ -117,17 +123,25 @@ where
                     DESCRIPTION.to_owned(),
                 )]));
                 cm.data = Some(self.desired_data());
-                self.ctx
+                match self
+                    .ctx
                     .sink
                     .create_typed(&self.ctx.request, &Kube::new(cm), &CreateOptions::default())
                     .await
-                    .map(|_| ())
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) if is_not_found(&e) || is_namespace_terminating(&e) => {
+                        return Ok(ReconcileAction::Done);
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Some(cm) if configmap_up_to_date(&cm, &self.root_ca) => Ok(()),
             Some(cm) => {
+                // Upstream repair: replace `data` with exactly `{ca.crt}` and
+                // leave every other field — including `binaryData` — intact.
                 let mut cm = (*cm).clone().into_inner();
                 cm.data = Some(self.desired_data());
-                cm.binary_data = None;
                 cm.metadata
                     .annotations
                     .get_or_insert_with(BTreeMap::new)
@@ -142,7 +156,7 @@ where
         match res {
             Ok(()) => Ok(ReconcileAction::Done),
             Err(e) if is_already_exists(&e) || is_conflict(&e) => Ok(ReconcileAction::Requeue),
-            Err(e) if is_forbidden(&e) || is_not_found(&e) => Ok(ReconcileAction::Done),
+            Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
             Err(e) => Err(e),
         }
     }

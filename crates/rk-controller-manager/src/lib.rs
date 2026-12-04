@@ -45,6 +45,7 @@
 pub mod deployment;
 pub mod endpointslice;
 pub mod gc;
+mod gc_monitor;
 pub mod manager;
 pub mod namespace;
 pub mod registry;
@@ -60,10 +61,11 @@ pub use endpointslice::EndpointSliceController;
 pub use gc::{DependencyGraph, GarbageCollector, GcKey, GcState, GcStats};
 pub use manager::{
     ControllerManager, ControllerManagerConfig, ControllerName, ManagerHandle, ShutdownReport,
+    default_holder_identity,
 };
 pub use namespace::NamespaceController;
 pub use registry::{ResourceInfo, ResourceRegistry};
-pub use replicaset::ReplicaSetController;
+pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
 pub use rootca::RootCaPublisher;
 pub use serviceaccount::ServiceAccountController;

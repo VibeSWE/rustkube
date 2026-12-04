@@ -11,7 +11,8 @@
 //!   `availableReplicas`, `observedGeneration`, and `ReplicaFailure`.
 
 use core::time::Duration;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_apps::{ReplicaSet, ReplicaSetCondition, ReplicaSetStatus};
 use rk_api_core::Pod;
@@ -26,8 +27,9 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use crate::resource::Kube;
 use crate::util::{
     ClaimDecision, ControllerContext, classify_claim, client_err, controller_ref,
-    is_already_exists, is_forbidden, is_not_found, is_pod_active, is_pod_available, is_pod_ready,
-    labels_contain, new_controller_ref, pod_from_template, pods_to_delete, selector_matches,
+    is_already_exists, is_namespace_terminating, is_not_found, is_pod_active, is_pod_available,
+    is_pod_ready, is_pod_terminal, labels_contain, new_controller_ref, pod_from_template,
+    pod_ready_time, pods_to_delete, selector_matches, time_add_secs,
 };
 
 /// Upstream `BurstReplicas` (`500`): maximum creations/deletions per sync.
@@ -83,12 +85,90 @@ where
     (successes, None)
 }
 
+/// Upstream `UIDTrackingControllerExpectations`: the set of Pod UIDs each
+/// ReplicaSet is waiting to see deleted. A deletion is observed (and the
+/// expectation counter lowered) at most ONCE per Pod UID, so a graceful
+/// delete (`Modified` with `deletionTimestamp`) followed by the final
+/// `Deleted` event never double-decrements.
+#[derive(Clone, Debug, Default)]
+pub struct DeletionTracker {
+    pending: Arc<Mutex<HashMap<ObjectKey, HashSet<String>>>>,
+}
+
+impl DeletionTracker {
+    /// Records `uids` as the victims of `key`'s current deletion burst and
+    /// raises `expectations` accordingly.
+    pub fn expect(
+        &self,
+        expectations: &ControllerExpectations<ObjectKey>,
+        key: &ObjectKey,
+        uids: impl IntoIterator<Item = String>,
+    ) {
+        let set: HashSet<String> = uids.into_iter().collect();
+        let n = set.len();
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), set);
+        expectations.expect_deletions(key.clone(), n);
+    }
+
+    /// Observes the deletion of Pod `uid` owned by `key`; lowers
+    /// `expectations` only the first time `uid` is seen.
+    pub fn observe(
+        &self,
+        expectations: &ControllerExpectations<ObjectKey>,
+        key: &ObjectKey,
+        uid: &str,
+    ) -> bool {
+        let removed = {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let removed = pending.get_mut(key).is_some_and(|s| s.remove(uid));
+            if pending.get(key).is_some_and(HashSet::is_empty) {
+                pending.remove(key);
+            }
+            removed
+        };
+        if removed {
+            expectations.deletion_observed(key);
+        }
+        removed
+    }
+
+    /// Pending (not yet observed) victim UIDs of `key`.
+    #[must_use]
+    pub fn pending(&self, key: &ObjectKey) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .map_or(0, HashSet::len)
+    }
+
+    /// Forgets `key`.
+    pub fn forget(&self, key: &ObjectKey) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
+
+    /// Forgets everything (new leadership term).
+    pub fn clear(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
 /// `ReplicaSet` reconciler.
 pub struct ReplicaSetController<C, S> {
     ctx: ControllerContext<C, S>,
     rs_lister: Lister<RsObj>,
     pod_lister: Lister<PodObj>,
     expectations: ControllerExpectations<ObjectKey>,
+    deletions: DeletionTracker,
     burst_replicas: usize,
 }
 
@@ -127,13 +207,14 @@ fn matching_rs_keys(rs_lister: &Lister<RsObj>, pod: &Pod) -> Vec<ObjectKey> {
 fn map_pod_event(
     rs_lister: &Lister<RsObj>,
     expectations: &ControllerExpectations<ObjectKey>,
+    deletions: &DeletionTracker,
     event: &InformerEvent<PodObj>,
 ) -> Vec<ObjectKey> {
     match event {
         InformerEvent::Added(pod) => {
             if let Some(key) = owner_rs_key(rs_lister, pod) {
                 if pod.metadata.deletion_timestamp.is_some() {
-                    expectations.deletion_observed(&key);
+                    deletions.observe(expectations, &key, &pod.metadata.uid);
                 } else {
                     expectations.creation_observed(&key);
                 }
@@ -148,7 +229,7 @@ fn map_pod_event(
                 && old.metadata.deletion_timestamp.is_none()
             {
                 if let Some(k) = &new_key {
-                    expectations.deletion_observed(k);
+                    deletions.observe(expectations, k, &new.metadata.uid);
                 }
             }
             if let Some(old_key) = owner_rs_key(rs_lister, old) {
@@ -166,9 +247,9 @@ fn map_pod_event(
             let Some(key) = owner_rs_key(rs_lister, pod) else {
                 return Vec::new();
             };
-            // Upstream `deletePod` always lowers (a prior graceful-deletion
-            // `updatePod` may already have; extra lowering is harmless).
-            expectations.deletion_observed(&key);
+            // Deduplicated by UID: a prior graceful-deletion `Modified` event
+            // for the same Pod already lowered the expectation.
+            deletions.observe(expectations, &key, &pod.metadata.uid);
             vec![key]
         }
         InformerEvent::Resync(pod) => owner_rs_key(rs_lister, pod).into_iter().collect(),
@@ -193,6 +274,7 @@ where
             rs_lister: rs_informer.lister(),
             pod_lister: pod_informer.lister(),
             expectations,
+            deletions: DeletionTracker::default(),
             burst_replicas: BURST_REPLICAS,
         }
     }
@@ -214,10 +296,11 @@ where
     ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
         let rs_lister = self.rs_lister.clone();
         let expectations = self.expectations.clone();
+        let deletions = self.deletions.clone();
         let ctrl = Controller::new(self, config)?;
         ctrl.watch_informer_keys(rs_informer);
         ctrl.watch_informer_many(pod_informer, move |ev| {
-            map_pod_event(&rs_lister, &expectations, ev)
+            map_pod_event(&rs_lister, &expectations, &deletions, ev)
         });
         Ok(ctrl)
     }
@@ -226,6 +309,25 @@ where
     #[must_use]
     pub const fn expectations(&self) -> &ControllerExpectations<ObjectKey> {
         &self.expectations
+    }
+
+    /// Borrows the per-Pod-UID [`DeletionTracker`].
+    #[must_use]
+    pub const fn deletions(&self) -> &DeletionTracker {
+        &self.deletions
+    }
+
+    /// Hook run at the start of every leadership term: expectations recorded
+    /// in a previous term (whose in-flight creations/deletions may have been
+    /// aborted by lease loss) are discarded so no ReplicaSet stays gated —
+    /// and therefore under-replicated — after re-election.
+    pub fn term_reset_hook(&self) -> impl Fn() + Send + Sync + 'static {
+        let expectations = self.expectations.clone();
+        let deletions = self.deletions.clone();
+        move || {
+            expectations.clear();
+            deletions.clear();
+        }
     }
 
     async fn can_adopt(&self, rs: &ReplicaSet) -> Result<(), ControllerError> {
@@ -344,8 +446,12 @@ where
             .await
         {
             Ok(_) => Ok(true),
-            // Namespace terminating: no pod will ever be observed; treat as skipped.
-            Err(e) if is_forbidden(&e) || is_already_exists(&e) => Ok(false),
+            // Only the namespace-lifecycle `NamespaceTerminating` denial is a
+            // terminal skip (no Pod will ever be observed). Every other 403
+            // (ResourceQuota, RBAC, webhook) is a failure: it lowers the
+            // expectation, surfaces as `ReplicaFailure`/`FailedCreate`, and
+            // the ReplicaSet is retried with backoff.
+            Err(e) if is_namespace_terminating(&e) || is_already_exists(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -373,8 +479,11 @@ where
             let diff = (have - desired).min(self.burst_replicas);
             let related = self.related_pods(rs, claimed);
             let victims = pods_to_delete(claimed, &related, diff, self.ctx.now());
-            self.expectations
-                .expect_deletions(key.clone(), victims.len());
+            self.deletions.expect(
+                &self.expectations,
+                key,
+                victims.iter().map(|p| p.metadata.uid.clone()),
+            );
             let mut first_err = None;
             for pod in victims {
                 let opts = DeleteOptions {
@@ -395,7 +504,8 @@ where
                     )
                     .await;
                 if let Err(e) = res {
-                    self.expectations.deletion_observed(key);
+                    self.deletions
+                        .observe(&self.expectations, key, &pod.metadata.uid);
                     if !is_not_found(&e) && first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -406,6 +516,10 @@ where
         Ok(())
     }
 
+    /// Writes `status` with the cached object's `uid` + `resourceVersion`
+    /// (optimistic concurrency). A `409 Conflict` is returned as-is: the next
+    /// reconcile recomputes fresh counts for the current generation/UID
+    /// instead of stamping stale counts onto a newer generation.
     async fn write_status(
         &self,
         rs: &RsObj,
@@ -413,39 +527,29 @@ where
     ) -> Result<RsObj, ControllerError> {
         let mut updated = rs.clone();
         updated.status = status;
-        match self
-            .ctx
+        self.ctx
             .sink
             .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
             .await
-        {
-            Ok(v) => Ok(v),
-            Err(e) if is_conflict_retryable(&e) => {
-                let mut fresh: RsObj = self
-                    .ctx
-                    .client
-                    .get_typed(
-                        &self.ctx.request,
-                        NamespaceScope::namespaced(rs.metadata.namespace.clone()),
-                        &rs.metadata.name,
-                        &GetOptions::default(),
-                    )
-                    .await
-                    .map_err(client_err)?;
-                fresh.status = updated.status.clone();
-                fresh.status.observed_generation = fresh.metadata.generation;
-                self.ctx
-                    .sink
-                    .update_status(&self.ctx.request, &fresh, &UpdateOptions::default())
-                    .await
-            }
-            Err(e) => Err(e),
-        }
+    }
+
+    /// Owned Pods being gracefully deleted that have not reached a terminal
+    /// phase (`status.terminatingReplicas`).
+    fn terminating_replicas(&self, rs: &ReplicaSet) -> i32 {
+        let n = self
+            .pod_lister
+            .list_namespace(&rs.metadata.namespace)
+            .iter()
+            .filter(|p| controller_ref(&p.metadata).is_some_and(|c| c.uid == rs.metadata.uid))
+            .filter(|p| p.metadata.deletion_timestamp.is_some() && !is_pod_terminal(p))
+            .count();
+        i32::try_from(n).unwrap_or(i32::MAX)
     }
 
     async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         let Some(rs) = self.rs_lister.get(key.namespace(), key.name()) else {
             self.expectations.delete_expectations(key);
+            self.deletions.forget(key);
             return Ok(ReconcileAction::Done);
         };
         let needs_sync = self.expectations.satisfied_expectations(key);
@@ -463,7 +567,8 @@ where
             }
         }
         let now = self.ctx.now();
-        let status = calculate_status(&rs, &claimed, manage_err.as_ref(), now);
+        let mut status = calculate_status(&rs, &claimed, manage_err.as_ref(), now);
+        status.terminating_replicas = Some(self.terminating_replicas(&rs));
         let unchanged = rs.status == status;
         let current = if unchanged {
             (*rs).clone()
@@ -473,20 +578,42 @@ where
         if let Some(e) = manage_err {
             return Err(e);
         }
-        let min_ready = current.spec.min_ready_seconds;
-        if min_ready > 0
-            && current.status.ready_replicas == rs_replicas(&current)
-            && current.status.available_replicas != rs_replicas(&current)
-        {
-            let secs = u64::try_from(min_ready).unwrap_or(0);
-            return Ok(ReconcileAction::RequeueAfter(Duration::from_secs(secs)));
+        if let Some(after) = next_availability_check(&current, &claimed, now) {
+            return Ok(ReconcileAction::RequeueAfter(after));
+        }
+        if !needs_sync {
+            // Expectations still pending: make sure the ReplicaSet is revisited
+            // no later than their TTL even if no further Pod event arrives.
+            return Ok(ReconcileAction::RequeueAfter(self.expectations.ttl()));
         }
         Ok(ReconcileAction::Done)
     }
 }
 
-fn is_conflict_retryable(e: &ControllerError) -> bool {
-    crate::util::is_conflict(e)
+/// Upstream `replica_set.go` availability requeue: when `minReadySeconds > 0`
+/// and some Pods are Ready but not yet Available, returns the minimum
+/// remaining wait across those Pods (independent of any still-Pending Pods).
+#[must_use]
+pub fn next_availability_check(
+    rs: &ReplicaSet,
+    pods: &[Arc<PodObj>],
+    now: Time,
+) -> Option<Duration> {
+    let min_ready = rs.spec.min_ready_seconds;
+    if min_ready <= 0 || rs.status.ready_replicas <= rs.status.available_replicas {
+        return None;
+    }
+    pods.iter()
+        .filter(|p| is_pod_ready(p) && !is_pod_available(p, min_ready, now))
+        .filter_map(|p| pod_ready_time(p))
+        .map(|ready_at| {
+            // `is_pod_available` requires `ready_at + minReadySeconds < now`
+            // at whole-second precision.
+            let at = time_add_secs(ready_at, i64::from(min_ready)).unix_seconds() + 1;
+            u64::try_from(at - now.unix_seconds()).unwrap_or(0).max(1)
+        })
+        .min()
+        .map(Duration::from_secs)
 }
 
 /// Upstream `calculateStatus` for a `ReplicaSet`.
@@ -562,3 +689,70 @@ pub fn rs_key(rs: &ReplicaSet) -> ObjectKey {
 }
 
 const _: () = assert!(core::mem::size_of::<ClaimDecision>() == 1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_core::PodCondition;
+
+    #[test]
+    fn deletion_tracker_lowers_expectations_once_per_pod_uid() {
+        let exp = ControllerExpectations::new();
+        let tracker = DeletionTracker::default();
+        let key = ObjectKey::namespaced("ns", "rs");
+        tracker.expect(&exp, &key, ["a".to_owned(), "b".to_owned()]);
+        assert!(!exp.satisfied_expectations(&key));
+        // Graceful delete (Modified) then final Deleted for the same Pod.
+        assert!(tracker.observe(&exp, &key, "a"));
+        assert!(!tracker.observe(&exp, &key, "a"));
+        assert!(!exp.satisfied_expectations(&key), "double-decrement");
+        assert_eq!(tracker.pending(&key), 1);
+        assert!(tracker.observe(&exp, &key, "b"));
+        assert!(exp.satisfied_expectations(&key));
+        // Unknown Pods never lower anything.
+        assert!(!tracker.observe(&exp, &key, "zzz"));
+    }
+
+    #[test]
+    fn term_reset_clears_expectations_and_tracker() {
+        let exp: ControllerExpectations<ObjectKey> = ControllerExpectations::new();
+        let tracker = DeletionTracker::default();
+        let key = ObjectKey::namespaced("ns", "rs");
+        tracker.expect(&exp, &key, ["a".to_owned()]);
+        exp.expect_creations(ObjectKey::namespaced("ns", "other"), 3);
+        assert!(!exp.satisfied_expectations(&key));
+        // What `term_reset_hook` runs at the start of each leadership term.
+        exp.clear();
+        tracker.clear();
+        assert!(exp.satisfied_expectations(&key));
+        assert!(exp.satisfied_expectations(&ObjectKey::namespaced("ns", "other")));
+        assert_eq!(tracker.pending(&key), 0);
+    }
+
+    fn ready_pod(ready_at: i64) -> Arc<PodObj> {
+        let mut p = Pod::default();
+        p.status.conditions = vec![PodCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: Time::from_unix_seconds(ready_at),
+            ..PodCondition::default()
+        }];
+        Arc::new(Kube::new(p))
+    }
+
+    #[test]
+    fn min_ready_requeue_uses_the_earliest_pending_pod() {
+        let mut rs = ReplicaSet::default();
+        rs.spec.min_ready_seconds = 10;
+        rs.status.ready_replicas = 3;
+        rs.status.available_replicas = 1;
+        let now = Time::from_unix_seconds(1_000);
+        // Ready at 995 (5s left), 992 (2s left), 980 (already available).
+        let pods = vec![ready_pod(995), ready_pod(992), ready_pod(980)];
+        let wait = next_availability_check(&rs, &pods, now).unwrap();
+        assert_eq!(wait, Duration::from_secs(3));
+        // Nothing pending → no requeue.
+        rs.status.available_replicas = 3;
+        assert_eq!(next_availability_check(&rs, &pods, now), None);
+    }
+}

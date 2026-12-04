@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use rk_api_core::{Node, ObjectReference, Pod, Service, ServicePort};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-use rk_api_meta::DeleteOptions;
+use rk_api_meta::{DeleteOptions, Preconditions};
 use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -25,7 +25,7 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::resource::Kube;
 use crate::util::{
-    ControllerContext, is_not_found, is_pod_ready, labels_contain, new_controller_ref,
+    ControllerContext, is_conflict, is_not_found, is_pod_ready, labels_contain, new_controller_ref,
 };
 
 /// `kubernetes.io/service-name`.
@@ -104,17 +104,15 @@ pub fn find_port(pod: &Pod, sp: &ServicePort) -> Option<i32> {
         .map(|p| p.container_port)
 }
 
-/// Upstream `ShouldPodBeInEndpoints(pod, includeTerminating = true)`.
+/// Upstream `ShouldPodBeInEndpoints(pod, includeTerminating = true)`
+/// (v1.37 `endpointslice/utils.go`): terminal Pods (`Succeeded` / `Failed`)
+/// are excluded regardless of `restartPolicy`, as are Pods without an IP.
 #[must_use]
 pub fn pod_in_endpoints(pod: &Pod) -> bool {
-    if pod.status.pod_ip.is_empty() && pod.status.pod_ips.is_empty() {
+    if crate::util::is_pod_terminal(pod) {
         return false;
     }
-    match pod.spec.restart_policy.as_str() {
-        "Never" => pod.status.phase != "Failed" && pod.status.phase != "Succeeded",
-        "OnFailure" => pod.status.phase != "Succeeded",
-        _ => true,
-    }
+    !(pod.status.pod_ip.is_empty() && pod.status.pod_ips.is_empty())
 }
 
 fn pod_addresses(pod: &Pod, address_type: &str) -> Vec<String> {
@@ -157,7 +155,9 @@ pub fn pod_to_endpoint(
     node: Option<&Node>,
     address_type: &str,
 ) -> Endpoint {
-    let serving = svc.spec.publish_not_ready_addresses || is_pod_ready(pod);
+    // `serving` always reflects actual Pod readiness; `publishNotReadyAddresses`
+    // only forces `ready` (upstream `podToEndpoint`).
+    let serving = is_pod_ready(pod);
     let terminating = pod.metadata.deletion_timestamp.is_some();
     let ready = svc.spec.publish_not_ready_addresses || (serving && !terminating);
     let zone = node
@@ -199,6 +199,12 @@ pub struct DesiredSlice {
 }
 
 /// Computes the full desired slice set for `svc` over `pods`.
+///
+/// `node_of` resolves a Pod's `spec.nodeName`; for an ordinary Service a Pod
+/// scheduled to a Node that does not exist is skipped (upstream reconciler:
+/// the Service is retried while the endpoint is left out), unless
+/// `publishNotReadyAddresses` explicitly asks to publish it anyway. Use
+/// [`desired_slices_checked`] to learn whether any Pod was skipped.
 #[must_use]
 pub fn desired_slices(
     svc: &Service,
@@ -206,6 +212,18 @@ pub fn desired_slices(
     node_of: &dyn Fn(&str) -> Option<Arc<NodeObj>>,
     max_per_slice: usize,
 ) -> Vec<DesiredSlice> {
+    desired_slices_checked(svc, pods, node_of, max_per_slice).0
+}
+
+/// [`desired_slices`] plus the number of Pods skipped because their Node is
+/// missing.
+#[must_use]
+pub fn desired_slices_checked(
+    svc: &Service,
+    pods: &[Arc<PodObj>],
+    node_of: &dyn Fn(&str) -> Option<Arc<NodeObj>>,
+    max_per_slice: usize,
+) -> (Vec<DesiredSlice>, usize) {
     let max = max_per_slice.clamp(1, MAX_ENDPOINTS_PER_SLICE_LIMIT);
     let selector = svc.spec.selector.clone().unwrap_or_default();
     let mut members: Vec<&Arc<PodObj>> = pods
@@ -214,6 +232,14 @@ pub fn desired_slices(
         .filter(|p| labels_contain(p.metadata.labels_or_empty(), &selector))
         .filter(|p| pod_in_endpoints(p))
         .collect();
+    let mut missing_node = 0usize;
+    if !svc.spec.publish_not_ready_addresses {
+        members.retain(|p| {
+            let missing = !p.spec.node_name.is_empty() && node_of(&p.spec.node_name).is_none();
+            missing_node += usize::from(missing);
+            !missing
+        });
+    }
     members.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     let mut out = Vec::new();
     for address_type in address_types(svc) {
@@ -248,7 +274,7 @@ pub fn desired_slices(
             }
         }
     }
-    out
+    (out, missing_node)
 }
 
 fn slice_labels(svc: &Service) -> BTreeMap<String, String> {
@@ -338,13 +364,35 @@ fn map_pod_event(svc_lister: &Lister<SvcObj>, event: &InformerEvent<PodObj>) -> 
     keys
 }
 
-fn map_slice_event(event: &InformerEvent<SliceObj>) -> Option<ObjectKey> {
-    let slice = event.object();
-    if !is_managed_slice(slice) {
-        return None;
-    }
+fn slice_service_key(slice: &EndpointSlice) -> Option<ObjectKey> {
     let svc = slice.metadata.label(SERVICE_NAME_LABEL)?;
     Some(ObjectKey::namespaced(&slice.metadata.namespace, svc))
+}
+
+/// Upstream `onEndpointSliceAdd/Update/Delete`: on update, when the
+/// `kubernetes.io/service-name` label changed, BOTH the previous and the new
+/// Service are enqueued; when `managed-by` changed (e.g. away from this
+/// controller) the previously associated Service is enqueued so it
+/// immediately recreates its slices.
+fn map_slice_event(event: &InformerEvent<SliceObj>) -> Vec<ObjectKey> {
+    let slice = event.object();
+    let mut keys = Vec::new();
+    if let Some(old) = event.old_object() {
+        let svc_changed =
+            old.metadata.label(SERVICE_NAME_LABEL) != slice.metadata.label(SERVICE_NAME_LABEL);
+        let managed_changed = is_managed_slice(old) != is_managed_slice(slice)
+            || old.metadata.label(MANAGED_BY_LABEL) != slice.metadata.label(MANAGED_BY_LABEL);
+        if svc_changed || managed_changed {
+            keys.extend(slice_service_key(slice));
+            keys.extend(slice_service_key(old));
+            keys.dedup();
+            return keys;
+        }
+    }
+    if is_managed_slice(slice) {
+        keys.extend(slice_service_key(slice));
+    }
+    keys
 }
 
 impl<C, S> EndpointSliceController<C, S>
@@ -385,7 +433,7 @@ where
         let ctrl = Controller::new(self, config)?;
         ctrl.watch_informer_keys(svc_informer);
         ctrl.watch_informer_many(pod_informer, move |ev| map_pod_event(&svc_lister, ev));
-        ctrl.watch_informer(slice_informer, map_slice_event);
+        ctrl.watch_informer_many(slice_informer, map_slice_event);
         ctrl.wait_for_informer_sync(node_informer);
         Ok(ctrl)
     }
@@ -400,7 +448,16 @@ where
             .collect()
     }
 
+    /// Deletes a stale slice with a `uid` precondition so a same-name slice
+    /// recreated after the cache snapshot is never deleted.
     async fn delete_slice(&self, slice: &EndpointSlice) -> Result<(), ControllerError> {
+        let opts = DeleteOptions {
+            preconditions: Some(Box::new(Preconditions {
+                uid: Some(slice.metadata.uid.clone()),
+                resource_version: None,
+            })),
+            ..DeleteOptions::default()
+        };
         match self
             .ctx
             .sink
@@ -408,12 +465,12 @@ where
                 &self.ctx.request,
                 NamespaceScope::namespaced(slice.metadata.namespace.clone()),
                 &slice.metadata.name,
-                &DeleteOptions::default(),
+                &opts,
             )
             .await
         {
             Ok(_) => Ok(()),
-            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) if is_not_found(&e) || is_conflict(&e) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -456,7 +513,8 @@ where
                 node_lister.get_cluster(name)
             }
         };
-        let desired = desired_slices(&svc, &pods, &node_of, self.max_per_slice);
+        let (desired, missing_node) =
+            desired_slices_checked(&svc, &pods, &node_of, self.max_per_slice);
         let labels = slice_labels(&svc);
         let uid = svc.metadata.uid.as_str();
 
@@ -505,6 +563,14 @@ where
         }
         for stale in unmatched_existing {
             self.delete_slice(&stale).await?;
+        }
+        if missing_node > 0 {
+            // Upstream returns an error so the Service is retried until the
+            // Node shows up (or the Pod is garbage-collected).
+            return Err(ControllerError::reconcile(format!(
+                "skipped {missing_node} Pod(s) for Service {}/{}: Node not found",
+                svc.metadata.namespace, svc.metadata.name
+            )));
         }
         Ok(ReconcileAction::Done)
     }
@@ -621,8 +687,75 @@ mod tests {
         let p = pod("p", "10.0.0.5", false, Some(1));
         let ep = pod_to_endpoint(&p, &s, None, "IPv4");
         assert_eq!(ep.conditions.ready, Some(true));
-        assert_eq!(ep.conditions.serving, Some(true));
+        // `serving` tracks real readiness, never forced by publishNotReady.
+        assert_eq!(ep.conditions.serving, Some(false));
         assert_eq!(ep.conditions.terminating, Some(false));
+    }
+
+    #[test]
+    fn terminal_pods_excluded_regardless_of_restart_policy() {
+        for policy in ["Always", "OnFailure", "Never", ""] {
+            for phase_ in ["Succeeded", "Failed"] {
+                let mut p = (*pod("p", "10.0.0.5", true, Some(1))).clone();
+                p.spec.restart_policy = policy.to_owned();
+                p.status.phase = phase_.to_owned();
+                assert!(!pod_in_endpoints(&p), "{policy}/{phase_}");
+            }
+        }
+        assert!(pod_in_endpoints(&pod("p", "10.0.0.5", true, Some(1))));
+    }
+
+    #[test]
+    fn pods_on_missing_nodes_skipped_unless_publish_not_ready() {
+        let mut s = svc(&[("app", "web")]);
+        let mut on_ghost = (*pod("ghost", "10.0.0.7", true, Some(80))).clone();
+        on_ghost.spec.node_name = "gone".to_owned();
+        let pods = vec![Arc::new(on_ghost), pod("ok", "10.0.0.8", true, Some(80))];
+        let none = |_: &str| None;
+        let (out, missing) = desired_slices_checked(&s, &pods, &none, 100);
+        assert_eq!(missing, 1);
+        assert_eq!(out.iter().map(|d| d.endpoints.len()).sum::<usize>(), 1);
+        s.spec.publish_not_ready_addresses = true;
+        let (out, missing) = desired_slices_checked(&s, &pods, &none, 100);
+        assert_eq!(missing, 0);
+        assert_eq!(out.iter().map(|d| d.endpoints.len()).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn slice_relabel_enqueues_old_and_new_service() {
+        let mut old = EndpointSlice::default();
+        old.metadata.namespace = "ns".to_owned();
+        old.metadata.labels = Some(
+            [
+                (SERVICE_NAME_LABEL.to_owned(), "a".to_owned()),
+                (MANAGED_BY_LABEL.to_owned(), MANAGED_BY_VALUE.to_owned()),
+            ]
+            .into(),
+        );
+        let mut new = old.clone();
+        new.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(SERVICE_NAME_LABEL.to_owned(), "b".to_owned());
+        let ev = InformerEvent::Modified {
+            old: Arc::new(Kube(old.clone())),
+            new: Arc::new(Kube(new)),
+        };
+        let keys = map_slice_event(&ev);
+        assert!(keys.contains(&ObjectKey::namespaced("ns", "a")));
+        assert!(keys.contains(&ObjectKey::namespaced("ns", "b")));
+        // managed-by moved away from this controller: old Service still synced.
+        let mut foreign = old.clone();
+        foreign
+            .metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert(MANAGED_BY_LABEL.to_owned(), "someone-else".to_owned());
+        let ev = InformerEvent::Modified {
+            old: Arc::new(Kube(old)),
+            new: Arc::new(Kube(foreign)),
+        };
+        assert_eq!(map_slice_event(&ev), vec![ObjectKey::namespaced("ns", "a")]);
     }
 
     #[test]

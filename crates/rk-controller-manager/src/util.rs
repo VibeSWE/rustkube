@@ -89,11 +89,40 @@ pub fn is_conflict(err: &ControllerError) -> bool {
     err.client_error().is_some_and(ClientError::is_conflict)
 }
 
-/// `true` if a controller error wraps a client `Forbidden` (e.g. creation in a
-/// terminating namespace).
+/// `true` if a controller error wraps a client `Forbidden` (any cause:
+/// ResourceQuota, RBAC, admission, terminating namespace, ...).
+///
+/// Controllers must NOT treat this as a benign skip; use
+/// [`is_namespace_terminating`] for the one terminal admission denial.
 #[must_use]
 pub fn is_forbidden(err: &ControllerError) -> bool {
     err.client_error().is_some_and(ClientError::is_forbidden)
+}
+
+/// Upstream `v1.NamespaceTerminatingCause` status cause type.
+pub const NAMESPACE_TERMINATING_CAUSE: &str = "NamespaceTerminating";
+
+/// Upstream `apierrors.HasStatusCause(err, v1.NamespaceTerminatingCause)`:
+/// `true` only when the API server rejected a create because the target
+/// namespace is terminating (namespace-lifecycle admission). Ordinary
+/// `403 Forbidden` errors (ResourceQuota, RBAC, webhooks) return `false` so
+/// they surface as failures and retry with backoff.
+#[must_use]
+pub fn is_namespace_terminating(err: &ControllerError) -> bool {
+    err.client_error()
+        .is_some_and(client_error_is_namespace_terminating)
+}
+
+/// [`is_namespace_terminating`] over a raw [`ClientError`].
+#[must_use]
+pub fn client_error_is_namespace_terminating(err: &ClientError) -> bool {
+    err.status()
+        .and_then(|s| s.details.as_deref())
+        .is_some_and(|d| {
+            d.causes
+                .iter()
+                .any(|c| c.reason == NAMESPACE_TERMINATING_CAUSE)
+        })
 }
 
 /// Returns the controlling owner reference (`controller: true`), if any.
@@ -605,6 +634,38 @@ mod tests {
             .map(|p| p.metadata.name.clone())
             .collect();
         assert_eq!(order, ["unassigned", "pending", "rnr", "new", "old"]);
+    }
+
+    fn status_error(code: i32, causes: &[&str]) -> ControllerError {
+        let details = (!causes.is_empty()).then(|| {
+            Box::new(rk_api_meta::StatusDetails {
+                causes: causes
+                    .iter()
+                    .map(|c| rk_api_meta::StatusCause {
+                        reason: (*c).to_owned(),
+                        ..rk_api_meta::StatusCause::default()
+                    })
+                    .collect(),
+                ..rk_api_meta::StatusDetails::default()
+            })
+        });
+        ControllerError::from(ClientError::from_status(rk_api_meta::Status {
+            code,
+            reason: "Forbidden".to_owned(),
+            details,
+            ..rk_api_meta::Status::default()
+        }))
+    }
+
+    #[test]
+    fn only_namespace_terminating_cause_is_terminal() {
+        let quota = status_error(403, &[]);
+        assert!(is_forbidden(&quota));
+        assert!(!is_namespace_terminating(&quota));
+        let other_cause = status_error(403, &["FieldValueForbidden"]);
+        assert!(!is_namespace_terminating(&other_cause));
+        let terminating = status_error(403, &[NAMESPACE_TERMINATING_CAUSE]);
+        assert!(is_namespace_terminating(&terminating));
     }
 
     #[test]

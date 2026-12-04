@@ -10,21 +10,32 @@
 //!   [`FencedWriteClient`] is supplied).
 //! * `--dry-run`: every mutation is recorded by a shared [`DryRunWriteSink`]
 //!   and nothing reaches the API server (leader election is skipped too).
-//! * Per-controller graceful shutdown ([`ManagerHandle::stop_controller`])
-//!   and whole-manager drain ([`ManagerHandle::shutdown`]).
+//! * Per-controller graceful shutdown ([`ManagerHandle::stop_controller`]):
+//!   every controller runs under its OWN per-term stop signal (fired by its
+//!   own stop request or by loss of the shared term), so stopping one
+//!   controller drains only that controller and never revokes the shared
+//!   [`LeaseTerm`] or disturbs its siblings. Whole-manager drain
+//!   ([`ManagerHandle::shutdown`]) also reports the Lease release outcome.
+//! * Unique default leader identity ([`default_holder_identity`]:
+//!   `<hostname>_<uuid>`), so two managers never share a holder identity.
+//! * Garbage-collector coverage for EVERY kind in the [`ResourceRegistry`]:
+//!   typed informers for the shared built-in caches plus metadata monitors
+//!   for every other registered kind, including kinds registered while the
+//!   manager runs.
 
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_core::{ConfigMap, Namespace, Node, Pod, Secret, Service, ServiceAccount};
 use rk_api_discovery::EndpointSlice;
-use rk_client_api::{Identity, RequestContext, RkClient};
+use rk_client_api::{GroupVersionResource, Identity, RequestContext, ResourceObject, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ControllerStats,
     DryRunWriteSink, FencedWriteClient, LeaderElectionConfig, LeaseElector, LeaseTerm,
@@ -33,11 +44,13 @@ use rk_controller_runtime::{
 use rk_informer::{
     FactoryHandle, SharedIndexInformer, SharedInformerFactory, ShutdownController, ShutdownSignal,
 };
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::deployment::DeploymentController;
 use crate::endpointslice::{DEFAULT_MAX_ENDPOINTS_PER_SLICE, EndpointSliceController};
-use crate::gc::{GarbageCollector, GcState, watch_kind};
+use crate::gc::{GarbageCollector, GcKey, GcState, watch_kind};
+use crate::gc_monitor;
 use crate::namespace::{DEFAULT_CONTENT_REQUEUE, NamespaceController};
 use crate::registry::ResourceRegistry;
 use crate::replicaset::ReplicaSetController;
@@ -150,6 +163,49 @@ impl Default for ControllerManagerConfig {
     }
 }
 
+/// Upstream default leader-election identity: `<hostname>_<uuid>`.
+///
+/// Unique per call (process id, wall-clock nanoseconds, a process-wide
+/// counter, and per-call randomly keyed hashing), so two
+/// [`ControllerManager`] instances — even in one process on one host — never
+/// share a holder identity and can never both believe they hold the Lease.
+#[must_use]
+pub fn default_holder_identity() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|h| h.trim().to_owned())
+                .filter(|h| !h.is_empty())
+        })
+        .unwrap_or_else(|| "localhost".to_owned());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let word = |salt: u64| {
+        std::collections::hash_map::RandomState::new().hash_one((
+            std::process::id(),
+            nanos,
+            seq,
+            salt,
+        ))
+    };
+    let (hi, lo) = (word(0x9e37_79b9), word(0x7f4a_7c15));
+    format!(
+        "{host}_{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        hi >> 32,
+        (hi >> 16) & 0xffff,
+        hi & 0x0fff,
+        ((lo >> 48) & 0x3fff) | 0x8000,
+        lo & 0xffff_ffff_ffff
+    )
+}
+
 #[cold]
 #[inline(never)]
 fn bad_flag(msg: String) -> ControllerError {
@@ -203,8 +259,9 @@ impl ControllerManagerConfig {
     /// Parses upstream-style flags: `--dry-run[=bool]`, `--controllers=*,-gc`,
     /// `--concurrent-syncs=N`, `--max-endpoints-per-slice=N`,
     /// `--leader-elect[=bool]`, `--leader-elect-resource-name=`,
-    /// `--leader-elect-resource-namespace=`, `--leader-elect-identity=`,
-    /// `--root-ca-pem=` (inline PEM).
+    /// `--leader-elect-resource-namespace=`, `--leader-elect-identity=`
+    /// (default: a unique [`default_holder_identity`]), `--root-ca-pem=`
+    /// (inline PEM).
     pub fn parse_args<I, A>(args: I) -> Result<Self, ControllerError>
     where
         I: IntoIterator<Item = A>,
@@ -220,7 +277,7 @@ impl ControllerManagerConfig {
         let (mut le_ns, mut le_name, mut le_id) = (
             "kube-system".to_owned(),
             "kube-controller-manager".to_owned(),
-            "kube-controller-manager".to_owned(),
+            default_holder_identity(),
         );
         for arg in args {
             let arg = arg.as_str();
@@ -263,13 +320,15 @@ impl ControllerManagerConfig {
 }
 
 type RunFuture = Pin<Box<dyn Future<Output = Result<ControllerStats, ControllerError>> + Send>>;
+type RunResult = Result<ControllerStats, ControllerError>;
+type Hook = Arc<dyn Fn() + Send + Sync>;
 
 /// Object-safe view over a typed [`Controller`] (one per controller, not per item).
 trait Runnable: Send + Sync {
     fn run(self: Arc<Self>, shutdown: ShutdownSignal) -> RunFuture;
-    fn run_with_lease(self: Arc<Self>, term: LeaseTerm) -> RunFuture;
-    fn stop(&self);
     fn stats(&self) -> ControllerStats;
+    /// `true` while the controller's active workqueue accepts items.
+    fn queue_active(&self) -> bool;
 }
 
 impl<K, R> Runnable for Controller<K, R>
@@ -281,24 +340,29 @@ where
         Box::pin(async move { Controller::run(&self, shutdown).await })
     }
 
-    fn run_with_lease(self: Arc<Self>, term: LeaseTerm) -> RunFuture {
-        Box::pin(async move { Controller::run_with_lease(&self, term).await })
-    }
-
-    fn stop(&self) {
-        self.queue().shut_down();
-    }
-
     fn stats(&self) -> ControllerStats {
         Controller::stats(self)
+    }
+
+    fn queue_active(&self) -> bool {
+        !self.queue().shutting_down()
     }
 }
 
 struct Entry {
     name: ControllerName,
     ctrl: Arc<dyn Runnable>,
+    /// This controller's own stop request (never shared with siblings).
     stop: ShutdownController,
     stopped: Arc<AtomicBool>,
+    /// `true` while no leader-elected run of this controller is active.
+    idle: Arc<watch::Sender<bool>>,
+    /// Result of the run drained by [`ManagerHandle::stop_controller`].
+    last: Arc<Mutex<Option<RunResult>>>,
+    /// Run before every leadership term (e.g. reset expectations).
+    pre_term: Option<Hook>,
+    /// Run once the term's workqueue is active (e.g. GC reseed).
+    post_activate: Option<Hook>,
 }
 
 /// Results of a finished controller run.
@@ -313,22 +377,25 @@ pub struct ShutdownReport {
     pub elector: Option<Result<(), ControllerError>>,
     /// Reflector errors reported while stopping the shared informers.
     pub informer_errors: Vec<ControllerError>,
+    /// Outcome of releasing the leader Lease on shutdown (`None` without
+    /// leader election). A failed release is reported, never discarded.
+    pub lease_release: Option<Result<bool, ControllerError>>,
 }
 
 impl ShutdownReport {
-    /// `true` when every controller, the elector, and every informer exited cleanly.
+    /// `true` when every controller, the elector, the Lease release, and
+    /// every informer exited cleanly.
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.controllers.iter().all(|(_, r)| r.is_ok())
             && self.elector.as_ref().is_none_or(Result::is_ok)
+            && self.lease_release.as_ref().is_none_or(Result::is_ok)
             && self.informer_errors.is_empty()
     }
 }
 
-type LeaderTask = (
-    JoinHandle<Result<(), ControllerError>>,
-    Arc<Mutex<RunResults>>,
-);
+type ElectorOutcome = (Result<(), ControllerError>, Result<bool, ControllerError>);
+type LeaderTask = (JoinHandle<ElectorOutcome>, Arc<Mutex<RunResults>>);
 
 /// The controller manager builder.
 pub struct ControllerManager<C, F = NoFencing> {
@@ -348,11 +415,35 @@ impl<C, F> fmt::Debug for ControllerManager<C, F> {
 
 impl<C: RkClient + Clone + 'static> ControllerManager<C, NoFencing> {
     /// Creates a manager over `client`.
+    ///
+    /// With leader election and no [`Self::with_fencing`] client, writes use
+    /// the term's pre-dispatch write gate only; prefer
+    /// [`ControllerManager::new_fenced`] when the client can validate a
+    /// [`rk_controller_runtime::FencingToken`] at the commit boundary.
     #[must_use]
     pub const fn new(client: C, config: ControllerManagerConfig) -> Self {
         Self {
             client,
             fencing: None,
+            config,
+        }
+    }
+}
+
+impl<C> ControllerManager<C, C>
+where
+    C: RkClient + FencedWriteClient + Clone + 'static,
+{
+    /// Creates a manager whose leader-elected writes go through
+    /// [`rk_controller_runtime::FencedWriteSink`] over `client` itself, so
+    /// every mutation carries the current term's fencing token
+    /// (`holderIdentity`, Lease UID, `acquireTime`, `leaseTransitions`) and is
+    /// validated at the commit boundary.
+    #[must_use]
+    pub fn new_fenced(client: C, config: ControllerManagerConfig) -> Self {
+        Self {
+            fencing: Some(client.clone()),
+            client,
             config,
         }
     }
@@ -399,23 +490,44 @@ where
     K: Eq + core::hash::Hash + Clone + Send + Sync + 'static,
     R: Reconciler<K>,
 {
+    entry_arc(name, Arc::new(ctrl))
+}
+
+fn entry_arc<K, R>(name: ControllerName, ctrl: Arc<Controller<K, R>>) -> Entry
+where
+    K: Eq + core::hash::Hash + Clone + Send + Sync + 'static,
+    R: Reconciler<K>,
+{
     Entry {
         name,
-        ctrl: Arc::new(ctrl),
+        ctrl,
         stop: ShutdownController::new(),
         stopped: Arc::new(AtomicBool::new(false)),
+        idle: Arc::new(watch::Sender::new(true)),
+        last: Arc::default(),
+        pre_term: None,
+        post_activate: None,
     }
 }
 
 fn gc_watch<T, C, S>(
-    ctrl: &Controller<crate::gc::GcKey, GarbageCollector<C, S>>,
+    ctrl: &Controller<GcKey, GarbageCollector<C, S>>,
     inf: &SharedIndexInformer<Kube<T>>,
+    typed: &mut Vec<GroupVersionResource>,
 ) where
     T: ApiKind,
     C: RkClient + Clone + 'static,
     S: rk_controller_runtime::WriteSink + Clone + 'static,
 {
     watch_kind(ctrl, inf);
+    typed.push(Kube::<T>::gvr());
+}
+
+/// Garbage-collector wiring produced by [`ControllerManager::build_controllers`].
+struct GcWiring {
+    state: GcState,
+    /// GVRs already fed by typed shared informers.
+    typed: Vec<GroupVersionResource>,
 }
 
 impl<C, F> ControllerManager<C, F>
@@ -457,7 +569,7 @@ where
         &self,
         inf: &Informers,
         sink: &ManagerWriteSink<C, F>,
-        gc_state: &mut Option<GcState>,
+        gc_wiring: &mut Option<GcWiring>,
     ) -> Result<Vec<Entry>, ControllerError> {
         let cfg = &self.config;
         let ctx = ControllerContext::new(
@@ -481,7 +593,10 @@ where
                         &inf.pods,
                         ControllerExpectations::new(),
                     );
-                    entry(name, r.into_controller(config, &inf.rss, &inf.pods)?)
+                    let reset = r.term_reset_hook();
+                    let mut e = entry(name, r.into_controller(config, &inf.rss, &inf.pods)?);
+                    e.pre_term = Some(Arc::new(reset));
+                    e
                 }
                 ControllerName::Deployment => {
                     let r = DeploymentController::new(ctx.clone(), &inf.deps, &inf.rss, &inf.pods);
@@ -520,17 +635,26 @@ where
                 }
                 ControllerName::GarbageCollector => {
                     let gc = GarbageCollector::new(ctx.clone(), cfg.registry.clone());
-                    *gc_state = Some(gc.state());
+                    let state = gc.state();
                     let ctrl = gc.into_controller(config)?;
-                    gc_watch(&ctrl, &inf.pods);
-                    gc_watch(&ctrl, &inf.rss);
-                    gc_watch(&ctrl, &inf.deps);
-                    gc_watch(&ctrl, &inf.svcs);
-                    gc_watch(&ctrl, &inf.slices);
-                    gc_watch(&ctrl, &inf.cms);
-                    gc_watch(&ctrl, &inf.secrets);
-                    gc_watch(&ctrl, &inf.sas);
-                    entry(name, ctrl)
+                    let mut typed = Vec::new();
+                    gc_watch(&ctrl, &inf.pods, &mut typed);
+                    gc_watch(&ctrl, &inf.rss, &mut typed);
+                    gc_watch(&ctrl, &inf.deps, &mut typed);
+                    gc_watch(&ctrl, &inf.svcs, &mut typed);
+                    gc_watch(&ctrl, &inf.nodes, &mut typed);
+                    gc_watch(&ctrl, &inf.slices, &mut typed);
+                    gc_watch(&ctrl, &inf.nss, &mut typed);
+                    gc_watch(&ctrl, &inf.sas, &mut typed);
+                    gc_watch(&ctrl, &inf.cms, &mut typed);
+                    gc_watch(&ctrl, &inf.secrets, &mut typed);
+                    let reseed = state.clone();
+                    let mut e = entry_arc(name, ctrl);
+                    e.post_activate = Some(Arc::new(move || {
+                        reseed.enqueue_all(reseed.reseed_keys());
+                    }));
+                    *gc_wiring = Some(GcWiring { state, typed });
+                    e
                 }
             };
             out.push(e);
@@ -548,10 +672,28 @@ where
         let slot = TermSlot::default();
         let dry_run = DryRunWriteSink::new();
         let sink = self.build_sink(&slot, &dry_run);
-        let mut gc_state = None;
-        let entries = self.build_controllers(&inf, &sink, &mut gc_state)?;
+        let mut gc_wiring = None;
+        let entries = self.build_controllers(&inf, &sink, &mut gc_wiring)?;
         let informers = factory.start()?;
         let global = ShutdownController::new();
+        let gc_monitors = gc_wiring.as_ref().map(|w| {
+            // Count the initial monitors BEFORE any controller runs so the
+            // collector is gated until the whole graph is populated.
+            let initial = gc_monitor::untyped_kinds(&self.config.registry, &w.typed);
+            for _ in &initial {
+                w.state.monitor_started();
+            }
+            tokio::spawn(gc_monitor::supervise(
+                self.client.clone(),
+                self.config.request.clone(),
+                self.config.registry.clone(),
+                w.state.clone(),
+                w.typed.clone(),
+                initial,
+                global.signal(),
+            ))
+        });
+        let gc_state = gc_wiring.map(|w| w.state);
         let entries: Arc<[Entry]> = Arc::from(entries);
         let elector = match (&self.config.leader_election, self.config.dry_run) {
             (Some(le), false) => Some(Arc::new(LeaseElector::new(
@@ -560,10 +702,7 @@ where
             )?)),
             _ => None,
         };
-        let mut tasks: BTreeMap<
-            ControllerName,
-            JoinHandle<Result<ControllerStats, ControllerError>>,
-        > = BTreeMap::new();
+        let mut tasks: BTreeMap<ControllerName, JoinHandle<RunResult>> = BTreeMap::new();
         let leader_task = if let Some(elector) = elector.clone() {
             let entries = Arc::clone(&entries);
             let slot = slot.clone();
@@ -584,8 +723,8 @@ where
                         }
                     })
                     .await;
-                let _released = elector.release().await;
-                res
+                let released = elector.release().await;
+                (res, released)
             });
             Some((task, results))
         } else {
@@ -606,6 +745,7 @@ where
             _factory: Box::new(factory),
             dry_run: self.config.dry_run.then_some(dry_run),
             gc_state,
+            gc_monitors,
             slot,
             elector: elector.map(|e| e as Arc<dyn LeaderView>),
             registry: self.config.registry.clone(),
@@ -613,7 +753,29 @@ where
     }
 }
 
+/// Fires `hook` once `ctrl`'s workqueue for the current run is active
+/// (bounded by the run's own stop signal).
+async fn after_activation(ctrl: Arc<dyn Runnable>, hook: Hook, mut stop: ShutdownSignal) {
+    loop {
+        if ctrl.queue_active() {
+            hook();
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+}
+
 /// Runs every not-stopped controller for one leadership term.
+///
+/// Each controller gets its own per-term [`ShutdownController`], fired by
+/// EITHER that controller's own stop request OR loss of the shared term. The
+/// controller itself runs without owning the [`LeaseTerm`] (writes stay gated
+/// by the term through the [`ManagerWriteSink`]), so draining one controller
+/// can never revoke the shared term or cancel its siblings.
 async fn lead_term(entries: &[Entry], term: LeaseTerm) -> RunResults {
     let mut set = tokio::task::JoinSet::new();
     let mut ids = Vec::new();
@@ -621,30 +783,55 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm) -> RunResults {
         .iter()
         .filter(|e| !e.stopped.load(Ordering::Acquire))
     {
+        if let Some(h) = &e.pre_term {
+            h();
+        }
+        e.idle.send_replace(false);
         let ctrl = Arc::clone(&e.ctrl);
         let mut stop = e.stop.signal();
-        let t = term.clone();
+        let term = term.clone();
+        let post = e.post_activate.clone();
+        let (stopped, idle, last) = (
+            Arc::clone(&e.stopped),
+            Arc::clone(&e.idle),
+            Arc::clone(&e.last),
+        );
         let name = e.name;
         let handle = set.spawn(async move {
-            let stopper = Arc::clone(&ctrl);
-            let mut fut = ctrl.run_with_lease(t);
+            let run_ctl = ShutdownController::new();
+            if let Some(hook) = post {
+                tokio::spawn(after_activation(Arc::clone(&ctrl), hook, run_ctl.signal()));
+            }
+            let mut fut = Arc::clone(&ctrl).run(run_ctl.signal());
             let res = tokio::select! {
                 r = &mut fut => r,
-                () = stop.cancelled() => {
-                    stopper.stop();
+                () = async {
+                    tokio::select! {
+                        () = stop.cancelled() => {}
+                        () = term.wait_until_lost() => {}
+                    }
+                } => {
+                    run_ctl.shutdown();
                     fut.await
                 }
             };
-            (name, res)
+            let drained_by_stop = stopped.load(Ordering::Acquire);
+            if drained_by_stop {
+                *last.lock().unwrap_or_else(PoisonError::into_inner) = Some(res.clone());
+            }
+            idle.send_replace(true);
+            (name, (!drained_by_stop).then_some(res))
         });
-        ids.push((handle.id(), name));
+        ids.push((handle.id(), name, Arc::clone(&e.idle)));
     }
     let mut out = Vec::with_capacity(set.len());
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok(r) => out.push(r),
+            Ok((name, Some(r))) => out.push((name, r)),
+            Ok((_, None)) => {}
             Err(e) => {
-                if let Some((_, name)) = ids.iter().find(|(id, _)| *id == e.id()) {
+                if let Some((_, name, idle)) = ids.iter().find(|(id, _, _)| *id == e.id()) {
+                    idle.send_replace(true);
                     out.push((
                         *name,
                         Err(ControllerError::cancelled(format!(
@@ -659,9 +846,7 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm) -> RunResults {
     out
 }
 
-fn join_result(
-    r: Result<Result<ControllerStats, ControllerError>, tokio::task::JoinError>,
-) -> Result<ControllerStats, ControllerError> {
+fn join_result(r: Result<RunResult, tokio::task::JoinError>) -> RunResult {
     r.unwrap_or_else(|e| {
         Err(ControllerError::cancelled(format!(
             "controller task failed: {e}"
@@ -688,7 +873,7 @@ impl<C: RkClient> LeaderView for LeaseElector<C> {
 /// Handle to a running manager.
 pub struct ManagerHandle {
     entries: Arc<[Entry]>,
-    tasks: BTreeMap<ControllerName, JoinHandle<Result<ControllerStats, ControllerError>>>,
+    tasks: BTreeMap<ControllerName, JoinHandle<RunResult>>,
     leader_task: Option<LeaderTask>,
     global: ShutdownController,
     informers: Option<FactoryHandle>,
@@ -696,6 +881,7 @@ pub struct ManagerHandle {
     _factory: Box<dyn core::any::Any + Send + Sync>,
     dry_run: Option<DryRunWriteSink>,
     gc_state: Option<GcState>,
+    gc_monitors: Option<JoinHandle<()>>,
     slot: TermSlot,
     elector: Option<Arc<dyn LeaderView>>,
     registry: ResourceRegistry,
@@ -766,21 +952,28 @@ impl ManagerHandle {
         }
     }
 
-    /// Gracefully stops one controller (drains in-flight work) and returns
-    /// its result when it was running outside leader election.
-    pub async fn stop_controller(
-        &mut self,
-        name: ControllerName,
-    ) -> Option<Result<ControllerStats, ControllerError>> {
+    /// Gracefully stops ONE controller and waits for it to drain, returning
+    /// its run result (`None` if it was not running).
+    ///
+    /// Only that controller's own stop signal fires: the shared leadership
+    /// [`LeaseTerm`] is never revoked and sibling controllers keep running
+    /// in the same term. A stopped controller is not restarted in later
+    /// terms.
+    pub async fn stop_controller(&mut self, name: ControllerName) -> Option<RunResult> {
         let e = self.entries.iter().find(|e| e.name == name)?;
         e.stopped.store(true, Ordering::Release);
         e.stop.shutdown();
-        let task = self.tasks.remove(&name)?;
-        Some(join_result(task.await))
+        if let Some(task) = self.tasks.remove(&name) {
+            return Some(join_result(task.await));
+        }
+        let mut idle = e.idle.subscribe();
+        // `Err` only if the leader task is gone, which also means idle.
+        drop(idle.wait_for(|v| *v).await);
+        e.last.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    /// Stops every controller, the elector (releasing the lease), and the
-    /// shared informers.
+    /// Stops every controller, the GC monitors, the elector (releasing the
+    /// lease — any release failure is reported), and the shared informers.
     pub async fn shutdown(mut self) -> ShutdownReport {
         self.global.shutdown();
         for e in self.entries.iter() {
@@ -792,22 +985,38 @@ impl ManagerHandle {
             report.controllers.push((name, join_result(task.await)));
         }
         if let Some((task, results)) = self.leader_task.take() {
-            report.elector = Some(
-                task.await
-                    .unwrap_or_else(|e| Err(ControllerError::cancelled(e.to_string()))),
-            );
+            let (elector, released) = task.await.unwrap_or_else(|e| {
+                let err = ControllerError::cancelled(e.to_string());
+                (Err(err.clone()), Err(err))
+            });
+            report.elector = Some(elector);
+            report.lease_release = Some(released);
             report.controllers.extend(core::mem::take(
                 &mut *results.lock().unwrap_or_else(PoisonError::into_inner),
             ));
+            for e in self.entries.iter() {
+                if let Some(r) = e.last.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    report.controllers.push((e.name, r));
+                }
+            }
+        }
+        if let Some(m) = self.gc_monitors.take() {
+            if let Err(e) = m.await {
+                report
+                    .informer_errors
+                    .push(ControllerError::cancelled(format!(
+                        "gc monitors failed: {e}"
+                    )));
+            }
         }
         if let Some(h) = self.informers.take() {
-            report.informer_errors = h
-                .shutdown_and_join()
-                .await
-                .into_iter()
-                .filter_map(Result::err)
-                .map(ControllerError::from)
-                .collect();
+            report.informer_errors.extend(
+                h.shutdown_and_join()
+                    .await
+                    .into_iter()
+                    .filter_map(Result::err)
+                    .map(ControllerError::from),
+            );
         }
         report
     }
@@ -847,6 +1056,29 @@ mod tests {
             only.map(|c| c.controllers).ok(),
             Some(vec![ControllerName::ReplicaSet, ControllerName::Deployment])
         );
+    }
+
+    #[test]
+    fn default_holder_identity_is_unique_and_host_prefixed() {
+        let a = default_holder_identity();
+        let b = default_holder_identity();
+        assert_ne!(a, b);
+        let (host, id) = a.rsplit_once('_').unwrap_or_default();
+        assert!(!host.is_empty());
+        assert_eq!(id.len(), 36, "{a}");
+        let c1 = ControllerManagerConfig::parse_args(["--leader-elect"]);
+        let c2 = ControllerManagerConfig::parse_args(["--leader-elect"]);
+        let id1 = c1
+            .ok()
+            .and_then(|c| c.leader_election)
+            .map(|l| l.holder_identity);
+        let id2 = c2
+            .ok()
+            .and_then(|c| c.leader_election)
+            .map(|l| l.holder_identity);
+        assert!(id1.is_some() && id2.is_some());
+        assert_ne!(id1, id2, "two managers must never share a default identity");
+        assert_ne!(id1.as_deref(), Some("kube-controller-manager"));
     }
 
     #[test]

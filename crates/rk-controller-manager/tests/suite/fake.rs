@@ -19,7 +19,9 @@ use rk_api_core::{
     ConfigMap, Namespace, Node, Pod, PodCondition, PodIP, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
-use rk_api_meta::{ListMeta, ObjectMeta, Status, Time};
+use rk_api_meta::{
+    ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
+};
 use rk_client_api::mock::{MockWatchHandle, MockWatchStream};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
@@ -28,6 +30,7 @@ use rk_client_api::{
     PatchType, RawObject, RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions,
     WatchOptions, watch_typed_mapped,
 };
+use rk_controller_manager::resource::{decode_object_meta, encode_message};
 use rk_controller_manager::{ApiKind, Kube};
 use rk_controller_runtime::{ControllerError, FencedWriteClient, FencingToken};
 
@@ -112,6 +115,58 @@ obj_impl!(Secret,);
 obj_impl!(ServiceAccount,);
 obj_impl!(EndpointSlice,);
 
+/// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
+/// `Job`), served so the garbage collector's metadata monitors have
+/// something to watch beyond the typed informers.
+#[derive(Clone)]
+pub(crate) struct Generic(pub(crate) PartialObjectMetadata);
+
+impl Obj for Generic {
+    fn meta(&self) -> &ObjectMeta {
+        &self.0.metadata
+    }
+    fn meta_mut(&mut self) -> &mut ObjectMeta {
+        &mut self.0.metadata
+    }
+    fn encode_json(&self) -> EncodedBody {
+        encode_message(&self.0, ContentFormat::Json).unwrap()
+    }
+    fn clone_box(&self) -> Box<dyn Obj> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn take_status(&mut self, _from: &dyn Obj) {}
+    fn spec_eq(&self, _other: &dyn Obj) -> bool {
+        true
+    }
+}
+
+/// `batch/v1` `Job` as a [`Generic`] metadata-only object.
+pub(crate) fn job(ns: &str, name: &str) -> Generic {
+    Generic(PartialObjectMetadata {
+        type_meta: TypeMeta {
+            api_version: "batch/v1".to_owned(),
+            kind: "Job".to_owned(),
+        },
+        metadata: ObjectMeta {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+    })
+}
+
+fn decode_generic(body: &EncodedBody) -> Result<Box<dyn Obj>, ClientError> {
+    let mut g = job("", "");
+    g.0.metadata = decode_object_meta(body)?;
+    Ok(Box::new(g))
+}
+
 type DecodeFn = fn(&EncodedBody) -> Result<Box<dyn Obj>, ClientError>;
 
 fn decode_box<T: ApiKind>(body: &EncodedBody) -> Result<Box<dyn Obj>, ClientError>
@@ -138,6 +193,37 @@ fn gvr_key(group: &str, resource: &str) -> String {
 }
 
 type Observer = Box<dyn Fn(&[Pod]) + Send + Sync>;
+type FenceHook = Box<dyn FnOnce() + Send>;
+type WriteHook = Box<dyn FnOnce(&FakeServer) + Send>;
+/// `(kind key, namespace)` of an injected LIST failure.
+type ListFault = (String, Option<String>);
+
+/// Internal write error: an API status, or a commit-boundary fencing
+/// rejection (only produced for [`FencedWriteClient`] calls).
+enum WriteErr {
+    Client(ClientError),
+    Fenced,
+}
+
+impl From<ClientError> for WriteErr {
+    fn from(e: ClientError) -> Self {
+        Self::Client(e)
+    }
+}
+
+fn plain<T>(r: Result<T, WriteErr>) -> Result<T, ClientError> {
+    r.map_err(|e| match e {
+        WriteErr::Client(c) => c,
+        WriteErr::Fenced => status_err(500, "InternalError", "unexpected fencing".to_owned()),
+    })
+}
+
+fn fenced<T>(r: Result<T, WriteErr>) -> Result<T, ControllerError> {
+    r.map_err(|e| match e {
+        WriteErr::Client(c) => c.into(),
+        WriteErr::Fenced => ControllerError::fencing_rejected("stale fencing token"),
+    })
+}
 type RsObserver = Box<dyn Fn(&[ReplicaSet]) + Send + Sync>;
 
 struct State {
@@ -157,7 +243,25 @@ pub(crate) struct FakeServer {
     pub(crate) fenced_rejections: Arc<AtomicUsize>,
     /// Mutations served (create/update/patch/delete).
     pub(crate) writes: Arc<AtomicUsize>,
+    /// Fenced (commit-boundary validated) write requests received.
+    pub(crate) fenced_writes: Arc<AtomicUsize>,
     lease_target: Arc<Mutex<Option<(String, String)>>>,
+    /// One-shot hook run when a fenced write arrives, *after* any pre-dispatch
+    /// gate and *before* the commit lock (models a lease takeover racing the
+    /// write).
+    fence_hook: Arc<Mutex<Option<FenceHook>>>,
+    /// `(kind key, namespace)` LISTs that fail with `500` (`None` = every
+    /// LIST of the kind; `Some(ns)` = only LISTs scoped to `ns`, so
+    /// cluster-wide informer LISTs keep working).
+    list_faults: Arc<Mutex<Vec<ListFault>>>,
+    /// Kind keys whose creates fail with a plain quota `403`.
+    create_faults: Arc<Mutex<Vec<String>>>,
+    /// Kind keys whose updates (incl. patches) fail with `500`.
+    update_faults: Arc<Mutex<Vec<String>>>,
+    /// One-shot `(kind key, name)` hooks run when a DELETE or PATCH of that
+    /// object arrives, before it is applied (models a concurrent writer
+    /// racing the controller between its read and its write).
+    write_hooks: Arc<Mutex<Vec<(String, String, WriteHook)>>>,
 }
 
 fn status_err(code: i32, reason: &str, message: String) -> ClientError {
@@ -229,6 +333,7 @@ impl FakeServer {
             true,
         );
         reg("coordination.k8s.io", "leases", decode_box::<Lease>, true);
+        reg("batch", "jobs", decode_generic, true);
         Self {
             state: Arc::new(Mutex::new(State {
                 rv: 1,
@@ -240,7 +345,13 @@ impl FakeServer {
             rs_observer: Arc::default(),
             fenced_rejections: Arc::default(),
             writes: Arc::default(),
+            fenced_writes: Arc::default(),
             lease_target: Arc::default(),
+            fence_hook: Arc::default(),
+            list_faults: Arc::default(),
+            create_faults: Arc::default(),
+            update_faults: Arc::default(),
+            write_hooks: Arc::default(),
         }
     }
 
@@ -257,6 +368,218 @@ impl FakeServer {
     /// Lease validated by the [`FencedWriteClient`] implementation.
     pub(crate) fn set_fencing_lease(&self, ns: &str, name: &str) {
         *self.lease_target.lock().unwrap() = Some((ns.to_owned(), name.to_owned()));
+    }
+
+    /// Installs a one-shot hook run at the commit boundary of the next fenced
+    /// write (see [`Self::fence_hook`]).
+    pub(crate) fn set_fence_hook(&self, f: impl FnOnce() + Send + 'static) {
+        *self.fence_hook.lock().unwrap() = Some(Box::new(f));
+    }
+
+    fn fire_fence_hook(&self) {
+        self.fenced_writes.fetch_add(1, Ordering::SeqCst);
+        let hook = self.fence_hook.lock().unwrap().take();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    /// Makes LISTs of `group/resource` fail (in `ns`, or everywhere).
+    pub(crate) fn fail_list(&self, group: &str, resource: &str, ns: Option<&str>) {
+        self.list_faults
+            .lock()
+            .unwrap()
+            .push((gvr_key(group, resource), ns.map(str::to_owned)));
+    }
+
+    /// Clears every injected LIST fault.
+    pub(crate) fn clear_list_faults(&self) {
+        self.list_faults.lock().unwrap().clear();
+    }
+
+    /// Makes creates of `group/resource` fail with a quota `403` (no
+    /// `NamespaceTerminating` cause), or clears the fault.
+    pub(crate) fn forbid_create(&self, group: &str, resource: &str, on: bool) {
+        let key = gvr_key(group, resource);
+        let mut f = self.create_faults.lock().unwrap();
+        f.retain(|k| *k != key);
+        if on {
+            f.push(key);
+        }
+    }
+
+    /// Makes updates/patches of `group/resource` fail with `500`, or clears it.
+    pub(crate) fn fail_update(&self, group: &str, resource: &str, on: bool) {
+        let key = gvr_key(group, resource);
+        let mut f = self.update_faults.lock().unwrap();
+        f.retain(|k| *k != key);
+        if on {
+            f.push(key);
+        }
+    }
+
+    /// Installs a one-shot hook fired when a DELETE or PATCH of
+    /// `group/resource` `name` arrives (see [`Self::write_hooks`]).
+    pub(crate) fn on_write(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+        f: impl FnOnce(&FakeServer) + Send + 'static,
+    ) {
+        self.write_hooks.lock().unwrap().push((
+            gvr_key(group, resource),
+            name.to_owned(),
+            Box::new(f),
+        ));
+    }
+
+    fn fire_write_hook(&self, key: &str, name: &str) {
+        let hook = {
+            let mut hooks = self.write_hooks.lock().unwrap();
+            hooks
+                .iter()
+                .position(|(k, n, _)| k == key && n == name)
+                .map(|i| hooks.remove(i).2)
+        };
+        if let Some(h) = hook {
+            h(self);
+        }
+    }
+
+    /// Serves an extra metadata-only kind (e.g. a CRD registered at runtime).
+    pub(crate) fn serve_generic(&self, group: &str, resource: &str, namespaced: bool) {
+        self.lock().kinds.insert(
+            gvr_key(group, resource),
+            KindStore {
+                decode: decode_generic,
+                namespaced,
+                objects: BTreeMap::new(),
+                events: Vec::new(),
+                watchers: Vec::new(),
+            },
+        );
+    }
+
+    /// Synchronous typed create (for use inside hooks).
+    pub(crate) fn create_now<T: ApiKind>(&self, obj: T) -> T
+    where
+        Kube<T>: Obj,
+    {
+        let collection = CollectionRef::new(
+            Kube::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(obj.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+        );
+        let body = Kube::new(obj).encode(ContentFormat::Json).unwrap();
+        let raw = plain(self.do_create(&collection, &body, None)).unwrap();
+        Kube::<T>::decode(&raw.body).unwrap().0
+    }
+
+    /// Synchronous typed update (for use inside hooks).
+    pub(crate) fn update_now<T: ApiKind>(&self, obj: T) -> T
+    where
+        Kube<T>: Obj,
+    {
+        let target = ObjectRef::new(
+            Kube::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(obj.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+            obj.meta().name.clone(),
+        );
+        let incoming: Box<dyn Obj> = Box::new(Kube::new(obj));
+        let raw = plain(self.do_update(&target, incoming, None, true, None)).unwrap();
+        Kube::<T>::decode(&raw.body).unwrap().0
+    }
+
+    /// Synchronous typed delete (for use inside hooks).
+    pub(crate) fn delete_now<T: ApiKind>(&self, ns: &str, name: &str)
+    where
+        Kube<T>: Obj,
+    {
+        let scope = if T::NAMESPACED {
+            NamespaceScope::namespaced(ns.to_owned())
+        } else {
+            NamespaceScope::Cluster
+        };
+        let target = ObjectRef::new(Kube::<T>::gvr(), scope, name);
+        plain(self.do_delete(&target, &DeleteOptions::default(), None)).unwrap();
+    }
+
+    /// Mutates the stored `Lease` in place (bumping `resourceVersion`).
+    pub(crate) fn mutate_lease(&self, ns: &str, name: &str, f: impl FnOnce(&mut Lease)) {
+        let key = gvr_key("coordination.k8s.io", "leases");
+        let mut st = self.lock();
+        let Some(mut obj) = st
+            .kinds
+            .get(&key)
+            .and_then(|ks| ks.objects.get(&(ns.to_owned(), name.to_owned())))
+            .map(|o| o.clone_box())
+        else {
+            return;
+        };
+        if let Some(l) = obj.as_any_mut().downcast_mut::<Kube<Lease>>() {
+            f(&mut l.0);
+        }
+        Self::commit(&mut st, &key, obj, EV_MODIFIED);
+    }
+
+    /// Generic (metadata-only) object helpers.
+    pub(crate) async fn create_generic(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        obj: Generic,
+    ) -> ObjectMeta {
+        let gvr = rk_client_api::GroupVersionResource::new(group, version, resource);
+        let collection = CollectionRef::new(
+            gvr,
+            NamespaceScope::namespaced(obj.0.metadata.namespace.clone()),
+        );
+        let raw = plain(self.do_create(&collection, &obj.encode_json(), None)).unwrap();
+        decode_object_meta(&raw.body).unwrap()
+    }
+
+    /// Reads a generic object's metadata.
+    pub(crate) fn get_meta(
+        &self,
+        group: &str,
+        resource: &str,
+        ns: &str,
+        name: &str,
+    ) -> Option<ObjectMeta> {
+        let st = self.lock();
+        st.kinds
+            .get(&gvr_key(group, resource))?
+            .objects
+            .get(&(ns.to_owned(), name.to_owned()))
+            .map(|o| o.meta().clone())
+    }
+
+    /// Replaces a generic object's metadata (finalizers / ownerRefs), RV-checked.
+    pub(crate) fn update_meta(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        meta: ObjectMeta,
+    ) -> Result<(), ClientError> {
+        let gvr = rk_client_api::GroupVersionResource::new(group, version, resource);
+        let target = ObjectRef::new(
+            gvr,
+            NamespaceScope::namespaced(meta.namespace.clone()),
+            meta.name.clone(),
+        );
+        let mut g = job("", "");
+        g.0.metadata = meta;
+        plain(self.do_update(&target, Box::new(g), None, true, None)).map(|_| ())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -457,9 +780,19 @@ impl FakeServer {
         &self,
         collection: &CollectionRef,
         body: &EncodedBody,
-    ) -> Result<RawObject, ClientError> {
+        token: Option<&FencingToken>,
+    ) -> Result<RawObject, WriteErr> {
         let key = Self::kind_key(&collection.gvr);
+        if self.create_faults.lock().unwrap().contains(&key) {
+            return Err(status_err(
+                403,
+                "Forbidden",
+                format!("{key} is forbidden: exceeded quota: compute-resources"),
+            )
+            .into());
+        }
         let mut st = self.lock();
+        self.check_token_locked(&st, token)?;
         let ns = scope_ns(&collection.namespace).unwrap_or_default();
         let (decode, namespaced) = {
             let ks = st.kinds.get(&key).ok_or_else(|| not_found(&key))?;
@@ -470,15 +803,9 @@ impl FakeServer {
             obj.meta_mut().namespace.clone_from(&ns);
             let nss = st.kinds.get(&gvr_key("", "namespaces")).unwrap();
             match nss.objects.get(&(String::new(), ns.clone())) {
-                None => return Err(not_found(&format!("namespaces \"{ns}\""))),
+                None => return Err(not_found(&format!("namespaces \"{ns}\"")).into()),
                 Some(n) if n.meta().deletion_timestamp.is_some() => {
-                    return Err(status_err(
-                        403,
-                        "Forbidden",
-                        format!(
-                            "unable to create new content in namespace {ns} because it is being terminated"
-                        ),
-                    ));
+                    return Err(namespace_terminating(&ns).into());
                 }
                 Some(_) => {}
             }
@@ -493,7 +820,8 @@ impl FakeServer {
                     422,
                     "Invalid",
                     "name or generateName is required".to_owned(),
-                ));
+                )
+                .into());
             }
             let suffix: String = format!("{:05x}", seq.wrapping_mul(2_654_435_761) & 0xf_ffff)
                 .chars()
@@ -515,7 +843,8 @@ impl FakeServer {
                 409,
                 "AlreadyExists",
                 format!("{key} \"{}\" already exists", k.1),
-            ));
+            )
+            .into());
         }
         {
             let m = obj.meta_mut();
@@ -560,9 +889,19 @@ impl FakeServer {
         mut incoming: Box<dyn Obj>,
         sub: Option<&Subresource>,
         check_rv: bool,
-    ) -> Result<RawObject, ClientError> {
+        token: Option<&FencingToken>,
+    ) -> Result<RawObject, WriteErr> {
         let key = Self::kind_key(&target.gvr);
+        if self.update_faults.lock().unwrap().contains(&key) {
+            return Err(status_err(
+                500,
+                "InternalError",
+                format!("injected update failure for {key}"),
+            )
+            .into());
+        }
         let mut st = self.lock();
+        self.check_token_locked(&st, token)?;
         let old = Self::existing(&st, &key, target)?;
         if check_rv
             && !incoming.meta().resource_version.is_empty()
@@ -571,14 +910,16 @@ impl FakeServer {
             return Err(conflict(format!(
                 "Operation cannot be fulfilled on {key} \"{}\": the object has been modified; please apply your changes to the latest version and try again",
                 target.name
-            )));
+            ))
+            .into());
         }
         if !incoming.meta().uid.is_empty() && incoming.meta().uid != old.meta().uid {
             return Err(conflict(format!(
                 "Precondition failed: UID in precondition: {}, UID in object meta: {}",
                 incoming.meta().uid,
                 old.meta().uid
-            )));
+            ))
+            .into());
         }
         let merged: Box<dyn Obj> = match sub {
             None => {
@@ -632,7 +973,8 @@ impl FakeServer {
                     405,
                     "MethodNotAllowed",
                     "unsupported subresource".to_owned(),
-                ));
+                )
+                .into());
             }
         };
         let out = Self::commit(&mut st, &key, merged, EV_MODIFIED);
@@ -663,15 +1005,18 @@ impl FakeServer {
         target: &ObjectRef,
         patch: &PatchBody,
         sub: Option<&Subresource>,
-    ) -> Result<RawObject, ClientError> {
+        token: Option<&FencingToken>,
+    ) -> Result<RawObject, WriteErr> {
         if patch.patch_type != PatchType::MergePatch {
             return Err(status_err(
                 415,
                 "UnsupportedMediaType",
                 "only merge patch supported".to_owned(),
-            ));
+            )
+            .into());
         }
         let key = Self::kind_key(&target.gvr);
+        self.fire_write_hook(&key, &target.name);
         let (old_json, old_rv) = {
             let st = self.lock();
             let old = Self::existing(&st, &key, target)?;
@@ -686,34 +1031,35 @@ impl FakeServer {
         patched.encode_canonical(&mut out);
         let incoming = self.decode_for(&target.gvr, &EncodedBody::new(ContentFormat::Json, out))?;
         if incoming.meta().resource_version != old_rv {
-            return Err(conflict(format!(
-                "the object {} has been modified",
-                target.name
-            )));
+            return Err(conflict(format!("the object {} has been modified", target.name)).into());
         }
-        self.do_update(target, incoming, sub, true)
+        self.do_update(target, incoming, sub, true, token)
     }
 
     fn do_delete(
         &self,
         target: &ObjectRef,
         opts: &DeleteOptions,
-    ) -> Result<DeleteResult<RawObject>, ClientError> {
+        token: Option<&FencingToken>,
+    ) -> Result<DeleteResult<RawObject>, WriteErr> {
         let key = Self::kind_key(&target.gvr);
+        self.fire_write_hook(&key, &target.name);
         let mut st = self.lock();
+        self.check_token_locked(&st, token)?;
         let mut obj = Self::existing(&st, &key, target)?;
         if let Some(p) = &opts.preconditions {
             if p.uid.as_ref().is_some_and(|u| *u != obj.meta().uid) {
                 return Err(conflict(format!(
                     "Precondition failed: UID in precondition: {:?}",
                     p.uid
-                )));
+                ))
+                .into());
             }
             if p.resource_version
                 .as_ref()
                 .is_some_and(|rv| *rv != obj.meta().resource_version)
             {
-                return Err(conflict("Precondition failed: resourceVersion".to_owned()));
+                return Err(conflict("Precondition failed: resourceVersion".to_owned()).into());
             }
         }
         let policy = opts.propagation_policy.as_deref();
@@ -746,9 +1092,22 @@ impl FakeServer {
 
     fn do_list(&self, collection: &CollectionRef) -> Result<ListResult<RawObject>, ClientError> {
         let key = Self::kind_key(&collection.gvr);
+        let ns = scope_ns(&collection.namespace);
+        let faulted = self
+            .list_faults
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, fns)| *k == key && (fns.is_none() || ns.as_ref() == fns.as_ref()));
+        if faulted {
+            return Err(status_err(
+                500,
+                "InternalError",
+                format!("injected LIST failure for {key}"),
+            ));
+        }
         let st = self.lock();
         let ks = st.kinds.get(&key).ok_or_else(|| not_found(&key))?;
-        let ns = scope_ns(&collection.namespace);
         let items = ks
             .objects
             .iter()
@@ -794,24 +1153,58 @@ impl FakeServer {
         Ok(stream)
     }
 
-    fn check_token(&self, token: &FencingToken) -> Result<(), ControllerError> {
+    /// Validates the full fencing token against the live `Lease` while the
+    /// caller holds the store lock, so the check and the mutation are one
+    /// atomic step (no takeover can interleave between them).
+    fn check_token_locked(&self, st: &State, token: Option<&FencingToken>) -> Result<(), WriteErr> {
+        let Some(token) = token else {
+            return Ok(());
+        };
         let target = self.lease_target.lock().unwrap().clone();
         let Some((ns, name)) = target else {
             return Ok(());
         };
-        let lease = self.get::<Lease>(&ns, &name);
+        let lease = st
+            .kinds
+            .get(&gvr_key("coordination.k8s.io", "leases"))
+            .and_then(|ks| ks.objects.get(&(ns, name)))
+            .and_then(|o| o.as_any().downcast_ref::<Kube<Lease>>());
         let ok = lease.is_some_and(|l| {
             l.metadata.uid == token.lease_uid.as_ref()
                 && l.spec.holder_identity.as_deref() == Some(token.holder_identity.as_ref())
                 && l.spec.lease_transitions.unwrap_or(0) == token.lease_transitions
+                && l.spec.acquire_time.as_ref() == Some(&token.acquire_time)
         });
         if ok {
             Ok(())
         } else {
             self.fenced_rejections.fetch_add(1, Ordering::SeqCst);
-            Err(ControllerError::fencing_rejected("stale fencing token"))
+            Err(WriteErr::Fenced)
         }
     }
+}
+
+/// Namespace-lifecycle admission rejection carrying the
+/// `NamespaceTerminating` status cause (upstream `errors.NewForbidden` +
+/// `v1.NamespaceTerminatingCause`).
+fn namespace_terminating(ns: &str) -> ClientError {
+    ClientError::from_status(Status {
+        status: "Failure".to_owned(),
+        message: format!(
+            "unable to create new content in namespace {ns} because it is being terminated"
+        ),
+        reason: "Forbidden".to_owned(),
+        code: 403,
+        details: Some(Box::new(StatusDetails {
+            causes: vec![StatusCause {
+                reason: "NamespaceTerminating".to_owned(),
+                message: format!("namespace {ns} is being terminated"),
+                field: "metadata.namespace".to_owned(),
+            }],
+            ..StatusDetails::default()
+        })),
+        ..Status::default()
+    })
 }
 
 impl RkClient for FakeServer {
@@ -851,7 +1244,7 @@ impl RkClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
-        self.do_create(collection, &body)
+        plain(self.do_create(collection, &body, None))
     }
 
     async fn update(
@@ -862,7 +1255,7 @@ impl RkClient for FakeServer {
         _opts: &UpdateOptions,
     ) -> Result<RawObject, ClientError> {
         let obj = self.decode_for(&target.gvr, &body)?;
-        self.do_update(target, obj, None, true)
+        plain(self.do_update(target, obj, None, true, None))
     }
 
     async fn patch(
@@ -872,7 +1265,7 @@ impl RkClient for FakeServer {
         patch: PatchBody,
         _opts: &PatchOptions,
     ) -> Result<RawObject, ClientError> {
-        self.do_patch(target, &patch, None)
+        plain(self.do_patch(target, &patch, None, None))
     }
 
     async fn delete(
@@ -881,7 +1274,7 @@ impl RkClient for FakeServer {
         target: &ObjectRef,
         opts: &DeleteOptions,
     ) -> Result<DeleteResult<RawObject>, ClientError> {
-        self.do_delete(target, opts)
+        plain(self.do_delete(target, opts, None))
     }
 
     async fn delete_collection(
@@ -898,7 +1291,7 @@ impl RkClient for FakeServer {
                 collection.namespace.clone(),
                 meta.name,
             );
-            self.do_delete(&target, &DeleteOptions::default())?;
+            plain(self.do_delete(&target, &DeleteOptions::default(), None))?;
         }
         Ok(DeleteCollectionResult::List(list))
     }
@@ -938,7 +1331,7 @@ impl RkClient for FakeServer {
         _opts: &UpdateOptions,
     ) -> Result<RawObject, ClientError> {
         let obj = self.decode_for(&target.gvr, &body)?;
-        self.do_update(target, obj, Some(subresource), true)
+        plain(self.do_update(target, obj, Some(subresource), true, None))
     }
 
     async fn patch_subresource(
@@ -949,7 +1342,7 @@ impl RkClient for FakeServer {
         patch: PatchBody,
         _opts: &PatchOptions,
     ) -> Result<RawObject, ClientError> {
-        self.do_patch(target, &patch, Some(subresource))
+        plain(self.do_patch(target, &patch, Some(subresource), None))
     }
 
     async fn create_subresource(
@@ -990,8 +1383,8 @@ impl FencedWriteClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ControllerError> {
-        self.check_token(token)?;
-        Ok(self.do_create(collection, &body)?)
+        self.fire_fence_hook();
+        fenced(self.do_create(collection, &body, Some(token)))
     }
 
     async fn update_fenced(
@@ -1002,9 +1395,9 @@ impl FencedWriteClient for FakeServer {
         body: EncodedBody,
         _opts: &UpdateOptions,
     ) -> Result<RawObject, ControllerError> {
-        self.check_token(token)?;
+        self.fire_fence_hook();
         let obj = self.decode_for(&target.gvr, &body)?;
-        Ok(self.do_update(target, obj, None, true)?)
+        fenced(self.do_update(target, obj, None, true, Some(token)))
     }
 
     async fn patch_fenced(
@@ -1015,8 +1408,8 @@ impl FencedWriteClient for FakeServer {
         patch: PatchBody,
         _opts: &PatchOptions,
     ) -> Result<RawObject, ControllerError> {
-        self.check_token(token)?;
-        Ok(self.do_patch(target, &patch, None)?)
+        self.fire_fence_hook();
+        fenced(self.do_patch(target, &patch, None, Some(token)))
     }
 
     async fn delete_fenced(
@@ -1026,8 +1419,8 @@ impl FencedWriteClient for FakeServer {
         target: &ObjectRef,
         opts: &DeleteOptions,
     ) -> Result<DeleteResult<RawObject>, ControllerError> {
-        self.check_token(token)?;
-        Ok(self.do_delete(target, opts)?)
+        self.fire_fence_hook();
+        fenced(self.do_delete(target, opts, Some(token)))
     }
 
     async fn create_subresource_fenced(
@@ -1039,7 +1432,7 @@ impl FencedWriteClient for FakeServer {
         _body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ControllerError> {
-        self.check_token(token)?;
+        let _ = token;
         Err(status_err(405, "MethodNotAllowed", "unsupported".to_owned()).into())
     }
 
@@ -1052,9 +1445,9 @@ impl FencedWriteClient for FakeServer {
         body: EncodedBody,
         _opts: &UpdateOptions,
     ) -> Result<RawObject, ControllerError> {
-        self.check_token(token)?;
+        self.fire_fence_hook();
         let obj = self.decode_for(&target.gvr, &body)?;
-        Ok(self.do_update(target, obj, Some(subresource), true)?)
+        fenced(self.do_update(target, obj, Some(subresource), true, Some(token)))
     }
 
     async fn patch_subresource_fenced(
@@ -1066,7 +1459,7 @@ impl FencedWriteClient for FakeServer {
         patch: PatchBody,
         _opts: &PatchOptions,
     ) -> Result<RawObject, ControllerError> {
-        self.check_token(token)?;
-        Ok(self.do_patch(target, &patch, Some(subresource))?)
+        self.fire_fence_hook();
+        fenced(self.do_patch(target, &patch, Some(subresource), Some(token)))
     }
 }

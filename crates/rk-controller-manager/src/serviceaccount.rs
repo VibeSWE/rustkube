@@ -2,7 +2,8 @@
 //! serviceaccounts_controller.go`): ensures every active namespace owns the
 //! `default` ServiceAccount, recreating it after deletion. Creation is
 //! idempotent (`AlreadyExists` is success) and a terminating namespace
-//! (`Forbidden` from namespace-lifecycle admission) is skipped silently.
+//! (the `NamespaceTerminating` status cause from namespace-lifecycle
+//! admission) is skipped silently; every other `Forbidden` is retried.
 
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use rk_controller_runtime::{
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::resource::Kube;
-use crate::util::{ControllerContext, is_already_exists, is_forbidden, is_not_found};
+use crate::util::{ControllerContext, is_already_exists, is_namespace_terminating, is_not_found};
 
 type NsObj = Kube<Namespace>;
 type SaObj = Kube<ServiceAccount>;
@@ -102,7 +103,13 @@ where
                 .await
             {
                 Ok(_) => {}
-                Err(e) if is_already_exists(&e) || is_forbidden(&e) || is_not_found(&e) => {}
+                // Upstream: AlreadyExists is success and only the
+                // `NamespaceTerminating` admission denial is skipped; any other
+                // 403 (quota, RBAC) is a failure retried with backoff.
+                Err(e)
+                    if is_already_exists(&e)
+                        || is_namespace_terminating(&e)
+                        || is_not_found(&e) => {}
                 Err(e) => return Err(e),
             }
         }
