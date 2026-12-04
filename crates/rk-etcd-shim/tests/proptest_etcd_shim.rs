@@ -24,9 +24,9 @@ use rk_etcd_shim::proto::etcdserverpb::{
     request_op::Request as OpReq,
 };
 use rk_etcd_shim::range::{KeyRange, longest_common_prefix, prefix_end};
+use rk_etcd_shim::revision::ETCD_INITIAL_REVISION;
 use rk_etcd_shim::{EtcdBackend, ShimConfig};
 use rk_mvcc_cacher::MvccCacher;
-use rk_store_api::INITIAL_REVISION;
 
 const SEED: u64 = 0x5eed_e7cd_2026_1203;
 
@@ -186,10 +186,10 @@ struct RefModel {
 impl RefModel {
     fn new() -> Self {
         let mut snapshots = BTreeMap::new();
-        snapshots.insert(INITIAL_REVISION as i64, BTreeMap::new());
+        snapshots.insert(ETCD_INITIAL_REVISION as i64, BTreeMap::new());
         Self {
-            rev: INITIAL_REVISION as i64,
-            compacted: INITIAL_REVISION as i64,
+            rev: ETCD_INITIAL_REVISION as i64,
+            compacted: ETCD_INITIAL_REVISION as i64,
             snapshots,
             leases: BTreeMap::new(),
             next_lease_id: 1,

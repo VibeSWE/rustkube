@@ -54,13 +54,14 @@ mod raft;
 mod store;
 
 pub use crate::checkpoint::{
-    Checkpoint, CheckpointMeta, CheckpointStore, DirCheckpointOptions, DirCheckpointStore,
-    LoadedCheckpoints, MemCheckpointStore, decode_checkpoint, encode_checkpoint, load_latest,
+    CHECKPOINT_VERSION, CHECKPOINT_VERSION_V1, CHECKPOINT_VERSION_V2, Checkpoint, CheckpointMeta,
+    CheckpointStore, DirCheckpointOptions, DirCheckpointStore, LoadedCheckpoints,
+    MemCheckpointStore, decode_checkpoint, encode_checkpoint, load_latest,
 };
 pub use crate::codec::{BatchMutation, CodecError, EntryKind, LogEntry, PutEntry};
 pub use crate::error::{Error, ErrorKind, Result};
 pub use crate::raft::{
-    CheckpointDone, CheckpointJob, CheckpointRun, OpenReport, Proposal, ProposalOutcome,
-    ProposalResult, RaftConfig, RaftCore, ReadOnlyMvcc, Round, Slot,
+    CheckpointDone, CheckpointJob, CheckpointRun, NEVER_COMPACTED, OpenReport, Proposal,
+    ProposalOutcome, ProposalResult, RaftConfig, RaftCore, ReadOnlyMvcc, Round, Slot,
 };
 pub use crate::store::{CheckpointFuture, RaftStore, RaftStoreStats, WriteFuture};

@@ -18,6 +18,7 @@ pub mod error;
 pub mod lease;
 pub mod proto;
 pub mod range;
+pub mod revision;
 pub mod service;
 pub mod watch;
 
@@ -30,7 +31,12 @@ use tokio::net::TcpListener;
 
 pub use backend::{ETCD_SERVER_VERSION, ETCD_STORAGE_VERSION, EtcdBackend, ShimConfig};
 pub use client::EtcdClient;
-pub use service::{ServerHandle, build_grpc_routes, serve_on_listener};
+#[cfg(unix)]
+pub use service::serve_on_unix_path;
+pub use service::{
+    ListenerGuard, SHUTDOWN_DRAIN_DEADLINE, ServerEndpoint, ServerHandle, build_grpc_routes,
+    serve_on_listener,
+};
 
 /// High-level entry point for launching an etcd v3 shim over any [`KvStore`].
 #[derive(Debug)]
@@ -67,5 +73,15 @@ impl<S: KvStore> EtcdShim<S> {
         listener: TcpListener,
     ) -> std::io::Result<(Arc<EtcdBackend<S>>, ServerHandle)> {
         serve_on_listener(self.store, self.config, listener)
+    }
+
+    /// Bind a Unix-domain socket at `path` and serve on it (a live socket or a
+    /// non-socket at `path` is refused, see [`serve_on_unix_path`]).
+    #[cfg(unix)]
+    pub async fn serve_on_unix(
+        self,
+        path: &std::path::Path,
+    ) -> std::io::Result<(Arc<EtcdBackend<S>>, ServerHandle)> {
+        serve_on_unix_path(self.store, self.config, path).await
     }
 }

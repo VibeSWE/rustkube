@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 rk-store-api.workspace = true
 rk-mvcc-cacher.workspace = true
+rk-raft-store.workspace = true
+rk-wal.workspace = true
 bytes.workspace = true
 prost = "0.13"
 tonic = { version = "0.12", default-features = false, features = ["transport", "prost", "codegen", "router"] }
@@ -25,6 +27,9 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 tower-service = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
 proptest.workspace = true

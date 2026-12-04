@@ -10,10 +10,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use prost::Message;
 use rk_store_api::{
-    BatchOp, BatchTxnRequest, INITIAL_REVISION, KvEntry, KvStore, Revision, StoreError,
-    TxnReturnFlags,
+    BatchOp, BatchTxnRequest, KvEntry, KvStore, Revision, StoreError, TxnReturnFlags,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use tokio::time::Instant;
 use tonic::Status;
 
@@ -30,6 +29,7 @@ use crate::proto::etcdserverpb::{
 };
 use crate::proto::mvccpb::KeyValue;
 use crate::range::{KeyRange, filter_by_revisions, sort_kvs};
+use crate::revision::{ETCD_INITIAL_REVISION, EtcdRevisions, to_etcd};
 
 /// Reported etcd server version string (matches pinned upstream etcd v3.7.3).
 pub const ETCD_SERVER_VERSION: &str = "3.7.3";
@@ -163,19 +163,50 @@ impl Drop for WatcherPin {
 }
 
 /// Generic etcd v3 backend over any [`KvStore`].
+///
+/// The store is accessed through [`EtcdRevisions`], so every revision this backend
+/// handles (headers, `create_revision` / `mod_revision`, compaction, watches) uses
+/// etcd-native numbering: an empty store is revision `1`, its first write `2`.
 #[derive(Debug)]
 pub struct EtcdBackend<S: KvStore> {
-    store: Arc<S>,
+    store: EtcdRevisions<S>,
     leases: Arc<LeaseManager>,
     config: ShimConfig,
     /// Async read-write lock guaranteeing strict serializability for multi-key
     /// `Txn`, `DeleteRange`, `LeaseRevoke`, and `Compact`, and ensuring watch
     /// progress barriers only observe revisions whose fan-out has completed.
     rw_lock: RwLock<()>,
-    /// Highest revision explicitly requested via `KV.Compact`.
+    /// Highest revision explicitly requested via `KV.Compact` (seeded at construction
+    /// from a durable store's persisted floor, see [`durable_explicit_compact_rev`]).
     explicit_compact_rev: AtomicU64,
     /// Active watcher revision pins preventing premature lease-history pruning.
     watcher_pins: Arc<Mutex<WatcherPinTable>>,
+    /// Server shutdown broadcast: long-lived streams (watch, lease keep-alive) end
+    /// once it flips to `true` so connections drain promptly.
+    shutdown: watch::Sender<bool>,
+}
+
+/// The etcd compaction floor a durable store persisted across restarts (`0` if none).
+///
+/// `Compact(target)` compacts the store to `target - 1` (see [`EtcdBackend::compact`]),
+/// so whenever the store floor is above the empty-store revision the floor survives a
+/// restart through [`EtcdBackend::effective_compact_rev`]'s implicit term. The one
+/// ambiguous case is `Compact(2)` right after the first write: its store target is the
+/// empty-store revision itself, which is also the floor of a never-compacted store.
+/// [`rk_raft_store::RaftStore`] tells the two apart ([`rk_raft_store::RaftStore::compacted_rev`]
+/// is [`rk_raft_store::NEVER_COMPACTED`] until a `Compact` entry commits, and every
+/// acknowledged one is in the WAL), so for it the explicit floor is recovered here.
+/// Any other store keeps state only in memory and has nothing to recover.
+fn durable_explicit_compact_rev<S: KvStore>(store: &S) -> u64 {
+    let any: &dyn std::any::Any = store;
+    let Some(raft) = any.downcast_ref::<rk_raft_store::RaftStore>() else {
+        return 0;
+    };
+    let floor = raft.compacted_rev();
+    if floor < Revision::INITIAL {
+        return 0;
+    }
+    to_etcd(floor).get().saturating_add(1)
 }
 
 /// Mutable state accumulated during Phase 1 (read-only pre-validation) of a `Txn`.
@@ -229,19 +260,46 @@ impl<S: KvStore> EtcdBackend<S> {
     /// Construct a new backend wrapping `store`.
     pub fn new(store: Arc<S>, config: ShimConfig) -> Self {
         let leases = Arc::new(LeaseManager::new(config.min_lease_ttl_secs));
+        let explicit = durable_explicit_compact_rev(store.as_ref());
         Self {
-            store,
+            store: EtcdRevisions::new(store),
             leases,
             config,
             rw_lock: RwLock::new(()),
-            explicit_compact_rev: AtomicU64::new(0),
+            explicit_compact_rev: AtomicU64::new(explicit),
             watcher_pins: Arc::new(Mutex::new(WatcherPinTable::default())),
+            shutdown: watch::Sender::new(false),
         }
     }
 
-    /// Underlying [`KvStore`].
-    pub fn store(&self) -> &Arc<S> {
+    /// Broadcast server shutdown: every watch and lease keep-alive stream ends its
+    /// response stream (clients reconnect elsewhere), so connections drain promptly.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// `true` once [`Self::begin_shutdown`] was called.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    /// Resolves once [`Self::begin_shutdown`] is (or already was) called.
+    pub fn shutdown_requested(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut rx = self.shutdown.subscribe();
+        async move {
+            // `Err` only if the sender (the backend) is gone: shutting down as well.
+            drop(rx.wait_for(|stop| *stop).await);
+        }
+    }
+
+    /// Underlying [`KvStore`] in etcd revision numbering (see [`crate::revision`]).
+    pub fn store(&self) -> &EtcdRevisions<S> {
         &self.store
+    }
+
+    /// The wrapped [`KvStore`] with its native (RustKube) revision numbering.
+    pub fn raw_store(&self) -> &Arc<S> {
+        self.store.inner()
     }
 
     /// Lease manager shared with watch and lease RPC handlers.
@@ -260,11 +318,13 @@ impl<S: KvStore> EtcdBackend<S> {
     }
 
     /// Effective etcd compaction floor across explicit `Compact` and implicit
-    /// store compaction (e.g. `DeltaRing` budget eviction).
+    /// store compaction (e.g. `DeltaRing` budget eviction). While nothing was
+    /// compacted it is the empty-store revision ([`ETCD_INITIAL_REVISION`]), so
+    /// every committed revision `>= 1` stays readable, exactly like a fresh etcd.
     ///
     /// Because `KvStore` retains watch deltas strictly after `store_floor`
     /// (`(store_floor, head]`), whenever implicit eviction advances `store_floor`
-    /// above `INITIAL_REVISION`, the earliest replayable revision is
+    /// above the empty-store revision, the earliest replayable revision is
     /// `store_floor + 1` — even when `store_floor == head` (ring emptied by a
     /// single oversized batch, so `head` itself is evicted and retrying a watch
     /// at `store_floor + 1` enters live tail cleanly). For explicit
@@ -273,10 +333,10 @@ impl<S: KvStore> EtcdBackend<S> {
     pub fn effective_compact_rev(&self) -> u64 {
         let store_floor = self.store.compacted_revision().get();
         let explicit = self.explicit_compact_rev.load(Ordering::Acquire);
-        let implicit = if store_floor > INITIAL_REVISION {
+        let implicit = if store_floor > ETCD_INITIAL_REVISION {
             store_floor.saturating_add(1)
         } else {
-            INITIAL_REVISION
+            ETCD_INITIAL_REVISION
         };
         implicit.max(explicit)
     }
@@ -1157,11 +1217,11 @@ impl<S: KvStore> EtcdBackend<S> {
             return Err(error::compacted());
         }
 
-        // Compact the underlying store to `target - 1` (clamped at INITIAL_REVISION)
+        // Compact the underlying store to `target - 1` (clamped at the empty-store revision)
         // so the delta at `target` remains replayable for `Watch(start_revision == target)`
         // (matching stock etcd v3.7 compaction boundary semantics), while `effective_compact_rev`
         // enforces `target` as the etcd compaction floor for reads, watches, and re-compaction.
-        let store_target = target.saturating_sub(1).max(INITIAL_REVISION);
+        let store_target = target.saturating_sub(1).max(ETCD_INITIAL_REVISION);
         let _ = self
             .store
             .compact(Revision(store_target))

@@ -1,22 +1,100 @@
-//! Standalone `rk-etcd-shim` server binary backed by [`rk_mvcc_cacher::MvccCacher`].
+//! Standalone `rk-etcd-shim` server binary.
 //!
 //! Accepts standard `etcd` v3 CLI flags (`--listen-client-urls`,
 //! `--advertise-client-urls`, `--name`, `--data-dir`, `--max-request-bytes`,
 //! etc.) so unmodified `kube-apiserver` scripts and upstream Go storage
 //! harnesses can launch it directly as an `etcd` drop-in.
+//!
+//! Two storage backends are selectable with `--backend memory|raft` (or the
+//! `RK_ETCD_SHIM_BACKEND` environment variable, which lets a stock-flag `etcd`
+//! wrapper pick one transparently; the flag wins):
+//!
+//! * `memory` (default): a fresh in-memory [`rk_mvcc_cacher::MvccCacher`].
+//! * `raft`: the durable single-voter [`rk_raft_store::RaftStore`]
+//!   (`rk-raft-store-single`) rooted at `--data-dir` (`<data-dir>/rk-wal` and
+//!   `<data-dir>/rk-checkpoints`). Reopening the same `--data-dir` recovers every
+//!   acknowledged write; `SIGTERM`/`SIGINT` stops accepting, ends watch and lease
+//!   keep-alive streams, drains in-flight RPCs (bounded by
+//!   [`rk_etcd_shim::SHUTDOWN_DRAIN_DEADLINE`]), then flushes and joins the store's
+//!   writer and checkpoint threads, and only then removes a Unix socket file
+//!   (`--unsafe-no-fsync[=true|false|1|0]` overrides
+//!   `RK_ETCD_SHIM_ALLOW_VOLATILE` in both directions). Leases live in the
+//!   shim's in-memory lease table and are not persisted: after a restart the
+//!   keys survive, but lease IDs granted before it are unknown.
+//!
+//! `--listen-client-urls` accepts `http://host:port` and `unix://<path>` (the
+//! form the upstream Kubernetes integration framework uses). Revisions are
+//! etcd-native (an empty store is revision `1`); see [`rk_etcd_shim::revision`].
 
 #![warn(missing_docs)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rk_etcd_shim::backend::{DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_TXN_OPS};
 use rk_etcd_shim::lease::MAX_LEASE_TTL;
-use rk_etcd_shim::{ETCD_SERVER_VERSION, EtcdShim, ShimConfig};
+use rk_etcd_shim::{ETCD_SERVER_VERSION, EtcdShim, ListenerGuard, ShimConfig};
 use rk_mvcc_cacher::{MvccCacher, MvccConfig};
+use rk_raft_store::{RaftConfig, RaftStore};
+use rk_store_api::KvStore;
+use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use tokio::net::TcpListener;
+
+/// Environment variable selecting the storage backend (`memory` or `raft`).
+const BACKEND_ENV: &str = "RK_ETCD_SHIM_BACKEND";
+/// Environment variable that, when `1`/`true`, permits a volatile (`tmpfs`)
+/// `--data-dir` for the `raft` backend (same effect as `--unsafe-no-fsync`).
+const ALLOW_VOLATILE_ENV: &str = "RK_ETCD_SHIM_ALLOW_VOLATILE";
+/// WAL directory below `--data-dir`.
+const WAL_SUBDIR: &str = "rk-wal";
+/// Checkpoint directory below `--data-dir`.
+const CHECKPOINT_SUBDIR: &str = "rk-checkpoints";
+
+/// Storage engine behind the etcd v3 front end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendKind {
+    /// In-memory `rk-mvcc-cacher` (nothing survives a restart).
+    Memory,
+    /// Durable single-voter `rk-raft-store` rooted at `--data-dir`.
+    Raft,
+}
+
+impl BackendKind {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "memory" | "mem" | "mvcc" | "rk-mvcc-cacher" => Ok(Self::Memory),
+            "raft" | "durable" | "rk-raft-store" | "rk-raft-store-single" => Ok(Self::Raft),
+            other => Err(format!(
+                "unknown backend `{other}` (expected `memory` or `raft`)"
+            )),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Memory => "rk-mvcc-cacher",
+            Self::Raft => "rk-raft-store-single",
+        }
+    }
+}
+
+fn env_truthy(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Strict boolean flag value: `true`/`1` or `false`/`0`, anything else is an error.
+fn parse_bool_value(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        other => Err(format!(
+            "invalid {flag} `{other}`: expected one of true, false, 1, 0"
+        )),
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct CliOptions {
@@ -33,6 +111,12 @@ struct CliOptions {
     quiet: bool,
     show_version: bool,
     show_help: bool,
+    backend: BackendKind,
+    data_dir: Option<PathBuf>,
+    allow_volatile: bool,
+    wal_segment_bytes: u64,
+    wal_slots: u32,
+    checkpoint_every_entries: u64,
 }
 
 impl Default for CliOptions {
@@ -51,6 +135,12 @@ impl Default for CliOptions {
             quiet: false,
             show_version: false,
             show_help: false,
+            backend: BackendKind::Memory,
+            data_dir: None,
+            allow_volatile: false,
+            wal_segment_bytes: rk_wal::DEFAULT_SEGMENT_LEN,
+            wal_slots: 4,
+            checkpoint_every_entries: RaftConfig::default().checkpoint_every_entries,
         }
     }
 }
@@ -74,9 +164,7 @@ where
 fn is_ignored_value_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "--data-dir"
-            | "-data-dir"
-            | "--wal-dir"
+        "--wal-dir"
             | "--listen-peer-urls"
             | "-listen-peer-urls"
             | "--initial-advertise-peer-urls"
@@ -101,8 +189,62 @@ fn is_ignored_value_flag(flag: &str) -> bool {
     )
 }
 
-fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, String> {
+/// Process environment consulted by [`parse_args`] (injected for tests).
+#[derive(Debug, Default)]
+struct CliEnv {
+    backend: Option<String>,
+    allow_volatile: Option<String>,
+}
+
+impl CliEnv {
+    fn from_process() -> Self {
+        Self {
+            backend: std::env::var(BACKEND_ENV).ok(),
+            allow_volatile: std::env::var(ALLOW_VOLATILE_ENV).ok(),
+        }
+    }
+}
+
+/// Applies a storage-backend flag; `Ok(false)` when `flag` is not one.
+fn parse_storage_flag(
+    opts: &mut CliOptions,
+    flag: &str,
+    next_val: &mut impl FnMut(&str) -> Result<String, String>,
+) -> Result<bool, String> {
+    match flag {
+        "--backend" | "-backend" => {
+            opts.backend = BackendKind::parse(&next_val(flag)?)?;
+        }
+        "--data-dir" | "-data-dir" => {
+            let dir = next_val(flag)?;
+            if dir.is_empty() {
+                return Err("--data-dir must not be empty".to_owned());
+            }
+            opts.data_dir = Some(PathBuf::from(dir));
+        }
+        "--wal-segment-bytes" => {
+            opts.wal_segment_bytes = parse_flag_value(flag, &next_val(flag)?)?;
+        }
+        "--wal-slots" => {
+            opts.wal_slots = parse_flag_value(flag, &next_val(flag)?)?;
+            if opts.wal_slots < 2 {
+                return Err("--wal-slots must be >= 2".to_owned());
+            }
+        }
+        "--checkpoint-every-entries" => {
+            opts.checkpoint_every_entries = parse_flag_value(flag, &next_val(flag)?)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn parse_args(args: Vec<String>, env: &CliEnv) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
+    if let Some(raw) = env.backend.as_deref().filter(|v| !v.trim().is_empty()) {
+        opts.backend = BackendKind::parse(raw).map_err(|e| format!("{BACKEND_ENV}: {e}"))?;
+    }
+    opts.allow_volatile = env_truthy(env.allow_volatile.as_deref());
     let mut iter = args.into_iter().skip(1).peekable();
 
     while let Some(arg) = iter.next() {
@@ -129,6 +271,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
             }
         };
 
+        if parse_storage_flag(&mut opts, &flag, &mut next_val)? {
+            continue;
+        }
         match flag.as_str() {
             "--listen-client-urls" | "-listen-client-urls" => {
                 opts.listen_client_urls = split_csv(&next_val(&flag)?);
@@ -180,13 +325,24 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
                 }
                 opts.max_txn_ops = ops;
             }
-            "--unsafe-no-fsync" | "--enable-v2" | "--experimental-initial-corrupt-check" => {
-                if inline_val.is_none()
-                    && iter
-                        .peek()
-                        .is_some_and(|next| matches!(next.as_str(), "true" | "false"))
-                {
-                    let _ = iter.next();
+            "--unsafe-no-fsync" | "-unsafe-no-fsync" => {
+                // Bare flag = `true`; `=<v>` (or a following `true|false|1|0`) is
+                // parsed strictly. An explicit flag overrides
+                // `RK_ETCD_SHIM_ALLOW_VOLATILE` in both directions.
+                opts.allow_volatile = match inline_val.as_deref() {
+                    Some(v) => parse_bool_value(&flag, v)?,
+                    None => match iter
+                        .next_if(|next| matches!(next.as_str(), "true" | "false" | "1" | "0"))
+                    {
+                        Some(v) => parse_bool_value(&flag, &v)?,
+                        None => true,
+                    },
+                };
+            }
+            "--enable-v2" | "--experimental-initial-corrupt-check" => {
+                // Accepted for etcd flag compatibility; no effect.
+                if inline_val.is_none() {
+                    let _ = iter.next_if(|next| matches!(next.as_str(), "true" | "false"));
                 }
             }
             other
@@ -212,30 +368,54 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
     Ok(opts)
 }
 
-fn parse_url_to_socket_addr(url: &str) -> Result<SocketAddr, String> {
+/// Parsed `--listen-client-urls` endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListenSpec {
+    /// `http://host:port` (or `https://`, served as plaintext).
+    Tcp(SocketAddr),
+    /// `unix://<path>` / `unix:<path>` Unix-domain socket.
+    Unix(PathBuf),
+}
+
+fn parse_listen_url(url: &str) -> Result<ListenSpec, String> {
+    let url = url.trim();
+    if let Some(path) = url
+        .strip_prefix("unix://")
+        .or_else(|| url.strip_prefix("unixs://"))
+        .or_else(|| url.strip_prefix("unix:"))
+    {
+        if path.is_empty() {
+            return Err(format!("empty Unix socket path in `{url}`"));
+        }
+        return Ok(ListenSpec::Unix(PathBuf::from(path)));
+    }
     let trimmed = url
-        .trim()
         .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))
-        .or_else(|| url.trim().strip_prefix("unix://"))
-        .unwrap_or(url.trim());
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
     let host_port = trimmed.split('/').next().unwrap_or(trimmed);
     host_port
         .to_socket_addrs()
         .map_err(|e| format!("failed to resolve client listen address `{url}`: {e}"))?
         .next()
+        .map(ListenSpec::Tcp)
         .ok_or_else(|| format!("no socket address resolved for `{url}`"))
 }
 
 fn print_help() {
     println!(
-        "rk-etcd-shim (etcd v{ETCD_SERVER_VERSION} wire-compatible gRPC shim over rk-mvcc-cacher)\n\
+        "rk-etcd-shim (etcd v{ETCD_SERVER_VERSION} wire-compatible gRPC shim over rk-mvcc-cacher / rk-raft-store)\n\
          \n\
          Options:\n\
            --listen-client-urls URL              Client listen URL (default: http://127.0.0.1:2379)\n\
            --advertise-client-urls URL[,URL...]  Advertised client URLs for MemberList\n\
            --name NAME                           Member name (default: default)\n\
-           --data-dir DIR                        Accepted for etcd CLI compatibility\n\
+           --backend memory|raft                 Storage backend (default: ${BACKEND_ENV} or memory)\n\
+           --data-dir DIR                        raft: durable store root (default: NAME.etcd); memory: ignored\n\
+           --unsafe-no-fsync                     raft: permit a volatile (tmpfs) data dir (also ${ALLOW_VOLATILE_ENV}=1)\n\
+           --wal-segment-bytes BYTES             raft: WAL segment size (default: {wal_seg})\n\
+           --wal-slots N                         raft: WAL ring slots, >= 2 (default: 4)\n\
+           --checkpoint-every-entries N          raft: periodic checkpoint cadence, 0 = off (default: {ckpt_every})\n\
            --ring-max-bytes BYTES                DeltaRing byte budget (default: 33554432)\n\
            --ring-max-events N                   DeltaRing event cap (default: 131072)\n\
            --watch-queue-capacity N              Per-watcher queue cap (default: 4096)\n\
@@ -244,7 +424,9 @@ fn print_help() {
            --max-request-bytes BYTES             Max request size in bytes (default: {DEFAULT_MAX_REQUEST_BYTES})\n\
            --max-txn-ops N                       Max operations per Txn (default: {DEFAULT_MAX_TXN_OPS})\n\
            --version                             Print etcd-compatible version line\n\
-           -h, --help                            Print this help"
+           -h, --help                            Print this help",
+        wal_seg = rk_wal::DEFAULT_SEGMENT_LEN,
+        ckpt_every = RaftConfig::default().checkpoint_every_entries,
     );
 }
 
@@ -270,9 +452,91 @@ async fn wait_shutdown_signal() {
     }
 }
 
+/// Opens the durable single-voter store rooted at `data_dir`.
+fn open_raft_store(
+    opts: &CliOptions,
+    data_dir: &Path,
+    mvcc: MvccConfig,
+) -> Result<RaftStore, String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("create --data-dir `{}`: {e}", data_dir.display()))?;
+    let mut wal = LinuxStoreConfig::new(data_dir.join(WAL_SUBDIR));
+    wal.geometry = Geometry {
+        segment_len: opts.wal_segment_bytes,
+        slots: opts.wal_slots,
+    };
+    if opts.allow_volatile {
+        // A volatile data dir has no durable sync mode to probe for; buffered writes
+        // + `fdatasync` keep the exact same ordering semantics.
+        wal.allow_volatile = true;
+        wal.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+    }
+    let cfg = RaftConfig {
+        mvcc,
+        checkpoint_every_entries: opts.checkpoint_every_entries,
+        ..RaftConfig::default()
+    };
+    let (store, report) = RaftStore::open_linux(wal, data_dir.join(CHECKPOINT_SUBDIR), cfg)
+        .map_err(|e| format!("open rk-raft-store at `{}`: {e}", data_dir.display()))?;
+    if !opts.quiet {
+        eprintln!(
+            "rk-etcd-shim: rk-raft-store opened `{}` (term={}, checkpoint={:?}, replayed={}, last_index={}, revision={})",
+            data_dir.display(),
+            report.term,
+            report.checkpoint_index,
+            report.replayed_entries,
+            report.last_replayed_index,
+            store.current_revision().get(),
+        );
+    }
+    Ok(store)
+}
+
+/// Serves `store` until `SIGTERM`/`SIGINT`, then shuts the gRPC server down
+/// gracefully: stop accepting, end watch / keep-alive streams, drain in-flight
+/// connections for at most [`rk_etcd_shim::SHUTDOWN_DRAIN_DEADLINE`], abort the rest.
+///
+/// Returns the endpoint's [`ListenerGuard`]: a Unix socket file stays in place until
+/// the caller drops it (after the durable store finished shutting down).
+async fn serve_until_signal<S: KvStore>(
+    store: Arc<S>,
+    mut shim_cfg: ShimConfig,
+    listen: ListenSpec,
+    backend: BackendKind,
+    quiet: bool,
+) -> std::io::Result<ListenerGuard> {
+    let shim = |cfg| EtcdShim::new(store, cfg);
+    let (backend_state, handle) = match listen {
+        ListenSpec::Tcp(addr) => {
+            let listener = TcpListener::bind(addr).await?;
+            if shim_cfg.advertise_client_urls.is_empty() {
+                // Only advertise the endpoint we actually listen on unless explicitly set.
+                shim_cfg.advertise_client_urls = vec![format!("http://{}", listener.local_addr()?)];
+            }
+            shim(shim_cfg).serve_on(listener)?
+        }
+        ListenSpec::Unix(path) => shim(shim_cfg).serve_on_unix(&path).await?,
+    };
+    if !quiet {
+        eprintln!(
+            "rk-etcd-shim listening on {} (etcd v{ETCD_SERVER_VERSION} compat, backend={}, advertise={:?})",
+            handle.endpoint_url(),
+            backend.label(),
+            backend_state.config().advertise_client_urls,
+        );
+    }
+    wait_shutdown_signal().await;
+    if !quiet {
+        eprintln!("rk-etcd-shim: shutting down (draining connections)");
+    }
+    let guard = handle.shutdown_retaining_listener().await;
+    drop(backend_state);
+    Ok(guard)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let opts = match parse_args(std::env::args()) {
+    let opts = match parse_args(std::env::args().collect(), &CliEnv::from_process()) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("rk-etcd-shim: {e}");
@@ -291,28 +555,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let bind_addr = parse_url_to_socket_addr(&opts.listen_client_urls[0])?;
-    let listener = TcpListener::bind(bind_addr).await?;
-    let actual_addr = listener.local_addr()?;
-
-    // Only advertise the endpoint we actually listen on unless explicitly set.
-    let advertise_client_urls = if opts.advertise_client_urls.is_empty() {
-        vec![format!("http://{actual_addr}")]
-    } else {
-        opts.advertise_client_urls
-    };
-
     let mvcc_cfg = MvccConfig {
         ring_max_bytes: opts.ring_max_bytes,
         ring_max_events: opts.ring_max_events,
         watch_queue_capacity: opts.watch_queue_capacity,
         ..MvccConfig::default()
     };
-    let store = Arc::new(MvccCacher::with_config(mvcc_cfg));
+
+    let listen = match opts.listen_client_urls.first().map(|u| parse_listen_url(u)) {
+        Some(Ok(spec)) => spec,
+        Some(Err(e)) => {
+            eprintln!("rk-etcd-shim: {e}");
+            std::process::exit(2);
+        }
+        None => {
+            eprintln!("rk-etcd-shim: at least one --listen-client-urls entry is required");
+            std::process::exit(2);
+        }
+    };
+
+    // Open (and recover) the durable store before accepting any client.
+    let raft = match opts.backend {
+        BackendKind::Memory => None,
+        BackendKind::Raft => {
+            let data_dir = opts
+                .data_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(format!("{}.etcd", opts.name)));
+            match open_raft_store(&opts, &data_dir, mvcc_cfg) {
+                Ok(store) => Some(Arc::new(store)),
+                Err(e) => {
+                    eprintln!("rk-etcd-shim: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    };
 
     let shim_cfg = ShimConfig {
-        member_name: opts.name,
-        advertise_client_urls: advertise_client_urls.clone(),
+        member_name: opts.name.clone(),
+        advertise_client_urls: opts.advertise_client_urls.clone(),
         advertise_peer_urls: Vec::new(),
         min_lease_ttl_secs: opts.min_lease_ttl_secs,
         watch_progress_interval: opts.watch_progress_interval,
@@ -321,16 +603,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..ShimConfig::default()
     };
 
-    let (_backend, handle) = EtcdShim::new(store, shim_cfg).serve_on(listener)?;
-
-    if !opts.quiet {
-        eprintln!(
-            "rk-etcd-shim listening on http://{actual_addr} (etcd v{ETCD_SERVER_VERSION} compat, advertise={advertise_client_urls:?})"
-        );
+    match raft {
+        None => {
+            let store = Arc::new(MvccCacher::with_config(mvcc_cfg));
+            let guard =
+                serve_until_signal(store, shim_cfg, listen, opts.backend, opts.quiet).await?;
+            drop(guard);
+        }
+        Some(store) => {
+            let served = serve_until_signal(
+                Arc::clone(&store),
+                shim_cfg,
+                listen,
+                opts.backend,
+                opts.quiet,
+            )
+            .await;
+            // Flush queued writes, join the writer + checkpoint threads and release
+            // the WAL lock (blocking: off the async workers).
+            tokio::task::spawn_blocking(move || store.shutdown()).await?;
+            if !opts.quiet {
+                eprintln!("rk-etcd-shim: rk-raft-store shut down cleanly");
+            }
+            // Only now release the endpoint (unlinks a Unix socket file): a restarted
+            // server never binds it while this one may still be flushing the WAL.
+            drop(served?);
+        }
     }
-
-    wait_shutdown_signal().await;
-    handle.shutdown().await;
     Ok(())
 }
 
@@ -342,9 +641,138 @@ mod tests {
         xs.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn parse_args_test(a: Vec<String>) -> Result<CliOptions, String> {
+        parse_args(a, &CliEnv::default())
+    }
+
+    #[test]
+    fn backend_defaults_to_memory_and_env_selects_raft() {
+        let parsed = parse_args_test(args(&["rk-etcd-shim"])).unwrap();
+        assert_eq!(parsed.backend, BackendKind::Memory);
+        assert_eq!(parsed.data_dir, None);
+
+        let env = CliEnv {
+            backend: Some("raft".to_owned()),
+            allow_volatile: Some("1".to_owned()),
+        };
+        let parsed = parse_args(
+            args(&[
+                "etcd",
+                "--data-dir",
+                "/tmp/x",
+                "--listen-peer-urls",
+                "http://127.0.0.1:0",
+            ]),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(parsed.backend, BackendKind::Raft);
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("/tmp/x")));
+        assert!(parsed.allow_volatile);
+
+        // The flag wins over the environment.
+        let parsed = parse_args(args(&["etcd", "--backend=memory"]), &env).unwrap();
+        assert_eq!(parsed.backend, BackendKind::Memory);
+
+        let bad = CliEnv {
+            backend: Some("sqlite".to_owned()),
+            allow_volatile: None,
+        };
+        assert!(parse_args(args(&["etcd"]), &bad).is_err());
+    }
+
+    #[test]
+    fn stock_etcd_flags_are_accepted_for_raft_backend() {
+        let parsed = parse_args_test(args(&[
+            "etcd",
+            "--backend",
+            "raft",
+            "--data-dir=/var/lib/etcd",
+            "--listen-client-urls=http://127.0.0.1:2379",
+            "--advertise-client-urls",
+            "http://127.0.0.1:2379",
+            "--listen-peer-urls",
+            "http://127.0.0.1:0",
+            "--unsafe-no-fsync",
+            "--log-level",
+            "warn",
+            "--wal-segment-bytes",
+            "1048576",
+            "--wal-slots",
+            "3",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.backend, BackendKind::Raft);
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("/var/lib/etcd")));
+        assert!(parsed.allow_volatile);
+        assert_eq!(parsed.wal_segment_bytes, 1_048_576);
+        assert_eq!(parsed.wal_slots, 3);
+        assert_eq!(parsed.listen_client_urls, vec!["http://127.0.0.1:2379"]);
+
+        let parsed = parse_args_test(args(&["etcd", "--unsafe-no-fsync=false"])).unwrap();
+        assert!(!parsed.allow_volatile);
+        let parsed = parse_args_test(args(&["etcd", "--unsafe-no-fsync", "false"])).unwrap();
+        assert!(!parsed.allow_volatile);
+        assert!(parse_args_test(args(&["etcd", "--wal-slots", "1"])).is_err());
+        assert!(parse_args_test(args(&["etcd", "--data-dir="])).is_err());
+    }
+
+    #[test]
+    fn unsafe_no_fsync_is_parsed_strictly_and_overrides_env() {
+        let volatile = |a: &[&str], env: Option<&str>| {
+            let env = CliEnv {
+                backend: None,
+                allow_volatile: env.map(ToOwned::to_owned),
+            };
+            parse_args(args(a), &env).map(|o| o.allow_volatile)
+        };
+        // Bare flag and explicit truthy values.
+        assert_eq!(volatile(&["etcd", "--unsafe-no-fsync"], None), Ok(true));
+        assert_eq!(
+            volatile(&["etcd", "--unsafe-no-fsync=true"], None),
+            Ok(true)
+        );
+        assert_eq!(volatile(&["etcd", "--unsafe-no-fsync=1"], None), Ok(true));
+        assert_eq!(volatile(&["etcd", "-unsafe-no-fsync", "1"], None), Ok(true));
+        // Explicit falsy values.
+        assert_eq!(volatile(&["etcd", "--unsafe-no-fsync=0"], None), Ok(false));
+        assert_eq!(
+            volatile(&["etcd", "--unsafe-no-fsync", "0"], None),
+            Ok(false)
+        );
+        // The flag overrides RK_ETCD_SHIM_ALLOW_VOLATILE in both directions.
+        assert_eq!(volatile(&["etcd"], Some("1")), Ok(true));
+        assert_eq!(
+            volatile(&["etcd", "--unsafe-no-fsync=false"], Some("1")),
+            Ok(false)
+        );
+        assert_eq!(
+            volatile(&["etcd", "--unsafe-no-fsync=0"], Some("1")),
+            Ok(false)
+        );
+        assert_eq!(
+            volatile(&["etcd", "--unsafe-no-fsync"], Some("0")),
+            Ok(true)
+        );
+        assert_eq!(
+            volatile(&["etcd", "--unsafe-no-fsync=true"], Some("false")),
+            Ok(true)
+        );
+        // Anything else is a CLI error, never silently `true`.
+        for bad in ["maybe", "yes", "", "TRUE", "2"] {
+            let flag = format!("--unsafe-no-fsync={bad}");
+            let err = volatile(&["etcd", &flag], Some("1")).unwrap_err();
+            assert!(err.contains("--unsafe-no-fsync"), "{err}");
+        }
+        // A following non-boolean argument is not consumed as the value.
+        let parsed = parse_args_test(args(&["etcd", "--unsafe-no-fsync", "--name", "n1"])).unwrap();
+        assert!(parsed.allow_volatile);
+        assert_eq!(parsed.name, "n1");
+    }
+
     #[test]
     fn flags_do_not_swallow_following_flags() {
-        let parsed = parse_args(args(&[
+        let parsed = parse_args_test(args(&[
             "rk-etcd-shim",
             "--enable-v2",
             "--listen-client-urls",
@@ -364,17 +792,34 @@ mod tests {
 
     #[test]
     fn min_lease_ttl_rejects_out_of_range() {
-        assert!(parse_args(args(&["rk-etcd-shim", "--min-lease-ttl", "0"])).is_err());
-        assert!(parse_args(args(&["rk-etcd-shim", "--min-lease-ttl", "-5"])).is_err());
-        assert!(parse_args(args(&["rk-etcd-shim", "--min-lease-ttl", "9000000001"])).is_err());
-        let ok = parse_args(args(&["rk-etcd-shim", "--min-lease-ttl", "9000000000"])).unwrap();
+        assert!(parse_args_test(args(&["rk-etcd-shim", "--min-lease-ttl", "0"])).is_err());
+        assert!(parse_args_test(args(&["rk-etcd-shim", "--min-lease-ttl", "-5"])).is_err());
+        assert!(parse_args_test(args(&["rk-etcd-shim", "--min-lease-ttl", "9000000001"])).is_err());
+        let ok = parse_args_test(args(&["rk-etcd-shim", "--min-lease-ttl", "9000000000"])).unwrap();
         assert_eq!(ok.min_lease_ttl_secs, MAX_LEASE_TTL);
+    }
+
+    #[test]
+    fn listen_urls_parse_tcp_and_unix() {
+        assert_eq!(
+            parse_listen_url("http://127.0.0.1:2379").unwrap(),
+            ListenSpec::Tcp("127.0.0.1:2379".parse().unwrap())
+        );
+        assert_eq!(
+            parse_listen_url("unix:///tmp/etcd-data/etcd.sock").unwrap(),
+            ListenSpec::Unix(PathBuf::from("/tmp/etcd-data/etcd.sock"))
+        );
+        assert_eq!(
+            parse_listen_url("unix:relative.sock").unwrap(),
+            ListenSpec::Unix(PathBuf::from("relative.sock"))
+        );
+        assert!(parse_listen_url("unix://").is_err());
     }
 
     #[test]
     fn multiple_listen_urls_rejected() {
         assert!(
-            parse_args(args(&[
+            parse_args_test(args(&[
                 "rk-etcd-shim",
                 "--listen-client-urls",
                 "http://127.0.0.1:2379,http://127.0.0.1:2389",

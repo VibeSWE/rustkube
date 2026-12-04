@@ -1,0 +1,315 @@
+//! etcd-native revision numbering over RustKube's fixed-width revisions.
+//!
+//! RustKube stores start at [`INITIAL_REVISION`] (`10^12`, ADR-013): an empty store
+//! reports `10^12` and its first write commits at `10^12 + 1`. A stock etcd starts
+//! at revision `1` (empty store) and its first write commits at `2`, and upstream
+//! clients rely on that: the Kubernetes storage correctness suite
+//! (`test/integration/apiserver/storage`, `TestCorrectness`) picks "past"
+//! `resourceVersion`s uniformly from `[1, current)` and expects every one of them
+//! to be a readable, never-compacted revision of a fresh etcd. With raw `10^12`
+//! revisions, the whole `[1, 10^12)` range is unreadable, so Exact lists and
+//! watches there fail with `410` instead of serving the empty initial state.
+//!
+//! [`EtcdRevisions`] wraps any [`KvStore`] and shifts every revision crossing the
+//! seam by [`REVISION_OFFSET`] (`INITIAL_REVISION - 1`): store revision
+//! `INITIAL_REVISION + k` is etcd revision `1 + k`, in both directions, for read
+//! snapshots, entries (`create_rev` / `mod_rev`), CAS preconditions, transaction
+//! outcomes, batch results, watch events, bookmarks and compaction errors. The
+//! translation is a constant add/subtract on owned values (no allocation), so the
+//! shim's etcd logic sees exactly the numbering a real etcd member would produce.
+
+use core::future::Future;
+use core::task::{Context, Poll};
+
+use rk_store_api::{
+    BatchTxnRequest, BatchTxnResponse, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage,
+    Revision, StoreError, TxnOutcome, TxnRequest, WatchCursor, WatchEvent,
+};
+
+/// Revision of an empty store in etcd numbering (stock etcd starts at `1`).
+pub const ETCD_INITIAL_REVISION: u64 = 1;
+
+/// Store revision `INITIAL_REVISION + k` maps to etcd revision `ETCD_INITIAL_REVISION + k`.
+pub const REVISION_OFFSET: u64 = INITIAL_REVISION - ETCD_INITIAL_REVISION;
+
+const _: () = assert!(INITIAL_REVISION - REVISION_OFFSET == ETCD_INITIAL_REVISION);
+
+/// Store revision → etcd revision (`0` stays `0`).
+#[inline]
+#[must_use]
+pub const fn to_etcd(rev: Revision) -> Revision {
+    Revision(rev.0.saturating_sub(REVISION_OFFSET))
+}
+
+/// etcd revision → store revision.
+///
+/// etcd revision `0` (never a committed revision) maps to the empty-store revision:
+/// nothing ever commits at or below it, so reads and watch cursors there are
+/// equivalent.
+#[inline]
+#[must_use]
+pub const fn to_store(rev: Revision) -> Revision {
+    let r = if rev.0 < ETCD_INITIAL_REVISION {
+        ETCD_INITIAL_REVISION
+    } else {
+        rev.0
+    };
+    Revision(r.saturating_add(REVISION_OFFSET))
+}
+
+#[inline]
+fn entry_to_etcd(mut e: KvEntry) -> KvEntry {
+    e.create_rev = to_etcd(e.create_rev);
+    e.mod_rev = to_etcd(e.mod_rev);
+    e
+}
+
+#[inline]
+fn opt_entry_to_etcd(e: Option<KvEntry>) -> Option<KvEntry> {
+    e.map(entry_to_etcd)
+}
+
+/// Translates revisions carried by a store error into etcd numbering.
+#[must_use]
+pub fn error_to_etcd(err: StoreError) -> StoreError {
+    match err {
+        StoreError::Conflict { current } => StoreError::Conflict {
+            current: current.map(to_etcd),
+        },
+        StoreError::Compacted {
+            requested,
+            compacted,
+        } => StoreError::Compacted {
+            requested: to_etcd(requested),
+            compacted: to_etcd(compacted),
+        },
+        other => other,
+    }
+}
+
+fn event_to_etcd(ev: &mut WatchEvent) {
+    match ev {
+        WatchEvent::Added { entry } => {
+            entry.create_rev = to_etcd(entry.create_rev);
+            entry.mod_rev = to_etcd(entry.mod_rev);
+        }
+        WatchEvent::Modified { entry, prev } => {
+            entry.create_rev = to_etcd(entry.create_rev);
+            entry.mod_rev = to_etcd(entry.mod_rev);
+            prev.create_rev = to_etcd(prev.create_rev);
+            prev.mod_rev = to_etcd(prev.mod_rev);
+        }
+        WatchEvent::Deleted { prev, rev } => {
+            prev.create_rev = to_etcd(prev.create_rev);
+            prev.mod_rev = to_etcd(prev.mod_rev);
+            *rev = to_etcd(*rev);
+        }
+        WatchEvent::Bookmark { rev, .. } => *rev = to_etcd(*rev),
+    }
+}
+
+fn txn_outcome_to_etcd(o: TxnOutcome) -> TxnOutcome {
+    match o {
+        TxnOutcome::Committed { rev, prev, current } => TxnOutcome::Committed {
+            rev: to_etcd(rev),
+            prev: opt_entry_to_etcd(prev),
+            current: opt_entry_to_etcd(current),
+        },
+        TxnOutcome::Conflict { rev, current } => TxnOutcome::Conflict {
+            rev: to_etcd(rev),
+            current: opt_entry_to_etcd(current),
+        },
+    }
+}
+
+fn batch_to_etcd(mut b: BatchTxnResponse) -> BatchTxnResponse {
+    b.rev = to_etcd(b.rev);
+    for r in &mut b.results {
+        r.prev = r.prev.take().map(entry_to_etcd);
+        r.current = r.current.take().map(entry_to_etcd);
+    }
+    b
+}
+
+fn page_to_etcd(mut p: ListPage) -> ListPage {
+    p.rev = to_etcd(p.rev);
+    for e in &mut p.entries {
+        e.create_rev = to_etcd(e.create_rev);
+        e.mod_rev = to_etcd(e.mod_rev);
+    }
+    p
+}
+
+/// A [`KvStore`] exposing `inner` with etcd-native revision numbering.
+#[derive(Debug)]
+pub struct EtcdRevisions<S> {
+    inner: std::sync::Arc<S>,
+}
+
+impl<S> EtcdRevisions<S> {
+    /// Wraps `inner`.
+    pub fn new(inner: std::sync::Arc<S>) -> Self {
+        Self { inner }
+    }
+
+    /// The wrapped store (raw RustKube revisions).
+    pub fn inner(&self) -> &std::sync::Arc<S> {
+        &self.inner
+    }
+}
+
+/// [`WatchCursor`] translating every event and error to etcd numbering.
+#[derive(Debug)]
+pub struct EtcdWatch<W>(W);
+
+impl<W: WatchCursor> WatchCursor for EtcdWatch<W> {
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
+        self.0.poll_event(cx).map(|r| {
+            r.map(|mut ev| {
+                event_to_etcd(&mut ev);
+                ev
+            })
+            .map_err(error_to_etcd)
+        })
+    }
+
+    fn try_next_batch(
+        &mut self,
+        out: &mut Vec<WatchEvent>,
+        max_events: usize,
+    ) -> Result<usize, StoreError> {
+        let start = out.len();
+        let res = self.0.try_next_batch(out, max_events);
+        // Translate whatever was appended, including events drained before an error.
+        for ev in out.iter_mut().skip(start) {
+            event_to_etcd(ev);
+        }
+        res.map_err(error_to_etcd)
+    }
+}
+
+impl<S: KvStore> KvStore for EtcdRevisions<S> {
+    type Watch = EtcdWatch<S::Watch>;
+
+    fn current_revision(&self) -> Revision {
+        to_etcd(self.inner.current_revision())
+    }
+
+    fn compacted_revision(&self) -> Revision {
+        to_etcd(self.inner.compacted_revision())
+    }
+
+    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        let fut = self.inner.read_index();
+        async move { fut.await.map(to_etcd).map_err(error_to_etcd) }
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
+        let fut = self.inner.get(key, at.map(to_store));
+        async move {
+            fut.await
+                .map(|(e, r)| (opt_entry_to_etcd(e), to_etcd(r)))
+                .map_err(error_to_etcd)
+        }
+    }
+
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let fut = self
+            .inner
+            .list_page(prefix, start_after, limit, at.map(to_store));
+        async move { fut.await.map(page_to_etcd).map_err(error_to_etcd) }
+    }
+
+    fn txn(
+        &self,
+        mut req: TxnRequest,
+    ) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
+        if let ExpectRev::Exact(rev) = &mut req.expect {
+            *rev = to_store(*rev);
+        }
+        let fut = self.inner.txn(req);
+        async move { fut.await.map(txn_outcome_to_etcd).map_err(error_to_etcd) }
+    }
+
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
+        let fut = self.inner.batch_txn(req);
+        async move { fut.await.map(batch_to_etcd).map_err(error_to_etcd) }
+    }
+
+    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
+        let fut = self.inner.compact(to_store(rev));
+        async move { fut.await.map(to_etcd).map_err(error_to_etcd) }
+    }
+
+    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
+        self.inner
+            .subscribe(prefix, to_store(from_rev))
+            .map(EtcdWatch)
+            .map_err(error_to_etcd)
+    }
+
+    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
+        self.inner
+            .watch_list(prefix)
+            .map(EtcdWatch)
+            .map_err(error_to_etcd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_is_an_exact_shift_with_etcd_origin() {
+        assert_eq!(to_etcd(Revision(INITIAL_REVISION)), Revision(1));
+        assert_eq!(to_etcd(Revision(INITIAL_REVISION + 1)), Revision(2));
+        assert_eq!(to_store(Revision(1)), Revision(INITIAL_REVISION));
+        assert_eq!(to_store(Revision(2)), Revision(INITIAL_REVISION + 1));
+        // etcd revision 0 is never committed: it maps onto the empty-store revision.
+        assert_eq!(to_store(Revision(0)), Revision(INITIAL_REVISION));
+        assert_eq!(to_etcd(Revision(0)), Revision(0));
+        for k in [0_u64, 1, 7, 1 << 20, 8_999_999_999_998] {
+            let store = Revision(INITIAL_REVISION + k);
+            assert_eq!(to_store(to_etcd(store)), store);
+        }
+    }
+
+    #[test]
+    fn errors_translate_revisions() {
+        let e = error_to_etcd(StoreError::Compacted {
+            requested: Revision(INITIAL_REVISION + 3),
+            compacted: Revision(INITIAL_REVISION + 9),
+        });
+        assert_eq!(
+            e,
+            StoreError::Compacted {
+                requested: Revision(4),
+                compacted: Revision(10)
+            }
+        );
+        let c = error_to_etcd(StoreError::Conflict {
+            current: Some(Revision(INITIAL_REVISION + 5)),
+        });
+        assert_eq!(
+            c,
+            StoreError::Conflict {
+                current: Some(Revision(6))
+            }
+        );
+        assert_eq!(error_to_etcd(StoreError::NotFound), StoreError::NotFound);
+    }
+}

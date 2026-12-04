@@ -481,6 +481,8 @@ struct Shared {
     writer_id: ThreadId,
     ckpt_id: ThreadId,
     stats: Arc<Stats>,
+    /// Mirror of the writer's replicated compaction floor ([`RaftCore::compacted_rev`]).
+    compacted: Arc<AtomicU64>,
 }
 
 impl Drop for Shared {
@@ -546,6 +548,7 @@ impl RaftStore {
         }
         let cfg = *core.config();
         let mvcc = core.mvcc_handle().clone();
+        let compacted = core.compacted_rev_handle();
         let queue = Arc::new(CmdQueue::new(cfg.queue_capacity));
         let (job_tx, job_rx) = sync_channel::<CkptWork>(1);
         let ckpts = Arc::new(Mutex::new(ckpts));
@@ -581,6 +584,7 @@ impl RaftStore {
                 ckpt_id,
                 threads: Mutex::new(vec![h2]),
                 stats,
+                compacted,
             }),
         })
     }
@@ -606,6 +610,17 @@ impl RaftStore {
         } else {
             Ok(())
         }
+    }
+
+    /// Explicit, replicated compaction floor: the highest `Compact` entry ever committed
+    /// (recovered from checkpoint meta + WAL replay), or [`crate::NEVER_COMPACTED`] when
+    /// none was. Unlike [`KvStore::compacted_revision`] (the live floor, which starts at
+    /// [`rk_store_api::INITIAL_REVISION`] and also covers a checkpoint's implicit restore
+    /// floor) it tells an acknowledged `compact(INITIAL_REVISION)` apart from no
+    /// compaction at all, across restarts.
+    #[must_use]
+    pub fn compacted_rev(&self) -> Revision {
+        Revision(self.shared.compacted.load(Ordering::Acquire))
     }
 
     /// Writer counters.
@@ -1204,6 +1219,22 @@ mod tests {
         drop(st);
         queue.ready.notify_all();
         (hooked, rest)
+    }
+
+    #[test]
+    fn compacted_rev_mirrors_the_replicated_floor() {
+        let store = mem_store(RaftConfig::default());
+        assert_eq!(store.compacted_rev(), crate::NEVER_COMPACTED);
+        store.txn_blocking(TxnRequest::put("/a", "1")).unwrap();
+        let initial = Revision(rk_store_api::INITIAL_REVISION);
+        assert_eq!(store.compact_blocking(initial).unwrap(), initial);
+        // The live floor did not move, the replicated one did.
+        assert_eq!(KvStore::compacted_revision(&store), initial);
+        assert_eq!(store.compacted_rev(), initial);
+        let head = store.current_revision();
+        store.compact_blocking(head).unwrap();
+        assert_eq!(store.compacted_rev(), head);
+        store.shutdown();
     }
 
     #[test]

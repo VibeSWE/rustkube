@@ -54,8 +54,9 @@ use rk_mvcc_cacher::{
     WatchOptions,
 };
 use rk_store_api::{
-    BatchOp, BatchOpResult, BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, KvStore,
-    MAX_REVISION, Revision, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
+    BatchOp, BatchOpResult, BatchTxnRequest, BatchTxnResponse, ExpectRev, INITIAL_REVISION,
+    KvEntry, KvStore, MAX_REVISION, Revision, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags,
+    WriteOp,
 };
 use rk_wal::{
     BatchBuf, BlockStore, ChainBreakPolicy, EngineOptions, RecordRef, RecoveryReport, WalEngine,
@@ -510,6 +511,13 @@ impl<'a> ReadOnlyMvcc<'a> {
     }
 }
 
+/// Replicated compaction floor of a store that never committed a `Compact` entry
+/// ([`RaftCore::compacted_rev`], [`crate::RaftStore::compacted_rev`]). Strictly below
+/// [`INITIAL_REVISION`], the live floor of an empty store, so an explicit compaction
+/// at the empty-store revision is distinguishable from none at all.
+pub const NEVER_COMPACTED: Revision = Revision(0);
+const _: () = assert!(NEVER_COMPACTED.get() < INITIAL_REVISION);
+
 /// The single-voter store core over an `rk-wal` engine on block store `S`.
 #[derive(Debug)]
 pub struct RaftCore<S: BlockStore> {
@@ -523,7 +531,14 @@ pub struct RaftCore<S: BlockStore> {
     /// floor, which after a checkpoint restore also includes the implicit restore floor:
     /// a `compact(target)` above this floor is always logged, so falling back to an
     /// older checkpoint + replay still reproduces every acknowledged compaction.
+    ///
+    /// [`NEVER_COMPACTED`] until the first `Compact` entry: "never compacted" is kept
+    /// distinct from "compacted at [`INITIAL_REVISION`]", so an explicit compaction at
+    /// the empty-store revision (the store's initial live floor) is still logged and
+    /// survives a WAL-only reopen.
     replicated_compacted_rev: Revision,
+    /// Lock-free mirror of `replicated_compacted_rev` for [`crate::RaftStore`] readers.
+    compacted_pub: Arc<AtomicU64>,
     checkpoint_index: u64,
     gate: Arc<PublishGate>,
     since_checkpoint: u64,
@@ -627,6 +642,7 @@ impl<S: BlockStore> RaftCore<S> {
             term: base.term,
             applied_index: base.index,
             replicated_compacted_rev: base.compacted_rev,
+            compacted_pub: Arc::new(AtomicU64::new(base.compacted_rev.get())),
             checkpoint_index: base.index,
             gate: Arc::new(PublishGate::new(instance_id, base_index, Vec::new())),
             since_checkpoint: 0,
@@ -693,7 +709,7 @@ impl<S: BlockStore> RaftCore<S> {
         }
         self.applied_index = last;
         self.term = st.term;
-        self.replicated_compacted_rev = st.compacted;
+        self.set_replicated_compacted(st.compacted);
         Ok(last - from_index)
     }
 
@@ -782,10 +798,21 @@ impl<S: BlockStore> RaftCore<S> {
         self.wal.compacted_index()
     }
 
-    /// Explicit (replicated) compaction floor: the highest committed `Compact` entry.
+    /// Explicit (replicated) compaction floor: the highest committed `Compact` entry,
+    /// or [`NEVER_COMPACTED`] when no `Compact` was ever committed.
     #[must_use]
     pub fn compacted_rev(&self) -> Revision {
         self.replicated_compacted_rev
+    }
+
+    /// Shared mirror of [`Self::compacted_rev`] (updated on every apply and replay).
+    pub(crate) fn compacted_rev_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.compacted_pub)
+    }
+
+    fn set_replicated_compacted(&mut self, rev: Revision) {
+        self.replicated_compacted_rev = rev;
+        self.compacted_pub.store(rev.get(), Ordering::Release);
     }
 
     /// Newest durable checkpoint index (`0` when none).
@@ -977,8 +1004,12 @@ impl<S: BlockStore> RaftCore<S> {
         let target = rev.get().min(t.rev);
         // Compare against the *replicated* floor, never the live one: after restoring
         // checkpoint B the live floor is B's head, but a fallback to an older checkpoint
-        // A + replay must still reproduce this acknowledged compaction.
-        if target <= t.floor {
+        // A + replay must still reproduce this acknowledged compaction. A fresh store's
+        // replicated floor is `NEVER_COMPACTED` (below its live floor `INITIAL_REVISION`),
+        // so `compact(INITIAL_REVISION)` is logged too: an acknowledged compaction at
+        // the empty-store revision must survive a WAL-only reopen. Targets below the
+        // revision space carry no information and are answered without an entry.
+        if target < INITIAL_REVISION || target <= t.floor {
             return Some(Ok(ProposalResult::Compact(Revision(t.live_floor))));
         }
         let kind = EntryKind::Compact {
@@ -1067,8 +1098,9 @@ impl<S: BlockStore> RaftCore<S> {
                     match apply_entry(&self.mvcc, &kind, flags) {
                         Ok(Applied::Result(r)) => {
                             if let EntryKind::Compact { compacted_rev } = kind {
-                                self.replicated_compacted_rev =
-                                    self.replicated_compacted_rev.max(compacted_rev);
+                                self.set_replicated_compacted(
+                                    self.replicated_compacted_rev.max(compacted_rev),
+                                );
                             }
                             Ok(r)
                         }
@@ -1315,7 +1347,7 @@ fn restore_base(cfg: MvccConfig, latest: Option<Checkpoint>) -> Result<Base> {
     let Some(c) = latest else {
         let mvcc = MvccCacher::with_config(cfg);
         return Ok(Base {
-            compacted_rev: mvcc.compacted_revision(),
+            compacted_rev: NEVER_COMPACTED,
             mvcc,
             index: 0,
             term: 0,
@@ -1737,7 +1769,7 @@ mod tests {
             let (mut core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
             assert_eq!(report.checkpoint_index, Some(b));
             assert!(core.mvcc().compacted_revision() >= revs[7]);
-            assert_eq!(core.compacted_rev(), Revision(INITIAL_REVISION));
+            assert_eq!(core.compacted_rev(), NEVER_COMPACTED);
             let next = core.next_index();
             let floor = compact(&mut core, &mut ck, target);
             assert!(floor >= target);
@@ -1760,6 +1792,62 @@ mod tests {
             core.mvcc().get_sync(b"/c/0", Some(revs[4])),
             Err(StoreError::Compacted { .. })
         ));
+    }
+
+    /// An acknowledged `compact(INITIAL_REVISION)` — the empty-store revision, equal to a
+    /// fresh store's live floor (what `rk-etcd-shim` issues for etcd `Compact(2)` right
+    /// after the first write) — is logged and survives a WAL-only reopen, so it stays
+    /// distinguishable from "never compacted".
+    #[test]
+    fn compaction_at_initial_floor_is_logged_and_survives_wal_only_reopen() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let initial = Revision(INITIAL_REVISION);
+        {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            assert_eq!(core.compacted_rev(), NEVER_COMPACTED);
+            let first = put(&mut core, &mut ck, "/k", b"1");
+            assert_eq!(first, Revision(INITIAL_REVISION + 1));
+            assert_eq!(core.mvcc().compacted_revision(), initial);
+            // Below the revision space: answered, nothing logged.
+            let next = core.next_index();
+            assert_eq!(compact(&mut core, &mut ck, Revision(1)), initial);
+            assert_eq!(core.next_index(), next);
+            assert_eq!(core.compacted_rev(), NEVER_COMPACTED);
+            // At the live floor: logged although it does not move the live floor.
+            assert_eq!(compact(&mut core, &mut ck, initial), initial);
+            assert_eq!(core.next_index(), next + 1, "a Compact entry was written");
+            assert_eq!(core.compacted_rev(), initial);
+            assert_eq!(
+                core.compacted_rev_handle().load(Ordering::Acquire),
+                INITIAL_REVISION
+            );
+            // A repeat writes nothing.
+            compact(&mut core, &mut ck, initial);
+            assert_eq!(core.next_index(), next + 1);
+        }
+        assert!(ck.list().unwrap().is_empty(), "WAL-only: no checkpoint");
+        let (core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.checkpoint_index, None);
+        assert_eq!(core.compacted_rev(), initial);
+        assert_eq!(
+            core.compacted_rev_handle().load(Ordering::Acquire),
+            INITIAL_REVISION
+        );
+        assert_eq!(
+            core.mvcc().current_revision(),
+            Revision(INITIAL_REVISION + 1)
+        );
+        drop(core);
+        // A reopen of a never-compacted store still reports `NEVER_COMPACTED`.
+        let mut wal2 = mem(64 * 1024, 4);
+        let mut ck2 = MemCheckpointStore::default();
+        {
+            let (mut core, _) = RaftCore::open(&mut wal2, &mut ck2, cfg(2)).unwrap();
+            put(&mut core, &mut ck2, "/k", b"1");
+        }
+        let (core, _) = RaftCore::open(&mut wal2, &mut ck2, cfg(2)).unwrap();
+        assert_eq!(core.compacted_rev(), NEVER_COMPACTED);
     }
 
     /// `MemStore` whose durable writes fail with `EIO` once armed.
@@ -2296,6 +2384,67 @@ mod tests {
             core1.begin_checkpoint().run(&mut c1).unwrap(),
             CheckpointRun::Published(_)
         ));
+    }
+
+    /// Legacy v1 empty-store checkpoints (`version = 1`, `current_rev == INITIAL_REVISION`,
+    /// `compacted_rev == INITIAL_REVISION`) normalize to `NEVER_COMPACTED`, while a current
+    /// v2 checkpoint taken after an explicit `Compact(INITIAL_REVISION)` on a fresh store
+    /// preserves `compacted_rev == INITIAL_REVISION` verbatim across reopen.
+    #[test]
+    fn legacy_v1_empty_checkpoint_normalizes_while_v2_explicit_initial_compact_persists() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let initial = Revision(INITIAL_REVISION);
+        let (term, applied_index) = {
+            let (core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            assert_eq!(core.mvcc().current_revision(), initial);
+            assert_eq!(core.compacted_rev(), NEVER_COMPACTED);
+            (core.term(), core.applied_index())
+        };
+        let legacy_meta = CheckpointMeta {
+            term,
+            applied_index,
+            current_rev: initial,
+            compacted_rev: initial,
+        };
+        let mut raw = Vec::new();
+        encode_checkpoint(&legacy_meta, &mut std::iter::empty(), &mut raw).unwrap();
+        // Rewrite header version to legacy v1 and recompute trailing CRC32C.
+        assert_eq!(
+            u16::from_le_bytes([raw[4], raw[5]]),
+            crate::CHECKPOINT_VERSION_V2
+        );
+        raw[4..6].copy_from_slice(&crate::CHECKPOINT_VERSION_V1.to_le_bytes());
+        let body_len = raw.len() - 4;
+        let crc = rk_wal::crc32c(&raw[..body_len]);
+        raw[body_len..].copy_from_slice(&crc.to_le_bytes());
+        ck.publish(applied_index, &raw).unwrap();
+
+        let (mut core, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.checkpoint_index, Some(applied_index));
+        assert_eq!(core.mvcc().current_revision(), initial);
+        assert_eq!(core.compacted_rev(), NEVER_COMPACTED);
+        assert_eq!(
+            core.compacted_rev_handle().load(Ordering::Acquire),
+            NEVER_COMPACTED.get()
+        );
+
+        // Now explicitly compact a fresh empty store at `INITIAL_REVISION`, write a v2
+        // checkpoint, and reopen: `compacted_rev` MUST remain `INITIAL_REVISION`.
+        assert_eq!(compact(&mut core, &mut ck, initial), initial);
+        assert_eq!(core.mvcc().current_revision(), initial);
+        assert_eq!(core.compacted_rev(), initial);
+        let done = core.checkpoint_sync(&mut ck).unwrap();
+        drop(core);
+
+        let (reopened, report) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+        assert_eq!(report.checkpoint_index, Some(done.index()));
+        assert_eq!(reopened.mvcc().current_revision(), initial);
+        assert_eq!(reopened.compacted_rev(), initial);
+        assert_eq!(
+            reopened.compacted_rev_handle().load(Ordering::Acquire),
+            INITIAL_REVISION
+        );
     }
 
     #[test]

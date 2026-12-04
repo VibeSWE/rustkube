@@ -47,8 +47,15 @@ use crate::error::{ErrorKind, Result, codec_err, io_err};
 
 /// Checkpoint magic.
 pub const CHECKPOINT_MAGIC: [u8; 4] = *b"RKCK";
-/// Current checkpoint format version.
-pub const CHECKPOINT_VERSION: u16 = 1;
+/// Legacy v1 checkpoint format version (predated [`crate::NEVER_COMPACTED`]: an empty
+/// store's checkpoint recorded `compacted_rev == INITIAL_REVISION` even when never
+/// compacted).
+pub const CHECKPOINT_VERSION_V1: u16 = 1;
+/// Current v2 checkpoint format version: stores `compacted_rev = NEVER_COMPACTED (0)`
+/// when never compacted, preserving an explicit `Compact(INITIAL_REVISION)` verbatim.
+pub const CHECKPOINT_VERSION_V2: u16 = 2;
+/// Current checkpoint format version written by [`encode_checkpoint`].
+pub const CHECKPOINT_VERSION: u16 = CHECKPOINT_VERSION_V2;
 /// Fixed header length.
 pub const CHECKPOINT_HEADER_LEN: usize = 48;
 /// Smallest encoded entry (two empty byte fields + three `u64`s).
@@ -124,21 +131,37 @@ pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecEr
         return Err(CodecError::BadMagic);
     }
     let version = r.u16()?;
-    if version != CHECKPOINT_VERSION {
+    if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
         return Err(CodecError::BadVersion(version));
     }
     if r.u16()? != 0 {
         return Err(CodecError::Invalid("unknown checkpoint flags"));
     }
-    let meta = CheckpointMeta {
-        term: r.u64()?,
-        applied_index: r.u64()?,
-        current_rev: Revision(r.u64()?),
-        compacted_rev: Revision(r.u64()?),
-    };
-    if !meta.current_rev.is_fixed_width() || meta.compacted_rev > meta.current_rev {
+    let term = r.u64()?;
+    let applied_index = r.u64()?;
+    let current_rev = Revision(r.u64()?);
+    let raw_compacted_rev = Revision(r.u64()?);
+    if !current_rev.is_fixed_width() || raw_compacted_rev > current_rev {
         return Err(CodecError::Invalid("checkpoint revisions"));
     }
+    // Legacy v1 checkpoints predated `NEVER_COMPACTED` (`0`) and recorded
+    // `compacted_rev == INITIAL_REVISION` on an empty store even when no `Compact`
+    // was ever committed. Normalize that legacy marker to `NEVER_COMPACTED`, while v2
+    // checkpoints preserve an explicit `Compact(INITIAL_REVISION)` verbatim.
+    let compacted_rev = if version == CHECKPOINT_VERSION_V1
+        && current_rev.get() == INITIAL_REVISION
+        && raw_compacted_rev.get() == INITIAL_REVISION
+    {
+        crate::NEVER_COMPACTED
+    } else {
+        raw_compacted_rev
+    };
+    let meta = CheckpointMeta {
+        term,
+        applied_index,
+        current_rev,
+        compacted_rev,
+    };
     let count = usize::try_from(r.u64()?)
         .ok()
         .ok_or(CodecError::Truncated)?;
@@ -743,5 +766,59 @@ mod tests {
             s.read(1, 99).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn version_v1_normalizes_empty_compacted_rev_while_v2_preserves_explicit_initial() {
+        let initial = Revision(INITIAL_REVISION);
+        let empty_explicit = CheckpointMeta {
+            term: 1,
+            applied_index: 1,
+            current_rev: initial,
+            compacted_rev: initial,
+        };
+        let v2_raw = encode(&empty_explicit, &[]);
+        assert_eq!(
+            u16::from_le_bytes([v2_raw[4], v2_raw[5]]),
+            CHECKPOINT_VERSION_V2
+        );
+        // v2 preserves explicit `Compact(INITIAL_REVISION)` on a fresh store verbatim.
+        assert_eq!(
+            decode_checkpoint(&v2_raw).unwrap().meta.compacted_rev,
+            initial
+        );
+
+        // v2 also round-trips `NEVER_COMPACTED` verbatim.
+        let empty_never = CheckpointMeta {
+            compacted_rev: crate::NEVER_COMPACTED,
+            ..empty_explicit
+        };
+        let v2_never = encode(&empty_never, &[]);
+        assert_eq!(
+            decode_checkpoint(&v2_never).unwrap().meta.compacted_rev,
+            crate::NEVER_COMPACTED
+        );
+
+        // Legacy v1 empty checkpoint with `compacted_rev == INITIAL_REVISION` normalizes to
+        // `NEVER_COMPACTED`.
+        let mut v1_raw = v2_raw.clone();
+        v1_raw[4..6].copy_from_slice(&CHECKPOINT_VERSION_V1.to_le_bytes());
+        let body_len = v1_raw.len() - 4;
+        let crc = crc32c(&v1_raw[..body_len]);
+        v1_raw[body_len..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            decode_checkpoint(&v1_raw).unwrap().meta.compacted_rev,
+            crate::NEVER_COMPACTED
+        );
+
+        // Unknown version is rejected with `BadVersion`.
+        let mut v3_raw = v2_raw;
+        v3_raw[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let crc = crc32c(&v3_raw[..body_len]);
+        v3_raw[body_len..].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            decode_checkpoint(&v3_raw),
+            Err(CodecError::BadVersion(3))
+        ));
     }
 }
