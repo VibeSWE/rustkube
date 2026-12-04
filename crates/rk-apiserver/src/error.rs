@@ -313,6 +313,12 @@ impl ApiError {
     }
 }
 
+impl Clone for ApiError {
+    fn clone(&self) -> Self {
+        boxed((*self.0).clone())
+    }
+}
+
 impl fmt::Debug for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiError")

@@ -1,171 +1,176 @@
-//! Aggregated-less legacy discovery (`/api`, `/apis`, `/api/v1`,
-//! `/apis/{g}`, `/apis/{g}/{v}`), `/version` and the
+//! Legacy discovery (`/api`, `/apis`, `/api/v1`, `/apis/{g}`,
+//! `/apis/{g}/{v}`) rendered from a [`CatalogSnapshot`], `/version` and the
 //! `/healthz` / `/livez` / `/readyz` health endpoints.
+//!
+//! KEP-3352 aggregated discovery (`apidiscovery.k8s.io/v2`) lives in
+//! [`crate::aggregated`]; both are built from the same catalog so they never
+//! disagree. Resource lists follow the upstream installer exactly: entries
+//! sorted by name (subresources as `pods/status` right after their parent),
+//! `storageVersionHash` / `categories` / `shortNames` on main resources
+//! only, and `group` / `version` only on subresources whose kind lives in
+//! another group (`deployments/scale` → `autoscaling/v1.Scale`,
+//! `pods/eviction` → `policy/v1.Eviction`).
+
+use std::sync::{Arc, LazyLock};
 
 use rk_api_meta::{
     APIGroup, APIGroupList, APIResource, APIResourceList, APIVersions, GroupVersionForDiscovery,
     TypeMeta,
 };
 
+use crate::catalog::{ApiCatalog, CatalogSnapshot, GroupInfo, ResourceInfo};
 use crate::error::{ApiError, ApiResult};
-use crate::registry::{
-    self, GROUPS, ResourceDef, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE, SUB_SCALE, SUB_STATUS,
-};
 
 /// Kubernetes version this server implements.
 pub const KUBE_VERSION: &str = "v1.37.3";
 
-const CRUD_VERBS: [&str; 8] = [
-    "create",
-    "delete",
-    "deletecollection",
-    "get",
-    "list",
-    "patch",
-    "update",
-    "watch",
-];
+/// The built-in catalog snapshot (for the snapshot-less helpers below).
+static BUILTIN: LazyLock<Arc<CatalogSnapshot>> = LazyLock::new(|| ApiCatalog::builtin().snapshot());
 
-fn verbs(v: &[&str]) -> Option<Vec<String>> {
-    Some(v.iter().map(|s| (*s).to_owned()).collect())
+/// Legacy `APIResource`s of one catalog resource (main + subresources).
+fn api_resources(r: &ResourceInfo, out: &mut Vec<APIResource>) {
+    out.push(APIResource {
+        name: r.resource.clone(),
+        singular_name: r.singular.clone(),
+        namespaced: r.namespaced,
+        kind: r.kind.clone(),
+        verbs: Some(r.verbs.clone()),
+        short_names: r.short_names.clone(),
+        categories: r.categories.clone(),
+        storage_version_hash: r.storage_version_hash.clone(),
+        ..APIResource::default()
+    });
+    for s in &r.subresources {
+        let mut name = String::with_capacity(r.resource.len() + s.name.len() + 1);
+        name.push_str(&r.resource);
+        name.push('/');
+        name.push_str(&s.name);
+        out.push(APIResource {
+            name,
+            singular_name: String::new(),
+            namespaced: r.namespaced,
+            group: s.group.clone(),
+            version: s.version.clone(),
+            kind: s.kind.clone(),
+            verbs: Some(s.verbs.clone()),
+            ..APIResource::default()
+        });
+    }
 }
 
-fn sub_resource(
-    d: &ResourceDef,
-    sub: &str,
-    kind: &str,
+/// `group/version` (`version` alone for the core group).
+#[must_use]
+pub fn group_version_string(group: &str, version: &str) -> String {
+    if group.is_empty() {
+        version.to_owned()
+    } else {
+        let mut s = String::with_capacity(group.len() + version.len() + 1);
+        s.push_str(group);
+        s.push('/');
+        s.push_str(version);
+        s
+    }
+}
+
+/// `/api/v1` or `/apis/{group}/{version}` of `snap`.
+pub fn resource_list_of(
+    snap: &CatalogSnapshot,
     group: &str,
     version: &str,
-    v: &[&str],
-) -> APIResource {
-    APIResource {
-        name: format!("{}/{sub}", d.resource),
-        singular_name: String::new(),
-        namespaced: d.namespaced,
-        group: group.to_owned(),
-        version: version.to_owned(),
-        kind: kind.to_owned(),
-        verbs: verbs(v),
-        ..APIResource::default()
+) -> ApiResult<APIResourceList> {
+    let v = snap
+        .version(group, version)
+        .ok_or_else(ApiError::route_not_found)?;
+    let mut resources = Vec::with_capacity(v.resources.len() * 2);
+    for r in &v.resources {
+        api_resources(r, &mut resources);
     }
-}
-
-fn resources_of(d: &ResourceDef) -> Vec<APIResource> {
-    let mut out = vec![APIResource {
-        name: d.resource.to_owned(),
-        singular_name: d.singular.to_owned(),
-        namespaced: d.namespaced,
-        kind: d.kind.to_owned(),
-        verbs: verbs(&CRUD_VERBS),
-        short_names: d.short_names.iter().map(|s| (*s).to_owned()).collect(),
-        ..APIResource::default()
-    }];
-    if d.has(SUB_BINDING) {
-        out.push(sub_resource(d, "binding", "Binding", "", "", &["create"]));
-    }
-    if d.has(SUB_EVICTION) {
-        out.push(sub_resource(
-            d,
-            "eviction",
-            "Eviction",
-            "policy",
-            "v1",
-            &["create"],
-        ));
-    }
-    if d.has(SUB_FINALIZE) {
-        out.push(sub_resource(d, "finalize", d.kind, "", "", &["update"]));
-    }
-    if d.has(SUB_SCALE) {
-        out.push(sub_resource(
-            d,
-            "scale",
-            "Scale",
-            "autoscaling",
-            "v1",
-            &["get", "patch", "update"],
-        ));
-    }
-    if d.has(SUB_STATUS) {
-        out.push(sub_resource(
-            d,
-            "status",
-            d.kind,
-            "",
-            "",
-            &["get", "patch", "update"],
-        ));
-    }
-    out
-}
-
-/// `/api/v1` or `/apis/{group}/{version}`.
-pub fn resource_list(group: &str, version: &str) -> ApiResult<APIResourceList> {
-    let resources: Vec<APIResource> = registry::in_group_version(group, version)
-        .flat_map(resources_of)
-        .collect();
-    if resources.is_empty() {
-        return Err(ApiError::route_not_found());
-    }
+    resources.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(APIResourceList {
         type_meta: TypeMeta::new("v1", "APIResourceList"),
-        group_version: if group.is_empty() {
-            version.to_owned()
-        } else {
-            format!("{group}/{version}")
-        },
+        group_version: group_version_string(group, version),
         resources: Some(resources),
     })
 }
 
-fn group_of(name: &str, version: &str) -> APIGroup {
-    let gv = GroupVersionForDiscovery {
-        group_version: format!("{name}/{version}"),
-        version: version.to_owned(),
-    };
+/// `/api/v1` or `/apis/{group}/{version}` of the built-in catalog.
+pub fn resource_list(group: &str, version: &str) -> ApiResult<APIResourceList> {
+    resource_list_of(&BUILTIN, group, version)
+}
+
+fn api_group(g: &GroupInfo) -> APIGroup {
+    let versions: Vec<GroupVersionForDiscovery> = g
+        .versions
+        .iter()
+        .map(|v| GroupVersionForDiscovery {
+            group_version: group_version_string(&g.name, &v.version),
+            version: v.version.clone(),
+        })
+        .collect();
     APIGroup {
         type_meta: TypeMeta::default(),
-        name: name.to_owned(),
-        versions: Some(vec![gv.clone()]),
-        preferred_version: gv,
+        name: g.name.clone(),
+        preferred_version: versions.first().cloned().unwrap_or_default(),
+        versions: Some(versions),
         ..APIGroup::default()
     }
 }
 
-/// `/apis`.
+/// `/apis` of `snap` (groups in priority order).
 #[must_use]
-pub fn group_list() -> APIGroupList {
+pub fn group_list_of(snap: &CatalogSnapshot) -> APIGroupList {
     APIGroupList {
         type_meta: TypeMeta::new("v1", "APIGroupList"),
         groups: Some(
-            GROUPS
+            snap.groups()
                 .iter()
-                .filter(|(g, _)| !g.is_empty())
-                .map(|(g, v)| group_of(g, v))
+                .filter(|g| !g.name.is_empty())
+                .map(api_group)
                 .collect(),
         ),
     }
 }
 
-/// `/apis/{group}`.
-pub fn group(name: &str) -> ApiResult<APIGroup> {
-    let (g, v) = GROUPS
-        .iter()
-        .find(|(g, _)| !g.is_empty() && *g == name)
+/// `/apis` of the built-in catalog.
+#[must_use]
+pub fn group_list() -> APIGroupList {
+    group_list_of(&BUILTIN)
+}
+
+/// `/apis/{group}` of `snap`.
+pub fn group_of(snap: &CatalogSnapshot, name: &str) -> ApiResult<APIGroup> {
+    let g = snap
+        .group(name)
+        .filter(|g| !g.name.is_empty())
         .ok_or_else(ApiError::route_not_found)?;
-    let mut out = group_of(g, v);
+    let mut out = api_group(g);
     out.type_meta = TypeMeta::new("v1", "APIGroup");
     Ok(out)
 }
 
-/// `/api`.
+/// `/apis/{group}` of the built-in catalog.
+pub fn group(name: &str) -> ApiResult<APIGroup> {
+    group_of(&BUILTIN, name)
+}
+
+/// `/api` of `snap`.
 #[must_use]
-pub fn api_versions() -> APIVersions {
+pub fn api_versions_of(snap: &CatalogSnapshot) -> APIVersions {
     APIVersions {
         type_meta: TypeMeta::new("v1", "APIVersions"),
-        versions: Some(vec!["v1".to_owned()]),
+        versions: Some(
+            snap.group("")
+                .map(|g| g.versions.iter().map(|v| v.version.clone()).collect())
+                .unwrap_or_default(),
+        ),
         server_address_by_client_cidrs: None,
     }
+}
+
+/// `/api` of the built-in catalog.
+#[must_use]
+pub fn api_versions() -> APIVersions {
+    api_versions_of(&BUILTIN)
 }
 
 /// `/version` body (`version.Info`).
@@ -312,6 +317,21 @@ mod tests {
                 .iter()
                 .all(|g| !g.name.is_empty())
         );
+        let apps = resource_list("apps", "v1").unwrap();
+        let rs = apps.resources.unwrap();
+        let names: Vec<&str> = rs.iter().map(|r| r.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted);
+        let scale = rs.iter().find(|r| r.name == "deployments/scale").unwrap();
+        assert_eq!(
+            (scale.group.as_str(), scale.kind.as_str()),
+            ("autoscaling", "Scale")
+        );
+        let dep = rs.iter().find(|r| r.name == "deployments").unwrap();
+        assert_eq!(dep.categories, ["all"]);
+        assert_eq!(dep.storage_version_hash, "8aSe+NMegvE=");
+        assert_eq!(group_list().groups.unwrap()[0].name, "apps");
         assert!(
             String::from_utf8(version_json())
                 .unwrap()

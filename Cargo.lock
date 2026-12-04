@@ -1487,6 +1487,7 @@ version = "0.0.1"
 dependencies = [
  "base64",
  "bytes",
+ "flate2",
  "http",
  "http-body",
  "http-body-util",

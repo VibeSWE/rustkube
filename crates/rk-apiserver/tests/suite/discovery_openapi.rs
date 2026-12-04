@@ -1,0 +1,1021 @@
+//! Discovery (legacy + KEP-3352 aggregated v2) and OpenAPI v2 / v3 serving:
+//! negotiation, ETag / `304`, gzip, gnostic protobuf, `?hash=` caching,
+//! external `openapi.gz` bundles, live catalog invalidation and
+//! non-resource RBAC enforcement — at the REST layer and over HTTP.
+
+use std::io::Read as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::Request;
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use rk_apiserver::aggregated::{AGGREGATED_JSON, AGGREGATED_PROTOBUF};
+use rk_apiserver::catalog::{group_priority, storage_version_hash};
+use rk_apiserver::openapi::bundle::{BundleError, OpenApiBundle};
+use rk_apiserver::rest::{RestReply, RestRequest, RestResponse};
+use rk_apiserver::{
+    ApiPipeline, ApiServer, Authorizer, AuthzAttributes, Decision, ResourceInfo, SubresourceInfo,
+    VersionInfo,
+};
+use rk_client_api::Identity;
+use rk_dst::block_on;
+use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::KvStore;
+use rk_wire::Method;
+use rk_wire::protobuf::{WireVal, next_field};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+fn api() -> ApiPipeline<MvccCacher> {
+    ApiPipeline::new(MvccCacher::new())
+}
+
+fn admin() -> Identity {
+    Identity::new("system:admin").with_group("system:masters")
+}
+
+struct Get<'a> {
+    target: &'a str,
+    accept: &'a str,
+    inm: &'a str,
+    ae: &'a str,
+}
+
+fn get_as<S: KvStore>(api: &ApiPipeline<S>, id: &Identity, g: &Get<'_>) -> RestResponse
+where
+    S::Watch: 'static,
+{
+    let req = RestRequest {
+        method: Method::Get,
+        target: g.target,
+        accept: g.accept,
+        content_type: "",
+        body: &[],
+        identity: id,
+        raw_items: false,
+        if_none_match: g.inm,
+        accept_encoding: g.ae,
+    };
+    match block_on(api.handle(&req)) {
+        RestReply::Response(r) => r,
+        _ => panic!("unexpected stream reply"),
+    }
+}
+
+fn get<S: KvStore>(api: &ApiPipeline<S>, target: &str, accept: &str, inm: &str) -> RestResponse
+where
+    S::Watch: 'static,
+{
+    get_as(
+        api,
+        &admin(),
+        &Get {
+            target,
+            accept,
+            inm,
+            ae: "",
+        },
+    )
+}
+
+fn header<'a>(r: &'a RestResponse, name: &str) -> Option<&'a str> {
+    r.headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn body_json(r: &RestResponse) -> Value {
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn aggregated_discovery_negotiation_etag_and_304() {
+    let api = api();
+    for root in ["/api", "/apis"] {
+        let r = get(&api, root, AGGREGATED_JSON, "");
+        assert_eq!(r.code, 200, "{root}");
+        assert_eq!(r.content_type, AGGREGATED_JSON);
+        assert_eq!(header(&r, "Vary"), Some("Accept"));
+        assert_eq!(header(&r, "Cache-Control"), Some("public"));
+        let etag = header(&r, "ETag").unwrap().to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() == 130);
+        let v = body_json(&r);
+        assert_eq!(v["apiVersion"], "apidiscovery.k8s.io/v2");
+        assert_eq!(v["kind"], "APIGroupDiscoveryList");
+        for it in v["items"].as_array().unwrap() {
+            for ver in it["versions"].as_array().unwrap() {
+                assert_eq!(ver["freshness"], "Current");
+            }
+        }
+        // If-None-Match: exact, weak, list, wildcard → 304; stale → 200.
+        for inm in [
+            etag.clone(),
+            format!("W/{etag}"),
+            format!("\"stale\", {etag}"),
+            "*".to_owned(),
+        ] {
+            let r = get(&api, root, AGGREGATED_JSON, &inm);
+            assert_eq!(r.code, 304, "{root} {inm}");
+            assert!(r.body.is_empty());
+            assert_eq!(header(&r, "ETag"), Some(etag.as_str()));
+        }
+        assert_eq!(get(&api, root, AGGREGATED_JSON, "\"stale\"").code, 200);
+        // Protobuf: same ETag (one object), k8s\0 envelope.
+        let p = get(&api, root, AGGREGATED_PROTOBUF, "");
+        assert_eq!(p.code, 200);
+        assert_eq!(p.content_type, AGGREGATED_PROTOBUF);
+        assert_eq!(header(&p, "ETag"), Some(etag.as_str()));
+        let u = rk_wire::parse_unknown(&p.body).unwrap();
+        assert_eq!(u.kind, "APIGroupDiscoveryList");
+        assert_eq!(get(&api, root, AGGREGATED_PROTOBUF, &etag).code, 304);
+    }
+    // /api aggregated: one core group with empty metadata.
+    let v = body_json(&get(&api, "/api", AGGREGATED_JSON, ""));
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["metadata"], json!({}));
+    let pods = v["items"][0]["versions"][0]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource"] == "pods")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        pods["responseKind"],
+        json!({"group": "", "version": "", "kind": "Pod"})
+    );
+    assert_eq!(pods["singularResource"], "pod");
+    assert_eq!(pods["shortNames"], json!(["po"]));
+    assert_eq!(pods["categories"], json!(["all"]));
+    let subs: Vec<&str> = pods["subresources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["subresource"].as_str().unwrap())
+        .collect();
+    assert_eq!(subs, ["binding", "eviction", "status"]);
+    assert_eq!(
+        pods["subresources"][1]["responseKind"],
+        json!({"group": "policy", "version": "v1", "kind": "Eviction"})
+    );
+}
+
+#[test]
+fn discovery_quality_weights_fallback_and_406() {
+    let api = api();
+    // Aggregated preferred by q.
+    let r = get(
+        &api,
+        "/apis",
+        &format!("application/json;q=0.5, {AGGREGATED_JSON};q=0.9"),
+        "",
+    );
+    assert_eq!(r.content_type, AGGREGATED_JSON);
+    // Legacy preferred by q.
+    let r = get(
+        &api,
+        "/apis",
+        &format!("{AGGREGATED_JSON};q=0.4, application/json;q=0.8"),
+        "",
+    );
+    assert_eq!(r.content_type, "application/json");
+    assert_eq!(header(&r, "Vary"), Some("Accept"));
+    assert_eq!(body_json(&r)["kind"], "APIGroupList");
+    // kubectl's header: v2 first, v2beta1 never served, legacy fallback.
+    let kubectl = format!(
+        "{AGGREGATED_PROTOBUF},{AGGREGATED_JSON},application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json"
+    );
+    assert_eq!(
+        get(&api, "/apis", &kubectl, "").content_type,
+        AGGREGATED_PROTOBUF
+    );
+    let beta = "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList";
+    assert_eq!(get(&api, "/apis", beta, "").code, 406);
+    assert_eq!(
+        get(&api, "/apis", &format!("{beta},application/json"), "").content_type,
+        "application/json"
+    );
+    assert_eq!(get(&api, "/apis", "text/html", "").code, 406);
+    // Aggregated discovery is served only at the roots.
+    assert_eq!(get(&api, "/apis/apps/v1", AGGREGATED_JSON, "").code, 406);
+    // No Accept → legacy JSON.
+    let r = get(&api, "/api", "", "");
+    assert_eq!(body_json(&r)["kind"], "APIVersions");
+    assert_eq!(body_json(&r)["versions"], json!(["v1"]));
+}
+
+#[test]
+fn legacy_discovery_documents_match_upstream() {
+    let api = api();
+    let v = body_json(&get(&api, "/apis", "application/json", ""));
+    let groups: Vec<&str> = v["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    // kube-aggregator priority order.
+    assert_eq!(
+        groups,
+        [
+            "apps",
+            "events.k8s.io",
+            "autoscaling",
+            "networking.k8s.io",
+            "policy",
+            "rbac.authorization.k8s.io",
+            "scheduling.k8s.io",
+            "coordination.k8s.io",
+            "discovery.k8s.io"
+        ]
+    );
+    let core = body_json(&get(&api, "/api/v1", "application/json", ""));
+    let rs = core["resources"].as_array().unwrap();
+    let names: Vec<&str> = rs.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "installer order");
+    let find = |n: &str| rs.iter().find(|r| r["name"] == n).unwrap().clone();
+    let pods = find("pods");
+    assert_eq!(pods["storageVersionHash"], "xPOwRZ+Yhw8=");
+    assert_eq!(
+        pods["verbs"],
+        json!([
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+        ])
+    );
+    let status = find("pods/status");
+    assert_eq!(status["singularName"], "");
+    assert!(status.get("storageVersionHash").is_none());
+    assert_eq!(status["verbs"], json!(["get", "patch", "update"]));
+    let ns = find("namespaces");
+    assert!(
+        !ns["verbs"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("deletecollection"))
+    );
+    assert_eq!(find("namespaces/finalize")["verbs"], json!(["update"]));
+    let apps = body_json(&get(&api, "/apis/apps/v1", "application/json", ""));
+    let scale = apps["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "deployments/scale")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (
+            scale["group"].as_str(),
+            scale["version"].as_str(),
+            scale["kind"].as_str()
+        ),
+        (Some("autoscaling"), Some("v1"), Some("Scale"))
+    );
+    let ev = body_json(&get(&api, "/apis/events.k8s.io/v1", "application/json", ""));
+    // Cohabiting events.k8s.io/v1 events are stored as core/v1.
+    assert_eq!(ev["resources"][0]["storageVersionHash"], "r2yiGXH7wu8=");
+    let g = body_json(&get(&api, "/apis/apps", "application/json", ""));
+    assert_eq!(g["kind"], "APIGroup");
+    assert_eq!(g["preferredVersion"]["groupVersion"], "apps/v1");
+    assert_eq!(get(&api, "/apis/batch", "application/json", "").code, 404);
+    assert_eq!(get(&api, "/apis/apps/v2", "application/json", "").code, 404);
+    // Protobuf legacy discovery.
+    let p = get(&api, "/api/v1", "application/vnd.kubernetes.protobuf", "");
+    assert_eq!(p.content_type, "application/vnd.kubernetes.protobuf");
+    assert_eq!(
+        rk_wire::parse_unknown(&p.body).unwrap().kind,
+        "APIResourceList"
+    );
+}
+
+#[test]
+fn storage_version_hash_golden_vectors() {
+    // Values served by upstream kube-apiserver for these GVKs.
+    for (g, v, k, want) in [
+        ("", "v1", "Pod", "xPOwRZ+Yhw8="),
+        ("apps", "v1", "Deployment", "8aSe+NMegvE="),
+        ("", "v1", "Namespace", "Q3oi5N2YM8M="),
+        ("", "v1", "Event", "r2yiGXH7wu8="),
+    ] {
+        assert_eq!(storage_version_hash(g, v, k), want, "{g}/{v}/{k}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI v2
+// ---------------------------------------------------------------------------
+
+/// Minimal protobuf reader over `next_field`.
+fn fields(b: &[u8]) -> Vec<(u32, WireVal<'_>)> {
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        out.push(next_field(b, &mut i).unwrap());
+    }
+    out
+}
+
+fn bytes_of(b: &[u8], tag: u32) -> Vec<&[u8]> {
+    fields(b)
+        .into_iter()
+        .filter_map(|(t, v)| match (t == tag, v) {
+            (true, WireVal::Bytes(x)) => Some(x),
+            _ => None,
+        })
+        .collect()
+}
+
+fn str_of(b: &[u8], tag: u32) -> &str {
+    bytes_of(b, tag)
+        .first()
+        .map_or("", |x| core::str::from_utf8(x).unwrap())
+}
+
+/// `repeated Named* { name = 1; value = 2 }` lookup.
+fn named<'a>(b: &'a [u8], tag: u32, name: &str) -> Option<&'a [u8]> {
+    bytes_of(b, tag)
+        .into_iter()
+        .find(|e| str_of(e, 1) == name)
+        .and_then(|e| bytes_of(e, 2).first().copied())
+}
+
+/// The `Any.yaml` of vendor extension `name` (tag `tag`) parsed as JSON.
+fn vendor_ext(b: &[u8], tag: u32, name: &str) -> Value {
+    let any = named(b, tag, name).unwrap();
+    serde_json::from_str(str_of(any, 2).trim_end()).unwrap()
+}
+
+#[test]
+fn openapi_v2_json_protobuf_gzip_and_304() {
+    let api = api();
+    let j = get(&api, "/openapi/v2", "application/json", "");
+    assert_eq!(j.code, 200);
+    assert_eq!(j.content_type, "application/json");
+    assert_eq!(header(&j, "Vary"), Some("Accept, Accept-Encoding"));
+    let etag = header(&j, "ETag").unwrap().to_owned();
+    let doc = body_json(&j);
+    assert_eq!(doc["swagger"], "2.0");
+    assert_eq!(doc["info"]["version"], "v1.37.3");
+    let pod = &doc["definitions"]["io.k8s.api.core.v1.Pod"];
+    assert_eq!(
+        pod["x-kubernetes-group-version-kind"],
+        json!([{"group": "", "kind": "Pod", "version": "v1"}])
+    );
+    let containers = &doc["definitions"]["io.k8s.api.core.v1.PodSpec"]["properties"]["containers"];
+    assert_eq!(containers["x-kubernetes-patch-strategy"], "merge");
+    assert_eq!(containers["x-kubernetes-patch-merge-key"], "name");
+    assert!(doc["definitions"].get("io.k8s.api.batch.v1.Job").is_none());
+    // Alias media type and 304 variants.
+    let alias = get(
+        &api,
+        "/openapi/v2",
+        "application/com.github.proto-openapi.spec.v2@v1.0+json",
+        "",
+    );
+    assert_eq!(alias.body, j.body);
+    assert_eq!(
+        get(&api, "/openapi/v2", "application/json", &etag).code,
+        304
+    );
+    assert_eq!(
+        get(
+            &api,
+            "/openapi/v2",
+            "application/json",
+            &format!("W/\"x\", W/{etag}")
+        )
+        .code,
+        304
+    );
+
+    // Protobuf (kubectl's Accept) — decode `openapi.v2.Document`.
+    let p = get(
+        &api,
+        "/openapi/v2",
+        "application/com.github.proto-openapi.spec.v2@v1.0+protobuf",
+        "",
+    );
+    assert_eq!(p.code, 200);
+    assert_eq!(
+        p.content_type,
+        "application/com.github.proto-openapi.spec.v2.v1.0+protobuf"
+    );
+    let pe = header(&p, "ETag").unwrap().to_owned();
+    assert_ne!(pe, etag, "per-representation validators");
+    let d = &p.body[..];
+    assert_eq!(str_of(d, 1), "2.0");
+    let info = bytes_of(d, 2)[0];
+    assert_eq!(
+        (str_of(info, 1), str_of(info, 2)),
+        ("Kubernetes", "v1.37.3")
+    );
+    let paths = bytes_of(d, 8)[0];
+    let pods_path = named(paths, 2, "/api/v1/namespaces/{namespace}/pods").unwrap();
+    let list_op = bytes_of(pods_path, 2)[0];
+    assert_eq!(str_of(list_op, 5), "listCoreV1NamespacedPod");
+    assert_eq!(
+        vendor_ext(list_op, 13, "x-kubernetes-action"),
+        json!("list")
+    );
+    let defs = bytes_of(d, 9)[0];
+    let pod = named(defs, 1, "io.k8s.api.core.v1.Pod").unwrap();
+    assert_eq!(
+        vendor_ext(pod, 31, "x-kubernetes-group-version-kind"),
+        json!([{"group": "", "kind": "Pod", "version": "v1"}])
+    );
+    let spec = named(defs, 1, "io.k8s.api.core.v1.PodSpec").unwrap();
+    let props = bytes_of(spec, 25)[0];
+    let c = named(props, 1, "containers").unwrap();
+    assert_eq!(
+        vendor_ext(c, 31, "x-kubernetes-patch-strategy"),
+        json!("merge")
+    );
+    assert_eq!(
+        vendor_ext(c, 31, "x-kubernetes-patch-merge-key"),
+        json!("name")
+    );
+    // Every definition of the JSON document is present in the protobuf.
+    assert_eq!(
+        bytes_of(defs, 1).len(),
+        doc["definitions"].as_object().unwrap().len()
+    );
+    assert_eq!(
+        get(
+            &api,
+            "/openapi/v2",
+            "application/com.github.proto-openapi.spec.v2@v1.0+protobuf",
+            &pe
+        )
+        .code,
+        304
+    );
+
+    // gzip content-coding (same ETag, decompresses to the identity body).
+    let gz = get_as(
+        &api,
+        &admin(),
+        &Get {
+            target: "/openapi/v2",
+            accept: "application/json",
+            inm: "",
+            ae: "gzip, deflate",
+        },
+    );
+    assert_eq!(header(&gz, "Content-Encoding"), Some("gzip"));
+    assert_eq!(header(&gz, "ETag"), Some(etag.as_str()));
+    let mut plain = Vec::new();
+    flate2::read::GzDecoder::new(&gz.body[..])
+        .read_to_end(&mut plain)
+        .unwrap();
+    assert_eq!(plain, j.body);
+    assert!(gz.body.len() < j.body.len() / 4);
+    // Not acceptable.
+    assert_eq!(get(&api, "/openapi/v2", "text/plain", "").code, 406);
+    assert_eq!(
+        get(&api, "/openapi/v2", "application/json;q=0", "").code,
+        406
+    );
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI v3
+// ---------------------------------------------------------------------------
+
+#[test]
+fn openapi_v3_index_hash_immutable_and_404() {
+    let api = api();
+    let idx = get(&api, "/openapi/v3", "application/json", "");
+    assert_eq!(idx.code, 200);
+    let v = body_json(&idx);
+    let paths = v["paths"].as_object().unwrap();
+    for k in [
+        "api",
+        "api/v1",
+        "apis",
+        "apis/apps",
+        "apis/apps/v1",
+        "apis/policy/v1",
+    ] {
+        assert!(paths.contains_key(k), "{k}");
+    }
+    assert!(!paths.contains_key("apis/batch/v1"));
+    let url = paths["apis/apps/v1"]["serverRelativeURL"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hash = url.split_once("?hash=").unwrap().1.to_owned();
+    assert_eq!(hash.len(), 128);
+
+    // Hash-pinned: immutable caching.
+    let r = get(&api, &url, "application/json", "");
+    assert_eq!(r.code, 200);
+    assert_eq!(header(&r, "Cache-Control"), Some("public, immutable"));
+    assert!(header(&r, "Expires").unwrap().ends_with(" GMT"));
+    assert_eq!(header(&r, "ETag").unwrap(), format!("\"{hash}\""));
+    let doc = body_json(&r);
+    assert_eq!(doc["openapi"], "3.0.0");
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    assert_eq!(
+        schemas["io.k8s.api.apps.v1.Deployment"]["x-kubernetes-group-version-kind"],
+        json!([{"group": "apps", "kind": "Deployment", "version": "v1"}])
+    );
+    assert!(!schemas.contains_key("io.k8s.api.core.v1.Pod"));
+    // Without ?hash: no immutable caching, still ETag / 304.
+    let plain = get(&api, "/openapi/v3/apis/apps/v1", "application/json", "");
+    assert_eq!(header(&plain, "Cache-Control"), None);
+    assert_eq!(plain.body, r.body);
+    assert_eq!(
+        get(&api, "/openapi/v3/apis/apps/v1", "", &format!("\"{hash}\"")).code,
+        304
+    );
+    // Stale hash → 301 to the current one.
+    let stale = get(
+        &api,
+        "/openapi/v3/apis/apps/v1?hash=DEADBEEF",
+        "application/json",
+        "",
+    );
+    assert_eq!(stale.code, 301);
+    assert_eq!(header(&stale, "Location"), Some(url.as_str()));
+    // Unknown group-version → 404; non-JSON → 406.
+    assert_eq!(
+        get(&api, "/openapi/v3/apis/batch/v1", "application/json", "").code,
+        404
+    );
+    assert_eq!(
+        get(
+            &api,
+            "/openapi/v3/apis/apps/v1",
+            "application/com.github.proto-openapi.spec.v3@v1.0+protobuf",
+            ""
+        )
+        .code,
+        406
+    );
+    // Core v3 document carries the pod paths and v3 bodies.
+    let core = body_json(&get(&api, "/openapi/v3/api/v1", "application/json", ""));
+    let post = &core["paths"]["/api/v1/namespaces/{namespace}/pods"]["post"];
+    assert_eq!(
+        post["requestBody"]["content"]["*/*"]["schema"]["$ref"],
+        "#/components/schemas/io.k8s.api.core.v1.Pod"
+    );
+    assert_eq!(
+        post["responses"]["201"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/io.k8s.api.core.v1.Pod"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// External openapi.gz bundles
+// ---------------------------------------------------------------------------
+
+fn gz(data: &[u8]) -> Vec<u8> {
+    rk_apiserver::httpcache::gzip(data)
+}
+
+/// A bundle shaped like a full upstream dump: the built-in v2 document plus
+/// unserved `batch/v1` paths / definitions and an upstream-only description.
+fn upstream_like_bundle() -> Vec<u8> {
+    let api = api();
+    let mut v2 = body_json(&get(&api, "/openapi/v2", "application/json", ""));
+    v2["paths"]["/apis/batch/v1/namespaces/{namespace}/jobs"] = json!({
+        "get": { "operationId": "listBatchV1NamespacedJob", "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.batch.v1.JobList" } } } }
+    });
+    v2["definitions"]["io.k8s.api.batch.v1.JobList"] = json!({
+        "type": "object",
+        "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.batch.v1.Job" } } },
+        "x-kubernetes-group-version-kind": [{ "group": "batch", "kind": "JobList", "version": "v1" }]
+    });
+    v2["definitions"]["io.k8s.api.batch.v1.Job"] = json!({
+        "type": "object",
+        "x-kubernetes-group-version-kind": [{ "group": "batch", "kind": "Job", "version": "v1" }]
+    });
+    v2["definitions"]["io.k8s.api.core.v1.Pod"]["description"] =
+        json!("Pod is a collection of containers that can run on a host.");
+    let apps_v3 = body_json(&get(
+        &api,
+        "/openapi/v3/apis/apps/v1",
+        "application/json",
+        "",
+    ));
+    let bundle = json!({
+        "openapi_v2": v2,
+        "openapi_v3": {
+            "apis/apps/v1": apps_v3,
+            "apis/batch/v1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.37.3" }, "paths": {} }
+        }
+    });
+    gz(&serde_json::to_vec(&bundle).unwrap())
+}
+
+#[test]
+fn external_openapi_bundle_is_pruned_and_served() {
+    let bundle = OpenApiBundle::from_gzip(&upstream_like_bundle()).unwrap();
+    let api = api().with_openapi_bundle(bundle);
+    let doc = body_json(&get(&api, "/openapi/v2", "application/json", ""));
+    // Upstream text kept, unserved batch/v1 pruned.
+    assert_eq!(
+        doc["definitions"]["io.k8s.api.core.v1.Pod"]["description"],
+        "Pod is a collection of containers that can run on a host."
+    );
+    assert!(
+        doc["paths"]
+            .get("/apis/batch/v1/namespaces/{namespace}/jobs")
+            .is_none()
+    );
+    assert!(doc["definitions"].get("io.k8s.api.batch.v1.Job").is_none());
+    assert!(
+        doc["definitions"]
+            .get("io.k8s.api.batch.v1.JobList")
+            .is_none()
+    );
+    assert!(
+        doc["paths"]
+            .get("/api/v1/namespaces/{namespace}/pods")
+            .is_some()
+    );
+    // Protobuf of the bundle.
+    let p = get(
+        &api,
+        "/openapi/v2",
+        "application/com.github.proto-openapi.spec.v2@v1.0+protobuf",
+        "",
+    );
+    let defs = bytes_of(&p.body, 9)[0];
+    let pod = named(defs, 1, "io.k8s.api.core.v1.Pod").unwrap();
+    assert_eq!(
+        str_of(pod, 4),
+        "Pod is a collection of containers that can run on a host."
+    );
+    // v3: bundled apps/v1 served, unserved batch/v1 not indexed, core
+    // generated (not in the bundle).
+    let idx = body_json(&get(&api, "/openapi/v3", "application/json", ""));
+    assert!(idx["paths"].get("apis/batch/v1").is_none());
+    assert!(idx["paths"].get("api/v1").is_some());
+    assert_eq!(get(&api, "/openapi/v3/apis/batch/v1", "", "").code, 404);
+}
+
+#[test]
+fn bundle_decompression_cap_and_corrupt_archives_fail_closed() {
+    let good = upstream_like_bundle();
+    // Bounded decompression (gzip bomb guard).
+    let e: BundleError = OpenApiBundle::from_gzip_with_limit(&good, 4096).unwrap_err();
+    assert!(e.message().contains("exceeds"), "{e}");
+    let bomb = gz(&vec![b' '; 16 * 1024 * 1024]);
+    assert!(OpenApiBundle::from_gzip_with_limit(&bomb, 1024 * 1024).is_err());
+    // Corrupt trailer / truncated stream / bad magic / not JSON.
+    let mut bad_crc = good.clone();
+    let n = bad_crc.len();
+    bad_crc[n - 5] ^= 0x5a;
+    assert!(OpenApiBundle::from_gzip(&bad_crc).is_err());
+    assert!(OpenApiBundle::from_gzip(&good[..good.len() / 3]).is_err());
+    assert!(OpenApiBundle::from_gzip(&good[2..]).is_err());
+    assert!(OpenApiBundle::from_gzip(&gz(b"not json")).is_err());
+    // From a file.
+    let dir = std::env::temp_dir().join(format!("rk-openapi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("openapi.gz");
+    std::fs::write(&path, &good).unwrap();
+    assert!(OpenApiBundle::from_path(&path).is_ok());
+    std::fs::write(&path, &bad_crc).unwrap();
+    assert!(OpenApiBundle::from_path(&path).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(OpenApiBundle::from_path(&dir.join("missing.gz")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Live catalog invalidation (CRD-ready)
+// ---------------------------------------------------------------------------
+
+fn crontabs() -> VersionInfo {
+    VersionInfo {
+        version: "v1".to_owned(),
+        resources: vec![ResourceInfo {
+            resource: "crontabs".to_owned(),
+            singular: "crontab".to_owned(),
+            kind: "CronTab".to_owned(),
+            list_kind: "CronTabList".to_owned(),
+            namespaced: true,
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            short_names: vec!["ct".to_owned()],
+            categories: vec!["all".to_owned()],
+            storage_version_hash: storage_version_hash("stable.example.com", "v1", "CronTab"),
+            subresources: vec![SubresourceInfo {
+                name: "status".to_owned(),
+                group: String::new(),
+                version: String::new(),
+                kind: "CronTab".to_owned(),
+                verbs: ["get", "patch", "update"].map(str::to_owned).to_vec(),
+            }],
+            delete_returns_object: true,
+            schema: Some(Arc::new(json!({
+                "type": "object",
+                "properties": { "spec": { "type": "object", "properties": { "cronSpec": { "type": "string" } } } }
+            }))),
+        }],
+    }
+}
+
+#[test]
+fn catalog_changes_rotate_etags_and_documents() {
+    let api = api();
+    let agg0 = get(&api, "/apis", AGGREGATED_JSON, "");
+    let e0 = header(&agg0, "ETag").unwrap().to_owned();
+    let v2_0 = get(&api, "/openapi/v2", "application/json", "");
+    let v2e0 = header(&v2_0, "ETag").unwrap().to_owned();
+    let gen0 = api.catalog().generation();
+
+    api.catalog().install(
+        "stable.example.com",
+        group_priority("stable.example.com"),
+        &crontabs(),
+    );
+    assert_eq!(api.catalog().generation(), gen0 + 1);
+    // The client's cached ETag no longer matches.
+    let agg1 = get(&api, "/apis", AGGREGATED_JSON, &e0);
+    assert_eq!(agg1.code, 200);
+    assert_ne!(header(&agg1, "ETag").unwrap(), e0);
+    let v = body_json(&agg1);
+    let last = v["items"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["metadata"]["name"], "stable.example.com");
+    assert_eq!(
+        last["versions"][0]["resources"][0]["shortNames"],
+        json!(["ct"])
+    );
+    let rl = body_json(&get(
+        &api,
+        "/apis/stable.example.com/v1",
+        "application/json",
+        "",
+    ));
+    assert_eq!(rl["resources"][1]["name"], "crontabs/status");
+    let groups = body_json(&get(&api, "/apis", "application/json", ""));
+    assert_eq!(
+        groups["groups"].as_array().unwrap().last().unwrap()["name"],
+        "stable.example.com"
+    );
+    let v2 = get(&api, "/openapi/v2", "application/json", &v2e0);
+    assert_eq!(v2.code, 200);
+    let doc = body_json(&v2);
+    let ct = &doc["definitions"]["com.example.stable.v1.CronTab"];
+    assert_eq!(
+        ct["properties"]["spec"]["properties"]["cronSpec"]["type"],
+        "string"
+    );
+    assert_eq!(
+        ct["properties"]["metadata"]["$ref"],
+        "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"
+    );
+    assert_eq!(
+        doc["paths"]["/apis/stable.example.com/v1/namespaces/{namespace}/crontabs"]["get"]["operationId"],
+        "listStableExampleComV1NamespacedCronTab"
+    );
+    let patch = &doc["paths"]["/apis/stable.example.com/v1/namespaces/{namespace}/crontabs/{name}"]
+        ["patch"];
+    assert!(
+        !patch["consumes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("application/strategic-merge-patch+json"))
+    );
+    let idx = body_json(&get(&api, "/openapi/v3", "application/json", ""));
+    assert!(idx["paths"].get("apis/stable.example.com/v1").is_some());
+    let v3 = body_json(&get(&api, "/openapi/v3/apis/stable.example.com/v1", "", ""));
+    assert!(
+        v3["components"]["schemas"]
+            .get("com.example.stable.v1.CronTabList")
+            .is_some()
+    );
+
+    assert!(api.catalog().uninstall("stable.example.com", "v1"));
+    assert_eq!(
+        get(&api, "/apis/stable.example.com/v1", "application/json", "").code,
+        404
+    );
+    assert_eq!(
+        get(&api, "/apis/stable.example.com", "application/json", "").code,
+        404
+    );
+    assert_eq!(
+        get(&api, "/openapi/v3/apis/stable.example.com/v1", "", "").code,
+        404
+    );
+    // Back to the original content → the original ETags.
+    assert_eq!(get(&api, "/apis", AGGREGATED_JSON, &e0).code, 304);
+    assert_eq!(
+        get(&api, "/openapi/v2", "application/json", &v2e0).code,
+        304
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Non-resource RBAC (bootstrap policy)
+// ---------------------------------------------------------------------------
+
+/// The upstream bootstrap RBAC policy as the server authorizer.
+struct BootstrapRbac(rk_authz::RbacSnapshot);
+
+impl BootstrapRbac {
+    fn new() -> Self {
+        use rk_authz::bootstrap;
+        Self(rk_authz::compile_snapshot(
+            &bootstrap::cluster_roles(),
+            &bootstrap::cluster_role_bindings(),
+            &bootstrap::roles(),
+            &bootstrap::role_bindings(),
+        ))
+    }
+}
+
+impl Authorizer for BootstrapRbac {
+    fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+        let user = rk_authz::user_info(a.identity);
+        let target = if a.resource_request {
+            rk_authz::Target::Resource(rk_authz::ResourceAttrs {
+                group: a.api_group,
+                resource: a.resource,
+                subresource: a.subresource,
+                name: a.name,
+            })
+        } else {
+            rk_authz::Target::NonResource { path: a.path }
+        };
+        let req = rk_authz::AuthzRequest {
+            user,
+            verb: a.verb,
+            namespace: a.namespace,
+            target,
+        };
+        if self.0.authorize(&req) == rk_authz::Decision::Allow {
+            Decision::Allow
+        } else {
+            Decision::Deny(String::new())
+        }
+    }
+}
+
+#[test]
+fn non_resource_rbac_guards_discovery_and_openapi() {
+    let api = api().with_authorizer(BootstrapRbac::new());
+    let authed = Identity::new("alice").with_group("system:authenticated");
+    let anon = Identity::new("system:anonymous").with_group("system:unauthenticated");
+    let targets = [
+        ("/api", AGGREGATED_JSON),
+        ("/apis", AGGREGATED_JSON),
+        ("/apis/apps/v1", "application/json"),
+        ("/openapi/v2", "application/json"),
+        ("/openapi/v3", "application/json"),
+        ("/openapi/v3/apis/apps/v1", "application/json"),
+    ];
+    for (target, accept) in targets {
+        let g = Get {
+            target,
+            accept,
+            inm: "",
+            ae: "",
+        };
+        // system:discovery (bound to system:authenticated) allows them.
+        assert_eq!(get_as(&api, &authed, &g).code, 200, "{target}");
+        // system:public-info-viewer does not.
+        let r = get_as(&api, &anon, &g);
+        assert_eq!(r.code, 403, "{target}");
+        let s = body_json(&r);
+        assert_eq!(s["reason"], "Forbidden");
+        assert!(
+            s["message"].as_str().unwrap().contains(target),
+            "{}",
+            s["message"]
+        );
+    }
+    // /version stays public.
+    let g = Get {
+        target: "/version",
+        accept: "application/json",
+        inm: "",
+        ae: "",
+    };
+    assert_eq!(get_as(&api, &anon, &g).code, 200);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP end-to-end (headers survive hyper)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn http_conditional_gzip_and_vary_headers() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let srv = ApiServer::new(Arc::new(api()))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        let send = |path: &'static str, headers: Vec<(&'static str, String)>| async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let (mut s, c) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .unwrap();
+            tokio::spawn(c);
+            let mut b = Request::builder()
+                .method("GET")
+                .uri(format!("http://{addr}{path}"))
+                .header("host", addr.to_string());
+            for (k, v) in headers {
+                b = b.header(k, v);
+            }
+            let resp = timeout(
+                Duration::from_secs(10),
+                s.send_request(b.body(Full::new(Bytes::new())).unwrap()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let status = resp.status().as_u16();
+            let h = resp.headers().clone();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, h, body)
+        };
+        let (c, h, b) = send(
+            "/openapi/v2",
+            vec![
+                ("accept", "application/json".to_owned()),
+                ("accept-encoding", "gzip".to_owned()),
+            ],
+        )
+        .await;
+        assert_eq!(c, 200);
+        assert_eq!(h["content-encoding"], "gzip");
+        assert_eq!(h["vary"], "Accept, Accept-Encoding");
+        assert_eq!(h["content-type"], "application/json");
+        let etag = h["etag"].to_str().unwrap().to_owned();
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&b[..])
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&plain).unwrap()["swagger"],
+            "2.0"
+        );
+        let (c, h, b) = send(
+            "/openapi/v2",
+            vec![
+                ("accept", "application/json".to_owned()),
+                ("if-none-match", etag.clone()),
+            ],
+        )
+        .await;
+        assert_eq!(c, 304);
+        assert!(b.is_empty());
+        assert_eq!(h["etag"], etag.as_str());
+        assert!(h.get("content-type").is_none());
+        let (c, h, _) = send("/apis", vec![("accept", AGGREGATED_JSON.to_owned())]).await;
+        assert_eq!(c, 200);
+        assert_eq!(h["content-type"], AGGREGATED_JSON);
+        assert_eq!(h["vary"], "Accept");
+        let (c, h, _) = send(
+            "/openapi/v3/apis/apps/v1?hash=0",
+            vec![("accept", "application/json".to_owned())],
+        )
+        .await;
+        assert_eq!(c, 301);
+        assert!(
+            h["location"]
+                .to_str()
+                .unwrap()
+                .starts_with("/openapi/v3/apis/apps/v1?hash=")
+        );
+        srv.shutdown().await;
+    });
+}

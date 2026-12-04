@@ -29,6 +29,7 @@ use rk_wire::{
     WireFormat,
 };
 
+use crate::aggregated::{self, Root, RootChoice};
 use crate::auth::{AuthzAttributes, check};
 use crate::discovery::{self, Health};
 use crate::error::{ApiError, ApiResult};
@@ -62,6 +63,12 @@ pub struct RestRequest<'a> {
     /// Return LIST / DELETECOLLECTION results as individually encoded items
     /// ([`RestReply::List`]) instead of one `<Kind>List` (Loopback).
     pub raw_items: bool,
+    /// `If-None-Match` (`""` = absent): conditional GET of discovery and
+    /// OpenAPI documents.
+    pub if_none_match: &'a str,
+    /// `Accept-Encoding` (`""` = absent): gzip content-coding of large
+    /// discovery / OpenAPI documents.
+    pub accept_encoding: &'a str,
 }
 
 /// A complete (non-streaming) response.
@@ -79,6 +86,9 @@ pub struct RestResponse {
     pub resource_version: String,
     /// The body is a `metav1.Status`.
     pub is_status: bool,
+    /// Extra response headers (`ETag`, `Vary`, `Cache-Control`,
+    /// `Content-Encoding`, `Location`, `Expires`).
+    pub headers: Vec<(&'static str, String)>,
 }
 
 /// One individually encoded list item.
@@ -763,6 +773,21 @@ where
             NonResourcePath::Version => {
                 return Ok(text(200, discovery::version_json(), "application/json"));
             }
+            NonResourcePath::OpenApiV2 | NonResourcePath::OpenApiV3 => {
+                if !matches!(req.method, Method::Get | Method::Head) {
+                    return Err(ApiError::method_not_supported(
+                        crate::error::gr("", ""),
+                        info.verb.as_str(),
+                    ));
+                }
+                let snap = self.catalog.snapshot();
+                let r = if info.non_resource == NonResourcePath::OpenApiV2 {
+                    crate::openapi::serve_v2(&snap, req)?
+                } else {
+                    crate::openapi::serve_v3(&snap, info.path, req)?
+                };
+                return Ok(RestReply::Response(r));
+            }
             NonResourcePath::Healthz => (Health::Healthz, "/healthz"),
             NonResourcePath::Livez => (Health::Livez, "/livez"),
             NonResourcePath::Readyz => (Health::Readyz, "/readyz"),
@@ -773,18 +798,49 @@ where
         Ok(text(code, body, "text/plain; charset=utf-8"))
     }
 
+    /// Legacy and (for `/api`, `/apis`) KEP-3352 aggregated discovery over
+    /// the current catalog snapshot; every response varies on `Accept`.
     fn discovery(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<RestReply> {
         self.authorize_path(info, req)?;
-        let n = negotiate(req.accept, EndpointKind::Other)?;
+        let snap = self.catalog.snapshot();
+        let root = match (info.api_prefix, info.api_group, info.api_version) {
+            ("api", _, "") => Some(Root::Api),
+            ("apis", "", _) => Some(Root::Apis),
+            _ => None,
+        };
+        let n = match root {
+            Some(root) => match aggregated::negotiate_root(req.accept)? {
+                RootChoice::AggregatedJson => {
+                    return Ok(RestReply::Response(aggregated::serve(
+                        &snap, root, false, req,
+                    )));
+                }
+                RootChoice::AggregatedProtobuf => {
+                    return Ok(RestReply::Response(aggregated::serve(
+                        &snap, root, true, req,
+                    )));
+                }
+                RootChoice::Legacy(n) => n,
+            },
+            None => negotiate(req.accept, EndpointKind::Other)?,
+        };
         let pretty = n.pretty() || info.query.pretty();
-        match (info.api_prefix, info.api_group, info.api_version) {
-            ("api", _, "") => message_reply(n, pretty, 200, &discovery::api_versions()),
-            ("api", _, v) => message_reply(n, pretty, 200, &discovery::resource_list("", v)?),
-            ("apis", "", _) => message_reply(n, pretty, 200, &discovery::group_list()),
-            ("apis", g, "") => message_reply(n, pretty, 200, &discovery::group(g)?),
-            ("apis", g, v) => message_reply(n, pretty, 200, &discovery::resource_list(g, v)?),
+        let mut reply = match (info.api_prefix, info.api_group, info.api_version) {
+            ("api", _, "") => message_reply(n, pretty, 200, &discovery::api_versions_of(&snap)),
+            ("api", _, v) => {
+                message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, "", v)?)
+            }
+            ("apis", "", _) => message_reply(n, pretty, 200, &discovery::group_list_of(&snap)),
+            ("apis", g, "") => message_reply(n, pretty, 200, &discovery::group_of(&snap, g)?),
+            ("apis", g, v) => {
+                message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, g, v)?)
+            }
             _ => Err(ApiError::route_not_found()),
+        }?;
+        if let RestReply::Response(r) = &mut reply {
+            r.headers.push(("Vary", "Accept".to_owned()));
         }
+        Ok(reply)
     }
 
     async fn resource(
@@ -981,6 +1037,7 @@ where
             warnings,
             resource_version: obj.meta().resource_version.clone(),
             is_status: false,
+            headers: Vec::new(),
         }))
     }
 

@@ -203,6 +203,8 @@ where
             body,
             identity,
             raw_items,
+            if_none_match: "",
+            accept_encoding: "",
         };
         self.pipeline.handle(&req).await
     }

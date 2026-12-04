@@ -27,6 +27,10 @@
 //!   orphan reservation newly held on update is preconditioned, conflict
 //!   diagnosis at one pinned revision, `spec.clusterIP` vs
 //!   `spec.clusterIPs[0]` field paths of a lost ClusterIP).
+//! * [`discovery_openapi`] — legacy + aggregated (v2) discovery and OpenAPI
+//!   v2 / v3 serving: negotiation, ETag / `304`, gzip, gnostic protobuf,
+//!   `?hash=` caching, `openapi.gz` bundles, live catalog invalidation and
+//!   non-resource RBAC.
 
 #![allow(
     clippy::unwrap_used,
@@ -45,6 +49,7 @@
 mod common;
 mod compat;
 mod conformance;
+mod discovery_openapi;
 mod http;
 mod loopback;
 mod r3;

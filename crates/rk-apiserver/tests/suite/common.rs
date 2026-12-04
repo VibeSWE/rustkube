@@ -123,6 +123,8 @@ where
         body,
         identity: &id,
         raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
     }))
 }
 
@@ -146,6 +148,8 @@ where
         body,
         identity: id,
         raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
     }))
 }
 
