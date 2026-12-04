@@ -314,3 +314,64 @@ async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
     .await;
     h.kubelet.shutdown().await;
 }
+
+/// P1-6 (first-pod R2): the node-owned runtime died WITH a live pod (its
+/// supervisor was `kill -9`ed and rt exited with it): `list_sandboxes`
+/// fails, yet shutdown never bails out — every pod known in memory or on
+/// the host is torn down OFFLINE (processes killed via the pod cgroup, CNI
+/// `DEL`, netns unpinned, overlays + pod cgroup released).
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_with_a_dead_runtime_releases_every_pod_offline() {
+    let h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    assert!(h.rt.containers().iter().any(ContainerInfo::is_running));
+    assert!(h.net.attached().contains(&uid));
+
+    // The runtime is gone: its API is unreachable.
+    h.rt.set_healthy(false);
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+    let ops = h.rt.op_names();
+    let kill = ops
+        .iter()
+        .position(|o| o == &format!("kill_pod_offline {uid}"));
+    let release = ops
+        .iter()
+        .position(|o| o == &format!("release_pod_offline {uid}"));
+    assert!(
+        kill.is_some() && release.is_some() && kill < release,
+        "offline kill before release: {ops:?}"
+    );
+    assert!(
+        h.rt.containers().iter().all(|c| !c.is_running()),
+        "pod processes stopped without the runtime"
+    );
+    assert!(
+        h.rt.sandbox_uids().is_empty(),
+        "netns pins / sandbox released"
+    );
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+    assert!(!h.net.attached().contains(&uid), "attachment released");
+    assert!(h.pod("web").is_some(), "Pod object preserved");
+    // Idempotent.
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+
+    // P2 (R2): owner-unknown rootfs leftovers are never reported clean.
+    h.rt.set_unreadable_markers(1);
+    let e = h
+        .kubelet
+        .teardown_all_pods_for_shutdown()
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("unreadable owner marker"), "{e}");
+    h.rt.set_healthy(true);
+    assert!(h.kubelet.teardown_all_pods_for_shutdown().await.is_err());
+    h.rt.set_unreadable_markers(0);
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 0);
+}

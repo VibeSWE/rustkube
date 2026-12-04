@@ -1054,18 +1054,24 @@ pub fn overflow_gid() -> u32 {
 
 /// Validates the supplementary groups a launcher keeps when `setgroups(2)`
 /// cannot be called (user namespace with `setgroups=deny`, or a non-root
-/// launcher): the process silently keeps `inherited` (`getgroups(2)`), so
+/// launcher): the process silently keeps `inherited` (`getgroups(2)`), so the
+/// **raw** inherited list is checked BEFORE any normalization — nothing is
+/// ever stripped from it (not even `target_gid`, whose supplementary copy
+/// would otherwise stay in the container's list unrequested):
 ///
-/// * requested groups are accepted only when they are already exactly the
-///   inherited set (the primary `target_gid` is neutral on both sides);
-/// * with nothing requested and `strict` (real containers), ANY inherited group
-///   other than `target_gid` is refused — e.g. a rootless `unshare
-///   --map-root-user` launcher still holds the host's `docker`/`wheel` groups
-///   (shown as `overflow`), which the container must never inherit;
-/// * an inherited `overflow` (unmapped host) group is never acceptable.
+/// * any inherited entry equal to the kernel `overflow` gid (a host group
+///   NOT mapped into this user namespace, e.g. `docker` / `wheel` of a
+///   rootless `unshare --map-root-user` launcher) is refused at once — even
+///   when `target_gid == overflow`;
+/// * the sorted, de-duplicated inherited set must EQUAL the sorted,
+///   de-duplicated `requested` set (nothing requested ⇒ the inherited
+///   supplementary list must be empty).
 ///
 /// `strict == false` ([`Isolation::None`], plain host test processes with no
-/// isolation at all) only enforces the requested-groups rule.
+/// isolation at all) with nothing requested keeps the host identity as is;
+/// a non-empty request is still held to the exact-set rule.
+///
+/// `target_gid` only appears in diagnostics.
 ///
 /// # Errors
 /// `InvalidInput` naming the offending groups.
@@ -1077,39 +1083,36 @@ pub fn check_inherited_groups(
     strict: bool,
 ) -> io::Result<()> {
     use std::collections::BTreeSet;
-    let req: BTreeSet<u32> = requested
-        .iter()
-        .copied()
-        .filter(|&g| g != target_gid)
-        .collect();
-    let inh: BTreeSet<u32> = inherited
-        .iter()
-        .copied()
-        .filter(|&g| g != target_gid)
-        .collect();
-    if !req.is_empty() {
-        if req != inh || inh.contains(&overflow) {
-            return Err(bad(&format!(
-                "supplementary groups {req:?} need setgroups(2), which is not permitted here \
-                 (user namespace setgroups=deny or non-root launcher); inherited groups are {inh:?}"
-            )));
-        }
+    let req: BTreeSet<u32> = requested.iter().copied().collect();
+    let inh: BTreeSet<u32> = inherited.iter().copied().collect();
+    if !strict && req.is_empty() {
         return Ok(());
     }
-    if strict && !inh.is_empty() {
-        let unmapped = if inh.contains(&overflow) {
-            format!(" ({overflow} = host groups unmapped in this user namespace)")
-        } else {
-            String::new()
-        };
+    if inh.contains(&overflow) {
         return Err(bad(&format!(
-            "the launcher holds supplementary groups {inh:?}{unmapped} that setgroups(2) cannot \
-             drop here (user namespace setgroups=deny or non-root launcher); the container would \
-             inherit them — run rustkube-rt where setgroups is allowed (e.g. a newuidmap/newgidmap \
-             user namespace: `unshare --map-auto --map-root-user`) or without extra groups"
+            "the launcher holds supplementary groups {inh:?} including {overflow} (host groups \
+             unmapped in this user namespace) that setgroups(2) cannot drop here (user namespace \
+             setgroups=deny or non-root launcher); the container would inherit them — run \
+             rustkube-rt where setgroups is allowed (e.g. a newuidmap/newgidmap user namespace: \
+             `unshare --map-auto --map-root-user`) or without extra groups"
         )));
     }
-    Ok(())
+    if req == inh {
+        return Ok(());
+    }
+    if req.is_empty() {
+        return Err(bad(&format!(
+            "the launcher holds supplementary groups {inh:?} (primary gid {target_gid}) that \
+             setgroups(2) cannot drop here (user namespace setgroups=deny or non-root launcher); \
+             the container would inherit them — run rustkube-rt where setgroups is allowed (e.g. \
+             a newuidmap/newgidmap user namespace: `unshare --map-auto --map-root-user`) or \
+             without extra groups"
+        )));
+    }
+    Err(bad(&format!(
+        "supplementary groups {req:?} need setgroups(2), which is not permitted here \
+         (user namespace setgroups=deny or non-root launcher); inherited groups are {inh:?}"
+    )))
 }
 
 impl IdentityPlan {
@@ -1698,9 +1701,19 @@ mod tests {
     #[test]
     fn inherited_supplementary_groups_are_verified_when_setgroups_is_unavailable() {
         const OVF: u32 = 65_534;
-        // setgroups=deny, nothing inherited (or only the primary gid): OK.
+        // setgroups=deny, nothing inherited: OK.
         check_inherited_groups(&[], &[], 0, OVF, true).unwrap();
-        check_inherited_groups(&[], &[0, 0], 0, OVF, true).unwrap();
+        // R2 P1-3: the raw list is never normalized — an inherited copy of
+        // the primary gid is an unrequested supplementary group: rejected.
+        assert!(check_inherited_groups(&[], &[0, 0], 0, OVF, true).is_err());
+        let e = check_inherited_groups(&[], &[1000], 1000, OVF, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        // R2 P1-3: target_gid == overflow gid must not hide an unmapped
+        // host group (it used to be stripped as "the primary gid").
+        let e = check_inherited_groups(&[], &[OVF], OVF, OVF, true).unwrap_err();
+        assert!(e.to_string().contains("unmapped"), "{e}");
+        assert!(check_inherited_groups(&[OVF], &[OVF], OVF, OVF, true).is_err());
+        assert!(check_inherited_groups(&[OVF], &[OVF], OVF, OVF, false).is_err());
         // setgroups=deny with extra inherited supplementary groups: rejected,
         // never silently retained (rootless `--map-root-user` keeps host groups).
         let e = check_inherited_groups(&[], &[OVF, OVF, 0], 0, OVF, true).unwrap_err();
@@ -1712,9 +1725,11 @@ mod tests {
         assert!(e.to_string().contains("need setgroups(2)"), "{e}");
         assert!(check_inherited_groups(&[10, 20], &[10], 0, OVF, true).is_err());
         assert!(check_inherited_groups(&[10], &[10, 20], 0, OVF, true).is_err());
-        // Already exactly the requested set (order / duplicates / primary gid neutral): OK.
-        check_inherited_groups(&[20, 10, 10], &[10, 1000, 20], 1000, OVF, true).unwrap();
-        // ... but an unmapped host group is never "exactly" anything.
+        // Exactly the requested set (order / duplicates irrelevant): OK ...
+        check_inherited_groups(&[20, 10, 10], &[10, 20, 20], 1000, OVF, true).unwrap();
+        // ... but an extra inherited copy of the primary gid is not.
+        assert!(check_inherited_groups(&[20, 10], &[10, 1000, 20], 1000, OVF, true).is_err());
+        // ... and an unmapped host group is never "exactly" anything.
         assert!(check_inherited_groups(&[OVF], &[OVF], 0, OVF, true).is_err());
         // Non-root EUID (plain test processes, Isolation::None) requesting
         // unapplicable supplementary groups: rejected.

@@ -172,6 +172,7 @@ where
         cni_bin_dirs: Vec::new(),
     };
     let mut spawn_runtime = false;
+    let mut no_metrics = false;
     let mut i = 1usize;
 
     while let Some(arg) = items.get(i) {
@@ -184,22 +185,26 @@ where
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--single-node" => state.single_node = switch()?,
+            // Every boolean switch is last-wins: a later `--flag=false`
+            // restores the default instead of being ignored.
             "--ephemeral" => {
-                if switch()? {
-                    state.cfg.storage = StorageMode::Ephemeral;
-                }
+                state.cfg.storage = if switch()? {
+                    StorageMode::Ephemeral
+                } else {
+                    ServerConfig::new(DEFAULT_DATA_DIR).storage
+                };
             }
             "--no-metrics" => {
-                if switch()? {
-                    state.cfg.metrics_bind_addr = None;
-                }
+                no_metrics = switch()?;
             }
             "--fake-runtime" => state.fake_runtime = switch()?,
             "--spawn-runtime" => spawn_runtime = switch()?,
             "--wal-fdatasync" => {
-                if switch()? {
-                    state.cfg.wal.sync = WalSync::Fdatasync;
-                }
+                state.cfg.wal.sync = if switch()? {
+                    WalSync::Fdatasync
+                } else {
+                    ServerConfig::new(DEFAULT_DATA_DIR).wal.sync
+                };
             }
             "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
             _ => {
@@ -219,6 +224,9 @@ where
         i += 1;
     }
 
+    if no_metrics {
+        state.cfg.metrics_bind_addr = None;
+    }
     if !state.single_node {
         return Err(err_config(
             "`server` requires `--single-node` in `rustkube-server-single`",
@@ -274,6 +282,38 @@ mod tests {
         assert_eq!(cfg.storage, StorageMode::Ephemeral);
         assert_eq!(cfg.runtime, RuntimeMode::Fake);
         assert!(cfg.metrics_bind_addr.is_none());
+    }
+
+    /// R2 P2: boolean switches are last-wins — a later `=false` restores
+    /// the default instead of being ignored.
+    #[test]
+    fn boolean_switches_honor_a_later_false() {
+        let parse = |extra: &[&str]| {
+            let mut a = vec!["server", "--single-node"];
+            a.extend_from_slice(extra);
+            match parse_args(a).unwrap() {
+                Command::RunSingleNode(cfg) => cfg,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        let def = parse(&[]);
+        let cfg = parse(&["--ephemeral", "--no-metrics", "--wal-fdatasync"]);
+        assert_eq!(cfg.storage, StorageMode::Ephemeral);
+        assert!(cfg.metrics_bind_addr.is_none());
+        assert_eq!(cfg.wal.sync, WalSync::Fdatasync);
+        let cfg = parse(&[
+            "--ephemeral",
+            "--no-metrics",
+            "--wal-fdatasync",
+            "--ephemeral=false",
+            "--no-metrics=false",
+            "--wal-fdatasync=false",
+        ]);
+        assert_eq!(cfg.storage, def.storage);
+        assert_eq!(cfg.metrics_bind_addr, def.metrics_bind_addr);
+        assert!(cfg.metrics_bind_addr.is_some());
+        assert_eq!(cfg.wal.sync, def.wal.sync);
+        assert_ne!(cfg.wal.sync, WalSync::Fdatasync);
     }
 
     #[test]

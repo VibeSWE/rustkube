@@ -16,7 +16,8 @@
 #                cgroup (needs unprivileged user namespaces + newuidmap/newgidmap
 #                with /etc/subuid,subgid: such a namespace allows setgroups(2), so
 #                rustkube-launch drops the host's supplementary groups; a plain
-#                --map-root-user namespace is used only when the user holds none).
+#                --map-root-user namespace is used only when the process holds no
+#                supplementary group at all).
 #
 # Checks (each one fails the run):
 #   EC1 pod Running with a CNI IP: phase Running, podIP inside the pod CIDR,
@@ -34,8 +35,11 @@
 #       rt + CNI DEL before stopping its runtime -> exit 0 with zero veths, IP
 #       leases, netns pins, overlay mounts, cgroups and processes left; the Pod
 #       object survives and a restarted server recreates it (Running again).
-#   EC6 runtime supervision: `kill -9` of rustkube-anchor mid-serve -> the server
-#       shuts down in order and exits NON-zero, nothing left behind.
+#   EC6 runtime supervision: `kill -9` of rustkube-anchor WHILE A POD IS RUNNING
+#       (rt exits with it) -> the server shuts down in order, tears the live pod
+#       down OFFLINE (cgroup kill, CNI DEL, netns unpin, overlay unmount) and
+#       exits NON-zero with zero veths, IP leases, netns pins, overlay mounts,
+#       cgroups and processes left.
 #
 # Environment knobs:
 #   RK_PROFILE=release|debug        cargo profile (default: release)
@@ -186,13 +190,13 @@ CONF
             > "$server_log" 2>&1 &
         server_pid=$!
         local t0=$SECONDS
-        until [[ -s "$kc" ]] && "$KUBECTL" --kubeconfig="$kc" get --raw /readyz >/dev/null 2>&1; do
+        until [[ -s "$kc" ]] && "$KUBECTL" --kubeconfig="$kc" --request-timeout=5s get --raw /readyz >/dev/null 2>&1; do
             kill -0 "$server_pid" 2>/dev/null || die "server exited during startup"
             (( SECONDS - t0 < 90 )) || die "timed out waiting for /readyz"
             sleep 0.2
         done
         pass "/readyz = ok after $((SECONDS - t0))s ($(grep -m1 'ready in' "$server_log" || true))"
-        until [[ "$("$KUBECTL" --kubeconfig="$kc" get node "$NODE_NAME" \
+        until [[ "$("$KUBECTL" --kubeconfig="$kc" --request-timeout=5s get node "$NODE_NAME" \
                 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == "True" ]]; do
             (( SECONDS - t0 < 90 )) || die "timed out waiting for Node Ready"
             sleep 0.2
@@ -252,8 +256,8 @@ for key, name in (("certificate-authority-data", "ca.crt"),
         f.write(base64.b64decode(m.group(1)))
 PY
     api_get() {
-        curl -sS --cacert "$WORK/tls/ca.crt" --cert "$WORK/tls/client.crt" --key "$WORK/tls/client.key" \
-            -o "$2" -w '%{http_code}' "https://127.0.0.1:$API_PORT$1"
+        curl -sS --max-time 5 --cacert "$WORK/tls/ca.crt" --cert "$WORK/tls/client.crt" \
+            --key "$WORK/tls/client.key" -o "$2" -w '%{http_code}' "https://127.0.0.1:$API_PORT$1"
     }
     pod_json="$WORK/pod.json"
     wait_pod_running() { # <timeout-s>
@@ -357,8 +361,8 @@ PY
     # The container must never keep the launcher's (host) supplementary groups.
     local cgroups_line
     cgroups_line=$(awk '/^Groups:/{ $1=""; print }' "/proc/$cpid/status" | xargs)
-    [[ -z "$cgroups_line" || "$cgroups_line" == 0 ]] \
-        || die "container pid $cpid holds supplementary groups '$cgroups_line'"
+    [[ -z "$cgroups_line" ]] \
+        || die "container pid $cpid holds supplementary groups '$cgroups_line' (none requested)"
     pass "container pid=$cpid in own net/pid/mnt/uts/ipc namespaces, cgroup=$ccg, rootfs=OCI image, groups='$cgroups_line'"
     local veths
     veths=$(ip -o link show master "$CNI_BRIDGE" | awk -F': ' '{print $2}' | cut -d@ -f1)
@@ -454,15 +458,28 @@ PY
     grep -E 'runtime stopped|stopped$' "$server_log" >&2 || true
     pass "SIGTERM: rustkube-server-single exit 0, zero rustkube-anchor/-rt/-launch/container processes, zero leaked cgroups/mounts/veths"
 
-    # ---- EC6: kill -9 rustkube-anchor mid-serve -> coordinated non-zero exit ----
+    # ---- EC6: kill -9 rustkube-anchor WHILE A POD RUNS -> offline teardown, non-zero exit ----
     start_server anchor-kill
+    "$KUBECTL" --kubeconfig="$kc" --request-timeout=10s apply -f "$WORK/pod.yaml" >&2
+    wait_pod_running 120
+    cpid=$(container_pid)
+    [[ -n "$cpid" ]] || die "EC6: container process not found"
+    pod_uid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["uid"])' "$pod_json")
+    pod_ip=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"]["podIP"])' "$pod_json")
+    body=$(curl -fsS --max-time 5 "http://$pod_ip:8080/") || die "EC6: HTTP GET http://$pod_ip:8080/ failed"
+    [[ "$body" == "$MARKER" ]] || die "EC6: unexpected body from pod: $body"
+    ip -o link show master "$CNI_BRIDGE" | grep -q . || die "EC6: no veth for the live pod"
+    [[ -f "$WORK/cni/ipam/$CNI_NET/$pod_ip" ]] || die "EC6: no host-local lease for $pod_ip"
+    [[ -e "$run/sandboxes/$pod_uid/net" ]] || die "EC6: no netns pin for pod $pod_uid"
+    grep -q " $data/kubelet-rt/" /proc/self/mountinfo || die "EC6: no rootfs overlay for the live pod"
     local apid
     apid=$(pgrep -x rustkube-anchor | head -n1)
     [[ -n "$apid" ]] || die "rustkube-anchor not running"
+    log "EC6: kill -9 rustkube-anchor (pid $apid) with pod $pod_uid (container pid $cpid, $pod_ip) running"
     kill -KILL "$apid"
     t0=$SECONDS
     while [[ -e "/proc/$server_pid" && "$(awk '{print $3}' "/proc/$server_pid/stat" 2>/dev/null)" != Z ]]; do
-        (( SECONDS - t0 < 60 )) || die "server kept running after rustkube-anchor was killed"
+        (( SECONDS - t0 < 90 )) || die "server kept running after rustkube-anchor was killed"
         sleep 0.2
     done
     local took=$((SECONDS - t0))
@@ -470,8 +487,11 @@ PY
     (( server_rc != 0 )) || die "server exited 0 after its runtime died"
     grep -q 'rustkube-anchor .* exited unexpectedly' "$server_log" \
         || { tail -n 30 "$server_log" >&2; die "no anchor-death diagnostic in the server log"; }
-    assert_nothing_left "anchor kill"
-    pass "kill -9 rustkube-anchor: server shut down in order and exited $server_rc after ${took}s, nothing left"
+    ! kill -0 "$cpid" 2>/dev/null || die "EC6: container pid $cpid survived the anchor kill"
+    [[ ! -e "$WORK/cni/ipam/$CNI_NET/$pod_ip" ]] || die "EC6: IP lease $pod_ip leaked"
+    assert_nothing_left "anchor kill with a live pod"
+    grep -E 'error|stopped' "$server_log" | tail -n 5 >&2 || true
+    pass "kill -9 rustkube-anchor with a LIVE pod: server exited $server_rc after ${took}s; pod torn down offline (cgroup kill, CNI DEL, netns unpin, overlay unmount); zero veths/leases/pins/mounts/cgroups/processes"
 
     kill "$reg_pid" 2>/dev/null || true; wait "$reg_pid" 2>/dev/null || true; reg_pid=""
     trap - EXIT
@@ -520,8 +540,11 @@ elif unshare --user --map-auto --map-root-user --net --mount \
     # newuidmap/newgidmap mapping: setgroups(2) allowed, so the launcher can
     # drop the host's supplementary groups for the container.
     mode=rootless userns_map=(--map-auto --map-root-user)
-elif [[ "$(id -G | wc -w)" == 1 ]] && unshare --user --map-root-user --net --mount true 2>/dev/null; then
-    # setgroups=deny, but there are no supplementary groups to leak.
+elif [[ -z "$(awk '/^Groups:/{ $1=""; print }' /proc/self/status | xargs)" ]] \
+        && unshare --user --map-root-user --net --mount true 2>/dev/null; then
+    # setgroups=deny, but the process holds NO supplementary group at all
+    # (not even a copy of its primary gid): rustkube-launch verifies the raw
+    # inherited list is exactly the (empty) requested set.
     mode=rootless userns_map=(--map-root-user)
 else
     capability_report
@@ -604,7 +627,9 @@ CG_BASE="" cg_created=""
 outer_cleanup() {
     local rc=$?
     set +e
-    if [[ -n "$CG_BASE" && -d "$CG_BASE" ]]; then
+    # Only a cgroup base THIS run created is ever traversed or cleaned up: a
+    # pre-existing CG_BASE (and anything else under it) is never touched.
+    if [[ "$cg_created" == 1 && -n "$CG_BASE" && -d "$CG_BASE" ]]; then
         # Leave our subtree first (root: back to where we started; rootless: the
         # delegated scope itself cannot hold processes once it delegates, and
         # systemd collects it after we exit).
@@ -612,7 +637,7 @@ outer_cleanup() {
         # Any (failed run's) leftovers below the rt parent, deepest first.
         find "$CG_BASE" -depth -mindepth 1 -type d ! -path "$CG_BASE/harness" -exec rmdir {} \; 2>/dev/null
         [[ "$mode" == root ]] && rmdir "$CG_BASE/harness" 2>/dev/null
-        [[ -n "$cg_created" ]] && rmdir "$CG_BASE" 2>/dev/null
+        [[ "$mode" == root ]] && rmdir "$CG_BASE" 2>/dev/null
     fi
     if [[ -z "$WORK" ]]; then
         :
@@ -651,7 +676,11 @@ if [[ "$mode" == root ]]; then
     mkdir "$CG_BASE"
     cg_created=1
 else
+    # The transient `systemd-run --user --scope` unit this script re-executed
+    # itself in (RK_FP_IN_SCOPE=1 is set only by that exec) was created for
+    # this run: its cgroup is ours (systemd collects the scope itself).
     CG_BASE="$orig_cg"
+    [[ "${RK_FP_IN_SCOPE:-}" == 1 ]] && cg_created=1
 fi
 mkdir -p "$CG_BASE/harness"
 echo $$ > "$CG_BASE/harness/cgroup.procs"

@@ -105,11 +105,15 @@ pub fn seqpacket(nonblocking: bool) -> io::Result<OwnedFd> {
 }
 
 /// Binds + listens on `path` (the socket is `0600`). Only a **stale** socket
-/// (nothing accepts on it) is replaced: a non-socket file, or a socket a live
-/// listener still answers (another runtime), is never unlinked.
+/// is replaced: one whose `connect(2)` is refused with `ECONNREFUSED` (a
+/// socket inode with no listener). A non-socket file, a socket a live
+/// listener still answers (another runtime, even with a full backlog), a
+/// live listener of ANOTHER socket type (`EPROTOTYPE`, e.g. a `SOCK_STREAM`
+/// server), or any other connect failure (`EACCES`, ...) is never unlinked.
 ///
 /// # Errors
-/// `AlreadyExists` for a non-socket file, `AddrInUse` for a live listener,
+/// `AlreadyExists` for a non-socket file, `AddrInUse` for a live listener
+/// (any socket type), the connect error for an unusable / foreign socket,
 /// else the `bind`/`listen`/`chmod` failure.
 pub fn listen(path: &Path) -> io::Result<OwnedFd> {
     use std::os::unix::fs::FileTypeExt as _;
@@ -126,19 +130,35 @@ pub fn listen(path: &Path) -> io::Result<OwnedFd> {
             // Non-blocking probe: never stalls on a full backlog.
             let probe = seqpacket(true)?;
             match rustix::net::connect(&probe, &SocketAddrUnix::new(path)?) {
-                Ok(()) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INPROGRESS) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        format!("{} is served by a live listener", path.display()),
-                    ));
-                }
-                Err(_) => std::fs::remove_file(path).or_else(|e| {
+                Err(rustix::io::Errno::CONNREFUSED) => std::fs::remove_file(path).or_else(|e| {
                     if e.kind() == io::ErrorKind::NotFound {
                         Ok(())
                     } else {
                         Err(e)
                     }
                 })?,
+                Err(rustix::io::Errno::NOENT) => {} // raced away
+                Ok(())
+                | Err(
+                    rustix::io::Errno::AGAIN
+                    | rustix::io::Errno::INPROGRESS
+                    | rustix::io::Errno::PROTOTYPE,
+                ) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("{} is served by a live listener", path.display()),
+                    ));
+                }
+                Err(e) => {
+                    let e = io::Error::from(e);
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "{}: not a stale socket ({e}); refusing to replace it",
+                            path.display()
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -184,6 +204,24 @@ mod tests {
         drop(live);
         let again = listen(&path).unwrap();
         drop(again);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// R2 P1-1: a LIVE listener of another socket type (`connect` from a
+    /// `SOCK_SEQPACKET` probe fails with `EPROTOTYPE`) is never unlinked.
+    #[test]
+    fn listen_never_unlinks_a_live_stream_listener() {
+        let dir = std::env::temp_dir().join(format!("rk-rt-listen-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rt.sock");
+        drop(std::fs::remove_file(&path));
+        let stream = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(listen(&path).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert!(path.exists(), "never unlinked");
+        std::os::unix::net::UnixStream::connect(&path).expect("stream listener still served");
+        drop(stream);
+        // Now stale (refused): replaced.
+        drop(listen(&path).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

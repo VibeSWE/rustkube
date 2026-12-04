@@ -265,6 +265,11 @@ pub struct ServerConfig {
     /// `Some` when the server supervises its own `rustkube-anchor` +
     /// `rustkube-rt` (`--spawn-runtime`; [`RuntimeMode::Rt`] only).
     pub managed_runtime: Option<ManagedRuntime>,
+    /// cgroup v2 parent of the runtime's `pod-<uid>` cgroups, set by the
+    /// binary once `--spawn-runtime` created its owned subtree (never a CLI
+    /// flag). Lets the kubelet stop a pod's processes through its cgroup
+    /// when the node-owned runtime already died (offline teardown).
+    pub rt_pod_cgroup_parent: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -299,6 +304,7 @@ impl ServerConfig {
             cni: CniSettings::default(),
             insecure_registries: Vec::new(),
             managed_runtime: None,
+            rt_pod_cgroup_parent: None,
         }
     }
 

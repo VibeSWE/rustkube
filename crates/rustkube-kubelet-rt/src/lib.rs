@@ -87,6 +87,29 @@ struct RootfsScan {
     unreadable: usize,
 }
 
+/// Bound on waiting for a killed pod cgroup to drain (offline teardown).
+pub const OFFLINE_KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Removes a (process-free) cgroup directory tree bottom-up; `NotFound` is
+/// success.
+fn remove_cgroup_tree(dir: &Path) -> io::Result<()> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in rd {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_cgroup_tree(&entry.path())?;
+        }
+    }
+    match std::fs::remove_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Default receive timeout of a pooled request connection.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Extra receive slack on top of the grace period for deferred stop replies.
@@ -118,6 +141,11 @@ pub struct RtRuntimeConfig {
     pub state_dir: PathBuf,
     /// Capacity of the runtime event channel.
     pub event_buffer: usize,
+    /// `rustkube-rt`'s `--cgroup-parent` (pod cgroups are
+    /// `<parent>/pod-<uid>`): lets the offline teardown
+    /// ([`PodRuntime::kill_pod_offline`]) stop a pod's processes after the
+    /// runtime itself died. `None` = unknown (offline kill unsupported).
+    pub pod_cgroup_parent: Option<PathBuf>,
 }
 
 impl Default for RtRuntimeConfig {
@@ -128,6 +156,7 @@ impl Default for RtRuntimeConfig {
             run_dir,
             state_dir: PathBuf::from("/var/lib/rustkube/kubelet-rt"),
             event_buffer: 1024,
+            pod_cgroup_parent: None,
         }
     }
 }
@@ -730,6 +759,126 @@ impl Inner {
         self.release_pod_rootfs(uid, &ids)
     }
 
+    /// Pod UIDs with a sandbox directory (pinned namespaces) under
+    /// `<run_dir>/sandboxes`, read WITHOUT the runtime.
+    fn offline_sandbox_uids(&self) -> Result<Vec<String>> {
+        let dir = self.cfg.run_dir.join("sandboxes");
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(rt_err("list sandbox dirs", &e)),
+        };
+        let mut out = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| rt_err("list sandbox dirs", &e))?;
+            if let Ok(name) = entry.file_name().into_string() {
+                if PodUid::new(&name).is_some() {
+                    out.push(name);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// `<pod_cgroup_parent>/pod-<uid>`, if the parent is configured.
+    fn offline_pod_cgroup(&self, uid: &PodUid) -> Result<PathBuf> {
+        let Some(parent) = &self.cfg.pod_cgroup_parent else {
+            return Err(err(
+                ErrorKind::Unsupported,
+                "offline pod kill",
+                "the runtime's cgroup parent is unknown",
+            ));
+        };
+        rustkube_rt::ids::pod_cgroup(parent, uid)
+            .map_err(|e| err(ErrorKind::Invalid, "pod cgroup", e))
+    }
+
+    /// `cgroup.kill` of the pod cgroup, then waits (bounded by
+    /// [`OFFLINE_KILL_WAIT`]) for `cgroup.events: populated 0`.
+    fn kill_pod_offline(&self, uid: &PodUid) -> Result<()> {
+        let cg = self.offline_pod_cgroup(uid)?;
+        match std::fs::symlink_metadata(&cg) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(rt_err("stat pod cgroup", &e)),
+            Ok(m) if !m.is_dir() => {
+                return Err(err(
+                    ErrorKind::Runtime,
+                    "offline pod kill",
+                    &format!("{} is not a directory", cg.display()),
+                ));
+            }
+            Ok(_) => {}
+        }
+        if cg.join("cgroup.kill").exists() {
+            match rustkube_rt::cgroup::kill_all(&cg) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(rt_err("cgroup.kill pod cgroup", &e)),
+            }
+        }
+        let deadline = Instant::now() + OFFLINE_KILL_WAIT;
+        loop {
+            match rustkube_rt::cgroup::read_cgroup_events(&cg) {
+                Ok(ev) if !ev.populated => return Ok(()),
+                Ok(_) => {}
+                // Gone, or not a cgroupfs directory (no interface files).
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(rt_err("read pod cgroup.events", &e)),
+            }
+            if Instant::now() >= deadline {
+                return Err(err(
+                    ErrorKind::Runtime,
+                    "offline pod kill",
+                    &format!(
+                        "{} still populated after {}ms",
+                        cg.display(),
+                        OFFLINE_KILL_WAIT.as_millis()
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Unpins the sandbox namespaces, releases every rootfs of the pod and
+    /// removes its (killed, empty) pod cgroup — all without the runtime.
+    /// Every step is attempted; the first error wins.
+    fn release_pod_offline(&self, uid: &PodUid) -> Result<()> {
+        let mut first: Option<Error> = None;
+        match rustkube_rt::ids::sandbox_dir(&self.cfg.run_dir, uid) {
+            Ok(dir) => {
+                rustkube_rt::launch::unpin_sandbox(&dir);
+                match std::fs::remove_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        first.get_or_insert(rt_err("remove sandbox dir (netns pin)", &e));
+                    }
+                }
+            }
+            Err(e) => {
+                first.get_or_insert(err(ErrorKind::Invalid, "sandbox dir", e));
+            }
+        }
+        if let Err(e) = self.release_pod_rootfs(uid, &[]) {
+            first.get_or_insert(e);
+        }
+        if self.cfg.pod_cgroup_parent.is_some() {
+            match self.offline_pod_cgroup(uid) {
+                Ok(cg) => {
+                    if let Err(e) = remove_cgroup_tree(&cg) {
+                        first.get_or_insert(rt_err("remove pod cgroup", &e));
+                    }
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     fn exec(&self, id: ContainerId, cmd: Vec<String>, timeout: Duration) -> Result<ExecResult> {
         let mut session = self
             .call(REQUEST_TIMEOUT, |c| c.exec(id, cmd, false))
@@ -989,6 +1138,26 @@ impl PodRuntime for RtPodRuntime {
     /// released by [`PodRuntime::remove_sandbox`].
     async fn list_leaked_pod_uids(&self) -> Result<LeakedRootfsInventory> {
         self.blocking(Inner::rootfs_owner_uids).await
+    }
+
+    /// Pinned sandbox directories under `<run_dir>/sandboxes` (on-host
+    /// inventory of a dead runtime).
+    async fn list_offline_pod_uids(&self) -> Result<Vec<String>> {
+        self.blocking(Inner::offline_sandbox_uids).await
+    }
+
+    /// `cgroup.kill` of `<pod_cgroup_parent>/pod-<uid>` + bounded drain wait.
+    async fn kill_pod_offline(&self, pod: &str, hold: TeardownHold) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        self.blocking_held(hold, move |i| i.kill_pod_offline(&uid))
+            .await
+    }
+
+    /// Netns unpin + rootfs overlay release + pod cgroup removal.
+    async fn release_pod_offline(&self, pod: &str, hold: TeardownHold) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        self.blocking_held(hold, move |i| i.release_pod_offline(&uid))
+            .await
     }
 
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
@@ -1292,6 +1461,60 @@ mod tests {
                 .pod_uids
                 .is_empty()
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// P1-6 (first-pod R2): with `rustkube-rt` dead (no socket), a live
+    /// pod's on-host state is found and released WITHOUT the runtime:
+    /// sandbox dir (netns pins) listed + removed, rootfs released, pod
+    /// cgroup tree removed; other pods are untouched; idempotent.
+    #[tokio::test]
+    async fn offline_teardown_releases_a_pod_without_the_runtime() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-off-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cg = dir.join("cg");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("run/rt.sock"),
+            run_dir: dir.join("run"),
+            state_dir: dir.join("state"),
+            pod_cgroup_parent: Some(cg.clone()),
+            ..RtRuntimeConfig::default()
+        });
+        assert!(rt.list_sandboxes().await.is_err(), "runtime is down");
+        assert!(rt.list_offline_pod_uids().await.expect("inv").is_empty());
+        for p in ["p1", "p2"] {
+            std::fs::create_dir_all(dir.join("run/sandboxes").join(p)).expect("sandbox");
+            std::fs::create_dir_all(cg.join(format!("pod-{p}/ctr-a"))).expect("cgroup");
+            let id = ContainerId::new(&format!("{p}-c")).expect("id");
+            rt.inner
+                .track_rootfs(&id, &PodUid::new(p).expect("uid"))
+                .expect("track");
+        }
+        assert_eq!(rt.list_offline_pod_uids().await.expect("inv"), ["p1", "p2"]);
+        let hold = || -> TeardownHold { Arc::new(()) };
+        rt.kill_pod_offline("p1", hold()).await.expect("kill");
+        rt.release_pod_offline("p1", hold()).await.expect("release");
+        assert!(!dir.join("run/sandboxes/p1").exists(), "netns pin dir gone");
+        assert!(!cg.join("pod-p1").exists(), "pod cgroup removed");
+        assert_eq!(
+            rt.list_leaked_pod_uids().await.expect("inv").pod_uids,
+            ["p2"],
+            "p1 rootfs released, p2 untouched"
+        );
+        assert!(cg.join("pod-p2/ctr-a").is_dir(), "other pod untouched");
+        assert_eq!(rt.list_offline_pod_uids().await.expect("inv"), ["p2"]);
+        // Idempotent.
+        rt.kill_pod_offline("p1", hold()).await.expect("kill again");
+        rt.release_pod_offline("p1", hold())
+            .await
+            .expect("release again");
+        // Without a known cgroup parent the offline kill is refused.
+        let blind = RtPodRuntime::new(RtRuntimeConfig {
+            run_dir: dir.join("run"),
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        assert!(blind.kill_pod_offline("p2", hold()).await.is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

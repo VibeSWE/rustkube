@@ -132,7 +132,7 @@ fn supervise_anchor(
 /// Runs `server --single-node` until SIGINT/SIGTERM (or a managed-runtime
 /// failure) and returns the process exit code.
 #[allow(clippy::too_many_lines)]
-async fn run_single_node(cfg: Box<rustkube_server_single::ServerConfig>) -> ExitCode {
+async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> ExitCode {
     // Register SIGINT/SIGTERM handlers BEFORE start() and wire them to
     // the startup ShutdownController so early termination cancels startup
     // cleanly, drains partial components, and closes RaftStore.
@@ -157,6 +157,12 @@ async fn run_single_node(cfg: Box<rustkube_server_single::ServerConfig>) -> Exit
             return code;
         }
     };
+    // rt's pod cgroups live in the owned subtree: the kubelet can stop a
+    // pod's processes through it if the runtime dies with live pods.
+    #[cfg(unix)]
+    if let Some(rt) = managed_rt.as_ref() {
+        cfg.rt_pod_cgroup_parent = Some(rt.owned_cgroup().to_path_buf());
+    }
     let runtime_failed = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     let anchor_watch = match supervise_anchor(managed_rt.as_ref(), &shutdown_ctl, &runtime_failed) {

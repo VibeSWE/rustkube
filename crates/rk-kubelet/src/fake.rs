@@ -1879,6 +1879,73 @@ impl PodRuntime for FakeRuntime {
         }))
     }
 
+    /// The on-host inventory of a dead runtime: every sandbox still held.
+    fn list_offline_pod_uids(&self) -> impl Future<Output = Result<Vec<String>>> + Send {
+        ready(Ok(self.sandbox_uids()))
+    }
+
+    /// Kills the pod's running containers without the runtime (like a
+    /// `cgroup.kill` of its pod cgroup).
+    fn kill_pod_offline(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        drop(hold);
+        let running: Vec<String> = {
+            let mut st = lock(&self.inner.state);
+            RtInner::op(&mut st, format!("kill_pod_offline {pod_uid}"));
+            st.containers
+                .values()
+                .filter(|c| c.info.pod_uid == pod_uid && c.info.is_running())
+                .map(|c| c.info.id.clone())
+                .collect()
+        };
+        for id in running {
+            self.inner.exit(&id, 137, 9);
+        }
+        ready(Ok(()))
+    }
+
+    /// Releases the pod's sandbox state (netns pins, rootfs, pod cgroup)
+    /// without the runtime.
+    fn release_pod_offline(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        drop(hold);
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("release_pod_offline {pod_uid}"));
+        if st
+            .containers
+            .values()
+            .any(|c| c.info.pod_uid == pod_uid && c.info.is_running())
+        {
+            drop(st);
+            return ready(Err(rt_err(format!(
+                "pod {pod_uid} still has running processes"
+            ))));
+        }
+        st.sandboxes.remove(pod_uid);
+        st.leaked.remove(pod_uid);
+        let ids: Vec<String> = st
+            .containers
+            .values()
+            .filter(|c| c.info.pod_uid == pod_uid)
+            .map(|c| c.info.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(mut c) = st.containers.remove(&id) {
+                if let Some(t) = c.exit_task.take() {
+                    t.abort();
+                }
+            }
+        }
+        drop(st);
+        ready(Ok(()))
+    }
+
     /// Each call replaces the previous subscriber (a restarted kubelet re-subscribes).
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
         let (tx, rx) = mpsc::channel(1024);

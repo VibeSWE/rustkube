@@ -6,54 +6,79 @@
 //!
 //! 1. [`ManagedRuntime::spawn`] — before anything is spawned:
 //!    * the run dir (`--runtime-socket`'s parent, which `rustkube-rt` owns
-//!      and keeps `0700`) is created `0700` when missing; an **existing**
-//!      directory is never `chmod`ed: it must already be a private `0700`
-//!      directory owned by the server's euid, else startup is refused (so a
-//!      `--runtime-socket /run/rt.sock` can never turn `/run` into `0700`);
+//!      and keeps `0700`) is walked component by component with
+//!      `openat(O_DIRECTORY | O_NOFOLLOW)` ([`prepare_run_dir`]): a missing
+//!      component is created `0700` (`mkdirat`) and only THAT freshly
+//!      created directory is `fchmod`ed — through its own verified fd, never
+//!      a pathname. An **existing** directory is never modified: it must
+//!      already be a private `0700` directory owned by the server's euid
+//!      (checked with `fstat` on the pinned fd), else startup is refused (so a
+//!      `--runtime-socket /run/rt.sock` can never turn `/run` into `0700`).
+//!      Every later run-dir file operation goes through that pinned fd;
 //!    * an exclusive, non-blocking `flock` on `<run-dir>/`[`RUN_LOCK_FILE`]
 //!      is taken and held for the runtime's lifetime (a second managed
 //!      runtime on the same run dir is refused immediately);
-//!    * `rt.sock` is checked: a non-socket file, or a socket a live listener
-//!      still answers (another runtime), refuses startup instead of being
-//!      unlinked or displaced; only a stale socket is left for rt to replace;
+//!    * `rt.sock` is checked: ONLY a stale socket (`connect` refused with
+//!      `ECONNREFUSED`) or a missing path is acceptable. A non-socket file, a
+//!      live listener (any socket type: a `SOCK_STREAM` server answers a
+//!      seqpacket probe with `EPROTOTYPE`), a full backlog, or any other
+//!      connect failure (`EACCES`, ...) refuses startup and is never unlinked;
+//!    * a recovery record of a previous (crashed) instance
+//!      (`<run-dir>/`[`OWNED_CGROUP_STATE_FILE`]) is honoured ONLY when it is
+//!      bound to THIS run dir — its recorded `(st_dev, st_ino)` must equal the
+//!      pinned run dir's — and its cgroup is a direct
+//!      [`OWNED_CGROUP_PREFIX`]`*` child of the configured `--rt-cgroup-parent`
+//!      whose `(st_dev, st_ino)` still match the record. A copied run dir
+//!      (own inode, same record bytes) therefore never kills the original
+//!      live instance's pods: its foreign record is dropped untouched;
 //!    * an **instance-owned** cgroup subtree
 //!      `<--rt-cgroup-parent>/`[`OWNED_CGROUP_PREFIX`]`<pid>-<nonce>` is
-//!      created (`mkdir`, never reused) and recorded in
-//!      `<run-dir>/`[`OWNED_CGROUP_STATE_FILE`]; THAT subtree is rt's
-//!      `--cgroup-parent`. The configured parent is shared and is never
-//!      killed or removed. A subtree recorded by a previous (crashed)
-//!      instance of this run dir is reaped first, under the lock.
+//!      created (`mkdir`, never reused) and recorded (with both identities);
+//!      THAT subtree is rt's `--cgroup-parent`. The configured parent is
+//!      shared and is never killed or removed.
 //!
 //!    Then `rustkube-anchor --socket <abstract name> -- rustkube-rt --anchor
 //!    <name> --run-dir <socket dir> --launch <bin>/rustkube-launch --log-root
-//!    <data-dir>/logs --cgroup-parent <owned subtree>` starts in its **own
-//!    process group** (a terminal `^C` reaches only the server, which then
-//!    shuts down in order), with stdout/stderr appended to
-//!    `<data-dir>/rustkube-rt.log`.
+//!    <data-dir>/logs --cgroup-parent <owned subtree>` starts as the leader
+//!    of its **own process group** (`pgid == anchor pid`; a terminal `^C`
+//!    reaches only the server, which then shuts down in order). Every
+//!    `rustkube-rt` generation the anchor ever (re)spawns inherits that
+//!    group, so it stays identifiable even after the anchor died and it was
+//!    re-parented. A supervision `pidfd` on the anchor is opened right after
+//!    `spawn` and retained for the anchor's whole lifetime; the anchor is
+//!    only ever *observed* through it (never reaped early), so its pid — and
+//!    thus the process-group id — cannot be recycled before shutdown is done.
 //! 2. [`ManagedRuntime::wait_ready`] polls with a **non-blocking**
 //!    `SOCK_SEQPACKET` connect (a full listen backlog can never stall it past
-//!    the timeout), checks `anchor.try_wait()` on every poll, and accepts
+//!    the timeout), checks the anchor's pidfd on every poll, and accepts
 //!    readiness only from a listener whose `SO_PEERCRED` pid is a direct
 //!    child of OUR anchor (our `rustkube-rt`) running as our euid.
-//! 3. [`ManagedRuntime::exit_watch`] (a `pidfd`) lets the server react to an
-//!    unexpected anchor exit at any point of startup or serving.
+//! 3. [`ManagedRuntime::exit_watch`] (a duplicate of the retained `pidfd`)
+//!    lets the server react to an unexpected anchor exit at any point of
+//!    startup or serving.
 //! 4. After the kubelet has drained (and torn every pod down through rt and
-//!    CNI), [`ManagedRuntime::shutdown`] sends `SIGTERM` to the anchor (rt
-//!    exits on anchor EOF by contract), waits for the anchor AND every
-//!    `rustkube-rt` it parented within [`STOP_GRACE`], escalates to
-//!    `SIGKILL` (anchor and rt) past it and verifies both exited, then
-//!    `cgroup.kill`s and removes the owned subtree only.
+//!    CNI — or offline, when rt is already gone), [`ManagedRuntime::shutdown`]
+//!    pins every live member of the anchor's process group (all rt
+//!    generations) plus the `SO_PEERCRED` owner of `rt.sock`, sends `SIGTERM`
+//!    to the anchor, waits — re-scanning the group, never blocking — for the
+//!    anchor and every member within [`STOP_GRACE`], escalates to `SIGKILL`
+//!    (whole process group + every pinned pidfd) past it and confirms the
+//!    exits within [`KILL_CONFIRM`], reaps the anchor with a bounded
+//!    `try_wait` poll, then `cgroup.kill`s and removes the owned subtree. The
+//!    recovery record is deleted ONLY when both the process exits were
+//!    confirmed and the subtree was removed.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{FileType, Mode, OFlags};
+use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal};
 
 use crate::config::{ManagedRuntime as ManagedRuntimeConfig, RuntimeMode, ServerConfig};
@@ -69,12 +94,20 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const RT_LOG_FILE: &str = "rustkube-rt.log";
 /// Exclusive run-dir lock, held for the managed runtime's lifetime.
 pub const RUN_LOCK_FILE: &str = ".rustkube-managed.lock";
-/// Records the owned cgroup subtree (crash recovery of the next instance).
+/// Recovery record of the owned cgroup subtree (crash recovery of the next
+/// instance of the SAME run dir; see [`RecoveryRecord`]).
 pub const OWNED_CGROUP_STATE_FILE: &str = ".rustkube-managed.cgroup";
+/// Temporary name of a recovery record being written (renamed into place).
+const OWNED_CGROUP_STATE_TMP: &str = ".rustkube-managed.cgroup.tmp";
 /// Name prefix of an instance-owned cgroup subtree.
 pub const OWNED_CGROUP_PREFIX: &str = "rk-managed-";
 /// Process name (`comm`) of the runtime the anchor supervises.
+#[cfg(test)]
 const RT_COMM: &str = "rustkube-rt";
+/// First line of a [`RecoveryRecord`].
+const RECORD_MAGIC: &str = "rk-managed-cgroup v2";
+/// Upper bound on a recovery record's size.
+const RECORD_MAX: u64 = 8 * 1024;
 
 /// Binaries the managed runtime needs next to each other.
 pub const RUNTIME_BINARIES: [&str; 3] = ["rustkube-anchor", "rustkube-rt", "rustkube-launch"];
@@ -82,10 +115,17 @@ pub const RUNTIME_BINARIES: [&str; 3] = ["rustkube-anchor", "rustkube-rt", "rust
 /// A running, server-owned `rustkube-anchor` (+ its `rustkube-rt`).
 #[derive(Debug)]
 pub struct ManagedRuntime {
+    /// Reaped ONLY at the very end of shutdown (bounded `try_wait` poll):
+    /// until then the exited anchor stays a zombie, which keeps its pid —
+    /// the process-group id of every rt generation — from being recycled.
     anchor: Child,
+    /// Supervision `pidfd` of the anchor, opened right after `spawn` and
+    /// retained for its whole lifetime (never re-opened).
+    anchor_fd: PidWatch,
     socket: PathBuf,
     cgroup: OwnedCgroup,
-    state_file: PathBuf,
+    /// The pinned run dir (every record operation goes through its fd).
+    run_dir: RunDir,
     /// `rustkube-rt` verified through `SO_PEERCRED` at readiness, pinned by
     /// a `pidfd` (still trackable after the anchor died and rt was
     /// re-parented).
@@ -161,70 +201,176 @@ fn rt_run_dir(config: &ServerConfig) -> Result<&Path, ServerError> {
     Ok(run_dir)
 }
 
+/// A verified private run dir, pinned by an `O_DIRECTORY | O_NOFOLLOW` fd
+/// (see [`prepare_run_dir`]).
+#[derive(Debug)]
+pub struct RunDir {
+    fd: OwnedFd,
+    path: PathBuf,
+    created: bool,
+    dev: u64,
+    ino: u64,
+}
+
+impl RunDir {
+    /// Whether the final component was created by [`prepare_run_dir`].
+    #[must_use]
+    pub fn created(&self) -> bool {
+        self.created
+    }
+
+    /// `(st_dev, st_ino)` of the pinned directory.
+    #[must_use]
+    pub fn identity(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    /// The path the directory was opened at.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn open_file(&self, name: &str, flags: OFlags, mode: u32) -> Result<File, Errno> {
+        rustix::fs::openat(
+            &self.fd,
+            name,
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(mode),
+        )
+        .map(File::from)
+    }
+
+    fn unlink(&self, name: &str) -> Result<(), ServerError> {
+        match rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(err_server(format!(
+                "remove {}: {e}",
+                self.path.join(name).display()
+            ))),
+        }
+    }
+}
+
+fn dir_open_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
 /// Makes `dir` usable as rt's private run dir WITHOUT ever changing the
-/// permissions of a directory that already exists.
+/// permissions of a directory that already exists, and pins it.
 ///
-/// * Missing components are created `0700` (and only those are `chmod`ed,
-///   to undo the umask): they are ours.
-/// * An existing `dir` must be a real directory (not a symlink) owned by the
-///   effective uid with mode exactly `0700` — `rustkube-rt` keeps its run dir
-///   `0700`, so anything else (e.g. a shared `/run`, `0755`) is refused here,
-///   before anything was modified.
+/// The path is walked from `/` one component at a time with
+/// `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` relative to the previous
+/// component's fd (no pathname is ever re-resolved, so replacing a writable
+/// ancestor or entry mid-walk cannot redirect it):
 ///
-/// Returns whether `dir` itself was created.
+/// * a missing component is created with `mkdirat(0700)`, re-opened
+///   `O_NOFOLLOW`, verified with `fstat` (a directory owned by our euid) and
+///   only then `fchmod(fd, 0700)`ed to undo the umask — THAT fd, never a
+///   pathname, and never a directory that already existed;
+/// * a pre-existing *ancestor* that is a symlink (e.g. `/var/run -> /run`)
+///   is followed once; the final component must be a real directory;
+/// * the final directory must be owned by the effective uid with mode
+///   exactly `0700` (`fstat` on the pinned fd) — `rustkube-rt` keeps its run
+///   dir `0700`, so anything else (e.g. a shared `/run`, `0755`) is refused
+///   here, before anything was modified.
 ///
 /// # Errors
 /// [`ServerError`] on an insecure / foreign existing directory or an I/O
 /// failure.
-pub fn prepare_run_dir(dir: &Path) -> Result<bool, ServerError> {
+pub fn prepare_run_dir(dir: &Path) -> Result<RunDir, ServerError> {
     if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
         return Err(err_config(format!(
             "--spawn-runtime: run dir {} must be an absolute path without `..`",
             dir.display()
         )));
     }
-    let mut created_self = false;
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        cur.push(comp);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match std::fs::DirBuilder::new().mode(0o700).create(&cur) {
-                    Ok(()) => {
-                        std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700))
-                            .map_err(|e| {
-                                err_server(format!("chmod 0700 {} (created): {e}", cur.display()))
-                            })?;
-                        created_self = cur == dir;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => {
-                        return Err(err_server(format!("create {}: {e}", cur.display())));
-                    }
-                }
-            }
-            Err(e) => return Err(err_server(format!("stat {}: {e}", cur.display()))),
-        }
+    let names: Vec<&OsStr> = dir
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return Err(err_config("--spawn-runtime: the run dir cannot be `/`"));
     }
-    let meta = std::fs::symlink_metadata(dir)
-        .map_err(|e| err_server(format!("stat run dir {}: {e}", dir.display())))?;
-    if !meta.file_type().is_dir() {
+    let euid = rustix::process::geteuid().as_raw();
+    let io_err =
+        |what: &str, p: &Path, e: Errno| err_server(format!("{what} {}: {e}", p.display()));
+    let mut cur = rustix::fs::open(
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io_err("open", Path::new("/"), e))?;
+    let mut cur_path = PathBuf::from("/");
+    let mut created = false;
+    let last = names.len() - 1;
+    for (i, name) in names.iter().enumerate() {
+        cur_path.push(name);
+        let is_last = i == last;
+        let mut made = false;
+        let next = match rustix::fs::openat(&cur, *name, dir_open_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                match rustix::fs::mkdirat(&cur, *name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => made = true,
+                    Err(Errno::EXIST) => {} // raced: someone else's, never chmod-ed
+                    Err(e) => return Err(io_err("create", &cur_path, e)),
+                }
+                rustix::fs::openat(&cur, *name, dir_open_flags(), Mode::empty())
+                    .map_err(|e| io_err("open", &cur_path, e))?
+            }
+            Err(Errno::LOOP | Errno::NOTDIR) if !is_last => {
+                // A pre-existing symlinked ancestor: followed once, then pinned.
+                rustix::fs::openat(
+                    &cur,
+                    *name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| io_err("open", &cur_path, e))?
+            }
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                return Err(err_config(format!(
+                    "--spawn-runtime: run dir {} is not a real directory (symlink or file)",
+                    dir.display()
+                )));
+            }
+            Err(e) => return Err(io_err("open", &cur_path, e)),
+        };
+        if made {
+            let st = rustix::fs::fstat(&next).map_err(|e| io_err("fstat", &cur_path, e))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_uid != euid {
+                return Err(err_server(format!(
+                    "{} changed under us right after mkdir (not our directory); refusing",
+                    cur_path.display()
+                )));
+            }
+            // Freshly created by THIS call and verified through its own fd.
+            rustix::fs::fchmod(&next, Mode::from_raw_mode(0o700))
+                .map_err(|e| io_err("fchmod 0700 (created)", &cur_path, e))?;
+            created = is_last;
+        }
+        cur = next;
+    }
+    let st = rustix::fs::fstat(&cur).map_err(|e| io_err("fstat run dir", dir, e))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         return Err(err_config(format!(
-            "--spawn-runtime: run dir {} is not a real directory (symlink or file)",
+            "--spawn-runtime: run dir {} is not a real directory",
             dir.display()
         )));
     }
-    let euid = rustix::process::geteuid().as_raw();
-    if meta.uid() != euid {
+    if st.st_uid != euid {
         return Err(err_config(format!(
             "--spawn-runtime: run dir {} is owned by uid {} (not this server's euid {euid}); \
              point --runtime-socket into a dedicated directory",
             dir.display(),
-            meta.uid()
+            st.st_uid
         )));
     }
-    let mode = meta.permissions().mode() & 0o7777;
+    let mode = st.st_mode & 0o7777;
     if mode != 0o700 {
         return Err(err_config(format!(
             "--spawn-runtime: run dir {} has mode {mode:04o}; rustkube-rt keeps its run dir 0700 \
@@ -233,45 +379,50 @@ pub fn prepare_run_dir(dir: &Path) -> Result<bool, ServerError> {
             dir.display()
         )));
     }
-    Ok(created_self)
+    Ok(RunDir {
+        fd: cur,
+        path: dir.to_path_buf(),
+        created,
+        dev: st.st_dev,
+        ino: st.st_ino,
+    })
 }
 
-fn nofollow() -> i32 {
-    i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0)
-}
-
-/// Takes the exclusive, non-blocking run-dir lock.
-fn lock_run_dir(run_dir: &Path) -> Result<File, ServerError> {
-    let path = run_dir.join(RUN_LOCK_FILE);
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nofollow())
-        .open(&path)
+/// Takes the exclusive, non-blocking run-dir lock (opened through the
+/// pinned run-dir fd).
+fn lock_run_dir(run: &RunDir) -> Result<File, ServerError> {
+    let path = run.path.join(RUN_LOCK_FILE);
+    let f = run
+        .open_file(RUN_LOCK_FILE, OFlags::RDWR | OFlags::CREATE, 0o600)
         .map_err(|e| err_server(format!("open {}: {e}", path.display())))?;
     match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(f),
-        Err(rustix::io::Errno::WOULDBLOCK) => Err(err_server(format!(
+        Err(Errno::WOULDBLOCK) => Err(err_server(format!(
             "another managed rustkube runtime owns {} (lock {} is held); refusing to start",
-            run_dir.display(),
+            run.path.display(),
             path.display()
         ))),
         Err(e) => Err(err_server(format!("flock {}: {e}", path.display()))),
     }
 }
 
-/// What a non-blocking connect to the socket path found.
+/// What a non-blocking `SOCK_SEQPACKET` connect to the socket path found.
 #[derive(Debug, Eq, PartialEq)]
 enum SocketProbe {
     /// Connected: a live listener; carries its `SO_PEERCRED` (pid, uid).
     Live { pid: i32, uid: u32 },
-    /// A live listener whose backlog is full (`EAGAIN`).
+    /// A live listener whose backlog is full (`EAGAIN` / `EINPROGRESS`).
     Busy,
-    /// Nothing listening (missing path, stale socket, wrong socket type).
-    Down(String),
+    /// `ECONNREFUSED`: a socket inode nobody listens on — the ONLY state
+    /// that may be replaced.
+    Stale,
+    /// `ENOENT`: nothing at the path.
+    Missing,
+    /// `EPROTOTYPE`: a LIVE listener of another socket type (e.g. a
+    /// `SOCK_STREAM` server). Never replaced.
+    WrongType,
+    /// Any other failure (`EACCES`, ...): unusable / foreign. Never replaced.
+    Unusable(String),
 }
 
 /// One non-blocking `connect(2)` to a `SOCK_SEQPACKET` socket (closed right
@@ -285,11 +436,11 @@ fn probe_rt_socket(path: &Path) -> SocketProbe {
         None,
     ) {
         Ok(fd) => fd,
-        Err(e) => return SocketProbe::Down(format!("socket: {e}")),
+        Err(e) => return SocketProbe::Unusable(format!("socket: {e}")),
     };
     let addr = match SocketAddrUnix::new(path) {
         Ok(a) => a,
-        Err(e) => return SocketProbe::Down(format!("address: {e}")),
+        Err(e) => return SocketProbe::Unusable(format!("address: {e}")),
     };
     match rustix::net::connect(&fd, &addr) {
         Ok(()) => match rustix::net::sockopt::socket_peercred(&fd) {
@@ -297,16 +448,21 @@ fn probe_rt_socket(path: &Path) -> SocketProbe {
                 pid: c.pid.as_raw_nonzero().get(),
                 uid: c.uid.as_raw(),
             },
-            Err(e) => SocketProbe::Down(format!("SO_PEERCRED: {e}")),
+            Err(e) => SocketProbe::Unusable(format!("SO_PEERCRED: {e}")),
         },
-        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INPROGRESS) => SocketProbe::Busy,
-        Err(e) => SocketProbe::Down(e.to_string()),
+        Err(Errno::AGAIN | Errno::INPROGRESS) => SocketProbe::Busy,
+        Err(Errno::CONNREFUSED) => SocketProbe::Stale,
+        Err(Errno::NOENT) => SocketProbe::Missing,
+        Err(Errno::PROTOTYPE) => SocketProbe::WrongType,
+        Err(e) => SocketProbe::Unusable(e.to_string()),
     }
 }
 
-/// Refuses to start over an existing runtime's socket (or a non-socket file):
-/// only a missing path or a stale (unanswered) socket is acceptable.
+/// Refuses to start over anything but a missing path or a stale socket
+/// (`ECONNREFUSED`): never unlinks or displaces a live listener of ANY
+/// socket type, a socket it cannot probe, or a non-socket file.
 fn check_socket_path_free(socket: &Path) -> Result<(), ServerError> {
+    use std::os::unix::fs::FileTypeExt as _;
     match std::fs::symlink_metadata(socket) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(err_server(format!("stat {}: {e}", socket.display()))),
@@ -315,7 +471,7 @@ fn check_socket_path_free(socket: &Path) -> Result<(), ServerError> {
             socket.display()
         ))),
         Ok(_) => match probe_rt_socket(socket) {
-            SocketProbe::Down(_) => Ok(()),
+            SocketProbe::Stale | SocketProbe::Missing => Ok(()),
             SocketProbe::Live { pid, .. } => Err(err_server(format!(
                 "--spawn-runtime: a live runtime (pid {pid}) already serves {}; refusing to displace it",
                 socket.display()
@@ -324,33 +480,63 @@ fn check_socket_path_free(socket: &Path) -> Result<(), ServerError> {
                 "--spawn-runtime: a live runtime already serves {} (backlog full); refusing to displace it",
                 socket.display()
             ))),
+            SocketProbe::WrongType => Err(err_server(format!(
+                "--spawn-runtime: {} is served by a live listener of another socket type; \
+                 refusing to displace it",
+                socket.display()
+            ))),
+            SocketProbe::Unusable(e) => Err(err_server(format!(
+                "--spawn-runtime: {} is not a stale socket ({e}); refusing to replace it",
+                socket.display()
+            ))),
         },
     }
 }
 
-/// `(comm, ppid)` from `/proc/<pid>/stat`.
-fn proc_comm_ppid(pid: i32) -> Option<(String, i32)> {
+/// The fields of `/proc/<pid>/stat` the supervisor needs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProcStat {
+    comm: String,
+    state: char,
+    ppid: i32,
+    pgrp: i32,
+}
+
+impl ProcStat {
+    /// Exited (zombie / dead): no longer a live process.
+    fn is_dead(&self) -> bool {
+        matches!(self.state, 'Z' | 'X' | 'x')
+    }
+}
+
+/// Parses `/proc/<pid>/stat` (`comm` may contain spaces and parens).
+fn proc_stat(pid: i32) -> Option<ProcStat> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let comm = stat.get(open + 1..close)?.to_owned();
     let mut rest = stat.get(close + 1..)?.split_ascii_whitespace();
-    let _state = rest.next()?;
+    let state = rest.next()?.chars().next()?;
     let ppid = rest.next()?.parse().ok()?;
-    Some((comm, ppid))
+    let pgrp = rest.next()?.parse().ok()?;
+    Some(ProcStat {
+        comm,
+        state,
+        ppid,
+        pgrp,
+    })
 }
 
-/// Every live `rustkube-rt` whose parent is `anchor` (normally exactly one;
-/// the anchor respawns it after a crash).
-fn rt_children_of(anchor: i32) -> Vec<i32> {
+/// Every LIVE (non-zombie) process whose process group is `pgid`: the
+/// anchor (while alive) and every `rustkube-rt` generation it ever spawned —
+/// re-parented or not.
+fn live_group_members(pgid: i32) -> Vec<i32> {
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     rd.flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|&pid| {
-            proc_comm_ppid(pid).is_some_and(|(comm, ppid)| ppid == anchor && comm == RT_COMM)
-        })
+        .filter(|&pid| proc_stat(pid).is_some_and(|s| s.pgrp == pgid && !s.is_dead()))
         .collect()
 }
 
@@ -377,7 +563,16 @@ impl PidWatch {
         Ok(Self { pid, fd })
     }
 
-    /// `true` once the process has exited (its pidfd is readable); never blocks.
+    /// A second handle on the SAME pidfd (`dup`), not a re-open.
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            pid: self.pid,
+            fd: self.fd.try_clone()?,
+        })
+    }
+
+    /// `true` once the process has exited (its pidfd is readable); never
+    /// blocks and never reaps.
     fn has_exited(&self) -> bool {
         use rustix::event::{PollFd, PollFlags, Timespec};
         let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
@@ -399,14 +594,9 @@ impl PidWatch {
         }
     }
 
-    /// `true` if it exited within `within`.
-    async fn wait(&self, within: Duration) -> bool {
-        tokio::time::timeout(within, self.exited()).await.is_ok()
-    }
-
     fn signal(&self, sig: Signal) -> io::Result<()> {
         match rustix::process::pidfd_send_signal(&self.fd, sig) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Ok(()) | Err(Errno::SRCH) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -429,12 +619,21 @@ impl AnchorExitWatch {
     }
 }
 
+/// `(st_dev, st_ino)` of a directory, through an `O_NOFOLLOW` fd.
+fn dir_identity(path: &Path) -> Result<(u64, u64), Errno> {
+    let fd = rustix::fs::open(path, dir_open_flags(), Mode::empty())?;
+    let st = rustix::fs::fstat(&fd)?;
+    Ok((st.st_dev, st.st_ino))
+}
+
 /// An instance-owned cgroup v2 subtree
 /// (`<parent>/`[`OWNED_CGROUP_PREFIX`]`<pid>-<nonce>`), the ONLY cgroup a
 /// managed runtime ever kills or removes.
 #[derive(Debug)]
 pub struct OwnedCgroup {
     path: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
 impl OwnedCgroup {
@@ -476,7 +675,18 @@ impl OwnedCgroup {
             );
             let path = parent.join(name);
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
+                Ok(()) => {
+                    return match dir_identity(&path) {
+                        Ok((dev, ino)) => Ok(Self { path, dev, ino }),
+                        Err(e) => {
+                            let _rm = std::fs::remove_dir(&path);
+                            Err(err_server(format!(
+                                "stat owned cgroup {}: {e}",
+                                path.display()
+                            )))
+                        }
+                    };
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
                 Err(e) => {
                     return Err(err_server(format!(
@@ -497,6 +707,12 @@ impl OwnedCgroup {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// `(st_dev, st_ino)` of the subtree root at creation.
+    #[must_use]
+    pub fn identity(&self) -> (u64, u64) {
+        (self.dev, self.ino)
     }
 
     /// `cgroup.kill` on the owned subtree, then removes it bottom-up
@@ -576,68 +792,240 @@ fn collect_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Reaps the owned subtree a previous (crashed) instance of this run dir
-/// recorded. Only a path whose last component carries
-/// [`OWNED_CGROUP_PREFIX`] is ever touched.
-fn reap_recorded_cgroup(state_file: &Path) -> Result<(), ServerError> {
-    let recorded = match std::fs::read_to_string(state_file) {
-        Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(err_server(format!("read {}: {e}", state_file.display()))),
+/// The crash-recovery record (`<run-dir>/`[`OWNED_CGROUP_STATE_FILE`]),
+/// bound to BOTH the run dir it was written in and the cgroup it names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryRecord {
+    /// `st_dev` of the run dir that wrote the record.
+    pub run_dir_dev: u64,
+    /// `st_ino` of the run dir that wrote the record.
+    pub run_dir_ino: u64,
+    /// Absolute path of the owned cgroup subtree.
+    pub cgroup_path: PathBuf,
+    /// `st_dev` of the owned cgroup subtree at creation.
+    pub cgroup_dev: u64,
+    /// `st_ino` of the owned cgroup subtree at creation.
+    pub cgroup_ino: u64,
+}
+
+impl RecoveryRecord {
+    fn new(run: &RunDir, cgroup: &OwnedCgroup) -> Self {
+        Self {
+            run_dir_dev: run.dev,
+            run_dir_ino: run.ino,
+            cgroup_path: cgroup.path.clone(),
+            cgroup_dev: cgroup.dev,
+            cgroup_ino: cgroup.ino,
+        }
+    }
+
+    /// `key=value` lines (the path last; it must be UTF-8 without `\n`).
+    fn encode(&self) -> Result<String, ServerError> {
+        let path = self
+            .cgroup_path
+            .to_str()
+            .filter(|p| !p.contains('\n'))
+            .ok_or_else(|| {
+                err_config(format!(
+                    "owned cgroup path {:?} is not representable in the recovery record",
+                    self.cgroup_path
+                ))
+            })?;
+        Ok(format!(
+            "{RECORD_MAGIC}\nrun_dir_dev={}\nrun_dir_ino={}\ncgroup_dev={}\ncgroup_ino={}\ncgroup_path={path}\n",
+            self.run_dir_dev, self.run_dir_ino, self.cgroup_dev, self.cgroup_ino
+        ))
+    }
+
+    fn decode(s: &str) -> Option<Self> {
+        let mut lines = s.lines();
+        if lines.next()? != RECORD_MAGIC {
+            return None;
+        }
+        let (mut rd, mut ri, mut cd, mut ci, mut cp) = (None, None, None, None, None);
+        for l in lines {
+            let (k, v) = l.split_once('=')?;
+            match k {
+                "run_dir_dev" => rd = Some(v.parse().ok()?),
+                "run_dir_ino" => ri = Some(v.parse().ok()?),
+                "cgroup_dev" => cd = Some(v.parse().ok()?),
+                "cgroup_ino" => ci = Some(v.parse().ok()?),
+                "cgroup_path" => cp = Some(PathBuf::from(v)),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            run_dir_dev: rd?,
+            run_dir_ino: ri?,
+            cgroup_path: cp?,
+            cgroup_dev: cd?,
+            cgroup_ino: ci?,
+        })
+    }
+}
+
+/// Atomically writes the record (tmp + `fsync` + `renameat`), all through
+/// the pinned run-dir fd.
+fn write_record(run: &RunDir, rec: &RecoveryRecord) -> Result<(), ServerError> {
+    let body = rec.encode()?;
+    let tmp_path = run.path.join(OWNED_CGROUP_STATE_TMP);
+    let mut f = run
+        .open_file(
+            OWNED_CGROUP_STATE_TMP,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            0o600,
+        )
+        .map_err(|e| err_server(format!("open {}: {e}", tmp_path.display())))?;
+    f.write_all(body.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| err_server(format!("write {}: {e}", tmp_path.display())))?;
+    rustix::fs::renameat(
+        &run.fd,
+        OWNED_CGROUP_STATE_TMP,
+        &run.fd,
+        OWNED_CGROUP_STATE_FILE,
+    )
+    .map_err(|e| {
+        err_server(format!(
+            "rename {}: {e}",
+            run.path.join(OWNED_CGROUP_STATE_FILE).display()
+        ))
+    })?;
+    let _dir_sync = rustix::fs::fsync(&run.fd);
+    Ok(())
+}
+
+/// What [`recover_recorded_cgroup`] did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Recovery {
+    /// No record.
+    Nothing,
+    /// The recorded subtree of a crashed previous instance of THIS run dir
+    /// was killed and removed; the record was deleted.
+    Reaped(PathBuf),
+    /// The record was written in ANOTHER run dir (a copied run dir: own
+    /// inode, same bytes) and names another — possibly live — instance's
+    /// cgroup: dropped WITHOUT touching that cgroup.
+    DroppedForeign,
+    /// The recorded cgroup is gone, or its name now belongs to a different
+    /// cgroup (inode mismatch): dropped without touching anything.
+    DroppedStale,
+}
+
+/// Recovers the owned subtree a previous (crashed) instance of THIS run dir
+/// recorded, under the run-dir lock. The recorded cgroup is reaped ONLY
+/// when (a) the record's run-dir `(st_dev, st_ino)` equals `run`'s, (b) the
+/// cgroup is a direct [`OWNED_CGROUP_PREFIX`]`*` child of `cgroup_parent`,
+/// and (c) its current `(st_dev, st_ino)` equals the recorded ones. The
+/// record is deleted only after a successful reap (or when (a)/(c) prove it
+/// names nothing of ours).
+///
+/// # Errors
+/// [`ServerError`] for an unreadable / unrecognised record, a cgroup path
+/// outside the configured parent (never touched; the operator must check
+/// it), or a failed reap (the record is kept for the next attempt).
+pub fn recover_recorded_cgroup(
+    run: &RunDir,
+    cgroup_parent: &Path,
+) -> Result<Recovery, ServerError> {
+    let state_path = run.path.join(OWNED_CGROUP_STATE_FILE);
+    let mut raw = String::new();
+    match run.open_file(OWNED_CGROUP_STATE_FILE, OFlags::RDONLY, 0) {
+        Ok(f) => {
+            f.take(RECORD_MAX)
+                .read_to_string(&mut raw)
+                .map_err(|e| err_server(format!("read {}: {e}", state_path.display())))?;
+        }
+        Err(Errno::NOENT) => return Ok(Recovery::Nothing),
+        Err(e) => return Err(err_server(format!("open {}: {e}", state_path.display()))),
+    }
+    let Some(rec) = RecoveryRecord::decode(&raw) else {
+        return Err(err_server(format!(
+            "{} is not a recognised managed-runtime recovery record (it cannot be bound to this \
+             run dir and its cgroup); nothing was touched — check it and remove the file",
+            state_path.display()
+        )));
     };
-    let path = PathBuf::from(recorded.trim_end_matches('\n'));
+    if (rec.run_dir_dev, rec.run_dir_ino) != (run.dev, run.ino) {
+        // Copied (or recreated) run dir: the record belongs to another
+        // instance. Its cgroup is NEVER touched.
+        run.unlink(OWNED_CGROUP_STATE_FILE)?;
+        return Ok(Recovery::DroppedForeign);
+    }
+    let path = &rec.cgroup_path;
     let owned = path.is_absolute()
         && !path.components().any(|c| c == Component::ParentDir)
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(OWNED_CGROUP_PREFIX));
+        && path.parent() == Some(cgroup_parent)
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.starts_with(OWNED_CGROUP_PREFIX) && n.len() > OWNED_CGROUP_PREFIX.len()
+        });
     if !owned {
         return Err(err_server(format!(
-            "{} records {:?}, which is not a managed-runtime cgroup; remove the file after checking it",
-            state_file.display(),
-            path
+            "{} records {:?}, which is not a managed-runtime cgroup directly under --rt-cgroup-parent \
+             {}; nothing was touched — check it and remove the file",
+            state_path.display(),
+            path,
+            cgroup_parent.display()
         )));
     }
-    reap_owned_cgroup(&path, Duration::from_secs(5))?;
-    remove_file_if_exists(state_file)
-}
-
-fn remove_file_if_exists(p: &Path) -> Result<(), ServerError> {
-    match std::fs::remove_file(p) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(err_server(format!("remove {}: {e}", p.display()))),
+    match dir_identity(path) {
+        Err(Errno::NOENT) => {
+            run.unlink(OWNED_CGROUP_STATE_FILE)?;
+            return Ok(Recovery::DroppedStale);
+        }
+        Err(e) => {
+            return Err(err_server(format!(
+                "stat recorded cgroup {}: {e}",
+                path.display()
+            )));
+        }
+        Ok(id) if id != (rec.cgroup_dev, rec.cgroup_ino) => {
+            // The name now belongs to a different cgroup: not ours.
+            run.unlink(OWNED_CGROUP_STATE_FILE)?;
+            return Ok(Recovery::DroppedStale);
+        }
+        Ok(_) => {}
     }
+    reap_owned_cgroup(path, Duration::from_secs(5))?;
+    run.unlink(OWNED_CGROUP_STATE_FILE)?;
+    Ok(Recovery::Reaped(path.clone()))
 }
 
-fn write_state_file(state_file: &Path, cgroup: &Path) -> Result<(), ServerError> {
-    let tmp = state_file.with_extension("tmp");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(nofollow())
-        .open(&tmp)
-        .map_err(|e| err_server(format!("open {}: {e}", tmp.display())))?;
-    f.write_all(cgroup.as_os_str().as_encoded_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| err_server(format!("write {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, state_file)
-        .map_err(|e| err_server(format!("rename {}: {e}", state_file.display())))
+/// Polls `child.try_wait()` (never a blocking `wait`) until it is reaped or
+/// `within` elapsed.
+fn reap_child_bounded_sync(child: &mut Child, within: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(s);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "pid {} not reaped within {}ms",
+                    child.id(),
+                    within.as_millis()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 impl ManagedRuntime {
-    /// Takes the run-dir lock, verifies the socket path is free, creates the
-    /// owned cgroup subtree, then spawns the anchor (which spawns
-    /// `rustkube-rt`). Nothing is spawned if any check fails; a failed spawn
-    /// removes the just-created owned subtree.
+    /// Pins the run dir, takes the run-dir lock, verifies the socket path is
+    /// free, recovers a crashed previous instance's subtree (only when the
+    /// record is bound to this run dir), creates the owned cgroup subtree,
+    /// then spawns the anchor (which spawns `rustkube-rt`) and pins it with a
+    /// supervision pidfd. Nothing is spawned if any check fails; a failed
+    /// spawn removes the just-created owned subtree — and keeps its recovery
+    /// record if that rollback fails.
     ///
     /// # Errors
     /// [`ServerError`] when a runtime binary is missing, the run dir is
-    /// insecure or owned by another runtime, the socket is live, or the
-    /// cgroup / spawn setup fails.
+    /// insecure or owned by another runtime, the socket is live / foreign,
+    /// or the cgroup / spawn setup fails.
     pub fn spawn(
         config: &ServerConfig,
         managed: &ManagedRuntimeConfig,
@@ -658,14 +1046,13 @@ impl ManagedRuntime {
                 "--spawn-runtime requires the rustkube-rt runtime",
             ));
         };
-        prepare_run_dir(&run_dir)?;
-        let run_lock = lock_run_dir(&run_dir)?;
+        let run = prepare_run_dir(&run_dir)?;
+        let run_lock = lock_run_dir(&run)?;
         check_socket_path_free(socket)?;
-        let state_file = run_dir.join(OWNED_CGROUP_STATE_FILE);
-        reap_recorded_cgroup(&state_file)?;
+        recover_recorded_cgroup(&run, &managed.cgroup_parent)?;
         crate::pki::ensure_private_dir(&config.data_dir)?;
         let log_path = config.data_dir.join(RT_LOG_FILE);
-        let log = OpenOptions::new()
+        let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log_path)
@@ -675,33 +1062,63 @@ impl ManagedRuntime {
             .map_err(|e| err_server(format!("dup {}: {e}", log_path.display())))?;
 
         let cgroup = OwnedCgroup::create(&managed.cgroup_parent)?;
-        let cleanup = |e: ServerError| {
-            let _reaped = cgroup.reap(Duration::from_secs(1));
-            let _rm = remove_file_if_exists(&state_file);
-            e
+        // Rollback of a failed spawn: the record goes only once the subtree
+        // is really gone; a failed rollback keeps it (the next instance of
+        // this run dir recovers it) and is reported with the spawn error.
+        let rollback = |e: ServerError| -> ServerError {
+            match cgroup.reap(Duration::from_secs(1)) {
+                Ok(()) => match run.unlink(OWNED_CGROUP_STATE_FILE) {
+                    Ok(()) => e,
+                    Err(r) => err_server(format!("{e}; rollback: {r}")),
+                },
+                Err(r) => err_server(format!(
+                    "{e}; rollback failed, owned cgroup {} and its recovery record kept: {r}",
+                    cgroup.path().display()
+                )),
+            }
         };
-        write_state_file(&state_file, cgroup.path()).map_err(cleanup)?;
+        write_record(&run, &RecoveryRecord::new(&run, &cgroup)).map_err(rollback)?;
         let anchor_name = format!("rustkube-anchor-{}", std::process::id());
-        let argv = anchor_argv(config, cgroup.path(), &bin_dir, &anchor_name).map_err(cleanup)?;
-        let anchor = Command::new(bin_dir.join("rustkube-anchor"))
+        let argv = anchor_argv(config, cgroup.path(), &bin_dir, &anchor_name).map_err(rollback)?;
+        let mut anchor = Command::new(bin_dir.join("rustkube-anchor"))
             .args(&argv)
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(log_err)
+            // pgid == anchor pid: every rt generation inherits it.
             .process_group(0)
             .spawn()
-            .map_err(|e| cleanup(err_server(format!("spawn rustkube-anchor: {e}"))))?;
+            .map_err(|e| rollback(err_server(format!("spawn rustkube-anchor: {e}"))))?;
+        // The child is unreaped, so its pid cannot have been recycled yet.
+        let anchor_pid = i32::try_from(anchor.id()).unwrap_or(i32::MAX);
+        let anchor_fd = match PidWatch::open(anchor_pid) {
+            Ok(w) => w,
+            Err(e) => {
+                let mut msg = format!("pidfd_open rustkube-anchor: {e}");
+                if let Some(p) = Pid::from_raw(anchor_pid).filter(|_| anchor_pid > 1) {
+                    let _group = rustix::process::kill_process_group(p, Signal::KILL);
+                }
+                if let Err(k) = anchor.kill() {
+                    msg = format!("{msg}; kill: {k}");
+                }
+                if let Err(w) = reap_child_bounded_sync(&mut anchor, KILL_CONFIRM) {
+                    msg = format!("{msg}; reap: {w}");
+                }
+                return Err(rollback(err_server(msg)));
+            }
+        };
         Ok(Self {
             anchor,
+            anchor_fd,
             socket: socket.clone(),
             cgroup,
-            state_file,
+            run_dir: run,
             rt: None,
             _run_lock: run_lock,
         })
     }
 
-    /// The anchor's pid.
+    /// The anchor's pid (also the process-group id of every rt generation).
     #[must_use]
     pub fn anchor_pid(&self) -> u32 {
         self.anchor.id()
@@ -720,13 +1137,14 @@ impl ManagedRuntime {
     }
 
     fn anchor_pid_i32(&self) -> i32 {
-        i32::try_from(self.anchor.id()).unwrap_or(i32::MAX)
+        self.anchor_fd.pid
     }
 
     /// Waits until OUR `rustkube-rt` serves `rt.sock`: non-blocking connects
-    /// every 20 ms, `anchor.try_wait()` on every poll, and the listener's
-    /// `SO_PEERCRED` must name a direct child of our anchor running as our
-    /// euid (a foreign listener fails readiness immediately).
+    /// every 20 ms, the anchor's pidfd checked on every poll (it is never
+    /// reaped here), and the listener's `SO_PEERCRED` must name a direct
+    /// child of our anchor running as our euid (a foreign listener — or a
+    /// live listener of another socket type — fails readiness immediately).
     ///
     /// # Errors
     /// [`ServerError`] when the anchor exits, a foreign process answers, or
@@ -736,24 +1154,20 @@ impl ManagedRuntime {
         let anchor = self.anchor_pid_i32();
         let euid = rustix::process::geteuid().as_raw();
         loop {
-            match self.anchor.try_wait() {
-                Ok(Some(status)) => {
-                    return Err(err_server(format!(
-                        "rustkube-anchor exited during startup ({status}); see <data-dir>/{RT_LOG_FILE}"
-                    )));
-                }
-                Ok(None) => {}
-                Err(e) => return Err(err_server(format!("wait rustkube-anchor: {e}"))),
+            if self.anchor_fd.has_exited() {
+                return Err(err_server(format!(
+                    "rustkube-anchor (pid {anchor}) exited during startup; see <data-dir>/{RT_LOG_FILE}"
+                )));
             }
             let last = match probe_rt_socket(&self.socket) {
                 SocketProbe::Live { pid, uid } => {
-                    let parent = proc_comm_ppid(pid);
-                    if uid == euid && parent.as_ref().is_some_and(|(_, ppid)| *ppid == anchor) {
+                    let parent = proc_stat(pid);
+                    if uid == euid && parent.as_ref().is_some_and(|s| s.ppid == anchor) {
                         let watch = PidWatch::open(pid).map_err(|e| {
                             err_server(format!("pidfd_open rustkube-rt {pid}: {e}"))
                         })?;
                         // Re-check once the pid is pinned (no pid-reuse race).
-                        if proc_comm_ppid(pid).is_some_and(|(_, ppid)| ppid == anchor) {
+                        if proc_stat(pid).is_some_and(|s| s.ppid == anchor) {
                             self.rt = Some(watch);
                             return Ok(());
                         }
@@ -762,11 +1176,20 @@ impl ManagedRuntime {
                         "{} is served by pid {pid} (uid {uid}, parent {:?}), not by our rustkube-rt \
                          (a child of rustkube-anchor pid {anchor}); refusing a foreign runtime",
                         self.socket.display(),
-                        parent.map(|(_, p)| p)
+                        parent.map(|s| s.ppid)
+                    )));
+                }
+                SocketProbe::WrongType => {
+                    return Err(err_server(format!(
+                        "{} is served by a live listener of another socket type, not by our \
+                         rustkube-rt; refusing a foreign runtime",
+                        self.socket.display()
                     )));
                 }
                 SocketProbe::Busy => "listen backlog full".to_owned(),
-                SocketProbe::Down(e) => e,
+                SocketProbe::Stale => "connection refused (stale socket)".to_owned(),
+                SocketProbe::Missing => "no socket yet".to_owned(),
+                SocketProbe::Unusable(e) => e,
             };
             if Instant::now() >= deadline {
                 return Err(err_server(format!(
@@ -780,15 +1203,17 @@ impl ManagedRuntime {
         }
     }
 
-    /// A `pidfd` watch resolving when the anchor exits — at ANY point of
-    /// startup or serving (the server then shuts down with a failure).
+    /// A watch resolving when the anchor exits — at ANY point of startup or
+    /// serving (the server then shuts down with a failure). It is a `dup` of
+    /// the supervision pidfd retained since `spawn` (never a re-open).
     ///
     /// # Errors
-    /// [`ServerError`] when `pidfd_open` fails.
+    /// [`ServerError`] when the pidfd cannot be duplicated.
     pub fn exit_watch(&self) -> Result<AnchorExitWatch, ServerError> {
-        PidWatch::open(self.anchor_pid_i32())
+        self.anchor_fd
+            .try_clone()
             .map(AnchorExitWatch)
-            .map_err(|e| err_server(format!("pidfd_open rustkube-anchor: {e}")))
+            .map_err(|e| err_server(format!("dup rustkube-anchor pidfd: {e}")))
     }
 
     /// [`Self::shutdown_with_grace`] with [`STOP_GRACE`].
@@ -799,101 +1224,181 @@ impl ManagedRuntime {
         self.shutdown_with_grace(STOP_GRACE).await
     }
 
-    /// Stops the anchor (`SIGTERM`) and waits — within `grace` — for it AND
-    /// every `rustkube-rt` it parented; stragglers get `SIGKILL` and must
-    /// exit within [`KILL_CONFIRM`]. Then `cgroup.kill`s and removes the owned
-    /// subtree. Returns the anchor's exit status description.
-    ///
-    /// # Errors
-    /// [`ServerError`] when the anchor or rt cannot be confirmed dead or the
-    /// owned subtree cannot be reaped (every step is still attempted).
-    pub async fn shutdown_with_grace(mut self, grace: Duration) -> Result<String, ServerError> {
-        let anchor = self.anchor_pid_i32();
-        let mut errors: Vec<String> = Vec::new();
-        // Every rt we know: the one pinned at readiness (tracked even if the
-        // anchor already died and it was re-parented) plus any respawned
-        // generation, discovered BEFORE the anchor goes away (afterwards it
-        // is re-parented and no longer identifiable as ours).
-        let mut rts: Vec<PidWatch> = self.rt.take().into_iter().collect();
-        for p in rt_children_of(anchor) {
-            if rts.iter().any(|w| w.pid == p) {
+    /// Pins (pidfd, `pgrp` re-checked) every live member of the anchor's
+    /// process group not pinned yet, plus the `SO_PEERCRED` owner of
+    /// `rt.sock` when it is a member.
+    fn pin_group(&self, pgid: i32, members: &mut Vec<PidWatch>, probe_socket: bool) {
+        let mut cands = live_group_members(pgid);
+        if probe_socket {
+            if let SocketProbe::Live { pid, .. } = probe_rt_socket(&self.socket) {
+                cands.push(pid);
+            }
+        }
+        for pid in cands {
+            if pid == pgid || members.iter().any(|w| w.pid == pid) {
                 continue;
             }
-            if let Ok(w) = PidWatch::open(p) {
-                // Re-check after pinning the pid: still our anchor's child.
-                if proc_comm_ppid(p).is_some_and(|(_, ppid)| ppid == anchor) {
-                    rts.push(w);
+            if let Ok(w) = PidWatch::open(pid) {
+                if proc_stat(pid).is_some_and(|s| s.pgrp == pgid) {
+                    members.push(w);
                 }
             }
         }
+    }
+
+    /// Waits (never blocking, re-scanning the process group every tick)
+    /// until the anchor, every pinned member and every live group member
+    /// exited, or `deadline` passed. Returns whether all exited.
+    async fn wait_all_exited(
+        &self,
+        pgid: i32,
+        members: &mut Vec<PidWatch>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        loop {
+            self.pin_group(pgid, members, false);
+            let done = self.anchor_fd.has_exited()
+                && members.iter().all(PidWatch::has_exited)
+                && live_group_members(pgid).is_empty();
+            if done {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            // PERF-ALLOW(fast-polling-timer): bounded shutdown wait, one /proc scan per tick
+            tokio::time::sleep(PIDFD_POLL).await;
+        }
+    }
+
+    /// Stops the anchor and EVERY `rustkube-rt` generation it ever spawned
+    /// (all share its process group, even re-parented after the anchor's
+    /// death): `SIGTERM` to the anchor, then — within `grace`, re-scanning
+    /// the group — waits for all of them; past it `SIGKILL`s the whole
+    /// process group and every pinned pidfd and confirms the exits within
+    /// [`KILL_CONFIRM`]. The anchor is reaped with a bounded `try_wait` poll
+    /// (never a blocking `wait`). Then `cgroup.kill`s and removes the owned
+    /// subtree; the recovery record is deleted ONLY when the process exits
+    /// were confirmed AND the subtree was removed. Returns the anchor's exit
+    /// status description.
+    ///
+    /// # Errors
+    /// [`ServerError`] when a process cannot be confirmed dead, a signal
+    /// fails, the anchor cannot be reaped in time, or the owned subtree
+    /// cannot be reaped (every step is still attempted).
+    pub async fn shutdown_with_grace(mut self, grace: Duration) -> Result<String, ServerError> {
+        let pgid = self.anchor_pid_i32();
+        let mut errors: Vec<String> = Vec::new();
+        let already = self.anchor_fd.has_exited();
+        // Every rt we know: the one pinned at readiness plus every live
+        // member of the anchor's process group — found even after the
+        // anchor died (the group id is held by the unreaped anchor).
+        let mut members: Vec<PidWatch> = self.rt.take().into_iter().collect();
+        self.pin_group(pgid, &mut members, true);
         let deadline = tokio::time::Instant::now() + grace;
-
-        let status = match self.anchor.try_wait() {
-            Ok(Some(s)) => format!("already exited ({s})"),
-            _ => {
-                let watch = PidWatch::open(anchor).ok();
-                if let Some(w) = &watch {
-                    if let Err(e) = w.signal(Signal::TERM) {
-                        errors.push(format!("SIGTERM rustkube-anchor: {e}"));
-                    }
-                }
-                let exited = match &watch {
-                    Some(w) => tokio::time::timeout_at(deadline, w.exited()).await.is_ok(),
-                    None => false,
-                };
-                if exited {
-                    self.anchor
-                        .wait()
-                        .map_or_else(|e| format!("wait: {e}"), |s| format!("{s}"))
-                } else {
-                    let _killed = self.anchor.kill();
-                    let confirmed = match &watch {
-                        Some(w) => w.wait(KILL_CONFIRM).await,
-                        None => true,
-                    };
-                    if confirmed {
-                        self.anchor
-                            .wait()
-                            .map_or_else(|e| format!("wait: {e}"), |s| format!("{s} (SIGKILL)"))
-                    } else {
-                        errors.push(format!(
-                            "rustkube-anchor pid {anchor} still alive after SIGKILL"
-                        ));
-                        "unconfirmed (SIGKILL)".to_owned()
-                    }
+        if !already {
+            if let Err(e) = self.anchor_fd.signal(Signal::TERM) {
+                errors.push(format!("SIGTERM rustkube-anchor: {e}"));
+            }
+        }
+        let mut killed = false;
+        if !self.wait_all_exited(pgid, &mut members, deadline).await {
+            killed = true;
+            // Safe: the anchor is not reaped yet, so `pgid` still names
+            // OUR process group (its pid cannot have been recycled).
+            if let Some(p) = Pid::from_raw(pgid).filter(|_| pgid > 1) {
+                match rustix::process::kill_process_group(p, Signal::KILL) {
+                    Ok(()) | Err(Errno::SRCH) => {}
+                    Err(e) => errors.push(format!("SIGKILL process group {pgid}: {e}")),
                 }
             }
-        };
-
-        for rt in &rts {
-            if tokio::time::timeout_at(deadline, rt.exited()).await.is_ok() {
-                continue;
+            if let Err(e) = self.anchor_fd.signal(Signal::KILL) {
+                errors.push(format!("SIGKILL rustkube-anchor: {e}"));
             }
-            if let Err(e) = rt.signal(Signal::KILL) {
-                errors.push(format!("SIGKILL rustkube-rt pid {}: {e}", rt.pid));
+            for m in &members {
+                if let Err(e) = m.signal(Signal::KILL) {
+                    errors.push(format!("SIGKILL rustkube-rt pid {}: {e}", m.pid));
+                }
             }
-            if !rt.wait(KILL_CONFIRM).await {
+            let confirm = tokio::time::Instant::now() + KILL_CONFIRM;
+            if !self.wait_all_exited(pgid, &mut members, confirm).await {
+                let mut alive: Vec<i32> = members
+                    .iter()
+                    .filter(|m| !m.has_exited())
+                    .map(|m| m.pid)
+                    .collect();
+                alive.extend(live_group_members(pgid));
+                if !self.anchor_fd.has_exited() {
+                    alive.push(pgid);
+                }
+                alive.sort_unstable();
+                alive.dedup();
                 errors.push(format!(
-                    "rustkube-rt pid {} still alive after SIGKILL",
-                    rt.pid
+                    "rustkube-anchor / rustkube-rt processes {alive:?} still alive after SIGKILL"
                 ));
             }
         }
+        let stopped: Vec<i32> = members.iter().map(|m| m.pid).collect();
+        drop(members);
+        // The anchor exited (pidfd readable): reap it with a bounded poll.
+        let status = if self.anchor_fd.has_exited() {
+            let reap_deadline = tokio::time::Instant::now() + KILL_CONFIRM;
+            loop {
+                match self.anchor.try_wait() {
+                    Ok(Some(s)) => {
+                        break if already {
+                            format!("already exited ({s})")
+                        } else if killed {
+                            format!("{s} (SIGKILL)")
+                        } else {
+                            format!("{s}")
+                        };
+                    }
+                    Ok(None) if tokio::time::Instant::now() < reap_deadline => {
+                        // PERF-ALLOW(fast-polling-timer): bounded reap of an exited child
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok(None) => {
+                        errors.push(format!("rustkube-anchor pid {pgid} not reaped in time"));
+                        break "unreaped".to_owned();
+                    }
+                    Err(e) => {
+                        errors.push(format!("reap rustkube-anchor: {e}"));
+                        break "unreaped".to_owned();
+                    }
+                }
+            }
+        } else {
+            "unconfirmed (SIGKILL)".to_owned()
+        };
 
+        // `cgroup.kill` + removal of the owned subtree is attempted in any
+        // case (it also stops container processes); the recovery record is
+        // deleted only if everything above AND the reap succeeded.
+        let processes_confirmed = errors.is_empty();
         let cgroup = self.cgroup;
-        let state_file = self.state_file;
+        let run_dir = self.run_dir;
         let reaped = tokio::task::spawn_blocking(move || {
             cgroup.reap(Duration::from_secs(5))?;
-            remove_file_if_exists(&state_file)
+            if processes_confirmed {
+                run_dir.unlink(OWNED_CGROUP_STATE_FILE)?;
+            }
+            Ok::<(), ServerError>(())
         })
         .await
         .map_err(|e| err_server(format!("cgroup reap task: {e}")))
         .and_then(|r| r);
         if let Err(e) = reaped {
-            errors.push(e.to_string());
+            errors.push(format!("{e} (recovery record kept)"));
+        } else if !processes_confirmed {
+            errors.push("recovery record kept (process exits unconfirmed)".to_owned());
         }
         if errors.is_empty() {
-            Ok(status)
+            Ok(if stopped.is_empty() {
+                status
+            } else {
+                format!("{status}; process-group members {stopped:?} stopped")
+            })
         } else {
             Err(err_server(format!(
                 "managed runtime shutdown (anchor {status}): {}",
@@ -905,6 +1410,8 @@ impl ManagedRuntime {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
     use super::*;
 
     fn rt_cfg(socket: &Path) -> ServerConfig {
@@ -969,11 +1476,12 @@ mod tests {
     fn probe_rt_socket_requires_a_seqpacket_listener_and_reports_its_peer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rt.sock");
-        assert!(matches!(probe_rt_socket(&path), SocketProbe::Down(_)));
-        // A stream listener (wrong socket type) is not rt.
+        assert_eq!(probe_rt_socket(&path), SocketProbe::Missing);
+        // A LIVE stream listener (wrong socket type) is not rt — and not stale.
         let stream = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        assert!(matches!(probe_rt_socket(&path), SocketProbe::Down(_)));
+        assert_eq!(probe_rt_socket(&path), SocketProbe::WrongType);
         drop(stream);
+        assert_eq!(probe_rt_socket(&path), SocketProbe::Stale);
         std::fs::remove_file(&path).unwrap();
         let _l = seqpacket_listener(&path, 4);
         let me = i32::try_from(std::process::id()).unwrap();
@@ -1041,6 +1549,53 @@ mod tests {
         check_socket_path_free(&path).unwrap();
     }
 
+    /// R2 P1-1: a LIVE `SOCK_STREAM` listener at `rt.sock` (a seqpacket
+    /// probe gets `EPROTOTYPE`) refuses startup and is never unlinked — nor
+    /// is a socket the probe cannot reach (`EACCES`).
+    #[test]
+    fn a_live_stream_listener_at_rt_sock_refuses_startup_and_is_never_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for b in RUNTIME_BINARIES {
+            std::fs::write(bin.join(b), b"").unwrap();
+        }
+        let run = dir.path().join("run");
+        let run_dir = prepare_run_dir(&run).unwrap();
+        drop(run_dir);
+        let sock = run.join("rt.sock");
+        let stream = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let err = check_socket_path_free(&sock).unwrap_err();
+        assert!(err.message().contains("another socket type"), "{err}");
+        let mut cfg = rt_cfg(&sock);
+        cfg.data_dir = dir.path().join("data");
+        let cg_parent = dir.path().join("cg");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: cg_parent.clone(),
+        };
+        let err = ManagedRuntime::spawn(&cfg, &managed).unwrap_err();
+        assert!(err.message().contains("another socket type"), "{err}");
+        assert!(sock.exists(), "never unlinked");
+        std::os::unix::net::UnixStream::connect(&sock).expect("the stream listener still serves");
+        assert!(
+            !cg_parent.exists(),
+            "nothing created before the checks pass"
+        );
+        drop(stream);
+        if !rustix::process::geteuid().is_root() {
+            // EACCES (no write permission on the socket inode): unusable,
+            // never replaced.
+            let l = std::os::unix::net::UnixListener::bind(dir.path().join("x.sock")).unwrap();
+            let x = dir.path().join("x.sock");
+            std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(matches!(probe_rt_socket(&x), SocketProbe::Unusable(_)));
+            assert!(check_socket_path_free(&x).is_err());
+            assert!(x.exists());
+            drop(l);
+        }
+    }
+
     #[test]
     fn prepare_run_dir_never_chmods_an_existing_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -1054,7 +1609,7 @@ mod tests {
         assert_eq!(mode, 0o755, "existing directory must never be chmod-ed");
         // A fresh dedicated subdirectory is created 0700 (ancestors too).
         let fresh = shared.join("a/rustkube");
-        assert!(prepare_run_dir(&fresh).unwrap());
+        assert!(prepare_run_dir(&fresh).unwrap().created());
         for p in [&fresh, &shared.join("a")] {
             assert_eq!(
                 std::fs::metadata(p).unwrap().permissions().mode() & 0o7777,
@@ -1066,8 +1621,26 @@ mod tests {
             0o755,
             "parent untouched"
         );
-        // Re-use of our own 0700 dir is fine.
-        assert!(!prepare_run_dir(&fresh).unwrap());
+        // Re-use of our own 0700 dir is fine (same identity, never re-created).
+        let a = prepare_run_dir(&fresh).unwrap();
+        assert!(!a.created());
+        let meta = std::fs::metadata(&fresh).unwrap();
+        assert_eq!(a.identity(), (meta.dev(), meta.ino()));
+        // An existing private dir with the wrong mode is refused, untouched.
+        let other = dir.path().join("priv");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(prepare_run_dir(&other).is_err());
+        assert_eq!(
+            std::fs::metadata(&other).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        // A symlinked ANCESTOR (pre-existing) is followed; the final
+        // component never is.
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&shared, &alias).unwrap();
+        let via = prepare_run_dir(&alias.join("a/rustkube")).unwrap();
+        assert_eq!(via.identity(), a.identity());
         // A symlink is refused.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&fresh, &link).unwrap();
@@ -1110,14 +1683,15 @@ mod tests {
     #[test]
     fn run_dir_lock_is_exclusive() {
         let dir = tempfile::tempdir().unwrap();
-        let first = lock_run_dir(dir.path()).unwrap();
-        let err = lock_run_dir(dir.path()).unwrap_err();
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
+        let first = lock_run_dir(&run).unwrap();
+        let err = lock_run_dir(&run).unwrap_err();
         assert!(
             err.message().contains("another managed rustkube runtime"),
             "{err}"
         );
         drop(first);
-        lock_run_dir(dir.path()).unwrap();
+        lock_run_dir(&run).unwrap();
     }
 
     /// P0: two managed runtimes under the same configured parent (plus a
@@ -1185,38 +1759,152 @@ mod tests {
     fn recorded_cgroup_of_a_crashed_instance_is_reaped_and_foreign_paths_refused() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("cg");
+        let run = prepare_run_dir(&dir.path().join("run")).unwrap();
         let stale = OwnedCgroup::create(&parent).unwrap();
         std::fs::create_dir_all(stale.path().join("pod-1")).unwrap();
-        let state = dir.path().join(OWNED_CGROUP_STATE_FILE);
-        write_state_file(&state, stale.path()).unwrap();
-        reap_recorded_cgroup(&state).unwrap();
+        write_record(&run, &RecoveryRecord::new(&run, &stale)).unwrap();
+        let state = run.path().join(OWNED_CGROUP_STATE_FILE);
+        assert_eq!(
+            recover_recorded_cgroup(&run, &parent).unwrap(),
+            Recovery::Reaped(stale.path().to_path_buf())
+        );
         assert!(!stale.path().exists());
         assert!(!state.exists());
         assert!(parent.is_dir());
-        reap_recorded_cgroup(&state).unwrap(); // nothing recorded: no-op
-
-        std::fs::write(&state, parent.as_os_str().as_encoded_bytes()).unwrap();
-        assert!(
-            reap_recorded_cgroup(&state).is_err(),
-            "the shared parent is never reaped"
+        // Nothing recorded: no-op.
+        assert_eq!(
+            recover_recorded_cgroup(&run, &parent).unwrap(),
+            Recovery::Nothing
         );
+
+        // The shared parent itself, a sibling outside the parent, or a
+        // legacy / unrecognised record: refused, never touched.
+        let (dev, ino) = run.identity();
+        let (pdev, pino) = dir_identity(&parent).unwrap();
+        for bogus in [parent.clone(), dir.path().join("rk-managed-elsewhere")] {
+            let rec = RecoveryRecord {
+                run_dir_dev: dev,
+                run_dir_ino: ino,
+                cgroup_path: bogus,
+                cgroup_dev: pdev,
+                cgroup_ino: pino,
+            };
+            write_record(&run, &rec).unwrap();
+            assert!(recover_recorded_cgroup(&run, &parent).is_err());
+            assert!(state.exists(), "record kept for the operator");
+        }
+        std::fs::write(&state, parent.as_os_str().as_encoded_bytes()).unwrap();
+        let err = recover_recorded_cgroup(&run, &parent).unwrap_err();
+        assert!(err.message().contains("not a recognised"), "{err}");
         assert!(parent.is_dir());
+
+        // A recorded name that now belongs to a DIFFERENT cgroup (inode
+        // mismatch) is dropped without touching it.
+        let other = OwnedCgroup::create(&parent).unwrap();
+        std::fs::create_dir_all(other.path().join("pod-x")).unwrap();
+        let rec = RecoveryRecord {
+            cgroup_ino: other.identity().1.wrapping_add(1),
+            ..RecoveryRecord::new(&run, &other)
+        };
+        write_record(&run, &rec).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup(&run, &parent).unwrap(),
+            Recovery::DroppedStale
+        );
+        assert!(other.path().join("pod-x").is_dir(), "never touched");
+        assert!(!state.exists());
+    }
+
+    /// R2 P0: a COPIED run dir (its own inode and flock, the same record
+    /// bytes) must never kill the original live instance's pods: the
+    /// record's run-dir `(st_dev, st_ino)` does not match, so the recorded
+    /// cgroup is never touched and the foreign record is dropped.
+    #[test]
+    fn a_copied_run_dir_never_reaps_the_original_instances_cgroup() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("cg");
+        let original = prepare_run_dir(&dir.path().join("run-a")).unwrap();
+        let _original_lock = lock_run_dir(&original).unwrap();
+        let live = OwnedCgroup::create(&parent).unwrap();
+        std::fs::create_dir_all(live.path().join("pod-1/ctr-1")).unwrap();
+        // Stand-in for the live subtree's `cgroup.kill`.
+        std::fs::write(live.path().join("cgroup.kill"), b"").unwrap();
+        write_record(&original, &RecoveryRecord::new(&original, &live)).unwrap();
+
+        // `cp -a run-a run-b`: a new directory carrying the same record.
+        let copy = prepare_run_dir(&dir.path().join("run-b")).unwrap();
+        std::fs::copy(
+            original.path().join(OWNED_CGROUP_STATE_FILE),
+            copy.path().join(OWNED_CGROUP_STATE_FILE),
+        )
+        .unwrap();
+        let _copy_lock = lock_run_dir(&copy).expect("the copy has its own flock");
+        assert_eq!(
+            recover_recorded_cgroup(&copy, &parent).unwrap(),
+            Recovery::DroppedForeign
+        );
+        assert!(
+            live.path().join("pod-1/ctr-1").is_dir(),
+            "the original instance's pods are untouched"
+        );
+        assert_eq!(
+            std::fs::read(live.path().join("cgroup.kill")).unwrap(),
+            b"",
+            "the original instance's cgroup was never killed"
+        );
+        assert!(!copy.path().join(OWNED_CGROUP_STATE_FILE).exists());
+        assert!(original.path().join(OWNED_CGROUP_STATE_FILE).exists());
+
+        // The full spawn path from the copy also leaves the original alone.
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for b in RUNTIME_BINARIES {
+            std::fs::write(bin.join(b), b"").unwrap();
+        }
+        std::fs::copy(
+            original.path().join(OWNED_CGROUP_STATE_FILE),
+            copy.path().join(OWNED_CGROUP_STATE_FILE),
+        )
+        .unwrap();
+        drop(_copy_lock);
+        let mut cfg = rt_cfg(&copy.path().join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: parent.clone(),
+        };
+        // The empty fake binaries fail to exec: the spawn rolls back ONLY
+        // its own new subtree.
+        assert!(ManagedRuntime::spawn(&cfg, &managed).is_err());
+        assert!(live.path().join("pod-1/ctr-1").is_dir());
+        assert_eq!(std::fs::read(live.path().join("cgroup.kill")).unwrap(), b"");
+
+        // The original run dir's own record still recovers its subtree.
+        std::fs::remove_file(live.path().join("cgroup.kill")).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup(&original, &parent).unwrap(),
+            Recovery::Reaped(live.path().to_path_buf())
+        );
+        assert!(!live.path().exists());
     }
 
     #[test]
     fn proc_stat_parsing_handles_parens_in_comm() {
         let me = i32::try_from(std::process::id()).unwrap();
-        let (_comm, ppid) = proc_comm_ppid(me).unwrap();
+        let st = proc_stat(me).unwrap();
         assert_eq!(
-            ppid,
+            st.ppid,
             i32::try_from(std::os::unix::process::parent_id()).unwrap()
         );
-        assert!(proc_comm_ppid(-1).is_none());
+        assert_eq!(st.pgrp, rustix::process::getpgrp().as_raw_nonzero().get());
+        assert!(!st.is_dead());
+        assert!(proc_stat(-1).is_none());
     }
 
     /// Writes fake `rustkube-anchor` / `rustkube-rt` (Python, run through an
     /// absolute-path shebang so `comm` is the script name) and an empty
-    /// `rustkube-launch`. The fake rt binds `<run-dir>/rt.sock`, ignores
+    /// `rustkube-launch`. The fake anchor respawns rt whenever it exits (like
+    /// the real one). The fake rt binds `<run-dir>/rt.sock`, ignores
     /// `SIGTERM` and never exits on anchor EOF (a stalled rt). `None` when no
     /// `python3` is installed.
     pub(crate) fn fake_runtime_bins(dir: &Path) -> Option<PathBuf> {
@@ -1229,8 +1917,7 @@ mod tests {
         let anchor = format!(
             "#!{}\nimport subprocess, sys, time\n\
              argv = sys.argv[sys.argv.index('--') + 1:]\n\
-             subprocess.Popen(argv)\n\
-             while True:\n    time.sleep(3600)\n",
+             while True:\n    subprocess.Popen(argv).wait()\n    time.sleep(0.05)\n",
             py.display()
         );
         let rt = format!(
@@ -1288,16 +1975,25 @@ mod tests {
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         let owned = rt.owned_cgroup().to_path_buf();
         assert_eq!(owned.parent(), Some(parent.as_path()));
+        let rec = RecoveryRecord::decode(
+            &std::fs::read_to_string(run.join(OWNED_CGROUP_STATE_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec.cgroup_path, owned);
+        let rmeta = std::fs::metadata(&run).unwrap();
         assert_eq!(
-            std::fs::read_to_string(run.join(OWNED_CGROUP_STATE_FILE)).unwrap(),
-            owned.to_str().unwrap()
+            (rec.run_dir_dev, rec.run_dir_ino),
+            (rmeta.dev(), rmeta.ino())
         );
+        let cmeta = std::fs::metadata(&owned).unwrap();
+        assert_eq!((rec.cgroup_dev, rec.cgroup_ino), (cmeta.dev(), cmeta.ino()));
         rt.wait_ready(Duration::from_secs(10)).await.unwrap();
         let rt_pid = rt.rt_pid().expect("rt verified via SO_PEERCRED");
         let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let st = proc_stat(rt_pid).unwrap();
         assert_eq!(
-            proc_comm_ppid(rt_pid).unwrap(),
-            (RT_COMM.to_owned(), anchor)
+            (st.comm.as_str(), st.ppid, st.pgrp),
+            (RT_COMM, anchor, anchor)
         );
 
         // A second managed runtime on the same run dir is refused at once.
@@ -1333,7 +2029,72 @@ mod tests {
         assert!(parent.join("pod-foreign").is_dir(), "sibling untouched");
         assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists());
         // The run dir is free again.
-        drop(lock_run_dir(&run).unwrap());
+        drop(lock_run_dir(&prepare_run_dir(&run).unwrap()).unwrap());
+    }
+
+    /// R2 P1-4: rt crashes and the anchor RESPAWNS it (a generation never
+    /// seen at readiness), then the anchor itself is `kill -9`ed: the
+    /// respawned, stalled rt is re-parented away from the anchor, yet it is
+    /// still found through the anchor's process group and killed by
+    /// shutdown — nothing escapes, the subtree and record are released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_respawned_rt_generation_is_killed_after_anchor_death() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        let run = dir.path().join("run/rustkube");
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        let parent = dir.path().join("cg");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: parent.clone(),
+        };
+        let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let gen1 = rt.rt_pid().unwrap();
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        // rt crashes; the anchor respawns a second generation.
+        rustix::process::kill_process(Pid::from_raw(gen1).unwrap(), Signal::KILL).unwrap();
+        let t0 = Instant::now();
+        let gen2 = loop {
+            let kids: Vec<i32> = live_group_members(anchor)
+                .into_iter()
+                .filter(|&p| p != anchor && p != gen1)
+                .filter(|&p| proc_stat(p).is_some_and(|s| s.comm == RT_COMM && s.ppid == anchor))
+                .collect();
+            if let Some(&p) = kids.first() {
+                break p;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "rt never respawned");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // Then the anchor dies: gen2 is re-parented (no longer its child).
+        let watch = rt.exit_watch().unwrap();
+        rustix::process::kill_process(Pid::from_raw(anchor).unwrap(), Signal::KILL).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watch.exited())
+            .await
+            .expect("anchor exit detected");
+        let t0 = Instant::now();
+        while proc_stat(gen2).is_some_and(|s| s.ppid == anchor) {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(alive(gen2), "respawned rt survives its anchor (stalled)");
+        assert_eq!(proc_stat(gen2).unwrap().pgrp, anchor);
+
+        rt.shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(
+            !alive(gen2),
+            "the respawned generation never escapes shutdown"
+        );
+        assert!(live_group_members(anchor).is_empty());
+        assert!(!owned.exists());
+        assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists());
     }
 
     /// P1-1: a listener that is NOT our anchor's child (here: this test

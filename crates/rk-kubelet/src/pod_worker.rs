@@ -2090,6 +2090,39 @@ pub(crate) async fn teardown_pod_runtime<E: KubeletEnv, C: Send + Sync + 'static
     rt.remove_sandbox_held(pod_uid, hold()).await
 }
 
+/// [`teardown_pod_runtime`] for a runtime that is **unreachable** (a
+/// node-owned runtime died with live pods): stops the pod's processes
+/// without it ([`crate::runtime::PodRuntime::kill_pod_offline`]), releases
+/// the pod network (CNI `DEL` through the still-pinned netns), then
+/// releases the on-host sandbox state (netns unpin, rootfs overlay unmount,
+/// pod cgroup; [`crate::runtime::PodRuntime::release_pod_offline`]). Every
+/// step is attempted; the first error wins. Same claim contract as
+/// [`cleanup_orphan`].
+pub(crate) async fn teardown_pod_offline<E: KubeletEnv, C: Send + Sync + 'static>(
+    sh: &Shared<E>,
+    pod_uid: &str,
+    claim: Arc<C>,
+) -> Result<()> {
+    let hold = || -> TeardownHold { Arc::clone(&claim) as TeardownHold };
+    let rt = &sh.deps.runtime;
+    let mut first: Option<Error> = None;
+    if let Err(e) = rt.kill_pod_offline(pod_uid, hold()).await {
+        first.get_or_insert(e);
+    }
+    let att = NetworkAttachment {
+        pod_uid: pod_uid.to_owned(),
+        netns: rt.sandbox_netns(pod_uid),
+        ..NetworkAttachment::default()
+    };
+    if let Err(e) = sh.deps.network.teardown_held(&att, hold()).await {
+        first.get_or_insert(e);
+    }
+    if let Err(e) = rt.release_pod_offline(pod_uid, hold()).await {
+        first.get_or_insert(e);
+    }
+    first.map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
