@@ -5,13 +5,19 @@
 //! bumps on spec changes, finalizer-gated deletion with
 //! `Orphan` / `Foreground` / `Background` propagation finalizers, namespace
 //! lifecycle admission, JSON merge patch (with `uid` / `resourceVersion`
-//! preconditions), resumable watches, and an optional instant kubelet.
+//! preconditions), resumable watches, paged LISTs (`limit` / `continue`,
+//! optional server-side page cap and `410 Expired` continuations), fault
+//! injection (LIST `405`/`500`, undecodable objects, slow LISTs, hanging
+//! GETs, kinds that stop being served), fail-closed commit-boundary fencing
+//! against the live `Lease`, and an optional instant kubelet that binds Pods
+//! to the pre-created [`FAKE_NODE`].
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_coordination::Lease;
@@ -176,12 +182,50 @@ where
     Kube::<T>::decode(body).map(|o| Box::new(o) as Box<dyn Obj>)
 }
 
+/// Node every Pod is bound to by the instant kubelet (created up front).
+pub(crate) const FAKE_NODE: &str = "fake-node";
+
 struct KindStore {
     decode: DecodeFn,
     namespaced: bool,
     objects: BTreeMap<(String, String), Box<dyn Obj>>,
     events: Vec<(u64, u8, String, EncodedBody)>,
     watchers: Vec<(Option<String>, MockWatchHandle)>,
+    /// Names whose LIST items / watch events are served undecodable.
+    corrupt: Vec<String>,
+    /// LIST answers `405 MethodNotAllowed` (collection DELETE still works).
+    list_not_allowed: bool,
+    /// Server-side cap on items per page when the client sends `limit`.
+    max_page: usize,
+    /// Unpaged (`limit == 0`) cluster-wide LISTs of more than `max_page`
+    /// items fail (models a response over the apiserver size limit).
+    require_paging: bool,
+    /// The next LIST carrying a `continue` token fails `410 Expired`.
+    expire_next_continue: bool,
+    /// `(limit, continue)` of every client LIST.
+    list_log: Vec<(i64, String)>,
+}
+
+impl KindStore {
+    fn new(decode: DecodeFn, namespaced: bool) -> Self {
+        Self {
+            decode,
+            namespaced,
+            objects: BTreeMap::new(),
+            events: Vec::new(),
+            watchers: Vec::new(),
+            corrupt: Vec::new(),
+            list_not_allowed: false,
+            max_page: 0,
+            require_paging: false,
+            expire_next_continue: false,
+            list_log: Vec::new(),
+        }
+    }
+}
+
+fn garbage_body() -> EncodedBody {
+    EncodedBody::json(b"{\"metadata\": <undecodable>".to_vec())
 }
 
 const EV_ADDED: u8 = 0;
@@ -232,6 +276,9 @@ struct State {
     kinds: HashMap<String, KindStore>,
 }
 
+/// One recorded collection DELETE: `(collection, propagationPolicy)`.
+pub(crate) type CollectionDelete = (String, Option<String>);
+
 /// Fake API server (cheaply cloneable handle).
 #[derive(Clone)]
 pub(crate) struct FakeServer {
@@ -262,6 +309,14 @@ pub(crate) struct FakeServer {
     /// object arrives, before it is applied (models a concurrent writer
     /// racing the controller between its read and its write).
     write_hooks: Arc<Mutex<Vec<(String, String, WriteHook)>>>,
+    /// `(kind key, delay)`: client LISTs of the kind are delayed.
+    list_delays: Arc<Mutex<Vec<(String, Duration)>>>,
+    /// `(kind key, name)`: GETs of that object never return.
+    hang_gets: Arc<Mutex<Vec<(String, String)>>>,
+    /// GETs currently parked by [`Self::hang_get`].
+    pub(crate) hung_gets: Arc<AtomicUsize>,
+    /// `(kind key, namespace)` of every collection DELETE served.
+    collection_deletes: Arc<Mutex<Vec<CollectionDelete>>>,
 }
 
 fn status_err(code: i32, reason: &str, message: String) -> ClientError {
@@ -306,16 +361,7 @@ impl FakeServer {
     pub(crate) fn new() -> Self {
         let mut kinds = HashMap::new();
         let mut reg = |group: &str, resource: &str, decode: DecodeFn, namespaced: bool| {
-            kinds.insert(
-                gvr_key(group, resource),
-                KindStore {
-                    decode,
-                    namespaced,
-                    objects: BTreeMap::new(),
-                    events: Vec::new(),
-                    watchers: Vec::new(),
-                },
-            );
+            kinds.insert(gvr_key(group, resource), KindStore::new(decode, namespaced));
         };
         reg("", "pods", decode_box::<Pod>, true);
         reg("", "services", decode_box::<Service>, true);
@@ -334,7 +380,7 @@ impl FakeServer {
         );
         reg("coordination.k8s.io", "leases", decode_box::<Lease>, true);
         reg("batch", "jobs", decode_generic, true);
-        Self {
+        let server = Self {
             state: Arc::new(Mutex::new(State {
                 rv: 1,
                 uid_seq: 0,
@@ -352,7 +398,95 @@ impl FakeServer {
             create_faults: Arc::default(),
             update_faults: Arc::default(),
             write_hooks: Arc::default(),
+            list_delays: Arc::default(),
+            hang_gets: Arc::default(),
+            hung_gets: Arc::default(),
+            collection_deletes: Arc::default(),
+        };
+        server.create_now(Node {
+            metadata: ObjectMeta {
+                name: FAKE_NODE.to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Node::default()
+        });
+        server
+    }
+
+    fn with_kind<R>(&self, group: &str, resource: &str, f: impl FnOnce(&mut KindStore) -> R) -> R {
+        let mut st = self.lock();
+        f(st.kinds.get_mut(&gvr_key(group, resource)).unwrap())
+    }
+
+    /// Serves `name`'s LIST items and watch events undecodable (or stops).
+    pub(crate) fn corrupt(&self, group: &str, resource: &str, name: &str, on: bool) {
+        self.with_kind(group, resource, |ks| {
+            ks.corrupt.retain(|n| n != name);
+            if on {
+                ks.corrupt.push(name.to_owned());
+            }
+        });
+    }
+
+    /// Makes client LISTs of the kind answer `405` (collection DELETE and
+    /// object verbs keep working: a "delete-only" resource).
+    pub(crate) fn forbid_list(&self, group: &str, resource: &str, on: bool) {
+        self.with_kind(group, resource, |ks| ks.list_not_allowed = on);
+    }
+
+    /// Caps pages at `max_page` items; with `require_paging`, an unpaged
+    /// cluster-wide LIST of more items fails `500` (response too large).
+    pub(crate) fn page_kind(
+        &self,
+        group: &str,
+        resource: &str,
+        max_page: usize,
+        require_paging: bool,
+    ) {
+        self.with_kind(group, resource, |ks| {
+            ks.max_page = max_page;
+            ks.require_paging = require_paging;
+        });
+    }
+
+    /// The next LIST of the kind carrying a `continue` token fails `410`.
+    pub(crate) fn expire_next_continue(&self, group: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| ks.expire_next_continue = true);
+    }
+
+    /// `(limit, continue)` of every client LIST of the kind so far.
+    pub(crate) fn list_log(&self, group: &str, resource: &str) -> Vec<(i64, String)> {
+        self.with_kind(group, resource, |ks| ks.list_log.clone())
+    }
+
+    /// Delays every client LIST of the kind by `d`.
+    pub(crate) fn delay_list(&self, group: &str, resource: &str, d: Duration) {
+        self.list_delays
+            .lock()
+            .unwrap()
+            .push((gvr_key(group, resource), d));
+    }
+
+    /// GETs of `group/resource` `name` never return (a wedged read).
+    pub(crate) fn hang_get(&self, group: &str, resource: &str, name: &str) {
+        self.hang_gets
+            .lock()
+            .unwrap()
+            .push((gvr_key(group, resource), name.to_owned()));
+    }
+
+    /// Stops serving the kind (e.g. its CRD was deleted): its objects are
+    /// dropped, open watches end, and every later request answers `404`.
+    pub(crate) fn unserve(&self, group: &str, resource: &str) {
+        let removed = self.lock().kinds.remove(&gvr_key(group, resource));
+        for (_, h) in removed.into_iter().flat_map(|ks| ks.watchers) {
+            h.close();
         }
+    }
+
+    /// `(kind key, namespace)` of every collection DELETE served so far.
+    pub(crate) fn collection_deletes(&self) -> Vec<CollectionDelete> {
+        self.collection_deletes.lock().unwrap().clone()
     }
 
     /// Installs a hook invoked with every live pod after each pod mutation.
@@ -451,13 +585,7 @@ impl FakeServer {
     pub(crate) fn serve_generic(&self, group: &str, resource: &str, namespaced: bool) {
         self.lock().kinds.insert(
             gvr_key(group, resource),
-            KindStore {
-                decode: decode_generic,
-                namespaced,
-                objects: BTreeMap::new(),
-                events: Vec::new(),
-                watchers: Vec::new(),
-            },
+            KindStore::new(decode_generic, namespaced),
         );
     }
 
@@ -685,7 +813,11 @@ impl FakeServer {
     // ----- core mechanics -----------------------------------------------------
 
     fn emit(ks: &mut KindStore, rv: u64, ev: u8, obj: &dyn Obj) {
-        let body = obj.encode_json();
+        let body = if ks.corrupt.contains(&obj.meta().name) {
+            garbage_body()
+        } else {
+            obj.encode_json()
+        };
         let ns = obj.meta().namespace.clone();
         ks.watchers.retain(|(filter, h)| {
             if filter.as_ref().is_some_and(|f| *f != ns) {
@@ -738,6 +870,9 @@ impl FakeServer {
             );
             pod.status.pod_ip.clone_from(&ip);
             pod.status.pod_ips = vec![PodIP { ip }];
+            if pod.spec.node_name.is_empty() {
+                FAKE_NODE.clone_into(&mut pod.spec.node_name);
+            }
             pod.status.start_time = Some(t);
             pod.status.conditions = vec![PodCondition {
                 type_: "Ready".to_owned(),
@@ -1090,7 +1225,13 @@ impl FakeServer {
         ))
     }
 
-    fn do_list(&self, collection: &CollectionRef) -> Result<ListResult<RawObject>, ClientError> {
+    /// Serves a LIST. `client == None` is an internal listing (collection
+    /// DELETE): no paging, no `405`, no corruption, not logged.
+    fn do_list(
+        &self,
+        collection: &CollectionRef,
+        client: Option<&ListOptions>,
+    ) -> Result<ListResult<RawObject>, ClientError> {
         let key = Self::kind_key(&collection.gvr);
         let ns = scope_ns(&collection.namespace);
         let faulted = self
@@ -1106,20 +1247,69 @@ impl FakeServer {
                 format!("injected LIST failure for {key}"),
             ));
         }
-        let st = self.lock();
-        let ks = st.kinds.get(&key).ok_or_else(|| not_found(&key))?;
-        let items = ks
+        let mut st = self.lock();
+        let rv = st.rv;
+        let ks = st.kinds.get_mut(&key).ok_or_else(|| not_found(&key))?;
+        let (limit, cont) = client.map_or((0, String::new()), |o| (o.limit, o.continue_.clone()));
+        if client.is_some() {
+            ks.list_log.push((limit, cont.clone()));
+            if ks.list_not_allowed {
+                return Err(status_err(
+                    405,
+                    "MethodNotAllowed",
+                    format!("list is not supported on {key}"),
+                ));
+            }
+            if !cont.is_empty() && core::mem::take(&mut ks.expire_next_continue) {
+                return Err(status_err(
+                    410,
+                    "Expired",
+                    "The provided continue parameter is too old".to_owned(),
+                ));
+            }
+            if ks.require_paging && limit <= 0 && ns.is_none() && ks.objects.len() > ks.max_page {
+                return Err(status_err(
+                    500,
+                    "InternalError",
+                    format!("response for {key} exceeds the maximum response size"),
+                ));
+            }
+        }
+        let after = cont
+            .split_once('/')
+            .map(|(n, name)| (n.to_owned(), name.to_owned()));
+        let page = match usize::try_from(limit) {
+            Ok(l) if l > 0 && ks.max_page > 0 => l.min(ks.max_page),
+            Ok(l) if l > 0 => l,
+            _ => usize::MAX,
+        };
+        let mut matching = ks
             .objects
             .iter()
             .filter(|((n, _), _)| ns.as_ref().is_none_or(|want| want == n))
-            .map(|(_, o)| {
-                RawObject::from_body(o.encode_json())
-                    .with_resource_version(o.meta().resource_version.clone())
-            })
-            .collect();
+            .filter(|(k, _)| after.as_ref().is_none_or(|a| *k > a));
+        let mut items = Vec::new();
+        let mut last = None;
+        for (k, o) in matching.by_ref().take(page) {
+            let body = if client.is_some() && ks.corrupt.contains(&o.meta().name) {
+                garbage_body()
+            } else {
+                o.encode_json()
+            };
+            items.push(
+                RawObject::from_body(body).with_resource_version(o.meta().resource_version.clone()),
+            );
+            last = Some(k);
+        }
+        let more = matching.next().is_some();
+        let continue_ = match (more, last) {
+            (true, Some((n, name))) => format!("{n}/{name}"),
+            _ => String::new(),
+        };
         Ok(ListResult::new(
             ListMeta {
-                resource_version: st.rv.to_string(),
+                resource_version: rv.to_string(),
+                continue_,
                 ..ListMeta::default()
             },
             items,
@@ -1156,19 +1346,25 @@ impl FakeServer {
     /// Validates the full fencing token against the live `Lease` while the
     /// caller holds the store lock, so the check and the mutation are one
     /// atomic step (no takeover can interleave between them).
+    ///
+    /// Fails CLOSED: without an explicit [`Self::set_fencing_lease`] target
+    /// the token is validated against the live `Lease` it names (by UID); a
+    /// token naming no stored `Lease` is rejected, never waved through.
     fn check_token_locked(&self, st: &State, token: Option<&FencingToken>) -> Result<(), WriteErr> {
         let Some(token) = token else {
             return Ok(());
         };
         let target = self.lease_target.lock().unwrap().clone();
-        let Some((ns, name)) = target else {
-            return Ok(());
-        };
-        let lease = st
-            .kinds
-            .get(&gvr_key("coordination.k8s.io", "leases"))
-            .and_then(|ks| ks.objects.get(&(ns, name)))
-            .and_then(|o| o.as_any().downcast_ref::<Kube<Lease>>());
+        let leases = st.kinds.get(&gvr_key("coordination.k8s.io", "leases"));
+        let lease = match target {
+            Some((ns, name)) => leases.and_then(|ks| ks.objects.get(&(ns, name))),
+            None => leases.and_then(|ks| {
+                ks.objects
+                    .values()
+                    .find(|o| o.meta().uid == token.lease_uid.as_ref())
+            }),
+        }
+        .and_then(|o| o.as_any().downcast_ref::<Kube<Lease>>());
         let ok = lease.is_some_and(|l| {
             l.metadata.uid == token.lease_uid.as_ref()
                 && l.spec.holder_identity.as_deref() == Some(token.holder_identity.as_ref())
@@ -1222,6 +1418,16 @@ impl RkClient for FakeServer {
         _opts: &GetOptions,
     ) -> Result<RawObject, ClientError> {
         let key = Self::kind_key(&target.gvr);
+        let hang = self
+            .hang_gets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, n)| *k == key && *n == target.name);
+        if hang {
+            self.hung_gets.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
         let st = self.lock();
         let o = Self::existing(&st, &key, target)?;
         Ok(RawObject::from_body(o.encode_json())
@@ -1232,9 +1438,20 @@ impl RkClient for FakeServer {
         &self,
         _ctx: &RequestContext,
         collection: &CollectionRef,
-        _opts: &ListOptions,
+        opts: &ListOptions,
     ) -> Result<ListResult<RawObject>, ClientError> {
-        self.do_list(collection)
+        let key = Self::kind_key(&collection.gvr);
+        let delay = self
+            .list_delays
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, d)| *d);
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        self.do_list(collection, Some(opts))
     }
 
     async fn create(
@@ -1283,7 +1500,11 @@ impl RkClient for FakeServer {
         collection: &CollectionRef,
         _opts: &DeleteCollectionOptions,
     ) -> Result<DeleteCollectionResult, ClientError> {
-        let list = self.do_list(collection)?;
+        let list = self.do_list(collection, None)?;
+        self.collection_deletes.lock().unwrap().push((
+            Self::kind_key(&collection.gvr),
+            scope_ns(&collection.namespace),
+        ));
         for raw in &list.items {
             let meta = rk_controller_manager::resource::decode_object_meta(&raw.body)?;
             let target = ObjectRef::new(

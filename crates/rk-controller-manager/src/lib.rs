@@ -69,5 +69,5 @@ pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
 pub use rootca::RootCaPublisher;
 pub use serviceaccount::ServiceAccountController;
-pub use sink::{ManagerWriteSink, NoFencing};
+pub use sink::{DeleteCollectionSink, ManagerWriteSink, NoFencing};
 pub use util::ControllerContext;

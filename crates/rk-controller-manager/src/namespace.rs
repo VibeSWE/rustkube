@@ -9,7 +9,12 @@
 //!    touched);
 //! 3. deletes every object of every namespaced resource in the
 //!    [`ResourceRegistry`] (honouring objects already being deleted), then
-//!    re-lists to estimate what remains and which finalizers block it;
+//!    re-lists to estimate what remains and which finalizers block it. A
+//!    resource whose `LIST` answers `405 MethodNotAllowed` is NOT assumed
+//!    empty: its content is removed with a collection `DELETE` first, and it
+//!    only counts as having nothing remaining when that delete was issued
+//!    (or the resource supports neither verb) — upstream
+//!    `deleteAllContentForGroupVersionResource`;
 //! 4. publishes the five upstream deletion conditions
 //!    (`NamespaceDeletionDiscoveryFailure`,
 //!    `NamespaceDeletionGroupVersionParsingFailure`,
@@ -24,18 +29,34 @@ use std::time::Duration;
 use rk_api_core::{Namespace, NamespaceCondition, NamespaceStatus};
 use rk_api_meta::{DeleteOptions, Preconditions, Time};
 use rk_client_api::{
-    CollectionRef, GetOptions, ListOptions, NamespaceScope, ObjectRef, ResourceObject, RkClient,
-    Subresource, UpdateOptions,
+    CollectionRef, DeleteCollectionOptions, GetOptions, ListOptions, NamespaceScope, ObjectRef,
+    ResourceObject, RkClient, Subresource, UpdateOptions,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
-    WriteSink,
 };
 use rk_informer::{Lister, ObjectKey, SharedIndexInformer};
 
 use crate::registry::{ResourceInfo, ResourceRegistry};
 use crate::resource::{Kube, decode_object_meta};
+use crate::sink::DeleteCollectionSink;
 use crate::util::{ControllerContext, client_err, is_conflict, is_not_found};
+
+/// What the delete pass could do for one resource (decides how a
+/// `405` on the verification `LIST` is interpreted).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DeletePass {
+    /// Listed and deleted item by item.
+    Listed,
+    /// Resource not served (`404`): nothing can exist.
+    NotServed,
+    /// `LIST` not allowed; a collection `DELETE` was issued.
+    CollectionDeleted,
+    /// Neither `LIST` nor collection `DELETE` is allowed.
+    Unsupported,
+    /// The pass failed (already recorded as a content error).
+    Failed,
+}
 
 type NsObj = Kube<Namespace>;
 
@@ -251,7 +272,7 @@ impl<C, S> core::fmt::Debug for NamespaceController<C, S> {
 impl<C, S> NamespaceController<C, S>
 where
     C: RkClient + Clone + 'static,
-    S: WriteSink + Clone + 'static,
+    S: DeleteCollectionSink + Clone + 'static,
 {
     /// Creates the reconciler.
     #[must_use]
@@ -287,7 +308,55 @@ where
         Ok(ctrl)
     }
 
-    async fn delete_resource(&self, info: &ResourceInfo, ns: &str, report: &mut DeletionReport) {
+    /// Upstream `deleteCollection` fallback for a resource whose `LIST`
+    /// answered `405`: the content cannot be enumerated, so it is removed
+    /// with one collection `DELETE` (`405` there too ⇒ the resource supports
+    /// neither verb and holds nothing this controller could ever delete).
+    async fn delete_unlistable(
+        &self,
+        info: &ResourceInfo,
+        ns: &str,
+        report: &mut DeletionReport,
+    ) -> DeletePass {
+        let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
+        let opts = DeleteCollectionOptions {
+            delete: DeleteOptions {
+                propagation_policy: Some(self.propagation.clone()),
+                ..DeleteOptions::default()
+            },
+            ..DeleteCollectionOptions::default()
+        };
+        match self
+            .ctx
+            .sink
+            .delete_collection(&self.ctx.request, &collection, &opts)
+            .await
+        {
+            Ok(()) => DeletePass::CollectionDeleted,
+            Err(e) if is_not_found(&e) => DeletePass::NotServed,
+            Err(e)
+                if e.client_error()
+                    .is_some_and(rk_client_api::ClientError::is_method_not_allowed) =>
+            {
+                DeletePass::Unsupported
+            }
+            Err(e) => {
+                report.content_errors.push(format!(
+                    "{}: collection delete failed: {}",
+                    group_resource(info),
+                    e.message()
+                ));
+                DeletePass::Failed
+            }
+        }
+    }
+
+    async fn delete_resource(
+        &self,
+        info: &ResourceInfo,
+        ns: &str,
+        report: &mut DeletionReport,
+    ) -> DeletePass {
         let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
         let list = match self
             .ctx
@@ -296,12 +365,15 @@ where
             .await
         {
             Ok(l) => l,
-            Err(e) if e.is_not_found() || e.is_method_not_allowed() => return,
+            Err(e) if e.is_not_found() => return DeletePass::NotServed,
+            Err(e) if e.is_method_not_allowed() => {
+                return self.delete_unlistable(info, ns, report).await;
+            }
             Err(e) => {
                 report
                     .content_errors
                     .push(format!("{}: {e}", group_resource(info)));
-                return;
+                return DeletePass::Failed;
             }
         };
         let opts_base = DeleteOptions {
@@ -344,16 +416,25 @@ where
                 )),
             }
         }
+        DeletePass::Listed
     }
 
     /// Re-lists `info` in `ns` to count what remains (upstream
     /// `deleteAllContentForGroupVersionResource` verification pass).
     ///
     /// Fails closed: any LIST error other than "resource not served"
-    /// (`NotFound` / `MethodNotAllowed`) is recorded as a content error, so the
-    /// namespace is NEVER declared empty (and the `kubernetes` finalizer is
-    /// never removed) while children may still exist.
-    async fn estimate_remaining(&self, info: &ResourceInfo, ns: &str, report: &mut DeletionReport) {
+    /// (`NotFound`) is recorded as a content error, so the namespace is NEVER
+    /// declared empty (and the `kubernetes` finalizer is never removed) while
+    /// children may still exist. A `405 MethodNotAllowed` only counts as
+    /// "nothing remaining" when the delete pass actually removed the content
+    /// with a collection `DELETE` (or the resource supports neither verb).
+    async fn estimate_remaining(
+        &self,
+        info: &ResourceInfo,
+        ns: &str,
+        pass: DeletePass,
+        report: &mut DeletionReport,
+    ) {
         let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
         let list = match self
             .ctx
@@ -362,7 +443,20 @@ where
             .await
         {
             Ok(l) => l,
-            Err(e) if e.is_not_found() || e.is_method_not_allowed() => return,
+            Err(e) if e.is_not_found() => return,
+            Err(e) if e.is_method_not_allowed() => {
+                match pass {
+                    DeletePass::CollectionDeleted
+                    | DeletePass::Unsupported
+                    | DeletePass::NotServed
+                    | DeletePass::Failed => {}
+                    DeletePass::Listed => report.content_errors.push(format!(
+                        "{}: unable to verify remaining content: {e}",
+                        group_resource(info)
+                    )),
+                }
+                return;
+            }
             Err(e) => {
                 report.content_errors.push(format!(
                     "{}: unable to verify remaining content: {e}",
@@ -408,17 +502,18 @@ where
         let (pods, rest): (Vec<ResourceInfo>, Vec<ResourceInfo>) =
             self.registry.namespaced().into_iter().partition(is_pods);
         for info in &pods {
-            self.delete_resource(info, ns, &mut report).await;
-            self.estimate_remaining(info, ns, &mut report).await;
+            let pass = self.delete_resource(info, ns, &mut report).await;
+            self.estimate_remaining(info, ns, pass, &mut report).await;
         }
         if !report.remaining_resources.is_empty() || !report.content_errors.is_empty() {
             return report;
         }
+        let mut passes = Vec::with_capacity(rest.len());
         for info in &rest {
-            self.delete_resource(info, ns, &mut report).await;
+            passes.push(self.delete_resource(info, ns, &mut report).await);
         }
-        for info in &rest {
-            self.estimate_remaining(info, ns, &mut report).await;
+        for (info, pass) in rest.iter().zip(passes) {
+            self.estimate_remaining(info, ns, pass, &mut report).await;
         }
         report
     }
@@ -542,7 +637,7 @@ where
 impl<C, S> Reconciler<ObjectKey> for NamespaceController<C, S>
 where
     C: RkClient + Clone + 'static,
-    S: WriteSink + Clone + 'static,
+    S: DeleteCollectionSink + Clone + 'static,
 {
     async fn reconcile(
         &self,

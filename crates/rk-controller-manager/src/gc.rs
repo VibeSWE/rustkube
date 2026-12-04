@@ -95,6 +95,19 @@ fn blocks(r: &OwnerReference) -> bool {
     r.block_owner_deletion == Some(true)
 }
 
+/// API group of an `apiVersion` (`"apps/v1"` → `"apps"`, `"v1"` → `""`).
+fn api_group(api_version: &str) -> &str {
+    api_version.split_once('/').map_or("", |(g, _)| g)
+}
+
+/// `true` when `r` names the same object coordinates as `node` (same name,
+/// kind, and API group; the version may differ between served versions).
+fn ref_matches_node(r: &OwnerReference, node: &GcNode) -> bool {
+    r.name == node.name
+        && r.kind == node.kind
+        && api_group(&r.api_version) == api_group(&node.api_version)
+}
+
 /// Incremental owner/dependents graph keyed by UID.
 #[derive(Debug, Default)]
 pub struct DependencyGraph {
@@ -129,12 +142,18 @@ impl DependencyGraph {
     /// Upstream `addDependentToOwners` (v1.37 `graph_builder.go`): wires
     /// `dep` under each owner, creating (and enqueuing) virtual owners.
     ///
-    /// Scope rules (upstream `operations.go` / `graph_builder.go`):
+    /// Scope / identity rules (upstream `operations.go` / `graph_builder.go`):
     /// * a namespaced owner that has been OBSERVED in a different namespace is
     ///   never wired (the reference is definitely invalid); the dependent is
     ///   enqueued so the collector verifies its remaining references;
-    /// * a virtual owner whose (guessed) namespace differs from `dep`'s keeps
-    ///   the edge but the dependent is still enqueued for verification.
+    /// * an OBSERVED owner whose name / kind / API group disagree with the
+    ///   reference (same UID, different coordinates) is never wired either:
+    ///   the reference is unverified, so the dependent is enqueued and the
+    ///   collector resolves it with a live `GET` by the reference's own
+    ///   coordinates;
+    /// * a virtual owner whose (guessed) namespace or coordinates differ from
+    ///   the reference keeps the edge but the dependent is still enqueued for
+    ///   verification.
     fn add_dependent_to_owners(
         &mut self,
         dep: &GcNode,
@@ -146,11 +165,15 @@ impl DependencyGraph {
             let ouid: Arc<str> = Arc::from(owner.uid.as_str());
             match self.nodes.get_mut(owner.uid.as_str()) {
                 Some(o) => {
-                    if o.observed && !o.namespace.is_empty() && o.namespace != dep.namespace {
+                    let coords_match = ref_matches_node(owner, o);
+                    if o.observed
+                        && ((!o.namespace.is_empty() && o.namespace != dep.namespace)
+                            || !coords_match)
+                    {
                         verify = true;
                         continue;
                     }
-                    if !o.observed && o.namespace != dep.namespace {
+                    if !o.observed && (o.namespace != dep.namespace || !coords_match) {
                         verify = true;
                     }
                     o.dependents.insert(Arc::clone(&dep.uid));
@@ -210,17 +233,28 @@ impl DependencyGraph {
             .as_ref()
             .map(|p| p.dependents.clone())
             .unwrap_or_default();
-        if prev.as_ref().is_some_and(|p| !p.observed) && !meta.namespace.is_empty() {
+        if prev.as_ref().is_some_and(|p| !p.observed) {
             // Virtual owner observed for real (upstream "bad child -> good
             // parent" sequence): dependents in another namespace referenced a
-            // namespaced owner across namespaces — drop those edges and let the
-            // collector verify (and collect) them.
+            // namespaced owner across namespaces, or referenced this UID under
+            // different coordinates (name / kind / group) — drop those edges
+            // and let the collector verify (and collect) them.
+            let real = GcNode {
+                api_version: api_version.to_owned(),
+                kind: kind.to_owned(),
+                name: meta.name.clone(),
+                ..GcNode::default()
+            };
             let invalid: Vec<Arc<str>> = dependents
                 .iter()
                 .filter(|d| {
-                    self.nodes
-                        .get(d.as_ref())
-                        .is_some_and(|dn| dn.namespace != meta.namespace)
+                    self.nodes.get(d.as_ref()).is_some_and(|dn| {
+                        (!meta.namespace.is_empty() && dn.namespace != meta.namespace)
+                            || dn
+                                .owners
+                                .iter()
+                                .any(|r| r.uid == meta.uid && !ref_matches_node(r, &real))
+                    })
                 })
                 .cloned()
                 .collect();
@@ -395,6 +429,20 @@ impl DependencyGraph {
         dep_blocks_node && self.blocking_path_exists(dep, node)
     }
 
+    /// Work items for every VIRTUAL (not yet observed) owner whose
+    /// reference names `kind` in `api_version`'s API group: once a monitor of
+    /// that kind has synced, each one is either observed by now or provably
+    /// absent, so the collector must verify it (and its dependents) again.
+    #[must_use]
+    pub fn virtual_owner_keys(&self, api_version: &str, kind: &str) -> Vec<GcKey> {
+        let group = api_group(api_version);
+        self.nodes
+            .values()
+            .filter(|n| !n.observed && n.kind == kind && api_group(&n.api_version) == group)
+            .map(|n| GcKey::Delete(Arc::clone(&n.uid)))
+            .collect()
+    }
+
     /// Dependents of `uid` (cloned).
     #[must_use]
     pub fn dependents(&self, uid: &str) -> Vec<GcNode> {
@@ -504,6 +552,9 @@ pub struct GcStats {
     pub orphaned: AtomicU64,
     /// GC finalizers removed (`orphan` / `foregroundDeletion`).
     pub finalizers_removed: AtomicU64,
+    /// Preconditioned DELETEs rejected with `409 Conflict` (requeued and
+    /// re-classified against fresh state).
+    pub delete_conflicts: AtomicU64,
 }
 
 /// Callback enqueuing a work item onto the collector's active workqueue.
@@ -588,14 +639,17 @@ impl GcState {
 
     /// Work items that must be (re)processed when a new leadership term
     /// starts (items queued in a previous term were discarded with its queue):
-    /// every virtual owner, every node being deleted with a GC finalizer, and
-    /// every dependent whose owner is being foreground-deleted.
+    /// every virtual owner, every node being deleted with a GC finalizer,
+    /// and every observed dependent that still has owner references (its
+    /// owners may have vanished while it sat in the lost term's queue, so its
+    /// references are re-verified — upstream re-runs `attemptToDelete` for
+    /// every such node after a resync).
     #[must_use]
     pub fn reseed_keys(&self) -> Vec<GcKey> {
         self.with_graph(|g| {
             let mut out = Vec::new();
             for n in g.nodes.values() {
-                if !n.observed || n.deleting_dependents {
+                if !n.observed || n.deleting_dependents || !n.owners.is_empty() {
                     out.push(GcKey::Delete(Arc::clone(&n.uid)));
                 }
                 if n.orphaning {
@@ -816,27 +870,28 @@ where
 
     /// Upstream `deleteObject` (v1.37 `operations.go`): deletes with BOTH
     /// `uid` and `resourceVersion` preconditions taken from the metadata the
-    /// decision was made on. On `409 Conflict` the object is re-fetched: gone
-    /// or recreated → success; owner references changed (e.g. newly adopted)
-    /// → the conflict is returned so the item is requeued and reclassified;
-    /// otherwise (unrelated update) the delete is retried with only the `uid`
-    /// precondition.
+    /// decision was made on — on EVERY attempt, never weakened. On
+    /// `409 Conflict` the object is re-fetched: gone or recreated → done;
+    /// otherwise the item is requeued so the next attempt re-reads it,
+    /// re-classifies its owner references against the FRESH state, and (if
+    /// still garbage) deletes with the fresh `resourceVersion`. An adoption
+    /// racing any attempt therefore always fails that attempt's precondition.
     async fn delete_node(
         &self,
         node: &GcNode,
         latest: &ObjectMeta,
         policy: &str,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<ReconcileAction, ControllerError> {
         let Some(info) = self.resolve(&node.api_version, &node.kind) else {
-            return Ok(());
+            return Ok(ReconcileAction::Done);
         };
         let target = Self::object_ref(&info, &node.namespace, &node.name);
-        let rv = (!latest.resource_version.is_empty()).then(|| latest.resource_version.clone());
-        let mut opts = DeleteOptions {
+        let opts = DeleteOptions {
             propagation_policy: Some(policy.to_owned()),
             preconditions: Some(Box::new(Preconditions {
                 uid: Some(node.uid.to_string()),
-                resource_version: rv.clone(),
+                resource_version: (!latest.resource_version.is_empty())
+                    .then(|| latest.resource_version.clone()),
             })),
             ..DeleteOptions::default()
         };
@@ -844,34 +899,24 @@ where
             .stats
             .deletes_issued
             .fetch_add(1, Ordering::Relaxed);
-        let first = self
-            .ctx
-            .sink
-            .delete(&self.ctx.request, &target, &opts)
-            .await;
-        let err = match first {
-            Ok(_) => return Ok(()),
-            Err(e) if is_not_found(&e) => return Ok(()),
-            Err(e) if is_conflict(&e) && rv.is_some() => e,
-            Err(e) => return Err(e),
-        };
-        let Some(live) = self.fetch_same_uid(node).await? else {
-            return Ok(());
-        };
-        if live.owner_references != latest.owner_references {
-            return Err(err);
-        }
-        if let Some(p) = opts.preconditions.as_deref_mut() {
-            p.resource_version = None;
-        }
         match self
             .ctx
             .sink
             .delete(&self.ctx.request, &target, &opts)
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if is_not_found(&e) => Ok(()),
+            Ok(_) => Ok(ReconcileAction::Done),
+            Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
+            Err(e) if is_conflict(&e) => {
+                if self.fetch_same_uid(node).await?.is_none() {
+                    return Ok(ReconcileAction::Done);
+                }
+                self.state
+                    .stats
+                    .delete_conflicts
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(ReconcileAction::Requeue)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1122,8 +1167,7 @@ where
                     .fetch_add(1, Ordering::Relaxed);
                 self.unblock(dep, &node.uid).await?;
             }
-            self.delete_node(&node, &meta, "Foreground").await?;
-            return Ok(ReconcileAction::Done);
+            return self.delete_node(&node, &meta, "Foreground").await;
         }
         let policy = if has_finalizer(&meta, FINALIZER_ORPHAN) {
             "Orphan"
@@ -1132,8 +1176,7 @@ where
         } else {
             "Background"
         };
-        self.delete_node(&node, &meta, policy).await?;
-        Ok(ReconcileAction::Done)
+        self.delete_node(&node, &meta, policy).await
     }
 
     /// Upstream `attemptToOrphanWorker` / `orphanDependents`.
@@ -1339,6 +1382,94 @@ mod tests {
         let keys = g.observe(&late, None, "v1", "ConfigMap");
         assert!(keys.contains(&GcKey::Delete(Arc::from("dep"))), "{keys:?}");
         assert!(g.dependents("late").is_empty());
+    }
+
+    /// R2 P2-3: an ownerRef whose UID matches an OBSERVED owner but whose
+    /// name (or kind / group) disagrees is never wired as an edge; the
+    /// dependent is enqueued for live verification instead.
+    #[test]
+    fn r2_p2_3_owner_ref_coordinates_must_match_the_observed_owner() {
+        let mut g = DependencyGraph::new();
+        g.observe(&meta("owner", &[]), None, "v1", "ConfigMap");
+        let mut dep = meta("dep", &[("owner", true)]);
+        if let Some(r) = dep.owner_references.first_mut() {
+            r.name = "someone-else".to_owned();
+        }
+        let keys = g.observe(&dep, None, "v1", "ConfigMap");
+        assert!(keys.contains(&GcKey::Delete(Arc::from("dep"))), "{keys:?}");
+        assert!(g.dependents("owner").is_empty());
+        assert!(g.blocking_dependents("owner").is_empty());
+        // Same name, different kind: not wired either.
+        let mut dep2 = meta("dep2", &[("owner", true)]);
+        if let Some(r) = dep2.owner_references.first_mut() {
+            r.kind = "Secret".to_owned();
+        }
+        let keys = g.observe(&dep2, None, "v1", "ConfigMap");
+        assert!(keys.contains(&GcKey::Delete(Arc::from("dep2"))), "{keys:?}");
+        assert!(g.dependents("owner").is_empty());
+        // Matching coordinates are wired.
+        let ok = meta("ok", &[("owner", true)]);
+        g.observe(&ok, None, "v1", "ConfigMap");
+        assert_eq!(g.dependents("owner").len(), 1);
+        // A virtual owner observed under other coordinates drops the edge.
+        let mut g = DependencyGraph::new();
+        g.observe(&meta("child", &[("late", true)]), None, "v1", "ConfigMap");
+        let mut late = meta("late", &[]);
+        late.name = "renamed".to_owned();
+        let keys = g.observe(&late, None, "v1", "ConfigMap");
+        assert!(
+            keys.contains(&GcKey::Delete(Arc::from("child"))),
+            "{keys:?}"
+        );
+        assert!(g.dependents("late").is_empty());
+    }
+
+    /// R2 P2-2: virtual owners are found by API group + kind (any version)
+    /// so they can be requeued once a monitor of that kind syncs.
+    #[test]
+    fn r2_p2_2_virtual_owner_keys_by_group_and_kind() {
+        let mut g = DependencyGraph::new();
+        let mut dep = meta("dep", &[]);
+        dep.owner_references = vec![OwnerReference {
+            api_version: "example.com/v1beta1".to_owned(),
+            kind: "Widget".to_owned(),
+            name: "w".to_owned(),
+            uid: "w-uid".to_owned(),
+            controller: None,
+            block_owner_deletion: None,
+        }];
+        g.observe(&dep, None, "v1", "ConfigMap");
+        assert_eq!(
+            g.virtual_owner_keys("example.com/v1", "Widget"),
+            vec![GcKey::Delete(Arc::from("w-uid"))]
+        );
+        assert!(g.virtual_owner_keys("other.com/v1", "Widget").is_empty());
+        assert!(g.virtual_owner_keys("example.com/v1", "Gadget").is_empty());
+        // Observed nodes are never reported.
+        assert!(g.virtual_owner_keys("v1", "ConfigMap").is_empty());
+    }
+
+    /// R2 P2-1: a new leadership term re-verifies every observed dependent
+    /// that still has owner references (work queued just before lease loss
+    /// was discarded with the old queue).
+    #[test]
+    fn r2_p2_1_reseed_includes_observed_dependents_with_owners() {
+        let state = GcState::default();
+        state.with_graph(|g| {
+            g.observe(&meta("owner", &[]), None, "v1", "ConfigMap");
+            g.observe(&meta("dep", &[("owner", false)]), None, "v1", "ConfigMap");
+            g.observe(&meta("lonely", &[]), None, "v1", "ConfigMap");
+        });
+        let keys = state.reseed_keys();
+        assert!(keys.contains(&GcKey::Delete(Arc::from("dep"))), "{keys:?}");
+        assert!(
+            !keys.contains(&GcKey::Delete(Arc::from("lonely"))),
+            "{keys:?}"
+        );
+        assert!(
+            !keys.contains(&GcKey::Delete(Arc::from("owner"))),
+            "{keys:?}"
+        );
     }
 
     #[test]

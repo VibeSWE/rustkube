@@ -562,9 +562,16 @@ async fn p1_6_recreate_waits_for_old_pods_by_controller_ref() {
     })
     .await;
 
-    let mut d = server.get::<Deployment>("rec", "rc").unwrap();
-    d.spec.template = template("rc", "v2");
-    server.update_obj(d).await.unwrap();
+    // Retry on 409: controllers may write status between our read and write.
+    loop {
+        let mut d = server.get::<Deployment>("rec", "rc").unwrap();
+        d.spec.template = template("rc", "v2");
+        match server.update_obj(d).await {
+            Ok(_) => break,
+            Err(e) if e.is_conflict() => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
     let v2_pods = |server: &FakeServer| {
         server
             .list::<Pod>(Some("rec"))

@@ -98,6 +98,11 @@ pub struct DeletionTracker {
 impl DeletionTracker {
     /// Records `uids` as the victims of `key`'s current deletion burst and
     /// raises `expectations` accordingly.
+    ///
+    /// Both happen ATOMICALLY under the tracker lock: [`Self::observe`] can
+    /// only consume a victim UID (and lower the counter) after it has been
+    /// raised, so a Pod delete event racing the burst registration can never
+    /// lower an absent counter and leave the raised one stuck until expiry.
     pub fn expect(
         &self,
         expectations: &ControllerExpectations<ObjectKey>,
@@ -106,11 +111,9 @@ impl DeletionTracker {
     ) {
         let set: HashSet<String> = uids.into_iter().collect();
         let n = set.len();
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), set);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         expectations.expect_deletions(key.clone(), n);
+        pending.insert(key.clone(), set);
     }
 
     /// Observes the deletion of Pod `uid` owned by `key`; lowers
@@ -534,13 +537,17 @@ where
     }
 
     /// Owned Pods being gracefully deleted that have not reached a terminal
-    /// phase (`status.terminatingReplicas`).
+    /// phase AND whose labels still match the ReplicaSet's selector
+    /// (`status.terminatingReplicas`, upstream `FilterTerminatingPods` over
+    /// the selector-matched, controlled Pods — `controller_utils.go`).
     fn terminating_replicas(&self, rs: &ReplicaSet) -> i32 {
+        let selector = rs.spec.selector.as_deref();
         let n = self
             .pod_lister
             .list_namespace(&rs.metadata.namespace)
             .iter()
             .filter(|p| controller_ref(&p.metadata).is_some_and(|c| c.uid == rs.metadata.uid))
+            .filter(|p| selector_matches(selector, p.metadata.labels_or_empty()))
             .filter(|p| p.metadata.deletion_timestamp.is_some() && !is_pod_terminal(p))
             .count();
         i32::try_from(n).unwrap_or(i32::MAX)
@@ -578,21 +585,39 @@ where
         if let Some(e) = manage_err {
             return Err(e);
         }
-        if let Some(after) = next_availability_check(&current, &claimed, now) {
-            return Ok(ReconcileAction::RequeueAfter(after));
-        }
-        if !needs_sync {
-            // Expectations still pending: make sure the ReplicaSet is revisited
-            // no later than their TTL even if no further Pod event arrives.
-            return Ok(ReconcileAction::RequeueAfter(self.expectations.ttl()));
-        }
-        Ok(ReconcileAction::Done)
+        // Expectations are checked AFTER the write burst: a burst that left
+        // them unsatisfied (even with an unchanged status) must still revisit
+        // the ReplicaSet no later than their expiry if no Pod event arrives.
+        let expiry =
+            (!self.expectations.satisfied_expectations(key)).then(|| self.expectations.ttl());
+        let availability = next_availability_check(&current, &claimed, now);
+        Ok(match earliest(expiry, availability) {
+            Some(after) => ReconcileAction::RequeueAfter(after),
+            None => ReconcileAction::Done,
+        })
+    }
+}
+
+/// The earlier of two optional requeue delays (`min` when both are set), so
+/// a long `minReadySeconds` wait never masks an earlier expectation expiry.
+#[must_use]
+pub fn earliest(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
     }
 }
 
 /// Upstream `replica_set.go` availability requeue: when `minReadySeconds > 0`
 /// and some Pods are Ready but not yet Available, returns the minimum
 /// remaining wait across those Pods (independent of any still-Pending Pods).
+///
+/// A Pod Ready since second `t` becomes Available at exactly `t +
+/// minReadySeconds` (upstream compares `lastTransitionTime + minReadySeconds`
+/// against a sub-second `now`; at whole-second precision that instant is the
+/// first second at which it is Available). Ready conditions with a zero /
+/// unset `lastTransitionTime` never become Available, so they are excluded
+/// (they would otherwise spin a 1-second requeue loop).
 #[must_use]
 pub fn next_availability_check(
     rs: &ReplicaSet,
@@ -606,10 +631,9 @@ pub fn next_availability_check(
     pods.iter()
         .filter(|p| is_pod_ready(p) && !is_pod_available(p, min_ready, now))
         .filter_map(|p| pod_ready_time(p))
+        .filter(|ready_at| !ready_at.is_zero())
         .map(|ready_at| {
-            // `is_pod_available` requires `ready_at + minReadySeconds < now`
-            // at whole-second precision.
-            let at = time_add_secs(ready_at, i64::from(min_ready)).unix_seconds() + 1;
+            let at = time_add_secs(ready_at, i64::from(min_ready)).unix_seconds();
             u64::try_from(at - now.unix_seconds()).unwrap_or(0).max(1)
         })
         .min()
@@ -750,9 +774,80 @@ mod tests {
         // Ready at 995 (5s left), 992 (2s left), 980 (already available).
         let pods = vec![ready_pod(995), ready_pod(992), ready_pod(980)];
         let wait = next_availability_check(&rs, &pods, now).unwrap();
-        assert_eq!(wait, Duration::from_secs(3));
+        assert_eq!(wait, Duration::from_secs(2));
         // Nothing pending → no requeue.
         rs.status.available_replicas = 3;
         assert_eq!(next_availability_check(&rs, &pods, now), None);
+    }
+
+    /// R2 P2-7: Ready at `t` with `minReadySeconds = d` is Available at
+    /// exactly `t + d` (not `t + d + 1`), and a zero `lastTransitionTime`
+    /// never schedules a 1-second requeue loop.
+    #[test]
+    fn r2_p2_7_available_exactly_at_ready_plus_min_ready() {
+        let pod = ready_pod(100);
+        assert!(!is_pod_available(&pod, 10, Time::from_unix_seconds(109)));
+        assert!(is_pod_available(&pod, 10, Time::from_unix_seconds(110)));
+        let mut rs = ReplicaSet::default();
+        rs.spec.min_ready_seconds = 10;
+        rs.status.ready_replicas = 1;
+        rs.status.available_replicas = 0;
+        let wait = next_availability_check(&rs, &[ready_pod(100)], Time::from_unix_seconds(104));
+        assert_eq!(wait, Some(Duration::from_secs(6)));
+        // Zero / unset lastTransitionTime: never Available, never requeued.
+        let mut zero = (*ready_pod(0)).clone();
+        for c in &mut zero.status.conditions {
+            c.last_transition_time = Time::default();
+        }
+        assert!(
+            zero.status
+                .conditions
+                .iter()
+                .all(|c| c.last_transition_time.is_zero())
+        );
+        let zero = Arc::new(zero);
+        assert!(!is_pod_available(&zero, 10, Time::from_unix_seconds(1_000)));
+        assert_eq!(
+            next_availability_check(&rs, &[zero], Time::from_unix_seconds(1_000)),
+            None
+        );
+    }
+
+    /// R2 P2-6: the expectation expiry and the availability wait combine to
+    /// the EARLIER of the two.
+    #[test]
+    fn r2_p2_6_requeue_delays_combine_to_the_earliest() {
+        let s = |n| Some(Duration::from_secs(n));
+        assert_eq!(earliest(s(300), s(5)), s(5));
+        assert_eq!(earliest(s(3), s(600)), s(3));
+        assert_eq!(earliest(None, s(7)), s(7));
+        assert_eq!(earliest(s(9), None), s(9));
+        assert_eq!(earliest(None, None), None);
+    }
+
+    /// R2 P2-5: a Pod deletion observed concurrently with the burst
+    /// registration can never consume a victim UID before the counter is
+    /// raised (which would leave the raised counter stuck until expiry).
+    #[test]
+    fn r2_p2_5_deletion_registration_is_atomic_with_observation() {
+        for i in 0..2_000 {
+            let exp: ControllerExpectations<ObjectKey> = ControllerExpectations::new();
+            let tracker = DeletionTracker::default();
+            let key = ObjectKey::namespaced("ns", "rs");
+            let uid = format!("victim-{i}");
+            std::thread::scope(|scope| {
+                scope.spawn(|| tracker.expect(&exp, &key, [uid.clone()]));
+                scope.spawn(|| {
+                    while !tracker.observe(&exp, &key, &uid) {
+                        std::hint::spin_loop();
+                    }
+                });
+            });
+            assert!(
+                exp.satisfied_expectations(&key),
+                "iteration {i}: counter left raised after its only victim was observed"
+            );
+            assert_eq!(tracker.pending(&key), 0);
+        }
     }
 }

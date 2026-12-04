@@ -4,25 +4,47 @@
 //! whenever discovery changes).
 //!
 //! Every [`ResourceInfo`] in the [`ResourceRegistry`] that is not already fed
-//! by a typed informer gets one monitor task: a cluster-wide metadata
-//! `LIST` (diffed against the previous snapshot) followed by a `WATCH` from
-//! the list's `resourceVersion`, relisting on any watch error or end. Each
-//! observation feeds the [`DependencyGraph`](crate::gc::DependencyGraph) and
-//! enqueues the resulting work items. Kinds registered after start (e.g. CRDs)
-//! are picked up through [`ResourceRegistry::subscribe`].
+//! by a typed informer gets one monitor task: a cluster-wide, PAGED metadata
+//! `LIST` ([`LIST_PAGE_SIZE`] items per page, following `continue` tokens and
+//! restarting from page 1 on `410 Expired`) diffed against the previous
+//! snapshot, followed by a `WATCH` from the list's `resourceVersion`,
+//! relisting on any watch error or end. Each observation feeds the
+//! [`DependencyGraph`](crate::gc::DependencyGraph) and enqueues the resulting
+//! work items.
 //!
-//! The collector defers all work until every started monitor completed its
-//! first `LIST` ([`GcState::monitors_synced`]), so a dependent of a
-//! non-built-in kind (e.g. a `Job` blocking a `ConfigMap` owner) is always in
-//! the graph before a `foregroundDeletion` finalizer could be removed.
+//! # Initial-sync gate (fail closed)
+//!
+//! The collector defers all work while any monitor is unsynced
+//! ([`GcState::monitors_synced`]), so a dependent of a non-built-in kind
+//! (e.g. a `Job` blocking a `ConfigMap` owner) is always in the graph before
+//! a `foregroundDeletion` finalizer could be removed:
+//!
+//! * the gate is raised SYNCHRONOUSLY for every kind — for initial kinds by
+//!   [`install_gate`] before any controller runs, and for kinds registered
+//!   later by a [`ResourceRegistry`] registration hook that runs inside
+//!   [`ResourceRegistry::register`] (never asynchronously by the
+//!   supervisor);
+//! * a monitor lowers its gate only after a COMPLETE paged `LIST` whose
+//!   every item decoded; a single undecodable item aborts the relist without
+//!   touching the graph (no synthesized deletions) and is retried with
+//!   backoff;
+//! * an undecodable `WATCH` event re-raises the gate (an event was lost, so
+//!   the graph may be missing a blocker) and forces a full relist;
+//! * a relist answered `404 NotFound` (the CRD was deleted) synthesizes
+//!   deletions for every cached object so vanished custom resources can not
+//!   hold foreground owners forever;
+//! * every time a monitor (re)syncs, the virtual owners of its kind are
+//!   requeued so references to owners of a just-registered (possibly empty)
+//!   kind are verified immediately.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_meta::ObjectMeta;
 use rk_client_api::{
-    ClientWatchEvent, CollectionRef, GroupVersionResource, ListOptions, NamespaceScope,
-    RequestContext, RkClient, WatchOptions, WatchStream,
+    ClientError, ClientWatchEvent, CollectionRef, GroupVersionResource, ListOptions,
+    NamespaceScope, RawObject, RequestContext, RkClient, WatchOptions, WatchStream,
 };
 use rk_informer::ShutdownSignal;
 use tokio::task::JoinSet;
@@ -33,6 +55,11 @@ use crate::resource::decode_object_meta;
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Items requested per metadata `LIST` page (upstream reflector paging keeps
+/// every response far below the apiserver's response-size limits).
+pub(crate) const LIST_PAGE_SIZE: i64 = 500;
+/// Consecutive `410 Expired` continuations tolerated before backing off.
+const MAX_EXPIRED_RESTARTS: usize = 3;
 
 /// Sleeps for `d` unless `shutdown` fires first (returns `false` on shutdown).
 async fn sleep_or_shutdown(d: Duration, shutdown: &mut ShutdownSignal) -> bool {
@@ -41,6 +68,23 @@ async fn sleep_or_shutdown(d: Duration, shutdown: &mut ShutdownSignal) -> bool {
         () = shutdown.cancelled() => false,
         () = tokio::time::sleep(d) => true,
     }
+}
+
+/// Why a paged relist did not produce a complete snapshot.
+enum ListFailure {
+    /// The API returned an error.
+    Client(ClientError),
+    /// At least one item's metadata did not decode.
+    Decode,
+}
+
+/// Outcome of applying one watch event.
+enum EventOutcome {
+    Applied,
+    /// Watch-level error event: relist.
+    Relist,
+    /// Undecodable event: an observation was lost; re-gate and relist.
+    Corrupt,
 }
 
 struct Monitor<C> {
@@ -54,10 +98,25 @@ struct Monitor<C> {
 }
 
 impl<C: RkClient> Monitor<C> {
+    /// Lowers this monitor's gate (once per sync) after requeueing every
+    /// virtual owner of this kind, so dangling references to owners of a
+    /// newly served (even empty) kind are verified right away.
     fn mark_synced(&mut self) {
         if !self.synced {
+            let keys = self
+                .state
+                .with_graph(|g| g.virtual_owner_keys(&self.api_version, &self.info.kind));
+            self.state.enqueue_all(keys);
             self.synced = true;
             self.state.monitor_synced();
+        }
+    }
+
+    /// Re-raises this monitor's gate: the graph may be missing observations.
+    fn mark_unsynced(&mut self) {
+        if self.synced {
+            self.synced = false;
+            self.state.monitor_started();
         }
     }
 
@@ -82,15 +141,15 @@ impl<C: RkClient> Monitor<C> {
         self.state.enqueue_all(keys);
     }
 
-    fn apply_event(&mut self, ev: ClientWatchEvent<rk_client_api::RawObject>) -> bool {
+    fn apply_event(&mut self, ev: ClientWatchEvent<RawObject>) -> EventOutcome {
         let (raw, deleted) = match ev {
             ClientWatchEvent::Added(raw) | ClientWatchEvent::Modified(raw) => (raw, false),
             ClientWatchEvent::Deleted(raw) => (raw, true),
-            ClientWatchEvent::Bookmark { .. } => return true,
-            ClientWatchEvent::Error(_) => return false,
+            ClientWatchEvent::Bookmark { .. } => return EventOutcome::Applied,
+            ClientWatchEvent::Error(_) => return EventOutcome::Relist,
         };
         let Ok(meta) = decode_object_meta(&raw.body) else {
-            return true;
+            return EventOutcome::Corrupt;
         };
         let keys = if deleted {
             self.cache.remove(&meta.uid);
@@ -102,25 +161,92 @@ impl<C: RkClient> Monitor<C> {
                 .with_graph(|g| g.observe(&meta, old.as_ref(), api_version, kind))
         };
         self.state.enqueue_all(keys);
-        true
+        EventOutcome::Applied
+    }
+
+    /// One complete paged `LIST`: every page is fetched (following
+    /// `continue`) and every item decoded before anything is returned. A
+    /// `410 Expired` continuation restarts from page 1. Returns `None` on
+    /// shutdown; otherwise the FIRST page's `resourceVersion` (the snapshot
+    /// every later page belongs to) and all items.
+    async fn list_paged(
+        &self,
+        collection: &CollectionRef,
+        shutdown: &mut ShutdownSignal,
+    ) -> Option<Result<(String, Vec<ObjectMeta>), ListFailure>> {
+        let mut expired_restarts = 0usize;
+        'restart: loop {
+            let mut items = Vec::new();
+            let mut rv = String::new();
+            let mut cont = String::new();
+            loop {
+                let opts = ListOptions {
+                    limit: LIST_PAGE_SIZE,
+                    continue_: cont.clone(),
+                    ..ListOptions::default()
+                };
+                let page = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return None,
+                    r = self.client.list(&self.request, collection, &opts) => r,
+                };
+                let page = match page {
+                    Ok(p) => p,
+                    Err(e) if !cont.is_empty() && e.is_gone() => {
+                        expired_restarts += 1;
+                        if expired_restarts > MAX_EXPIRED_RESTARTS {
+                            return Some(Err(ListFailure::Client(e)));
+                        }
+                        continue 'restart;
+                    }
+                    Err(e) => return Some(Err(ListFailure::Client(e))),
+                };
+                if cont.is_empty() {
+                    rv.clone_from(&page.metadata.resource_version);
+                }
+                for raw in &page.items {
+                    match decode_object_meta(&raw.body) {
+                        Ok(m) => items.push(m),
+                        Err(_) => return Some(Err(ListFailure::Decode)),
+                    }
+                }
+                if page.metadata.continue_.is_empty() {
+                    return Some(Ok((rv, items)));
+                }
+                cont.clone_from(&page.metadata.continue_);
+            }
+        }
     }
 
     async fn run(mut self, mut shutdown: ShutdownSignal) {
         let collection = CollectionRef::new(self.info.gvr.clone(), NamespaceScope::Cluster);
-        let list_opts = ListOptions::default();
         let mut backoff = INITIAL_BACKOFF;
         while !shutdown.is_triggered() {
-            let listed = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                r = self.client.list(&self.request, &collection, &list_opts) => r,
+            let Some(listed) = self.list_paged(&collection, &mut shutdown).await else {
+                break;
             };
-            let list = match listed {
-                Ok(l) => l,
-                Err(e) => {
-                    if e.is_not_found() || e.is_method_not_allowed() {
-                        // Not served: nothing of this kind can exist yet.
-                        self.mark_synced();
+            let rv = match listed {
+                Ok((rv, items)) => {
+                    self.apply_list(items);
+                    self.mark_synced();
+                    rv
+                }
+                Err(failure) => {
+                    match failure {
+                        ListFailure::Client(e) if e.is_not_found() => {
+                            // Not served (e.g. the CRD was deleted): nothing
+                            // of this kind exists any more, so every cached
+                            // object is gone — synthesize their deletions.
+                            self.apply_list(Vec::new());
+                            self.mark_synced();
+                        }
+                        ListFailure::Client(e) if e.is_method_not_allowed() => {
+                            // Not listable: the collector can never observe
+                            // this kind, so it must not wait for it.
+                            self.mark_synced();
+                        }
+                        ListFailure::Client(_) => {}
+                        ListFailure::Decode => self.mark_unsynced(),
                     }
                     if !sleep_or_shutdown(backoff, &mut shutdown).await {
                         break;
@@ -130,14 +256,6 @@ impl<C: RkClient> Monitor<C> {
                 }
             };
             backoff = INITIAL_BACKOFF;
-            let rv = list.metadata.resource_version.clone();
-            let metas = list
-                .items
-                .iter()
-                .filter_map(|raw| decode_object_meta(&raw.body).ok())
-                .collect();
-            self.apply_list(metas);
-            self.mark_synced();
             let opts = WatchOptions {
                 resource_version: rv,
                 allow_watch_bookmarks: true,
@@ -161,11 +279,14 @@ impl<C: RkClient> Monitor<C> {
                     ev = stream.next_event() => ev,
                 };
                 match next {
-                    Some(Ok(ev)) => {
-                        if !self.apply_event(ev) {
+                    Some(Ok(ev)) => match self.apply_event(ev) {
+                        EventOutcome::Applied => {}
+                        EventOutcome::Relist => break,
+                        EventOutcome::Corrupt => {
+                            self.mark_unsynced();
                             break;
                         }
-                    }
+                    },
                     Some(Err(_)) | None => break,
                 }
             }
@@ -174,24 +295,61 @@ impl<C: RkClient> Monitor<C> {
     }
 
     fn finish(&mut self) {
-        // Never leave the collector gated on a monitor that stopped.
+        // Never leave the collector gated on a monitor that stopped (only
+        // happens on shutdown).
         self.mark_synced();
     }
 }
 
-/// Spawns metadata monitors for every registry kind not in `typed`, then
+/// GVRs whose initial-sync gate has been raised (shared by the registry
+/// hook, the initial snapshot, and nothing else).
+type Gated = Arc<Mutex<HashSet<GroupVersionResource>>>;
+
+/// Raises the collector's initial-sync gate for every registry kind not in
+/// `typed`, NOW and — through a synchronous [`ResourceRegistry`]
+/// registration hook — for every kind registered later, before
+/// [`ResourceRegistry::register`] returns.
+///
+/// Must be called before any controller runs and before [`supervise`];
+/// every gate raised here is lowered by exactly one monitor spawned by
+/// [`supervise`].
+pub(crate) fn install_gate(
+    registry: &ResourceRegistry,
+    state: &GcState,
+    typed: &[GroupVersionResource],
+) {
+    let gated: Gated = Arc::new(Mutex::new(typed.iter().cloned().collect()));
+    let (hook_gated, hook_state) = (Arc::clone(&gated), state.clone());
+    // Hook FIRST, snapshot second: a kind registered in between is gated by
+    // the hook and found already gated by the snapshot (counted once).
+    registry.add_register_hook(Arc::new(move |info: &ResourceInfo| {
+        if hook_gated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(info.gvr.clone())
+        {
+            hook_state.monitor_started();
+        }
+    }));
+    let all = registry.all();
+    let mut g = gated.lock().unwrap_or_else(PoisonError::into_inner);
+    for info in all {
+        if g.insert(info.gvr.clone()) {
+            state.monitor_started();
+        }
+    }
+}
+
+/// Spawns one metadata monitor for every registry kind not in `typed` and
 /// keeps attaching monitors for newly registered kinds until `shutdown`.
 ///
-/// `initial` monitors must already be counted with
-/// [`GcState::monitor_started`] by the caller (so the collector is gated
-/// before its first reconcile).
+/// The gate of every monitored kind was already raised by [`install_gate`].
 pub(crate) async fn supervise<C>(
     client: C,
     request: RequestContext,
     registry: ResourceRegistry,
     state: GcState,
     typed: Vec<GroupVersionResource>,
-    initial: Vec<ResourceInfo>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
@@ -199,31 +357,21 @@ pub(crate) async fn supervise<C>(
     let mut rx = registry.subscribe();
     let mut attached: HashSet<GroupVersionResource> = typed.into_iter().collect();
     let mut set = JoinSet::new();
-    let spawn = |set: &mut JoinSet<()>, info: ResourceInfo, shutdown: ShutdownSignal| {
-        let m = Monitor {
-            client: client.clone(),
-            request: request.clone(),
-            api_version: info.api_version(),
-            info,
-            state: state.clone(),
-            cache: HashMap::new(),
-            synced: false,
-        };
-        set.spawn(m.run(shutdown));
-    };
-    for info in initial {
-        if attached.insert(info.gvr.clone()) {
-            spawn(&mut set, info, shutdown.clone());
-        } else {
-            state.monitor_synced();
-        }
-    }
     loop {
         rx.borrow_and_update();
         for info in registry.all() {
             if attached.insert(info.gvr.clone()) {
-                state.monitor_started();
-                spawn(&mut set, info, shutdown.clone());
+                let m = Monitor {
+                    client: client.clone(),
+                    request: request.clone(),
+                    api_version: info.api_version(),
+                    info,
+                    state: state.clone(),
+                    cache: HashMap::new(),
+                    synced: false,
+                };
+                // PERF-ALLOW(spawn-in-loop): one long-lived monitor per registered kind
+                set.spawn(m.run(shutdown.clone()));
             }
         }
         tokio::select! {
@@ -238,17 +386,4 @@ pub(crate) async fn supervise<C>(
         }
     }
     while set.join_next().await.is_some() {}
-}
-
-/// Registry kinds that need a metadata monitor (everything not in `typed`).
-#[must_use]
-pub(crate) fn untyped_kinds(
-    registry: &ResourceRegistry,
-    typed: &[GroupVersionResource],
-) -> Vec<ResourceInfo> {
-    registry
-        .all()
-        .into_iter()
-        .filter(|i| !typed.contains(&i.gvr))
-        .collect()
 }

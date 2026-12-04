@@ -200,11 +200,12 @@ pub struct DesiredSlice {
 
 /// Computes the full desired slice set for `svc` over `pods`.
 ///
-/// `node_of` resolves a Pod's `spec.nodeName`; for an ordinary Service a Pod
-/// scheduled to a Node that does not exist is skipped (upstream reconciler:
-/// the Service is retried while the endpoint is left out), unless
-/// `publishNotReadyAddresses` explicitly asks to publish it anyway. Use
-/// [`desired_slices_checked`] to learn whether any Pod was skipped.
+/// `node_of` resolves a Pod's `spec.nodeName`; unless the Service sets
+/// `publishNotReadyAddresses`, a Pod whose Node does not exist — including a
+/// Pod with an empty / unset `spec.nodeName`, whose Node lookup can never
+/// succeed — is skipped (upstream `reconciler.go`: the Service is retried
+/// while the endpoint is left out). Use [`desired_slices_checked`] to learn
+/// whether any Pod was skipped.
 #[must_use]
 pub fn desired_slices(
     svc: &Service,
@@ -235,7 +236,7 @@ pub fn desired_slices_checked(
     let mut missing_node = 0usize;
     if !svc.spec.publish_not_ready_addresses {
         members.retain(|p| {
-            let missing = !p.spec.node_name.is_empty() && node_of(&p.spec.node_name).is_none();
+            let missing = p.spec.node_name.is_empty() || node_of(&p.spec.node_name).is_none();
             missing_node += usize::from(missing);
             !missing
         });
@@ -364,6 +365,38 @@ fn map_pod_event(svc_lister: &Lister<SvcObj>, event: &InformerEvent<PodObj>) -> 
     keys
 }
 
+/// Node add / delete (and label changes, which carry the endpoint `zone`)
+/// requeue every Service selecting a Pod scheduled to that Node, so deleting
+/// a Node removes its stale endpoints and a late Node re-admits them.
+fn map_node_event(
+    svc_lister: &Lister<SvcObj>,
+    pod_lister: &Lister<PodObj>,
+    event: &InformerEvent<NodeObj>,
+) -> Vec<ObjectKey> {
+    let relevant = match event {
+        InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
+        InformerEvent::Modified { old, new } => old.metadata.labels != new.metadata.labels,
+        InformerEvent::Resync(_) => false,
+    };
+    if !relevant {
+        return Vec::new();
+    }
+    let node = event.object().metadata.name.as_str();
+    let mut keys: Vec<ObjectKey> = Vec::new();
+    for pod in pod_lister
+        .list_all()
+        .iter()
+        .filter(|p| p.spec.node_name == node)
+    {
+        for k in services_selecting(svc_lister, pod) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
+}
+
 fn slice_service_key(slice: &EndpointSlice) -> Option<ObjectKey> {
     let svc = slice.metadata.label(SERVICE_NAME_LABEL)?;
     Some(ObjectKey::namespaced(&slice.metadata.namespace, svc))
@@ -430,11 +463,14 @@ where
         slice_informer: &SharedIndexInformer<SliceObj>,
     ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
         let svc_lister = self.svc_lister.clone();
+        let (node_svcs, node_pods) = (self.svc_lister.clone(), self.pod_lister.clone());
         let ctrl = Controller::new(self, config)?;
         ctrl.watch_informer_keys(svc_informer);
         ctrl.watch_informer_many(pod_informer, move |ev| map_pod_event(&svc_lister, ev));
         ctrl.watch_informer_many(slice_informer, map_slice_event);
-        ctrl.wait_for_informer_sync(node_informer);
+        ctrl.watch_informer_many(node_informer, move |ev| {
+            map_node_event(&node_svcs, &node_pods, ev)
+        });
         Ok(ctrl)
     }
 
@@ -622,6 +658,7 @@ mod tests {
         p.metadata.name = name.to_owned();
         p.metadata.namespace = "ns".to_owned();
         p.metadata.labels = Some([("app".to_owned(), "web".to_owned())].into());
+        p.spec.node_name = "n1".to_owned();
         p.status.pod_ip = ip.to_owned();
         p.status.pod_ips = vec![PodIP { ip: ip.to_owned() }];
         let mut c = Container::default();
@@ -644,6 +681,15 @@ mod tests {
         Arc::new(Kube(p))
     }
 
+    /// Resolves only Node `n1`.
+    fn n1(name: &str) -> Option<Arc<NodeObj>> {
+        (name == "n1").then(|| {
+            let mut n = Node::default();
+            n.metadata.name = "n1".to_owned();
+            Arc::new(Kube(n))
+        })
+    }
+
     #[test]
     fn groups_by_ports_and_chunks() {
         let s = svc(&[("app", "web")]);
@@ -664,8 +710,7 @@ mod tests {
             )))
             .chain(core::iter::once(pod("no-port", "10.1.0.10", true, None)))
             .collect();
-        let none = |_: &str| None;
-        let out = desired_slices(&s, &pods, &none, 2);
+        let out = desired_slices(&s, &pods, &n1, 2);
         // 5 pods on 8080 -> 3 slices (2,2,1); 1 pod on 9090; 1 pod with no ports.
         assert_eq!(out.len(), 5);
         assert!(
@@ -711,12 +756,34 @@ mod tests {
         let mut on_ghost = (*pod("ghost", "10.0.0.7", true, Some(80))).clone();
         on_ghost.spec.node_name = "gone".to_owned();
         let pods = vec![Arc::new(on_ghost), pod("ok", "10.0.0.8", true, Some(80))];
-        let none = |_: &str| None;
-        let (out, missing) = desired_slices_checked(&s, &pods, &none, 100);
+        let (out, missing) = desired_slices_checked(&s, &pods, &n1, 100);
         assert_eq!(missing, 1);
         assert_eq!(out.iter().map(|d| d.endpoints.len()).sum::<usize>(), 1);
         s.spec.publish_not_ready_addresses = true;
-        let (out, missing) = desired_slices_checked(&s, &pods, &none, 100);
+        let (out, missing) = desired_slices_checked(&s, &pods, &n1, 100);
+        assert_eq!(missing, 0);
+        assert_eq!(out.iter().map(|d| d.endpoints.len()).sum::<usize>(), 2);
+    }
+
+    /// R2 P2-9: an IP-bearing Pod with an empty `spec.nodeName` is excluded
+    /// from an ordinary Service (its Node lookup can never succeed) and the
+    /// Service is retried; `publishNotReadyAddresses` still publishes it.
+    #[test]
+    fn r2_p2_9_ip_bearing_pod_without_node_name_is_excluded() {
+        let mut s = svc(&[("app", "web")]);
+        let mut unbound = (*pod("unbound", "10.0.0.9", true, Some(80))).clone();
+        unbound.spec.node_name.clear();
+        let pods = vec![Arc::new(unbound), pod("ok", "10.0.0.8", true, Some(80))];
+        let (out, missing) = desired_slices_checked(&s, &pods, &n1, 100);
+        assert_eq!(missing, 1);
+        let addrs: Vec<&str> = out
+            .iter()
+            .flat_map(|d| d.endpoints.iter())
+            .flat_map(|e| e.addresses.iter().flatten().map(String::as_str))
+            .collect();
+        assert_eq!(addrs, ["10.0.0.8"]);
+        s.spec.publish_not_ready_addresses = true;
+        let (out, missing) = desired_slices_checked(&s, &pods, &n1, 100);
         assert_eq!(missing, 0);
         assert_eq!(out.iter().map(|d| d.endpoints.len()).sum::<usize>(), 2);
     }

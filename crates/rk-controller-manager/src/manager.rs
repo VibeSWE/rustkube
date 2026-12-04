@@ -16,6 +16,17 @@
 //!   controller drains only that controller and never revokes the shared
 //!   [`LeaseTerm`] or disturbs its siblings. Whole-manager drain
 //!   ([`ManagerHandle::shutdown`]) also reports the Lease release outcome.
+//! * Bounded lease-loss drain ([`ControllerManagerConfig::lease_shutdown_grace`]):
+//!   once the term is lost (or the manager shuts down) every controller gets
+//!   at most the grace period to drain; a reconcile still wedged after it
+//!   (e.g. blocked in a slow client read) is aborted, so the term callback
+//!   always returns and re-election / shutdown can proceed.
+//! * Single Lease release: the elector never releases on its own
+//!   (`release_on_cancel` is handled by the manager), so the shutdown report
+//!   carries the outcome of the one and only release.
+//! * Election is cancelled (and the Lease released) once every controller
+//!   has been stopped individually, so a manager with nothing to run never
+//!   spins re-acquiring the Lease.
 //! * Unique default leader identity ([`default_holder_identity`]:
 //!   `<hostname>_<uuid>`), so two managers never share a holder identity.
 //! * Garbage-collector coverage for EVERY kind in the [`ResourceRegistry`]:
@@ -144,7 +155,13 @@ pub struct ControllerManagerConfig {
     pub request: RequestContext,
     /// Resource registry (namespace deleter + GC).
     pub registry: ResourceRegistry,
+    /// Upper bound on draining a controller once its leadership term is lost
+    /// (lease loss or shutdown); work still running afterwards is aborted.
+    pub lease_shutdown_grace: Duration,
 }
+
+/// Default [`ControllerManagerConfig::lease_shutdown_grace`].
+pub const DEFAULT_LEASE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 impl Default for ControllerManagerConfig {
     fn default() -> Self {
@@ -159,6 +176,7 @@ impl Default for ControllerManagerConfig {
             clock: RuntimeClock::System,
             request: RequestContext::new(Identity::kube_controller_manager()),
             registry: ResourceRegistry::builtin(),
+            lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
         }
     }
 }
@@ -556,6 +574,7 @@ where
             (None, _) => ManagerWriteSink::Live(LiveWriteSink::new(self.client.clone())),
             (Some(_), Some(f)) => ManagerWriteSink::Fenced {
                 client: f.clone(),
+                api: self.client.clone(),
                 slot: slot.clone(),
             },
             (Some(_), None) => ManagerWriteSink::Leased {
@@ -677,36 +696,42 @@ where
         let informers = factory.start()?;
         let global = ShutdownController::new();
         let gc_monitors = gc_wiring.as_ref().map(|w| {
-            // Count the initial monitors BEFORE any controller runs so the
-            // collector is gated until the whole graph is populated.
-            let initial = gc_monitor::untyped_kinds(&self.config.registry, &w.typed);
-            for _ in &initial {
-                w.state.monitor_started();
-            }
+            // Raise the gate for every monitored kind BEFORE any controller
+            // runs — and, through a synchronous registry hook, inside every
+            // later `register()` — so the collector is gated until the whole
+            // graph is populated.
+            gc_monitor::install_gate(&self.config.registry, &w.state, &w.typed);
             tokio::spawn(gc_monitor::supervise(
                 self.client.clone(),
                 self.config.request.clone(),
                 self.config.registry.clone(),
                 w.state.clone(),
                 w.typed.clone(),
-                initial,
                 global.signal(),
             ))
         });
         let gc_state = gc_wiring.map(|w| w.state);
         let entries: Arc<[Entry]> = Arc::from(entries);
         let elector = match (&self.config.leader_election, self.config.dry_run) {
-            (Some(le), false) => Some(Arc::new(LeaseElector::new(
-                self.client.clone(),
-                le.clone().with_clock(self.config.clock.clone()),
-            )?)),
+            (Some(le), false) => {
+                // The manager performs the ONE release itself once the
+                // elector has drained (so the report carries its outcome);
+                // an elector-internal release would make it a no-op.
+                let le = le
+                    .clone()
+                    .with_clock(self.config.clock.clone())
+                    .with_release_on_cancel(false);
+                Some(Arc::new(LeaseElector::new(self.client.clone(), le)?))
+            }
             _ => None,
         };
+        let elector_stop = ShutdownController::new();
+        let grace = self.config.lease_shutdown_grace;
         let mut tasks: BTreeMap<ControllerName, JoinHandle<RunResult>> = BTreeMap::new();
         let leader_task = if let Some(elector) = elector.clone() {
             let entries = Arc::clone(&entries);
             let slot = slot.clone();
-            let shutdown = global.signal();
+            let shutdown = elector_stop.signal();
             let results: Arc<Mutex<RunResults>> = Arc::default();
             let out = Arc::clone(&results);
             let task = tokio::spawn(async move {
@@ -717,7 +742,7 @@ where
                         let out = Arc::clone(&out);
                         async move {
                             slot.set(Some(term.clone()));
-                            let r = Box::pin(lead_term(&entries, term)).await;
+                            let r = Box::pin(lead_term(&entries, term, grace)).await;
                             slot.set(None);
                             out.lock().unwrap_or_else(PoisonError::into_inner).extend(r);
                         }
@@ -741,6 +766,7 @@ where
             tasks,
             leader_task,
             global,
+            elector_stop,
             informers: Some(informers),
             _factory: Box::new(factory),
             dry_run: self.config.dry_run.then_some(dry_run),
@@ -769,14 +795,46 @@ async fn after_activation(ctrl: Arc<dyn Runnable>, hook: Hook, mut stop: Shutdow
     }
 }
 
+/// Drains a controller whose stop signal already fired, bounded by `grace`
+/// counted from the moment the leadership `term` is lost: a run that has not
+/// finished by then is dropped, which aborts its worker tasks (and any
+/// reconcile wedged in a slow client call). A drain triggered by a
+/// per-controller stop while the term is still valid stays graceful.
+async fn drain_bounded(
+    mut fut: RunFuture,
+    term: &LeaseTerm,
+    grace: Duration,
+    name: ControllerName,
+) -> RunResult {
+    tokio::select! {
+        biased;
+        r = &mut fut => r,
+        () = async {
+            term.wait_until_lost().await;
+            tokio::time::sleep(grace).await;
+        } => {
+            drop(fut);
+            Err(ControllerError::lease_lost(format!(
+                "{name}: drain exceeded lease_shutdown_grace ({grace:?}); in-flight work aborted"
+            )))
+        }
+    }
+}
+
 /// Runs every not-stopped controller for one leadership term.
 ///
 /// Each controller gets its own per-term [`ShutdownController`], fired by
 /// EITHER that controller's own stop request OR loss of the shared term. The
 /// controller itself runs without owning the [`LeaseTerm`] (writes stay gated
 /// by the term through the [`ManagerWriteSink`]), so draining one controller
-/// can never revoke the shared term or cancel its siblings.
-async fn lead_term(entries: &[Entry], term: LeaseTerm) -> RunResults {
+/// can never revoke the shared term or cancel its siblings. After the term is
+/// lost every drain is bounded by `grace` ([`drain_bounded`]), so this
+/// always returns within `grace` of the loss.
+///
+/// With no runnable controller left this holds the term until it is lost
+/// (the manager cancels the election once every controller is stopped)
+/// instead of returning at once and spinning the elector.
+async fn lead_term(entries: &[Entry], term: LeaseTerm, grace: Duration) -> RunResults {
     let mut set = tokio::task::JoinSet::new();
     let mut ids = Vec::new();
     for e in entries
@@ -812,7 +870,7 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm) -> RunResults {
                     }
                 } => {
                     run_ctl.shutdown();
-                    fut.await
+                    drain_bounded(fut, &term, grace, name).await
                 }
             };
             let drained_by_stop = stopped.load(Ordering::Acquire);
@@ -823,6 +881,10 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm) -> RunResults {
             (name, (!drained_by_stop).then_some(res))
         });
         ids.push((handle.id(), name, Arc::clone(&e.idle)));
+    }
+    if set.is_empty() {
+        term.wait_until_lost().await;
+        return Vec::new();
     }
     let mut out = Vec::with_capacity(set.len());
     while let Some(joined) = set.join_next().await {
@@ -876,6 +938,9 @@ pub struct ManagerHandle {
     tasks: BTreeMap<ControllerName, JoinHandle<RunResult>>,
     leader_task: Option<LeaderTask>,
     global: ShutdownController,
+    /// Stops the leader-election loop (manager shutdown, or every
+    /// controller stopped individually).
+    elector_stop: ShutdownController,
     informers: Option<FactoryHandle>,
     /// Keeps the shared informer factory alive (dropping it cancels its informers).
     _factory: Box<dyn core::any::Any + Send + Sync>,
@@ -958,11 +1023,20 @@ impl ManagerHandle {
     /// Only that controller's own stop signal fires: the shared leadership
     /// [`LeaseTerm`] is never revoked and sibling controllers keep running
     /// in the same term. A stopped controller is not restarted in later
-    /// terms.
+    /// terms. Once EVERY controller has been stopped the leader election is
+    /// cancelled and the Lease released (the manager has nothing left to
+    /// lead), so the elector never spins re-acquiring an idle Lease.
     pub async fn stop_controller(&mut self, name: ControllerName) -> Option<RunResult> {
         let e = self.entries.iter().find(|e| e.name == name)?;
         e.stopped.store(true, Ordering::Release);
         e.stop.shutdown();
+        if self
+            .entries
+            .iter()
+            .all(|e| e.stopped.load(Ordering::Acquire))
+        {
+            self.elector_stop.shutdown();
+        }
         if let Some(task) = self.tasks.remove(&name) {
             return Some(join_result(task.await));
         }
@@ -976,6 +1050,7 @@ impl ManagerHandle {
     /// lease — any release failure is reported), and the shared informers.
     pub async fn shutdown(mut self) -> ShutdownReport {
         self.global.shutdown();
+        self.elector_stop.shutdown();
         for e in self.entries.iter() {
             e.stopped.store(true, Ordering::Release);
             e.stop.shutdown();

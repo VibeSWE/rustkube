@@ -149,14 +149,21 @@ fn all_rs<'a>(old: &'a [RsObj], new_rs: Option<&'a RsObj>) -> Vec<&'a ReplicaSet
         .collect()
 }
 
-/// Upstream `GetTerminatingReplicaCountForReplicaSets`: sum of every owned
-/// ReplicaSet's `status.terminatingReplicas` (`None` while any ReplicaSet has
-/// not reported it yet).
+/// Upstream `GetTerminatingReplicaCountForReplicaSets`
+/// (`deployment_util.go`): sum of every owned ReplicaSet's
+/// `status.terminatingReplicas`. A ReplicaSet the controller has never synced
+/// (`observedGeneration == 0` and no `terminatingReplicas`) contributes
+/// nothing; any SYNCED ReplicaSet that has not reported the field makes the
+/// sum unknown (`None`).
 #[must_use]
 pub fn terminating_replica_sum<'a>(rss: impl IntoIterator<Item = &'a ReplicaSet>) -> Option<i32> {
     let mut sum = 0i32;
     for rs in rss {
-        sum = sum.saturating_add(rs.status.terminating_replicas?);
+        match rs.status.terminating_replicas {
+            None if rs.status.observed_generation == 0 => {}
+            None => return None,
+            Some(n) => sum = sum.saturating_add(n),
+        }
     }
     Some(sum)
 }
@@ -1216,6 +1223,24 @@ pub type SharedDeployment = Arc<DObj>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R2 P2-8: a never-synced ReplicaSet (`observedGeneration == 0`, no
+    /// `terminatingReplicas`) does not drop an existing count; a synced one
+    /// that has not reported the field makes the sum unknown.
+    #[test]
+    fn r2_p2_8_terminating_sum_skips_never_synced_replica_sets() {
+        let mut old = ReplicaSet::default();
+        old.status.observed_generation = 3;
+        old.status.terminating_replicas = Some(2);
+        let fresh = ReplicaSet::default();
+        assert_eq!(terminating_replica_sum([&old, &fresh]), Some(2));
+        let mut synced_unreported = ReplicaSet::default();
+        synced_unreported.status.observed_generation = 1;
+        assert_eq!(terminating_replica_sum([&old, &synced_unreported]), None);
+        let mut fresh_reported = ReplicaSet::default();
+        fresh_reported.status.terminating_replicas = Some(1);
+        assert_eq!(terminating_replica_sum([&old, &fresh_reported]), Some(3));
+    }
 
     #[test]
     fn calculate_status_sets_available_condition() {

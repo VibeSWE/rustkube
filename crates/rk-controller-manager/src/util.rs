@@ -240,6 +240,12 @@ pub fn is_pod_ready(pod: &Pod) -> bool {
 }
 
 /// `podutil.IsPodAvailable(pod, minReadySeconds, now)`.
+///
+/// `now` is truncated to whole seconds ([`now_time`]); upstream's
+/// `lastTransitionTime + minReadySeconds < now` against a sub-second `now`
+/// holds from the instant `t + minReadySeconds` on, i.e. at whole-second
+/// precision `ready_at + minReadySeconds <= now`. A zero / unset
+/// `lastTransitionTime` is never Available (when `minReadySeconds > 0`).
 #[must_use]
 pub fn is_pod_available(pod: &Pod, min_ready_seconds: i32, now: Time) -> bool {
     let Some(ready_at) = pod_ready_time(pod) else {
@@ -248,7 +254,7 @@ pub fn is_pod_available(pod: &Pod, min_ready_seconds: i32, now: Time) -> bool {
     if min_ready_seconds <= 0 {
         return true;
     }
-    !ready_at.is_zero() && time_add_secs(ready_at, i64::from(min_ready_seconds)) < now
+    !ready_at.is_zero() && time_add_secs(ready_at, i64::from(min_ready_seconds)) <= now
 }
 
 /// `controller.IsPodActive`: not terminal and not being deleted.

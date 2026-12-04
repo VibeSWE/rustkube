@@ -13,14 +13,21 @@
 //! server, which validates it atomically with the mutation (commit-boundary
 //! fencing). Managers built with `ControllerManager::new_fenced` (or
 //! `with_fencing`) use the fenced variant by default.
+//!
+//! Collection deletes (`deletecollection`, [`DeleteCollectionSink`]) have no
+//! commit-boundary fenced verb, so every elected variant gates them
+//! pre-dispatch only; the Namespace controller therefore uses them solely for
+//! resources that cannot be listed (and so cannot be deleted item by item).
 
 use core::fmt;
+use core::future::Future;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use rk_api_meta::Status;
 use rk_client_api::{
-    CollectionRef, ContentFormat, CreateOptions, DeleteOptions, DeleteResult, EncodedBody,
-    ObjectRef, PatchBody, PatchOptions, RawObject, RequestContext, RkClient, Subresource,
-    UpdateOptions,
+    ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
+    DeleteOptions, DeleteResult, EncodedBody, ObjectRef, PatchBody, PatchOptions, RawObject,
+    RequestContext, RkClient, Subresource, UpdateOptions,
 };
 use rk_controller_runtime::{
     ControllerError, DryRunWriteSink, FencedWriteClient, FencedWriteSink, FencingToken, LeaseTerm,
@@ -172,6 +179,9 @@ pub enum ManagerWriteSink<C, F = NoFencing> {
     Fenced {
         /// Commit-boundary fencing client.
         client: F,
+        /// Plain API client (used only for verbs without a fenced form,
+        /// i.e. collection deletes, behind the term's pre-dispatch gate).
+        api: C,
         /// Current leadership term.
         slot: TermSlot,
     },
@@ -215,7 +225,7 @@ macro_rules! dispatch {
                 let $s = &LiveWriteSink::new(client.clone()).with_lease_term(slot.current()?);
                 $call.await
             }
-            Self::Fenced { client, slot } => {
+            Self::Fenced { client, slot, .. } => {
                 let $s = &FencedWriteSink::new(client.clone(), slot.current()?);
                 $call.await
             }
@@ -308,5 +318,63 @@ where
         opts: &PatchOptions,
     ) -> Result<RawObject, ControllerError> {
         dispatch!(self, s => s.patch_subresource(ctx, target, subresource, patch, opts))
+    }
+}
+
+/// `deletecollection` through the manager's write path (upstream
+/// `NamespacedResourcesDeleter.deleteCollection`).
+pub trait DeleteCollectionSink: WriteSink {
+    /// Deletes every object of `collection` matching `opts`.
+    fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> impl Future<Output = Result<(), ControllerError>> + Send;
+}
+
+#[cold]
+#[inline(never)]
+fn dry_run_no_collection_delete() -> ControllerError {
+    ControllerError::from(ClientError::from_status(Status {
+        status: "Failure".to_owned(),
+        message: "deletecollection is not recorded in dry-run mode; delete items individually"
+            .to_owned(),
+        reason: "MethodNotAllowed".to_owned(),
+        code: 405,
+        ..Status::default()
+    }))
+}
+
+impl<C, F> DeleteCollectionSink for ManagerWriteSink<C, F>
+where
+    C: RkClient + Clone,
+    F: FencedWriteClient + Clone,
+{
+    async fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> Result<(), ControllerError> {
+        let client = match self {
+            Self::Live(s) => s.client(),
+            Self::Leased { client, slot } => {
+                slot.current()?.check_write_gate()?;
+                client
+            }
+            Self::Fenced { api, slot, .. } => {
+                slot.current()?.check_write_gate()?;
+                api
+            }
+            // Dry-run answers "not supported" so callers fall back to
+            // per-item deletes, which ARE recorded.
+            Self::DryRun(_) => return Err(dry_run_no_collection_delete()),
+        };
+        client
+            .delete_collection(ctx, collection, opts)
+            .await
+            .map(|_| ())
+            .map_err(ControllerError::from)
     }
 }

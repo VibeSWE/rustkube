@@ -13,6 +13,13 @@
 //! [`tokio::sync::watch`] channel ([`ResourceRegistry::subscribe`]) so the
 //! garbage collector attaches a metadata monitor for kinds registered at any
 //! time (upstream `GraphBuilder.syncMonitors` on discovery changes).
+//!
+//! Registration hooks ([`ResourceRegistry::add_register_hook`]) run
+//! SYNCHRONOUSLY inside [`ResourceRegistry::register`], while the registry's
+//! write lock is still held, i.e. strictly before any reader can observe the
+//! new kind. The garbage collector uses this to raise its initial-sync gate
+//! for the new kind before `register()` returns, so no foreground owner can
+//! be finalized before the new kind's existing blockers are listed.
 
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -145,10 +152,25 @@ pub const BUILTIN_RESOURCES: &[(&str, &str, &str, &str, bool)] = &[
     ),
 ];
 
-#[derive(Debug, Default)]
+/// Hook invoked synchronously by [`ResourceRegistry::register`] (with the
+/// registry write lock held) for every registered resource.
+pub type RegisterHook = Arc<dyn Fn(&ResourceInfo) + Send + Sync>;
+
+#[derive(Default)]
 struct RegistryState {
     resources: Vec<ResourceInfo>,
     discovery_error: Option<String>,
+    hooks: Vec<RegisterHook>,
+}
+
+impl core::fmt::Debug for RegistryState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RegistryState")
+            .field("resources", &self.resources)
+            .field("discovery_error", &self.discovery_error)
+            .field("hooks", &self.hooks.len())
+            .finish()
+    }
 }
 
 /// Shared, cloneable resource registry.
@@ -186,13 +208,30 @@ impl ResourceRegistry {
 
     /// Registers (or replaces) a resource and notifies subscribers (the
     /// garbage collector attaches a monitor for it, even while running).
+    ///
+    /// Every [registration hook](Self::add_register_hook) runs before this
+    /// returns and before any reader can observe `info`.
     pub fn register(&self, info: ResourceInfo) {
         {
             let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            for hook in &st.hooks {
+                hook(&info);
+            }
             st.resources.retain(|r| r.gvr != info.gvr);
             st.resources.push(info);
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Installs `hook`, run synchronously by every later
+    /// [`Self::register`] (under the registry write lock, so `hook` must not
+    /// call back into this registry).
+    pub fn add_register_hook(&self, hook: RegisterHook) {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hooks
+            .push(hook);
     }
 
     /// Subscribes to registration changes (the value is a generation counter).
@@ -289,5 +328,25 @@ mod tests {
         assert!(rx.has_changed().unwrap_or(false));
         assert_eq!(*rx.borrow_and_update(), 1);
         assert_eq!(reg.all().len(), 1);
+    }
+
+    #[test]
+    fn register_hooks_run_before_register_returns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg = ResourceRegistry::empty();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::clone(&seen);
+        reg.add_register_hook(Arc::new(move |info: &ResourceInfo| {
+            assert_eq!(info.kind, "Widget");
+            s2.fetch_add(1, Ordering::SeqCst);
+        }));
+        reg.register(ResourceInfo::new(
+            "example.com",
+            "v1",
+            "widgets",
+            "Widget",
+            true,
+        ));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 }
