@@ -90,6 +90,7 @@ members = [
     "crates/rk-admission",
     "crates/rk-authz-eval",
     "crates/rk-authz",
+    "crates/rk-apf",
     "crates/rk-mvcc-cacher",
     "crates/rk-wire",
     "crates/rk-wal",
@@ -167,6 +168,7 @@ default-members = [
     "crates/rk-admission",
     "crates/rk-authz-eval",
     "crates/rk-authz",
+    "crates/rk-apf",
     "crates/rk-mvcc-cacher",
     "crates/rk-wire",
     "crates/rk-wal",
@@ -243,6 +245,7 @@ rk-admission = { path = "crates/rk-admission" }
 rk-authn = { path = "crates/rk-authn" }
 rk-authz-eval = { path = "crates/rk-authz-eval" }
 rk-authz = { path = "crates/rk-authz" }
+rk-apf = { path = "crates/rk-apf" }
 rk-client-remote = { path = "crates/rk-client-remote" }
 rk-apiserver = { path = "crates/rk-apiserver" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
