@@ -644,8 +644,8 @@
   title: Scheduler framework, queues and core plugins
   phase: 1
   track: '05'
-  status: in-progress
-  owner: opus-5.5 (wave-5)
+  status: done
+  owner: opus-5.5 + neon-4 (wave-5)
   depends_on:
   - rk-informer
   - rk-client-api
@@ -664,6 +664,7 @@
   - fable
   - neon
   - astra
+  notes: "Landed in 4a10b75 (rk-scheduler-core opt-level=3 zero-alloc kernel + rk-scheduler with Fit, NodeName, NodeAffinity, TaintToleration, InterPodAffinity, PodTopologySpread, preemption, async bind via pods/binding, sealed-floor RvTracker tombstones, Astra 6.2 R6 approved, 119/119 crate tests, MSRV 1.85.0, 1,705/1,705 ci-tier1.sh green)."
 - id: dogfood-scheduler-on-k3s
   kind: test-gate
   title: rk-scheduler as secondary scheduler on live K3s
