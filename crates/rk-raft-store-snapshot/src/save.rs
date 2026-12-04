@@ -3,7 +3,7 @@
 //!
 //! | mode | how | sees | touches the data dir |
 //! | :--- | :--- | :--- | :--- |
-//! | cold | `RaftStore::open_linux` (exclusive `flock`, checkpoint + WAL replay) | every acknowledged write | like a restart: one term-start `Noop` (never while another process holds the lock: refused) |
+//! | cold | `RaftStore::open_linux_pinned` on fds of the locked data dir (exclusive `flock`, checkpoint + WAL replay; a restored data dir: the strict, manifest-verified open of `open_restored_single_voter`) | every acknowledged write | like a restart: one term-start `Noop` (never while another process holds the lock: refused) |
 //! | checkpoint-only | reads the newest valid `checkpoint-*.chk` | state at that checkpoint's index (not the WAL tail after it) | never (safe next to a running store) |
 //! | live | `RaftStore::mvcc().snapshot()` in-process | the applied head, point-in-time | never (zero-stall `Arc` snapshot) |
 //!
@@ -21,10 +21,8 @@
 //! `k8s:enc:` envelopes stay encrypted and no KMS / AEAD key is ever consulted.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rk_mvcc_cacher::Snapshot;
@@ -296,36 +294,25 @@ fn identity_for(src: &SourceDir, opts: &SaveOptions) -> Result<SourceIdentity> {
     Ok(id)
 }
 
-/// [`ErrorKind::Refused`] unless `src.path` and its `rk-wal` still name the pinned
-/// source directory (checked once the opened store holds the `rk-wal` lock).
-fn same_dir_after_open(src: &SourceDir, wal_dir: &Path) -> Result<()> {
-    let pinned_wal = src.subdir(WAL_SUBDIR, "WAL directory")?;
-    let same = crate::fsx::path_id(&src.path)? == Some(src.id)
-        && crate::fsx::path_id(wal_dir)? == Some(crate::fsx::fd_id(pinned_wal.as_fd(), wal_dir)?);
-    if same {
-        Ok(())
-    } else {
-        Err(err(
-            ErrorKind::Refused,
-            format!(
-                "data dir `{}` was replaced while the save opened it",
-                src.path.display()
-            ),
-        ))
-    }
-}
-
 /// The ring geometry of an existing WAL directory (read-only): `slots` = highest
 /// `seg-NNNN.wal` + 1 (every slot below it must be present: [`ErrorKind::Corrupt`]
 /// otherwise), `segment_len` = their common length. Opening with anything else
 /// would grow (write) or be refused, so the cold save never guesses.
 pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
+    let fd = crate::fsx::open_dir_path(wal_dir, false)
+        .map_err(|e| io_err("read WAL directory", wal_dir, e.into()))?;
+    infer_wal_geometry_at(fd.as_fd(), wal_dir)
+}
+
+/// [`infer_wal_geometry`] of the already pinned WAL directory `dir` (`wal_dir` only
+/// names it in errors): listed and `fstatat`ed relative to the fd, never by path.
+pub(crate) fn infer_wal_geometry_at(
+    dir: std::os::fd::BorrowedFd<'_>,
+    wal_dir: &Path,
+) -> Result<Geometry> {
     let mut slots_seen: BTreeSet<u32> = BTreeSet::new();
     let mut seg_len: Option<u64> = None;
-    let rd = fs::read_dir(wal_dir).map_err(|e| io_err("read WAL directory", wal_dir, e))?;
-    for entry in rd {
-        let entry = entry.map_err(|e| io_err("read WAL directory", wal_dir, e))?;
-        let name = entry.file_name();
+    for name in list_names(dir, wal_dir)? {
         let slot = match parse_segment_name(name.as_bytes()) {
             None => continue,
             Some(SegmentName::NonCanonical) => {
@@ -336,21 +323,27 @@ pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
             }
             Some(SegmentName::Slot(s)) => s,
         };
-        let path = entry.path();
-        let m = fs::symlink_metadata(&path).map_err(|e| io_err("stat", &path, e))?;
-        if !m.is_file() {
+        let path = wal_dir.join(&name);
+        let st = crate::fsx::stat_at(dir, &name, &path)?.ok_or_else(|| {
+            err(
+                ErrorKind::Refused,
+                format!("WAL segment `{}` vanished", path.display()),
+            )
+        })?;
+        if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
             return Err(err(
                 ErrorKind::Refused,
                 format!("WAL segment `{}` is not a regular file", path.display()),
             ));
         }
-        if seg_len.is_some_and(|l| l != m.len()) {
+        let len = u64::try_from(st.st_size).unwrap_or(0);
+        if seg_len.is_some_and(|l| l != len) {
             return Err(err(
                 ErrorKind::Refused,
                 "WAL segments have different lengths",
             ));
         }
-        seg_len = Some(m.len());
+        seg_len = Some(len);
         slots_seen.insert(slot);
     }
     let (Some(&slot), Some(segment_len)) = (slots_seen.last(), seg_len) else {
@@ -381,10 +374,23 @@ pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
 
 /// Cold save: pins `data_dir`, takes its parent's and its own exclusive `flock`s (a
 /// concurrent `restore --force` or manifest-aware open makes this
-/// [`ErrorKind::Refused`]) and re-verifies the path under them, then opens it
-/// exclusively (`rk-wal`'s `flock`; a running store makes this [`ErrorKind::Refused`]
-/// before anything is touched), recovers checkpoint + WAL exactly like a restart,
-/// captures the recovered state, shuts the store down, then writes the archive.
+/// [`ErrorKind::Refused`]) and re-verifies the path under them, then opens the store
+/// **through descriptors pinned relative to that locked fd** — `rk-wal` and
+/// `rk-checkpoints` are never resolved by path again, so re-pointing an ancestor symlink
+/// alias cannot redirect the save to another data dir (Astra 6.2 R4 P1-2) — exclusively
+/// (`rk-wal`'s `flock`; a running store makes this [`ErrorKind::Refused`] before
+/// anything is touched), recovers checkpoint + WAL exactly like a restart, captures the
+/// recovered state, shuts the store down, then writes the archive.
+///
+/// **A restored data dir** (one holding `rk-cluster.manifest`) is opened exactly like
+/// [`crate::open_restored_single_voter`] opens it (Astra 6.2 R4 P1-3): the restored
+/// checkpoint pre-check (exact `bootstrap_checkpoint_sha256`, or continuity of a later
+/// checkpoint), the strict, non-destructive store open and the post-open check that the
+/// store loaded exactly that checkpoint and stands at or above the restored head and
+/// compaction floor. A restored voter whose bootstrap checkpoint is unreadable or does
+/// not match its manifest — e.g. one whose first startup stopped after allocating its
+/// WAL ring, before any commit — therefore fails closed: no archive is written (never a
+/// checksummed empty backup carrying the restored cluster's identity).
 ///
 /// The recorded `(source_term, source_applied_index)` is the open's term-start `Noop`
 /// entry — `(OpenReport::term, OpenReport::last_replayed_index + 1)` — the exact log
@@ -402,17 +408,21 @@ pub fn save_data_dir(
     drop(src.subdir(WAL_SUBDIR, "WAL directory")?);
     drop(src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?);
     out.refuse_inside(&src)?;
-    let identity = identity_for(&src, opts)?;
     // Astra 6.2 R3 P1-3: lock the parent, then the pinned data dir (global lock order),
-    // and re-verify under both locks that the path still names the pinned directory and
-    // its `rk-wal` before anything opens them by path. A forced restore holds the parent
-    // lock across its exchange, so the path cannot be swapped until this lock drops.
+    // and re-verify under both locks that the path still names the pinned directory. A
+    // forced restore holds the parent lock across its exchange, so the pinned directory
+    // cannot be swapped until this lock drops; everything below is fd-relative.
     let fd = src
         .fd
         .try_clone()
         .map_err(|e| io_err("duplicate data dir fd", data_dir, e))?;
     let lock = DataDirLock::lock_pinned(fd, data_dir)?;
-    let geometry = infer_wal_geometry(&wal_dir)?;
+    let identity = identity_for(&src, opts)?;
+    let manifest = restored_manifest(&src)?;
+    let geometry = {
+        let wal_fd = src.subdir(WAL_SUBDIR, "WAL directory")?;
+        infer_wal_geometry_at(wal_fd.as_fd(), &wal_dir)?
+    };
     let wal = LinuxStoreConfig {
         geometry,
         sync: dopts.sync,
@@ -423,15 +433,18 @@ pub fn save_data_dir(
         checkpoint_every_entries: 0,
         ..dopts.raft
     };
-    lock.verify_pinned(data_dir)?;
-    let (store, report) = RaftStore::open_linux(wal, &ckpt_dir, raft)
-        .map_err(|e| store_err("open source store", &e))?;
-    // The store opened `data_dir` by path: make sure it is still the pinned directory the
-    // identity came from (a forced restore may have exchanged it in between).
-    if let Err(e) = same_dir_after_open(&src, &wal_dir) {
-        store.shutdown();
-        return Err(e);
-    }
+    crate::fsx::fault::hit("save:before-store", data_dir)?;
+    let (store, report) = match &manifest {
+        Some(m) => crate::open_restored_pinned(&lock, data_dir, m, wal, raft)?,
+        None => {
+            let wal_fd = src.subdir(WAL_SUBDIR, "WAL directory")?;
+            let ck_fd = src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?;
+            // Both leaves exist: re-`fsync` their parent (what `create_dir_durable` did).
+            crate::fsx::sync_fd(src.fd.as_fd(), data_dir)?;
+            RaftStore::open_linux_pinned(wal, wal_fd, ck_fd, ckpt_dir, raft)
+                .map_err(|e| store_err("open source store", &e))?
+        }
+    };
     let captured = consistent_capture(&store);
     store.shutdown();
     drop(store);
@@ -449,6 +462,17 @@ pub fn save_data_dir(
         source: SourceKind::DataDir,
     };
     save_to(&out, path, &Entries::Snap(&snap), &meta, &identity, opts)
+}
+
+/// The pinned data dir's `rk-cluster.manifest`, when it has one (a restored data dir).
+fn restored_manifest(src: &SourceDir) -> Result<Option<ClusterManifest>> {
+    let present =
+        crate::fsx::stat_at(src.fd.as_fd(), MANIFEST_FILE, &src.path.join(MANIFEST_FILE))?
+            .is_some();
+    if !present {
+        return Ok(None);
+    }
+    ClusterManifest::load_at(src.fd.as_fd(), &src.path).map(Some)
 }
 
 /// Read-only save from the newest checkpoint of `data_dir` that reads and verifies
@@ -521,6 +545,8 @@ pub fn save_checkpoint_only(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use std::fs;
+
     use bytes::Bytes;
     use rk_raft_store::CheckpointMeta;
     use rk_raft_store::checkpoint::{checkpoint_file_name, encode_checkpoint};
@@ -559,6 +585,7 @@ mod tests {
             restored_compacted_rev: Revision(0),
             restore_term: 1,
             restore_index: 1,
+            bootstrap_checkpoint_sha256: [0; 32],
         };
         fs::write(at.join(MANIFEST_FILE), m.encode().unwrap()).unwrap();
     }

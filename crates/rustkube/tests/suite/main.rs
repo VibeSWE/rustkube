@@ -579,3 +579,110 @@ fn save_identity_flags_merge_with_the_data_dir_manifest() {
     assert_eq!(o.code, 4, "{}", o.stdout);
     assert!(!root.join("again").exists());
 }
+
+/// Astra 6.2 R4 P1-3: a restored voter whose first startup stopped right after
+/// allocating its WAL ring (zero committed entries) and whose bootstrap checkpoint then
+/// became unreadable (corrupt; or `chmod 000`) must never be cold-saved as a
+/// checksummed **empty** archive carrying the restored cluster's identity: `save
+/// --data-dir` runs the restored-manifest checks and fails closed, writing no archive.
+/// With the checkpoint intact, the same voter saves every restored key.
+#[test]
+fn cold_save_of_a_restored_voter_with_an_unreadable_checkpoint_writes_nothing() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use rk_wal::BlockStore as _;
+    let root = test_dir("restored-cold-save");
+    let (src, expected) = source(&root);
+    let snap = root.join("backup.rksnap");
+    let mut args = vec!["ctl", "snapshot", "save", s(&snap), "--data-dir", s(&src)];
+    args.extend(SAVE_FLAGS);
+    assert_eq!(cli(&args).code, 0);
+    let d = root.join("restored");
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "restore",
+        s(&snap),
+        "--data-dir",
+        s(&d),
+        "--name",
+        "n1",
+        "--initial-cluster",
+        "n1=https://10.0.0.1:2380",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    // The interrupted first startup: the WAL ring is allocated, nothing committed.
+    {
+        let mut w = rk_wal::LinuxDirectStore::open(LinuxStoreConfig {
+            dir: d.join("rk-wal"),
+            ..wal()
+        })
+        .unwrap();
+        w.prepare_for_writes().unwrap();
+    }
+    assert_eq!(fs::read_dir(d.join("rk-wal")).unwrap().count(), 4);
+    let ck = d
+        .join("rk-checkpoints")
+        .join("checkpoint-00000000000000000001.chk");
+    let good = fs::read(&ck).unwrap();
+    let save = |out: &Path| {
+        let mut args = vec!["ctl", "snapshot", "save", s(out), "--data-dir", s(&d)];
+        args.extend(SAVE_FLAGS);
+        cli(&args)
+    };
+    // 1. Corrupt bootstrap checkpoint: refused as corrupt, no archive.
+    let mut bad = good.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0x40;
+    fs::write(&ck, &bad).unwrap();
+    let out = root.join("corrupt.rksnap");
+    let o = save(&out);
+    assert_eq!(o.code, 3, "{}{}", o.stdout, o.stderr);
+    assert!(
+        !out.exists(),
+        "no archive for a restored voter that lost its state"
+    );
+    assert_eq!(fs::read(&ck).unwrap(), bad, "checkpoint left as it was");
+    // 2. Unreadable (`chmod 000`) bootstrap checkpoint: fails, no archive (not as root).
+    fs::write(&ck, &good).unwrap();
+    let root_user = fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
+    if !root_user {
+        fs::set_permissions(&ck, fs::Permissions::from_mode(0o000)).unwrap();
+        let out = root.join("unreadable.rksnap");
+        let o = save(&out);
+        fs::set_permissions(&ck, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_ne!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert!(!out.exists());
+        assert_eq!(fs::read(&ck).unwrap(), good, "checkpoint untouched");
+    }
+    let manifest = d.join("rk-cluster.manifest");
+    let m = ClusterManifest::load(&d).unwrap();
+    let text = fs::read_to_string(&manifest).unwrap();
+    // 3. Intact: every restored key at the restored head (the manifest is untouched).
+    let out = root.join("ok.rksnap");
+    let o = save(&out);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let (st, _) = {
+        let restored = root.join("again");
+        let o = cli(&[
+            "ctl",
+            "snapshot",
+            "restore",
+            s(&out),
+            "--data-dir",
+            s(&restored),
+            "--name",
+            "n1",
+            "--initial-cluster",
+            "n1=https://10.0.0.1:2380",
+        ]);
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let (_, st, rep) =
+            open_restored_single_voter(&restored, wal(), RaftConfig::default()).unwrap();
+        (st, rep)
+    };
+    assert_eq!(dump(&st), expected);
+    st.shutdown();
+    assert_eq!(ClusterManifest::load(&d).unwrap(), m);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), text);
+}

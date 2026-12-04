@@ -15,9 +15,10 @@
 //!   `flock(2)`s, always taken in one global order — the data dir's **parent**, the data
 //!   dir inode, its `rk-wal` directory (the lock `rk-wal`'s `LinuxDirectStore::open`
 //!   takes). `restore` holds every target's parent lock across all of its swaps;
-//!   [`crate::open_restored_single_voter`] and a cold save hold parent + data-dir lock and
-//!   re-verify `stat(path) == fstat(fd)` under them before their path-based
-//!   `RaftStore::open`, so a path can never be exchanged out from under an open.
+//!   [`crate::open_restored_single_voter`] and a cold save hold parent + data-dir lock,
+//!   re-verify `stat(path) == fstat(fd)` under them and then open the store **through
+//!   descriptors** (`rk-wal` / `rk-checkpoints` `openat`ed relative to the locked fd), so
+//!   neither an exchange nor a re-pointed ancestor symlink can redirect an open.
 //! * [`rename_in`]: Linux `renameat2` (plain, `RENAME_EXCHANGE`, `RENAME_NOREPLACE`)
 //!   inside one pinned parent fd — the same fd that is `fsync`ed afterwards — so a forced
 //!   restore never has a window in which the data dir path is missing and re-pointing a
@@ -34,7 +35,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
 use rustix::fs::CWD;
-use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat, StatxFlags,
+};
 use rustix::io::Errno;
 
 use crate::error::{ErrorKind, Result, err, io_err};
@@ -151,6 +154,23 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 pub(crate) fn sync_fd(fd: BorrowedFd<'_>, display: &Path) -> Result<()> {
     fault::note_sync(display);
     rustix::fs::fsync(fd).map_err(|e| io_err("fsync directory", display, e.into()))
+}
+
+/// `fsync(2)` the parent (`..`, by descriptor) of the pinned directory `fd`; `display`
+/// names `fd` in errors.
+pub(crate) fn sync_parent_fd(fd: BorrowedFd<'_>, display: &Path) -> Result<()> {
+    let parent = parent_of(display);
+    let p = open_dir_at(fd, "..", &parent)?;
+    sync_fd(p.as_fd(), &parent)
+}
+
+/// The kernel's current absolute path of the pinned directory `fd`
+/// (`/proc/self/fd/<n>`), or `None` when it cannot be resolved (no `/proc`, or the
+/// directory was removed). Diagnostics only — never used to open anything.
+pub(crate) fn fd_path(fd: BorrowedFd<'_>) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    let p = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()?;
+    (p.is_absolute() && !p.to_string_lossy().ends_with(" (deleted)")).then_some(p)
 }
 
 /// The directory holding `path` (`.` for a bare file name).
@@ -512,7 +532,6 @@ fn exists_refusal(dest: &Path) -> crate::Error {
 #[derive(Debug)]
 pub(crate) struct SourceDir {
     pub(crate) fd: OwnedFd,
-    pub(crate) id: FileId,
     pub(crate) path: PathBuf,
 }
 
@@ -539,10 +558,8 @@ impl SourceDir {
             }
             Err(e) => return Err(io_err("open data dir", path, e.into())),
         };
-        let id = fd_id(fd.as_fd(), path)?;
         Ok(SourceDir {
             fd,
-            id,
             path: path.to_path_buf(),
         })
     }
@@ -576,13 +593,27 @@ pub(crate) const MAX_SCAN_DIRS: usize = 1 << 16;
 /// What [`scan_tree`] found below a root directory.
 #[derive(Debug, Default)]
 pub(crate) struct TreeScan {
-    /// `(dev, ino)` of the root and of every directory below it.
+    /// `(dev, ino)` of the root and of every directory below it (overlap comparisons).
     pub(crate) dirs: HashSet<FileId>,
+    /// Traversal deduplication key of every directory visited: `(mount id, dev, ino)`.
+    visited: HashSet<(u64, FileId)>,
     /// The non-directory identity asked for was found (the walk stopped there).
     pub(crate) found_file: bool,
 }
 
 impl TreeScan {
+    /// Records directory `id` reached on mount `mnt`; `true` when this `(mount, dev,
+    /// ino)` was not visited yet (descend into it). Two bind mounts of one directory
+    /// share `(dev, ino)` but are distinct mounts that may expose **different child
+    /// mounts**, so deduplicating by `(dev, ino)` alone would skip the second one's
+    /// children (Astra 6.2 R4 P2-7); overlap checks keep comparing `(dev, ino)`. A
+    /// bind-mount loop still terminates: each mount's directories are visited once and
+    /// the walk is bounded by [`MAX_SCAN_DIRS`].
+    fn visit(&mut self, mnt: u64, id: FileId) -> bool {
+        self.dirs.insert(id);
+        self.visited.insert((mnt, id))
+    }
+
     /// `true` when any identity of `ids` (e.g. a destination's `..` chain) is a directory
     /// of the scanned tree. A bind mount shares the exact `(dev, ino)` of the directory
     /// it mounts, so a bind mount of a subdirectory (`data/rk-checkpoints`) is caught even
@@ -604,7 +635,7 @@ pub(crate) fn scan_tree(
 ) -> Result<TreeScan> {
     let walk = |e: Errno| io_err("walk directory tree", display, e.into());
     let mut scan = TreeScan::default();
-    scan.dirs.insert(fd_id(root, display)?);
+    scan.visit(mount_id_at(root, c""), fd_id(root, display)?);
     let mut stack: Vec<Dir> = vec![Dir::read_from(root).map_err(walk)?];
     while let Some(top) = stack.last_mut() {
         let Some(entry) = top.next() else {
@@ -631,10 +662,10 @@ pub(crate) fn scan_tree(
             }
             continue;
         }
-        if !scan.dirs.insert(id) {
+        if !scan.visit(mount_id_at(dfd, name), id) {
             continue;
         }
-        if scan.dirs.len() > MAX_SCAN_DIRS {
+        if scan.visited.len() > MAX_SCAN_DIRS {
             return Err(err(
                 ErrorKind::Refused,
                 format!(
@@ -650,6 +681,21 @@ pub(crate) fn scan_tree(
         }
     }
     Ok(scan)
+}
+
+/// The mount ID (`statx(STATX_MNT_ID)`, not following a final symlink) of `name` in
+/// `dir` — of `dir` itself for an empty `name`; `0` when the kernel cannot report it
+/// (pre-5.8: deduplication then degrades to `(dev, ino)`, the previous behaviour).
+fn mount_id_at(dir: BorrowedFd<'_>, name: &CStr) -> u64 {
+    let flags = if name.is_empty() {
+        AtFlags::SYMLINK_NOFOLLOW | AtFlags::EMPTY_PATH
+    } else {
+        AtFlags::SYMLINK_NOFOLLOW
+    };
+    match rustix::fs::statx(dir, name, flags, StatxFlags::MNT_ID) {
+        Ok(x) if x.stx_mask & StatxFlags::MNT_ID.bits() != 0 => x.stx_mnt_id,
+        _ => 0,
+    }
 }
 
 // ------------------------------------------------------------------ output file
@@ -828,9 +874,8 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> Result<()> {
 // 3. `rk-wal` (taken by a restore on each locked target, and by the store itself).
 //
 // A forced restore holds (1) across **every** `RENAME_EXCHANGE`; a manifest-aware open
-// and a cold save hold (1) + (2) and re-verify `stat(path) == fstat(pinned fd)` under
-// them before the path-based `RaftStore::open`, so the path can never be exchanged out
-// from under that open.
+// and a cold save hold (1) + (2), re-verify `stat(path) == fstat(pinned fd)` under them
+// and then hand the store descriptors opened relative to the pinned fd (never a path).
 
 fn try_flock(fd: &OwnedFd) -> rustix::io::Result<bool> {
     match rustix::fs::flock(fd, FlockOperation::NonBlockingLockExclusive) {
@@ -923,8 +968,8 @@ pub(crate) struct DataDirLock {
 }
 
 impl DataDirLock {
-    /// Opens `dir` (following a symlinked path, exactly as the store's own path-based
-    /// open does) and locks it with [`DataDirLock::lock_pinned`]. A missing directory is
+    /// Opens `dir` (following a symlinked path: the operator's alias is resolved
+    /// **once**, here) and locks it with [`DataDirLock::lock_pinned`]. A missing directory is
     /// [`ErrorKind::Refused`] (nothing to open), a held lock too.
     pub(crate) fn acquire(dir: &Path) -> Result<Self> {
         let fd = match open_dir_path(dir, false) {
@@ -973,8 +1018,8 @@ impl DataDirLock {
     }
 
     /// [`ErrorKind::Refused`] unless `dir`, its `..` and (when present) `dir/rk-wal` still
-    /// name the pinned directories — checked under the held locks right before a
-    /// path-based `RaftStore::open` (Astra 6.2 R3 P1-3).
+    /// name the pinned directories — checked under the held locks when they are taken
+    /// (Astra 6.2 R3 P1-3); everything after that is descriptor-relative.
     pub(crate) fn verify_pinned(&self, dir: &Path) -> Result<()> {
         if path_id(dir)? != Some(self.id) {
             return Err(replaced(dir));
@@ -1123,7 +1168,10 @@ impl Drop for TargetLock {
 }
 
 /// Removes the empty `rk-wal` a [`TargetLock`] created inside the locked directory
-/// `dir` (now at `location`) and `fsync`s `dir`; the error names what to remove by hand.
+/// `dir` (now at `location`) and `fsync`s `dir`. The two failures are told apart (Astra
+/// 6.2 R4 P2-8): a failed **removal** names the exact directory to remove by hand; a
+/// failed `fsync` **after** a successful removal says the removal happened but may not
+/// be durable yet (nothing to remove by hand — `sync` `location`).
 fn remove_created_wal(dir: BorrowedFd<'_>, location: &Path) -> Result<()> {
     let wal_path = location.join(WAL_SUBDIR);
     fault::hit("tlock:remove-wal", &wal_path)
@@ -1131,7 +1179,6 @@ fn remove_created_wal(dir: BorrowedFd<'_>, location: &Path) -> Result<()> {
             rustix::fs::unlinkat(dir, WAL_SUBDIR, AtFlags::REMOVEDIR)
                 .map_err(|e| io_err("remove directory", &wal_path, e.into()))
         })
-        .and_then(|()| sync_fd(dir, location))
         .map_err(|e| {
             err(
                 e.kind(),
@@ -1139,6 +1186,18 @@ fn remove_created_wal(dir: BorrowedFd<'_>, location: &Path) -> Result<()> {
                     "the empty `{WAL_SUBDIR}` this restore created inside `{}` (to hold the store lock) could not be removed: remove `{}` by hand — everything else in `{}` is exactly the previous contents: {e}",
                     location.display(),
                     wal_path.display(),
+                    location.display()
+                ),
+            )
+        })?;
+    fault::hit("tlock:sync-after-remove", location)
+        .and_then(|()| sync_fd(dir, location))
+        .map_err(|e| {
+            err(
+                e.kind(),
+                format!(
+                    "the empty `{WAL_SUBDIR}` this restore created inside `{}` was removed, but `fsync` of `{}` failed, so the removal may not be durable yet (nothing to remove by hand; `sync` the directory): {e}",
+                    location.display(),
                     location.display()
                 ),
             )
@@ -1179,6 +1238,35 @@ mod tests {
             w.write_all(bytes)
                 .map_err(|e| io_err("write", Path::new("x"), e))
         })
+    }
+
+    /// Astra 6.2 R4 P2-7: traversal deduplicates by `(mount id, dev, ino)` — two bind
+    /// mounts of one directory (same `(dev, ino)`, different mounts, possibly exposing
+    /// different child mounts) are both descended into — while overlap checks keep one
+    /// `(dev, ino)` identity. The real walk reports mount IDs for every directory.
+    #[test]
+    fn subtree_dedup_is_keyed_by_mount_and_inode() {
+        let mut scan = TreeScan::default();
+        let id: FileId = (7, 42);
+        assert!(scan.visit(100, id), "first mount");
+        assert!(
+            scan.visit(200, id),
+            "a second bind mount of it is traversed too"
+        );
+        assert!(
+            !scan.visit(100, id),
+            "the same mount is visited once (loop-safe)"
+        );
+        assert_eq!(scan.dirs.len(), 1, "overlap identity stays (dev, ino)");
+        assert!(scan.hits(&[id]));
+        let dir = scratch("mntid");
+        fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        let fd = open_dir_path(&dir, true).unwrap();
+        let real = scan_tree(fd.as_fd(), &dir, None).unwrap();
+        assert_eq!(real.dirs.len(), 3);
+        assert_eq!(real.visited.len(), 3);
+        let root_mnt = mount_id_at(fd.as_fd(), c"");
+        assert!(real.visited.iter().all(|(m, _)| *m == root_mnt));
     }
 
     /// Another writer publishes `dest` after the up-front check passed but before this
@@ -1399,7 +1487,7 @@ mod tests {
             let mut alias_chain = vec![id_of(alias_of)];
             alias_chain.extend(&root_chain);
             assert!(
-                !alias_chain.contains(&src.id),
+                !alias_chain.contains(&fd_id(src.fd.as_fd(), &src.path).unwrap()),
                 "the `..` chain alone misses it"
             );
             assert!(

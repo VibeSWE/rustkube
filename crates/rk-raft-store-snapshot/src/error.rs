@@ -149,6 +149,22 @@ pub(crate) fn store_err(what: &str, e: &rk_raft_store::Error) -> Error {
     err(ErrorKind::Store, format!("{what}: {e}"))
 }
 
+/// A failure of the `rk-wal` store under a restored / source data dir (a held WAL lock:
+/// [`ErrorKind::Refused`], like [`store_err`]).
+#[cold]
+#[inline(never)]
+pub(crate) fn wal_store_err(what: &str, e: &rk_wal::WalError) -> Error {
+    if e.kind() == rk_wal::WalErrorKind::Locked {
+        return err(
+            ErrorKind::Refused,
+            format!(
+                "{what}: the data dir is locked by a running store (stop it, or save read-only with --from-checkpoint): {e}"
+            ),
+        );
+    }
+    err(ErrorKind::Store, format!("{what}: {e}"))
+}
+
 impl Error {
     /// The category.
     #[must_use]

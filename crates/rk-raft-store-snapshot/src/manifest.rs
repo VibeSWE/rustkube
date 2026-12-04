@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! # rustkube restored-cluster bootstrap manifest (generated; do not edit)
-//! format=1
+//! format=2
 //! cluster_id=5d0c…            fresh identity, never the source cluster's
 //! node_id=b                   this data dir's voter
 //! voter=a=https://10.0.0.1:2380
@@ -15,6 +15,7 @@
 //! restored_compacted_rev=0
 //! restore_term=1
 //! restore_index=1
+//! bootstrap_checkpoint_sha256=4c1e…  SHA-256 of the exact restore checkpoint file bytes
 //! crc32c=1a2b3c4d             CRC32C of every byte above this line
 //! ```
 //!
@@ -23,6 +24,12 @@
 //! `(term, index)` and know the full, explicit peer set: no voter can bootstrap a
 //! divergent single-node cluster, and the fresh `cluster_id` keeps them from ever
 //! talking to the source cluster's members.
+//!
+//! `bootstrap_checkpoint_sha256` cryptographically binds the restore checkpoint's
+//! **contents** (not just its `(term, index, head, compaction floor)` header) to the
+//! manifest: two snapshots with identical headers but different keys or values can
+//! never have their bootstrap checkpoints swapped (Astra 6.2 R4 P1-4). Format 1
+//! manifests (no digest) are refused as [`ErrorKind::Unsupported`]: re-run the restore.
 
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
@@ -35,7 +42,7 @@ use crate::error::{ErrorKind, Result, err, io_err};
 /// Manifest file name inside a data dir.
 pub const MANIFEST_FILE: &str = "rk-cluster.manifest";
 /// Manifest format version.
-pub const MANIFEST_FORMAT: u32 = 1;
+pub const MANIFEST_FORMAT: u32 = 2;
 /// Largest voter set a restore accepts.
 pub const MAX_VOTERS: usize = 9;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -182,6 +189,8 @@ pub struct ClusterManifest {
     pub restore_term: u64,
     /// Raft log index of the restored checkpoint ([`crate::RESTORE_INDEX`]).
     pub restore_index: u64,
+    /// SHA-256 of the restore checkpoint file's exact bytes (identical in every voter).
+    pub bootstrap_checkpoint_sha256: [u8; 32],
 }
 
 impl ClusterManifest {
@@ -240,6 +249,11 @@ impl ClusterManifest {
         );
         push_line(&mut s, "restore_term", &self.restore_term.to_string());
         push_line(&mut s, "restore_index", &self.restore_index.to_string());
+        push_line(
+            &mut s,
+            "bootstrap_checkpoint_sha256",
+            &crate::format::hex(&self.bootstrap_checkpoint_sha256),
+        );
         let crc = crc32c(s.as_bytes());
         push_line(&mut s, "crc32c", &format!("{crc:08x}"));
         Ok(s)
@@ -270,8 +284,10 @@ impl ClusterManifest {
             restored_compacted_rev: Revision(0),
             restore_term: 0,
             restore_index: 0,
+            bootstrap_checkpoint_sha256: [0; 32],
         };
         let mut format = None;
+        let mut digest = false;
         for line in body.lines() {
             if line.starts_with('#') || line.is_empty() {
                 continue;
@@ -290,11 +306,24 @@ impl ClusterManifest {
                 "restored_compacted_rev" => m.restored_compacted_rev = Revision(num()?),
                 "restore_term" => m.restore_term = num()?,
                 "restore_index" => m.restore_index = num()?,
+                "bootstrap_checkpoint_sha256" => {
+                    m.bootstrap_checkpoint_sha256 =
+                        parse_sha256(v).ok_or_else(|| bad("bad bootstrap_checkpoint_sha256"))?;
+                    digest = true;
+                }
                 _ => return Err(bad("unknown key")),
             }
         }
         match format {
             Some(f) if f == u64::from(MANIFEST_FORMAT) => {}
+            Some(f) if f < u64::from(MANIFEST_FORMAT) => {
+                return Err(err(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "cluster manifest format {f} predates the bootstrap checkpoint digest: re-run the restore with this build"
+                    ),
+                ));
+            }
             Some(_) => {
                 return Err(err(
                     ErrorKind::Unsupported,
@@ -302,6 +331,9 @@ impl ClusterManifest {
                 ));
             }
             None => return Err(bad("missing format")),
+        }
+        if !digest {
+            return Err(bad("missing bootstrap_checkpoint_sha256"));
         }
         m.check()
             .map_err(|e| bad(&format!("invalid identity: {}", e.detail())))?;
@@ -333,6 +365,20 @@ impl ClusterManifest {
     }
 }
 
+/// Parses exactly 64 lowercase-or-uppercase hex digits.
+fn parse_sha256(v: &str) -> Option<[u8; 32]> {
+    let raw = v.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+        let s = core::str::from_utf8(pair).ok()?;
+        *o = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
 #[cold]
 #[inline(never)]
 fn not_regular(path: &Path) -> crate::Error {
@@ -359,6 +405,7 @@ mod tests {
             restored_compacted_rev: Revision(0),
             restore_term: 1,
             restore_index: 1,
+            bootstrap_checkpoint_sha256: [0xab; 32],
         }
     }
 
@@ -371,6 +418,42 @@ mod tests {
         let tampered = text.replace("node_id=b", "node_id=c");
         assert_eq!(
             ClusterManifest::parse(&tampered).unwrap_err().kind(),
+            ErrorKind::Corrupt
+        );
+    }
+
+    /// Astra 6.2 R4 P1-4: the digest is mandatory and sealed; a format-1 manifest (which
+    /// never carried it) is refused as unsupported, never accepted without it.
+    #[test]
+    fn bootstrap_digest_is_required_and_sealed() {
+        let text = sample().encode().unwrap();
+        assert!(text.contains(&format!(
+            "bootstrap_checkpoint_sha256={}\n",
+            "ab".repeat(32)
+        )));
+        let reseal = |body: &str| {
+            let crc = crc32c(body.as_bytes());
+            format!("{body}crc32c={crc:08x}\n")
+        };
+        let body = text.split("crc32c=").next().unwrap();
+        let mut without = String::new();
+        for l in body
+            .lines()
+            .filter(|l| !l.starts_with("bootstrap_checkpoint_sha256="))
+        {
+            without.push_str(l);
+            without.push('\n');
+        }
+        let e = ClusterManifest::parse(&reseal(&without)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        let v1 = reseal(&without.replace("format=2", "format=1"));
+        assert_eq!(
+            ClusterManifest::parse(&v1).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let short = reseal(&body.replace(&"ab".repeat(32), &"ab".repeat(31)));
+        assert_eq!(
+            ClusterManifest::parse(&short).unwrap_err().kind(),
             ErrorKind::Corrupt
         );
     }

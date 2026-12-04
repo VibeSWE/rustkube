@@ -1973,6 +1973,7 @@ dependencies = [
  "rk-mvcc-cacher",
  "rk-store-api",
  "rk-wal",
+ "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

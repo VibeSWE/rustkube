@@ -34,9 +34,14 @@
 //! whichever checkpoints a later open selects — even after the newest rots — the WAL
 //! still holds every record above them.
 
-use std::fs::{self, File};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+
+use rustix::fs::{AtFlags, Dir, Mode, OFlags};
 
 use rk_mvcc_cacher::MAX_KEY_VERSION;
 use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
@@ -87,6 +92,37 @@ pub struct Checkpoint {
 
 const _: () = assert!(core::mem::size_of::<CheckpointMeta>() <= 32);
 const _: () = assert!(core::mem::size_of::<Checkpoint>() <= 64);
+
+/// The header revision predicate [`decode_checkpoint`] enforces — a head revision that
+/// fits the fixed-width revision space (`<= MAX_REVISION`) and a compaction floor at or
+/// below it. Exported so streaming verifiers (`rk-raft-store-snapshot`'s restore
+/// preflight) accept **exactly** the checkpoints the store's own decoder accepts (Astra
+/// 6.2 R4 P2-6): one predicate, never two copies that could drift apart.
+#[inline]
+#[must_use]
+pub const fn checkpoint_revisions_valid(current_rev: Revision, compacted_rev: Revision) -> bool {
+    current_rev.is_fixed_width() && compacted_rev.get() <= current_rev.get()
+}
+
+/// The per-entry predicate [`decode_checkpoint`] enforces against the checkpoint head
+/// `current_rev`: `INITIAL_REVISION < create_rev <= mod_rev <= current_rev` and exactly
+/// the versions a write can commit (`1..=rk_mvcc_cacher::MAX_KEY_VERSION`) — every
+/// committed entry checkpoints and restores, nothing else decodes. Shared with streaming
+/// verifiers like [`checkpoint_revisions_valid`].
+#[inline]
+#[must_use]
+pub const fn checkpoint_entry_valid(
+    create_rev: Revision,
+    mod_rev: Revision,
+    version: u64,
+    current_rev: Revision,
+) -> bool {
+    create_rev.get() > INITIAL_REVISION
+        && create_rev.get() <= mod_rev.get()
+        && mod_rev.get() <= current_rev.get()
+        && version >= 1
+        && version <= MAX_KEY_VERSION
+}
 
 /// Appends the encoded checkpoint of `entries` (ascending key order) to `out`.
 pub fn encode_checkpoint(
@@ -141,7 +177,7 @@ pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecEr
     let applied_index = r.u64()?;
     let current_rev = Revision(r.u64()?);
     let raw_compacted_rev = Revision(r.u64()?);
-    if !current_rev.is_fixed_width() || raw_compacted_rev > current_rev {
+    if !checkpoint_revisions_valid(current_rev, raw_compacted_rev) {
         return Err(CodecError::Invalid("checkpoint revisions"));
     }
     // Legacy v1 checkpoints predated `NEVER_COMPACTED` (`0`) and recorded
@@ -174,13 +210,7 @@ pub fn decode_checkpoint(buf: &[u8]) -> core::result::Result<Checkpoint, CodecEr
             mod_rev: Revision(r.u64()?),
             version: r.u64()?,
         };
-        // Exactly the versions a write can commit (`rk_mvcc_cacher::MAX_KEY_VERSION`):
-        // every committed entry checkpoints and restores, nothing else decodes.
-        let sane = e.create_rev.get() > INITIAL_REVISION
-            && e.create_rev <= e.mod_rev
-            && e.mod_rev <= meta.current_rev
-            && (1..=MAX_KEY_VERSION).contains(&e.version);
-        if !sane {
+        if !checkpoint_entry_valid(e.create_rev, e.mod_rev, e.version, meta.current_rev) {
             return Err(CodecError::Invalid("checkpoint entry revisions"));
         }
         if entries.last().is_some_and(|p| p.key >= e.key) {
@@ -385,11 +415,20 @@ pub fn parse_checkpoint_file_name(name: &str) -> Option<(u64, bool)> {
 
 /// Real-filesystem [`CheckpointStore`]: tmp + `sync_all` + `rename` + `fsync(dir)`.
 ///
-/// Blocking `std::fs` I/O: only ever called from the store's dedicated checkpoint /
-/// writer OS threads or from synchronous open, never inside an `async fn`.
+/// **Descriptor-pinned** (Astra 6.2 R4 P1-2): the checkpoint directory is opened **once**
+/// into an fd and every later operation — listing, reading, creating the temp file,
+/// `fsync`ing it, the `rename` into place, `unlink`, the directory `fsync` — runs
+/// `*at(2)` relative to that fd (`O_NOFOLLOW` on every name). No path is ever resolved
+/// again for the store's lifetime, so re-pointing an ancestor symlink alias (voter A →
+/// voter B) can never make a live store publish A's checkpoints into B's directory.
+///
+/// Blocking I/O: only ever called from the store's dedicated checkpoint / writer OS
+/// threads or from synchronous open, never inside an `async fn`.
 #[derive(Debug)]
 pub struct DirCheckpointStore {
+    /// Diagnostics only (never resolved after open).
     dir: PathBuf,
+    fd: OwnedFd,
     owner: u64,
 }
 
@@ -402,6 +441,11 @@ pub struct DirCheckpointOptions {
     pub allow_volatile: bool,
 }
 
+const FILE_RDONLY: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
 impl DirCheckpointStore {
     /// [`Self::open_with`] with the default options (a volatile filesystem is refused).
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
@@ -413,36 +457,54 @@ impl DirCheckpointStore {
     /// exist (no recursive `mkdir -p`, whose intermediate ancestors could survive a crash
     /// unsynced and would never be re-synced on retry), and that parent is **always**
     /// re-`fsync`ed — also when `dir` already exists, because an earlier `mkdir` may have
-    /// crashed before its parent `fsync`. Then refuses a volatile filesystem unless
-    /// `opts.allow_volatile` ([`ErrorKind::VolatileFs`]), sweeps stale `.tmp` files and
-    /// **always** `fsync`s the directory, so a `.chk` whose `rename` was not yet durable
-    /// when a previous run crashed is durable before recovery trusts it as the WAL floor.
-    ///
-    /// **Exclusivity:** the sweep unlinks every `.tmp`, so the caller must already own
-    /// the store exclusively — [`crate::RaftStore::open_linux`] takes `rk-wal`'s
-    /// exclusive `flock` first, so a rejected second opener never reaches this and can
-    /// never unlink the active writer's in-flight temp file.
+    /// crashed before its parent `fsync`. Then opens it (`O_NOFOLLOW`) **once** and
+    /// continues as [`Self::open_pinned`].
     pub fn open_with(dir: impl Into<PathBuf>, opts: DirCheckpointOptions) -> Result<Self> {
         let dir = dir.into();
         rk_wal::device::create_dir_durable(&dir)
             .map_err(|e| crate::error::wal_err("checkpoint dir creation", e))?;
         let fd = rk_wal::device::open_dir(&dir)
             .map_err(|e| crate::error::wal_err("open checkpoint dir", e))?;
+        Self::open_pinned(fd, dir, opts)
+    }
+
+    /// Takes the **already opened** checkpoint directory `fd` (`display` only names it in
+    /// diagnostics; it is never resolved): refuses a volatile filesystem unless
+    /// `opts.allow_volatile` ([`ErrorKind::VolatileFs`]), sweeps stale `.tmp` files and
+    /// **always** `fsync`s the directory, so a `.chk` whose `rename` was not yet durable
+    /// when a previous run crashed is durable before recovery trusts it as the WAL floor.
+    /// The caller owns the leaf's durable creation (its parent `fsync`).
+    ///
+    /// **Exclusivity:** the sweep unlinks every `.tmp`, so the caller must already own
+    /// the store exclusively — [`crate::RaftStore::open_linux`] takes `rk-wal`'s
+    /// exclusive `flock` first, so a rejected second opener never reaches this and can
+    /// never unlink the active writer's in-flight temp file.
+    pub fn open_pinned(
+        fd: OwnedFd,
+        display: impl Into<PathBuf>,
+        opts: DirCheckpointOptions,
+    ) -> Result<Self> {
         let fs = rk_wal::device::fs_kind(&fd)
             .map_err(|e| crate::error::wal_err("checkpoint dir filesystem", e))?;
-        drop(fd);
         if fs.is_volatile() && !opts.allow_volatile {
             return Err(crate::error::err(
                 ErrorKind::VolatileFs,
                 "volatile filesystem (tmpfs/ramfs) cannot host durable checkpoints",
             ));
         }
-        let store = Self { dir, owner: 0 };
-        for entry in fs::read_dir(&store.dir).map_err(|e| io_err("read checkpoint dir", e))? {
-            let entry = entry.map_err(|e| io_err("read checkpoint dir entry", e))?;
-            let name = entry.file_name();
-            if let Some((_, true)) = name.to_str().and_then(parse_checkpoint_file_name) {
-                fs::remove_file(entry.path()).map_err(|e| io_err("sweep stale .tmp", e))?;
+        let store = Self {
+            dir: display.into(),
+            fd,
+            owner: 0,
+        };
+        for (name, is_tmp) in store
+            .names()
+            .map_err(|e| io_err("read checkpoint dir", e))?
+        {
+            if is_tmp {
+                store
+                    .unlink(&name)
+                    .map_err(|e| io_err("sweep stale .tmp", e))?;
             }
         }
         store
@@ -451,18 +513,44 @@ impl DirCheckpointStore {
         Ok(store)
     }
 
-    /// The directory.
+    /// The directory as it was named when opened (diagnostics only: the store never
+    /// resolves it again).
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    fn path(&self, index: u64, tmp: bool) -> PathBuf {
-        self.dir.join(checkpoint_file_name(index, tmp))
+    /// The pinned directory fd every operation runs relative to.
+    #[must_use]
+    pub fn dir_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    /// Every canonical checkpoint name in the pinned directory as `(name, is_tmp)`.
+    fn names(&self) -> io::Result<Vec<(String, bool)>> {
+        let mut out = Vec::new();
+        for entry in Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            if let Some((_, tmp)) = entry
+                .file_name()
+                .to_str()
+                .ok()
+                .and_then(parse_checkpoint_file_name)
+            {
+                if let Ok(name) = entry.file_name().to_str() {
+                    out.push((name.to_owned(), tmp));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn unlink(&self, name: &str) -> io::Result<()> {
+        Ok(rustix::fs::unlinkat(&self.fd, name, AtFlags::empty())?)
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        File::open(&self.dir)?.sync_all()
+        Ok(rustix::fs::fsync(&self.fd)?)
     }
 }
 
@@ -474,19 +562,30 @@ impl CheckpointStore for DirCheckpointStore {
         self.owner
     }
     fn list(&mut self) -> io::Result<Vec<u64>> {
-        let mut out = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let name = entry?.file_name();
-            if let Some((index, false)) = name.to_str().and_then(parse_checkpoint_file_name) {
-                out.push(index);
-            }
-        }
-        Ok(out)
+        Ok(self
+            .names()?
+            .into_iter()
+            .filter(|(_, tmp)| !tmp)
+            .filter_map(|(n, _)| parse_checkpoint_file_name(&n).map(|(i, _)| i))
+            .collect())
     }
 
     fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
-        let f = File::open(self.path(index, false))?;
-        let len = f.metadata()?.len();
+        let name = checkpoint_file_name(index, false);
+        let f = File::from(rustix::fs::openat(
+            &self.fd,
+            name.as_str(),
+            FILE_RDONLY,
+            Mode::empty(),
+        )?);
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint is not a regular file",
+            ));
+        }
+        let len = m.len();
         if len > max_len {
             return Err(too_large());
         }
@@ -500,21 +599,31 @@ impl CheckpointStore for DirCheckpointStore {
     }
 
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
-        let tmp = self.path(index, true);
-        let target = self.path(index, false);
+        let tmp = checkpoint_file_name(index, true);
+        let target = checkpoint_file_name(index, false);
         {
-            let mut f = File::create(&tmp)?;
+            let mut f = File::from(rustix::fs::openat(
+                &self.fd,
+                tmp.as_str(),
+                OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::TRUNC
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )?);
             f.write_all(bytes)?;
             f.sync_all()?;
         }
-        let replaced = fs::symlink_metadata(&target).is_ok();
-        fs::rename(&tmp, &target)?;
+        let replaced =
+            rustix::fs::statat(&self.fd, target.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+        rustix::fs::renameat(&self.fd, tmp.as_str(), &self.fd, target.as_str())?;
         self.sync_dir().map_err(|e| {
             // The file is visible (maybe durably): roll a brand-new one back, best effort.
             // Even a rollback that seems to succeed cannot prove the rename never reached
             // the media after a failed directory `fsync`, so the error stays ambiguous.
             if !replaced {
-                drop(fs::remove_file(&target));
+                drop(self.unlink(&target));
                 drop(self.sync_dir());
             }
             ambiguous_publish(e)
@@ -522,7 +631,7 @@ impl CheckpointStore for DirCheckpointStore {
     }
 
     fn remove(&mut self, index: u64) -> io::Result<()> {
-        match fs::remove_file(self.path(index, false)) {
+        match self.unlink(&checkpoint_file_name(index, false)) {
             Ok(()) => self.sync_dir(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -748,6 +857,48 @@ mod tests {
         s.remove(3).unwrap();
         assert!(s.list().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Astra 6.2 R4 P1-2: the store is opened through a symlink alias `link -> a`; the
+    /// alias is re-pointed at `b` afterwards. Every later publish, list, read, remove and
+    /// directory `fsync` runs relative to the pinned fd: nothing ever lands in `b`.
+    #[test]
+    fn pinned_dir_store_never_follows_a_rotated_alias() {
+        let root = std::env::temp_dir().join(format!("rk-raft-ckpt-pin-{}", std::process::id()));
+        drop(fs::remove_dir_all(&root));
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let mut s = DirCheckpointStore::open_with(link.join("ckpt"), VOLATILE_OK).unwrap();
+        fs::create_dir(b.join("ckpt")).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        s.publish(7, b"seven").unwrap();
+        s.publish(9, b"nine").unwrap();
+        s.remove(7).unwrap();
+        s.sync().unwrap();
+        assert_eq!(s.list().unwrap(), vec![9]);
+        assert_eq!(s.read(9, 64).unwrap(), b"nine");
+        assert!(
+            a.join("ckpt")
+                .join(checkpoint_file_name(9, false))
+                .is_file()
+        );
+        assert_eq!(
+            fs::read_dir(b.join("ckpt")).unwrap().count(),
+            0,
+            "b untouched"
+        );
+        // A symlink planted under a checkpoint name is never followed.
+        std::os::unix::fs::symlink(
+            a.join("ckpt").join(checkpoint_file_name(9, false)),
+            a.join("ckpt").join(checkpoint_file_name(11, false)),
+        )
+        .unwrap();
+        assert!(s.read(11, 64).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

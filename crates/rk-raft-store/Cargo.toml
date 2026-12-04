@@ -15,11 +15,14 @@ publish.workspace = true
 # rustls (ring, TLS 1.3 only at runtime) + rustls-webpki: blocking mTLS peer transport
 # on plain std threads (no async runtime) with per-node SAN identity binding.
 # zstd: InstallSnapshot payload compression (bounded-capacity bulk decode).
+# rustix: fd-relative (`openat` / `renameat` / `unlinkat` / `fsync`) checkpoint directory I/O
+# on one pinned directory fd (the same safe syscall layer rk-wal uses; zero `unsafe`).
 [dependencies]
 rk-store-api.workspace = true
 rk-wal.workspace = true
 rk-mvcc-cacher.workspace = true
 bytes.workspace = true
+rustix.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }

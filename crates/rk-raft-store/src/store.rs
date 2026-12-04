@@ -39,6 +39,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -530,6 +531,30 @@ impl RaftStore {
         };
         let store = LinuxDirectStore::open(wal).map_err(|e| wal_err("open WAL store", e))?;
         let ckpts = DirCheckpointStore::open_with(checkpoint_dir, opts)?;
+        Self::open(store, ckpts, cfg)
+    }
+
+    /// [`Self::open_linux`] on **already opened, descriptor-pinned** directories:
+    /// `wal_dir` (taken over by [`LinuxDirectStore::open_pinned`], which takes its
+    /// exclusive `flock`) and `checkpoint_dir` ([`DirCheckpointStore::open_pinned`]).
+    /// `wal.dir` and `checkpoint_display` only name them in diagnostics — no path is
+    /// resolved, so a caller that pinned both relative to a locked, identity-checked data
+    /// dir fd can never be redirected (and its checkpoint thread never publish elsewhere)
+    /// by an ancestor symlink re-pointed during or after the open (Astra 6.2 R4 P1-2).
+    /// The caller owns both leaves' durable creation (their parent `fsync`).
+    pub fn open_linux_pinned(
+        wal: LinuxStoreConfig,
+        wal_dir: OwnedFd,
+        checkpoint_dir: OwnedFd,
+        checkpoint_display: impl Into<PathBuf>,
+        cfg: RaftConfig,
+    ) -> Result<(Self, OpenReport)> {
+        let opts = DirCheckpointOptions {
+            allow_volatile: wal.allow_volatile,
+        };
+        let store = LinuxDirectStore::open_pinned(wal_dir, wal)
+            .map_err(|e| wal_err("open WAL store", e))?;
+        let ckpts = DirCheckpointStore::open_pinned(checkpoint_dir, checkpoint_display, opts)?;
         Self::open(store, ckpts, cfg)
     }
 

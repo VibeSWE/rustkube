@@ -62,12 +62,12 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use ring::digest;
-use rk_mvcc_cacher::MAX_KEY_VERSION;
 use rk_raft_store::CheckpointMeta;
 use rk_raft_store::checkpoint::{
-    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, checkpoint_file_name, parse_checkpoint_file_name,
+    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, checkpoint_entry_valid, checkpoint_file_name,
+    checkpoint_revisions_valid, parse_checkpoint_file_name,
 };
-use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
+use rk_store_api::{KvEntry, Revision};
 use rk_wal::crc32c_append;
 use rustix::fs::{FileType, RenameFlags};
 
@@ -75,9 +75,9 @@ use crate::error::{ErrorKind, Result, err, io_err};
 use crate::format::{SnapshotHeader, SnapshotReader, hex};
 use crate::fsx::{
     FileId, ParentLock, TargetLock, TreeScan, absent_or_empty_at, ancestor_ids, check_target,
-    create_dir_all_durable, create_file_at, fault, file_id, is_dir, leaf_name, list_names,
+    create_dir_all_durable, create_file_at, fault, fd_path, file_id, is_dir, leaf_name, list_names,
     mkdir_at, open_dir_path, open_file_at, open_subdir_at, parent_of, remove_tree_at, rename_in,
-    scan_tree, stat_at, sync_fd, unique_suffix, write_new_file_at,
+    scan_tree, stat_at, sync_fd, sync_parent_fd, unique_suffix, write_new_file_at,
 };
 use crate::manifest::{
     ClusterManifest, MANIFEST_FILE, Voter, is_valid_cluster_id, validate_voters,
@@ -321,20 +321,30 @@ struct TargetIdent {
     chain: Vec<FileId>,
 }
 
-fn identify(t: &RestoreTarget, scan: bool) -> Result<TargetIdent> {
+/// Identifies target `t`. With `root` (a [`restore_all_voters`] `--data-dir-root`
+/// pinned once), the target's parent **is** that fd (duplicated, never re-resolved by
+/// path), so every voter of one restore lands in the one pinned root (Astra 6.2 R4
+/// P1-5); otherwise the parent path is opened here.
+fn identify(t: &RestoreTarget, scan: bool, root: Option<BorrowedFd<'_>>) -> Result<TargetIdent> {
+    fault::hit("identify:target", &t.data_dir)?;
     check_target(&t.data_dir)?;
     let name = leaf_name(&t.data_dir)?;
     let parent = parent_of(&t.data_dir);
-    let pfd = open_dir_path(&parent, false).map_err(|e| match e {
-        rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR => err(
-            ErrorKind::InvalidArgument,
-            format!(
-                "parent `{}` of the data dir does not exist",
-                parent.display()
+    let pfd = match root {
+        Some(fd) => fd
+            .try_clone_to_owned()
+            .map_err(|e| io_err("duplicate the pinned data dir root fd", &parent, e))?,
+        None => open_dir_path(&parent, false).map_err(|e| match e {
+            rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR => err(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "parent `{}` of the data dir does not exist",
+                    parent.display()
+                ),
             ),
-        ),
-        e => io_err("open directory", &parent, e.into()),
-    })?;
+            e => io_err("open directory", &parent, e.into()),
+        })?,
+    };
     let chain = ancestor_ids(pfd.as_fd(), &parent)?;
     let parent_id = chain.first().copied().unwrap_or_default();
     let st = stat_at(pfd.as_fd(), &name, &t.data_dir)?;
@@ -441,7 +451,12 @@ fn release_into(held: Held, e: crate::Error) -> crate::Error {
 /// two restores of `[A, B]` and `[B, A]` can never interleave into a mixed voter set,
 /// the second is [`ErrorKind::Refused`] (Astra 6.2 R3 P1-4). The returned locks must be
 /// held until every swap finished.
-fn preflight(voters: &[Voter], targets: &[RestoreTarget], force: bool) -> Result<Held> {
+fn preflight(
+    voters: &[Voter],
+    targets: &[RestoreTarget],
+    force: bool,
+    root: Option<BorrowedFd<'_>>,
+) -> Result<Held> {
     validate_voters(voters)?;
     if targets.is_empty() {
         return Err(err(ErrorKind::InvalidArgument, "no restore target"));
@@ -455,7 +470,7 @@ fn preflight(voters: &[Voter], targets: &[RestoreTarget], force: bool) -> Result
                 format!("node `{}` is not in the initial cluster", t.node),
             ));
         }
-        idents.push(identify(t, scan)?);
+        idents.push(identify(t, scan, root)?);
     }
     for (i, (t, a)) in targets.iter().zip(&idents).enumerate() {
         for (o, b) in targets.iter().zip(&idents).skip(i + 1) {
@@ -554,10 +569,11 @@ fn preflight(voters: &[Voter], targets: &[RestoreTarget], force: bool) -> Result
 
 // ------------------------------------------------------------ streaming checkpoint
 
-/// Incremental `RKCK` v2 writer: CRC32C over every byte, bounded length.
+/// Incremental `RKCK` v2 writer: CRC32C and SHA-256 over every byte, bounded length.
 struct CkptOut<W: Write> {
     out: W,
     crc: u32,
+    sha: digest::Context,
     len: u64,
     max: u64,
 }
@@ -572,6 +588,7 @@ impl<W: Write> CkptOut<W> {
             return Err(too_large("the restored checkpoint", self.max));
         }
         self.crc = crc32c_append(self.crc, bytes);
+        self.sha.update(bytes);
         self.out
             .write_all(bytes)
             .map_err(|e| crate::error::io_op("write checkpoint", e))
@@ -609,13 +626,15 @@ impl<W: Write> CkptOut<W> {
         Ok(())
     }
 
-    /// Appends the CRC; returns the writer and the total length.
-    fn finish(mut self) -> Result<(W, u64)> {
+    /// Appends the CRC; returns the writer, the total length and the SHA-256 of every
+    /// byte written (the manifest's `bootstrap_checkpoint_sha256`).
+    fn finish(mut self) -> Result<(W, u64, [u8; 32])> {
         let crc = self.crc.to_le_bytes();
+        self.sha.update(&crc);
         self.out
             .write_all(&crc)
             .map_err(|e| crate::error::io_op("write checkpoint", e))?;
-        Ok((self.out, self.len.saturating_add(4)))
+        Ok((self.out, self.len.saturating_add(4), sha_bytes(self.sha)))
     }
 }
 
@@ -625,6 +644,16 @@ struct Streamed {
     sha256: [u8; 32],
     meta: CheckpointMeta,
     checkpoint_bytes: u64,
+    /// SHA-256 of the staged checkpoint file's bytes.
+    checkpoint_sha256: [u8; 32],
+}
+
+fn sha_bytes(ctx: digest::Context) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (o, b) in out.iter_mut().zip(ctx.finish().as_ref()) {
+        *o = *b;
+    }
+    out
 }
 
 /// Streams and fully verifies `snapshot` into the new, empty checkpoint file `file`
@@ -650,6 +679,7 @@ fn stream_checkpoint(
     let mut w = CkptOut {
         out: BufWriter::with_capacity(256 * 1024, file),
         crc: 0,
+        sha: digest::Context::new(&digest::SHA256),
         len: 0,
         max: opts.max_checkpoint_bytes,
     };
@@ -675,7 +705,7 @@ fn stream_checkpoint(
             "the archive changed between its verification and the restore (SHA-256 differs)",
         ));
     }
-    let (out, checkpoint_bytes) = w.finish()?;
+    let (out, checkpoint_bytes, checkpoint_sha256) = w.finish()?;
     let file = out
         .into_inner()
         .map_err(|e| io_err("flush", ckpt_path, e.into_error()))?;
@@ -685,13 +715,15 @@ fn stream_checkpoint(
         sha256,
         meta,
         checkpoint_bytes,
+        checkpoint_sha256,
     })
 }
 
-/// CRC32C-tracking exact reader.
+/// CRC32C- and SHA-256-tracking exact reader.
 struct CrcIn<R: Read> {
     inp: R,
     crc: u32,
+    sha: digest::Context,
     left: u64,
 }
 
@@ -706,6 +738,7 @@ impl<R: Read> CrcIn<R> {
             .map_err(|e| crate::error::io_op("read staged checkpoint", e))?;
         self.left -= n;
         self.crc = crc32c_append(self.crc, buf);
+        self.sha.update(buf);
         Ok(())
     }
 
@@ -744,7 +777,7 @@ fn verify_staged_checkpoint(
     meta: &CheckpointMeta,
     count: u64,
     max: u64,
-) -> Result<u64> {
+) -> Result<(u64, [u8; 32])> {
     verify_checkpoint_file(
         f,
         path,
@@ -752,20 +785,30 @@ fn verify_staged_checkpoint(
         max,
         "the staged checkpoint",
     )
-    .map(|(len, _)| len)
+    .map(|v| (v.len, v.sha256))
+}
+
+/// What [`verify_checkpoint_file`] read.
+pub(crate) struct VerifiedFile {
+    /// File length.
+    pub(crate) len: u64,
+    /// The header actually read.
+    pub(crate) meta: CheckpointMeta,
+    /// SHA-256 of every byte of the file.
+    pub(crate) sha256: [u8; 32],
 }
 
 /// [`verify_staged_checkpoint`] over an already open file. `expect` is the header it
 /// must carry (with `None` as the count: whatever entry count the header states); with
 /// `expect: None` any self-consistent header is accepted. Returns the length and the
-/// header actually read.
+/// header actually read and the SHA-256 of every byte.
 fn verify_checkpoint_file(
     f: fs::File,
     path: &Path,
     expect: Option<(&CheckpointMeta, Option<u64>)>,
     max: u64,
     what: &str,
-) -> Result<(u64, CheckpointMeta)> {
+) -> Result<VerifiedFile> {
     let m = f.metadata().map_err(|e| io_err("stat", path, e))?;
     if !m.is_file() {
         return Err(self_check("not a regular file"));
@@ -781,6 +824,7 @@ fn verify_checkpoint_file(
     let mut r = CrcIn {
         inp: BufReader::with_capacity(256 * 1024, f),
         crc: 0,
+        sha: digest::Context::new(&digest::SHA256),
         left: body,
     };
     let mut head = [0u8; 8];
@@ -811,19 +855,19 @@ fn verify_checkpoint_file(
         }
     }
     let (term, applied_index, head, floor, count) = got;
-    if floor > head {
-        return Err(self_check("compaction floor above the head revision"));
+    // Exactly the store decoder's predicate (Astra 6.2 R4 P2-6): `head <= MAX_REVISION`
+    // (fixed-width) and `floor <= head` — never a checkpoint the store would skip.
+    if !checkpoint_revisions_valid(Revision(head), Revision(floor)) {
+        return Err(self_check(
+            "checkpoint revisions (head outside the fixed-width revision space or compaction floor above it)",
+        ));
     }
     let (mut key, mut prev, mut value) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..count {
         r.bytes(&mut key)?;
         r.bytes(&mut value)?;
         let (create, modr, version) = (r.u64()?, r.u64()?, r.u64()?);
-        let sane = create > INITIAL_REVISION
-            && create <= modr
-            && modr <= head
-            && (1..=MAX_KEY_VERSION).contains(&version);
-        if !sane {
+        if !checkpoint_entry_valid(Revision(create), Revision(modr), version, Revision(head)) {
             return Err(self_check("entry revisions"));
         }
         if i > 0 && prev >= key {
@@ -841,6 +885,7 @@ fn verify_checkpoint_file(
     if u32::from_le_bytes(crc) != r.crc {
         return Err(self_check("CRC32C mismatch"));
     }
+    r.sha.update(&crc);
     let mut probe = [0u8; 1];
     loop {
         match r.inp.read(&mut probe) {
@@ -856,22 +901,31 @@ fn verify_checkpoint_file(
         current_rev: Revision(head),
         compacted_rev: Revision(floor),
     };
-    Ok((len, meta))
+    Ok(VerifiedFile {
+        len,
+        meta,
+        sha256: sha_bytes(r.sha),
+    })
 }
 
-/// The pre-open check of [`crate::open_restored_single_voter`], relative to the pinned
-/// (and locked) data dir `dir`; returns the index of the checkpoint it verified.
+/// The pre-open check of [`crate::open_restored_single_voter`] (and of a cold save of a
+/// restored data dir), relative to the pinned (and locked) data dir `dir`; returns the
+/// index of the checkpoint it verified.
 ///
-/// `RaftStore::open` silently **skips** a missing, oversized or corrupt checkpoint and
-/// initializes an empty store over the restored data — also when `rk-wal` already holds
-/// an allocated (even empty) segment from an earlier open that stopped before its first
-/// commit. So this check runs on **every** open, never skipped because of WAL segments
-/// (Astra 6.2 R3 P1-1): the newest published checkpoint must exist, fit `max` (the
-/// store's `RaftConfig::max_checkpoint_bytes`) and pass the full streaming decode check —
-/// against the manifest's `(term, index, head, compaction floor)` while it is the restore
-/// checkpoint, and, once the store wrote a later one, for an index above the restore
-/// index, a term at least the restore term and a head at least the restored head.
-/// Otherwise this fails closed before the store touches anything.
+/// `RaftStore::open` (non-strict) silently **skips** a missing, oversized or corrupt
+/// checkpoint and initializes an empty store over the restored data — also when `rk-wal`
+/// already holds an allocated (even empty) segment from an earlier open that stopped
+/// before its first commit. So this check runs on **every** open, never skipped because
+/// of WAL segments (Astra 6.2 R3 P1-1): the newest published checkpoint must exist, fit
+/// `max` (the store's `RaftConfig::max_checkpoint_bytes`) and pass the full streaming
+/// decode check ([`continues_manifest`]): while it is the restore checkpoint, the
+/// manifest's `(term, index, head, compaction floor)` **and its exact SHA-256**
+/// (`bootstrap_checkpoint_sha256`, Astra 6.2 R4 P1-4: a valid checkpoint of another
+/// snapshot with an identical header but different keys or values is refused); once the
+/// store wrote a later one, an index above the restore index, a term at least the restore
+/// term, a head at least the restored head and a compaction floor at least the restored
+/// floor (monotonic: never below the restored state). Otherwise this fails closed before
+/// the store touches anything.
 pub(crate) fn verify_bootstrap_checkpoint(
     dir: BorrowedFd<'_>,
     data_dir: &Path,
@@ -906,54 +960,98 @@ pub(crate) fn verify_bootstrap_checkpoint(
         return Err(missing());
     };
     let path = ck_path.join(&name);
-    if index < m.restore_index {
-        return Err(err(
-            ErrorKind::Corrupt,
-            format!(
-                "`{}` is older than the manifest's restore checkpoint (index {})",
-                path.display(),
-                m.restore_index
-            ),
-        ));
-    }
     let f = open_file_at(ck.as_fd(), name.as_str()).map_err(|e| match e {
         rustix::io::Errno::LOOP => self_check("restore checkpoint is a symlink"),
         e => io_err("open", &path, e.into()),
     })?;
-    if index == m.restore_index {
-        let meta = CheckpointMeta {
-            term: m.restore_term,
-            applied_index: m.restore_index,
-            current_rev: m.restored_head_rev,
-            compacted_rev: m.restored_compacted_rev,
-        };
-        verify_checkpoint_file(
-            f,
-            &path,
-            Some((&meta, None)),
-            max,
-            "the restored checkpoint",
-        )?;
-        return Ok(index);
+    let expect = (index == m.restore_index).then(|| manifest_meta(m));
+    let what = if expect.is_some() {
+        "the restored checkpoint"
+    } else {
+        "the newest checkpoint"
+    };
+    let got = verify_checkpoint_file(f, &path, expect.as_ref().map(|e| (e, None)), max, what)?;
+    continues_manifest(index, &got.meta, Some(&got.sha256), m)
+        .map_err(|why| not_restored(&path, &why))?;
+    Ok(index)
+}
+
+/// The restore checkpoint's header as the manifest records it.
+pub(crate) fn manifest_meta(m: &ClusterManifest) -> CheckpointMeta {
+    CheckpointMeta {
+        term: m.restore_term,
+        applied_index: m.restore_index,
+        current_rev: m.restored_head_rev,
+        compacted_rev: m.restored_compacted_rev,
     }
-    let (_, got) = verify_checkpoint_file(f, &path, None, max, "the newest checkpoint")?;
+}
+
+/// The one continuity predicate between a restored data dir's checkpoint `index` (header
+/// `got`, file digest `sha256` when known) and its manifest — shared by the pre-open
+/// check, the store's own checkpoint reads ([`crate::guard`]) and the post-open check:
+///
+/// * `index == restore_index`: the exact restore header **and** the exact
+///   `bootstrap_checkpoint_sha256` (required: `sha256` must be given);
+/// * `index > restore_index`: `applied_index == index`, `term >= restore_term`,
+///   `current_rev >= restored_head_rev` and `compacted_rev >= restored_compacted_rev`
+///   (Astra 6.2 R4 P1-4: the compaction floor is monotonic across a restore);
+/// * anything older than the restore checkpoint is refused.
+pub(crate) fn continues_manifest(
+    index: u64,
+    got: &CheckpointMeta,
+    sha256: Option<&[u8; 32]>,
+    m: &ClusterManifest,
+) -> core::result::Result<(), String> {
+    if index < m.restore_index {
+        return Err(format!(
+            "index {index} is older than the manifest's restore checkpoint (index {})",
+            m.restore_index
+        ));
+    }
+    if index == m.restore_index {
+        if *got != manifest_meta(m) {
+            return Err(format!(
+                "its header {got:?} differs from the manifest's restore checkpoint"
+            ));
+        }
+        return match sha256 {
+            Some(d) if *d == m.bootstrap_checkpoint_sha256 => Ok(()),
+            Some(d) => Err(format!(
+                "its SHA-256 {} differs from the manifest's bootstrap_checkpoint_sha256 {} (a different snapshot's checkpoint)",
+                hex(d),
+                hex(&m.bootstrap_checkpoint_sha256)
+            )),
+            None => Err("its SHA-256 was not verified".to_owned()),
+        };
+    }
     if got.applied_index != index
         || got.term < m.restore_term
         || got.current_rev < m.restored_head_rev
+        || got.compacted_rev < m.restored_compacted_rev
     {
-        return Err(err(
-            ErrorKind::Corrupt,
-            format!(
-                "`{}` does not continue the restored cluster (index {}, term {}, head {} vs restored head {})",
-                path.display(),
-                got.applied_index,
-                got.term,
-                got.current_rev.get(),
-                m.restored_head_rev.get()
-            ),
+        return Err(format!(
+            "it does not continue the restored cluster (index {}, term {}, head {}, compaction floor {} vs restored head {}, floor {})",
+            got.applied_index,
+            got.term,
+            got.current_rev.get(),
+            got.compacted_rev.get(),
+            m.restored_head_rev.get(),
+            m.restored_compacted_rev.get()
         ));
     }
-    Ok(index)
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn not_restored(path: &Path, why: &str) -> crate::Error {
+    err(
+        ErrorKind::Corrupt,
+        format!(
+            "`{}` is not this data dir's restored state: {why}",
+            path.display()
+        ),
+    )
 }
 
 // ------------------------------------------------------------ staging and swap
@@ -962,8 +1060,6 @@ pub(crate) fn verify_bootstrap_checkpoint(
 struct Staged {
     /// Index of its target (in `targets` / [`Held`] order).
     index: usize,
-    /// `<parent>/.<name>.rk-restore-<nonce>` (errors only).
-    staging: PathBuf,
     /// Its name inside the pinned parent.
     staging_name: String,
     target: RestoreTarget,
@@ -993,7 +1089,6 @@ fn new_staging(
     let sfd = mkdir_at(p.fd.as_fd(), &staging_name, &staging)?;
     staged.push(Staged {
         index: i,
-        staging: staging.clone(),
         staging_name,
         target: t.clone(),
     });
@@ -1115,7 +1210,12 @@ fn swap(
         )));
     }
     let backup_name = format!("{name}.pre-restore-{}", unique_suffix());
-    let backup = parent.join(&backup_name);
+    // Astra 6.2 R4 P2-8: every location reported from here on is spelled from the
+    // **pinned** parent (its kernel path), never re-derived from the operator's possibly
+    // re-pointed `link/...` spelling — the swap happened in the pinned directory.
+    let pinned = fd_path(pfd).unwrap_or_else(|| parent.clone());
+    let backup = pinned.join(&backup_name);
+    let staging_now = pinned.join(&s.staging_name);
     let locked = match &st {
         Some(st) if is_dir(st) => {
             // Normally locked since preflight; a target that only became non-empty
@@ -1135,15 +1235,16 @@ fn swap(
         }
     };
     rename_in(pfd, &s.staging_name, &name, RenameFlags::EXCHANGE, &parent).map_err(untouched)?;
-    // From here on the target is restored and `s.staging` holds its previous contents.
-    relocate(&s.staging);
+    // From here on the target is restored and the staging entry holds its previous
+    // contents.
+    relocate(&staging_now);
     let at_staging = |e: crate::Error| {
         SwapFail::Restored(err(
             e.kind(),
             format!(
                 "`{}` was restored, but its previous contents are still at `{}` (move them to `{}` by hand): {e}",
                 target.display(),
-                s.staging.display(),
+                staging_now.display(),
                 backup.display()
             ),
         ))
@@ -1170,7 +1271,7 @@ fn swap(
                     "`{}` was restored and its previous contents moved to `{}`, but `fsync` of `{}` failed (the renames may not be durable yet): {e}",
                     target.display(),
                     backup.display(),
-                    parent.display()
+                    pinned.display()
                 ),
             ))
         })?;
@@ -1203,7 +1304,7 @@ pub fn restore(
     targets: &[RestoreTarget],
     opts: &RestoreOptions,
 ) -> Result<RestoreReport> {
-    restore_inner(snapshot, voters, targets, opts, None)
+    restore_inner(snapshot, voters, targets, opts, None, None)
 }
 
 fn restore_inner(
@@ -1212,10 +1313,11 @@ fn restore_inner(
     targets: &[RestoreTarget],
     opts: &RestoreOptions,
     expect_sha: Option<&[u8; 32]>,
+    root: Option<BorrowedFd<'_>>,
 ) -> Result<RestoreReport> {
     check_explicit_cluster_id(opts)?;
     // Held from here until the last swap finished, then released explicitly.
-    let mut held = preflight(voters, targets, opts.force)?;
+    let mut held = preflight(voters, targets, opts.force, root)?;
     let mut staged: Vec<Staged> = Vec::with_capacity(targets.len());
     let res = match stage_all(
         snapshot,
@@ -1283,15 +1385,17 @@ fn stage_all(
     let reopen = |dir: BorrowedFd<'_>, display: &Path| {
         open_file_at(dir, ck_name.as_str()).map_err(|e| io_err("open", display, e.into()))
     };
-    let len = verify_staged_checkpoint(
+    let (len, sha) = verify_staged_checkpoint(
         reopen(first_ck.as_fd(), &first_ckpt)?,
         &first_ckpt,
         &streamed.meta,
         count,
         max,
     )?;
-    if len != streamed.checkpoint_bytes {
-        return Err(self_check("length differs from what was written"));
+    if len != streamed.checkpoint_bytes || sha != streamed.checkpoint_sha256 {
+        return Err(self_check(
+            "length or SHA-256 differs from what was written",
+        ));
     }
     // 2. The new identity (derived from the verified SHA-256).
     let token = opts
@@ -1319,6 +1423,7 @@ fn stage_all(
             restored_compacted_rev: streamed.header.compacted_rev,
             restore_term: RESTORE_TERM,
             restore_index: RESTORE_INDEX,
+            bootstrap_checkpoint_sha256: streamed.checkpoint_sha256,
         }
         .encode()
     };
@@ -1348,9 +1453,9 @@ fn stage_all(
             &streamed.meta,
             count,
             max,
-        )? != len
+        )? != (len, sha)
         {
-            return Err(self_check("copied checkpoint length differs"));
+            return Err(self_check("copied checkpoint length or SHA-256 differs"));
         }
         finish_staging(
             sfd.as_fd(),
@@ -1459,6 +1564,13 @@ fn verify_for_restore(snapshot: &Path, opts: &RestoreOptions) -> Result<[u8; 32]
 /// unsupported or oversized archive leaves no directory behind), then every missing
 /// component of `root` is created and `fsync`ed together with its parent. An existing
 /// `root` (e.g. left by an interrupted attempt) is `fsync`ed with its parent too.
+///
+/// `root` is then **pinned once** as one directory fd (`O_NOFOLLOW`), `fsync`ed together
+/// with its `..` (by descriptor) and used as the parent of **every** voter: identified,
+/// locked (one parent `flock` for the whole restore), staged, swapped and `fsync`ed
+/// relative to that single fd. Re-pointing an ancestor symlink alias between two voters
+/// can therefore never split the restored voters across two physical roots (Astra 6.2
+/// R4 P1-5).
 pub fn restore_all_voters(
     snapshot: &Path,
     voters: &[Voter],
@@ -1477,6 +1589,18 @@ pub fn restore_all_voters(
         create_dir_all_durable(root)?;
         Some(sha)
     };
+    let root_fd = match open_dir_path(root, true) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(err(
+                ErrorKind::Refused,
+                format!("`{}` is not a directory (or a symlink)", root.display()),
+            ));
+        }
+        Err(e) => return Err(io_err("open data dir root", root, e.into())),
+    };
+    sync_fd(root_fd.as_fd(), root)?;
+    sync_parent_fd(root_fd.as_fd(), root)?;
     let targets: Vec<RestoreTarget> = voters
         .iter()
         .map(|v| RestoreTarget {
@@ -1484,7 +1608,14 @@ pub fn restore_all_voters(
             data_dir: root.join(&v.name),
         })
         .collect();
-    restore_inner(snapshot, voters, &targets, opts, expect.as_ref())
+    restore_inner(
+        snapshot,
+        voters,
+        &targets,
+        opts,
+        expect.as_ref(),
+        Some(root_fd.as_fd()),
+    )
 }
 
 #[cfg(test)]
@@ -1495,7 +1626,7 @@ mod tests {
     use std::rc::Rc;
 
     use bytes::Bytes;
-    use rk_store_api::Revision;
+    use rk_store_api::{INITIAL_REVISION, Revision};
 
     use super::*;
     use crate::format::{SourceIdentity, SourceKind};
@@ -1506,15 +1637,24 @@ mod tests {
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rk-restore-{name}-{}", unique_suffix()));
         fs::create_dir_all(&d).unwrap();
-        d
+        // Canonical: locations are reported from the pinned fd's kernel path.
+        fs::canonicalize(&d).unwrap()
     }
 
     fn snap(dir: &Path) -> PathBuf {
+        snap_with(dir, "s.rksnap", "v", 0)
+    }
+
+    /// Three keys valued `<prefix><i>`, head `base + 10`, compaction floor `floor`
+    /// (`0` = never): two calls with different prefixes produce archives (and restore
+    /// checkpoints) with **identical** `(term, index, head, floor)` headers and key sets
+    /// but different values.
+    fn snap_with(dir: &Path, file: &str, prefix: &str, floor: u64) -> PathBuf {
         let base = INITIAL_REVISION;
         let entries: Vec<KvEntry> = (0..3u64)
             .map(|i| KvEntry {
                 key: Bytes::from(format!("/registry/things/ns/k{i}")),
-                value: Bytes::from(format!("v{i}")),
+                value: Bytes::from(format!("{prefix}{i}")),
                 create_rev: Revision(base + 1 + i),
                 mod_rev: Revision(base + 1 + i),
                 version: 1,
@@ -1522,14 +1662,14 @@ mod tests {
             .collect();
         let meta = CaptureMeta {
             head_rev: Revision(base + 10),
-            compacted_rev: Revision(0),
+            compacted_rev: Revision(floor),
             term: 0,
             applied_index: 0,
             source: SourceKind::Other,
         };
         let mut buf = Vec::new();
         write_archive(&mut buf, &entries, &meta, &SourceIdentity::default(), 1).unwrap();
-        let p = dir.join("s.rksnap");
+        let p = dir.join(file);
         fs::write(&p, buf).unwrap();
         p
     }
@@ -1801,10 +1941,9 @@ mod tests {
         fault::clear_hook();
         let e = res.err().unwrap();
         assert_eq!(e.kind(), ErrorKind::Store, "{e}");
-        assert!(
-            e.detail().contains("did not load the restored state"),
-            "{e}"
-        );
+        assert!(e.detail().contains("strict checkpoint recovery"), "{e}");
+        // Astra 6.2 R4 P1-1: the strict open refused before the WAL was opened at all.
+        assert_eq!(wal_entries(&d), 0, "no WAL segment, no term-start Noop");
         fs::rename(&away, &ck).unwrap();
         assert_eq!(fs::read(&ck).unwrap(), before, "checkpoint untouched");
         // The store was shut down: its `rk-wal` lock is free again.
@@ -1884,7 +2023,7 @@ mod tests {
         let sub = t1.join("rk-checkpoints").join("x");
         fs::create_dir_all(&sub).unwrap();
         fs::write(t1.join("keep"), b"x").unwrap();
-        let x = identify(&target("a", &t1), true).unwrap();
+        let x = identify(&target("a", &t1), true, None).unwrap();
         let id = |p: &Path| {
             let m = fs::metadata(p).unwrap();
             (m.dev(), m.ino())
@@ -1910,7 +2049,7 @@ mod tests {
         let itself = alias(Some(sub_id), vec![root_id]);
         assert!(inside(&x, &itself));
         // A real sibling never overlaps.
-        let y = identify(&target("b", &dir.join("t2")), true).unwrap();
+        let y = identify(&target("b", &dir.join("t2")), true, None).unwrap();
         assert!(!inside(&x, &y) && !inside(&y, &x));
     }
 
@@ -1946,7 +2085,7 @@ mod tests {
             };
             let rep = restore(&s, &voters, &[target("a", &link.join("t"))], &opts);
             fault::clear_hook();
-            rep.unwrap();
+            let rep = rep.unwrap();
             assert!(p1.join("t").join(MANIFEST_FILE).is_file());
             if forced {
                 assert_eq!(names(&p2), ["t"]);
@@ -1955,6 +2094,12 @@ mod tests {
                     .into_iter()
                     .find(|n| n.starts_with("t.pre-restore-"))
                     .unwrap();
+                // Astra 6.2 R4 P2-8: reported at the pinned parent, never as
+                // `link/t.pre-restore-*` (which now resolves into `p2`).
+                assert_eq!(
+                    rep.restored[0].replaced.as_deref(),
+                    Some(p1.join(&backup).as_path())
+                );
                 assert_eq!(names(&p1.join(backup)), ["keep"]);
             } else {
                 assert!(names(&p2).is_empty(), "nothing published into p2");
@@ -2018,5 +2163,369 @@ mod tests {
                 0o700
             );
         }
+    }
+
+    fn block_on<F: core::future::Future>(f: F) -> F::Output {
+        let mut f = core::pin::pin!(f);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        loop {
+            if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn open1(d: &Path) -> Result<(rk_raft_store::RaftStore, rk_raft_store::OpenReport)> {
+        crate::open_restored_single_voter(d, wal(), rk_raft_store::RaftConfig::default())
+            .map(|(_, st, rep)| (st, rep))
+    }
+
+    fn value_of(st: &rk_raft_store::RaftStore, key: &str) -> Vec<u8> {
+        st.mvcc()
+            .snapshot()
+            .get(key.as_bytes())
+            .map(|e| e.value.to_vec())
+            .unwrap()
+    }
+
+    /// Astra 6.2 R4 P1-1: the pre-open check passed, then the store's own read of the
+    /// checkpoint fails with a real `EIO` (injected at the store's read) or `EACCES`
+    /// (`chmod 000` after the pre-open check — the file stays in place). The strict open
+    /// fails **before** the checkpoint is pruned and before any WAL record (no segment
+    /// is even allocated); once the error clears, the voter opens from the untouched
+    /// checkpoint with zero replayed entries — no `Noop` was committed meanwhile.
+    #[test]
+    fn transient_checkpoint_read_failure_fails_before_pruning_or_writing_the_wal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("eio");
+        let s = snap(&dir);
+        let one = parse_initial_cluster("a=http://a:1").unwrap();
+        let d = dir.join("d");
+        restore(&s, &one, &[target("a", &d)], &RestoreOptions::default()).unwrap();
+        let ck = ckpt_path_in(&d);
+        let before = fs::read(&ck).unwrap();
+        // 1. Injected `EIO` exactly at the store's read (after the pre-open check).
+        fault::arm("guard:read");
+        let e = open1(&d).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Store, "{e}");
+        assert!(e.detail().contains("strict checkpoint recovery"), "{e}");
+        assert_eq!(
+            fs::read(&ck).unwrap(),
+            before,
+            "checkpoint present and untouched"
+        );
+        assert_eq!(wal_entries(&d), 0, "no WAL segment, no Noop");
+        // 2. `chmod 000` after the pre-open check (meaningless as root: skipped there).
+        if !rustix::process::geteuid().is_root() {
+            let ck2 = ck.clone();
+            fault::set_hook(move |point| {
+                if point == "open:before-store" {
+                    fs::set_permissions(&ck2, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+            });
+            let res = open1(&d);
+            fault::clear_hook();
+            fs::set_permissions(&ck, fs::Permissions::from_mode(0o644)).unwrap();
+            let e = res.err().unwrap();
+            assert_eq!(e.kind(), ErrorKind::Store, "{e}");
+            assert_eq!(
+                fs::read(&ck).unwrap(),
+                before,
+                "checkpoint present and untouched"
+            );
+            assert_eq!(wal_entries(&d), 0, "no WAL segment, no Noop");
+        }
+        // The transient error is gone: the untouched checkpoint loads, nothing replays.
+        let (st, rep) = open1(&d).unwrap();
+        assert_eq!(rep.checkpoint_index, Some(RESTORE_INDEX));
+        assert_eq!(rep.replayed_entries, 0, "a refused open committed nothing");
+        assert_eq!(rep.term, RESTORE_TERM + 1);
+        assert_eq!(value_of(&st, "/registry/things/ns/k1"), b"v1");
+        st.shutdown();
+    }
+
+    /// Astra 6.2 R4 P1-4: two archives whose restore checkpoints share `(term, index,
+    /// head, compaction floor)` and keys but differ in values. Swapping one voter's
+    /// bootstrap checkpoint for the other's is refused by the pre-open SHA-256 check;
+    /// swapping it **after** the pre-open check is refused by the store-side guard (the
+    /// strict open fails before writing the WAL). The manifest binds the contents.
+    #[test]
+    fn a_swapped_bootstrap_checkpoint_with_an_identical_header_is_refused() {
+        let dir = scratch("swap-ckpt");
+        let (sa, sb) = (
+            snap_with(&dir, "a.rksnap", "from-a-", 0),
+            snap_with(&dir, "b.rksnap", "from-b-", 0),
+        );
+        let one = parse_initial_cluster("a=http://a:1").unwrap();
+        let (da, db) = (dir.join("da"), dir.join("db"));
+        restore(&sa, &one, &[target("a", &da)], &RestoreOptions::default()).unwrap();
+        restore(&sb, &one, &[target("a", &db)], &RestoreOptions::default()).unwrap();
+        let (ma, mb) = (
+            ClusterManifest::load(&da).unwrap(),
+            ClusterManifest::load(&db).unwrap(),
+        );
+        assert_eq!(manifest_meta(&ma), manifest_meta(&mb), "identical headers");
+        assert_ne!(
+            ma.bootstrap_checkpoint_sha256,
+            mb.bootstrap_checkpoint_sha256
+        );
+        let (cka, ckb) = (ckpt_path_in(&da), ckpt_path_in(&db));
+        let original = fs::read(&cka).unwrap();
+        // Before the open: the pre-open check refuses (by digest).
+        fs::copy(&ckb, &cka).unwrap();
+        let e = open1(&da).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        assert!(e.detail().contains("bootstrap_checkpoint_sha256"), "{e}");
+        assert_eq!(wal_entries(&da), 0);
+        // After the pre-open check: the store-side guard refuses the very bytes it reads.
+        fs::write(&cka, &original).unwrap();
+        let (from, to) = (ckb.clone(), cka.clone());
+        fault::set_hook(move |point| {
+            if point == "open:before-store" {
+                fs::copy(&from, &to).unwrap();
+            }
+        });
+        let res = open1(&da);
+        fault::clear_hook();
+        let e = res.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Store, "{e}");
+        assert_eq!(wal_entries(&da), 0, "no WAL segment, no Noop");
+        // The genuine checkpoint opens with voter A's values.
+        fs::write(&cka, &original).unwrap();
+        let (st, _) = open1(&da).unwrap();
+        assert_eq!(value_of(&st, "/registry/things/ns/k0"), b"from-a-0");
+        st.shutdown();
+    }
+
+    /// Astra 6.2 R4 P1-4: a later checkpoint whose compaction floor is **below** the
+    /// manifest's restored floor never continues the restored cluster (pre-open check and
+    /// the shared predicate alike), even with a valid CRC and a head above the restored
+    /// head; one at the floor does.
+    #[test]
+    fn a_later_checkpoint_below_the_restored_compaction_floor_is_refused() {
+        use rk_raft_store::checkpoint::{decode_checkpoint, encode_checkpoint};
+        let dir = scratch("floor");
+        let floor = INITIAL_REVISION + 2;
+        let s = snap_with(&dir, "f.rksnap", "v", floor);
+        let one = parse_initial_cluster("a=http://a:1").unwrap();
+        let d = dir.join("d");
+        restore(&s, &one, &[target("a", &d)], &RestoreOptions::default()).unwrap();
+        let m = ClusterManifest::load(&d).unwrap();
+        assert_eq!(m.restored_compacted_rev, Revision(floor));
+        let boot = decode_checkpoint(&fs::read(ckpt_path_in(&d)).unwrap()).unwrap();
+        let later = |compacted: u64| CheckpointMeta {
+            term: RESTORE_TERM + 1,
+            applied_index: 5,
+            current_rev: Revision(m.restored_head_rev.get() + 3),
+            compacted_rev: Revision(compacted),
+        };
+        assert!(continues_manifest(5, &later(floor), None, &m).is_ok());
+        let why = continues_manifest(5, &later(floor - 1), None, &m).unwrap_err();
+        assert!(why.contains("compaction floor"), "{why}");
+        let mut raw = Vec::new();
+        encode_checkpoint(&later(floor - 1), &mut boot.entries.iter(), &mut raw).unwrap();
+        fs::write(
+            d.join(CHECKPOINT_SUBDIR)
+                .join(checkpoint_file_name(5, false)),
+            raw,
+        )
+        .unwrap();
+        let e = open1(&d).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+        assert!(e.detail().contains("does not continue"), "{e}");
+        assert_eq!(wal_entries(&d), 0);
+        // Older than the restore checkpoint, or the restore index with a foreign digest:
+        // refused by the same predicate.
+        assert!(continues_manifest(0, &later(floor), None, &m).is_err());
+        assert!(continues_manifest(RESTORE_INDEX, &manifest_meta(&m), Some(&[0; 32]), &m).is_err());
+        assert!(continues_manifest(RESTORE_INDEX, &manifest_meta(&m), None, &m).is_err());
+    }
+
+    /// Astra 6.2 R4 P1-2: voter A is opened through a symlink alias that is re-pointed
+    /// at voter B **after** the open returned. The running store's WAL and its
+    /// checkpoint thread are pinned to A's descriptors: a write and a checkpoint land in
+    /// A's physical directory, never in B's.
+    #[test]
+    fn a_rotated_alias_never_redirects_a_running_restored_store() {
+        let dir = scratch("alias-run");
+        let (sa, sb) = (
+            snap_with(&dir, "a.rksnap", "from-a-", 0),
+            snap_with(&dir, "b.rksnap", "from-b-", 0),
+        );
+        let one = parse_initial_cluster("v=http://v:1").unwrap();
+        let (pa, pb) = (dir.join("pa"), dir.join("pb"));
+        fs::create_dir(&pa).unwrap();
+        fs::create_dir(&pb).unwrap();
+        restore(
+            &sa,
+            &one,
+            &[target("v", &pa.join("v"))],
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+        restore(
+            &sb,
+            &one,
+            &[target("v", &pb.join("v"))],
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&pa, &link).unwrap();
+        let (st, _) = open1(&link.join("v")).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&pb, &link).unwrap();
+        st.txn_blocking(rk_store_api::TxnRequest::put(
+            "/registry/things/ns/new".to_owned(),
+            b"written-to-a".to_vec(),
+        ))
+        .unwrap();
+        let idx = block_on(st.checkpoint()).unwrap();
+        assert!(idx > RESTORE_INDEX);
+        st.shutdown();
+        let ck_names = |p: &Path| names(&p.join("v").join(CHECKPOINT_SUBDIR));
+        assert!(ck_names(&pa).contains(&checkpoint_file_name(idx, false)));
+        assert_eq!(
+            ck_names(&pb),
+            [checkpoint_file_name(RESTORE_INDEX, false)],
+            "B's checkpoints untouched"
+        );
+        assert_eq!(wal_entries(&pb.join("v")), 0, "B's WAL untouched");
+        assert!(wal_entries(&pa.join("v")) > 0);
+        // B still opens as B; A reopens with the write.
+        let (b, _) = open1(&pb.join("v")).unwrap();
+        assert_eq!(value_of(&b, "/registry/things/ns/k0"), b"from-b-0");
+        assert!(
+            b.mvcc()
+                .snapshot()
+                .get(b"/registry/things/ns/new")
+                .is_none()
+        );
+        b.shutdown();
+        let (a, _) = open1(&pa.join("v")).unwrap();
+        assert_eq!(value_of(&a, "/registry/things/ns/new"), b"written-to-a");
+        a.shutdown();
+    }
+
+    /// Astra 6.2 R4 P1-2: a cold save through a symlink alias that is re-pointed at
+    /// voter B right before the store opens still captures A — the WAL and checkpoint
+    /// directories are opened relative to the locked data-dir fd, never by path.
+    #[test]
+    fn a_rotated_alias_never_redirects_a_cold_save() {
+        use crate::save::{DataDirOptions, SaveOptions, save_data_dir};
+        let dir = scratch("alias-save");
+        let (sa, sb) = (
+            snap_with(&dir, "a.rksnap", "from-a-", 0),
+            snap_with(&dir, "b.rksnap", "from-b-", 0),
+        );
+        let one = parse_initial_cluster("v=http://v:1").unwrap();
+        let (pa, pb) = (dir.join("pa"), dir.join("pb"));
+        fs::create_dir(&pa).unwrap();
+        fs::create_dir(&pb).unwrap();
+        for (s, p) in [(&sa, &pa), (&sb, &pb)] {
+            restore(
+                s,
+                &one,
+                &[target("v", &p.join("v"))],
+                &RestoreOptions::default(),
+            )
+            .unwrap();
+            open1(&p.join("v")).unwrap().0.shutdown();
+        }
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&pa, &link).unwrap();
+        let (l2, pb2) = (link.clone(), pb.clone());
+        fault::set_hook(move |point| {
+            if point == "save:before-store" {
+                fs::remove_file(&l2).unwrap();
+                std::os::unix::fs::symlink(&pb2, &l2).unwrap();
+            }
+        });
+        let dopts = DataDirOptions {
+            sync: rk_wal::SyncChoice::Fixed(rk_wal::SyncMode::BufferedFdatasync),
+            allow_volatile: true,
+            ..DataDirOptions::default()
+        };
+        let out = dir.join("out.rksnap");
+        let res = save_data_dir(&link.join("v"), &out, &dopts, &SaveOptions::default());
+        fault::clear_hook();
+        res.unwrap();
+        let loaded = load_verified(&out).unwrap();
+        assert_eq!(&loaded.entries[0].value[..], b"from-a-0");
+    }
+
+    /// Astra 6.2 R4 P1-5: `--data-dir-root` is reached through a symlinked ancestor that
+    /// is re-pointed **between** two voters. The root is pinned once and every voter is
+    /// identified, locked, staged and swapped relative to that one fd: all voters land
+    /// in the original physical root, none in the other.
+    #[test]
+    fn restore_all_voters_pins_the_root_once() {
+        let dir = scratch("root-pin");
+        let s = snap(&dir);
+        let voters = parse_initial_cluster("a=http://a:1,b=http://b:1,c=http://c:1").unwrap();
+        let (p1, p2) = (dir.join("p1"), dir.join("p2"));
+        fs::create_dir_all(p1.join("root")).unwrap();
+        fs::create_dir_all(p2.join("root")).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&p1, &link).unwrap();
+        let hits = Rc::new(RefCell::new(0u32));
+        let (h2, l2, p2b) = (Rc::clone(&hits), link.clone(), p2.clone());
+        fault::set_hook(move |point| {
+            if point == "identify:target" {
+                *h2.borrow_mut() += 1;
+                if *h2.borrow() == 2 {
+                    fs::remove_file(&l2).unwrap();
+                    std::os::unix::fs::symlink(&p2b, &l2).unwrap();
+                }
+            }
+        });
+        let rep = restore_all_voters(&s, &voters, &link.join("root"), &RestoreOptions::default());
+        fault::clear_hook();
+        rep.unwrap();
+        assert_eq!(*hits.borrow(), 3);
+        let mut got = names(&p1.join("root"));
+        got.sort();
+        assert_eq!(got, ["a", "b", "c"], "every voter in the pinned root");
+        assert!(
+            names(&p2.join("root")).is_empty(),
+            "nothing in the other root"
+        );
+        let ids: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+                ClusterManifest::load(&p1.join("root").join(n))
+                    .unwrap()
+                    .cluster_id
+            })
+            .collect();
+        assert!(ids.iter().all(|i| *i == ids[0]));
+    }
+
+    /// Astra 6.2 R4 P2-8: a successful removal of the temporary `rk-wal` followed by a
+    /// failed `fsync` is reported as exactly that — removed, maybe not durable, nothing
+    /// to remove by hand — at the backup's pinned location.
+    #[test]
+    fn wal_removal_fsync_failure_is_told_apart_from_a_failed_removal() {
+        let dir = scratch("wal-sync");
+        let s = snap(&dir);
+        let voters = parse_initial_cluster("a=http://a:1").unwrap();
+        let t = dir.join("t");
+        old_dir(&t);
+        fault::arm("tlock:sync-after-remove");
+        let msg = restore(&s, &voters, &[target("a", &t)], &force())
+            .unwrap_err()
+            .to_string();
+        let backup = names(&dir)
+            .into_iter()
+            .find(|n| n.starts_with("t.pre-restore-"))
+            .unwrap();
+        assert!(msg.contains("was removed, but `fsync`"), "{msg}");
+        assert!(!msg.contains("by hand —"), "{msg}");
+        assert!(
+            msg.contains(&dir.join(&backup).display().to_string()),
+            "{msg}"
+        );
+        assert_eq!(names(&dir.join(backup)), ["keep"], "rk-wal removed");
     }
 }
