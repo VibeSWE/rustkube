@@ -1,0 +1,644 @@
+//! Real sockets: three `HaRaftStore`s (`LinuxDirectStore` WAL + `DirCheckpointStore`)
+//! over TCP + rustls TLS 1.3 mutual auth on loopback — election, writes, leader kill,
+//! failover, linearizable reads everywhere, learner catch-up from a snapshot, promote,
+//! clean shutdown — plus the transport's identity / cluster / CA rejection paths, peer
+//! re-addressing and shutdown under concurrent inbound connections.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::future::Future;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
+use rk_raft_store::ha::tls::{
+    ALPN_RAFT, TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name,
+};
+use rk_raft_store::ha::{
+    HaConfig, HaRaftStore, HaStoreConfig, Message, MsgBody, RaftTransport, ReadConsistency, Role,
+};
+use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore};
+use rk_store_api::{KvStore, StoreError, TxnOutcome, TxnRequest};
+use rk_wal::{Geometry, LinuxDirectStore, LinuxStoreConfig, SyncChoice, SyncMode};
+
+const CLUSTER: u64 = 0x7155;
+const SUFFIX: &str = "raft.test.local";
+
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = pin!(f);
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        thread::park_timeout(Duration::from_millis(50));
+    }
+}
+
+fn test_dir(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("rk-raft-ha-{name}-{}", std::process::id()));
+    drop(fs::remove_dir_all(&d));
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+struct Pki {
+    ca: ClusterCa,
+}
+
+impl Pki {
+    fn new() -> Self {
+        Pki {
+            ca: ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap(),
+        }
+    }
+
+    fn identity(&self, cert_for: u64) -> TlsIdentity {
+        let mut spec = LeafCertSpec::server(
+            format!("node-{cert_for}"),
+            vec![peer_dns_name(cert_for, SUFFIX)],
+            Vec::new(),
+        );
+        spec.usages = LeafKeyUsage::ClientAndServerAuth;
+        let leaf = self.ca.sign_leaf(&spec, &SystemClock).unwrap();
+        TlsIdentity {
+            ca_der: self.ca.cert_der().to_vec(),
+            cert_chain_der: vec![leaf.cert_der.clone()],
+            key_pkcs8_der: leaf.key_pkcs8_der.to_vec(),
+        }
+    }
+}
+
+fn transport_cfg(
+    id: u64,
+    identity: TlsIdentity,
+    peers: &BTreeMap<u64, SocketAddr>,
+) -> TlsTransportConfig {
+    let mut t = TlsTransportConfig::new(CLUSTER, id, identity);
+    t.dns_suffix = SUFFIX.to_owned();
+    t.peers = peers
+        .iter()
+        .filter(|(p, _)| **p != id)
+        .map(|(p, a)| (*p, *a))
+        .collect();
+    t.backoff_min = Duration::from_millis(20);
+    t.backoff_max = Duration::from_millis(200);
+    t.thread_stack_bytes = 512 * 1024;
+    t
+}
+
+fn open_node(
+    root: &Path,
+    id: u64,
+    voters: &[u64],
+    pki: &Pki,
+    listener: TcpListener,
+    peers: &BTreeMap<u64, SocketAddr>,
+) -> HaRaftStore {
+    let dir = root.join(format!("n{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    let wal = LinuxStoreConfig {
+        geometry: Geometry {
+            segment_len: 1 << 20,
+            slots: 8,
+        },
+        sync: SyncChoice::Fixed(SyncMode::BufferedFdatasync),
+        allow_volatile: true,
+        ..LinuxStoreConfig::new(dir.join("wal"))
+    };
+    let wal = LinuxDirectStore::open(wal).unwrap();
+    let ckpts = DirCheckpointStore::open_with(
+        dir.join("snap"),
+        DirCheckpointOptions {
+            allow_volatile: true,
+        },
+    )
+    .unwrap();
+    let mut ha = HaConfig::new(CLUSTER, id, voters);
+    ha.checkpoint_every_entries = 0;
+    ha.log_retain_entries = 4;
+    ha.node.snapshot_chunk_bytes = 8 * 1024;
+    ha.node.seed = 0xA11CE ^ id;
+    let mut cfg = HaStoreConfig::new(ha);
+    cfg.tick = Duration::from_millis(20);
+    let tcfg = transport_cfg(id, pki.identity(id), peers);
+    HaRaftStore::open(cfg, wal, ckpts, move |inbound| {
+        TlsTransport::start(tcfg, listener, inbound)
+    })
+    .unwrap()
+}
+
+fn wait_for<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(start.elapsed() < timeout, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_leader(stores: &BTreeMap<u64, HaRaftStore>) -> u64 {
+    wait_for(
+        "a leader known to every replica",
+        Duration::from_secs(15),
+        || {
+            let st: Vec<_> = stores.values().filter_map(|s| s.status().ok()).collect();
+            let leader = st.iter().find(|s| s.role == Role::Leader)?;
+            st.iter()
+                .all(|s| s.leader == leader.id && s.term == leader.term)
+                .then_some(leader.id)
+        },
+    )
+}
+
+fn write(s: &HaRaftStore, key: &str, val: &str) -> u64 {
+    wait_for(
+        "a committed write",
+        Duration::from_secs(10),
+        || match block_on(s.txn(TxnRequest::put(
+            Bytes::from(key.to_owned()),
+            Bytes::from(val.to_owned()),
+        ))) {
+            Ok(TxnOutcome::Committed { rev, .. }) => Some(rev.get()),
+            Ok(other) => panic!("put {key}: {other:?}"),
+            Err(StoreError::Transient(_)) => None,
+            Err(e) => panic!("put {key}: {e:?}"),
+        },
+    )
+}
+
+fn read(s: &HaRaftStore, key: &str) -> Option<Bytes> {
+    wait_for(
+        "a linearizable read",
+        Duration::from_secs(10),
+        || match block_on(s.get(key.as_bytes(), None)) {
+            Ok((e, _)) => Some(e.map(|e| e.value)),
+            Err(StoreError::Transient(_)) => None,
+            Err(e) => panic!("get {key}: {e:?}"),
+        },
+    )
+}
+
+#[test]
+fn mtls_three_replicas_failover_learner_catchup_and_clean_shutdown() {
+    let root = test_dir("mtls3");
+    let pki = Pki::new();
+    let listeners: BTreeMap<u64, TcpListener> = (1..=4)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").unwrap()))
+        .collect();
+    let peers: BTreeMap<u64, SocketAddr> = listeners
+        .iter()
+        .map(|(id, l)| (*id, l.local_addr().unwrap()))
+        .collect();
+    let mut listeners = listeners;
+    let mut stores: BTreeMap<u64, HaRaftStore> = BTreeMap::new();
+    // The voters do not know replica 4's address yet (it is added at runtime).
+    let mut voters_peers = peers.clone();
+    voters_peers.remove(&4);
+    for id in 1..=3 {
+        let l = listeners.remove(&id).unwrap();
+        stores.insert(id, open_node(&root, id, &[1, 2, 3], &pki, l, &voters_peers));
+    }
+    let t0 = Instant::now();
+    let leader = wait_leader(&stores);
+    eprintln!("mTLS: leader {leader} elected in {:?}", t0.elapsed());
+
+    // Writes through the leader; followers refuse writes but serve linearizable reads.
+    let t0 = Instant::now();
+    for i in 0..60 {
+        write(&stores[&leader], &format!("/a/{i}"), &format!("v{i}"));
+    }
+    eprintln!("mTLS: 60 sequential writes in {:?}", t0.elapsed());
+    let follower = *stores.keys().find(|&&id| id != leader).unwrap();
+    assert!(matches!(
+        block_on(stores[&follower].txn(TxnRequest::put(Bytes::from("/x"), Bytes::from("x")))),
+        Err(StoreError::Transient(_))
+    ));
+    for id in 1..=3 {
+        assert_eq!(
+            read(&stores[&id], "/a/59"),
+            Some(Bytes::from("v59")),
+            "replica {id}"
+        );
+    }
+    let ser =
+        block_on(stores[&follower].get_with(b"/a/0", None, ReadConsistency::Serializable)).unwrap();
+    assert_eq!(ser.0.map(|e| e.value), Some(Bytes::from("v0")));
+
+    // Kill the leader: the other two elect a new one and keep serving.
+    let old = stores.remove(&leader).unwrap();
+    old.shutdown();
+    assert!(old.is_closed());
+    assert!(block_on(old.get(b"/a/0", None)).is_err());
+    drop(old);
+    let t0 = Instant::now();
+    let leader2 = wait_leader(&stores);
+    eprintln!("mTLS: failover {leader} -> {leader2} in {:?}", t0.elapsed());
+    assert_ne!(leader2, leader);
+    for i in 0..40 {
+        write(&stores[&leader2], &format!("/b/{i}"), &format!("w{i}"));
+    }
+    for s in stores.values() {
+        assert_eq!(read(s, "/a/10"), Some(Bytes::from("v10")));
+        assert_eq!(read(s, "/b/39"), Some(Bytes::from("w39")));
+    }
+
+    // Snapshot + log compaction on the survivors, then a learner joins from the snapshot.
+    for s in stores.values() {
+        s.request_snapshot().unwrap();
+    }
+    wait_for(
+        "snapshots on the survivors",
+        Duration::from_secs(10),
+        || {
+            stores
+                .values()
+                .all(|s| s.status().is_ok_and(|st| st.stats.snapshots_published >= 1))
+                .then_some(())
+        },
+    );
+    let l4 = listeners.remove(&4).unwrap();
+    let learner = open_node(&root, 4, &[], &pki, l4, &peers);
+    for s in stores.values() {
+        s.set_peer_addr(4, peers[&4]).unwrap();
+    }
+    let m = wait_for("add_learner", Duration::from_secs(10), || {
+        block_on(stores[&leader2].add_learner(4)).ok()
+    });
+    assert!(m.is_learner(4));
+    let target = stores[&leader2].status().unwrap().commit;
+    wait_for("learner catch-up", Duration::from_secs(15), || {
+        learner
+            .status()
+            .is_ok_and(|st| st.applied >= target)
+            .then_some(())
+    });
+    let st4 = learner.status().unwrap();
+    assert_eq!(
+        st4.stats.snapshots_installed, 1,
+        "learner did not install a snapshot: {st4:?}"
+    );
+    let m = block_on(stores[&leader2].promote_to_voter(4)).unwrap();
+    assert!(m.is_voter(4));
+    stores.insert(4, learner);
+    for s in stores.values() {
+        assert_eq!(read(s, "/a/0"), Some(Bytes::from("v0")));
+        assert_eq!(read(s, "/b/0"), Some(Bytes::from("w0")));
+    }
+    let page = |s: &HaRaftStore| block_on(s.list_page(b"/", None, 10_000, None)).unwrap();
+    let want = page(&stores[&leader2]);
+    assert_eq!(want.entries.len(), 100);
+    assert_eq!(page(&stores[&4]).entries, want.entries);
+
+    // Clean shutdown: every thread joins, every later call fails closed.
+    let t0 = Instant::now();
+    for (_, s) in stores {
+        s.shutdown();
+        assert!(s.is_closed());
+        assert!(s.status().is_err());
+    }
+    eprintln!("mTLS: clean shutdown in {:?}", t0.elapsed());
+    drop(fs::remove_dir_all(&root));
+}
+
+type Received = Arc<Mutex<Vec<Message>>>;
+
+fn sink() -> (Received, rk_raft_store::ha::tls::Inbound) {
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = Arc::clone(&got);
+    (got, Arc::new(move |m| g.lock().unwrap().push(m)))
+}
+
+fn hb(cluster: u64, from: u64, to: u64) -> Message {
+    Message {
+        cluster_id: cluster,
+        from,
+        to,
+        term: 1,
+        lineage_id: 0,
+        body: MsgBody::HeartbeatResp { ctx: 7 },
+    }
+}
+
+#[test]
+fn mtls_transport_rejects_impostors_foreign_clusters_and_foreign_cas() {
+    let pki = Pki::new();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let peers: BTreeMap<u64, SocketAddr> = [(1, a1)].into_iter().collect();
+    let (got, inbound) = sink();
+    let t1 = TlsTransport::start(
+        transport_cfg(1, pki.identity(1), &BTreeMap::new()),
+        l1,
+        inbound,
+    )
+    .unwrap();
+    let client = |id: u64, identity: TlsIdentity| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_, nothing) = sink();
+        TlsTransport::start(transport_cfg(id, identity, &peers), l, nothing).unwrap()
+    };
+    let delivered = |n: usize| {
+        wait_for("delivery", Duration::from_secs(5), || {
+            (got.lock().unwrap().len() >= n).then_some(())
+        });
+    };
+
+    // A legitimate replica.
+    let t2 = client(2, pki.identity(2));
+    t2.send(hb(CLUSTER, 2, 1));
+    delivered(1);
+    assert_eq!(got.lock().unwrap()[0].from, 2);
+
+    // A valid cluster certificate for replica 9 claiming to be replica 3.
+    let imp = client(3, pki.identity(9));
+    imp.send(hb(CLUSTER, 3, 1));
+    // A legitimate replica 3 speaking for another cluster.
+    let foreign = client(3, pki.identity(3));
+    foreign.send(hb(CLUSTER + 1, 3, 1));
+    // A replica-3 certificate from another CA.
+    let rogue = client(3, Pki::new().identity(3));
+    rogue.send(hb(CLUSTER, 3, 1));
+    wait_for("three rejections", Duration::from_secs(5), || {
+        (t1.stats().rejected >= 3).then_some(())
+    });
+    // The legitimate peer still works; none of the impostors got through.
+    t2.send(hb(CLUSTER, 2, 1));
+    delivered(2);
+    thread::sleep(Duration::from_millis(100));
+    let froms: Vec<u64> = got.lock().unwrap().iter().map(|m| m.from).collect();
+    assert_eq!(froms, vec![2, 2]);
+    assert!(t2.stats().connects >= 1 && t2.stats().frames_sent >= 2);
+    for t in [&t1, &t2, &imp, &foreign, &rogue] {
+        t.shutdown();
+    }
+}
+
+#[test]
+fn mtls_transport_follows_peer_readdress_and_joins_accepted_workers_on_shutdown() {
+    let pki = Pki::new();
+    // Replica 1 moves: two listeners, both presenting replica 1's certificate.
+    let (la, lb) = (
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+    );
+    let (a, b) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+    let none = BTreeMap::new();
+    let (got_a, in_a) = sink();
+    let (got_b, in_b) = sink();
+    let old = TlsTransport::start(transport_cfg(1, pki.identity(1), &none), la, in_a).unwrap();
+    let new = TlsTransport::start(transport_cfg(1, pki.identity(1), &none), lb, in_b).unwrap();
+    let peers: BTreeMap<u64, SocketAddr> = [(1, a)].into_iter().collect();
+    let (_, nothing) = sink();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let t2 = TlsTransport::start(transport_cfg(2, pki.identity(2), &peers), l2, nothing).unwrap();
+    let count = |g: &Received| g.lock().unwrap().len();
+    t2.send(hb(CLUSTER, 2, 1));
+    wait_for(
+        "delivery to the old address",
+        Duration::from_secs(5),
+        || (count(&got_a) == 1).then_some(()),
+    );
+    // Re-address: the live connection to the old address is dropped, the next frame goes
+    // to the new one (the old listener is still up and would accept it).
+    t2.set_peer(1, b);
+    t2.send(hb(CLUSTER, 2, 1));
+    wait_for(
+        "delivery to the new address",
+        Duration::from_secs(5),
+        || (count(&got_b) == 1).then_some(()),
+    );
+    t2.send(hb(CLUSTER, 2, 1));
+    wait_for("second delivery", Duration::from_secs(5), || {
+        (count(&got_b) == 2).then_some(())
+    });
+    assert_eq!(count(&got_a), 1, "frames still reach the old address");
+    t2.shutdown();
+    new.shutdown();
+
+    // Shutdown while raw TCP clients keep connecting (and stalling the handshake): every
+    // accepted worker is joined, none outlives the transport.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hammer: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(s) = TcpStream::connect_timeout(&a, Duration::from_millis(50)) {
+                        held.push(s);
+                    }
+                    if held.len() > 16 {
+                        held.remove(0);
+                    }
+                }
+            })
+        })
+        .collect();
+    wait_for("inbound workers", Duration::from_secs(5), || {
+        (old.stats().open_connections >= 4).then_some(())
+    });
+    old.shutdown();
+    assert_eq!(old.stats().open_connections, 0);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in hammer {
+        h.join().unwrap();
+    }
+    assert_eq!(old.stats().open_connections, 0);
+}
+
+fn custom_tls_client(id: &TlsIdentity, alpn: Vec<Vec<u8>>) -> Arc<rustls::ClientConfig> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(id.ca_der.clone()))
+        .unwrap();
+    let chain = id
+        .cert_chain_der
+        .iter()
+        .map(|c| rustls::pki_types::CertificateDer::from(c.clone()))
+        .collect();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        id.key_pkcs8_der.clone(),
+    ));
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .unwrap();
+    cfg.alpn_protocols = alpn;
+    Arc::new(cfg)
+}
+
+fn custom_tls_server(id: &TlsIdentity, alpn: Vec<Vec<u8>>) -> Arc<rustls::ServerConfig> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(id.ca_der.clone()))
+        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .unwrap();
+    let chain = id
+        .cert_chain_der
+        .iter()
+        .map(|c| rustls::pki_types::CertificateDer::from(c.clone()))
+        .collect();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        id.key_pkcs8_der.clone(),
+    ));
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .unwrap();
+    cfg.alpn_protocols = alpn;
+    Arc::new(cfg)
+}
+
+/// Strict canonical ALPN (`ALPN_RAFT = "rk-raft/1"`):
+///
+/// * acceptor rejects clients offering a mismatched ALPN (`"rk-raft/2"`, `"h2"`) or no
+///   ALPN at all, never delivering any frame;
+/// * dialer rejects servers offering a mismatched ALPN or no ALPN at all (`connects == 0`);
+/// * a peer negotiating `ALPN_RAFT` connects and delivers frames cleanly.
+#[test]
+fn mtls_strict_alpn_rejects_mismatched_and_missing_alpn() {
+    use std::io::{Read, Write};
+
+    let pki = Pki::new();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (got1, in1) = sink();
+    let t1 =
+        TlsTransport::start(transport_cfg(1, pki.identity(1), &BTreeMap::new()), l1, in1).unwrap();
+
+    // 1. Clients with mismatched or missing ALPN are rejected by acceptor `t1`.
+    let id2 = pki.identity(2);
+    let server_name = rustls::pki_types::ServerName::try_from(peer_dns_name(1, SUFFIX)).unwrap();
+    let frame = hb(CLUSTER, 2, 1).encode().unwrap();
+    let mut framed = (frame.len() as u32).to_le_bytes().to_vec();
+    framed.extend_from_slice(&frame);
+
+    for bad_alpn in [
+        vec![b"rk-raft/2".to_vec()],
+        vec![b"h2".to_vec()],
+        Vec::new(),
+    ] {
+        let cfg = custom_tls_client(&id2, bad_alpn.clone());
+        let tcp = TcpStream::connect_timeout(&a1, Duration::from_secs(2)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let conn = rustls::ClientConnection::new(cfg, server_name.clone()).unwrap();
+        let mut s = rustls::StreamOwned::new(conn, tcp);
+        let hs_res: std::io::Result<()> = (|| {
+            while s.conn.is_handshaking() {
+                s.conn.complete_io(&mut s.sock)?;
+            }
+            Ok(())
+        })();
+        if bad_alpn.is_empty() {
+            // Client offered no ALPN: TLS handshake may complete with `alpn == None`,
+            // then acceptor closes the stream immediately without accepting any frame.
+            if hs_res.is_ok() {
+                assert_eq!(s.conn.alpn_protocol(), None);
+                drop(s.write_all(&framed));
+                drop(s.flush());
+                let mut buf = [0u8; 16];
+                let res = s.read(&mut buf);
+                assert!(
+                    matches!(res, Ok(0) | Err(_)),
+                    "acceptor kept missing-ALPN connection open: {res:?}"
+                );
+            }
+        } else {
+            assert!(
+                hs_res.is_err(),
+                "mismatched ALPN {bad_alpn:?} passed TLS handshake"
+            );
+        }
+    }
+
+    wait_for(
+        "three ALPN rejections on acceptor",
+        Duration::from_secs(5),
+        || (t1.stats().rejected >= 3).then_some(()),
+    );
+    assert!(
+        got1.lock().unwrap().is_empty(),
+        "frame delivered from rejected ALPN peer"
+    );
+
+    // 2. Dialer rejects servers with mismatched or missing ALPN (`connects == 0`).
+    let id1 = pki.identity(1);
+    for bad_alpn in [vec![b"rk-raft/2".to_vec()], Vec::new()] {
+        let srv_cfg = custom_tls_server(&id1, bad_alpn);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            let mut s = rustls::StreamOwned::new(conn, tcp);
+            while s.conn.is_handshaking() {
+                if s.conn.complete_io(&mut s.sock).is_err() {
+                    return;
+                }
+            }
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).unwrap_or(0);
+            assert_eq!(n, 0, "dialer wrote frames to non-ALPN server");
+        });
+
+        let peers: BTreeMap<u64, SocketAddr> = [(1, srv_addr)].into_iter().collect();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_, nothing) = sink();
+        let dialer =
+            TlsTransport::start(transport_cfg(2, pki.identity(2), &peers), l2, nothing).unwrap();
+        dialer.send(hb(CLUSTER, 2, 1));
+        srv.join().unwrap();
+        assert_eq!(dialer.stats().connects, 0);
+        assert_eq!(dialer.stats().frames_sent, 0);
+        dialer.shutdown();
+    }
+
+    // 3. Legitimate peer negotiating `ALPN_RAFT` works cleanly.
+    assert_eq!(ALPN_RAFT, b"rk-raft/1");
+    let peers: BTreeMap<u64, SocketAddr> = [(1, a1)].into_iter().collect();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_, nothing) = sink();
+    let t2 = TlsTransport::start(transport_cfg(2, pki.identity(2), &peers), l2, nothing).unwrap();
+    t2.send(hb(CLUSTER, 2, 1));
+    wait_for("legitimate ALPN delivery", Duration::from_secs(5), || {
+        (got1.lock().unwrap().len() == 1).then_some(())
+    });
+    assert_eq!(t2.stats().connects, 1);
+    t2.shutdown();
+    t1.shutdown();
+}

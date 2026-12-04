@@ -83,7 +83,7 @@ pub(crate) struct OneShot<T> {
 }
 
 impl<T> OneShot<T> {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(OneShot {
             state: Mutex::new(ShotState {
                 value: None,
@@ -93,7 +93,7 @@ impl<T> OneShot<T> {
         })
     }
 
-    fn set(&self, v: T) {
+    pub(crate) fn set(&self, v: T) {
         let mut st = lock(&self.state);
         st.value = Some(v);
         let waker = st.waker.take();
@@ -104,7 +104,7 @@ impl<T> OneShot<T> {
         }
     }
 
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<T> {
+    pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<T> {
         let mut st = lock(&self.state);
         if let Some(v) = st.value.take() {
             return Poll::Ready(v);
@@ -119,7 +119,7 @@ impl<T> OneShot<T> {
         Poll::Pending
     }
 
-    fn wait(&self) -> T {
+    pub(crate) fn wait(&self) -> T {
         let mut st = lock(&self.state);
         loop {
             if let Some(v) = st.value.take() {
@@ -1069,7 +1069,7 @@ impl<S: BlockStore, C: CheckpointStore> Writer<S, C> {
     }
 
     fn maybe_checkpoint(&mut self) {
-        if self.in_flight || !(self.core.checkpoint_due() || !self.ckpt_waiters.is_empty()) {
+        if self.in_flight || (!self.core.checkpoint_due() && self.ckpt_waiters.is_empty()) {
             return;
         }
         let Some(jobs) = &self.jobs else { return };

@@ -216,7 +216,9 @@ pub trait CheckpointStore {
     /// reading it into memory** when it is longer than `max_len` bytes.
     fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>>;
     /// Atomically and durably publish `bytes` as the checkpoint at `index` (replacing one
-    /// already there).
+    /// already there). A failure after the file may have become visible is reported as an
+    /// [`AmbiguousPublish`] ([`is_ambiguous_publish`]); any other error means nothing
+    /// became visible.
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()>;
     /// Durably remove the checkpoint at `index` (absent is not an error).
     fn remove(&mut self, index: u64) -> io::Result<()>;
@@ -250,6 +252,45 @@ impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
     fn sync(&mut self) -> io::Result<()> {
         (**self).sync()
     }
+}
+
+/// Payload of the `io::Error` a [`CheckpointStore::publish`] returns when it failed
+/// **after** the new file may already have become visible under its final name (the
+/// `rename` succeeded, the directory `fsync` failed): unlike a failure before the
+/// `rename`, the published bytes may be what the next open recovers. Callers that rely
+/// on "failed ⇒ not published" (an installed HA snapshot whose WAL reset marker must
+/// follow it) must treat it as fatal ([`is_ambiguous_publish`]).
+#[derive(Debug)]
+pub struct AmbiguousPublish(pub io::Error);
+
+impl core::fmt::Display for AmbiguousPublish {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "publish failed after the file became visible: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AmbiguousPublish {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Wraps a post-`rename` publish failure as an [`AmbiguousPublish`] (same `kind`).
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn ambiguous_publish(cause: io::Error) -> io::Error {
+    io::Error::new(cause.kind(), AmbiguousPublish(cause))
+}
+
+/// `true` when a [`CheckpointStore::publish`] error may have left the file visible.
+#[must_use]
+pub fn is_ambiguous_publish(e: &io::Error) -> bool {
+    matches!(e.get_ref(), Some(inner) if inner.is::<AmbiguousPublish>())
 }
 
 /// The `InvalidData` error of a checkpoint longer than the configured bound.
@@ -460,13 +501,24 @@ impl CheckpointStore for DirCheckpointStore {
 
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
         let tmp = self.path(index, true);
+        let target = self.path(index, false);
         {
             let mut f = File::create(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
         }
-        fs::rename(&tmp, self.path(index, false))?;
-        self.sync_dir()
+        let replaced = fs::symlink_metadata(&target).is_ok();
+        fs::rename(&tmp, &target)?;
+        self.sync_dir().map_err(|e| {
+            // The file is visible (maybe durably): roll a brand-new one back, best effort.
+            // Even a rollback that seems to succeed cannot prove the rename never reached
+            // the media after a failed directory `fsync`, so the error stays ambiguous.
+            if !replaced {
+                drop(fs::remove_file(&target));
+                drop(self.sync_dir());
+            }
+            ambiguous_publish(e)
+        })
     }
 
     fn remove(&mut self, index: u64) -> io::Result<()> {
@@ -755,6 +807,18 @@ mod tests {
         assert_eq!(s.bound_owner(), 0, "a fresh handle is unbound");
         assert!(root.join("ckpt").is_dir());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_publish_errors_are_told_apart() {
+        let plain = io::Error::other("ENOSPC before rename");
+        assert!(!is_ambiguous_publish(&plain));
+        let amb = ambiguous_publish(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(is_ambiguous_publish(&amb));
+        assert_eq!(amb.kind(), io::ErrorKind::PermissionDenied);
+        // Wrapped into the crate error, the payload is still recognizable.
+        let e = io_err("publish snapshot", amb);
+        assert!(e.io().is_some_and(is_ambiguous_publish));
     }
 
     #[test]

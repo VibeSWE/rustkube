@@ -1,0 +1,1299 @@
+//! [`HaRaftStore`]: one HA replica on OS threads, exposing [`KvStore`] plus the
+//! membership / leadership admin API.
+//!
+//! ```text
+//!  KvStore / admin ──▶ ┌─ channel (bounded by `queue_capacity`) ─┐
+//!  transport inbound ─▶│                                          │
+//!  WAL / snapshot done▶└──────────▶ rk-raft-ha-loop: HaDriver ────┘──▶ transport (peers)
+//!                                     │ PersistJob / floor     │ SnapshotTask
+//!                          rk-raft-ha-wal (rk-wal fsync)   rk-raft-ha-snap (zstd, publish)
+//! ```
+//!
+//! The leader's own WAL write runs on `rk-raft-ha-wal` while its `Append`s are already
+//! on the wire (parallel leader write). Every request is answered exactly once — on
+//! shutdown or a fatal error, pending writes answer `504 UncertainWrite` and everything
+//! else a retryable `503`.
+
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use bytes::Bytes;
+use rk_mvcc_cacher::{MvccCacher, MvccWatch};
+use rk_store_api::{
+    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
+    TxnOutcome, TxnRequest,
+};
+use rk_wal::BlockStore;
+
+use crate::checkpoint::CheckpointStore;
+use crate::error::{ErrorKind, Result, err};
+use crate::ha::conf::{ConfChange, Membership, NodeId};
+use crate::ha::driver::{HaDriver, MonotonicClock, RaftTransport};
+use crate::ha::msg::Message;
+use crate::ha::node::{PersistJob, Role};
+use crate::ha::persist::{PersistDone, PersistFailure, WalWriter, superseded_jobs};
+use crate::ha::replica::{HaConfig, MvccSlot, Replica, ReplicaStats, ReqId, Request, Response};
+use crate::ha::snapshot::{RunOutcome, SnapshotRun, SnapshotTask};
+use crate::ha::tls::Inbound;
+use crate::store::OneShot;
+use crate::{Proposal, ProposalResult};
+
+const SHUT_DOWN: StoreError = StoreError::Transient("raft replica is shut down");
+const BUSY: StoreError = StoreError::Transient("raft replica queue full");
+/// [`WalCmd`]s (one per poll with WAL work) queued for the writer thread (the loop
+/// blocks beyond it: backpressure from a slow disk).
+const WAL_QUEUE: usize = 4096;
+/// While the ring is full the writer retries (and re-reports `RingFull`) at least this
+/// often, even when no floor update arrives.
+const RING_FULL_RETRY: Duration = Duration::from_millis(20);
+
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Read consistency of [`HaRaftStore`] reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReadConsistency {
+    /// ReadIndex: the read reflects every write acknowledged (by any replica) before it
+    /// started. Costs one heartbeat round (batched across concurrent reads).
+    #[default]
+    Linearizable,
+    /// The local applied state (may lag the leader; never shows uncommitted data).
+    Serializable,
+}
+
+/// Store configuration.
+#[derive(Clone, Debug)]
+pub struct HaStoreConfig {
+    /// The replica.
+    pub ha: HaConfig,
+    /// Raft tick period.
+    pub tick: Duration,
+    /// Consistency of the [`KvStore`] reads.
+    pub read_consistency: ReadConsistency,
+    /// Client requests + inbound messages queued before `503` / drop.
+    pub queue_capacity: usize,
+    /// Stack size of the store's threads.
+    pub thread_stack_bytes: usize,
+}
+
+impl HaStoreConfig {
+    /// Defaults around `ha` (100 ms ticks: 1 s election timeout, 200 ms heartbeats).
+    #[must_use]
+    pub fn new(ha: HaConfig) -> Self {
+        HaStoreConfig {
+            ha,
+            tick: Duration::from_millis(100),
+            read_consistency: ReadConsistency::Linearizable,
+            queue_capacity: 65_536,
+            thread_stack_bytes: 1 << 20,
+        }
+    }
+}
+
+/// A point-in-time view of the replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HaStatus {
+    /// This replica.
+    pub id: NodeId,
+    /// Role.
+    pub role: Role,
+    /// Current term.
+    pub term: u64,
+    /// Known leader (`0`: none).
+    pub leader: NodeId,
+    /// Commit index.
+    pub commit: u64,
+    /// Applied index.
+    pub applied: u64,
+    /// Membership in effect.
+    pub membership: Membership,
+    /// Stopped after a fatal error.
+    pub poisoned: bool,
+    /// Counters.
+    pub stats: ReplicaStats,
+}
+
+type Shot = Arc<OneShot<Response>>;
+
+enum Cmd {
+    Submit(Request, Shot),
+    Msg(Message),
+    Persisted(core::result::Result<PersistDone, PersistFailure>),
+    SnapDone(Result<SnapshotRun>),
+    Status(Arc<OneShot<Option<HaStatus>>>),
+    Snapshot,
+    SetPeer(NodeId, Option<SocketAddr>),
+    Shutdown,
+}
+
+/// Everything one [`HaDriver::poll`] hands the WAL writer, as **one** command: the
+/// floor update and the jobs cut in the same `advance` (e.g. a snapshot's reset marker)
+/// reach the writer together, so it can never spend ring space the floor just released
+/// on superseded pre-reset jobs before it sees the marker that voids them (the marker
+/// would then hit `RingFull` with nothing left to snapshot: a permanent wedge).
+#[derive(Debug, Default)]
+struct WalCmd {
+    /// Let the writer recycle records up to this index (applied first).
+    floor: Option<u64>,
+    /// Jobs, in order.
+    jobs: Vec<PersistJob>,
+}
+
+struct Shared {
+    tx: Mutex<Option<SyncSender<Cmd>>>,
+    queued: AtomicUsize,
+    capacity: usize,
+    closed: AtomicBool,
+    poisoned: AtomicBool,
+    slot: MvccSlot,
+    leader: AtomicU64,
+    read_consistency: ReadConsistency,
+}
+
+impl Shared {
+    fn sender(&self) -> Option<SyncSender<Cmd>> {
+        lock(&self.tx).clone()
+    }
+
+    /// Client / inbound traffic: bounded.
+    fn offer(&self, cmd: Cmd) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.queued.fetch_add(1, Ordering::AcqRel) >= self.capacity {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        let sent = self.sender().is_some_and(|tx| tx.send(cmd).is_ok());
+        if !sent {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        sent
+    }
+
+    fn fence(&self) -> core::result::Result<(), StoreError> {
+        if self.closed.load(Ordering::Acquire) || self.poisoned.load(Ordering::Acquire) {
+            Err(SHUT_DOWN)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mvcc(&self) -> MvccCacher {
+        self.slot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn request(&self, req: Request) -> Option<Shot> {
+        let shot = OneShot::new();
+        self.offer(Cmd::Submit(req, Arc::clone(&shot)))
+            .then_some(shot)
+    }
+}
+
+// ---------------------------------------------------------------------- futures
+
+/// Future of a request answered by the event loop: a plain state machine over a
+/// one-shot rendezvous (no box, no runtime), `<= 512 B` (const-asserted).
+#[derive(Debug)]
+pub struct HaFuture<T> {
+    shot: Option<Shot>,
+    map: fn(Response) -> core::result::Result<T, StoreError>,
+    refused: Option<StoreError>,
+}
+
+impl<T> HaFuture<T> {
+    fn new(
+        shot: core::result::Result<Shot, StoreError>,
+        map: fn(Response) -> core::result::Result<T, StoreError>,
+    ) -> Self {
+        match shot {
+            Ok(s) => HaFuture {
+                shot: Some(s),
+                map,
+                refused: None,
+            },
+            Err(e) => HaFuture {
+                shot: None,
+                map,
+                refused: Some(e),
+            },
+        }
+    }
+}
+
+impl<T> Future for HaFuture<T> {
+    type Output = core::result::Result<T, StoreError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match &this.shot {
+            Some(s) => match s.poll(cx) {
+                Poll::Ready(r) => {
+                    this.shot = None;
+                    Poll::Ready((this.map)(r))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+            None => Poll::Ready(Err(this.refused.take().unwrap_or(SHUT_DOWN))),
+        }
+    }
+}
+
+/// Owned arguments of a deferred read.
+#[derive(Debug)]
+struct ReadArgs {
+    key: Bytes,
+    start_after: Option<Bytes>,
+    limit: usize,
+    at: Option<Revision>,
+}
+
+/// Future of a [`ReadConsistency::Linearizable`] read: waits for the ReadIndex barrier,
+/// then reads the applied state machine. `<= 512 B` (const-asserted).
+#[derive(Debug)]
+pub struct HaReadFuture<T> {
+    barrier: Option<Shot>,
+    slot: MvccSlot,
+    args: ReadArgs,
+    run: fn(&MvccCacher, &ReadArgs) -> core::result::Result<T, StoreError>,
+    ready: Option<core::result::Result<T, StoreError>>,
+}
+
+impl<T: Unpin> Future for HaReadFuture<T> {
+    type Output = core::result::Result<T, StoreError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(v) = this.ready.take() {
+            return Poll::Ready(v);
+        }
+        let Some(shot) = &this.barrier else {
+            return Poll::Ready(Err(StoreError::Transient(
+                "read future polled after completion",
+            )));
+        };
+        match shot.poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(r) => {
+                this.barrier = None;
+                Poll::Ready(match r {
+                    Response::Read(Ok(_)) => {
+                        let m = this
+                            .slot
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        (this.run)(&m, &this.args)
+                    }
+                    Response::Read(Err(e)) => Err(e),
+                    _ => Err(StoreError::Transient("unexpected read response")),
+                })
+            }
+        }
+    }
+}
+
+type GetOut = (Option<KvEntry>, Revision);
+
+const _: () = assert!(core::mem::size_of::<HaFuture<TxnOutcome>>() <= 512);
+const _: () = assert!(core::mem::size_of::<HaFuture<BatchTxnResponse>>() <= 512);
+const _: () = assert!(core::mem::size_of::<HaFuture<Membership>>() <= 512);
+const _: () = assert!(core::mem::size_of::<HaReadFuture<GetOut>>() <= 512);
+const _: () = assert!(core::mem::size_of::<HaReadFuture<ListPage>>() <= 512);
+
+fn run_get(m: &MvccCacher, a: &ReadArgs) -> core::result::Result<GetOut, StoreError> {
+    m.get_sync(&a.key, a.at)
+}
+
+fn run_list(m: &MvccCacher, a: &ReadArgs) -> core::result::Result<ListPage, StoreError> {
+    m.list_page_counted(&a.key, a.start_after.as_deref(), a.limit, a.at)
+        .map(|c| c.page)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_read(r: Response) -> core::result::Result<Revision, StoreError> {
+    match r {
+        Response::Read(v) => v,
+        _ => Err(StoreError::Transient("unexpected response")),
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_conf(r: Response) -> core::result::Result<Membership, StoreError> {
+    match r {
+        Response::Conf(v) => v,
+        _ => Err(StoreError::Transient("unexpected response")),
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_transfer(r: Response) -> core::result::Result<NodeId, StoreError> {
+    match r {
+        Response::Transfer(v) => v,
+        _ => Err(StoreError::Transient("unexpected response")),
+    }
+}
+
+fn map_txn(r: Response) -> core::result::Result<TxnOutcome, StoreError> {
+    match r {
+        Response::Proposal(Ok(ProposalResult::Txn(o))) => Ok(o),
+        Response::Proposal(Err(e)) => Err(e),
+        _ => Err(StoreError::UncertainWrite),
+    }
+}
+
+fn map_batch(r: Response) -> core::result::Result<BatchTxnResponse, StoreError> {
+    match r {
+        Response::Proposal(Ok(ProposalResult::Batch(o))) => Ok(o),
+        Response::Proposal(Err(e)) => Err(e),
+        _ => Err(StoreError::UncertainWrite),
+    }
+}
+
+fn map_compact(r: Response) -> core::result::Result<Revision, StoreError> {
+    match r {
+        Response::Proposal(Ok(ProposalResult::Compact(o))) => Ok(o),
+        Response::Proposal(Err(e)) => Err(e),
+        _ => Err(StoreError::UncertainWrite),
+    }
+}
+
+// ---------------------------------------------------------------------- store
+
+/// One HA replica (see the module docs). Dropping it shuts it down.
+pub struct HaRaftStore {
+    shared: Arc<Shared>,
+    id: NodeId,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl core::fmt::Debug for HaRaftStore {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HaRaftStore")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn spawn(name: &str, stack: usize, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(stack)
+        .spawn(f)
+        .map_err(|_io| err(ErrorKind::Closed, "spawn raft thread"))
+}
+
+/// The WAL and snapshot threads of one store.
+struct IoThreads {
+    wal_tx: SyncSender<WalCmd>,
+    snap_tx: SyncSender<SnapshotTask>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+/// Starts the `rk-raft-ha-wal` (WAL jobs + hard-state sidecar) and `rk-raft-ha-snap`
+/// (encode + publish) threads.
+fn start_io_threads<S, C>(
+    writer: WalWriter<S>,
+    ckpts: &Arc<Mutex<C>>,
+    done: &SyncSender<Cmd>,
+    stack: usize,
+) -> Result<IoThreads>
+where
+    S: BlockStore + Send + 'static,
+    C: CheckpointStore + Send + 'static,
+{
+    let (wal_tx, wal_rx) = sync_channel::<WalCmd>(WAL_QUEUE);
+    let (wal_done, wal_ckpts) = (done.clone(), Arc::clone(ckpts));
+    let wal = spawn("rk-raft-ha-wal", stack, move || {
+        wal_loop(writer, &wal_rx, &wal_ckpts, &wal_done);
+    })?;
+    let (snap_tx, snap_rx) = sync_channel::<SnapshotTask>(2);
+    let (snap_done, snap_ckpts) = (done.clone(), Arc::clone(ckpts));
+    let snap = spawn("rk-raft-ha-snap", stack, move || {
+        snap_loop(&snap_rx, &snap_ckpts, &snap_done);
+    })?;
+    Ok(IoThreads {
+        wal_tx,
+        snap_tx,
+        handles: vec![wal, snap],
+    })
+}
+
+fn tick_ms(tick: Duration) -> u64 {
+    u64::try_from(tick.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl HaRaftStore {
+    /// Recovers the replica ([`Replica::open`]), builds the transport with the inbound
+    /// callback (`transport(inbound)`), and starts the event loop (joined first on
+    /// shutdown), WAL and snapshot threads.
+    pub fn open<S, C, T, F>(
+        cfg: HaStoreConfig,
+        wal_store: S,
+        mut ckpts: C,
+        transport: F,
+    ) -> Result<Self>
+    where
+        S: BlockStore + Send + 'static,
+        C: CheckpointStore + Send + 'static,
+        T: RaftTransport + 'static,
+        F: FnOnce(Inbound) -> Result<T>,
+    {
+        let (id, stack) = (cfg.ha.node.id, cfg.thread_stack_bytes);
+        let (replica, writer) = Replica::open(cfg.ha, wal_store, &mut ckpts)?;
+        let reads = (cfg.queue_capacity, cfg.read_consistency);
+        let (shared, tx, rx, inbound) = Self::channels(reads, replica.mvcc_slot());
+        let transport = transport(inbound)?;
+        let ckpts = Arc::new(Mutex::new(ckpts));
+        let io = start_io_threads(writer, &ckpts, &tx, stack)?;
+        drop(tx);
+        let clock = MonotonicClock::default();
+        let driver = HaDriver::new(replica, transport, clock, tick_ms(cfg.tick));
+        let ev = EventLoop {
+            driver,
+            rx,
+            shared: Arc::clone(&shared),
+            ckpts,
+            wal_tx: io.wal_tx,
+            snap_tx: io.snap_tx,
+            pending: BTreeMap::new(),
+            next_id: 0,
+        };
+        let mut threads = vec![spawn("rk-raft-ha-loop", stack, move || ev.run())?];
+        threads.extend(io.handles);
+        Ok(HaRaftStore {
+            shared,
+            id,
+            threads: Mutex::new(threads),
+        })
+    }
+
+    /// Non-generic half of [`Self::open`]: the loop queue, the shared state and the
+    /// transport's inbound callback.
+    fn channels(
+        (queue_capacity, read_consistency): (usize, ReadConsistency),
+        slot: MvccSlot,
+    ) -> (Arc<Shared>, SyncSender<Cmd>, Receiver<Cmd>, Inbound) {
+        let capacity = queue_capacity.max(1);
+        // Clients + inbound are bounded by `capacity` (counted in `Shared::offer`); the
+        // slack covers the WAL / snapshot completions, which are bounded by the WAL
+        // queue, so the internal threads never block on a full loop queue.
+        let (tx, rx) = sync_channel::<Cmd>(capacity + WAL_QUEUE + 16);
+        let shared = Arc::new(Shared {
+            tx: Mutex::new(Some(tx.clone())),
+            queued: AtomicUsize::new(0),
+            capacity,
+            closed: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
+            slot,
+            leader: AtomicU64::new(0),
+            read_consistency,
+        });
+        let inbound_shared = Arc::clone(&shared);
+        let inbound: Inbound = Arc::new(move |m: Message| {
+            // Raft tolerates loss: a full queue drops the message.
+            let _dropped = inbound_shared.offer(Cmd::Msg(m));
+        });
+        (shared, tx, rx, inbound)
+    }
+
+    /// This replica's ID.
+    #[must_use]
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// Last known leader (`0`: none).
+    #[must_use]
+    pub fn leader_hint(&self) -> NodeId {
+        self.shared.leader.load(Ordering::Acquire)
+    }
+
+    /// `true` once shut down or poisoned.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.shared.fence().is_err()
+    }
+
+    /// A consistent view of the replica (blocks for one event-loop turn).
+    pub fn status(&self) -> core::result::Result<HaStatus, StoreError> {
+        let shot = OneShot::new();
+        if !self.shared.offer(Cmd::Status(Arc::clone(&shot))) {
+            return Err(SHUT_DOWN);
+        }
+        shot.wait().ok_or(SHUT_DOWN)
+    }
+
+    fn submit<T>(
+        &self,
+        req: Request,
+        map: fn(Response) -> core::result::Result<T, StoreError>,
+    ) -> HaFuture<T> {
+        let shot = self
+            .shared
+            .fence()
+            .and_then(|()| self.shared.request(req).ok_or(BUSY));
+        HaFuture::new(shot, map)
+    }
+
+    /// Adds a non-voting learner (it catches up from the log or a snapshot).
+    pub fn add_learner(&self, id: NodeId) -> HaFuture<Membership> {
+        self.conf(ConfChange::AddLearner(id), false)
+    }
+
+    /// Promotes a caught-up learner to voter.
+    pub fn promote_to_voter(&self, id: NodeId) -> HaFuture<Membership> {
+        self.conf(ConfChange::PromoteLearner(id), false)
+    }
+
+    /// Removes a member. Removing a voter when the remaining voters would not keep a
+    /// healthy quorum is refused unless `force`.
+    pub fn remove_member(&self, id: NodeId, force: bool) -> HaFuture<Membership> {
+        self.conf(ConfChange::RemoveMember(id), force)
+    }
+
+    fn conf(&self, change: ConfChange, force: bool) -> HaFuture<Membership> {
+        self.submit(Request::Conf { change, force }, map_conf)
+    }
+
+    /// Hands leadership to a caught-up voter; resolves to the new leader.
+    pub fn transfer_leadership(&self, to: NodeId) -> HaFuture<NodeId> {
+        self.submit(Request::Transfer(to), map_transfer)
+    }
+
+    /// Linearizable read barrier (independent of [`HaStoreConfig::read_consistency`]).
+    pub fn read_barrier(&self) -> HaFuture<Revision> {
+        self.submit(Request::Read, map_read)
+    }
+
+    /// Registers (or re-addresses) peer `id` in the transport — e.g. a learner about to
+    /// be added. An address change drops the old connection immediately.
+    pub fn set_peer_addr(
+        &self,
+        id: NodeId,
+        addr: SocketAddr,
+    ) -> core::result::Result<(), StoreError> {
+        self.peer_cmd(id, Some(addr))
+    }
+
+    /// Stops sending to peer `id` (e.g. after removing it).
+    pub fn remove_peer_addr(&self, id: NodeId) -> core::result::Result<(), StoreError> {
+        self.peer_cmd(id, None)
+    }
+
+    fn peer_cmd(
+        &self,
+        id: NodeId,
+        addr: Option<SocketAddr>,
+    ) -> core::result::Result<(), StoreError> {
+        self.shared.fence()?;
+        if self.shared.offer(Cmd::SetPeer(id, addr)) {
+            Ok(())
+        } else {
+            Err(BUSY)
+        }
+    }
+
+    /// Asks for a snapshot (and the log / WAL compaction it enables).
+    pub fn request_snapshot(&self) -> core::result::Result<(), StoreError> {
+        self.shared.fence()?;
+        if self.shared.offer(Cmd::Snapshot) {
+            Ok(())
+        } else {
+            Err(BUSY)
+        }
+    }
+
+    fn read<T>(
+        &self,
+        c: ReadConsistency,
+        args: ReadArgs,
+        run: fn(&MvccCacher, &ReadArgs) -> core::result::Result<T, StoreError>,
+    ) -> HaReadFuture<T> {
+        let slot = Arc::clone(&self.shared.slot);
+        let (barrier, ready) = match self.shared.fence() {
+            Err(e) => (None, Some(Err(e))),
+            Ok(()) if c == ReadConsistency::Serializable => {
+                (None, Some(run(&self.shared.mvcc(), &args)))
+            }
+            Ok(()) => match self.shared.request(Request::Read) {
+                Some(s) => (Some(s), None),
+                None => (None, Some(Err(BUSY))),
+            },
+        };
+        HaReadFuture {
+            barrier,
+            slot,
+            args,
+            run,
+            ready,
+        }
+    }
+
+    /// Point read with an explicit consistency.
+    pub fn get_with(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+        c: ReadConsistency,
+    ) -> HaReadFuture<GetOut> {
+        let args = ReadArgs {
+            key: Bytes::copy_from_slice(key),
+            start_after: None,
+            limit: 0,
+            at,
+        };
+        self.read(c, args, run_get)
+    }
+
+    /// Range read with an explicit consistency.
+    pub fn list_page_with(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+        c: ReadConsistency,
+    ) -> HaReadFuture<ListPage> {
+        let args = ReadArgs {
+            key: Bytes::copy_from_slice(prefix),
+            start_after: start_after.map(Bytes::copy_from_slice),
+            limit,
+            at,
+        };
+        self.read(c, args, run_list)
+    }
+
+    /// Stops every thread (pending requests are answered) and joins them. Idempotent.
+    pub fn shutdown(&self) {
+        if !self.shared.closed.swap(true, Ordering::AcqRel) {
+            if let Some(tx) = self.shared.sender() {
+                drop(tx.send(Cmd::Shutdown));
+            }
+        }
+        let handles = core::mem::take(&mut *lock(&self.threads));
+        let me = std::thread::current().id();
+        for h in handles {
+            if h.thread().id() != me {
+                drop(h.join());
+            }
+        }
+        lock(&self.shared.tx).take();
+    }
+}
+
+impl Drop for HaRaftStore {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl KvStore for HaRaftStore {
+    type Watch = MvccWatch;
+
+    fn current_revision(&self) -> Revision {
+        KvStore::current_revision(&self.shared.mvcc())
+    }
+
+    fn compacted_revision(&self) -> Revision {
+        KvStore::compacted_revision(&self.shared.mvcc())
+    }
+
+    fn read_index(
+        &self,
+    ) -> impl Future<Output = core::result::Result<Revision, StoreError>> + Send {
+        self.read_barrier()
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+        at: Option<Revision>,
+    ) -> impl Future<Output = core::result::Result<GetOut, StoreError>> + Send {
+        self.get_with(key, at, self.shared.read_consistency)
+    }
+
+    fn list_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+        at: Option<Revision>,
+    ) -> impl Future<Output = core::result::Result<ListPage, StoreError>> + Send {
+        self.list_page_with(prefix, start_after, limit, at, self.shared.read_consistency)
+    }
+
+    fn txn(
+        &self,
+        req: TxnRequest,
+    ) -> impl Future<Output = core::result::Result<TxnOutcome, StoreError>> + Send {
+        self.submit(Request::Propose(Proposal::Txn(req)), map_txn)
+    }
+
+    fn batch_txn(
+        &self,
+        req: BatchTxnRequest,
+    ) -> impl Future<Output = core::result::Result<BatchTxnResponse, StoreError>> + Send {
+        self.submit(Request::Propose(Proposal::Batch(req)), map_batch)
+    }
+
+    fn compact(
+        &self,
+        rev: Revision,
+    ) -> impl Future<Output = core::result::Result<Revision, StoreError>> + Send {
+        self.submit(Request::Propose(Proposal::Compact(rev)), map_compact)
+    }
+
+    fn subscribe(
+        &self,
+        prefix: &[u8],
+        from_rev: Revision,
+    ) -> core::result::Result<MvccWatch, StoreError> {
+        self.shared.fence()?;
+        KvStore::subscribe(&self.shared.mvcc(), prefix, from_rev)
+    }
+
+    fn watch_list(&self, prefix: &[u8]) -> core::result::Result<MvccWatch, StoreError> {
+        self.shared.fence()?;
+        KvStore::watch_list(&self.shared.mvcc(), prefix)
+    }
+}
+
+// ---------------------------------------------------------------------- threads
+
+struct EventLoop<T: RaftTransport, C> {
+    driver: HaDriver<T, MonotonicClock>,
+    rx: Receiver<Cmd>,
+    shared: Arc<Shared>,
+    ckpts: Arc<Mutex<C>>,
+    wal_tx: SyncSender<WalCmd>,
+    snap_tx: SyncSender<SnapshotTask>,
+    pending: BTreeMap<ReqId, (Shot, bool)>,
+    next_id: ReqId,
+}
+
+impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
+    fn run(mut self) {
+        let mut stop = false;
+        while !stop {
+            let wait = Duration::from_millis(self.driver.until_next_tick_ms().max(1));
+            match self.rx.recv_timeout(wait) {
+                Ok(cmd) => stop = self.handle(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => stop = true,
+            }
+            // Drain a bounded burst before advancing once.
+            for _ in 0..1024 {
+                if stop {
+                    break;
+                }
+                match self.rx.try_recv() {
+                    Ok(cmd) => stop = self.handle(cmd),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => stop = true,
+                }
+            }
+            self.poll();
+        }
+        self.shared.closed.store(true, Ordering::Release);
+        for (_, (shot, write)) in core::mem::take(&mut self.pending) {
+            shot.set(if write {
+                Response::Proposal(Err(StoreError::UncertainWrite))
+            } else {
+                Response::Read(Err(SHUT_DOWN))
+            });
+        }
+        // Queued commands (requests, status probes) still get answered.
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                Cmd::Submit(req, shot) => shot.set(match req {
+                    Request::Propose(_) => Response::Proposal(Err(SHUT_DOWN)),
+                    _ => Response::Read(Err(SHUT_DOWN)),
+                }),
+                Cmd::Status(s) => s.set(None),
+                _ => {}
+            }
+        }
+        self.driver.replica().mvcc_internal().close_watches();
+    }
+
+    /// `true` to stop.
+    fn handle(&mut self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::Submit(req, shot) => {
+                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+                self.next_id += 1;
+                let write = matches!(req, Request::Propose(_));
+                self.pending.insert(self.next_id, (shot, write));
+                self.driver.submit(self.next_id, req);
+            }
+            Cmd::Msg(m) => {
+                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+                self.driver.on_message(m);
+            }
+            Cmd::Status(s) => {
+                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+                s.set(Some(self.status()));
+            }
+            Cmd::Snapshot => {
+                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+                self.driver.replica_mut().request_snapshot();
+            }
+            Cmd::SetPeer(id, addr) => {
+                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+                match addr {
+                    Some(a) => self.driver.transport().set_peer(id, a),
+                    None => self.driver.transport().remove_peer(id),
+                }
+            }
+            Cmd::Persisted(r) => self.driver.on_persisted(r),
+            Cmd::SnapDone(r) => self.driver.on_snapshot_done(r),
+            Cmd::Shutdown => return true,
+        }
+        false
+    }
+
+    fn status(&self) -> HaStatus {
+        let r = self.driver.replica();
+        let n = r.node();
+        HaStatus {
+            id: n.id(),
+            role: n.role(),
+            term: n.term(),
+            leader: n.leader(),
+            commit: n.commit(),
+            applied: r.applied(),
+            membership: n.membership().clone(),
+            poisoned: r.is_poisoned(),
+            stats: r.stats(),
+        }
+    }
+
+    fn poll(&mut self) {
+        let out = {
+            let mut ck = lock(&self.ckpts);
+            self.driver.poll(&mut *ck)
+        };
+        let ready = out.ready;
+        // One atomic command: the floor (it only ever covers completed jobs, and a full
+        // ring must free space before the next job — e.g. a snapshot's reset marker —
+        // needs it) together with the jobs, so the writer drops the jobs a reset marker
+        // supersedes before it writes anything into the space the floor released.
+        if ready.wal_floor.is_some() || !ready.persist.is_empty() {
+            drop(self.wal_tx.send(WalCmd {
+                floor: ready.wal_floor,
+                jobs: ready.persist,
+            }));
+        }
+        if let Some(task) = ready.snapshot {
+            drop(self.snap_tx.send(task));
+        }
+        for (id, resp) in ready.responses {
+            if let Some((shot, _)) = self.pending.remove(&id) {
+                shot.set(resp);
+            }
+        }
+        let r = self.driver.replica();
+        self.shared
+            .leader
+            .store(r.node().leader(), Ordering::Release);
+        if r.is_poisoned() {
+            self.shared.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Writes one job; a changed `(term, vote)` reaches the sidecar first (rare: the
+/// snapshot store lock is only taken on elections). Its watermark is published by the
+/// [`WalWriter::sync_watermark`] that ends the batch, before the job is reported.
+fn write_job<S: BlockStore, C: CheckpointStore>(
+    w: &mut WalWriter<S>,
+    job: &PersistJob,
+    ckpts: &Mutex<C>,
+) -> core::result::Result<PersistDone, PersistFailure> {
+    if w.needs_hard_state(job) {
+        w.persist_hard_state(job, &mut *lock(ckpts))?;
+    }
+    w.write(job)
+}
+
+/// Why [`drain_jobs`] stopped writing.
+enum Blocked {
+    /// The queue is empty.
+    Idle,
+    /// The ring is full: retry after a floor update or [`RING_FULL_RETRY`].
+    RingFull,
+    /// A fatal failure was reported (or the event loop is gone): stop the thread.
+    Stop,
+}
+
+/// Writes queued jobs in order (dropping the ones a queued reset marker supersedes,
+/// [`superseded_jobs`]), publishes the watermark of everything written once
+/// (one sidecar publish per batch, not per job), then reports the batch. A `RingFull`
+/// is reported on **every** attempt that hits it — never suppressed while blocked — so
+/// each floor update or retry tick lets the replica release more (e.g. drop the older
+/// retained snapshot) or take the snapshot that frees the ring.
+fn drain_jobs<S: BlockStore, C: CheckpointStore>(
+    w: &mut WalWriter<S>,
+    queue: &mut std::collections::VecDeque<PersistJob>,
+    ckpts: &Mutex<C>,
+    done: &SyncSender<Cmd>,
+) -> Blocked {
+    let mut written = Vec::new();
+    let mut outcome = Blocked::Idle;
+    // A queued snapshot reset marker supersedes every job ahead of it: never write them
+    // (a blocked one would otherwise sit ahead of the marker on a full ring forever).
+    let superseded = superseded_jobs(queue.iter());
+    queue.drain(..superseded);
+    while let Some(job) = queue.front() {
+        match write_job(w, job, ckpts) {
+            Ok(d) => {
+                written.push(d);
+                drop(queue.pop_front());
+            }
+            Err(PersistFailure::RingFull) => {
+                outcome = Blocked::RingFull;
+                break;
+            }
+            Err(fatal) => {
+                drop(done.send(Cmd::Persisted(Err(fatal))));
+                return Blocked::Stop;
+            }
+        }
+    }
+    if !written.is_empty() {
+        if let Err(fatal) = w.sync_watermark(&mut *lock(ckpts)) {
+            drop(done.send(Cmd::Persisted(Err(fatal))));
+            return Blocked::Stop;
+        }
+        for d in written {
+            if done.send(Cmd::Persisted(Ok(d))).is_err() {
+                return Blocked::Stop;
+            }
+        }
+    }
+    if matches!(outcome, Blocked::RingFull)
+        && done
+            .send(Cmd::Persisted(Err(PersistFailure::RingFull)))
+            .is_err()
+    {
+        return Blocked::Stop;
+    }
+    outcome
+}
+
+/// Takes one [`WalCmd`] as a single step: the floor advance, the new jobs, and — when
+/// they carry a reset marker — dropping every queued job the marker supersedes
+/// ([`superseded_jobs`]), all before anything is written. Nothing can be written between
+/// the floor release and the marker, so the released space always goes to the marker.
+fn take_cmd<S: BlockStore>(
+    w: &mut WalWriter<S>,
+    queue: &mut std::collections::VecDeque<PersistJob>,
+    cmd: WalCmd,
+) -> Result<()> {
+    if let Some(f) = cmd.floor {
+        w.advance_floor(f)?;
+    }
+    queue.extend(cmd.jobs);
+    let superseded = superseded_jobs(queue.iter());
+    queue.drain(..superseded);
+    Ok(())
+}
+
+fn wal_loop<S: BlockStore, C: CheckpointStore>(
+    mut w: WalWriter<S>,
+    rx: &Receiver<WalCmd>,
+    ckpts: &Mutex<C>,
+    done: &SyncSender<Cmd>,
+) {
+    let mut queue: std::collections::VecDeque<PersistJob> = std::collections::VecDeque::new();
+    let mut blocked = false;
+    loop {
+        let cmd = if blocked {
+            match rx.recv_timeout(RING_FULL_RETRY) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => return,
+            }
+        };
+        if let Some(c) = cmd {
+            if let Err(e) = take_cmd(&mut w, &mut queue, c) {
+                drop(done.send(Cmd::Persisted(Err(PersistFailure::Fatal(e)))));
+                return;
+            }
+        }
+        // Take everything already queued (in arrival order) before writing, so one batch
+        // shares one watermark publish.
+        while let Ok(c) = rx.try_recv() {
+            if let Err(e) = take_cmd(&mut w, &mut queue, c) {
+                drop(done.send(Cmd::Persisted(Err(PersistFailure::Fatal(e)))));
+                return;
+            }
+        }
+        match drain_jobs(&mut w, &mut queue, ckpts, done) {
+            Blocked::Idle => blocked = false,
+            Blocked::RingFull => blocked = true,
+            Blocked::Stop => return,
+        }
+    }
+}
+
+fn snap_loop<C: CheckpointStore>(
+    rx: &Receiver<SnapshotTask>,
+    ckpts: &Mutex<C>,
+    done: &SyncSender<Cmd>,
+) {
+    while let Ok(task) = rx.recv() {
+        // Encode + compress without the lock; only the durable publish takes it.
+        let r = task.build().and_then(|b| {
+            b.map_or(Ok(SnapshotRun(RunOutcome::Superseded)), |b| {
+                b.publish(&mut *lock(ckpts))
+            })
+        });
+        if done.send(Cmd::SnapDone(r)).is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The WAL writer thread against a full ring of superseded old-suffix jobs.
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::cast_possible_truncation)]
+
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    use rk_wal::{ChainBreakPolicy, Geometry, MemStore};
+
+    use super::*;
+    use crate::checkpoint::MemCheckpointStore;
+    use crate::codec::{EntryKind, PutEntry};
+    use crate::ha::log::HaEntry;
+    use crate::ha::node::{HardState, LogMark};
+    use crate::ha::persist::ReplayBase;
+
+    /// An ~8 KiB `Put` at `index` (term `term`).
+    fn big(term: u64, index: u64) -> HaEntry {
+        HaEntry::store(
+            term,
+            index,
+            EntryKind::Put(PutEntry {
+                key: Bytes::from(format!("/k/{index:08}")),
+                value: Bytes::from(vec![b'a' + (index % 26) as u8; 8 << 10]),
+                create_rev: Revision(index + 1),
+                mod_rev: Revision(index + 1),
+                version: 1,
+                lease_ttl_secs: None,
+            }),
+        )
+        .unwrap()
+    }
+
+    fn job(seq: u64, reset: Option<(u64, u64)>, entries: Vec<HaEntry>, term: u64) -> PersistJob {
+        PersistJob {
+            seq,
+            reset,
+            entries,
+            hard_state: HardState {
+                term,
+                vote: 2,
+                commit: 0,
+                lineage_id: 0,
+            },
+            watermark: LogMark::default(),
+        }
+    }
+
+    /// A 240 KiB ring filled with term-1 jobs (two 8 KiB entries each) until one hits
+    /// `RingFull`. Returns the writer, its sidecar store, the last durable index, the
+    /// first job that did not fit and the next free job sequence.
+    fn full_ring() -> (WalWriter<MemStore>, MemCheckpointStore, u64, u64) {
+        let mem = MemStore::new(Geometry {
+            segment_len: 64 << 10,
+            slots: 4,
+        })
+        .unwrap();
+        let mut ck = MemCheckpointStore::default();
+        let (mut w, _) =
+            WalWriter::open(mem, 0, ChainBreakPolicy::Refuse, ReplayBase::default()).unwrap();
+        let mut seq = 0;
+        let mut last = 0;
+        loop {
+            seq += 1;
+            let j = job(seq, None, vec![big(1, last + 1), big(1, last + 2)], 1);
+            match w.persist(&j, &mut ck) {
+                Ok(_) => last += 2,
+                Err(PersistFailure::RingFull) => return (w, ck, last, seq),
+                Err(PersistFailure::Fatal(e)) => panic!("{e}"),
+            }
+            assert!(seq < 64, "ring never filled");
+        }
+    }
+
+    /// More than a ring's worth of queued old-suffix jobs, starting at `seq`.
+    fn old_suffix(seq: u64, from: u64) -> Vec<PersistJob> {
+        (0..20u64)
+            .map(|k| {
+                let i = from + 1 + 2 * k;
+                job(seq + k, None, vec![big(1, i), big(1, i + 1)], 1)
+            })
+            .collect()
+    }
+
+    /// Why the floor and the reset marker must arrive together: delivered as two
+    /// commands, the writer spends the released ring on the queued old-suffix jobs and
+    /// the marker then hits `RingFull` (nothing is left for a snapshot to release).
+    #[test]
+    fn split_floor_and_reset_marker_would_wedge_the_ring() {
+        let (mut w, ck, last, seq) = full_ring();
+        let floor = w.wal().durable_index();
+        let ck = Mutex::new(ck);
+        let (done, _rx) = sync_channel::<Cmd>(1024);
+        let mut queue = VecDeque::new();
+        take_cmd(
+            &mut w,
+            &mut queue,
+            WalCmd {
+                floor: None,
+                jobs: old_suffix(seq, last),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            drain_jobs(&mut w, &mut queue, &ck, &done),
+            Blocked::RingFull
+        ));
+        // Floor alone, then a drain (the writer woke up between the two sends) ...
+        take_cmd(
+            &mut w,
+            &mut queue,
+            WalCmd {
+                floor: Some(floor),
+                jobs: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            drain_jobs(&mut w, &mut queue, &ck, &done),
+            Blocked::RingFull
+        ));
+        // ... and the marker finds the ring full again, behind superseded jobs.
+        let marker = job(seq + 20, Some((last, 2)), vec![big(2, last + 1)], 2);
+        take_cmd(
+            &mut w,
+            &mut queue,
+            WalCmd {
+                floor: None,
+                jobs: vec![marker],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            drain_jobs(&mut w, &mut queue, &ck, &done),
+            Blocked::RingFull
+        ));
+    }
+
+    /// The production writer thread runs continuously (blocked on `RingFull`, retrying
+    /// every [`RING_FULL_RETRY`]) with a ring's worth of old-suffix jobs queued; the
+    /// committed overwrite's floor + reset marker arrive as one [`WalCmd`]: the marker
+    /// (and the replacement behind it) commits, no superseded job is ever written, and
+    /// the writer stays healthy.
+    #[test]
+    fn reset_marker_with_its_floor_commits_past_a_queue_of_old_suffix_jobs() {
+        let (w, ck, last, seq) = full_ring();
+        let floor = w.wal().durable_index();
+        let ckpts = Arc::new(Mutex::new(ck));
+        let (tx, rx) = sync_channel::<WalCmd>(WAL_QUEUE);
+        let (done_tx, done_rx) = sync_channel::<Cmd>(4096);
+        let thread = {
+            let ckpts = Arc::clone(&ckpts);
+            std::thread::spawn(move || wal_loop(w, &rx, &ckpts, &done_tx))
+        };
+        let old = old_suffix(seq, last);
+        let old_seqs: Vec<u64> = old.iter().map(|j| j.seq).collect();
+        tx.send(WalCmd {
+            floor: None,
+            jobs: old,
+        })
+        .unwrap();
+        // Blocked and retrying continuously.
+        let mut full = 0;
+        while full < 3 {
+            match done_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Cmd::Persisted(Err(PersistFailure::RingFull)) => full += 1,
+                Cmd::Persisted(Ok(d)) => panic!("job {} fit a full ring", d.seq),
+                _ => panic!("unexpected writer report"),
+            }
+        }
+
+        let marker_seq = seq + 20;
+        tx.send(WalCmd {
+            floor: Some(floor),
+            jobs: vec![job(
+                marker_seq,
+                Some((last, 2)),
+                vec![big(2, last + 1), big(2, last + 2)],
+                2,
+            )],
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match done_rx
+                .recv_timeout(left)
+                .expect("the reset marker never committed")
+            {
+                Cmd::Persisted(Ok(d)) => {
+                    assert!(
+                        !old_seqs.contains(&d.seq),
+                        "superseded old-suffix job {} written",
+                        d.seq
+                    );
+                    if d.seq == marker_seq {
+                        assert_eq!(d.last, Some((last + 2, 2)));
+                        break;
+                    }
+                }
+                // Reports of attempts made before the command arrived.
+                Cmd::Persisted(Err(PersistFailure::RingFull)) => {}
+                _ => panic!("unexpected writer report"),
+            }
+        }
+
+        // Healthy afterwards: the next job of the new history lands at once.
+        tx.send(WalCmd {
+            floor: None,
+            jobs: vec![job(marker_seq + 1, None, vec![big(2, last + 3)], 2)],
+        })
+        .unwrap();
+        match done_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Cmd::Persisted(Ok(d)) => assert_eq!(d.seq, marker_seq + 1),
+            Cmd::Persisted(Err(PersistFailure::RingFull)) => {
+                panic!("RingFull after the reset marker")
+            }
+            _ => panic!("unexpected writer report"),
+        }
+        drop(tx);
+        thread.join().unwrap();
+    }
+}

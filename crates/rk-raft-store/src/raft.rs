@@ -214,6 +214,11 @@ pub struct OpenReport {
 /// Process-unique [`RaftCore`] instance ids (`0` is never minted).
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
+/// A fresh process-unique instance id (shared with the HA replicas; never `0`).
+pub(crate) fn next_instance_id() -> u64 {
+    NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Ordered checkpoint-publication gate shared by one [`RaftCore`] and every job it
 /// begins (background or inline).
 #[derive(Debug)]
@@ -562,28 +567,28 @@ enum Plan {
     Deferred(ProposalOutcome),
 }
 
-/// Tentative state of one write round.
-struct Tentative {
-    snap: Arc<Snapshot>,
-    overlay: BTreeMap<Bytes, Option<KvEntry>>,
-    rev: u64,
+/// Tentative state of one write round (also the HA leader's pipelined overlay).
+pub(crate) struct Tentative {
+    pub(crate) snap: Arc<Snapshot>,
+    pub(crate) overlay: BTreeMap<Bytes, Option<KvEntry>>,
+    pub(crate) rev: u64,
     /// Tentative replicated compaction floor.
-    floor: u64,
+    pub(crate) floor: u64,
     /// Tentative live compaction floor (what a no-op `compact` answers).
-    live_floor: u64,
-    next_index: u64,
-    dirty: bool,
+    pub(crate) live_floor: u64,
+    pub(crate) next_index: u64,
+    pub(crate) dirty: bool,
 }
 
 impl Tentative {
-    fn get(&self, key: &[u8]) -> Option<&KvEntry> {
+    pub(crate) fn get(&self, key: &[u8]) -> Option<&KvEntry> {
         match self.overlay.get(key) {
             Some(v) => v.as_ref(),
             None => self.snap.get(key).map(|e| &**e),
         }
     }
 
-    fn next_rev(&self) -> Option<u64> {
+    pub(crate) fn next_rev(&self) -> Option<u64> {
         (self.rev < MAX_REVISION).then_some(self.rev + 1)
     }
 }
@@ -1421,14 +1426,18 @@ fn replay_record(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) ->
     Ok(())
 }
 
-enum Applied {
+pub(crate) enum Applied {
     Noop,
     Result(ProposalResult),
 }
 
 /// Applies one durable entry to the state machine and verifies the result against the
 /// entry (exact revision, `create_rev`, `version`): a mismatch is [`ErrorKind::Diverged`].
-fn apply_entry(mvcc: &MvccCacher, kind: &EntryKind, flags: TxnReturnFlags) -> Result<Applied> {
+pub(crate) fn apply_entry(
+    mvcc: &MvccCacher,
+    kind: &EntryKind,
+    flags: TxnReturnFlags,
+) -> Result<Applied> {
     let verify = TxnReturnFlags {
         return_prev: flags.return_prev,
         return_current: true,
@@ -1546,13 +1555,13 @@ fn diverged() -> Error {
 }
 
 /// Overlay changes of one planned batch, in op order.
-type BatchChanges = Vec<(Bytes, Option<KvEntry>)>;
+pub(crate) type BatchChanges = Vec<(Bytes, Option<KvEntry>)>;
 /// A planned batch: the entry's ops plus its overlay changes.
-type BatchPlan = (Vec<BatchMutation>, BatchChanges);
+pub(crate) type BatchPlan = (Vec<BatchMutation>, BatchChanges);
 
 /// Plans a mutating batch against the tentative state, sequentially: returns the
 /// entry's ops and the resulting overlay changes (nothing is changed on error).
-fn plan_batch(
+pub(crate) fn plan_batch(
     t: &Tentative,
     ops: &[BatchOp],
     rev: u64,
@@ -1588,7 +1597,7 @@ fn plan_batch(
 }
 
 /// The exact post-image of a put at `rev` over `prev`.
-fn put_entry(
+pub(crate) fn put_entry(
     key: &Bytes,
     value: &Bytes,
     ttl: Option<u32>,
@@ -1619,7 +1628,7 @@ fn put_entry(
     })
 }
 
-fn kv_of(p: &PutEntry) -> KvEntry {
+pub(crate) fn kv_of(p: &PutEntry) -> KvEntry {
     KvEntry {
         key: p.key.clone(),
         value: p.value.clone(),

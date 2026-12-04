@@ -9,7 +9,33 @@ use rk_wal::{WalError, WalErrorKind};
 use crate::codec::CodecError;
 
 /// Error category (`Copy`, one byte).
+///
+/// `#[non_exhaustive]`: new categories (such as [`ErrorKind::Transport`] for the HA
+/// peer transport) are added without breaking downstream matches, which must keep a
+/// wildcard arm (no crate in the workspace matches it exhaustively):
+///
+/// ```
+/// use rk_raft_store::ErrorKind;
+/// fn retryable(k: ErrorKind) -> bool {
+///     matches!(k, ErrorKind::CheckpointIo | ErrorKind::Transport)
+/// }
+/// assert!(retryable(ErrorKind::Transport) && !retryable(ErrorKind::Diverged));
+/// ```
+///
+/// An exhaustive match without a wildcard does not compile outside this crate:
+///
+/// ```compile_fail,E0004
+/// use rk_raft_store::ErrorKind as K;
+/// fn code(k: K) -> u8 {
+///     match k {
+///         K::Wal | K::CheckpointIo | K::CheckpointCorrupt | K::EntryCorrupt => 0,
+///         K::Replay | K::Diverged | K::InvalidConfig | K::Closed => 1,
+///         K::VolatileFs | K::ForeignCheckpoint | K::Transport => 2,
+///     }
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// The WAL refused or failed (see [`Error::wal`]).
     Wal,
@@ -36,6 +62,8 @@ pub enum ErrorKind {
     /// A [`crate::CheckpointDone`] token minted by a different store instance, or a
     /// [`crate::CheckpointJob`] run against a checkpoint store its core is not bound to.
     ForeignCheckpoint,
+    /// The HA peer transport (TLS identity, listener, connection) failed.
+    Transport,
 }
 
 impl ErrorKind {
@@ -53,6 +81,7 @@ impl ErrorKind {
             Self::Closed => "closed",
             Self::VolatileFs => "volatile-fs",
             Self::ForeignCheckpoint => "foreign-checkpoint",
+            Self::Transport => "transport",
         }
     }
 }
