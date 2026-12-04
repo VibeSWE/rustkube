@@ -1168,3 +1168,223 @@ async fn stale_claim_cache_never_releases_a_bound_volume() {
     .await;
     stop(h).await;
 }
+
+// ---------------------------------------------------------------------------
+// Astra 6.2 R2 regressions
+// ---------------------------------------------------------------------------
+
+/// R2 P1-4: worker B never steals worker A's handle reservation while A's
+/// `VolumeAttachment` create is still in flight (sent, not committed): B
+/// defers, so a `ReadWriteOnce` volume only ever gets ONE attachment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_attach_reservation_is_never_stolen() {
+    let server = FakeServer::new();
+    make_ns(&server, "inflight").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "inflight", "vol", DRIVER);
+    let (entered, release) = server.pause_create("storage.k8s.io", "volumeattachments");
+    let h = start(&server, ad_config()).await;
+    let mut first = pod_with_claims("inflight", "first", &["vol"]);
+    FAKE_NODE.clone_into(&mut first.spec.node_name);
+    server.create_now(first);
+    tokio::time::timeout(Duration::from_secs(20), entered.notified())
+        .await
+        .expect("worker A's create is in flight");
+    let mut second = pod_with_claims("inflight", "second", &["vol"]);
+    "node-b".clone_into(&mut second.spec.node_name);
+    server.create_now(second);
+    consistently(
+        "worker B defers while A's create is in flight",
+        Duration::from_millis(1500),
+        || attachments(&server).is_empty(),
+    )
+    .await;
+    release.notify_one();
+    let a = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "inflight", "A's attachment committed", || {
+        attachments(&server).iter().any(|va| va.metadata.name == a)
+    })
+    .await;
+    consistently(
+        "exactly one attachment ever",
+        Duration::from_millis(1200),
+        || {
+            let vas = attachments(&server);
+            vas.len() == 1 && vas.iter().all(|va| va.metadata.name == a)
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R2 P1-1: after a restart, an attachment whose PV was recreated under
+/// the same name with another handle on the same driver never borrows the
+/// replacement's handle (it does not hash to the attachment name): while
+/// its identity is unknown it is neither detached from the `Ready` node
+/// nor advertised as the replacement volume; once the kubelet reports the
+/// original handle in `volumesInUse` it stays attached, and it is detached
+/// only after that original disk was unmounted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recreated_pv_handle_never_identifies_an_old_attachment() {
+    let server = FakeServer::new();
+    make_ns(&server, "recr").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "recr", "vol", DRIVER);
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_with_claims("recr", "app", &["vol"]));
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "recr", "attachment created", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+    })
+    .await;
+    mark_attached(&server, &name);
+    let original = unique_of("vol");
+    eventually(&server, "recr", "reported attached", || {
+        node_attached(&server, FAKE_NODE, &original)
+    })
+    .await;
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&original));
+    stop(h).await;
+
+    // While the controller is down: the pod goes, PV `vol` is recreated
+    // with another handle on the same driver, and the node's volume
+    // reports are rebuilt from scratch (not re-reported yet).
+    server.delete_now::<Pod>("recr", "app");
+    let old = pv_of(&server, "vol").unwrap();
+    server.delete_now::<PersistentVolume>("", "vol");
+    let mut replacement = pv("vol", "1Gi", "std", None);
+    "handle-vol-new".clone_into(
+        &mut replacement
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_deref_mut()
+            .unwrap()
+            .volume_handle,
+    );
+    replacement.spec.claim_ref.clone_from(&old.spec.claim_ref);
+    server.create_now(replacement);
+    let replacement_unique = csi_unique_volume_name(DRIVER, "handle-vol-new");
+    let mut n = server.get::<Node>("", FAKE_NODE).unwrap();
+    n.status.volumes_in_use.clear();
+    n.status.volumes_attached.clear();
+    server.update_status_now(n);
+
+    let h = start(&server, ad_config()).await;
+    let untouched = || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+            && !node_attached(&server, FAKE_NODE, &replacement_unique)
+    };
+    consistently(
+        "unidentified attachment neither detached nor reported as the replacement",
+        Duration::from_millis(900),
+        untouched,
+    )
+    .await;
+    // The kubelet re-reports the ORIGINAL disk as mounted.
+    set_in_use(&server, FAKE_NODE, std::slice::from_ref(&original));
+    consistently(
+        "mounted original disk never detached from the Ready node",
+        Duration::from_millis(600),
+        untouched,
+    )
+    .await;
+    set_in_use(&server, FAKE_NODE, &[]);
+    eventually(
+        &server,
+        "recr",
+        "detached once the original unmounted",
+        || {
+            !attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+                && !node_attached(&server, FAKE_NODE, &original)
+                && !node_attached(&server, FAKE_NODE, &replacement_unique)
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// R2 P1-2: after the detach DELETE of an attachment held by the external
+/// attacher's finalizer, a new pod wanting the same volume on the same
+/// node before the informer delivers the `deletionTimestamp` never makes
+/// the controller re-advertise the deleting attachment in
+/// `Node.status.volumesAttached`; once it is gone, a new incarnation is
+/// attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_attachment_is_never_readvertised_while_the_informer_lags() {
+    let server = FakeServer::new();
+    make_ns(&server, "lag").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    bound_pair(&server, "lag", "vol", DRIVER);
+    let h = start(&server, ad_config()).await;
+    let mut app = pod_with_claims("lag", "app", &["vol"]);
+    FAKE_NODE.clone_into(&mut app.spec.node_name);
+    server.create_now(app);
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "lag", "attachment created", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+    })
+    .await;
+    // The external attacher holds it with its finalizer and attaches it.
+    let mut va = server.get::<VolumeAttachment>("", &name).unwrap();
+    va.metadata.finalizers = vec!["external-attacher/csi-example-com".to_owned()];
+    server.update_now(va);
+    mark_attached(&server, &name);
+    let unique = unique_of("vol");
+    eventually(&server, "lag", "reported attached", || {
+        node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    let old_uid = server
+        .get::<VolumeAttachment>("", &name)
+        .unwrap()
+        .metadata
+        .uid;
+    // From here the attachment informer lags (no deletionTimestamp seen).
+    server.hold_watch_events("storage.k8s.io", "volumeattachments");
+    server.delete_now::<Pod>("lag", "app");
+    eventually(&server, "lag", "withdrawn, then DELETE issued", || {
+        server
+            .get::<VolumeAttachment>("", &name)
+            .is_some_and(|va| va.metadata.deletion_timestamp.is_some())
+            && !node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    let mut again = pod_with_claims("lag", "again", &["vol"]);
+    FAKE_NODE.clone_into(&mut again.spec.node_name);
+    server.create_now(again);
+    consistently(
+        "deleting attachment never re-advertised (lagging informer)",
+        Duration::from_millis(900),
+        || !node_attached(&server, FAKE_NODE, &unique),
+    )
+    .await;
+    server.release_watch_events("storage.k8s.io", "volumeattachments");
+    consistently(
+        "nor once the deletionTimestamp is observed",
+        Duration::from_millis(300),
+        || !node_attached(&server, FAKE_NODE, &unique),
+    )
+    .await;
+    // The external attacher detaches: the old incarnation goes away and a
+    // new one is attached for the new pod.
+    let mut va = server.get::<VolumeAttachment>("", &name).unwrap();
+    va.metadata.finalizers.clear();
+    server.update_now(va);
+    eventually(&server, "lag", "re-attached as a new incarnation", || {
+        server.get::<VolumeAttachment>("", &name).is_some_and(|va| {
+            va.metadata.uid != old_uid && va.metadata.deletion_timestamp.is_none()
+        })
+    })
+    .await;
+    stop(h).await;
+}

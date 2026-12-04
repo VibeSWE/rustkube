@@ -52,9 +52,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1::Pod;
+use rk_api_meta::Status;
 use rk_client_api::{
-    CreateOptions, GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RequestContext,
-    ResourceObject, RkClient, Subresource,
+    ClientError, CreateOptions, GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions,
+    RequestContext, ResourceObject, RkClient, Subresource,
 };
 use rk_informer::{
     EventSubscription, InformerConfig, InformerError, InformerEvent, Lister, OverflowPolicy,
@@ -1234,7 +1235,15 @@ impl<K: Clock> SchedulerCore<K> {
             name: node,
             labels: &labels,
         };
-        let plan = v.binder_mut().assume_pod_volumes(view, &vols, owner)?;
+        let plan = v
+            .binder_mut()
+            .assume_pod_volumes(view, &vols, owner)?
+            .map(|mut p| {
+                // PreBind re-verifies the claims already bound now against
+                // live state and the node's current labels.
+                p.bound_claims = v.binder().bound_claims_of(pod);
+                p
+            });
         v.binder_mut().reserve_pod_node(pod, node, &vols);
         Ok(plan.map(Arc::new))
     }
@@ -2074,6 +2083,62 @@ async fn ticket_retired(rx: Option<watch::Receiver<()>>) {
     while rx.changed().await.is_ok() {}
 }
 
+/// `true` once the bind ticket owning `rx`'s sender was retired (a
+/// synchronous check; `None`: no cancellation channel).
+fn ticket_is_retired(rx: Option<&watch::Receiver<()>>) -> bool {
+    rx.is_some_and(|r| r.has_changed().is_err())
+}
+
+/// The bind task's API work for `req`: `VolumeBinding` PreBind (when `req`
+/// carries a plan and `volume_opts` enables the plugin), then
+/// `POST pods/<name>/binding`.
+///
+/// A retired ticket ([`BindRequest::retired`] closed) never issues a PV /
+/// PVC write, a completion read or a binding: retirement is checked
+/// synchronously before PreBind starts and again before `pods/binding`,
+/// and while PreBind runs a ready retirement always wins (`biased`
+/// select), however the task is first polled.
+///
+/// # Errors
+///
+/// `Err(message)`: PreBind failed or the ticket was retired
+/// ([`PREBIND_CANCELLED`]); no binding was issued. `Ok(result)` carries
+/// the `pods/binding` outcome.
+pub async fn prebind_and_bind<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    req: &BindRequest,
+    volume_opts: Option<VolumeBindingOptions>,
+) -> Result<Result<Status, ClientError>, String> {
+    if ticket_is_retired(req.retired.as_ref()) {
+        return Err(PREBIND_CANCELLED.to_owned());
+    }
+    if let (Some(plan), Some(opts)) = (req.volumes.as_deref(), volume_opts) {
+        let work = Box::pin(bind_pod_volumes(client, ctx, plan, opts));
+        tokio::select! {
+            biased;
+            () = ticket_retired(req.retired.clone()) => {
+                return Err(PREBIND_CANCELLED.to_owned());
+            }
+            r = work => r?,
+        }
+    }
+    if ticket_is_retired(req.retired.as_ref()) {
+        return Err(PREBIND_CANCELLED.to_owned());
+    }
+    let pod = &req.pod.0;
+    let binding = binding_for(pod, &req.node);
+    Ok(client
+        .bind_pod(
+            ctx,
+            &pod.metadata.namespace,
+            &pod.metadata.name,
+            &binding,
+            &CreateOptions::default(),
+        )
+        .await)
+}
+
 /// Earliest of the next `backoffQ` expiry and ambiguous-bind deadline
 /// (`None`: no timer needs to be armed).
 fn next_wake<K: Clock>(core: &mut SchedulerCore<K>) -> Option<Duration> {
@@ -2330,40 +2395,21 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         async move {
             // `VolumeBinding` PreBind: persist the reserved bindings and wait
             // for the PV controller / provisioner before `pods/binding`.
-            // The whole PreBind is bounded by `bind_timeout` and cancelled
-            // as soon as the pod's ticket is retired.
-            let prebind = match (req.volumes.clone(), volume_opts) {
-                (Some(plan), Some(opts)) => {
-                    let work = Box::pin(bind_pod_volumes(&client, &ctx, &plan, opts));
-                    tokio::select! {
-                        r = work => r.err(),
-                        () = ticket_retired(req.retired.clone()) => {
-                            Some(PREBIND_CANCELLED.to_owned())
-                        }
-                    }
+            // The whole PreBind is bounded by `bind_timeout`; a retired
+            // ticket never runs it nor binds.
+            let res = match Box::pin(prebind_and_bind(&client, &ctx, &req, volume_opts)).await {
+                Ok(res) => res,
+                Err(m) => {
+                    return BindDone {
+                        req,
+                        result: BindResult::Failed(format!(
+                            "running PreBind plugin \"VolumeBinding\": {m}"
+                        )),
+                        assume_deadline: None,
+                    };
                 }
-                _ => None,
             };
-            if let Some(m) = prebind {
-                return BindDone {
-                    req,
-                    result: BindResult::Failed(format!(
-                        "running PreBind plugin \"VolumeBinding\": {m}"
-                    )),
-                    assume_deadline: None,
-                };
-            }
             let pod = &req.pod.0;
-            let binding = binding_for(pod, &req.node);
-            let res = client
-                .bind_pod(
-                    &ctx,
-                    &pod.metadata.namespace,
-                    &pod.metadata.name,
-                    &binding,
-                    &CreateOptions::default(),
-                )
-                .await;
             let mut assume_deadline = None;
             let result = match res {
                 Ok(status) if status.status != "Failure" => BindResult::Bound,

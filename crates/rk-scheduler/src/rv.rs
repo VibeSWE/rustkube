@@ -21,6 +21,13 @@
 //! floor is ignored (the key was already absent from the seed list), so a
 //! stale `Deleted(80)` + `Added(90)` replay after a seed at `100` can never
 //! resurrect anything.
+//!
+//! A same-UID delete of a **live** key at or below the floor only applies
+//! when it carries exactly the applied version (a relist's synthesized
+//! `Deleted(last seen object)`); any other version at or below the floor
+//! predates the seed list that still contained the object (a buffered
+//! stale replay), so a seeded live object at `90` (list at `100`) is never
+//! erased by a replayed `Deleted(80)`.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -85,7 +92,9 @@ impl RvTracker {
     }
 
     /// `true` when a delete of `(key, uid)` at `rv` applies (not a late
-    /// delete of a previous incarnation, nor a repeated delete). Records the
+    /// delete of a previous incarnation, nor a repeated delete, nor a
+    /// same-UID replay at or below the floor that does not carry the
+    /// applied version). Records the
     /// deletion watermark `max(last applied rv, rv, floor)` as a tombstone. A
     /// delete of an unknown key at or below the floor is ignored (already
     /// absent from the seed list); a new tombstone never sits below the
@@ -101,6 +110,10 @@ impl RvTracker {
                 return false;
             }
             if other_incarnation {
+                return false;
+            }
+            if rv.is_some_and(|rv| rv <= floor && entry.rv != Some(rv)) {
+                // Older than the seed list that still listed it: stale.
                 return false;
             }
             entry.rv = watermark(entry.rv);
@@ -243,8 +256,11 @@ mod tests {
 
         t.seal("100");
 
-        // Live key at RV 70 deleted at RV 80 stores watermark 100, never 80.
-        assert!(t.admit_delete("ns/a", "u1", "80"));
+        // Live key at RV 70: a replayed delete at RV 80 (below the floor,
+        // not the applied version) is stale; the relist-synthesized delete
+        // of the applied version (70) stores watermark 100, never 70.
+        assert!(!t.admit_delete("ns/a", "u1", "80"));
+        assert!(t.admit_delete("ns/a", "u1", "70"));
         assert_eq!(
             t.known.get("ns/a").map(|e| (e.deleted, e.rv)),
             Some((true, Some(100)))
@@ -273,5 +289,31 @@ mod tests {
             t.known.get("ns/d").map(|e| (e.deleted, e.rv)),
             Some((true, Some(100)))
         );
+    }
+
+    /// R2 P2-1: a PV seeded live at RV 90 from a list at RV 100 is never
+    /// erased by a stale same-UID `Deleted(80)` (nor `Deleted(95)`); the
+    /// relist-synthesized delete of the applied version and any delete
+    /// newer than the floor still apply.
+    #[test]
+    fn stale_same_uid_delete_below_floor_never_erases_a_seeded_object() {
+        let mut t = RvTracker::default();
+        assert!(t.admit_upsert("pv", "u1", "90"));
+        assert!(t.admit_upsert("pv2", "u2", "90"));
+        assert!(t.admit_upsert("pv3", "u3", "90"));
+        t.seal("100");
+        assert!(!t.admit_delete("pv", "u1", "80"), "stale delete erased pv");
+        assert!(!t.admit_delete("pv", "u1", "95"), "stale delete erased pv");
+        assert!(!t.admit_delete("pv", "u1", "100"));
+        assert_eq!(
+            t.known.get("pv").map(|e| (e.deleted, e.rv)),
+            Some((false, Some(90)))
+        );
+        assert!(
+            t.admit_upsert("pv", "u1", "101"),
+            "still live, updates apply"
+        );
+        assert!(t.admit_delete("pv2", "u2", "90"), "relist delete applies");
+        assert!(t.admit_delete("pv3", "u3", "150"), "live delete applies");
     }
 }

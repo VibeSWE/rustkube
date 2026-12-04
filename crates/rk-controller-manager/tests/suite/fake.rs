@@ -328,6 +328,8 @@ type PausedList = (
     Arc<tokio::sync::Notify>,
 );
 type WriteHook = Box<dyn FnOnce(&FakeServer) + Send>;
+/// One-shot paused CREATE: `(kind key, entered, release)`.
+type PausedCreate = (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 /// `(kind key, namespace)` of an injected LIST failure.
 type ListFault = (String, Option<String>);
 /// `(kind key, name, rewrite)`: GETs of that object return its metadata
@@ -419,6 +421,9 @@ pub(crate) struct FakeServer {
     paused_gets: Arc<Mutex<Vec<PausedGet>>>,
     /// One-shot LISTs parked until released (see [`Self::pause_list`]).
     paused_lists: Arc<Mutex<Vec<PausedList>>>,
+    /// One-shot CREATEs parked (before commit) until released (see
+    /// [`Self::pause_create`]).
+    paused_creates: Arc<Mutex<Vec<PausedCreate>>>,
     /// `(kind key, name)`: GETs return the object WITHOUT a
     /// `resourceVersion`.
     rv_less_gets: Arc<Mutex<Vec<(String, String)>>>,
@@ -562,6 +567,7 @@ impl FakeServer {
             collection_deletes: Arc::default(),
             collection_delete_hook: Arc::default(),
             paused_gets: Arc::default(),
+            paused_creates: Arc::default(),
             paused_lists: Arc::default(),
             rv_less_gets: Arc::default(),
             mangled_gets: Arc::default(),
@@ -715,6 +721,38 @@ impl FakeServer {
             Arc::clone(&release),
         ));
         release
+    }
+
+    /// The NEXT CREATE of `group/resource` notifies `entered` and parks --
+    /// before anything is committed -- until `release` is notified (models
+    /// a create RPC still in flight).
+    pub(crate) fn pause_create(
+        &self,
+        group: &str,
+        resource: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.paused_creates.lock().unwrap().push((
+            gvr_key(group, resource),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        ));
+        (entered, release)
+    }
+
+    async fn park_create(&self, collection: &CollectionRef) {
+        let key = Self::kind_key(&collection.gvr);
+        let parked = {
+            let mut p = self.paused_creates.lock().unwrap();
+            p.iter()
+                .position(|(k, _, _)| *k == key)
+                .map(|i| p.remove(i))
+        };
+        if let Some((_, entered, release)) = parked {
+            entered.notify_one();
+            release.notified().await;
+        }
     }
 
     /// The NEXT LIST of `group/resource` at `version` notifies `entered` and
@@ -2161,6 +2199,7 @@ impl RkClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
+        Box::pin(self.park_create(collection)).await;
         plain(self.do_create(collection, &body, None))
     }
 
@@ -2308,6 +2347,7 @@ impl FencedWriteClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ControllerError> {
+        Box::pin(self.park_create(collection)).await;
         self.fire_fence_hook();
         fenced(self.do_create(collection, &body, Some(token)))
     }

@@ -19,7 +19,12 @@
 //! 6. **PreBind** — the caller persists the [`BindPlan`] and polls
 //!    [`check_static_binding`] / [`check_provisioned_claim`] (against the
 //!    **current** node labels) until the PV controller (or provisioner)
-//!    completed every binding — both halves, with the expected UIDs.
+//!    completed every binding — both halves, with the expected UIDs. A
+//!    provisioned claim's PV `(name, uid)` is latched on first sight
+//!    ([`ProvisionLatch`]), and every claim that was already `Bound` at
+//!    Reserve ([`BoundClaim`]) is re-verified on every pass
+//!    ([`check_bound_claim`]): still `Bound` to the same PV incarnation,
+//!    both halves, and node affinity against the current labels.
 //!
 //! A pod mounting one claim through several volumes references it once:
 //! claims are validated per reference, then deduplicated by name.
@@ -31,6 +36,7 @@ use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_storage::{CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment};
 
 use crate::assume::{AssumeCache, AssumeOwner};
+use crate::attach::volume_attachment_name;
 use crate::claims::{
     annotation, bind_volume_to_claim, claim_class, claim_is_for_pod, claim_request_nanos,
     is_claim_fully_bound, is_delay_binding_mode, pod_claim_names, pv_capacity_nanos, pv_class,
@@ -223,6 +229,24 @@ pub struct PlannedProvision {
     pub owned: bool,
 }
 
+/// A claim of the pod that was already fully `Bound` at Reserve: PreBind
+/// re-verifies it on every pass ([`check_bound_claim`]) so a claim that went
+/// `Lost`, was rebound / recreated, or whose PV no longer admits the node's
+/// **current** labels fails the PreBind instead of binding the pod.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundClaim {
+    /// Claim namespace.
+    pub namespace: String,
+    /// Claim name.
+    pub name: String,
+    /// Claim UID at Reserve.
+    pub pvc_uid: String,
+    /// `spec.volumeName` at Reserve.
+    pub pv_name: String,
+    /// The bound PV's UID at Reserve.
+    pub pv_uid: String,
+}
+
 /// Reserved bindings to persist in PreBind. PreBind re-resolves the node's
 /// **current** labels for every completion check (never Reserve-time ones).
 #[derive(Clone, Debug)]
@@ -235,6 +259,9 @@ pub struct BindPlan {
     pub static_bindings: Vec<PlannedBinding>,
     /// Dynamic provisionings.
     pub provisions: Vec<PlannedProvision>,
+    /// The pod's claims already `Bound` at Reserve (re-verified, never
+    /// written).
+    pub bound_claims: Vec<BoundClaim>,
 }
 
 /// Result of a PreBind completion check.
@@ -767,22 +794,25 @@ impl VolumeBinder {
         out.extend(refs.inline.iter().cloned());
     }
 
-    /// `(driver, handle)` occupied by an attachment.
+    /// `(driver, handle)` occupied by an attachment: always charged to its
+    /// `spec.attacher`. The PV's (or inline spec's) handle is only used as
+    /// the dedup key when its driver is the attacher AND
+    /// `(handle, attacher, node)` hashes to the attachment's name;
+    /// otherwise (e.g. the PV was recreated with another driver or handle)
+    /// the attachment keeps a unique `va:<name>` key, so it can never be
+    /// erased from, or collapsed into another volume of, its driver's
+    /// occupied slots.
     fn attachment_volume(&self, name: &str, va: &VaRef) -> (String, String) {
-        if let Some(h) = &va.inline_handle {
-            return (va.driver.clone(), h.clone());
+        let driver = &va.driver;
+        let handle = va.inline_handle.clone().or_else(|| {
+            let pv = self.pvs.get(va.pv.as_deref()?)?;
+            let csi = pv.spec.persistent_volume_source.csi.as_deref()?;
+            (csi.driver == *driver).then(|| csi.volume_handle.clone())
+        });
+        match handle {
+            Some(h) if volume_attachment_name(&h, driver, &va.node) == name => (driver.clone(), h),
+            _ => (driver.clone(), format!("va:{name}")),
         }
-        if let Some(pv) = &va.pv {
-            let csi = self
-                .pvs
-                .get(pv)
-                .and_then(|p| p.spec.persistent_volume_source.csi.as_deref());
-            return match csi {
-                Some(c) => (c.driver.clone(), c.volume_handle.clone()),
-                None => (va.driver.clone(), format!("pv:{pv}")),
-            };
-        }
-        (va.driver.clone(), format!("va:{name}"))
     }
 
     /// Deduplicated union of every CSI volume occupying a slot on `node`:
@@ -888,6 +918,7 @@ impl VolumeBinder {
             owner: owner.clone(),
             static_bindings: Vec::with_capacity(vols.static_bindings.len()),
             provisions: Vec::with_capacity(vols.dynamic_provisions.len()),
+            bound_claims: Vec::new(),
         };
         for b in &vols.static_bindings {
             let (pv, dirty) = bind_volume_to_claim(&b.pv, &b.pvc);
@@ -920,6 +951,32 @@ impl VolumeBinder {
             });
         }
         Ok(Some(plan))
+    }
+
+    /// The pod's claims that are fully `Bound` now (PreFilter's
+    /// [`PodClaims::bound`]), with the UIDs of the claim and its PV, for
+    /// [`BindPlan::bound_claims`]. A PV missing from the cache records an
+    /// empty UID (re-verification then fails closed).
+    #[must_use]
+    pub fn bound_claims_of(&self, pod: &Pod) -> Vec<BoundClaim> {
+        let Ok(Some(claims)) = self.pod_claims(pod) else {
+            return Vec::new();
+        };
+        claims
+            .bound
+            .iter()
+            .map(|pvc| BoundClaim {
+                namespace: pvc.metadata.namespace.clone(),
+                name: pvc.metadata.name.clone(),
+                pvc_uid: pvc.metadata.uid.clone(),
+                pv_name: pvc.spec.volume_name.clone(),
+                pv_uid: self
+                    .pvs
+                    .get(&pvc.spec.volume_name)
+                    .map(|pv| pv.metadata.uid.clone())
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 
     /// Unreserve (`RevertAssumedPodVolumes`): restores only the entries
@@ -1146,4 +1203,106 @@ pub fn check_provisioned_claim(
         return BindingCheck::Pending;
     }
     check_bound_pair(pv, pvc, node)
+}
+
+/// PreBind re-verification of a claim that was already `Bound` at Reserve
+/// (`expected`): `api_pvc` / `api_pv` are live reads of the claim and of
+/// `expected.pv_name`; `node` carries the node's **current** labels.
+///
+/// Fails when either object vanished or was recreated (UID), the claim is
+/// `Lost`, now names another volume, either half of the binding no longer
+/// points at the other, either phase left `Bound`, or the PV's node
+/// affinity no longer admits the node. Never `Pending`: the claim was
+/// bound, so anything short of [`BindingCheck::Complete`] is a failure.
+#[must_use]
+pub fn check_bound_claim(
+    expected: &BoundClaim,
+    api_pvc: Option<&PersistentVolumeClaim>,
+    api_pv: Option<&PersistentVolume>,
+    node: NodeView<'_>,
+) -> BindingCheck {
+    let (Some(pvc), Some(pv)) = (api_pvc, api_pv) else {
+        return BindingCheck::Failed(format!(
+            "bound claim {:?} or its volume {:?} not found",
+            expected.name, expected.pv_name
+        ));
+    };
+    if pvc.metadata.uid != expected.pvc_uid {
+        return BindingCheck::Failed(format!(
+            "claim {:?} was recreated (uid {:?}, expected {:?})",
+            pvc.metadata.name, pvc.metadata.uid, expected.pvc_uid
+        ));
+    }
+    if pvc.status.phase == CLAIM_LOST {
+        return BindingCheck::Failed(format!("claim {:?} is Lost", pvc.metadata.name));
+    }
+    if pvc.spec.volume_name != expected.pv_name || pv.metadata.name != expected.pv_name {
+        return BindingCheck::Failed(format!(
+            "claim {:?} is bound to volume {:?}, expected {:?}",
+            pvc.metadata.name, pvc.spec.volume_name, expected.pv_name
+        ));
+    }
+    if pv.metadata.uid != expected.pv_uid {
+        return BindingCheck::Failed(format!(
+            "pv {:?} was recreated (uid {:?}, expected {:?})",
+            pv.metadata.name, pv.metadata.uid, expected.pv_uid
+        ));
+    }
+    match check_bound_pair(pv, pvc, node) {
+        BindingCheck::Pending => BindingCheck::Failed(format!(
+            "claim {:?} / pv {:?} is no longer Bound",
+            pvc.metadata.name, pv.metadata.name
+        )),
+        other => other,
+    }
+}
+
+/// The `(pv name, pv uid)` a dynamically provisioned claim was first
+/// observed bound to during one PreBind attempt (`None`: not seen yet).
+///
+/// Once latched, any later poll observing another PV name, another PV UID
+/// (the PV was deleted and recreated under the same name) or no PV at all
+/// fails the PreBind, so scheduling retries with fresh validation instead
+/// of silently accepting a different volume.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProvisionLatch(Option<(String, String)>);
+
+impl ProvisionLatch {
+    /// The latched `(pv name, pv uid)`.
+    #[must_use]
+    pub fn latched(&self) -> Option<(&str, &str)> {
+        self.0.as_ref().map(|(n, u)| (n.as_str(), u.as_str()))
+    }
+
+    /// Folds one poll: `api_pvc` is the live claim, `api_pv` the live PV
+    /// named by its `spec.volumeName`. Latches the first PV with a
+    /// non-empty UID; returns [`BindingCheck::Failed`] when an already
+    /// latched claim now observes another PV name or UID.
+    pub fn observe(
+        &mut self,
+        api_pvc: Option<&PersistentVolumeClaim>,
+        api_pv: Option<&PersistentVolume>,
+    ) -> Option<BindingCheck> {
+        let vol = api_pvc.map_or("", |c| c.spec.volume_name.as_str());
+        let pv = api_pv.filter(|pv| !vol.is_empty() && pv.metadata.name == vol);
+        match &self.0 {
+            Some((name, uid)) => {
+                if pv.is_some_and(|pv| pv.metadata.name == *name && pv.metadata.uid == *uid) {
+                    return None;
+                }
+                Some(BindingCheck::Failed(format!(
+                    "provisioned volume of claim {:?} changed: observed pv {name:?} (uid {uid:?}), now pv {:?} (uid {:?})",
+                    api_pvc.map_or("", |c| c.metadata.name.as_str()),
+                    vol,
+                    pv.map_or("", |pv| pv.metadata.uid.as_str()),
+                )))
+            }
+            None => {
+                if let Some(pv) = pv.filter(|pv| !pv.metadata.uid.is_empty()) {
+                    self.0 = Some((pv.metadata.name.clone(), pv.metadata.uid.clone()));
+                }
+                None
+            }
+        }
+    }
 }

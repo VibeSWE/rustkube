@@ -13,17 +13,24 @@
 //! * **Identity**: every attachment's CSI `(driver, handle)` is resolved
 //!   from (1) the in-process cache, (2) the node's `volumesInUse` /
 //!   `volumesAttached` entries whose hash matches the attachment name,
-//!   (3) the PV, (4) the inline spec. An attachment whose identity stays
-//!   unknown is treated as **mounted**: it is never detached from a
-//!   `Ready` node (only force-detached once the node is unhealthy for
-//!   `max_wait_for_unmount`, out of service, or gone).
+//!   (3) the PV, (4) the inline spec. Sources (3) and (4) are only trusted
+//!   when their driver is `spec.attacher` AND their `(driver, handle)`
+//!   hashes to the attachment name on its node: a PV recreated under the
+//!   same name with another handle never lends its handle to the old
+//!   attachment. An attachment whose identity stays unknown is treated as
+//!   **mounted**: it is never detached from a `Ready` node (only
+//!   force-detached once the node is unhealthy for `max_wait_for_unmount`,
+//!   out of service, or gone), and never reported in `volumesAttached`.
 //! * **Attach**: create missing attachments, never exceeding the node's
 //!   `CSINode` driver `allocatable.count` (counting existing attachments of
 //!   that driver). A single-node volume (`ReadWriteOnce` /
 //!   `ReadWriteOncePod`) is coordinated globally by `(driver, handle)`: it
 //!   is never attached to a node while ANY attachment (pending, attached
 //!   or deleting) of it exists on another node, or another node still
-//!   lists it in `volumesInUse` / `volumesAttached`.
+//!   lists it in `volumesInUse` / `volumesAttached`. A worker's handle
+//!   reservation is pinned while its `VolumeAttachment` create is in
+//!   flight: another node's worker never steals it on a `404` until the
+//!   owner's create returned.
 //! * **Detach**: an attachment no pod needs any more is detached only once
 //!   the kubelet stopped reporting the volume in `Node.status.volumesInUse`
 //!   (confirmed by a live quorum read of the node, never a stale cache),
@@ -35,8 +42,11 @@
 //!   re-reads the node and aborts if the kubelet started using the volume
 //!   meanwhile, (3) deletes the exact attachment (`preconditions.uid`).
 //! * **Report**: `Node.status.volumesAttached` lists the attachments whose
-//!   `status.attached` is true and that are neither deleting nor being
-//!   detached (`kubernetes.io/csi/<driver>^<handle>`).
+//!   `status.attached` is true and that are neither deleting (observed
+//!   `deletionTimestamp`, OR an exact `(name, uid)` this process issued the
+//!   DELETE for — remembered until the informer shows it gone or replaced,
+//!   so a lagging cache never re-advertises it when a new pod wants the
+//!   volume again) nor being detached (`kubernetes.io/csi/<driver>^<handle>`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -120,6 +130,39 @@ enum Detach {
     Wait(Option<Duration>),
 }
 
+/// One single-node volume's handle reservation (see
+/// [`AttachDetachController::attached_elsewhere`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Reservation {
+    node: String,
+    attachment: String,
+    /// The owner's `VolumeAttachment` create is in flight (not known to be
+    /// committed or failed): the reservation must not be stolen.
+    in_flight: bool,
+}
+
+type Reservations = Mutex<BTreeMap<VolumeId, Reservation>>;
+
+/// Clears its reservation's `in_flight` flag on drop (create returned, or
+/// the attaching future was cancelled mid-create).
+struct InFlight<'a> {
+    claims: &'a Reservations,
+    id: VolumeId,
+    node: String,
+    attachment: String,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(r) = claims.get_mut(&self.id) {
+            if r.node == self.node && r.attachment == self.attachment {
+                r.in_flight = false;
+            }
+        }
+    }
+}
+
 /// Result of [`AttachDetachController::detach_stale`].
 #[derive(Debug, Default)]
 struct DetachPass {
@@ -166,10 +209,15 @@ pub struct AttachDetachController<C, S> {
     /// creates it or verifies its identity against the name hash, so an
     /// attachment whose PV disappears keeps a known identity.
     ids: Mutex<BTreeMap<String, (String, VolumeId)>>,
-    /// Single-node volume → `(node, attachment)` this process attached (or
-    /// is attaching): closes the window before the attachment reaches the
-    /// informer cache, so two node workers never attach it twice.
-    claims: Mutex<BTreeMap<VolumeId, (String, String)>>,
+    /// Single-node volume → reservation of the node this process attached
+    /// it to (or is attaching it to): closes the window before the
+    /// attachment reaches the informer cache, so two node workers never
+    /// attach it twice.
+    claims: Reservations,
+    /// `(name, uid)` of the attachments this process issued a DELETE for,
+    /// until the informer shows them gone or replaced: never re-reported
+    /// in `volumesAttached` (the cache may still show them live).
+    deleting: Mutex<BTreeSet<(String, String)>>,
     max_wait: Duration,
 }
 
@@ -290,6 +338,7 @@ where
             detach_wanted: Mutex::new(BTreeMap::new()),
             ids: Mutex::new(BTreeMap::new()),
             claims: Mutex::new(BTreeMap::new()),
+            deleting: Mutex::new(BTreeSet::new()),
             max_wait: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
         }
     }
@@ -420,19 +469,16 @@ where
                 return Some(id.clone());
             }
         }
-        let (id, verified) = self.resolve_identity(va, node)?;
-        if verified {
-            ids.insert(name.clone(), (va.spec.node_name.clone(), id.clone()));
-        }
+        let id = self.resolve_identity(va, node)?;
+        ids.insert(name.clone(), (va.spec.node_name.clone(), id.clone()));
         Some(id)
     }
 
-    /// `(identity, verified against the name hash)`.
-    fn resolve_identity(
-        &self,
-        va: &VolumeAttachment,
-        node: Option<&Node>,
-    ) -> Option<(VolumeId, bool)> {
+    /// The identity of `va`, always verified against the name hash: an
+    /// identity whose driver is not `spec.attacher` or whose
+    /// `(driver, handle)` does not hash to `va`'s name on its node (e.g. a
+    /// PV recreated with another handle) is never returned.
+    fn resolve_identity(&self, va: &VolumeAttachment, node: Option<&Node>) -> Option<VolumeId> {
         let attacher = &va.spec.attacher;
         let hashed = |id: &VolumeId| id.attachment_on(&va.spec.node_name) == va.metadata.name;
         // The node's own reports: an entry hashing to this attachment name
@@ -446,7 +492,7 @@ where
             for u in reported {
                 if let Some(id) = VolumeId::parse(u) {
                     if id.driver == *attacher && hashed(&id) {
-                        return Some((id, true));
+                        return Some(id);
                     }
                 }
             }
@@ -462,12 +508,10 @@ where
             .as_deref()
             .and_then(|s| s.persistent_volume_source.csi.as_deref())
             .map(|c| VolumeId::new(&c.driver, &c.volume_handle));
-        let id = from_pv.or(from_inline)?;
-        if id.driver != *attacher {
-            return None;
-        }
-        let verified = hashed(&id);
-        Some((id, verified))
+        [from_pv, from_inline]
+            .into_iter()
+            .flatten()
+            .find(|id| id.driver == *attacher && hashed(id))
     }
 
     fn may_detach(
@@ -517,6 +561,7 @@ where
     }
 
     async fn sync(&self, node_name: &str) -> Result<ReconcileAction, ControllerError> {
+        self.prune_deleting();
         let node = self.nodes.get_cluster(node_name);
         let desired = if node.is_some() {
             self.desired(node_name)
@@ -553,6 +598,27 @@ where
         Ok(requeue.map_or(ReconcileAction::Done, ReconcileAction::RequeueAfter))
     }
 
+    /// Forgets issued DELETEs whose attachment the informer shows gone or
+    /// replaced by another incarnation (a different UID).
+    fn prune_deleting(&self) {
+        self.deleting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(name, uid)| {
+                self.attachments
+                    .get_cluster(name)
+                    .is_some_and(|va| va.metadata.uid == *uid)
+            });
+    }
+
+    /// `true` while this process's DELETE of exactly `va` is pending.
+    fn is_deleting(&self, va: &VolumeAttachment) -> bool {
+        self.deleting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&(va.metadata.name.clone(), va.metadata.uid.clone()))
+    }
+
     /// Drops cached identities of `node`'s attachments that no longer
     /// exist and are not wanted.
     fn prune_ids(&self, node: &str, actual: &[Arc<VaObj>], desired: &BTreeMap<String, Desired>) {
@@ -586,7 +652,7 @@ where
                 self.forget_wanted(name);
                 continue;
             }
-            if va.metadata.deletion_timestamp.is_some() {
+            if va.metadata.deletion_timestamp.is_some() || self.is_deleting(va) {
                 continue;
             }
             let mut verdict = self.may_detach(node, va, now);
@@ -685,7 +751,15 @@ where
             .delete_typed::<VaObj>(&self.ctx.request, NamespaceScope::cluster(), name, &opts)
             .await;
         match res {
-            Ok(_) => {}
+            Ok(_) => {
+                // Held by a finalizer (external attacher), the attachment
+                // may stay visible -- without `deletionTimestamp` -- in the
+                // cache for a while: never re-advertise it meanwhile.
+                self.deleting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((name.clone(), va.metadata.uid.clone()));
+            }
             Err(e) if is_not_found(&e) || is_conflict(&e) => {}
             Err(e) => return Err(e),
         }
@@ -704,9 +778,29 @@ where
 
     fn release_claim(&self, id: &VolumeId, node: &str, name: &str) {
         let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
-        if claims.get(id).is_some_and(|(n, v)| n == node && v == name) {
+        if claims
+            .get(id)
+            .is_some_and(|r| r.node == node && r.attachment == name)
+        {
             claims.remove(id);
         }
+    }
+
+    /// Reserves `id` for `node` with its create in flight.
+    fn reserve(
+        claims: &mut BTreeMap<VolumeId, Reservation>,
+        id: &VolumeId,
+        node: &str,
+        name: &str,
+    ) {
+        claims.insert(
+            id.clone(),
+            Reservation {
+                node: node.to_owned(),
+                attachment: name.to_owned(),
+                in_flight: true,
+            },
+        );
     }
 
     /// `allocatable.count` of `driver` on `node` (`None`: unlimited).
@@ -724,7 +818,11 @@ where
 
     /// Whether single-node volume `d` is attached, attaching, detaching or
     /// still in use on a node other than `node` (cache, node reports and
-    /// this process's in-flight attaches). Claims it for `node` otherwise.
+    /// this process's in-flight attaches). Otherwise reserves it for `node`
+    /// with the create **in flight**: the caller must hold an [`InFlight`]
+    /// guard over its create. Another node's reservation is only taken
+    /// over when its owner's create is NOT in flight and the server says
+    /// the owner's attachment does not exist (`404`).
     async fn attached_elsewhere(
         &self,
         node: &str,
@@ -751,9 +849,11 @@ where
         let held = {
             let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
             match claims.get(&d.id) {
-                Some((n, v)) if n != node => Some((n.clone(), v.clone())),
+                // The owner's create may commit any moment: never race it.
+                Some(r) if r.node != node && r.in_flight => return Ok(true),
+                Some(r) if r.node != node => Some((r.node.clone(), r.attachment.clone())),
                 _ => {
-                    claims.insert(d.id.clone(), (node.to_owned(), name.to_owned()));
+                    Self::reserve(&mut claims, &d.id, node, name);
                     None
                 }
             }
@@ -777,11 +877,14 @@ where
             Ok(_) => Ok(true),
             Err(e) if e.is_not_found() => {
                 let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
-                let still = claims
-                    .get(&d.id)
-                    .is_some_and(|(n, v)| *n == other && *v == other_va);
-                if still || !claims.contains_key(&d.id) {
-                    claims.insert(d.id.clone(), (node.to_owned(), name.to_owned()));
+                // Only an idle (not in-flight) reservation that is still
+                // the one the `404` was about may be taken over.
+                let stale = match claims.get(&d.id) {
+                    None => true,
+                    Some(r) => r.node == other && r.attachment == other_va && !r.in_flight,
+                };
+                if stale {
+                    Self::reserve(&mut claims, &d.id, node, name);
                     Ok(false)
                 } else {
                     Ok(true)
@@ -820,6 +923,14 @@ where
                 blocked = true;
                 continue;
             }
+            // Pins the reservation while the create is in flight; dropped
+            // (even on cancellation) once the create returned.
+            let _in_flight = d.single_node.then(|| InFlight {
+                claims: &self.claims,
+                id: d.id.clone(),
+                node: node.to_owned(),
+                attachment: name.clone(),
+            });
             self.ids
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -897,6 +1008,7 @@ where
                 va.status.attached
                     && va.metadata.deletion_timestamp.is_none()
                     && !detached.contains(&va.metadata.name)
+                    && !self.is_deleting(va)
             })
             .filter_map(|va| self.identity(va, Some(node)).map(|id| id.unique()))
             .collect();

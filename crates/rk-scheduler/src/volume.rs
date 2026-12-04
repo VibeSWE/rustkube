@@ -14,9 +14,13 @@
 //!   preconditions, then polls until the PV controller / provisioner
 //!   completed every binding (`checkBindings` against the node's
 //!   **current** labels, re-read on every pass), failing (→ Unreserve +
-//!   retry) when a binding can no longer complete, the node vanished, or
-//!   `bind_timeout` expires — the whole write-and-poll operation (every API
-//!   call included) runs under one `timeout_at(deadline)`.
+//!   retry) when a binding can no longer complete, a provisioned claim's
+//!   latched PV `(name, uid)` changed, a claim already `Bound` at Reserve
+//!   no longer is (or its PV no longer admits the node), the node
+//!   vanished, or `bind_timeout` expires — the whole write-and-poll
+//!   operation (every API call included) runs under one
+//!   `timeout_at(deadline)`, with an absurd `bind_timeout` clamped to
+//!   [`MAX_BIND_TIMEOUT`] (never "no deadline").
 //!
 //! Storage informer events pass a per-kind `(uid, resourceVersion)` tracker
 //! whose floor is sealed at each kind's seed list `resourceVersion`, so a
@@ -32,8 +36,8 @@ use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient, Update
 use rk_informer::InformerEvent;
 use rk_scheduler_core::{ExtVerdict, FailReason, NodeExtension, NodeId};
 use rk_volume_binding::{
-    BindPlan, BindingCheck, ConflictReasons, NodeView, PodClaims, PodVolumes, VolumeBinder,
-    check_provisioned_claim, check_static_binding,
+    BindPlan, BindingCheck, ConflictReasons, NodeView, PodClaims, PodVolumes, ProvisionLatch,
+    VolumeBinder, check_bound_claim, check_provisioned_claim, check_static_binding,
 };
 
 use crate::objects::{
@@ -503,12 +507,15 @@ fn fold_check(all: &mut BindingCheck, c: BindingCheck) -> Option<BindingCheck> {
 
 /// One `checkBindings` pass over live API objects: the node is re-read
 /// first, so node affinity is always checked against its current labels
-/// (a vanished node fails the PreBind).
+/// (a vanished node fails the PreBind). `latches` (one per provisioned
+/// claim, kept across passes) pin each provisioned claim's first observed
+/// PV `(name, uid)`; every already-`Bound` claim of the plan is re-verified.
 async fn check_once<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &BindPlan,
     written: &(Vec<PvObject>, Vec<PvcObject>),
+    latches: &mut [ProvisionLatch],
 ) -> Result<BindingCheck, String> {
     let Some(node_obj) = get_node(client, ctx, &plan.node).await? else {
         return Ok(BindingCheck::Failed(format!(
@@ -537,7 +544,7 @@ async fn check_once<C: RkClient>(
             return Ok(failed);
         }
     }
-    for expected in &written.1 {
+    for (expected, latch) in written.1.iter().zip(latches.iter_mut()) {
         let m = &expected.0.metadata;
         let api_pvc = get_pvc(client, ctx, &m.namespace, &m.name).await?;
         let vol = api_pvc
@@ -548,8 +555,27 @@ async fn check_once<C: RkClient>(
         } else {
             get_pv(client, ctx, vol).await?
         };
+        if let Some(failed) = latch.observe(
+            api_pvc.as_ref().map(|o| &o.0),
+            api_pv.as_ref().map(|o| &o.0),
+        ) {
+            return Ok(failed);
+        }
         let c = check_provisioned_claim(
             &expected.0,
+            api_pvc.as_ref().map(|o| &o.0),
+            api_pv.as_ref().map(|o| &o.0),
+            node,
+        );
+        if let Some(failed) = fold_check(&mut all, c) {
+            return Ok(failed);
+        }
+    }
+    for expected in &plan.bound_claims {
+        let api_pvc = get_pvc(client, ctx, &expected.namespace, &expected.name).await?;
+        let api_pv = get_pv(client, ctx, &expected.pv_name).await?;
+        let c = check_bound_claim(
+            expected,
             api_pvc.as_ref().map(|o| &o.0),
             api_pv.as_ref().map(|o| &o.0),
             node,
@@ -569,8 +595,9 @@ async fn write_and_wait<C: RkClient>(
     poll_interval: Duration,
 ) -> Result<(), String> {
     let written = Box::pin(write_plan(client, ctx, plan)).await?;
+    let mut latches = vec![ProvisionLatch::default(); written.1.len()];
     loop {
-        match Box::pin(check_once(client, ctx, plan, &written)).await? {
+        match Box::pin(check_once(client, ctx, plan, &written, &mut latches)).await? {
             BindingCheck::Complete => return Ok(()),
             BindingCheck::Failed(m) => return Err(format!("binding volumes: {m}")),
             BindingCheck::Pending => {}
@@ -582,12 +609,25 @@ async fn write_and_wait<C: RkClient>(
 /// Message of an expired PreBind.
 pub const PREBIND_TIMEOUT: &str = "binding volumes: timed out waiting for the condition";
 
+/// Largest effective `bind_timeout` (~136 years): a larger one (e.g.
+/// `Duration::MAX`) is clamped to it, never treated as "no deadline".
+pub const MAX_BIND_TIMEOUT: Duration = Duration::from_secs(4_294_967_295);
+
+/// PreBind deadline `now + min(bind_timeout, MAX_BIND_TIMEOUT)`. Never
+/// unbounded: should even the clamped deadline be unrepresentable, the
+/// PreBind expires at once (`now`) rather than running forever.
+#[must_use]
+pub fn prebind_deadline(now: tokio::time::Instant, bind_timeout: Duration) -> tokio::time::Instant {
+    now.checked_add(bind_timeout.min(MAX_BIND_TIMEOUT))
+        .unwrap_or(now)
+}
+
 /// PreBind (`BindPodVolumes`): writes `plan`, then waits (polling every
 /// `poll_interval`) until every binding is complete. The **entire**
 /// write-and-poll operation — every PV / PVC update and every Node / PV /
-/// PVC `GET` — runs under `timeout_at(now + bind_timeout)`, so a stalled
-/// API call can never hang the bind task. Any error means the pod must be
-/// unreserved and retried.
+/// PVC `GET` — runs under `timeout_at(`[`prebind_deadline`]`)`, so a
+/// stalled API call can never hang the bind task. Any error means the pod
+/// must be unreserved and retried.
 ///
 /// # Errors
 ///
@@ -601,13 +641,33 @@ pub async fn bind_pod_volumes<C: RkClient>(
     plan: &BindPlan,
     options: VolumeBindingOptions,
 ) -> Result<(), String> {
+    let deadline = prebind_deadline(tokio::time::Instant::now(), options.bind_timeout);
     let work = Box::pin(write_and_wait(client, ctx, plan, options.poll_interval));
-    // An unrepresentable deadline (absurd `bind_timeout`) means "no bound".
-    let Some(deadline) = tokio::time::Instant::now().checked_add(options.bind_timeout) else {
-        return work.await;
-    };
     match tokio::time::timeout_at(deadline, work).await {
         Ok(r) => r,
         Err(_) => Err(PREBIND_TIMEOUT.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2 P1-8: a huge / unrepresentable `bind_timeout` (`Duration::MAX`)
+    /// is clamped to [`MAX_BIND_TIMEOUT`], never turned into "no deadline".
+    #[test]
+    fn huge_bind_timeout_is_clamped_never_unbounded() {
+        let now = tokio::time::Instant::now();
+        let d = prebind_deadline(now, Duration::MAX);
+        assert_eq!(d, now + MAX_BIND_TIMEOUT);
+        assert!(d > now, "the clamped deadline is still in the future");
+        assert_eq!(
+            prebind_deadline(now, Duration::from_secs(5)),
+            now + Duration::from_secs(5)
+        );
+        assert_eq!(
+            prebind_deadline(now, MAX_BIND_TIMEOUT + Duration::from_secs(1)),
+            now + MAX_BIND_TIMEOUT
+        );
     }
 }
