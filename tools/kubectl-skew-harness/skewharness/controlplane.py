@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 from . import install
-from .util import atomic_write_text
+from .util import atomic_write_text, defer_signals
 
 
 def _require_sandbox(action: str = "start") -> None:
@@ -131,9 +131,9 @@ def _spawned(name: str) -> subprocess.Popen | None:
 
 
 def _spawn(d: Path, name: str, cmd: list[str]) -> int:
-    with open(d / f"{name}.log", "w") as log:
+    with open(d / f"{name}.log", "w") as log, defer_signals():
         p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    _STARTED.append(Spawned(name, p, p.pid))  # start_new_session: pgid == pid; tracked before anything can fail
+        _STARTED.append(Spawned(name, p, p.pid))  # start_new_session: pgid == pid; tracked before anything can fail
     rec = {"pid": p.pid, "start_time": _proc_start_time(p.pid), "argv0": cmd[0]}
     atomic_write_text(d / f"{name}.pid", json.dumps(rec) + "\n")
     return p.pid

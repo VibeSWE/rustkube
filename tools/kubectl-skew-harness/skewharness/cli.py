@@ -14,7 +14,6 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -24,71 +23,13 @@ from .engine import PROFILES, Ctx, cleanup_bg, run_step
 from .groups import GROUPS, Group
 from .kube import KubeClient
 from .normalize import Normalizer
-from .util import atomic_write_text, kill_children
+from .util import Interrupted, SignalGuard, atomic_write_text, kill_children
 
 HARNESS = "kubectl-skew-harness/1"
 LABEL = "skew.rustkube.dev/harness"
 RUN_ID_LABEL = "skew.rustkube.dev/run-id"
 PROTECTED_NS = {"default", "kube-system", "kube-public", "kube-node-lease"}
 EXIT_SKIP = 3
-
-
-# ---- signals ------------------------------------------------------------------------
-
-class Interrupted(BaseException):
-    """Raised in the main thread by SIGTERM / SIGINT (BaseException so that no
-    step-level ``except Exception`` swallows it)."""
-
-    def __init__(self, signum: int):
-        super().__init__(signal.Signals(signum).name)
-        self.signum = signum
-
-    @property
-    def exit_code(self) -> int:
-        return 128 + self.signum  # 143 for SIGTERM, 130 for SIGINT
-
-
-class SignalGuard:
-    """SIGTERM/SIGINT -> ``Interrupted`` once. Inside ``deferred()`` (cleanup) the
-    signal is held back and raised when the block ends, so cleanup of
-    run-owned objects is never cut short; further signals are ignored."""
-
-    SIGNALS = (signal.SIGTERM, signal.SIGINT)
-
-    def __init__(self) -> None:
-        self.received: int | None = None
-        self._depth = 0
-        self._raised = False
-        self._old: dict = {}
-
-    def _handler(self, signum, frame):
-        if self.received is None:
-            self.received = signum
-        if self._raised or self._depth:
-            print(f"kubectl-skew-harness: {signal.Signals(signum).name} received, cleaning up ...", file=sys.stderr)
-            return
-        self._raised = True
-        raise Interrupted(signum)
-
-    def __enter__(self) -> SignalGuard:
-        for s in self.SIGNALS:
-            self._old[s] = signal.signal(s, self._handler)
-        return self
-
-    def __exit__(self, *exc) -> None:
-        for s, h in self._old.items():
-            signal.signal(s, h)
-
-    @contextmanager
-    def deferred(self):
-        self._depth += 1
-        try:
-            yield
-        finally:
-            self._depth -= 1
-            if not self._depth and self.received is not None and not self._raised:
-                self._raised = True
-                raise Interrupted(self.received)
 
 
 # ---- run ownership ---------------------------------------------------------------------

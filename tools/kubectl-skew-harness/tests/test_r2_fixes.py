@@ -30,9 +30,9 @@ HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tests"))
 
-from skewharness import cli, controlplane, proto, util
+from skewharness import cli, controlplane, engine, proto, util
 from skewharness.diffing import DiffError, diff_dirs, known_client_ids
-from skewharness.dsl import bg_stop, k, py
+from skewharness.dsl import bg_start, bg_stop, k, py
 from skewharness.engine import Res, cleanup_bg, run_step
 from skewharness.groups import Group
 from skewharness.groups import watch as w
@@ -432,6 +432,127 @@ class ProcessGroupsAlwaysKilled(unittest.TestCase):
     def test_run_in_group_normal_exit(self):
         rc, out, err = util.run_in_group(["sh", "-c", "cat; echo err >&2; exit 3"], "in\n", 10, dict(os.environ), self.tmp)
         self.assertEqual((rc, out, err), (3, "in\n", "err\n"))
+
+    def test_run_in_group_sigterm_between_spawn_and_register(self):
+        real_popen = subprocess.Popen
+        real_register = util.register_child
+        spawned: list[subprocess.Popen] = []
+        events: list[str] = []
+        registered_pgids: list[int | None] = []
+        sleep = shutil.which("sleep") or "/bin/sleep"
+
+        def cleanup_spawned():
+            for p in spawned:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                for pipe in (p.stdin, p.stdout, p.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                util.unregister_child(p)
+
+        self.addCleanup(cleanup_spawned)
+
+        def racing_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            events.append("spawned")
+            os.kill(os.getpid(), signal.SIGTERM)
+            events.append("sigterm_sent")
+            return proc
+
+        def spying_register(p, pgid=None):
+            res = real_register(p, pgid=pgid)
+            self.assertIn(p, util._CHILDREN)
+            registered_pgids.append(util.child_pgid(p))
+            events.append("registered")
+            return res
+
+        with cli.SignalGuard() as guard, _redirect(io.StringIO()), \
+                mock.patch.object(util.subprocess, "Popen", side_effect=racing_popen), \
+                mock.patch.object(util, "register_child", side_effect=spying_register):
+            with self.assertRaises(cli.Interrupted) as cm:
+                util.run_in_group([sleep, "60"], None, 30, dict(os.environ), self.tmp)
+            events.append("interrupted")
+            with guard.deferred():
+                util.kill_children(grace=0.5)
+
+        self.assertEqual(len(spawned), 1)
+        proc = spawned[0]
+        self.assertEqual(cm.exception.signum, signal.SIGTERM)
+        self.assertEqual(cm.exception.exit_code, 143)
+        self.assertEqual(guard.received, signal.SIGTERM)
+        self.assertEqual(events, ["spawned", "sigterm_sent", "registered", "interrupted"])
+        self.assertEqual(registered_pgids, [proc.pid])
+        self.assertIsNotNone(proc.poll(), "spawned child was not reaped after SIGTERM")
+        self.assertTrue(wait_dead(proc.pid), "spawned child survived SIGTERM during spawn-to-register window")
+        self.assertFalse(util.group_alive(proc.pid), "spawned process group survived SIGTERM")
+        self.assertNotIn(proc, util._CHILDREN)
+
+    def test_bg_start_sigterm_between_spawn_and_register(self):
+        real_popen = subprocess.Popen
+        real_register = engine.register_child
+        spawned: list[subprocess.Popen] = []
+        events: list[str] = []
+        ctx = make_ctx(self.tmp)
+        fake = self.tmp / "kubectl"
+        fake.write_text("#!/bin/sh\nexec sleep 60\n")
+        fake.chmod(0o755)
+        ctx.bins["kubectl"] = str(fake)
+
+        def cleanup_spawned():
+            for p in spawned:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                util.unregister_child(p)
+
+        self.addCleanup(cleanup_spawned)
+
+        def racing_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            events.append("spawned")
+            os.kill(os.getpid(), signal.SIGTERM)
+            events.append("sigterm_sent")
+            return proc
+
+        def spying_register(p, pgid=None):
+            res = real_register(p, pgid=pgid)
+            events.append("registered")
+            return res
+
+        with cli.SignalGuard() as guard, _redirect(io.StringIO()), \
+                mock.patch.object(engine.subprocess, "Popen", side_effect=racing_popen), \
+                mock.patch.object(engine, "register_child", side_effect=spying_register):
+            with self.assertRaises(cli.Interrupted) as cm:
+                run_step(bg_start("bg-race", "get", "cm"), ctx)
+            events.append("interrupted")
+            self.assertEqual(len(spawned), 1)
+            self.assertIn(spawned[0], util._CHILDREN)
+            with guard.deferred():
+                killed = util.kill_children(grace=0.5)
+
+        proc = spawned[0]
+        self.assertEqual(cm.exception.signum, signal.SIGTERM)
+        self.assertEqual(events, ["spawned", "sigterm_sent", "registered", "interrupted"])
+        self.assertEqual(killed, 1)
+        self.assertIsNotNone(proc.poll())
+        self.assertTrue(wait_dead(proc.pid))
+        self.assertFalse(util.group_alive(proc.pid))
 
 
 class ControlPlaneRollback(unittest.TestCase):
