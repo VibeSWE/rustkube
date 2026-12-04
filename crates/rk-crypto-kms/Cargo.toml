@@ -1,0 +1,37 @@
+[package]
+name = "rk-crypto-kms"
+description = "Tier 1: fail-closed Secrets encryption at rest (Track 04 §2.5): HKDF-derived AES-256-GCM / ChaCha20-Poly1305 AEAD bound to the storage key, KMS v2 envelope DEKs, prefix-routed TransformerChain, transparent EncryptedKvStore<S: KvStore> and online CAS key rotation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1 storage value transformer: single `ring` crypto stack (ADR-020, shared with
+# rk-authn), `zeroize` for key hygiene, the Tier-0 `rk-store-api` contract it wraps.
+# Zero async runtime, zero tonic/prost/hyper/h2: the KMS v2 plugin seam is a small,
+# blocking, deadline-bound gRPC-over-HTTP/2 client (hand-rolled HPACK + framing) on a
+# Unix socket carrying the upstream `v2` protobuf messages (hand-rolled codec).
+# `socket2` (already in the lock via tokio) arms SO_SNDTIMEO *before* connect(2) so
+# the connect itself is bounded by the call deadline.
+[dependencies]
+bytes.workspace = true
+ring = "0.17"
+rk-store-api.workspace = true
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+socket2 = "0.6"
+
+# Tests only: an independent HTTP/2 implementation (h2 + tokio) stands in for an
+# unmodified upstream gRPC KMS v2 plugin.
+[dev-dependencies]
+h2 = "0.4"
+http = "1"
+rk-mvcc-cacher.workspace = true
+rk-raft-store.workspace = true
+rk-wal.workspace = true
+tokio = { workspace = true, features = ["net", "rt"] }
+
+[lints]
+workspace = true

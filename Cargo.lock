@@ -1627,6 +1627,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-crypto-kms"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "h2",
+ "http",
+ "ring",
+ "rk-mvcc-cacher",
+ "rk-raft-store",
+ "rk-store-api",
+ "rk-wal",
+ "socket2 0.6.5",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "rk-dst"
 version = "0.0.1"
 dependencies = [

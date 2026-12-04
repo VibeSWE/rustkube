@@ -18,6 +18,9 @@
 #                           zero-alloc authorize, escalate/bind prevention (Track 04 §2.3)
 #     crates/rk-authz       RBAC compiler, ClusterRole aggregation, bootstrap policy, SnapshotStore,
 #                           AuthorizerChain + SubjectAccessReview family (Track 04 §2.3)
+#   Tier 1 (storage value transformer, zero async runtime, single `ring` crypto stack):
+#     crates/rk-crypto-kms  fail-closed Secrets encryption at rest: AEAD + KMS v2 envelope,
+#                           prefix-routed TransformerChain, EncryptedKvStore<S>, online rotation
 #   Tier 1 (wire hot kernel, zero async runtime, zero serde_json/prost):
 #     crates/rk-wire        K8s URL/query parser, RFC 7231 negotiation, JSON + k8s\0 protobuf codecs,
 #                           watch framing, Table / PartialObjectMetadata projection
@@ -90,6 +93,7 @@ members = [
     "crates/rk-scheduler-core",
     "crates/rk-scheduler",
     "crates/rk-apiserver",
+    "crates/rk-crypto-kms",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-apigen-spike",
@@ -148,6 +152,7 @@ default-members = [
     "crates/rk-scheduler-core",
     "crates/rk-scheduler",
     "crates/rk-apiserver",
+    "crates/rk-crypto-kms",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-spike",
@@ -205,6 +210,7 @@ rk-workqueue = { path = "crates/rk-workqueue" }
 rk-controller-runtime = { path = "crates/rk-controller-runtime" }
 rk-scheduler-core = { path = "crates/rk-scheduler-core" }
 rk-scheduler = { path = "crates/rk-scheduler" }
+rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
