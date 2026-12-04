@@ -8,6 +8,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use xtask::conformance_ratchet::{
     self, ConformanceRunner, DEFAULT_ARCHIVE_DIR, DEFAULT_CONFORMANCE_FOCUS,
@@ -43,6 +44,10 @@ Commands:
   ledger-check [--ledger <path>] [--baseline <path>] [--base-ref <git-ref>]
   conformance-check [--ledger <path>] [--baseline <path>] [--base-ref <git-ref>]
       Validate conformance/ledger.toml and enforce the monotonic pass-only ratchet.
+
+  ci-fast [--base-ref <git-ref>] [--ledger <path>] [--root <dir>]
+      Run all 5 Tier-1 xtask guardrails (doc-lint, dep-lint, perf-lint,
+      apigen --check, ledger-check) in a single process with per-step timings.
 
   conformance-ratchet <sync|run|verify|apply-report> [options]
   conformance-ratchet --from-e2e-dry-run <path> [options]
@@ -126,6 +131,7 @@ fn main() -> ExitCode {
         "dep-lint" => run_dep_lint(&rest),
         "perf-lint" => run_perf_lint_cmd(&rest),
         "ledger-check" | "conformance-check" => run_ledger_check(&rest),
+        "ci-fast" => run_ci_fast(&rest),
         "conformance-ratchet" => run_conformance_ratchet(&rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
@@ -139,6 +145,144 @@ fn main() -> ExitCode {
         Err(msg) => {
             eprintln!("xtask error: {msg}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_ci_fast(args: &[String]) -> Result<(), String> {
+    let Some(opts) = parse_ci_fast_options(args)? else {
+        print!("{USAGE}");
+        return Ok(());
+    };
+
+    let mut doc_args = Vec::new();
+    let mut dep_args = Vec::new();
+    let mut perf_args = Vec::new();
+    let mut apigen_args = vec!["--check".to_owned()];
+    let mut ledger_args = vec![
+        "--ledger".to_owned(),
+        opts.ledger_path.to_string_lossy().into_owned(),
+    ];
+
+    if let Some(ref root) = opts.root {
+        let root_str = root.to_string_lossy().into_owned();
+        doc_args.extend(["--root".to_owned(), root_str.clone()]);
+        dep_args.extend([
+            "--manifest-path".to_owned(),
+            root.join("Cargo.toml").to_string_lossy().into_owned(),
+        ]);
+        perf_args.extend(["--root".to_owned(), root_str.clone()]);
+        apigen_args.extend(["--root".to_owned(), root_str]);
+    }
+    if let Some(ref base_ref) = opts.base_ref {
+        doc_args.extend(["--base-ref".to_owned(), base_ref.clone()]);
+        ledger_args.extend(["--base-ref".to_owned(), base_ref.clone()]);
+    }
+
+    let total_start = Instant::now();
+    let mut failures = Vec::new();
+
+    run_ci_fast_gate("doc-lint", || run_doc_lint_cmd(&doc_args), &mut failures);
+    run_ci_fast_gate("dep-lint", || run_dep_lint(&dep_args), &mut failures);
+    run_ci_fast_gate("perf-lint", || run_perf_lint_cmd(&perf_args), &mut failures);
+    run_ci_fast_gate(
+        "apigen --check",
+        || {
+            xtask::apigen::parse_args(&apigen_args)
+                .and_then(|o| xtask::apigen::run(&o))
+                .map(|report| print!("{report}"))
+        },
+        &mut failures,
+    );
+    run_ci_fast_gate(
+        "ledger-check",
+        || run_ledger_check(&ledger_args),
+        &mut failures,
+    );
+
+    let total_ms = total_start.elapsed().as_millis();
+    if failures.is_empty() {
+        println!("ci-fast OK: 5/5 gates passed ({total_ms} ms)");
+        Ok(())
+    } else {
+        let failed = failures.len();
+        eprintln!("ci-fast FAILED: {failed}/5 gate(s) failed ({total_ms} ms)");
+        Err(format!(
+            "{failed} ci-fast gate(s) failed: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+struct CiFastOptions {
+    base_ref: Option<String>,
+    ledger_path: PathBuf,
+    root: Option<PathBuf>,
+}
+
+fn parse_ci_fast_options(args: &[String]) -> Result<Option<CiFastOptions>, String> {
+    let mut opts = CiFastOptions {
+        base_ref: None,
+        ledger_path: PathBuf::from("conformance/ledger.toml"),
+        root: None,
+    };
+    let mut explicit_ledger = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            "--base-ref" => {
+                let val = take_opt_val(args, &mut i, inline_val, "--base-ref")?;
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    opts.base_ref = Some(trimmed.to_owned());
+                }
+            }
+            "--ledger" => {
+                opts.ledger_path =
+                    PathBuf::from(take_opt_val(args, &mut i, inline_val, "--ledger")?);
+                explicit_ledger = true;
+            }
+            "--root" => {
+                opts.root = Some(PathBuf::from(take_opt_val(
+                    args, &mut i, inline_val, "--root",
+                )?));
+            }
+            "-h" | "--help" => return Ok(None),
+            other => return Err(format!("unknown option `{other}` for `ci-fast`")),
+        }
+    }
+
+    if !explicit_ledger {
+        if let Some(ref root) = opts.root {
+            opts.ledger_path = root.join("conformance/ledger.toml");
+        }
+    }
+
+    Ok(Some(opts))
+}
+
+fn run_ci_fast_gate(
+    name: &str,
+    f: impl FnOnce() -> Result<(), String>,
+    failures: &mut Vec<String>,
+) {
+    println!("==> [ci-fast] {name}");
+    let start = Instant::now();
+    match f() {
+        Ok(()) => {
+            println!(
+                "    [ci-fast] {name} OK ({} ms)",
+                start.elapsed().as_millis()
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "    [ci-fast] {name} FAILED ({} ms): {err}",
+                start.elapsed().as_millis()
+            );
+            failures.push(format!("{name}: {err}"));
         }
     }
 }

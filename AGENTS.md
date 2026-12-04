@@ -75,5 +75,6 @@ pub fn apply_batch(op: FilterOp, xs: &[u64], hits: &mut Vec<u32>) {
 ```
 
 ## 4. Cloud Sandbox Fast Loop (`gboat`)
-- Provision a warm `large` sandbox from `rustkube-dev-v3-{a,b,c}` (`ID=$(./scripts/gboat-new.sh)`), delta-sync in `< 5s` (`./scripts/gboat-sync.sh "$ID"`), and always delete on exit (`gboat rm "$ID"`).
-- Inside `$ID`, set `PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"` and run `cargo nextest run --locked` / `cargo clippy --locked --all-targets` in `~/rustkube` (warm `target/` preserved).
+- Start `ID=$(./scripts/gboat-new.sh)` in the background *before* reading/editing code (hides ~80s warm `large` `rustkube-dev-v3-{a,b,c}` VM boot); delta-sync via `./scripts/gboat-sync.sh "$ID"` (`< 5s`), and always delete on exit (`gboat rm "$ID"`).
+- Inside `$ID` (`~/rustkube`, warm `target/` preserved, `PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"`), use `./scripts/verify-crate.sh <pkg>` (`--no-deps`) for inner loops, and run full `./scripts/ci-tier1.sh` once right before committing.
+- Consolidate integration tests into 1–2 binaries per crate (e.g. `tests/suite/mod.rs`) rather than many separate `tests/*.rs` ELF binaries.

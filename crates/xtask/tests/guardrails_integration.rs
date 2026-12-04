@@ -717,3 +717,30 @@ fn doc_lint_passes_on_live_workspace() {
         report.violations
     );
 }
+
+#[test]
+fn ci_fast_passes_on_live_workspace_and_rejects_unknown_flag() {
+    let root = repo_root();
+    let ok = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["ci-fast", "--root"])
+        .arg(&root)
+        .env_remove("CI_BASE_REF")
+        .output()
+        .expect("run xtask ci-fast");
+    assert!(
+        ok.status.success(),
+        "xtask ci-fast must pass on live workspace:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(stdout.contains("ci-fast OK: 5/5 gates passed"));
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["ci-fast", "--no-such-flag"])
+        .output()
+        .expect("run xtask ci-fast with bad flag");
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("unknown option `--no-such-flag` for `ci-fast`"));
+}

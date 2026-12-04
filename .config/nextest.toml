@@ -1,0 +1,5 @@
+[profile.default]
+test-threads = "num-cpus"
+slow-timeout = { period = "30s", terminate-after = 4 }
+status-level = "pass"
+final-status-level = "flaky"
