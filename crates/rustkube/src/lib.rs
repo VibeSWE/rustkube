@@ -18,7 +18,10 @@
 //!
 //! **Output:** human text by default; `-o json` / `--output json` prints exactly one JSON
 //! object on stdout — `{"ok":true,…}` or `{"ok":false,"error":{"kind","exit_code",
-//! "message"}}` — and nothing on stderr.
+//! "message"}}` — and nothing on stderr, **including for usage errors** (exit `2`,
+//! `kind` `"usage"`). A flag that takes a value never swallows the next option
+//! (`--data-dir --force` is a usage error); write `--flag=-value` to pass a value that
+//! starts with `-`.
 //!
 //! The restore drill (save → verify off-host → restore 1 or 3 voters → start → check) is
 //! documented on [`rk_raft_store_snapshot`]; [`snapshot::USAGE`] is the `--help` text.
@@ -68,18 +71,80 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             }
         }
     }
+    let as_json = wants_json(&argv);
     match argv.split_first() {
         Some((cmd, rest)) if cmd == "ctl" => match rest.split_first() {
             Some((sub, rest)) if sub == "snapshot" => snapshot::run(rest, out, err),
             Some((h, _)) if h == "-h" || h == "--help" => help(out, USAGE),
-            _ => usage(err, "unknown `ctl` command (expected `snapshot`)", USAGE),
+            _ => usage_or_json(
+                out,
+                err,
+                as_json,
+                "ctl",
+                "unknown `ctl` command (expected `snapshot`)",
+                USAGE,
+            ),
         },
         Some((h, _)) if h == "-h" || h == "--help" || h == "help" => help(out, USAGE),
         Some((v, _)) if v == "--version" || v == "version" => {
             help(out, concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\n"))
         }
-        _ => usage(err, "missing or unknown command", USAGE),
+        _ => usage_or_json(
+            out,
+            err,
+            as_json,
+            "rustkube",
+            "missing or unknown command",
+            USAGE,
+        ),
     }
+}
+
+/// `true` when `args` ask for JSON output (`-o json`, `--output json`, `-o=json`,
+/// `--output=json`) — scanned independently of full parsing, so a usage error is still
+/// reported in the format the caller asked for.
+#[must_use]
+pub fn wants_json(args: &[String]) -> bool {
+    let mut it = args.iter().peekable();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" | "--output" => {
+                if it.peek().is_some_and(|v| *v == "json") {
+                    return true;
+                }
+            }
+            "-o=json" | "--output=json" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A usage error ([`EXIT_USAGE`]): as the one JSON object on `out` when `as_json`, else
+/// as text on `err`.
+pub(crate) fn usage_or_json(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    as_json: bool,
+    command: &str,
+    msg: &str,
+    text: &str,
+) -> u8 {
+    if !as_json {
+        return usage(err, msg, text);
+    }
+    let body = json::Obj::new()
+        .str("kind", "usage")
+        .num("exit_code", u64::from(EXIT_USAGE))
+        .str("message", msg)
+        .finish();
+    let o = json::Obj::new()
+        .bool("ok", false)
+        .str("command", command)
+        .raw("error", &body)
+        .finish();
+    drop(writeln!(out, "{o}"));
+    EXIT_USAGE
 }
 
 /// Prints `text` to `out`; exit code `0`.

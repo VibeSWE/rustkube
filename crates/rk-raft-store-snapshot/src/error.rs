@@ -20,7 +20,9 @@ pub enum ErrorKind {
     Unsupported,
     /// Refused for safety: non-empty restore target without `force`, existing output
     /// file, symlink or `..` path component, store locked by a running process, a restore
-    /// cluster ID equal to the source cluster's.
+    /// cluster ID equal to the source cluster's, an archive path inside the source data
+    /// dir, a checkpoint over the destination's size limit, or a multi-voter restored
+    /// data dir opened as a single-voter store.
     Refused,
     /// The source `rk-raft-store` failed to open, recover or serve its snapshot.
     Store,

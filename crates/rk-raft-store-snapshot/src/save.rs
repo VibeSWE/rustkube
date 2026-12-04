@@ -7,14 +7,19 @@
 //! | checkpoint-only | reads the newest valid `checkpoint-*.chk` | state at that checkpoint's index (not the WAL tail after it) | never (safe next to a running store) |
 //! | live | `RaftStore::mvcc().snapshot()` in-process | the applied head, point-in-time | never (zero-stall `Arc` snapshot) |
 //!
-//! Every mode writes the archive with [`crate::fsx`]'s temp → `fsync` → `rename` →
+//! Every mode writes the archive with [`crate::fsx`]'s temp → `fsync` → publish →
 //! `fsync(dir)` protocol, `0600`, refusing an existing output unless
-//! [`SaveOptions::overwrite`]. Values are copied as raw bytes: `k8s:enc:` envelopes stay
-//! encrypted and no KMS / AEAD key is ever consulted.
+//! [`SaveOptions::overwrite`] — atomically (a no-replace `link(2)`), so two concurrent
+//! saves to one path never clobber each other. The data-dir modes refuse an output path
+//! inside the source data dir (or a hard link to any of its files), even with
+//! `overwrite`. Values are copied as raw bytes: `k8s:enc:` envelopes stay encrypted and
+//! no KMS / AEAD key is ever consulted.
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use rk_mvcc_cacher::Snapshot;
@@ -29,7 +34,9 @@ use crate::format::{
     FORMAT_VERSION, Finished, InventoryBuilder, SnapshotHeader, SnapshotWriter, SourceIdentity,
     SourceKind, TOOL,
 };
-use crate::fsx::{precheck_output, unix_now, write_atomic};
+use crate::fsx::{
+    canonical_target, file_ids_below, open_nofollow, precheck_output, unix_now, write_atomic,
+};
 use crate::manifest::{ClusterManifest, MANIFEST_FILE};
 
 /// WAL directory below a data dir (the `rk-etcd-shim` / `rustkube` layout).
@@ -42,8 +49,10 @@ pub const CHECKPOINT_SUBDIR: &str = "rk-checkpoints";
 pub struct SaveOptions {
     /// Fixed creation time (deterministic archives); `None` = now.
     pub created_unix_secs: Option<u64>,
-    /// Source identity to record; `None` = read `<data-dir>/rk-cluster.manifest` when
-    /// present (data-dir modes), else unknown.
+    /// Source identity overrides. Data-dir modes start from
+    /// `<data-dir>/rk-cluster.manifest` (when present) and replace only the fields given
+    /// here non-empty, so `--node-id n1` alone keeps the manifest's `cluster_id` and
+    /// voters; the live modes record exactly this (default: unknown).
     pub identity: Option<SourceIdentity>,
     /// Replace an existing output file.
     pub overwrite: bool,
@@ -214,11 +223,32 @@ pub fn save_live(store: &RaftStore, path: &Path, opts: &SaveOptions) -> Result<S
             "source store is shut down or poisoned (reopen it, or save its data dir cold)",
         ));
     }
-    // Read the replicated floor *before* pinning the snapshot: a compaction committed
-    // in between can only target a revision <= the later snapshot's head.
-    let compacted = store.compacted_rev();
-    let snap = store.mvcc().snapshot();
+    let (snap, compacted) = consistent_capture(store)?;
     save_mvcc_snapshot(&snap, compacted, path, opts)
+}
+
+/// Bound on [`consistent_capture`] retries (each one lost a race with a compaction).
+const CAPTURE_RETRIES: u32 = 64;
+
+/// Pins a snapshot together with **the** replicated compaction floor it was taken at.
+///
+/// The writer publishes a `Compact` entry's floor right after applying it and before
+/// applying any later entry, so reading the floor, pinning the snapshot and reading the
+/// floor again yields an exact pair whenever both reads agree; a compaction racing the
+/// pin makes them differ and the capture is retried (bounded).
+fn consistent_capture(store: &RaftStore) -> Result<(std::sync::Arc<Snapshot>, Revision)> {
+    for _ in 0..CAPTURE_RETRIES {
+        let before = store.compacted_rev();
+        let snap = store.mvcc().snapshot();
+        let after = store.compacted_rev();
+        if before == after {
+            return Ok((snap, after));
+        }
+    }
+    Err(err(
+        ErrorKind::Store,
+        "compactions kept racing the snapshot: could not pair a head revision with its compaction floor",
+    ))
 }
 
 fn require_dir(path: &Path, what: &str) -> Result<()> {
@@ -239,26 +269,69 @@ fn require_dir(path: &Path, what: &str) -> Result<()> {
     }
 }
 
+/// The data dir's recorded identity (`rk-cluster.manifest`, when present) with every
+/// non-empty field of `opts.identity` applied on top.
 fn identity_for(data_dir: &Path, opts: &SaveOptions) -> Result<SourceIdentity> {
-    if let Some(id) = &opts.identity {
-        return Ok(id.clone());
+    let mut id = match fs::symlink_metadata(data_dir.join(MANIFEST_FILE)) {
+        Ok(_) => {
+            let m = ClusterManifest::load(data_dir)?;
+            SourceIdentity {
+                voters: m.voters.iter().map(ToString::to_string).collect(),
+                cluster_id: m.cluster_id,
+                node_id: m.node_id,
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SourceIdentity::default(),
+        Err(e) => return Err(io_err("stat", &data_dir.join(MANIFEST_FILE), e)),
+    };
+    if let Some(o) = &opts.identity {
+        if !o.cluster_id.is_empty() {
+            id.cluster_id.clone_from(&o.cluster_id);
+        }
+        if !o.node_id.is_empty() {
+            id.node_id.clone_from(&o.node_id);
+        }
+        if !o.voters.is_empty() {
+            id.voters.clone_from(&o.voters);
+        }
     }
-    if !data_dir.join(MANIFEST_FILE).exists() {
-        return Ok(SourceIdentity::default());
+    Ok(id)
+}
+
+/// Refuses (even with `overwrite`) an archive path that lies inside the source data dir
+/// (resolved through symlinked parents) or that is a hard link to any file the data dir
+/// holds (`.chk`, WAL segment, manifest, …): a save must never destroy its own source.
+fn refuse_output_in_data_dir(data_dir: &Path, dest: &Path) -> Result<()> {
+    let root = fs::canonicalize(data_dir).map_err(|e| io_err("resolve data dir", data_dir, e))?;
+    let out = canonical_target(dest)?;
+    let refuse = || {
+        err(
+            ErrorKind::Refused,
+            format!(
+                "output `{}` is inside (or links into) the source data dir `{}`",
+                dest.display(),
+                data_dir.display()
+            ),
+        )
+    };
+    if out.starts_with(&root) {
+        return Err(refuse());
     }
-    let m = ClusterManifest::load(data_dir)?;
-    Ok(SourceIdentity {
-        voters: m.voters.iter().map(ToString::to_string).collect(),
-        cluster_id: m.cluster_id,
-        node_id: m.node_id,
-    })
+    if let Ok(m) = fs::metadata(&out) {
+        let id = (m.dev(), m.ino());
+        if file_ids_below(&root, 4)?.contains(&id) {
+            return Err(refuse());
+        }
+    }
+    Ok(())
 }
 
 /// The ring geometry of an existing WAL directory (read-only): `slots` = highest
-/// `seg-NNNN.wal` + 1, `segment_len` = their common length. Opening with anything else
+/// `seg-NNNN.wal` + 1 (every slot below it must be present: [`ErrorKind::Corrupt`]
+/// otherwise), `segment_len` = their common length. Opening with anything else
 /// would grow (write) or be refused, so the cold save never guesses.
 pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
-    let mut max_slot: Option<u32> = None;
+    let mut slots_seen: BTreeSet<u32> = BTreeSet::new();
     let mut seg_len: Option<u64> = None;
     let rd = fs::read_dir(wal_dir).map_err(|e| io_err("read WAL directory", wal_dir, e))?;
     for entry in rd {
@@ -289,9 +362,9 @@ pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
             ));
         }
         seg_len = Some(m.len());
-        max_slot = Some(max_slot.map_or(slot, |s| s.max(slot)));
+        slots_seen.insert(slot);
     }
-    let (Some(slot), Some(segment_len)) = (max_slot, seg_len) else {
+    let (Some(&slot), Some(segment_len)) = (slots_seen.last(), seg_len) else {
         return Err(err(
             ErrorKind::Refused,
             format!("no WAL segments in `{}`", wal_dir.display()),
@@ -300,6 +373,18 @@ pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
     let slots = slot
         .checked_add(1)
         .ok_or_else(|| err(ErrorKind::Refused, "WAL slot index overflow"))?;
+    // The ring is `seg-0000 .. seg-(N-1)` with no hole: a gap (or a stray huge slot
+    // number) means a lost segment, never a geometry to open with.
+    if usize::try_from(slots).ok() != Some(slots_seen.len()) {
+        return Err(err(
+            ErrorKind::Corrupt,
+            format!(
+                "WAL segments in `{}` are not a contiguous ring 0..{slots} ({} present)",
+                wal_dir.display(),
+                slots_seen.len()
+            ),
+        ));
+    }
     Geometry { segment_len, slots }
         .validate()
         .map_err(|e| err(ErrorKind::Refused, format!("WAL geometry: {e}")))
@@ -309,6 +394,10 @@ pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
 /// this [`ErrorKind::Refused`] before anything is touched), recovers checkpoint + WAL
 /// exactly like a restart, captures the recovered state, shuts the store down, then
 /// writes the archive.
+///
+/// The recorded `(source_term, source_applied_index)` is the open's term-start `Noop`
+/// entry — `(OpenReport::term, OpenReport::last_replayed_index + 1)` — the exact log
+/// position of the captured state.
 pub fn save_data_dir(
     data_dir: &Path,
     path: &Path,
@@ -321,6 +410,7 @@ pub fn save_data_dir(
     require_dir(data_dir, "data dir")?;
     require_dir(&wal_dir, "WAL directory")?;
     require_dir(&ckpt_dir, "checkpoint directory")?;
+    refuse_output_in_data_dir(data_dir, path)?;
     let identity = identity_for(data_dir, opts)?;
     let geometry = infer_wal_geometry(&wal_dir)?;
     let wal = LinuxStoreConfig {
@@ -335,18 +425,39 @@ pub fn save_data_dir(
     };
     let (store, report) = RaftStore::open_linux(wal, &ckpt_dir, raft)
         .map_err(|e| store_err("open source store", &e))?;
-    let compacted = store.compacted_rev();
-    let snap = store.mvcc().snapshot();
+    let captured = consistent_capture(&store);
     store.shutdown();
     drop(store);
+    let (snap, compacted) = captured?;
+    // Provenance of one log entry: the open appended exactly one term-start `Noop` at
+    // `(report.term, last_replayed_index + 1)` and nothing else ran, so the captured
+    // keyspace is the state *at that entry* (a `Noop` leaves it unchanged). Never pair
+    // the new term with the pre-open index.
     let meta = CaptureMeta {
         head_rev: snap.revision(),
         compacted_rev: compacted,
         term: report.term,
-        applied_index: report.last_replayed_index,
+        applied_index: report.last_replayed_index.saturating_add(1),
         source: SourceKind::DataDir,
     };
     save_to(path, &Entries::Snap(&snap), &meta, &identity, opts)
+}
+
+/// One `O_NOFOLLOW` open of `path`, then a read of at most `max_bytes + 1` bytes from
+/// that same descriptor: `None` when it is missing, not a regular file, or larger than
+/// `max_bytes` — even if it is replaced or grows between the size check and the read.
+fn read_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let f = open_nofollow(path).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || m.len() > max_bytes {
+        return None;
+    }
+    let cap = usize::try_from(m.len()).ok()?;
+    let mut raw = Vec::with_capacity(cap);
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    (u64::try_from(raw.len()).ok()? <= max_bytes).then_some(raw)
 }
 
 /// Read-only save from the newest checkpoint of `data_dir` that reads and verifies
@@ -362,6 +473,7 @@ pub fn save_checkpoint_only(
     precheck_output(path, opts.overwrite)?;
     let ckpt_dir = data_dir.join(CHECKPOINT_SUBDIR);
     require_dir(&ckpt_dir, "checkpoint directory")?;
+    refuse_output_in_data_dir(data_dir, path)?;
     let identity = identity_for(data_dir, opts)?;
     let mut indexes = Vec::new();
     let rd = fs::read_dir(&ckpt_dir).map_err(|e| io_err("read directory", &ckpt_dir, e))?;
@@ -378,13 +490,7 @@ pub fn save_checkpoint_only(
     indexes.sort_unstable_by_key(|&(index, _)| core::cmp::Reverse(index));
     for (index, p) in indexes {
         // A checkpoint pruned by a running store between listing and reading is skipped.
-        let Ok(m) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if !m.is_file() || m.len() > max_checkpoint_bytes {
-            continue;
-        }
-        let Ok(raw) = fs::read(&p) else {
+        let Some(raw) = read_bounded(&p, max_checkpoint_bytes) else {
             continue;
         };
         let Ok(c) = decode_checkpoint(&raw) else {

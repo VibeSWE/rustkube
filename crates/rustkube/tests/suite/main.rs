@@ -5,6 +5,8 @@
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::panic,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
     unreachable_pub
 )]
 
@@ -14,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rk_raft_store::{RaftConfig, RaftStore};
-use rk_raft_store_snapshot::{ClusterManifest, SyncChoice, SyncMode, open_data_dir};
+use rk_raft_store_snapshot::{
+    ClusterManifest, ErrorKind, SyncChoice, SyncMode, open_data_dir, open_restored_single_voter,
+};
 use rk_store_api::{KvEntry, Revision, TxnOutcome, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig};
 
@@ -26,11 +30,8 @@ fn test_dir(name: &str) -> PathBuf {
     d
 }
 
-fn open(dir: &Path) -> RaftStore {
-    if !dir.exists() {
-        fs::create_dir_all(dir).unwrap();
-    }
-    let wal = LinuxStoreConfig {
+fn wal() -> LinuxStoreConfig {
+    LinuxStoreConfig {
         geometry: Geometry {
             segment_len: 256 * 1024,
             slots: 4,
@@ -38,8 +39,14 @@ fn open(dir: &Path) -> RaftStore {
         sync: SyncChoice::Fixed(SyncMode::BufferedFdatasync),
         allow_volatile: true,
         ..LinuxStoreConfig::new("unused")
-    };
-    open_data_dir(dir, wal, RaftConfig::default()).unwrap().0
+    }
+}
+
+fn open(dir: &Path) -> RaftStore {
+    if !dir.exists() {
+        fs::create_dir_all(dir).unwrap();
+    }
+    open_data_dir(dir, wal(), RaftConfig::default()).unwrap().0
 }
 
 fn dump(store: &RaftStore) -> (Revision, Vec<KvEntry>) {
@@ -156,7 +163,12 @@ fn drill_save_verify_restore_one_and_three_voters() {
     ]);
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("1 voter(s)"));
-    let st = open(&one);
+    assert!(
+        o.stdout.contains("start the single-voter store"),
+        "{}",
+        o.stdout
+    );
+    let (_, st, _) = open_restored_single_voter(&one, wal(), RaftConfig::default()).unwrap();
     assert_eq!(dump(&st), expected);
     st.shutdown();
     // Again: refused (4); with --force: moved aside.
@@ -198,6 +210,11 @@ fn drill_save_verify_restore_one_and_three_voters() {
         "json",
     ]);
     assert_eq!(o.code, 0, "{}", o.stdout);
+    assert!(
+        o.stdout.contains(r#""startup":"ha-bootstrap-only""#),
+        "{}",
+        o.stdout
+    );
     let mut ids = Vec::new();
     for n in ["a", "b", "c"] {
         let d = cluster.join(n);
@@ -205,12 +222,44 @@ fn drill_save_verify_restore_one_and_three_voters() {
         assert_eq!(m.node_id, n);
         assert_eq!(m.voters.len(), 3);
         ids.push(m.cluster_id);
-        let st = open(&d);
-        assert_eq!(dump(&st), expected);
-        st.shutdown();
+        // Offline HA bootstrap directories: the single-voter opener refuses them.
+        let e = open_restored_single_voter(&d, wal(), RaftConfig::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused);
     }
     assert!(ids.iter().all(|i| *i == ids[0]));
     assert!(o.stdout.contains(&format!(r#""cluster_id":"{}""#, ids[0])));
+    let ck = |n: &str| {
+        fs::read(
+            cluster
+                .join(n)
+                .join("rk-checkpoints")
+                .join("checkpoint-00000000000000000001.chk"),
+        )
+        .unwrap()
+    };
+    assert_eq!(ck("a"), ck("b"));
+    assert_eq!(ck("a"), ck("c"));
+    let c = rk_raft_store::decode_checkpoint(&ck("a")).unwrap();
+    assert_eq!((c.meta.current_rev, c.entries), expected);
+    // The text output states the boundary too.
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "restore",
+        s(&snap),
+        "--data-dir",
+        s(&root.join("solo-b")),
+        "--name",
+        "b",
+        "--initial-cluster",
+        "a=https://a:2380,b=https://b:2380,c=https://c:2380",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("OFFLINE BOOTSTRAP DIRECTORIES"),
+        "{}",
+        o.stdout
+    );
 }
 
 #[test]
@@ -320,4 +369,137 @@ fn the_real_binary_reports_exit_codes() {
     assert_eq!(st.status.code(), Some(3));
     let st = Command::new(bin).arg("--help").output().unwrap();
     assert_eq!(st.status.code(), Some(0));
+}
+
+#[test]
+fn usage_errors_honor_json_and_never_swallow_options() {
+    // A flag value that is really the next option is a usage error.
+    let o = cli(&["ctl", "snapshot", "save", "f", "--data-dir", "--force"]);
+    assert_eq!(o.code, 2);
+    assert!(o.stderr.contains("needs a value"), "{}", o.stderr);
+    assert!(o.stdout.is_empty());
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "restore",
+        "f",
+        "--data-dir",
+        "d",
+        "--name",
+        "--force",
+    ]);
+    assert_eq!(o.code, 2);
+    // JSON callers get exactly one JSON object for every usage error, nothing on stderr.
+    for args in [
+        &[
+            "ctl",
+            "snapshot",
+            "save",
+            "f",
+            "--data-dir",
+            "--force",
+            "-o",
+            "json",
+        ][..],
+        &[
+            "ctl", "snapshot", "verify", "f", "--bogus", "--output", "json",
+        ],
+        &["ctl", "snapshot", "verify", "--output=json"],
+        &["ctl", "snapshot", "frobnicate", "f", "-o", "json"],
+        &["ctl", "snapshot", "save", "f", "-o", "json"],
+        &["ctl", "nope", "-o", "json"],
+        &["nope", "-o=json"],
+    ] {
+        let o = cli(args);
+        assert_eq!(o.code, 2, "{args:?}");
+        assert!(o.stderr.is_empty(), "{args:?}: {}", o.stderr);
+        assert!(
+            o.stdout.starts_with(r#"{"ok":false,"#)
+                && o.stdout
+                    .contains(r#""error":{"kind":"usage","exit_code":2,"#)
+                && o.stdout.ends_with("}\n")
+                && o.stdout.lines().count() == 1,
+            "{args:?}: {}",
+            o.stdout
+        );
+    }
+    // `--flag=-value` passes a dash-leading value deliberately.
+    let o = cli(&["ctl", "snapshot", "verify", "f", "--output=-x"]);
+    assert_eq!(o.code, 2);
+    assert!(
+        o.stderr.contains("unknown output format `-x`"),
+        "{}",
+        o.stderr
+    );
+}
+
+#[test]
+fn save_identity_flags_merge_with_the_data_dir_manifest() {
+    let root = test_dir("identity");
+    let (src, _) = source(&root);
+    let seed = root.join("seed.rksnap");
+    let mut args = vec!["ctl", "snapshot", "save", s(&seed), "--data-dir", s(&src)];
+    args.extend(SAVE_FLAGS);
+    assert_eq!(cli(&args).code, 0);
+    // A "prod" cluster member restored from it, then run once (creates its WAL).
+    let prod = root.join("prod");
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "restore",
+        s(&seed),
+        "--data-dir",
+        s(&prod),
+        "--name",
+        "n0",
+        "--initial-cluster",
+        "n0=https://10.0.0.9:2380",
+        "--cluster-id",
+        "prod",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    open(&prod).shutdown();
+    // Only --node-id given: the manifest's cluster_id and voters are kept.
+    let snap = root.join("prod.rksnap");
+    let mut args = vec![
+        "ctl",
+        "snapshot",
+        "save",
+        s(&snap),
+        "--data-dir",
+        s(&prod),
+        "--node-id",
+        "n1",
+        "-o",
+        "json",
+    ];
+    args.extend(SAVE_FLAGS);
+    let o = cli(&args);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert!(
+        o.stdout.contains(
+            r#""source_identity":{"cluster_id":"prod","node_id":"n1","voters":["n0=https://10.0.0.9:2380"]}"#
+        ),
+        "{}",
+        o.stdout
+    );
+    // So restoring it under the source's own cluster ID is refused (split brain).
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "restore",
+        s(&snap),
+        "--data-dir",
+        s(&root.join("again")),
+        "--name",
+        "n0",
+        "--initial-cluster",
+        "n0=https://10.0.0.9:2380",
+        "--cluster-id",
+        "prod",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 4, "{}", o.stdout);
+    assert!(!root.join("again").exists());
 }

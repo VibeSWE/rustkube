@@ -1,10 +1,23 @@
 //! # `rk-raft-store-snapshot` — portable, checksummed snapshots (`tool-rk-snapshot-restore`)
 //!
 //! Save the full keyspace of an `rk-raft-store` data dir into one portable `RKSNAP`
-//! archive and restore it into fresh 1-voter or N-voter data dirs that
-//! `RaftStore::open_linux` opens immediately with **every object and every revision
-//! reproduced bit-for-bit**. The CLI is `rustkube ctl snapshot save|restore|verify|status`
-//! (crate `rustkube`).
+//! archive and restore it into fresh 1-voter or N-voter data dirs holding **every object
+//! and every revision reproduced bit-for-bit**. The CLI is
+//! `rustkube ctl snapshot save|restore|verify|status` (crate `rustkube`).
+//!
+//! ## Startup contract (the exact boundary)
+//!
+//! | restore | what the data dir is | how it starts |
+//! | :--- | :--- | :--- |
+//! | **1 voter** | a complete single-voter store | immediately: [`open_restored_single_voter`] (single-voter `RaftStore`) |
+//! | **N > 1 voters** | an **offline bootstrap directory**: byte-identical RKCK v2 checkpoint + CRC-sealed `rk-cluster.manifest` + one deterministic fresh cluster ID | only by the multi-voter HA Raft server (`rk-raft-store-ha`, which reads [`ClusterManifest::load`]) |
+//!
+//! A single-voter `RaftStore` never claims to run a multi-voter quorum: opening one of
+//! the N voter directories as an independent, writable single-voter store would fork the
+//! restored cluster, so [`open_restored_single_voter`] / [`verify_single_voter_manifest`]
+//! refuse ([`ErrorKind::Refused`]) any manifest with more than one voter. The raw
+//! [`open_data_dir`] does not read the manifest; use it only for data dirs you know are
+//! single-voter (sources, tests).
 //!
 //! | piece | where |
 //! | :--- | :--- |
@@ -46,15 +59,21 @@
 //! 3. **Restore, one voter:** on the fresh node, with the node **stopped**:
 //!    `rustkube ctl snapshot restore /backup/rk-….rksnap --data-dir /var/lib/rustkube
 //!    --name n1 --initial-cluster n1=https://10.0.0.1:2380`.
-//!    A non-empty data dir is refused unless `--force`, which moves it to
-//!    `<data-dir>.pre-restore-<nonce>` (never deleted).
+//!    A non-empty data dir is refused unless `--force`, which (only while no store holds
+//!    its `rk-wal` lock) atomically exchanges it with the restored dir and keeps the
+//!    previous contents as `<data-dir>.pre-restore-<nonce>` (never deleted). A
+//!    checkpoint larger than `--max-checkpoint-bytes` (default 8 GiB, the store's own
+//!    read bound) is refused before any target is touched.
 //! 4. **Restore, three voters:** run the *same* command on each node with its own
 //!    `--name` (`n1`, `n2`, `n3`) and the *same*
 //!    `--initial-cluster n1=…,n2=…,n3=…` (and optional `--initial-cluster-token`):
 //!    every node derives the same fresh `cluster_id` ([`derive_cluster_id`]) and writes
 //!    byte-identical checkpoints. Or restore all three on one host with
 //!    `--data-dir-root /srv/restore` (→ `/srv/restore/n1`, `…/n2`, `…/n3`) and ship them.
-//! 5. **Start** the node(s) on the restored data dir(s). Check
+//!    These are bootstrap directories for the HA Raft server only (see the startup
+//!    contract above): never start a single-voter store on one of them.
+//! 5. **Start** the node(s) on the restored data dir(s) — a 1-voter dir with
+//!    [`open_restored_single_voter`], voter dirs with the HA Raft server. Check
 //!    `<data-dir>/rk-cluster.manifest` (`cluster_id`, `node_id`, `voter=` lines, the
 //!    archive SHA-256), then that the API server lists the expected objects at the
 //!    snapshot's `head_rev` and that Secrets decrypt with the **same** encryption
@@ -100,9 +119,9 @@ pub use crate::manifest::{
     ClusterManifest, MANIFEST_FILE, MAX_VOTERS, Voter, parse_initial_cluster, validate_voters,
 };
 pub use crate::restore::{
-    DEFAULT_CLUSTER_TOKEN, LoadedSnapshot, RESTORE_INDEX, RESTORE_TERM, RestoreOptions,
-    RestoreReport, RestoreTarget, RestoredVoter, derive_cluster_id, load_verified, restore,
-    restore_all_voters,
+    DEFAULT_CLUSTER_TOKEN, DEFAULT_MAX_CHECKPOINT_BYTES, LoadedSnapshot, RESTORE_INDEX,
+    RESTORE_TERM, RestoreOptions, RestoreReport, RestoreTarget, RestoredVoter, derive_cluster_id,
+    load_verified, restore, restore_all_voters,
 };
 pub use crate::save::{
     CHECKPOINT_SUBDIR, CaptureMeta, DataDirOptions, SaveOptions, SaveReport, WAL_SUBDIR,
@@ -119,9 +138,10 @@ pub fn verify_file(path: &std::path::Path) -> Result<VerifyReport> {
     verify_reader(&mut inp)
 }
 
-/// Opens a restored (or any) data dir the way the server does: `rk-wal` in
+/// Opens a data dir the way the single-voter server does: `rk-wal` in
 /// `<data_dir>/rk-wal` with `wal`'s geometry / sync mode, checkpoints in
-/// `<data_dir>/rk-checkpoints`.
+/// `<data_dir>/rk-checkpoints`. It does **not** read `rk-cluster.manifest`: for a
+/// restored data dir use [`open_restored_single_voter`].
 pub fn open_data_dir(
     data_dir: &std::path::Path,
     mut wal: rk_wal::LinuxStoreConfig,
@@ -130,4 +150,58 @@ pub fn open_data_dir(
 {
     wal.dir = data_dir.join(WAL_SUBDIR);
     rk_raft_store::RaftStore::open_linux(wal, data_dir.join(CHECKPOINT_SUBDIR), raft)
+}
+
+/// Loads `<data_dir>/rk-cluster.manifest` and checks that it describes a **1-voter**
+/// cluster whose only voter is this data dir's node.
+///
+/// [`ErrorKind::Refused`] for a multi-voter manifest (an offline HA bootstrap directory
+/// that only the multi-voter Raft server may start) and for a data dir without a
+/// manifest (not a restored data dir); [`ErrorKind::Corrupt`] for a damaged manifest.
+pub fn verify_single_voter_manifest(data_dir: &std::path::Path) -> Result<ClusterManifest> {
+    match std::fs::symlink_metadata(data_dir.join(MANIFEST_FILE)) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(error::err(
+                ErrorKind::Refused,
+                format!(
+                    "`{}` has no {MANIFEST_FILE}: not a restored data dir",
+                    data_dir.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(error::io_err("stat", &data_dir.join(MANIFEST_FILE), e)),
+    }
+    let m = ClusterManifest::load(data_dir)?;
+    if !m.is_single_voter() {
+        return Err(error::err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` is voter `{}` of a {}-voter restored cluster `{}`: an offline bootstrap directory for the HA Raft server (rk-raft-store-ha), never a standalone single-voter store",
+                data_dir.display(),
+                m.node_id,
+                m.voters.len(),
+                m.cluster_id
+            ),
+        ));
+    }
+    Ok(m)
+}
+
+/// Opens a **1-voter** restored data dir as a single-voter `RaftStore` after
+/// [`verify_single_voter_manifest`]; refuses (before touching the store) a voter
+/// directory of a multi-voter restore.
+pub fn open_restored_single_voter(
+    data_dir: &std::path::Path,
+    wal: rk_wal::LinuxStoreConfig,
+    raft: rk_raft_store::RaftConfig,
+) -> Result<(
+    ClusterManifest,
+    rk_raft_store::RaftStore,
+    rk_raft_store::OpenReport,
+)> {
+    let m = verify_single_voter_manifest(data_dir)?;
+    let (store, report) = open_data_dir(data_dir, wal, raft)
+        .map_err(|e| error::store_err("open restored store", &e))?;
+    Ok((m, store, report))
 }

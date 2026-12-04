@@ -225,7 +225,6 @@ rk-scheduler-core = { path = "crates/rk-scheduler-core" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
-rustkube = { path = "crates/rustkube" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)

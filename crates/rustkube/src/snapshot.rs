@@ -9,14 +9,14 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use rk_raft_store_snapshot::{
-    DataDirOptions, Error, ErrorKind, RestoreOptions, RestoreReport, RestoreTarget, SaveOptions,
-    SaveReport, SnapshotHeader, SourceIdentity, SyncChoice, SyncMode, VerifyReport, Voter, hex,
-    parse_initial_cluster, restore, restore_all_voters, save_checkpoint_only, save_data_dir,
-    verify_file,
+    DEFAULT_MAX_CHECKPOINT_BYTES, DataDirOptions, Error, ErrorKind, RestoreOptions, RestoreReport,
+    RestoreTarget, SaveOptions, SaveReport, SnapshotHeader, SourceIdentity, SyncChoice, SyncMode,
+    VerifyReport, Voter, hex, parse_initial_cluster, restore, restore_all_voters,
+    save_checkpoint_only, save_data_dir, verify_file,
 };
 
 use crate::json::{self, Obj};
-use crate::{help, usage};
+use crate::{help, usage_or_json, wants_json};
 
 /// `rustkube ctl snapshot --help`.
 pub const USAGE: &str = "\
@@ -33,7 +33,9 @@ usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
                                    direct-odsync | direct-rwf-dsync
       --unsafe-allow-volatile      permit a tmpfs data dir (tests only)
       --cluster-id ID --node-id NAME --voters n1=URL,…
-                                   source identity to record (default: DIR/rk-cluster.manifest)
+                                   source identity overrides: start from DIR/rk-cluster.manifest
+                                   (when present) and replace only the fields given
+        FILE must not lie inside DIR (or hard-link to a file in it), even with --force.
 
   restore <FILE> --data-dir DIR [--name NODE]
   restore <FILE> --data-dir-root ROOT          (every voter, into ROOT/<name>)
@@ -44,7 +46,13 @@ usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
       --cluster-id ID              new cluster ID (default: derived from FILE's SHA-256,
                                    the voters and the token: identical on every node)
       --initial-cluster-token T    mixed into the derived cluster ID
-      --force                      move a non-empty data dir aside (DIR.pre-restore-*)
+      --max-checkpoint-bytes N     the destination store's checkpoint read bound (default
+                                   8 GiB): a larger restored checkpoint is refused up front
+      --force                      atomically exchange a non-empty data dir (kept as
+                                   DIR.pre-restore-*); refused while a store runs on it
+        1 voter: DIR opens immediately as a single-voter store.
+        N > 1 voters: every DIR is an offline bootstrap directory for the HA Raft server
+        (rk-raft-store-ha) and must never be started as a standalone single-voter store.
 
   verify <FILE>     full integrity check (CRC32C per header/record, SHA-256, order, EOF)
   status <FILE>     verify + header, encryption inventory and per-resource key counts
@@ -77,6 +85,7 @@ const RESTORE: Spec = &[
     ("--initial-cluster", &["--voters"], true),
     ("--cluster-id", &[], true),
     ("--initial-cluster-token", &[], true),
+    ("--max-checkpoint-bytes", &[], true),
     ("--force", &[], false),
 ];
 
@@ -121,10 +130,17 @@ fn parse(args: &[String], spec: Spec) -> Result<Parsed, String> {
         let (canon, takes) = lookup(spec, flag).ok_or_else(|| format!("unknown flag `{flag}`"))?;
         let val = match (takes, inline) {
             (true, Some(v)) => v,
-            (true, None) => it
-                .next()
-                .cloned()
-                .ok_or_else(|| format!("`{flag}` needs a value"))?,
+            (true, None) => match it.next() {
+                // `--data-dir --force` is a missing value, never a directory named
+                // `--force` (pass `--flag=-odd-value` to mean it literally).
+                Some(v) if v.starts_with('-') && v != "-" => {
+                    return Err(format!(
+                        "`{flag}` needs a value (got the option `{v}`; use `{flag}={v}` if meant literally)"
+                    ));
+                }
+                Some(v) => v.clone(),
+                None => return Err(format!("`{flag}` needs a value")),
+            },
             (false, None) => String::new(),
             (false, Some(_)) => return Err(format!("`{flag}` takes no value")),
         };
@@ -144,9 +160,20 @@ fn parse(args: &[String], spec: Spec) -> Result<Parsed, String> {
 }
 
 /// Runs `ctl snapshot <args>`.
+///
+/// With `-o json` / `--output json` anywhere in `args`, even a usage error (exit `2`)
+/// is reported as the one JSON object on stdout.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let as_json = wants_json(args);
     let Some((cmd, rest)) = args.split_first() else {
-        return usage(err, "missing snapshot command", USAGE);
+        return usage_or_json(
+            out,
+            err,
+            as_json,
+            "snapshot",
+            "missing snapshot command",
+            USAGE,
+        );
     };
     if rest.iter().any(|a| a == "-h" || a == "--help") || cmd == "-h" || cmd == "--help" {
         return help(out, USAGE);
@@ -155,11 +182,29 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         "save" => SAVE,
         "restore" => RESTORE,
         "verify" | "status" => &[],
-        other => return usage(err, &format!("unknown snapshot command `{other}`"), USAGE),
+        other => {
+            return usage_or_json(
+                out,
+                err,
+                as_json,
+                "snapshot",
+                &format!("unknown snapshot command `{other}`"),
+                USAGE,
+            );
+        }
     };
     let p = match parse(rest, spec) {
         Ok(p) => p,
-        Err(msg) => return usage(err, &format!("snapshot {cmd}: {msg}"), USAGE),
+        Err(msg) => {
+            return usage_or_json(
+                out,
+                err,
+                as_json,
+                cmd,
+                &format!("snapshot {cmd}: {msg}"),
+                USAGE,
+            );
+        }
     };
     let file = p.file.clone().unwrap_or_default();
     let result = match cmd.as_str() {
@@ -174,7 +219,16 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     };
     let printed = match result {
         Ok(done) => print_done(out, &file, &done, p.json).map(|()| 0),
-        Err(Failure::Usage(msg)) => return usage(err, &format!("snapshot {cmd}: {msg}"), USAGE),
+        Err(Failure::Usage(msg)) => {
+            return usage_or_json(
+                out,
+                err,
+                p.json,
+                cmd,
+                &format!("snapshot {cmd}: {msg}"),
+                USAGE,
+            );
+        }
         Err(Failure::Lib(e)) => {
             print_error(out, err, cmd, &e, p.json).map(|()| e.kind().exit_code())
         }
@@ -247,7 +301,7 @@ fn cmd_save(p: &Parsed, file: &Path) -> Result<Done, Failure> {
         overwrite: p.has("--force"),
     };
     let rep = if p.has("--from-checkpoint") {
-        let max = num(p, "--max-checkpoint-bytes")?.unwrap_or(8 << 30);
+        let max = num(p, "--max-checkpoint-bytes")?.unwrap_or(DEFAULT_MAX_CHECKPOINT_BYTES);
         save_checkpoint_only(&data_dir, file, max, &opts)?
     } else {
         if p.has("--max-checkpoint-bytes") {
@@ -275,6 +329,8 @@ fn cmd_restore(p: &Parsed, file: &Path) -> Result<Done, Failure> {
         force: p.has("--force"),
         cluster_id: p.get("--cluster-id").map(str::to_owned),
         cluster_token: p.get("--initial-cluster-token").map(str::to_owned),
+        max_checkpoint_bytes: num(p, "--max-checkpoint-bytes")?
+            .unwrap_or(DEFAULT_MAX_CHECKPOINT_BYTES),
     };
     let rep = match (p.get("--data-dir"), p.get("--data-dir-root")) {
         (Some(dir), None) => {
@@ -441,11 +497,20 @@ fn print_done(out: &mut dyn Write, file: &Path, done: &Done, as_json: bool) -> i
                 "state     {} keys, head_rev {}, compacted_rev {}",
                 r.header.key_count, r.header.head_rev, r.header.compacted_rev
             )?;
-            writeln!(
-                out,
-                "next      start each node on its data dir; the store resumes at revision {}",
-                r.header.head_rev.get().saturating_add(1)
-            )
+            if r.opens_as_single_voter() {
+                writeln!(
+                    out,
+                    "next      start the single-voter store on its data dir; it resumes at revision {}",
+                    r.header.head_rev.get().saturating_add(1)
+                )
+            } else {
+                writeln!(
+                    out,
+                    "next      these are OFFLINE BOOTSTRAP DIRECTORIES for the {}-voter HA Raft server (rk-raft-store-ha): start every voter with it; never open one as a standalone single-voter store (it would fork the cluster). The cluster resumes at revision {}",
+                    r.voters.len(),
+                    r.header.head_rev.get().saturating_add(1)
+                )
+            }
         }
     }
 }
@@ -480,6 +545,14 @@ fn restore_json(path: &str, r: &RestoreReport) -> Obj {
         .num("compacted_rev", r.header.compacted_rev.get())
         .num("key_count", r.header.key_count)
         .num("checkpoint_bytes", r.checkpoint_bytes)
+        .str(
+            "startup",
+            if r.opens_as_single_voter() {
+                "single-voter-store"
+            } else {
+                "ha-bootstrap-only"
+            },
+        )
 }
 
 fn print_header(out: &mut dyn Write, h: &SnapshotHeader) -> io::Result<()> {

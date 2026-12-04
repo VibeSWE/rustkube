@@ -164,11 +164,16 @@ pub struct Inventory {
 }
 
 /// Builds an [`Inventory`] incrementally.
+///
+/// At most `MAX_PROVIDERS - 1` (1023) distinct explicit provider prefixes are kept; every
+/// further one is counted in the reserved `<other>` bucket, so the finished table never
+/// exceeds `MAX_PROVIDERS` (1024) entries — exactly what the header accepts.
 #[derive(Debug, Default)]
 pub struct InventoryBuilder {
     encrypted: u64,
     plaintext_secrets: u64,
     providers: BTreeMap<String, u64>,
+    explicit: usize,
 }
 
 impl InventoryBuilder {
@@ -177,12 +182,14 @@ impl InventoryBuilder {
         if value.starts_with(ENC_PREFIX) {
             self.encrypted = self.encrypted.saturating_add(1);
             let label = provider_label(value);
-            let slot =
-                if self.providers.len() < MAX_PROVIDERS || self.providers.contains_key(&label) {
-                    label
-                } else {
-                    OTHER_BUCKET.to_owned()
-                };
+            let slot = if self.providers.contains_key(&label) {
+                label
+            } else if self.explicit < MAX_PROVIDERS - 1 {
+                self.explicit += 1;
+                label
+            } else {
+                OTHER_BUCKET.to_owned()
+            };
             let n = self.providers.entry(slot).or_insert(0);
             *n = n.saturating_add(1);
         } else if key.starts_with(SECRETS_PREFIX) {
@@ -654,7 +661,8 @@ impl<'w> SnapshotWriter<'w> {
 ///
 /// [`Self::open`] verifies the header; [`Self::next_record`] yields records (each
 /// CRC-checked, ordered, revision-checked) and returns `Ok(None)` only once the trailer,
-/// the whole-file SHA-256 and EOF all verified. Any failure is
+/// the record count, the total value bytes, the encryption inventory recomputed from the
+/// records, the whole-file SHA-256 and EOF all verified. Any failure is
 /// [`crate::ErrorKind::Corrupt`] (or [`crate::ErrorKind::Unsupported`] for a future but
 /// intact envelope) with the byte offset.
 pub struct SnapshotReader<'r> {
@@ -667,6 +675,7 @@ pub struct SnapshotReader<'r> {
     value_bytes: u64,
     last_key: Option<Bytes>,
     sha256: Option<[u8; 32]>,
+    inventory: InventoryBuilder,
 }
 
 impl core::fmt::Debug for SnapshotReader<'_> {
@@ -760,6 +769,7 @@ impl<'r> SnapshotReader<'r> {
             value_bytes: 0,
             last_key: None,
             sha256: None,
+            inventory: InventoryBuilder::default(),
         })
     }
 
@@ -854,6 +864,7 @@ impl<'r> SnapshotReader<'r> {
         self.value_bytes = self
             .value_bytes
             .saturating_add(u64_of(rec.entry.value.len()));
+        self.inventory.observe(&rec.entry.key, &rec.entry.value);
         self.last_key = Some(rec.entry.key.clone());
         if self.buf.capacity() > 64 * 1024 {
             self.buf = Vec::new();
@@ -870,6 +881,15 @@ impl<'r> SnapshotReader<'r> {
         }
         if self.value_bytes != self.header.value_bytes {
             return Err(corrupt(start, "total value bytes differ from the header"));
+        }
+        // The header's encryption inventory is a claim about the records: recompute it
+        // from what was actually streamed (an archive whose header under-reports
+        // encrypted or plaintext Secret values is not trustworthy).
+        if core::mem::take(&mut self.inventory).finish() != self.header.inventory {
+            return Err(corrupt(
+                start,
+                "encryption inventory in the header does not match the records",
+            ));
         }
         self.sha.update(&self.buf);
         let digest = self.sha.clone().finish();
@@ -1020,6 +1040,34 @@ mod tests {
         assert_eq!(resource_of(b"/registry/pods/ns/a"), b"/registry/pods/");
         assert_eq!(resource_of(b"/registry/ns"), b"/registry/ns");
         assert_eq!(resource_of(b"plain"), b"plain");
+    }
+
+    #[test]
+    fn provider_table_never_exceeds_the_header_limit() {
+        let mut b = InventoryBuilder::default();
+        for i in 0..(MAX_PROVIDERS + 100) {
+            b.observe(
+                b"/registry/x",
+                format!("k8s:enc:kms:v2:p{i:05}:x").as_bytes(),
+            );
+        }
+        // An already-known provider keeps counting in its own row.
+        b.observe(b"/registry/x", b"k8s:enc:kms:v2:p00000:y");
+        let inv = b.finish();
+        assert_eq!(inv.providers.len(), MAX_PROVIDERS);
+        let other = inv
+            .providers
+            .iter()
+            .find(|(p, _)| p == OTHER_BUCKET)
+            .map(|(_, n)| *n);
+        assert_eq!(other, Some(101));
+        assert_eq!(inv.encrypted_values, u64_of(MAX_PROVIDERS + 101));
+        assert_eq!(
+            inv.providers
+                .iter()
+                .find(|(p, _)| p == "k8s:enc:kms:v2:p00000:"),
+            Some(&("k8s:enc:kms:v2:p00000:".to_owned(), 2))
+        );
     }
 
     #[test]

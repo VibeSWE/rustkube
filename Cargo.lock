@@ -1795,6 +1795,7 @@ dependencies = [
  "rk-raft-store",
  "rk-store-api",
  "rk-wal",
+ "rustix 1.1.6",
 ]
 
 [[package]]

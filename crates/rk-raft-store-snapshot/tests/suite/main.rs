@@ -7,6 +7,9 @@
 //!   duplicate / out-of-order keys, refusals (non-empty target, symlink, `..`).
 //! * `kms`: `rk-crypto-kms` Secrets survive save/restore without a plaintext byte.
 //! * `props`: property tests over arbitrary keyspaces.
+//! * `safety`: Astra 6.2 R1 regressions (size bound, running target, atomic exchange and
+//!   publication, source-dir protection, consistent capture, identity merge, WAL ring,
+//!   inventory, canonical targets, durable root, bounded reads, TTL ordering).
 
 #![allow(
     clippy::unwrap_used,
@@ -23,3 +26,4 @@ mod corruption;
 mod kms;
 mod props;
 mod roundtrip;
+mod safety;

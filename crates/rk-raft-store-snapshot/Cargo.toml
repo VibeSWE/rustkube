@@ -12,6 +12,8 @@ publish.workspace = true
 # rk-wal: CRC32C kernel, segment-name parser and the WAL config types.
 # rk-mvcc-cacher: the immutable `Snapshot` a live save streams from.
 # ring: SHA-256 (the workspace's single crypto stack, shared with rk-crypto-kms / rk-authn).
+# rustix: safe `renameat2(RENAME_EXCHANGE)`, `flock(LOCK_EX | LOCK_NB)` and `O_NOFOLLOW`
+#   opens (the same fd-only syscall layer rk-wal uses; zero `unsafe` here).
 [dependencies]
 bytes.workspace = true
 ring = "0.17"
@@ -19,6 +21,7 @@ rk-mvcc-cacher.workspace = true
 rk-raft-store.workspace = true
 rk-store-api.workspace = true
 rk-wal.workspace = true
+rustix.workspace = true
 
 # Tests only: Secrets encrypted at rest through `EncryptedKvStore<RaftStore>`.
 [dev-dependencies]
