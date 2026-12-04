@@ -166,6 +166,8 @@ impl UnpackCapabilities {
         .is_ok()
         {
             bits |= Self::WHITEOUT_MKNOD;
+            // Best-effort cleanup of the capability probe whiteout node.
+            #[allow(clippy::let_underscore_must_use)]
             let _ = unlinkat(root_fd, PROBE_WH, AtFlags::empty());
         }
 
@@ -181,9 +183,13 @@ impl UnpackCapabilities {
             ) {
                 if fsetxattr(&probe_fd, OVERLAY_OPAQUE_XATTR, b"y", XattrFlags::empty()).is_ok() {
                     bits |= Self::OPAQUE_XATTR;
+                    // Best-effort cleanup of the probe xattr before removing `PROBE_DIR`.
+                    #[allow(clippy::let_underscore_must_use)]
                     let _ = fremovexattr(&probe_fd, OVERLAY_OPAQUE_XATTR);
                 }
             }
+            // Best-effort cleanup of the capability probe directory.
+            #[allow(clippy::let_underscore_must_use)]
             let _ = unlinkat(root_fd, PROBE_DIR, AtFlags::REMOVEDIR);
         }
 
@@ -375,10 +381,10 @@ pub fn parse_pax_records(data: &[u8]) -> Result<PaxOverrides> {
             return Err(Error::invalid_tar("truncated PAX length"));
         };
         let len_str = core::str::from_utf8(len_bytes)
-            .map_err(|_| Error::invalid_tar("non-UTF-8 PAX record length"))?;
-        let rec_len: usize = len_str
-            .parse()
-            .map_err(|_| Error::invalid_tar("invalid integer in PAX record length"))?;
+            .map_err(|err| Error::invalid_tar(format!("non-UTF-8 PAX record length: {err}")))?;
+        let rec_len: usize = len_str.parse().map_err(|err| {
+            Error::invalid_tar(format!("invalid integer in PAX record length: {err}"))
+        })?;
 
         if rec_len < sp_rel + 2 || pos.saturating_add(rec_len) > data.len() {
             return Err(Error::invalid_tar("PAX record length out of bounds"));
@@ -398,7 +404,7 @@ pub fn parse_pax_records(data: &[u8]) -> Result<PaxOverrides> {
         let (key_bytes, val_with_eq) = kv.split_at(eq_pos);
         let val_bytes = val_with_eq.get(1..).unwrap_or(&[]);
         let key = core::str::from_utf8(key_bytes)
-            .map_err(|_| Error::invalid_tar("non-UTF-8 PAX attribute key"))?;
+            .map_err(|err| Error::invalid_tar(format!("non-UTF-8 PAX attribute key: {err}")))?;
 
         apply_pax_kv(key, val_bytes, &mut out)?;
         pos += rec_len;
@@ -434,21 +440,21 @@ fn apply_pax_kv(key: &str, val: &[u8], out: &mut PaxOverrides) -> Result<()> {
 
     match key {
         "path" => {
-            let s =
-                core::str::from_utf8(val).map_err(|_| Error::invalid_tar("non-UTF-8 PAX path"))?;
+            let s = core::str::from_utf8(val)
+                .map_err(|err| Error::invalid_tar(format!("non-UTF-8 PAX path: {err}")))?;
             out.path = Some(s.to_owned());
         }
         "linkpath" => {
             let s = core::str::from_utf8(val)
-                .map_err(|_| Error::invalid_tar("non-UTF-8 PAX linkpath"))?;
+                .map_err(|err| Error::invalid_tar(format!("non-UTF-8 PAX linkpath: {err}")))?;
             out.linkpath = Some(s.to_owned());
         }
         "size" => {
-            let s =
-                core::str::from_utf8(val).map_err(|_| Error::invalid_tar("non-UTF-8 PAX size"))?;
+            let s = core::str::from_utf8(val)
+                .map_err(|err| Error::invalid_tar(format!("non-UTF-8 PAX size: {err}")))?;
             let n: u64 = s
                 .parse()
-                .map_err(|_| Error::invalid_tar("invalid PAX size integer"))?;
+                .map_err(|err| Error::invalid_tar(format!("invalid PAX size integer: {err}")))?;
             out.size = Some(n);
         }
         "uid" => {
@@ -1303,6 +1309,8 @@ fn remove_whiteout_on_disk(root_fd: &OwnedFd, prefix_parts: &[String]) {
     if let Ok(parent_fd) = open_existing_dir_confined(root_fd, parent_parts, target_name) {
         remove_existing_child(&parent_fd, target_name);
         let fallback_marker = format!("{WHITEOUT_PREFIX}{target_name}");
+        // Best-effort cleanup of any unprivileged `.wh.<name>` fallback marker.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = unlinkat(&parent_fd, fallback_marker, AtFlags::empty());
     }
 }
@@ -1357,7 +1365,8 @@ fn extract_regular_file(
     let mut file = File::from(fd);
     let mut remaining = entry.size;
     while remaining > 0 {
-        let to_read = remaining.min(copy_buf.len() as u64) as usize;
+        let to_read =
+            usize::try_from(remaining).map_or(copy_buf.len(), |rem| rem.min(copy_buf.len()));
         let Some(slice) = copy_buf.get_mut(..to_read) else {
             break;
         };
@@ -1406,6 +1415,8 @@ fn extract_regular_file(
     fchmod(&file, Mode::from_raw_mode(entry.mode & 0o7777))
         .map_err(|errno| Error::errno(format!("fchmod `{}`", entry.path), errno))?;
     let ts = make_timestamps(entry.mtime);
+    // Best-effort mtime preservation (filesystems may reject extreme/negative timestamps).
+    #[allow(clippy::let_underscore_must_use)]
     let _ = futimens(&file, &ts);
     apply_fd_xattrs_phase(
         file.as_fd(),
@@ -1471,6 +1482,8 @@ fn extract_fifo(
     fchmod(&fifo_fd, Mode::from_raw_mode(entry.mode & 0o7777))
         .map_err(|errno| Error::errno(format!("fchmod fifo `{}`", entry.path), errno))?;
     let ts = make_timestamps(entry.mtime);
+    // Best-effort mtime preservation on FIFO.
+    #[allow(clippy::let_underscore_must_use)]
     let _ = futimens(&fifo_fd, &ts);
     apply_fd_xattrs_phase(
         fifo_fd.as_fd(),
@@ -1501,6 +1514,8 @@ fn extract_symlink(
     symlinkat(&entry.linkname, parent_fd, file_name)
         .map_err(|errno| Error::errno(format!("symlinkat `{}`", entry.path), errno))?;
     if caps.can_chown() {
+        // Best-effort symlink ownership preservation (some filesystems return EOPNOTSUPP).
+        #[allow(clippy::let_underscore_must_use)]
         let _ = chownat(
             parent_fd,
             file_name,
@@ -1510,6 +1525,8 @@ fn extract_symlink(
         );
     }
     let ts = make_timestamps(entry.mtime);
+    // Best-effort mtime preservation on symlink.
+    #[allow(clippy::let_underscore_must_use)]
     let _ = utimensat(parent_fd, file_name, &ts, AtFlags::SYMLINK_NOFOLLOW);
     Ok(())
 }
@@ -1627,6 +1644,8 @@ fn apply_deferred_dir_meta(
     fchmod(&dir_fd, Mode::from_raw_mode(meta.mode & 0o7777))
         .map_err(|errno| Error::errno(format!("fchmod dir `{label}`"), errno))?;
     let ts = make_timestamps(meta.mtime);
+    // Best-effort mtime preservation on directory.
+    #[allow(clippy::let_underscore_must_use)]
     let _ = futimens(&dir_fd, &ts);
     apply_fd_xattrs_phase(
         dir_fd.as_fd(),
@@ -1655,12 +1674,19 @@ fn apply_opaque_whiteout(
             *has_fallback_whiteouts = true;
             // Unprivileged fallback: record OCI opaque marker file so unit tests
             // running without CAP_SYS_ADMIN can still inspect whiteout state.
-            let _ = openat(
+            let marker_fd = openat(
                 parent_fd,
                 WHITEOUT_OPAQUE_MARKER,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
-            );
+            )
+            .map_err(|errno| {
+                Error::errno(
+                    format!("create fallback opaque whiteout `{WHITEOUT_OPAQUE_MARKER}`"),
+                    errno,
+                )
+            })?;
+            drop(marker_fd);
             Ok(())
         }
         Err(errno) => Err(Error::errno(
@@ -1692,12 +1718,14 @@ fn apply_entry_whiteout(
             *has_fallback_whiteouts = true;
             // Unprivileged fallback: keep `.wh.<name>` marker file cleanly.
             let marker = format!("{WHITEOUT_PREFIX}{target_name}");
-            let _ = openat(
+            let marker_fd = openat(
                 parent_fd,
-                marker,
+                &marker,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
-            );
+            )
+            .map_err(|errno| Error::errno(format!("create fallback whiteout `{marker}`"), errno))?;
+            drop(marker_fd);
             Ok(())
         }
         Err(errno) => Err(Error::errno(
@@ -1868,16 +1896,17 @@ fn resolve_dir_confined(
             }
             Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
                 // Check if `comp` is a symlink; resolve strictly confined inside `root_fd`!
-                let link_target = readlinkat(&cur_fd, comp.as_str(), Vec::new()).map_err(|_| {
+                let link_target =
+                    readlinkat(&cur_fd, comp.as_str(), Vec::new()).map_err(|errno| {
+                        Error::unsafe_tar_entry(
+                            entry_label,
+                            format!("path component `{comp}` is not a directory ({errno})"),
+                        )
+                    })?;
+                let target_str = link_target.to_str().map_err(|err| {
                     Error::unsafe_tar_entry(
                         entry_label,
-                        format!("path component `{comp}` is not a directory"),
-                    )
-                })?;
-                let target_str = link_target.to_str().map_err(|_| {
-                    Error::unsafe_tar_entry(
-                        entry_label,
-                        format!("non-UTF-8 symlink target at `{comp}`"),
+                        format!("non-UTF-8 symlink target at `{comp}`: {err}"),
                     )
                 })?;
                 symlink_hops += 1;
@@ -1950,13 +1979,16 @@ fn ensure_child_dir_writable(parent_fd: &OwnedFd, name: &str, entry_label: &str)
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )
-            .map_err(|_| {
+            .map_err(|errno| {
                 Error::unsafe_tar_entry(
                     entry_label,
-                    format!("directory entry `{name}` collides with non-directory or symlink"),
+                    format!(
+                        "directory entry `{name}` collides with non-directory or symlink ({errno})"
+                    ),
                 )
             })?;
-            let _ = fchmod(&fd, Mode::from_raw_mode(0o755));
+            fchmod(&fd, Mode::from_raw_mode(0o755))
+                .map_err(|errno| Error::errno(format!("fchmod dir `{entry_label}`"), errno))?;
             Ok(())
         }
         Err(errno) => Err(Error::errno(format!("mkdirat `{entry_label}`"), errno)),
@@ -1967,6 +1999,8 @@ fn remove_existing_child(parent_fd: &OwnedFd, name: &str) {
     if unlinkat(parent_fd, name, AtFlags::empty()).is_ok() {
         return;
     }
+    // Best-effort cleanup of any existing child entry before replacement (`ENOENT` is expected).
+    #[allow(clippy::let_underscore_must_use)]
     let _ = unlinkat(parent_fd, name, AtFlags::REMOVEDIR);
 }
 
@@ -2010,9 +2044,9 @@ fn verify_tar_checksum(header: &[u8; TAR_BLOCK_SIZE]) -> Result<()> {
     for (idx, &b) in header.iter().enumerate() {
         let byte = if (148..156).contains(&idx) { b' ' } else { b };
         unsigned_sum += u64::from(byte);
-        signed_sum += i64::from(byte as i8);
+        signed_sum += i64::from(i8::from_ne_bytes([byte]));
     }
-    if unsigned_sum == expected || (signed_sum >= 0 && signed_sum as u64 == expected) {
+    if unsigned_sum == expected || u64::try_from(signed_sum).is_ok_and(|s| s == expected) {
         Ok(())
     } else {
         Err(Error::invalid_tar(format!(
@@ -2049,7 +2083,7 @@ fn parse_tar_u64(field: &[u8]) -> Result<u64> {
         return Ok(0);
     }
     u64::from_str_radix(trimmed, 8)
-        .map_err(|_| Error::invalid_tar(format!("invalid octal field `{trimmed}`")))
+        .map_err(|err| Error::invalid_tar(format!("invalid octal field `{trimmed}`: {err}")))
 }
 
 /// Parses a signed tar numeric field (such as `mtime`), supporting both ASCII
@@ -2059,7 +2093,7 @@ fn parse_tar_i64(field: &[u8]) -> Result<i64> {
         if first & 0x80 != 0 {
             if first & 0x40 != 0 {
                 // Negative two's-complement GNU base-256 (`first` is 0xc0..=0xff).
-                let mut val: i64 = i64::from(first as i8);
+                let mut val: i64 = i64::from(i8::from_ne_bytes([first]));
                 for &b in field.get(1..).unwrap_or(&[]) {
                     val = val
                         .checked_mul(256)
@@ -2071,13 +2105,15 @@ fn parse_tar_i64(field: &[u8]) -> Result<i64> {
                 return Ok(val);
             }
             let unsigned = parse_tar_u64(field)?;
-            return i64::try_from(unsigned)
-                .map_err(|_| Error::invalid_tar("tar base-256 integer exceeds i64::MAX"));
+            return i64::try_from(unsigned).map_err(|err| {
+                Error::invalid_tar(format!("tar base-256 integer exceeds i64::MAX: {err}"))
+            });
         }
     }
 
     let unsigned = parse_tar_u64(field)?;
-    i64::try_from(unsigned).map_err(|_| Error::invalid_tar("tar octal mtime exceeds i64::MAX"))
+    i64::try_from(unsigned)
+        .map_err(|err| Error::invalid_tar(format!("tar octal mtime exceeds i64::MAX: {err}")))
 }
 
 fn trim_tar_octal(field: &[u8]) -> &str {
@@ -2091,7 +2127,8 @@ fn trim_tar_octal(field: &[u8]) -> &str {
 fn decode_tar_string(field: &[u8]) -> Result<&str> {
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
     let slice = field.get(..end).unwrap_or(&[]);
-    core::str::from_utf8(slice).map_err(|_| Error::invalid_tar("non-UTF-8 tar header string"))
+    core::str::from_utf8(slice)
+        .map_err(|err| Error::invalid_tar(format!("non-UTF-8 tar header string: {err}")))
 }
 
 fn read_bounded_meta_payload(reader: &mut dyn Read, size: u64) -> Result<Vec<u8>> {
@@ -2102,7 +2139,10 @@ fn read_bounded_meta_payload(reader: &mut dyn Read, size: u64) -> Result<Vec<u8>
             size,
         ));
     }
-    let mut buf = vec![0u8; size as usize];
+    let len = usize::try_from(size).map_err(|err| {
+        Error::invalid_tar(format!("tar metadata payload size exceeds usize: {err}"))
+    })?;
+    let mut buf = vec![0u8; len];
     reader
         .read_exact(&mut buf)
         .map_err(|err| Error::io("read tar metadata payload", err))?;
@@ -2114,14 +2154,15 @@ fn decode_gnu_cstring(bytes: &[u8]) -> Result<String> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let slice = bytes.get(..end).unwrap_or(&[]);
     let s = core::str::from_utf8(slice)
-        .map_err(|_| Error::invalid_tar("non-UTF-8 GNU longname/longlink"))?;
+        .map_err(|err| Error::invalid_tar(format!("non-UTF-8 GNU longname/longlink: {err}")))?;
     Ok(s.to_owned())
 }
 
 fn skip_entry_data_and_padding(reader: &mut dyn Read, size: u64, scratch: &mut [u8]) -> Result<()> {
     let mut remaining = size;
     while remaining > 0 {
-        let to_read = remaining.min(scratch.len() as u64) as usize;
+        let to_read =
+            usize::try_from(remaining).map_or(scratch.len(), |rem| rem.min(scratch.len()));
         let Some(slice) = scratch.get_mut(..to_read) else {
             break;
         };
@@ -2134,7 +2175,7 @@ fn skip_entry_data_and_padding(reader: &mut dyn Read, size: u64, scratch: &mut [
 }
 
 fn skip_tar_padding(reader: &mut dyn Read, size: u64) -> Result<()> {
-    let rem = (size % TAR_BLOCK_SIZE as u64) as usize;
+    let rem = usize::try_from(size % (TAR_BLOCK_SIZE as u64)).unwrap_or(0);
     if rem == 0 {
         return Ok(());
     }
@@ -2269,9 +2310,12 @@ fn build_tar_entry(
         format!("{prefix_raw}/{name_raw}")
     };
     let base_linkname = decode_tar_string(&header[157..257])?.to_owned();
-    let mode = parse_tar_u64(&header[100..108])? as u32;
-    let uid = parse_tar_u64(&header[108..116])? as u32;
-    let gid = parse_tar_u64(&header[116..124])? as u32;
+    let mode = u32::try_from(parse_tar_u64(&header[100..108])?)
+        .map_err(|err| Error::invalid_tar(format!("tar header mode exceeds u32::MAX: {err}")))?;
+    let uid = u32::try_from(parse_tar_u64(&header[108..116])?)
+        .map_err(|err| Error::invalid_tar(format!("tar header uid exceeds u32::MAX: {err}")))?;
+    let gid = u32::try_from(parse_tar_u64(&header[116..124])?)
+        .map_err(|err| Error::invalid_tar(format!("tar header gid exceeds u32::MAX: {err}")))?;
     let mtime_secs = parse_tar_i64(&header[136..148])?;
 
     let path = next_pax

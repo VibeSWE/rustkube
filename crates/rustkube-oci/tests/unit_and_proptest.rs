@@ -620,7 +620,7 @@ fn unpack_rejects_escapes_and_confines_absolute_symlinks_inside_root() {
     let dst = make_temp_dir("traversal");
     let err = unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 2a. Absolute symlink confined inside layer root (`var/run -> /run` then `var/run/app.pid`)
     //     MUST resolve strictly inside `<dst>/run/app.pid` (NEVER touching host `/run`)!
@@ -632,7 +632,7 @@ fn unpack_rejects_escapes_and_confines_absolute_symlinks_inside_root() {
     let dst = make_temp_dir("sym-abs-confined");
     unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap();
     assert_eq!(std::fs::read(dst.join("run/app.pid")).unwrap(), b"42");
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 2b. Escaping absolute symlink (`esc -> /../../outside` then `esc/pwned`) MUST be rejected!
     let mut tb = TarBuilder::new();
@@ -642,7 +642,7 @@ fn unpack_rejects_escapes_and_confines_absolute_symlinks_inside_root() {
     let dst = make_temp_dir("sym-abs-escape");
     let err = unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 3. Relative symlink escape: `sub/esc -> ../../../outside` then `sub/esc/pwned`
     let mut tb = TarBuilder::new();
@@ -653,7 +653,7 @@ fn unpack_rejects_escapes_and_confines_absolute_symlinks_inside_root() {
     let dst = make_temp_dir("sym-rel");
     let err = unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 4. Hardlink escape: `hl -> ../../etc/shadow`
     let mut tb = TarBuilder::new();
@@ -662,7 +662,7 @@ fn unpack_rejects_escapes_and_confines_absolute_symlinks_inside_root() {
     let dst = make_temp_dir("hl-escape");
     let err = unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 5. Intra-layer relative symlink + read-only dir (`0o555`) + gzip + diff_id verify
     let mut tb = TarBuilder::new();
@@ -717,11 +717,11 @@ fn unpack_rejects_escapes_and_confines_absolute_symlinks_inside_root() {
     .unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::DigestMismatch { .. }));
 
-    let _ = std::fs::set_permissions(
+    drop(std::fs::set_permissions(
         out_dir.join("rodir"),
         std::fs::Permissions::from_mode(0o755),
-    );
-    let _ = std::fs::remove_dir_all(&work);
+    ));
+    drop(std::fs::remove_dir_all(&work));
 }
 
 #[test]
@@ -743,7 +743,7 @@ fn p0_fifo_extraction_is_fd_pinned_non_blocking_and_confined() {
     assert!(meta.file_type().is_fifo(), "expected FIFO at real/myfifo");
     assert_eq!(meta.mode() & 0o7777, 0o640);
 
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 }
 
 #[test]
@@ -824,7 +824,7 @@ fn same_layer_whiteouts_preserve_files_and_mark_recreated_dirs_opaque_in_both_or
         }
     }
 
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 }
 
 #[test]
@@ -867,7 +867,7 @@ fn multi_frame_zstd_with_skippable_frame_extracts_all_frames_and_matches_diff_id
         b"frame-two-payload"
     );
 
-    let _ = std::fs::remove_dir_all(&work);
+    drop(std::fs::remove_dir_all(&work));
 }
 
 #[test]
@@ -902,7 +902,7 @@ fn readonly_file_and_dir_preserve_user_xattr_unprivileged() {
         rustix::fs::XattrFlags::empty(),
     )
     .is_ok();
-    let _ = std::fs::remove_file(&probe_file);
+    drop(std::fs::remove_file(&probe_file));
 
     unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap();
 
@@ -928,8 +928,11 @@ fn readonly_file_and_dir_preserve_user_xattr_unprivileged() {
         );
     }
 
-    let _ = std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o755));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::set_permissions(
+        &dir_path,
+        std::fs::Permissions::from_mode(0o755),
+    ));
+    drop(std::fs::remove_dir_all(&dst));
 }
 
 #[test]
@@ -948,7 +951,7 @@ fn tar_xattr_allowlist_rejects_overlay_xattrs_and_preserves_whitespace_names() {
     let dst = make_temp_dir("reject-trusted-overlay");
     let err = unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 2. Reject `user.overlay.opaque` from untrusted tar entry!
     let mut tb = TarBuilder::new();
@@ -964,7 +967,7 @@ fn tar_xattr_allowlist_rejects_overlay_xattrs_and_preserves_whitespace_names() {
     let dst = make_temp_dir("reject-user-overlay");
     let err = unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 3. Preserve leading/trailing whitespace in tar filenames (do NOT trim!).
     let mut tb = TarBuilder::new();
@@ -973,7 +976,7 @@ fn tar_xattr_allowlist_rejects_overlay_xattrs_and_preserves_whitespace_names() {
     let dst = make_temp_dir("whitespace-name");
     unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap();
     assert_eq!(std::fs::read(dst.join(" spaced name ")).unwrap(), b"exact");
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 }
 
 #[test]
@@ -1000,7 +1003,39 @@ fn tar_base256_overflow_negative_pax_mtime_and_dos_caps() {
     let dst = make_temp_dir("b256-ovf");
     let err = unpack_tar_reader(&bad_tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::InvalidTar { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
+
+    // 1b. Base-256 `uid`/`gid`/`mode` > u32::MAX (e.g., 1 << 32) must be rejected
+    // rather than silently truncating to 0 (root)!
+    for (label, range) in [("mode", 100..108), ("uid", 108..116), ("gid", 116..124)] {
+        let mut hdr = [0u8; 512];
+        hdr[..5].copy_from_slice(b"u32ov");
+        write_octal(&mut hdr[100..108], 0o644);
+        write_octal(&mut hdr[108..116], 1000);
+        write_octal(&mut hdr[116..124], 1000);
+        write_octal(&mut hdr[124..136], 0);
+        write_octal(&mut hdr[136..148], 1_700_000_000);
+        // 8-byte positive GNU base-256 encoding of `1u64 << 32`:
+        // [0x80, 0, 0, 1, 0, 0, 0, 0] -> would silently wrap `as u32` to 0!
+        hdr[range.start..range.end].copy_from_slice(&[0x80, 0, 0, 1, 0, 0, 0, 0]);
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let checksum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+        hdr[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        let mut bad_tar = hdr.to_vec();
+        bad_tar.resize(bad_tar.len() + 1024, 0);
+
+        let dst = make_temp_dir(&format!("b256-{label}-u32ov"));
+        let err =
+            unpack_tar_reader(&bad_tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::InvalidTar { .. }),
+            "expected InvalidTar for {label} > u32::MAX, got {err:?}"
+        );
+        drop(std::fs::remove_dir_all(&dst));
+    }
 
     // 2. Negative fractional PAX timestamp `-0.5` -> `(-1, 500_000_000)`.
     let pax_bytes = encode_pax_record("mtime", b"-0.5");
@@ -1017,7 +1052,7 @@ fn tar_base256_overflow_negative_pax_mtime_and_dos_caps() {
     let dst = make_temp_dir("global-pax-cap");
     let err = unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default()).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 3b. Repeated `g` overwrites of the SAME key + tiny mutations across dirs must NOT bypass 1 MiB cap!
     let med_val = vec![b'z'; 400 * 1024];
@@ -1035,7 +1070,7 @@ fn tar_base256_overflow_negative_pax_mtime_and_dos_caps() {
         matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }),
         "repeated global PAX mutations must be bounded cumulatively <= 1 MiB, got {err:?}"
     );
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 
     // 4. Deferred dirs cap:
     let mut tb = TarBuilder::new();
@@ -1050,7 +1085,7 @@ fn tar_base256_overflow_negative_pax_mtime_and_dos_caps() {
     };
     let err = unpack_tar_reader(&tar[..], None, &dst, &opts).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }));
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 }
 
 #[test]
@@ -1102,7 +1137,7 @@ fn store_enforces_0700_dirs_verifies_existing_blob_and_roundtrips_layer_meta() {
         "fallback cached layer must NEVER satisfy StrictPrivileged!"
     );
 
-    let _ = std::fs::remove_dir_all(&root);
+    drop(std::fs::remove_dir_all(&root));
 }
 
 #[test]
@@ -1200,7 +1235,7 @@ fn losing_layer_publisher_cannot_overwrite_winner_privilege_metadata() {
         assert!(!on_disk_meta.privileged);
     }
 
-    let _ = std::fs::remove_dir_all(&root);
+    drop(std::fs::remove_dir_all(&root));
 }
 
 #[test]
@@ -1247,7 +1282,7 @@ fn deep_paths_whiteout_bookkeeping_is_non_quadratic_and_marks_ancestor_opaque() 
         }
     }
 
-    let _ = std::fs::remove_dir_all(&dst);
+    drop(std::fs::remove_dir_all(&dst));
 }
 
 #[test]
@@ -1314,7 +1349,7 @@ fn mode_000_file_extracts_syncs_and_commits_cleanly() {
         );
     }
 
-    let _ = std::fs::remove_dir_all(&root);
+    drop(std::fs::remove_dir_all(&root));
 }
 
 // ============================================================================
@@ -1324,7 +1359,7 @@ fn mode_000_file_extracts_syncs_and_commits_cleanly() {
 proptest! {
     #[test]
     fn prop_reference_parse_never_panics(s in ".*") {
-        let _ = ImageReference::parse(&s);
+        drop(ImageReference::parse(&s));
     }
 
     #[test]
@@ -1343,20 +1378,20 @@ proptest! {
 
     #[test]
     fn prop_www_authenticate_never_panics(s in ".*") {
-        let _ = parse_www_authenticate(&s);
+        drop(parse_www_authenticate(&s));
     }
 
     #[test]
     fn prop_dockerconfigjson_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
-        let _ = AuthStore::from_image_pull_secret_json(&bytes);
+        drop(AuthStore::from_image_pull_secret_json(&bytes));
     }
 
     #[test]
     fn prop_manifest_and_config_parse_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
-        let _ = parse_manifest_document(None, &bytes);
-        let _ = parse_manifest_document(Some(MEDIA_TYPE_OCI_INDEX_V1), &bytes);
-        let _ = parse_manifest_document(Some(MEDIA_TYPE_OCI_MANIFEST_V1), &bytes);
-        let _ = parse_image_config(&bytes);
+        drop(parse_manifest_document(None, &bytes));
+        drop(parse_manifest_document(Some(MEDIA_TYPE_OCI_INDEX_V1), &bytes));
+        drop(parse_manifest_document(Some(MEDIA_TYPE_OCI_MANIFEST_V1), &bytes));
+        drop(parse_image_config(&bytes));
     }
 
     #[test]
@@ -1372,7 +1407,7 @@ proptest! {
                 prop_assert!(!p.as_bytes().contains(&0));
             }
         }
-        let _ = parse_pax_records(&pax);
+        drop(parse_pax_records(&pax));
     }
 
     #[test]

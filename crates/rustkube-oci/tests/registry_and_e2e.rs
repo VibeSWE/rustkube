@@ -257,9 +257,11 @@ where
                     let h = Arc::clone(&h);
                     async move { Ok::<_, Infallible>(h(req).await) }
                 });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
+                drop(
+                    http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await,
+                );
             });
         }
     });
@@ -493,7 +495,7 @@ async fn bearer_auth_image_pull_secret_and_cross_origin_redirect_strips_auth() {
         "SECURITY FAILURE: cross-origin CDN redirect leaked Authorization header!"
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -622,7 +624,7 @@ async fn multi_arch_oci_index_selects_requested_platform() {
     assert!(amd_rec_path.is_file());
     assert!(arm_rec_path.is_file());
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -696,7 +698,7 @@ async fn corrupt_blob_is_rejected_with_zero_files_committed() {
         "temp dir must have 0 leaked files after digest mismatch"
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -796,7 +798,7 @@ async fn singleflight_deduplicates_8_concurrent_pulls_and_allows_retry_after_err
         "[rustkube-oci] singleflight proof PASSED: 8 concurrent pulls -> {manifest_reqs} manifest HTTP req, {blob_reqs} blob HTTP reqs (1 config + 2 layers)"
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -1045,7 +1047,7 @@ async fn privileged_overlayfs_whiteouts_xattrs_and_security_capability() {
     mounted.unmount().unwrap();
     assert_not_in_mountinfo(&merged_dir);
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -1126,7 +1128,7 @@ async fn live_public_registry_pulls_and_overlayfs_mount() {
         assert_not_in_mountinfo(&m);
     }
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -1330,9 +1332,11 @@ async fn identitytoken_uses_oauth_refresh_post_and_never_sends_empty_basic() {
                             .unwrap())
                     }
                 });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
+                drop(
+                    http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await,
+                );
             });
         }
     });
@@ -1362,7 +1366,7 @@ async fn identitytoken_uses_oauth_refresh_post_and_never_sends_empty_basic() {
     assert!(saw_refresh_post.load(Ordering::SeqCst));
     assert!(!saw_empty_basic.load(Ordering::SeqCst));
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -1473,9 +1477,11 @@ where
                     let h = Arc::clone(&h);
                     async move { Ok::<_, Infallible>(h(req).await) }
                 });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(tls_stream), svc)
-                    .await;
+                drop(
+                    http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls_stream), svc)
+                        .await,
+                );
             });
         }
     });
@@ -1559,14 +1565,15 @@ async fn slowloris_body_times_out_promptly_and_cleans_up_temp_files() {
         while let Ok((mut sock, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let mut req_buf = [0u8; 1024];
-                let _ = sock.read(&mut req_buf).await;
+                drop(sock.read(&mut req_buf).await);
                 // Send valid HTTP 200 headers promising 4096 bytes, trickle 4 bytes, then stall!
-                let _ = sock
-                    .write_all(
+                drop(
+                    sock.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4096\r\n\r\nabcd",
                     )
-                    .await;
-                let _ = sock.flush().await;
+                    .await,
+                );
+                drop(sock.flush().await);
                 tokio::time::sleep(Duration::from_secs(10)).await;
             });
         }
@@ -1604,7 +1611,7 @@ async fn slowloris_body_times_out_promptly_and_cleans_up_temp_files() {
         "timed-out blob transfer must drop tx and clean up TempFileGuard promptly!"
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -1661,7 +1668,7 @@ async fn single_manifest_platform_mismatch_is_rejected() {
         "expected PlatformNotFound for arm64 single manifest pulled as amd64, got: {err}"
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 #[tokio::test]
@@ -1704,7 +1711,7 @@ async fn singleflight_recovers_cleanly_when_leader_is_cancelled() {
     // Yield briefly so followers subscribe to the initial leader, then abort leader!
     tokio::time::sleep(Duration::from_millis(20)).await;
     leader.abort();
-    let _ = leader.await;
+    drop(leader.await);
 
     let mut outcomes = Vec::new();
     while let Some(res) = followers.join_next().await {
@@ -1810,7 +1817,7 @@ async fn unprivileged_cached_layer_does_not_satisfy_strict_privileged_pull() {
         );
     }
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -1915,7 +1922,7 @@ async fn privileged_overlayfs_relative_mountpoint_drop_after_chdir_and_mount_fla
     std::env::set_current_dir(&orig_cwd).unwrap();
 
     assert_not_in_mountinfo(&abs_merged);
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -2082,9 +2089,11 @@ async fn bearer_token_cache_isolates_different_repo_credentials_with_identical_c
                             .unwrap())
                     }
                 });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
+                drop(
+                    http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await,
+                );
             });
         }
     });
@@ -2138,7 +2147,7 @@ async fn bearer_token_cache_isolates_different_repo_credentials_with_identical_c
         "team-b must NOT reuse team-a's cached Bearer token even on identical challenge!"
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }
 
 // ============================================================================
@@ -2245,5 +2254,5 @@ async fn missing_or_corrupt_layer_meta_fails_closed_and_enforces_unpacked_byte_l
         original_meta.uncompressed_bytes
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    drop(std::fs::remove_dir_all(&tmp_root));
 }

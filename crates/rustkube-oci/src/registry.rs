@@ -786,16 +786,17 @@ impl RegistryClient {
         let connect_addr = format!("{}:{}", target.connect_host(), target.port);
         let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(&connect_addr))
             .await
-            .map_err(|_| {
+            .map_err(|elapsed| {
                 Error::http(
                     "TCP connect",
-                    format!("timed out connecting to {connect_addr}"),
+                    format!("timed out connecting to {connect_addr}: {elapsed}"),
                 )
             })?
             .map_err(|err| {
                 Error::http(format!("TCP connect to {connect_addr}"), err.to_string())
             })?;
-        let _ = tcp.set_nodelay(true);
+        // Best-effort latency optimization; HTTP/1.1 I/O works even if TCP_NODELAY fails.
+        drop(tcp.set_nodelay(true));
 
         if target.is_https {
             let server_name = ServerName::try_from(target.tls_server_name().to_owned())
@@ -806,7 +807,12 @@ impl RegistryClient {
                 connector.connect(server_name, tcp),
             ))
             .await
-            .map_err(|_| Error::http("TLS handshake", format!("timed out on {}", target.host)))?
+            .map_err(|elapsed| {
+                Error::http(
+                    "TLS handshake",
+                    format!("timed out on {}: {elapsed}", target.host),
+                )
+            })?
             .map_err(|err| {
                 Error::http(
                     format!("TLS handshake with {}", target.host),
@@ -848,14 +854,25 @@ where
     let safe_to = safe_timeout_duration(timeout);
     let (mut sender, conn) = tokio::time::timeout(safe_to, http1::handshake(io))
         .await
-        .map_err(|_| Error::http("HTTP/1.1 handshake", "timed out during HTTP/1.1 handshake"))?
+        .map_err(|elapsed| {
+            Error::http(
+                "HTTP/1.1 handshake",
+                format!("timed out during HTTP/1.1 handshake: {elapsed}"),
+            )
+        })?
         .map_err(|err| Error::http("HTTP/1.1 handshake", err.to_string()))?;
     tokio::spawn(async move {
-        let _ = conn.await;
+        // Connection I/O failures surface through `sender.send_request` and body reads.
+        drop(conn.await);
     });
     tokio::time::timeout(safe_to, sender.send_request(req))
         .await
-        .map_err(|_| Error::http("HTTP request", "timed out waiting for response headers"))?
+        .map_err(|elapsed| {
+            Error::http(
+                "HTTP request",
+                format!("timed out waiting for response headers: {elapsed}"),
+            )
+        })?
         .map_err(|err| Error::http("HTTP send_request", err.to_string()))
 }
 
@@ -947,10 +964,10 @@ async fn read_bounded_body(
         let wait = idle.min(remaining);
         let frame_opt = tokio::time::timeout(wait, body.frame())
             .await
-            .map_err(|_| {
+            .map_err(|elapsed| {
                 Error::http(
                     format!("read {label}"),
-                    "timed out waiting for response body frame",
+                    format!("timed out waiting for response body frame: {elapsed}"),
                 )
             })?;
         let Some(frame_res) = frame_opt else {
@@ -1068,10 +1085,10 @@ impl ParsedUrl {
             auth_str.strip_prefix(authority.host()).unwrap_or("")
         };
         if let Some(port_raw) = after_host.strip_prefix(':') {
-            let parsed_port: u16 = port_raw.parse().map_err(|_| {
+            let parsed_port: u16 = port_raw.parse().map_err(|err| {
                 Error::http(
                     "parse URL",
-                    format!("invalid port `:{port_raw}` in URL `{raw}`"),
+                    format!("invalid port `:{port_raw}` in URL `{raw}`: {err}"),
                 )
             })?;
             if parsed_port == 0 {

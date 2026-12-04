@@ -89,7 +89,8 @@ impl Drop for MountedRootfs {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let _ = unmount_overlayfs(&self.merged_dir);
+            // Best-effort unmount during Drop (cannot propagate errors from Drop).
+            drop(unmount_overlayfs(&self.merged_dir));
         }
     }
 }

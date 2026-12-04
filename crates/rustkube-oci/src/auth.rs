@@ -309,8 +309,10 @@ fn decode_auth_entry(raw_key: &str, entry: DockerAuthEntry) -> Result<Option<Reg
                     "invalid base64 `auth` field for `{raw_key}`: {err}"
                 ))
             })?;
-            let decoded_str = String::from_utf8(decoded).map_err(|_| {
-                Error::invalid_auth(format!("decoded `auth` field for `{raw_key}` is not UTF-8"))
+            let decoded_str = String::from_utf8(decoded).map_err(|err| {
+                Error::invalid_auth(format!(
+                    "decoded `auth` field for `{raw_key}` is not UTF-8: {err}"
+                ))
             })?;
             let Some((u, p)) = decoded_str.split_once(':') else {
                 return Err(Error::invalid_auth(format!(

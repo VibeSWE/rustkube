@@ -444,11 +444,10 @@ impl ImageStore {
                 sync_parent_dir(&dst)?;
                 Ok((dst_rootfs, *meta))
             }
-            Err(err) if dst.is_dir() => {
+            Err(_err) if dst.is_dir() => {
                 // Another publisher concurrently committed the layer! NEVER
                 // overwrite the winner's `meta.json`: discard our losing staged
                 // bundle and verify the winner's committed `meta.json`.
-                let _ = err;
                 drop(bundle_tmp);
                 let Some(winner_meta) = self.read_layer_meta(diff_id) else {
                     return Err(Error::store(
@@ -659,7 +658,8 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            // Best-effort temp file cleanup during Drop.
+            drop(fs::remove_file(&self.path));
         }
     }
 }
@@ -691,7 +691,8 @@ impl TempDirGuard {
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = remove_dir_tree_best_effort(&self.path);
+            // Best-effort temp directory cleanup during Drop.
+            drop(remove_dir_tree_best_effort(&self.path));
         }
     }
 }
@@ -739,7 +740,8 @@ fn remove_dir_tree_best_effort(path: &Path) -> std::io::Result<()> {
 fn make_tree_writable_best_effort(root: &Path) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        // Best-effort chmod while tearing down a staging directory tree.
+        drop(fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)));
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };

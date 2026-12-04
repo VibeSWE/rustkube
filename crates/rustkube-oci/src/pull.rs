@@ -162,7 +162,8 @@ impl<K: Eq + Hash, V: Clone> LeaderCleanup<'_, K, V> {
                 Ok(v) => Ok(v.clone()),
                 Err(err) => Err(Arc::new(err.to_string())),
             };
-            let _ = tx.send(Some(shared));
+            // Ignore error when all followers have already dropped their watch receivers.
+            drop(tx.send(Some(shared)));
         }
     }
 }

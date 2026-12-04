@@ -327,8 +327,11 @@ fn validate_registry_host_port(host_port: &str, original: &str) -> Result<()> {
                 "registry port must be numeric",
             ));
         }
-        let port: u16 = port_str.parse().map_err(|_| {
-            Error::invalid_reference(original, "registry port must fit in 1..=65535")
+        let port: u16 = port_str.parse().map_err(|err| {
+            Error::invalid_reference(
+                original,
+                format!("registry port must fit in 1..=65535: {err}"),
+            )
         })?;
         if port == 0 {
             return Err(Error::invalid_reference(
