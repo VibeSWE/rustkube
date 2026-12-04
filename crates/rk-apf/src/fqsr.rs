@@ -672,6 +672,15 @@ impl QueueSetPool {
         // topping up lendable nominal seats.
         self.restore_unmet_minimums_locked(guard, None);
 
+        // R6 P1-4: the nominal top-up honors the SAME retiring-waiter guard as
+        // `restore_unmet_minimums_locked`. A reload landing between the stages
+        // of a staged release (`2 -> 1 tail -> 0`) must not hand the freed seat
+        // to an idle replacement level (even when the reload reapplies the same
+        // configuration), or a queued wide retiring waiter is stranded. Once
+        // every retiring waiter has drained, dispatch restores the minimums.
+        if quiescing_waiters_pending(guard) {
+            return;
+        }
         for entry in &guard.levels {
             if entry.atomics.is_exempt || entry.atomics.quiescing.load(Ordering::Acquire) {
                 continue;

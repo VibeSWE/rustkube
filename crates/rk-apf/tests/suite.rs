@@ -3413,6 +3413,167 @@ async fn r5_p1_4_two_stage_release_never_strands_retiring_wide_waiter() {
     assert_eq!(ctrl.metrics().current_seats_in_use, 0);
 }
 
+/// R6 P1-4: Same staged-release scenario as R5 P1-4, but the replacement
+/// configuration is REAPPLIED between the two release stages (after
+/// `transition_to_final_seats(1)`, before the tail finishes). The reload's
+/// nominal top-up must honor the retiring-waiter guard: the freed seat stays
+/// unassigned instead of being handed to the idle non-lendable replacement, so
+/// the second retiring 2-seat waiter claims BOTH seats once the tail finishes,
+/// and the replacement then receives its full 2 seats.
+#[tokio::test]
+async fn r6_p1_4_reload_between_two_stage_release_never_strands_retiring_waiter() {
+    let initial_pls = vec![
+        custom_limited_queue_pl("q-a", 1, 100, None, 4, 1, 4),
+        custom_limited_queue_pl("q-b", 1, 100, None, 4, 1, 4),
+        zero_share_catch_all_pl(),
+    ];
+    let initial_fss = vec![
+        custom_user_fs("fs-qa", "q-a", 10, "user-qa", Some(DISTINGUISHER_BY_USER)),
+        custom_user_fs("fs-qb", "q-b", 20, "user-qb", Some(DISTINGUISHER_BY_USER)),
+    ];
+    let ctrl = Arc::new(ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 2,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(2),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &initial_fss,
+        &initial_pls,
+    ));
+    let replacement_pls = || {
+        vec![custom_limited_reject_pl_with_borrow(
+            PL_CATCH_ALL,
+            2,
+            0,
+            Some(0),
+        )]
+    };
+
+    let req_a = RequestInfo::resource("user-qa", "list", "", "pods").with_namespace("default");
+    let req_b = RequestInfo::resource("user-qb", "list", "", "pods").with_namespace("default");
+    let holder_a = ctrl
+        .acquire(&req_a, WorkEstimate::single())
+        .await
+        .expect("holder_a");
+    let holder_b = ctrl
+        .acquire(&req_b, WorkEstimate::single())
+        .await
+        .expect("holder_b");
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    for req in [req_a.clone(), req_b.clone()] {
+        let c = Arc::clone(&ctrl);
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let r = c
+                .acquire(&req, WorkEstimate::new(2, 0, Duration::ZERO))
+                .await;
+            if tx.send(r).await.is_err() {
+                // The test body already finished (or failed).
+            }
+        });
+    }
+    drop(tx);
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ctrl
+        .level_stats("q-a")
+        .is_some_and(|s| s.queued_requests == 0)
+        || ctrl
+            .level_stats("q-b")
+            .is_some_and(|s| s.queued_requests == 0)
+    {
+        assert!(Instant::now() < deadline, "wide waiters failed to enqueue");
+        tokio::task::yield_now().await;
+    }
+
+    // Retire BOTH levels; the replacement `catch-all` is non-lendable (min 2).
+    ctrl.reload(&[], &replacement_pls());
+    assert_eq!(ctrl.quiescing_level_count(), 2);
+
+    drop(holder_a);
+    drop(holder_b);
+
+    let first = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+        .await
+        .expect("first retiring wide waiter must dispatch")
+        .expect("first result")
+        .expect("first permit");
+    assert_eq!(first.seats_held(), 2);
+
+    // Stage 1: shrink to a 1-seat tail, freeing exactly one seat.
+    first.transition_to_final_seats(1);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "second wide waiter cannot fit in a single free seat"
+    );
+
+    // Reapply the EXACT same replacement configuration between the stages. The
+    // reload's nominal top-up must NOT hand the freed seat to the idle
+    // non-lendable replacement while the second retiring waiter is queued.
+    ctrl.reload(&[], &replacement_pls());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "second wide waiter still cannot fit in a single free seat after reload"
+    );
+    assert_eq!(ctrl.quiescing_level_count(), 2);
+    assert_eq!(
+        ctrl.level_stats(PL_CATCH_ALL)
+            .expect("catch-all")
+            .current_cl,
+        0,
+        "reload must not top up the idle replacement's nominal with a seat freed while a retiring wide waiter drains"
+    );
+
+    // Stage 2: the tail finishes -> the second retiring waiter claims BOTH seats.
+    drop(first);
+    let second = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+        .await
+        .expect("second retiring wide waiter must claim both seats once the tail finishes")
+        .expect("second result")
+        .expect("second retiring wide waiter must not time out");
+    assert_eq!(second.seats_held(), 2);
+    drop(second);
+
+    assert_eq!(ctrl.quiescing_level_count(), 0);
+    let m = ctrl.metrics();
+    assert_eq!(m.current_seats_in_use, 0);
+    assert_eq!(m.current_queued, 0);
+    assert_eq!(m.current_borrowed_seats, 0);
+
+    // The replacement level now holds its full 2-seat nominal/minimum.
+    assert_eq!(
+        ctrl.level_stats(PL_CATCH_ALL)
+            .expect("catch-all")
+            .current_cl,
+        2
+    );
+    let ca1 = ctrl
+        .acquire(&req_a, WorkEstimate::single())
+        .await
+        .expect("catch-all seat 1");
+    let ca2 = ctrl
+        .acquire(&req_b, WorkEstimate::single())
+        .await
+        .expect("catch-all seat 2");
+    drop(ca1);
+    drop(ca2);
+    assert_eq!(ctrl.metrics().current_seats_in_use, 0);
+
+    // A further no-op reload once drained keeps the replacement fully seated.
+    ctrl.reload(&[], &replacement_pls());
+    assert_eq!(
+        ctrl.level_stats(PL_CATCH_ALL)
+            .expect("catch-all")
+            .current_cl,
+        2
+    );
+}
+
 /// R5 P1-5: On a 2-seat level held by two staggered 1-seat requests, a 2-seat
 /// lowest-VFT head in one shard must NOT be bypassed by a backlogged 1-seat
 /// shard each time a single seat frees: the freed seat is kept so the wide
