@@ -2920,3 +2920,187 @@ async fn add_consumers_retry_still_fsyncs_after_post_rename_sync_failure() {
     }
     assert!(!mgr2.is_pod_unmounted(&p), "pinned until unstage succeeds");
 }
+
+// ------------------------------------------------------------------ Astra 6.2 R6 regressions
+
+/// [R6 P1-1] A journal-less pod CSI volume directory hidden behind an
+/// unreadable `pods/<uid>/volumes` at startup, whose pod still desires it
+/// while the driver's capability probe keeps failing (so no publication
+/// ever owns it). Once the directory reads again the hold resolves, but
+/// the directory stays a *pending orphan*: it never blocks an unrelated
+/// unstage, and once the pod is deleted it is removed, so
+/// `is_pod_unmounted()` becomes `true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn desired_pod_orphan_with_failing_probe_still_cleans_up_after_pod_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    std::fs::create_dir_all(&root).unwrap();
+    let mounts = FakeMounts::default();
+    // Only `ok.csi` is registered: every probe of `gone.csi` fails.
+    let d = driver("ok.csi", true, &mounts);
+    let paths = canonical_paths(&root);
+    let o = uid("o");
+    let orphan = paths.pod_volume_dir(&o, VolumePlugin::Csi, "pv-x");
+    std::fs::create_dir_all(orphan.join("mount")).unwrap();
+    let vols = paths.pod_volumes_dir(&o);
+    let hidden = hide_dir(&vols);
+
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![vols.clone()], "{report:?}");
+    mgr.add_pod(&pod("o").with_volume("v", pv("gone.csi", "x")))
+        .unwrap();
+    mgr.mark_desired_state_populated();
+    let key_x = UniqueVolumeName::csi("gone.csi", "x");
+    wait_until("capability probe failing", || {
+        last_error_contains(&mgr, &key_x, "NodeGetCapabilities")
+    })
+    .await;
+    // Access recovers while the pod still wants the directory: it is kept
+    // (never removed under a desired pod) and the hold resolves.
+    unhide_dir(&vols, &hidden);
+    wait_until("hold resolved", || mgr.unresolved_mounts().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(orphan.join("mount").exists(), "desired dir never removed");
+    assert!(!mgr.is_pod_unmounted(&o));
+    // The unmounted pending orphan never holds an unrelated unstage.
+    let n = uid("n");
+    mgr.add_pod(&pod("n").with_volume("v", pv("ok.csi", "c")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&n, T).await.unwrap();
+    mgr.remove_pod(&n);
+    let key_c = UniqueVolumeName::csi("ok.csi", "c");
+    wait_until("unrelated c unstaged", || {
+        mgr.volume_status(&key_c).is_none()
+    })
+    .await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(mgr.is_pod_unmounted(&n));
+    // The pod is deleted before any publication ever owned the directory:
+    // the pending orphan is removed.
+    mgr.remove_pod(&o);
+    assert!(
+        mgr.wait_for_pod_volumes_torn_down(&o, T).await,
+        "orphan dir left behind: {:?}",
+        std::fs::read_dir(&vols).map(Iterator::count)
+    );
+    assert!(!orphan.exists());
+    assert!(mgr.unresolved_mounts().is_empty());
+}
+
+/// [R6 P1-2] A bind mount directly on a pod CSI volume directory (not on
+/// its `mount` target) whose `vol_data.json` was unreadable at startup.
+/// The journal later disappears and the directory looks empty: it is an
+/// unattributed live mount (never an unmounted orphan), so
+/// `NodeUnstageVolume` stays held while the mount is live and proceeds only
+/// once it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bind_mount_on_csi_volume_dir_itself_blocks_unstage_after_journal_disappears() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("vd.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let o = uid("o");
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&pod("o").with_volume("v", pv("vd.csi", "b")))
+            .unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&o, T).await.unwrap();
+    }
+    let paths = canonical_paths(&root);
+    let pdir = paths.pod_volume_dir(&o, VolumePlugin::Csi, "pv-b");
+    let target = paths.csi_publish_target(&o, "pv-b");
+    // The live mount sits on `<pdir>` itself, not on `<pdir>/mount`.
+    d.call(NODE_UNPUBLISH_VOLUME, operator_unpublish(&target, "b"))
+        .await
+        .unwrap();
+    mounts.0.insert(pdir.clone());
+    let stash = tmp.path().join("vol_data.stash");
+    make_journal_unreadable(&pdir, &stash);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![pdir.clone()], "{report:?}");
+    assert_eq!(report.unresolved_mounts, vec![pdir.clone()], "{report:?}");
+    // Pod `o` was deleted while the kubelet was down.
+    mgr2.mark_desired_state_populated();
+    let key = UniqueVolumeName::csi("vd.csi", "b");
+    wait_until("unstage held by the unreadable journal", || {
+        last_error_contains(&mgr2, &key, "cannot be re-scanned")
+    })
+    .await;
+    // The journal disappears: the directory now looks empty, yet its
+    // mount is still live.
+    std::fs::remove_dir(pdir.join("vol_data.json")).unwrap();
+    wait_until("unstage held by the live mount on the volume dir", || {
+        last_error_contains(&mgr2, &key, "unattributed live pod mount")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "never unstaged under the live mount on {pdir:?}"
+    );
+    assert!(d.staged().contains_key("b"));
+    assert_eq!(mgr2.unresolved_mounts(), vec![pdir.clone()]);
+    assert!(pdir.exists(), "a mounted directory is never removed");
+    // The mount goes away: the hold resolves and `b` is unstaged.
+    mounts.0.apply(&MountEvent::Unpublished {
+        volume_id: "b".into(),
+        path: pdir.to_string_lossy().into_owned(),
+    });
+    wait_until("b unstaged", || mgr2.volume_status(&key).is_none()).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(mgr2.unresolved_mounts().is_empty());
+    assert!(mounts.0.mount_points().is_empty());
+}
+
+/// [R6 P1-2b] An unreadable-dir hold that survives only because the
+/// removal of a journal-less directory beneath it is not done yet (here:
+/// the desired state is not populated) still holds every
+/// `NodeUnstageVolume`, even of an unrelated volume; it is released once
+/// the orphan is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unremoved_orphan_beneath_unreadable_hold_blocks_unrelated_unstage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    std::fs::create_dir_all(&root).unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("ub.csi", true, &mounts);
+    let paths = canonical_paths(&root);
+    let o = uid("o");
+    let orphan = paths.pod_volume_dir(&o, VolumePlugin::Csi, "pv-x");
+    std::fs::create_dir_all(orphan.join("mount")).unwrap();
+    let vols = paths.pod_volumes_dir(&o);
+    let hidden = hide_dir(&vols);
+
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![vols.clone()], "{report:?}");
+    unhide_dir(&vols, &hidden);
+    // A fresh (non-reconstructed) volume is torn down before the desired
+    // state is populated: its unstage is held by the unresolved hold.
+    let n = uid("n");
+    mgr.add_pod(&pod("n").with_volume("v", pv("ub.csi", "c")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&n, T).await.unwrap();
+    mgr.remove_pod(&n);
+    let key_c = UniqueVolumeName::csi("ub.csi", "c");
+    wait_until("unstage of c held", || {
+        last_error_contains(&mgr, &key_c, "is not resolved yet")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert!(orphan.exists());
+    assert!(mgr.unresolved_mounts().contains(&vols));
+    // Populated: the orphan is removed, the hold resolves, c is unstaged.
+    mgr.mark_desired_state_populated();
+    wait_until("c unstaged", || mgr.volume_status(&key_c).is_none()).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&o, T).await);
+    assert!(!orphan.exists());
+    assert!(mgr.unresolved_mounts().is_empty());
+}

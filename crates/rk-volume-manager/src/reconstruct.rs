@@ -8,8 +8,8 @@
 //! | `pending` | yes | `Staged` (mountinfo proves it) | `Publishing` (local `fsGroup` + journal finalization still due) **and an unresolved hold** until it is `Published` or unmounted |
 //! | `pending` | no | `Staging` | `Publishing` |
 //! | `tearingDown` | any | `Unstaging` | `Unpublishing` (a live mount is **also an unresolved hold**) |
-//! | missing / corrupt | yes | leaked, untouched | leaked, untouched, **and an unresolved hold** |
-//! | missing | no | removed only if the exact manager layout | removed only if the exact manager layout (also by a hold re-scan once the desired state is populated, unless that pod is desired / publishing at that directory) |
+//! | missing / corrupt | yes (pod: at the target, the volume dir itself, or beneath it) | leaked, untouched | leaked, untouched, **and an unresolved hold** |
+//! | missing | no (nothing mounted at or beneath the volume dir) | removed only if the exact manager layout | removed only if the exact manager layout (also by a hold re-scan once the desired state is populated, unless that pod is desired / publishing at that directory; a desired one without a publication stays a *pending orphan* re-checked until a publication owns it or the pod stops wanting it) |
 //! | pod journal unreadable (`EIO`, `EACCES`, ...; not corrupt JSON) | any | n/a | **unreadable-dir hold** on its volume dir, re-read by every hold re-scan until it loads |
 //! | built-in payload dir (`Secret` / `ConfigMap` / `downwardAPI` / `projected`) | any | n/a | `Publishing` (setup re-establishes a memory-backed tmpfs and rewrites the payload) |
 //! | built-in `emptyDir` | no (tmpfs gone, medium unknown) | n/a | `Publishing` (setup re-establishes the tmpfs) |
@@ -291,6 +291,10 @@ impl Ctx<'_> {
         let dir = self.paths.pod_volume_dir(pod, VolumePlugin::Csi, name);
         let target = self.paths.csi_publish_target(pod, name);
         let mounted = self.mounts.is_mount_point(&target);
+        // Any mount at the volume directory itself or anywhere beneath it
+        // (not only at its `mount` target): without a readable journal such
+        // a directory is an unattributed live mount, never an orphan.
+        let mounted_any = mounted || !self.mounts.mounts_under(&dir).is_empty();
         let loaded = match VolData::load_classified(&dir) {
             Ok(loaded) => loaded,
             // A `vol_data.json` that cannot be *read* (`EIO`, `EACCES`, ...)
@@ -360,9 +364,10 @@ impl Ctx<'_> {
                     self.accounted.insert(target);
                 }
             }
-            // Mounted without a (readable) journal: left untouched, reported
-            // as leaked and held by `find_leaks`.
-            Ok(None) if mounted => {}
+            // Mounted (at `<dir>`, its target or any path beneath it) without
+            // a (readable) journal: left untouched, reported as leaked and
+            // held by `find_leaks` (a re-scan's hold sees the same mount).
+            Ok(None) if mounted_any => {}
             // A runtime re-scan may race a publish that has just created the
             // directory but not yet its journal: the caller decides under
             // the state lock (see [`Rescan::orphans`]).

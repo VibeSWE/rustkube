@@ -53,7 +53,7 @@ use crate::fsops::{self, MemoryBacking, MemoryPolicy};
 use crate::journal::{DurableDirs, JournalState, VolData};
 use crate::mountinfo::{MountInfoSource, MountTable};
 use crate::paths::{CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_TMP_FILE};
-use crate::reconstruct::{ReconstructionReport, reconstruct, rescan_pod_tree};
+use crate::reconstruct::{ReconstructionReport, Rescan, reconstruct, rescan_pod_tree};
 use crate::state::{
     ActualPodMount, ActualStateOfWorld, ActualVolume, CsiIdentity, DesiredMount,
     DesiredStateOfWorld, GlobalMountState, PodMountState, VolumeStatus,
@@ -136,8 +136,17 @@ struct State {
     /// reconstruction: `NodeUnstageVolume` is held while anything
     /// unattributed is mounted beneath one of them.
     holds: BTreeMap<PathBuf, HoldKind>,
+    /// Journal-less pod CSI volume directories a hold re-scan found while
+    /// their pod still desired them but no in-memory publication owned
+    /// them yet (e.g. the driver's capability probe keeps failing). They
+    /// never block `NodeUnstageVolume` by themselves (only a live mount
+    /// beneath one, or a failed removal, does), but the hold re-scanner
+    /// keeps re-checking them until a publication owns the directory, or
+    /// the pod no longer wants it and it is removed (or is gone), so
+    /// [`VolumeManager::is_pod_unmounted`] can become `true`.
+    pending_orphans: BTreeSet<(PodUid, String)>,
     /// The hold re-scanner task (see [`run_hold_rescanner`]), while any
-    /// [`HoldKind::Unreadable`] hold exists.
+    /// [`HoldKind::Unreadable`] hold or pending orphan exists.
     rescanner: Option<AbortHandle>,
     /// Teardown of reconstructed state is allowed.
     populated: bool,
@@ -749,7 +758,11 @@ fn adopt_rescanned(st: &mut State, found: &ActualStateOfWorld) -> Vec<UniqueVolu
 ///   journals it was hiding and adopts their publications (so a mounted
 ///   publication of a deleted pod is unpublished by its actor); only then
 ///   is the hold checked against the mount table like a
-///   [`HoldKind::Mount`] hold.
+///   [`HoldKind::Mount`] hold. While it survives (still unreadable, or an
+///   orphaned journal-less directory beneath it is not removed yet) it
+///   always holds `NodeUnstageVolume`.
+/// * Pending orphans ([`State::pending_orphans`]) hold it only while
+///   something unattributed is mounted beneath one or its removal failed.
 ///
 /// Holds with nothing unattributed mounted beneath them are dropped.
 ///
@@ -758,12 +771,22 @@ fn adopt_rescanned(st: &mut State, found: &ActualStateOfWorld) -> Vec<UniqueVolu
 /// unreadable directory / journal is adopted (and a deleted pod's mount
 /// unpublished) even when no volume ever needs unstaging.
 async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Result<()> {
-    let holds: Vec<(PathBuf, HoldKind)> = {
+    let (holds, pending) = {
         let st = shared.lock();
-        if st.holds.is_empty() {
+        if st.holds.is_empty() && st.pending_orphans.is_empty() {
             return Ok(());
         }
-        st.holds.iter().map(|(p, k)| (p.clone(), *k)).collect()
+        let holds: Vec<(PathBuf, HoldKind)> =
+            st.holds.iter().map(|(p, k)| (p.clone(), *k)).collect();
+        let pending: Vec<(PodUid, String, PathBuf)> = st
+            .pending_orphans
+            .iter()
+            .map(|(pod, name)| {
+                let dir = shared.paths.pod_volume_dir(pod, VolumePlugin::Csi, name);
+                (pod.clone(), name.clone(), dir)
+            })
+            .collect();
+        (holds, pending)
     };
     let unreadable: Vec<PathBuf> = holds
         .iter()
@@ -771,7 +794,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
         .map(|(p, _)| p.clone())
         .collect();
     let s = Arc::clone(shared);
-    let (mounts, rescans) = blocking(move || {
+    let (mounts, rescans, pending) = blocking(move || {
         let mounts = s.snapshot_mounts()?;
         let rescans: Vec<_> = unreadable
             .into_iter()
@@ -780,11 +803,19 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
                 (dir, r)
             })
             .collect();
-        Ok((mounts, rescans))
+        let pending: Vec<_> = pending
+            .into_iter()
+            .map(|(pod, name, dir)| {
+                let r = rescan_pod_tree(&s.root, &s.paths, &mounts, &dir);
+                (pod, name, dir, r)
+            })
+            .collect();
+        Ok((mounts, rescans, pending))
     })
     .await?;
     let mut st = shared.lock();
     let holds_before = st.holds.clone();
+    let pending_before = st.pending_orphans.clone();
     let mut reason: Option<String> = None;
     let mut readable: BTreeSet<PathBuf> = BTreeSet::new();
     // Still-unreadable children of a re-scanned hold: the hold narrows down
@@ -806,15 +837,29 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
             }
         }
         for (pod, name) in &r.orphans {
-            match remove_rescanned_orphan(shared, &st, &mounts, pod, name) {
-                Some(removed) => removed_orphan |= removed,
-                // Retried by the next re-scan of the still-held `dir`.
-                None => resolved = false,
+            match settle_orphan(shared, &st, &mounts, pod, name) {
+                OrphanFate::Removed => removed_orphan = true,
+                OrphanFate::Settled => {}
+                // Wanted but not owned by any publication yet: tracked on
+                // its own (non-blocking unless mounted) so the hold can
+                // resolve while cleanup after the pod's deletion stays
+                // guaranteed.
+                OrphanFate::Desired => {
+                    st.pending_orphans.insert((pod.clone(), name.clone()));
+                }
+                // Retried by the next re-scan of the still-held `dir`
+                // (which keeps holding every unstage meanwhile).
+                OrphanFate::Wait | OrphanFate::Failed => resolved = false,
             }
         }
         if resolved {
             readable.insert(dir);
         }
+    }
+    // Pending orphans re-read like a hold: a journal that appeared is
+    // adopted, a still-unreadable one becomes an unreadable hold again.
+    for (_, _, _, r) in &pending {
+        touched.extend(adopt_rescanned(&mut st, &r.asw));
     }
     // Attribution is computed *after* adoption: a re-scanned, confirmed
     // publication owns its live mount.
@@ -827,6 +872,45 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
                 .map(move |(p, m)| shared.mount_path(p, v.plugin, &m.dir_name))
         })
         .collect();
+    update_holds(&mut st, &mounts, &attributed, holds, &readable, &mut reason);
+    for bad in narrowed {
+        st.holds.insert(bad, HoldKind::Unreadable);
+    }
+    removed_orphan |=
+        recheck_pending_orphans(shared, &mut st, &mounts, &attributed, pending, &mut reason);
+    ensure_hold_rescanner(shared, &mut st);
+    touched.sort();
+    touched.dedup();
+    for key in &touched {
+        ensure_actor(shared, &mut st, key);
+    }
+    let holds_changed = st.holds != holds_before || st.pending_orphans != pending_before;
+    drop(st);
+    if !touched.is_empty() || holds_changed || removed_orphan {
+        shared.bump();
+    }
+    match reason {
+        Some(reason) => Err(Error::new(
+            ErrorKind::StillMounted,
+            format!("NodeUnstageVolume held: {reason} may still use a staged volume"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Degrades re-scanned-clean [`HoldKind::Unreadable`] holds (`readable`)
+/// to [`HoldKind::Mount`] holds and drops every [`HoldKind::Mount`] hold
+/// with nothing unattributed mounted beneath it. A live unattributed mount,
+/// or *any* surviving unreadable hold, sets `reason` (holding every
+/// `NodeUnstageVolume`).
+fn update_holds(
+    st: &mut State,
+    mounts: &MountTable,
+    attributed: &BTreeSet<PathBuf>,
+    holds: Vec<(PathBuf, HoldKind)>,
+    readable: &BTreeSet<PathBuf>,
+    reason: &mut Option<String>,
+) {
     for (hold, kind) in holds {
         let kind = if kind == HoldKind::Unreadable && !readable.contains(&hold) {
             HoldKind::Unreadable
@@ -843,10 +927,16 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
             None
         };
         if let Some(m) = &live {
+            reason.get_or_insert_with(|| unattributed_reason(m));
+        }
+        if kind == HoldKind::Unreadable {
+            // Any surviving unreadable hold (still unreadable, or a
+            // journal-less directory beneath it whose removal is not done
+            // yet) holds every unstage: it may hide a live mount.
             reason.get_or_insert_with(|| {
                 format!(
-                    "unattributed live pod mount {} (no readable vol_data.json, or not yet confirmed published)",
-                    m.display()
+                    "pod directory {} is not resolved yet (unreadable, or an orphaned volume directory beneath it is not removed yet)",
+                    hold.display()
                 )
             });
         }
@@ -858,100 +948,188 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
             st.holds.remove(&hold);
         }
     }
-    for bad in narrowed {
-        st.holds.insert(bad, HoldKind::Unreadable);
-    }
-    ensure_hold_rescanner(shared, &mut st);
-    touched.sort();
-    touched.dedup();
-    for key in &touched {
-        ensure_actor(shared, &mut st, key);
-    }
-    let holds_changed = st.holds != holds_before;
-    drop(st);
-    if !touched.is_empty() || holds_changed || removed_orphan {
-        shared.bump();
-    }
-    match reason {
-        Some(reason) => Err(Error::new(
-            ErrorKind::StillMounted,
-            format!("NodeUnstageVolume held: {reason} may still use a staged volume"),
-        )),
-        None => Ok(()),
-    }
 }
 
-/// Removes an unmounted, journal-less pod CSI volume directory a hold
-/// re-scan found ([`crate::reconstruct::Rescan::orphans`]: a crash between
-/// creating it and writing its journal, hidden at startup by an unreadable
-/// parent), exactly like startup reconstruction does, so
+/// Re-checks the pending orphans (see [`State::pending_orphans`]) after
+/// their re-scan, under the state lock and after adoption: an entry is
+/// dropped once (a) a publication owns its directory, or (b) its pod no
+/// longer wants it and it was removed (or is gone / not ours). A live
+/// unattributed mount beneath one, or a failed removal, sets `reason` (and
+/// holds every unstage). Returns whether a directory was removed.
+fn recheck_pending_orphans<B: VolumeBackend>(
+    shared: &Shared<B>,
+    st: &mut State,
+    mounts: &MountTable,
+    attributed: &BTreeSet<PathBuf>,
+    pending: Vec<(PodUid, String, PathBuf, Rescan)>,
+    reason: &mut Option<String>,
+) -> bool {
+    let mut removed = false;
+    for (pod, name, dir, r) in pending {
+        let entry = (pod, name);
+        let (pod, name) = (&entry.0, &entry.1);
+        let owned = st.asw.iter().any(|(_, v)| {
+            v.plugin == VolumePlugin::Csi
+                && v.publications()
+                    .any(|(p, m)| p == pod && m.dir_name == *name)
+        });
+        let keep = if owned {
+            // (a) A publication took ownership of the directory: its own
+            // unpublish removes it.
+            false
+        } else if !r.report.unreadable_dirs.is_empty() {
+            // Its journal cannot be read (again): an unreadable hold
+            // re-scans (and, if still journal-less, re-finds) it.
+            reason.get_or_insert_with(|| {
+                format!("pod directory {} still cannot be re-scanned", dir.display())
+            });
+            for bad in &r.report.unreadable_dirs {
+                st.holds.insert(bad.clone(), HoldKind::Unreadable);
+            }
+            false
+        } else if r.orphans.contains(&entry) {
+            match settle_orphan(shared, st, mounts, pod, name) {
+                // (b) Not wanted any more and removed / gone / foreign.
+                OrphanFate::Removed => {
+                    removed = true;
+                    false
+                }
+                OrphanFate::Settled => false,
+                OrphanFate::Desired | OrphanFate::Wait => true,
+                OrphanFate::Failed => {
+                    reason.get_or_insert_with(|| {
+                        format!(
+                            "orphaned pod volume directory {} could not be removed",
+                            dir.display()
+                        )
+                    });
+                    true
+                }
+            }
+        } else if let Some(m) = mounts
+            .mounts_under(&dir)
+            .into_iter()
+            .find(|m| !attributed.contains(*m))
+        {
+            // Something is mounted on it without a confirmed publication.
+            reason.get_or_insert_with(|| unattributed_reason(m));
+            true
+        } else {
+            // Gone, or its (adopted) journal now accounts for it.
+            false
+        };
+        if !keep {
+            st.pending_orphans.remove(&entry);
+        }
+    }
+    removed
+}
+
+fn unattributed_reason(m: &Path) -> String {
+    format!(
+        "unattributed live pod mount {} (no readable vol_data.json, or not yet confirmed published)",
+        m.display()
+    )
+}
+
+/// What [`settle_orphan`] decided for a journal-less pod CSI volume
+/// directory found by a re-scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrphanFate {
+    /// Removed (unmounted manager-owned layout nobody wants).
+    Removed,
+    /// Nothing left to do: an in-memory publication owns the directory, it
+    /// is gone, or it is not exactly the manager-owned layout (left
+    /// untouched, like startup reconstruction does).
+    Settled,
+    /// Its pod still desires it but no publication owns it yet: tracked as
+    /// a pending orphan (see [`State::pending_orphans`]).
+    Desired,
+    /// Not decidable yet (desired state not populated, or a journal
+    /// appeared meanwhile): retried.
+    Wait,
+    /// Something is mounted beneath it, or its removal failed: retried, and
+    /// every `NodeUnstageVolume` is held meanwhile.
+    Failed,
+}
+
+/// Decides about (and removes) an unmounted, journal-less pod CSI volume
+/// directory a re-scan found ([`crate::reconstruct::Rescan::orphans`]: a
+/// crash between creating it and writing its journal, hidden at startup by
+/// an unreadable parent), exactly like startup reconstruction does, so
 /// [`VolumeManager::is_pod_unmounted`] can become `true`.
 ///
 /// Runs under the state lock, which every publish takes (`begin`) before
-/// it creates its directory, so it never races one: a directory of a pod
-/// that is desired at that directory, or has an in-memory publication
-/// there, is left alone (`Some(false)`). Before the desired state is
-/// populated nothing is removed and `None` asks for a retry; so does a
-/// journal that appeared meanwhile (the next re-scan adopts it) or a
-/// failed removal. A directory that is not exactly the manager-owned
-/// layout is left untouched (`Some(false)`).
-fn remove_rescanned_orphan<B: VolumeBackend>(
+/// it creates its directory, so it never races one: a directory with an
+/// in-memory publication is [`OrphanFate::Settled`] (its unpublish owns
+/// it), one the pod still desires without such a publication is
+/// [`OrphanFate::Desired`] (never removed, never forgotten). Before the
+/// desired state is populated nothing is removed.
+fn settle_orphan<B: VolumeBackend>(
     shared: &Shared<B>,
     st: &State,
     mounts: &MountTable,
     pod: &PodUid,
     name: &str,
-) -> Option<bool> {
+) -> OrphanFate {
+    let owned = st.asw.iter().any(|(_, v)| {
+        v.plugin == VolumePlugin::Csi
+            && v.publications()
+                .any(|(p, m)| p == pod && m.dir_name == name)
+    });
+    if owned {
+        return OrphanFate::Settled;
+    }
     let desired = st.dsw.pod_volumes(pod).iter().any(|key| {
         st.dsw
             .volume(key)
             .and_then(|d| d.pods.get(pod))
             .is_some_and(|w| w.dir_name == name)
     });
-    let active = st.asw.iter().any(|(_, v)| {
-        v.plugin == VolumePlugin::Csi
-            && v.publications()
-                .any(|(p, m)| p == pod && m.dir_name == name)
-    });
-    if desired || active {
-        return Some(false);
+    if desired {
+        return OrphanFate::Desired;
     }
     if !st.populated {
-        return None;
+        return OrphanFate::Wait;
     }
     let dir = shared.paths.pod_volume_dir(pod, VolumePlugin::Csi, name);
+    if !mounts.mounts_under(&dir).is_empty() {
+        return OrphanFate::Failed;
+    }
     if !matches!(VolData::load_classified(&dir), Ok(Ok(None))) {
-        return None;
+        return OrphanFate::Wait;
     }
     match fsops::has_only_manager_layout(&dir, &[CSI_MOUNT_DIR], &[VOL_DATA_TMP_FILE]) {
-        Ok(true) => fsops::cleanup_pod_volume(
+        Ok(true) => match fsops::cleanup_pod_volume(
             &shared.root,
             &shared.paths,
             mounts,
             pod,
             VolumePlugin::Csi,
             name,
-        )
-        .ok()
-        .map(|()| true),
-        Ok(false) => Some(false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
+        ) {
+            Ok(()) => OrphanFate::Removed,
+            Err(_) => OrphanFate::Failed,
+        },
+        Ok(false) => OrphanFate::Settled,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OrphanFate::Settled,
+        Err(_) => OrphanFate::Failed,
     }
 }
 
-/// Starts the hold re-scanner unless it runs already or no
-/// [`HoldKind::Unreadable`] hold exists.
+/// Starts the hold re-scanner unless it runs already or there is nothing
+/// to re-scan ([`needs_rescanner`]).
 fn ensure_hold_rescanner<B: VolumeBackend>(shared: &Arc<Shared<B>>, st: &mut State) {
-    if st.closed || st.rescanner.is_some() || !has_unreadable_hold(st) {
+    if st.closed || st.rescanner.is_some() || !needs_rescanner(st) {
         return;
     }
     let task = shared.runtime.spawn(run_hold_rescanner(Arc::clone(shared)));
     st.rescanner = Some(task.abort_handle());
 }
 
-fn has_unreadable_hold(st: &State) -> bool {
-    st.holds.values().any(|k| *k == HoldKind::Unreadable)
+/// Any [`HoldKind::Unreadable`] hold or pending orphan left to re-check.
+fn needs_rescanner(st: &State) -> bool {
+    !st.pending_orphans.is_empty() || st.holds.values().any(|k| *k == HoldKind::Unreadable)
 }
 
 /// Reconciler-driven re-scan of [`HoldKind::Unreadable`] holds: on every
@@ -961,7 +1139,8 @@ fn has_unreadable_hold(st: &State) -> bool {
 /// hiding, so their actors plan the `NodeUnpublishVolume` of a deleted pod
 /// as soon as access recovers, even when no volume ever reaches
 /// `NodeUnstageVolume` (a stage kept alive by a surviving pod, or a
-/// publish-only driver). Exits once no unreadable hold is left.
+/// publish-only driver). It also re-checks pending orphans (see
+/// [`State::pending_orphans`]). Exits once neither is left.
 async fn run_hold_rescanner<B: VolumeBackend>(shared: Arc<Shared<B>>) {
     let mut tick: u32 = 0;
     loop {
@@ -971,7 +1150,7 @@ async fn run_hold_rescanner<B: VolumeBackend>(shared: Arc<Shared<B>>) {
         // tick re-scans it again.
         drop(check_unresolved_holds(&shared).await);
         let mut st = shared.lock();
-        if st.closed || !has_unreadable_hold(&st) {
+        if st.closed || !needs_rescanner(&st) {
             st.rescanner = None;
             return;
         }
