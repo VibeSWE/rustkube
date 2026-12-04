@@ -1402,7 +1402,7 @@
   title: kubectl api-resources, api-versions, explain, version
   phase: 1
   track: test
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-discovery-openapi
   - rk-authn
@@ -2080,7 +2080,7 @@
   title: RustKube snapshot save/restore
   phase: 2
   track: '01'
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-single
   soft_after:
