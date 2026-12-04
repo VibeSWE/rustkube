@@ -78,8 +78,9 @@ use crate::rootca::RootCaPublisher;
 use crate::serviceaccount::ServiceAccountController;
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
 use crate::storage::{
-    AttachDetachController, AttachDetachInformers, DEFAULT_MAX_WAIT_FOR_UNMOUNT,
-    PersistentVolumeController, PvObj, PvProtectionController, PvcObj, PvcProtectionController,
+    AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
+    DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
+    PvcObj, PvcProtectionController,
 };
 use crate::util::ControllerContext;
 
@@ -216,6 +217,11 @@ pub struct ControllerManagerConfig {
     /// Attach/detach controller: how long a volume still in use on a
     /// not-`Ready` node may block its detach before it is forced.
     pub max_wait_for_unmount: Duration,
+    /// Attach/detach controller: how long a single-node volume's
+    /// reservation refuses takeover after its `VolumeAttachment` create
+    /// ended without a server answer (the POST may still commit); measured
+    /// on [`Self::clock`].
+    pub ambiguous_create_fence: Duration,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -236,6 +242,7 @@ impl Default for ControllerManagerConfig {
             registry: ResourceRegistry::builtin(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
+            ambiguous_create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
         }
     }
 }
@@ -981,7 +988,8 @@ where
         _ => {
             let a = s.attach.as_ref().ok_or_else(missing)?;
             let r = AttachDetachController::new(ctx.clone(), a)
-                .with_max_wait_for_unmount(cfg.max_wait_for_unmount);
+                .with_max_wait_for_unmount(cfg.max_wait_for_unmount)
+                .with_ambiguous_create_fence(cfg.ambiguous_create_fence);
             entry(name, r.into_controller(config, a)?)
         }
     })

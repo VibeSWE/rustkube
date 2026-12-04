@@ -345,7 +345,26 @@ pub(crate) enum CreateFault {
     /// The create is applied (committed, or `AlreadyExists`), then its
     /// response is lost: the client gets an undecodable body.
     LoseResponse,
+    /// `403 Forbidden` BEFORE anything is committed (a definitive
+    /// rejection).
+    Forbidden,
+    /// The client times out while the server has NOT committed (yet): the
+    /// POST may still be processed later (see [`FakeServer::create_now`]).
+    Timeout,
 }
+
+/// How an injected per-object DELETE fault fails (see
+/// [`FakeServer::fail_deletes_of`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeleteFault {
+    /// `500 InternalError` BEFORE anything is applied.
+    Before,
+    /// `403 Forbidden` BEFORE anything is applied.
+    Forbidden,
+}
+
+/// `(kind key, name, mode, hits)` of an injected DELETE fault.
+type DeleteFaultEntry = (String, String, DeleteFault, Arc<AtomicUsize>);
 
 /// `(node, status.volumesAttached names)` recorded after a node write.
 type NodeReport = (String, Vec<String>);
@@ -466,6 +485,10 @@ pub(crate) struct FakeServer {
     lost_deletes: Arc<Mutex<Vec<(String, String)>>>,
     /// `(node, status.volumesAttached names)` after every node write.
     node_reports: Arc<Mutex<Vec<NodeReport>>>,
+    /// Per-object DELETE faults (see [`Self::fail_deletes_of`]).
+    named_delete_faults: Arc<Mutex<Vec<DeleteFaultEntry>>>,
+    /// `(kind key, name)` of every DELETE received.
+    delete_log: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// A `410 Expired` LIST error (e.g. an expired `continue` token).
@@ -612,6 +635,8 @@ impl FakeServer {
             get_log: Arc::default(),
             lost_deletes: Arc::default(),
             node_reports: Arc::default(),
+            named_delete_faults: Arc::default(),
+            delete_log: Arc::default(),
         };
         server.create_now(Node {
             metadata: ObjectMeta {
@@ -782,8 +807,8 @@ impl FakeServer {
     }
 
     /// Every CREATE of `group/resource` named `name` fails with `mode`
-    /// until [`Self::clear_create_faults`]; the returned counter counts
-    /// the faulted creates.
+    /// until [`Self::clear_create_faults`] (the latest fault installed for
+    /// a name wins); the returned counter counts the faulted creates.
     pub(crate) fn fail_creates_of(
         &self,
         group: &str,
@@ -830,6 +855,42 @@ impl FakeServer {
     pub(crate) fn gets_of(&self, group: &str, resource: &str, name: &str) -> usize {
         let key = gvr_key(group, resource);
         self.get_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, n)| *k == key && n == name)
+            .count()
+    }
+
+    /// Every DELETE of `group/resource` named `name` fails with `mode`
+    /// (nothing applied) until [`Self::clear_delete_faults`]; the returned
+    /// counter counts the faulted DELETEs.
+    pub(crate) fn fail_deletes_of(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+        mode: DeleteFault,
+    ) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        self.named_delete_faults.lock().unwrap().push((
+            gvr_key(group, resource),
+            name.to_owned(),
+            mode,
+            Arc::clone(&hits),
+        ));
+        hits
+    }
+
+    /// Removes every [`Self::fail_deletes_of`] fault.
+    pub(crate) fn clear_delete_faults(&self) {
+        self.named_delete_faults.lock().unwrap().clear();
+    }
+
+    /// Number of DELETEs of `group/resource` `name` received so far.
+    pub(crate) fn deletes_of(&self, group: &str, resource: &str, name: &str) -> usize {
+        let key = gvr_key(group, resource);
+        self.delete_log
             .lock()
             .unwrap()
             .iter()
@@ -899,6 +960,7 @@ impl FakeServer {
                     .unwrap_or_default();
                 faults
                     .iter()
+                    .rev()
                     .find(|(k, n, _, _)| *k == key && *n == name)
                     .map(|(_, _, m, hits)| (*m, Arc::clone(hits)))
             } else {
@@ -928,6 +990,16 @@ impl FakeServer {
                     b"{\"lost\": <undecodable>".to_vec(),
                 )))
             }
+            CreateFault::Forbidden => Err(status_err(
+                403,
+                "Forbidden",
+                "injected create rejection (nothing committed)".to_owned(),
+            )
+            .into()),
+            CreateFault::Timeout => Err(ClientError::timeout(
+                "injected: client timed out, server still processing",
+            )
+            .into()),
         }
     }
 
@@ -939,6 +1011,26 @@ impl FakeServer {
         token: Option<&FencingToken>,
     ) -> Result<DeleteResult<RawObject>, WriteErr> {
         let key = Self::kind_key(&target.gvr);
+        self.delete_log
+            .lock()
+            .unwrap()
+            .push((key.clone(), target.name.clone()));
+        let fault = self
+            .named_delete_faults
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(k, n, _, _)| *k == key && *n == target.name)
+            .map(|(_, _, m, hits)| (*m, Arc::clone(hits)));
+        if let Some((mode, hits)) = fault {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let (code, reason) = match mode {
+                DeleteFault::Before => (500, "InternalError"),
+                DeleteFault::Forbidden => (403, "Forbidden"),
+            };
+            return Err(status_err(code, reason, "injected delete failure".to_owned()).into());
+        }
         let lost = {
             let mut l = self.lost_deletes.lock().unwrap();
             l.iter()

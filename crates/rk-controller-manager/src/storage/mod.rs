@@ -33,7 +33,8 @@ use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
 use crate::resource::Kube;
 
 pub use attach_detach::{
-    AttachDetachController, AttachDetachInformers, DEFAULT_MAX_WAIT_FOR_UNMOUNT,
+    AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
+    DEFAULT_MAX_WAIT_FOR_UNMOUNT,
 };
 pub use protection::{PvProtectionController, PvcProtectionController};
 pub use pv_controller::{PENDING_CLAIM_RESYNC, PersistentVolumeController, PvKey};

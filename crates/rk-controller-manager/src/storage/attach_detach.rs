@@ -36,10 +36,17 @@
 //!   `(node, attachment, attempt_gen)` observed before the `GET` was
 //!   issued (a stale `404` racing an owner's retry never steals it). A
 //!   create that failed ambiguously (transport / timeout / `5xx` / decode
-//!   error, or cancellation) KEEPS the reservation (idle): it may have
-//!   committed, so another node only takes over after a live `404`. Only
-//!   a definitive non-commit rejection (`400` / `403` / `404` / `405` /
-//!   `422`) releases it.
+//!   error, or cancellation) KEEPS the reservation (idle) and marks it
+//!   `had_ambiguous` for its whole lifetime: it may have committed, so
+//!   another node only takes over after a live `404`. A definitive
+//!   non-commit rejection (`400` / `403` / `404` / `405` / `422`) only
+//!   releases a reservation that never had an ambiguous attempt. An attempt
+//!   that ended WITHOUT a server answer (timeout / transport / `5xx` /
+//!   cancellation: the server may still be processing the POST) also
+//!   fences the reservation for `ambiguous_create_fence` (65 s, beyond the
+//!   apiserver's 60 s `--request-timeout`): until then no takeover is
+//!   attempted, not even on a live `404`, because the outstanding write
+//!   may still commit after it.
 //! * **Detach**: an attachment no pod needs any more is detached only once
 //!   the kubelet stopped reporting the volume in `Node.status.volumesInUse`
 //!   (confirmed by a live quorum read of the node, never a stale cache),
@@ -51,9 +58,19 @@
 //!   re-reads the node and aborts if the kubelet started using the volume
 //!   meanwhile, (3) records the exact `(name, uid)` as deleting, THEN
 //!   deletes the exact attachment (`preconditions.uid`). The record is
-//!   kept on success, `404` and any ambiguous error (the DELETE may have
-//!   committed); only a definitive non-delete (`403`, `409` precondition
-//!   mismatch, `422`, ...) rolls it back.
+//!   kept on success, `404`, `409` (UID precondition mismatch: the
+//!   recorded incarnation is gone or replaced) and any ambiguous error (the
+//!   DELETE may have committed); only a definitive non-delete (`400`,
+//!   `403`, `405`, `422`) of a FIRST attempt rolls it back -- a retry never
+//!   does, since an earlier ambiguous attempt may have committed.
+//! * **Retry**: an attachment already recorded as deleting is re-checked
+//!   against the live eligibility rules on every sync (wanted, node
+//!   readiness, `volumesInUse`, force-detach timeout). Still eligible: the
+//!   UID-preconditioned DELETE is re-issued. No longer eligible: no DELETE;
+//!   a live `GET` decides -- the exact incarnation still there without
+//!   `deletionTimestamp` proves the earlier DELETE did not commit (record
+//!   dropped, the attachment is handled normally); a `404`, another UID or
+//!   a `deletionTimestamp` keeps the record.
 //! * **Report**: `Node.status.volumesAttached` lists the attachments whose
 //!   `status.attached` is true and that are neither deleting (observed
 //!   `deletionTimestamp`, OR an exact `(name, uid)` this process issued the
@@ -73,10 +90,12 @@ use std::time::Duration;
 use rk_api_core::{AttachedVolume, Node, PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_meta::{DeleteOptions, Preconditions, write_json_string};
 use rk_api_storage::{VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec};
-use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, RkClient};
+use rk_client_api::{
+    ClientErrorKind, CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, RkClient,
+};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
-    RuntimeInstant, WriteSink,
+    RuntimeClock, RuntimeInstant, WriteSink,
 };
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use rk_volume_binding::{
@@ -95,6 +114,14 @@ pub const DEFAULT_MAX_WAIT_FOR_UNMOUNT: Duration =
 /// Re-check interval while a single-node volume is still attached (or
 /// attaching / detaching) elsewhere.
 pub const ATTACH_ELSEWHERE_RETRY: Duration = Duration::from_secs(1);
+
+/// How long a reservation whose create ended without a server answer
+/// (timeout / transport / `5xx` / cancellation) refuses any takeover: longer
+/// than the apiserver's default 60 s `--request-timeout`, so a POST still
+/// being processed can no longer commit once it elapsed.
+pub const DEFAULT_AMBIGUOUS_CREATE_FENCE: Duration = Duration::from_secs(65);
+
+const _: () = assert!(DEFAULT_AMBIGUOUS_CREATE_FENCE.as_secs() > 60);
 
 /// CSI identity of a volume.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -161,30 +188,112 @@ struct Reservation {
     /// create attempt of the owner: a takeover is only valid against the
     /// exact generation observed before its `404` `GET` was issued.
     attempt_gen: u64,
+    /// Some create attempt of this reservation ended ambiguously (it may
+    /// have committed). Monotonic for the reservation's lifetime (kept
+    /// across the owner's retries): a later definitive rejection never
+    /// releases it, so another node must see a live `404` first.
+    had_ambiguous: bool,
+    /// An attempt ended without a server answer (the POST may still be
+    /// processed and commit later): no takeover before this instant.
+    takeover_not_before: Option<RuntimeInstant>,
+}
+
+impl Reservation {
+    /// `true` while a takeover is fenced off at `now`.
+    fn fenced(&self, now: RuntimeInstant) -> bool {
+        self.takeover_not_before.is_some_and(|until| now < until)
+    }
 }
 
 type Reservations = Mutex<BTreeMap<VolumeId, Reservation>>;
 
-/// Clears its reservation's `in_flight` flag on drop (create returned, or
-/// the attaching future was cancelled mid-create). The reservation itself
-/// is KEPT (idle): only a definitive non-commit rejection releases it.
+/// How a single-node `VolumeAttachment` create attempt ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreateOutcome {
+    /// No server answer was observed: the attaching future was dropped
+    /// (cancelled) mid-create; the POST may still commit.
+    Unanswered,
+    /// Committed (`2xx`, or `AlreadyExists`).
+    Committed,
+    /// Definitively rejected before anything was committed.
+    Rejected,
+    /// The server answered (`server_finished`), but whether the create
+    /// committed is unknown (e.g. an undecodable success body).
+    AmbiguousFinished,
+    /// Ambiguous AND the server may still be processing the POST
+    /// (timeout / transport / `5xx` / unknown error).
+    AmbiguousPending,
+}
+
+/// Classifies a create error.
+fn create_outcome(e: &ControllerError) -> CreateOutcome {
+    if create_definitely_not_committed(e) {
+        CreateOutcome::Rejected
+    } else if server_finished(e) {
+        CreateOutcome::AmbiguousFinished
+    } else {
+        CreateOutcome::AmbiguousPending
+    }
+}
+
+/// `true` when `e` carries a complete server answer (an API status below
+/// `500`, or a response body that failed to decode): the request's server
+/// handler is done and can no longer commit later.
+fn server_finished(e: &ControllerError) -> bool {
+    e.client_error().is_some_and(|c| match c.kind() {
+        ClientErrorKind::ApiStatus => c.status_code().is_some_and(|s| s < 500),
+        ClientErrorKind::Codec => true,
+        _ => false,
+    })
+}
+
+/// Settles its reservation's create attempt on drop (create returned, or
+/// the attaching future was cancelled mid-create): clears `in_flight`,
+/// then per [`CreateOutcome`] keeps it idle, marks it `had_ambiguous` (and
+/// fences takeovers for `fence` when the server may still commit), or
+/// releases it (a definitive rejection of a reservation that never had an
+/// ambiguous attempt).
 struct InFlight<'a> {
     claims: &'a Reservations,
+    clock: &'a RuntimeClock,
+    fence: Duration,
     id: VolumeId,
     node: String,
     attachment: String,
     attempt_gen: u64,
+    /// Set from the server's answer before the guard drops; stays
+    /// [`CreateOutcome::Unanswered`] on cancellation.
+    outcome: CreateOutcome,
 }
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
+        let now = self.clock.now_monotonic();
         let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(r) = claims.get_mut(&self.id) {
-            if r.node == self.node
-                && r.attachment == self.attachment
-                && r.attempt_gen == self.attempt_gen
-            {
-                r.in_flight = false;
+        let Some(r) = claims.get_mut(&self.id) else {
+            return;
+        };
+        if r.node != self.node
+            || r.attachment != self.attachment
+            || r.attempt_gen != self.attempt_gen
+        {
+            return;
+        }
+        r.in_flight = false;
+        match self.outcome {
+            CreateOutcome::Committed => {}
+            CreateOutcome::Rejected => {
+                // An earlier ambiguous attempt may have committed: keep the
+                // (idle) reservation so a takeover needs a live `404`.
+                if !r.had_ambiguous {
+                    claims.remove(&self.id);
+                }
+            }
+            CreateOutcome::AmbiguousFinished => r.had_ambiguous = true,
+            CreateOutcome::Unanswered | CreateOutcome::AmbiguousPending => {
+                r.had_ambiguous = true;
+                let until = now.saturating_add(self.fence);
+                r.takeover_not_before = Some(r.takeover_not_before.map_or(until, |u| u.max(until)));
             }
         }
     }
@@ -215,21 +324,22 @@ fn create_definitely_not_committed(e: &ControllerError) -> bool {
 }
 
 /// `true` only when a DELETE error proves the attachment was NOT deleted
-/// (and is not being deleted) by this request: `400`, `403`, `405`, `409`
-/// (UID precondition mismatch: another incarnation), `422`. Success, `404`
-/// (already gone) and ambiguous errors keep the deleting record.
+/// (and is not being deleted) by this request: `400`, `403`, `405`, `422`.
+/// Success, `404` (already gone), `409` (UID precondition mismatch: the
+/// recorded incarnation is gone or replaced) and ambiguous errors never
+/// roll the deleting record back.
 fn delete_definitely_not_applied(e: &ControllerError) -> bool {
     e.client_error().is_some_and(|c| {
-        c.is_bad_request()
-            || c.is_forbidden()
-            || c.is_method_not_allowed()
-            || c.is_conflict()
-            || c.is_invalid()
+        c.is_bad_request() || c.is_forbidden() || c.is_method_not_allowed() || c.is_invalid()
     })
 }
 
 /// `(attachment name, uid)` of an issued DELETE.
 type DeletingKey = (String, String);
+
+fn deleting_key(va: &VolumeAttachment) -> DeletingKey {
+    (va.metadata.name.clone(), va.metadata.uid.clone())
+}
 
 /// Result of [`AttachDetachController::detach_stale`].
 #[derive(Debug, Default)]
@@ -290,12 +400,15 @@ pub struct AttachDetachController<C, S> {
     /// `volumesAttached` (the cache may still show them live).
     deleting: Mutex<BTreeMap<DeletingKey, String>>,
     max_wait: Duration,
+    /// See [`DEFAULT_AMBIGUOUS_CREATE_FENCE`].
+    create_fence: Duration,
 }
 
 impl<C, S> core::fmt::Debug for AttachDetachController<C, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AttachDetachController")
             .field("max_wait", &self.max_wait)
+            .field("create_fence", &self.create_fence)
             .finish_non_exhaustive()
     }
 }
@@ -412,6 +525,7 @@ where
             attempt_seq: AtomicU64::new(0),
             deleting: Mutex::new(BTreeMap::new()),
             max_wait: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
+            create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
         }
     }
 
@@ -419,6 +533,14 @@ where
     #[must_use]
     pub fn with_max_wait_for_unmount(mut self, d: Duration) -> Self {
         self.max_wait = d;
+        self
+    }
+
+    /// Overrides [`DEFAULT_AMBIGUOUS_CREATE_FENCE`] (measured on the
+    /// controller's [`RuntimeClock`]).
+    #[must_use]
+    pub fn with_ambiguous_create_fence(mut self, d: Duration) -> Self {
+        self.create_fence = d;
         self
     }
 
@@ -702,7 +824,7 @@ where
         self.deleting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&(va.metadata.name.clone(), va.metadata.uid.clone()))
+            .contains_key(&deleting_key(va))
     }
 
     /// Drops cached identities of `node`'s attachments that no longer
@@ -734,13 +856,10 @@ where
         let mut pass = DetachPass::default();
         for va in actual {
             let name = &va.metadata.name;
-            if va.metadata.deletion_timestamp.is_none() && self.is_deleting(va) {
-                // This exact incarnation's DELETE was issued (it is already
-                // withdrawn) but no `deletionTimestamp` is observed: the
-                // cache lags, or the DELETE failed ambiguously without
-                // applying. Re-issue it (UID-preconditioned, idempotent) so
-                // it can never be stranded, wanted again or not.
-                Box::pin(self.delete_attachment(va)).await?;
+            if va.metadata.deletion_timestamp.is_none()
+                && self.is_deleting(va)
+                && Box::pin(self.retry_delete(node_name, node, va, desired, now, &mut pass)).await?
+            {
                 continue;
             }
             if desired.contains_key(name) {
@@ -750,13 +869,8 @@ where
             if va.metadata.deletion_timestamp.is_some() {
                 continue;
             }
-            let mut verdict = self.may_detach(node, va, now);
-            if matches!(verdict, Detach::Now { .. }) {
-                if pass.live.is_none() {
-                    pass.live = Some(self.live_node(node_name).await?);
-                }
-                verdict = self.may_detach(pass.live.as_ref().and_then(Option::as_ref), va, now);
-            }
+            let verdict =
+                Box::pin(self.detach_verdict(node_name, node, va, now, &mut pass)).await?;
             match verdict {
                 Detach::Wait(d) => pass.requeue = merge_requeue(pass.requeue, d),
                 Detach::Now { force } => {
@@ -767,6 +881,94 @@ where
             }
         }
         Ok(pass)
+    }
+
+    /// The detach verdict for unwanted `va`: the cache's, confirmed against
+    /// a live node read (once per pass) when it allows the detach.
+    async fn detach_verdict(
+        &self,
+        node_name: &str,
+        node: Option<&Node>,
+        va: &VolumeAttachment,
+        now: RuntimeInstant,
+        pass: &mut DetachPass,
+    ) -> Result<Detach, ControllerError> {
+        let verdict = self.may_detach(node, va, now);
+        if !matches!(verdict, Detach::Now { .. }) {
+            return Ok(verdict);
+        }
+        if pass.live.is_none() {
+            pass.live = Some(self.live_node(node_name).await?);
+        }
+        Ok(self.may_detach(pass.live.as_ref().and_then(Option::as_ref), va, now))
+    }
+
+    /// `va`'s DELETE was issued earlier (it is already withdrawn) but no
+    /// `deletionTimestamp` is observed: the cache lags, or the DELETE
+    /// failed ambiguously -- it may or may not have committed. The live
+    /// eligibility rules are NEVER bypassed for it:
+    ///
+    /// * still eligible for detach (unwanted, and the node rules allow it,
+    ///   confirmed live): the full detach -- ending in the
+    ///   UID-preconditioned DELETE -- is re-run;
+    /// * otherwise (wanted again, or the volume is mounted on a `Ready`
+    ///   node): no DELETE; a live `GET` decides whether the earlier one
+    ///   committed. The exact incarnation still present without
+    ///   `deletionTimestamp` proves it did not: the record is dropped and
+    ///   `false` returned (handle `va` normally -- it stays attached and
+    ///   reported). A `404`, another UID or a `deletionTimestamp` proves it
+    ///   did: the record stays.
+    ///
+    /// Returns `true` when `va` stays deleting (it is then in
+    /// `pass.detached`, never re-advertised by this sync).
+    async fn retry_delete(
+        &self,
+        node_name: &str,
+        node: Option<&Node>,
+        va: &VolumeAttachment,
+        desired: &BTreeMap<String, Desired>,
+        now: RuntimeInstant,
+        pass: &mut DetachPass,
+    ) -> Result<bool, ControllerError> {
+        let name = &va.metadata.name;
+        if !desired.contains_key(name) {
+            match Box::pin(self.detach_verdict(node_name, node, va, now, pass)).await? {
+                Detach::Now { force } => {
+                    if Box::pin(self.detach(node_name, &mut pass.live, va, force)).await? {
+                        pass.detached.insert(name.clone());
+                        return Ok(true);
+                    }
+                }
+                Detach::Wait(d) => pass.requeue = merge_requeue(pass.requeue, d),
+            }
+        }
+        let live = match self
+            .ctx
+            .client
+            .get_typed::<VaObj>(
+                &self.ctx.request,
+                NamespaceScope::cluster(),
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(live) => Some(live),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(client_err(e)),
+        };
+        let not_committed = live.is_some_and(|l| {
+            l.metadata.uid == va.metadata.uid && l.metadata.deletion_timestamp.is_none()
+        });
+        if not_committed {
+            self.deleting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&deleting_key(va));
+            return Ok(false);
+        }
+        pass.detached.insert(name.clone());
+        Ok(true)
     }
 
     /// One detach: withdraw from `volumesAttached` (must succeed), re-read
@@ -830,17 +1032,23 @@ where
     /// Deletes exactly `va` (UID precondition): a same-name replacement is
     /// never deleted on the strength of its predecessor's checks. The
     /// `(name, uid)` is recorded as deleting BEFORE the DELETE is issued
-    /// and kept on success, `404` and ambiguous errors (lost response,
-    /// timeout, `5xx`): the attachment may be gone or going while the
-    /// cache still shows it attached, so it is never re-advertised. Only a
-    /// definitive non-delete rejection rolls the record back.
+    /// and kept on success, `404`, `409` (UID precondition mismatch: this
+    /// incarnation is gone or replaced) and ambiguous errors (lost
+    /// response, timeout, `5xx`): the attachment may be gone or going
+    /// while the cache still shows it attached, so it is never
+    /// re-advertised. Only a definitive non-delete rejection of a FIRST
+    /// attempt rolls the record back: on a retry an earlier ambiguous
+    /// DELETE may have committed, so the record stays until the informer
+    /// (or a live `GET`, see [`Self::retry_delete`]) settles it.
     async fn delete_attachment(&self, va: &VolumeAttachment) -> Result<(), ControllerError> {
         let name = &va.metadata.name;
-        let key: DeletingKey = (name.clone(), va.metadata.uid.clone());
-        self.deleting
+        let key = deleting_key(va);
+        let was_already_marked = self
+            .deleting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), va.spec.node_name.clone());
+            .insert(key.clone(), va.spec.node_name.clone())
+            .is_some();
         let opts = DeleteOptions {
             preconditions: (!va.metadata.uid.is_empty()).then(|| {
                 Box::new(Preconditions {
@@ -861,17 +1069,16 @@ where
             // for a while (and a `404` means it is already gone while the
             // cache may lag): the record stays, never re-advertise it.
             Ok(_) => {}
-            Err(e) if is_not_found(&e) => {}
-            Err(e) if delete_definitely_not_applied(&e) => {
+            Err(e) if is_not_found(&e) || is_conflict(&e) => {}
+            Err(e) if !was_already_marked && delete_definitely_not_applied(&e) => {
                 self.deleting
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&key);
-                if !is_conflict(&e) {
-                    return Err(e);
-                }
+                return Err(e);
             }
-            // Ambiguous: the DELETE may have committed -- keep the record.
+            // Ambiguous, or a rejected retry after an earlier attempt that
+            // may have committed: keep the record.
             Err(e) => return Err(e),
         }
         self.forget_wanted(name);
@@ -882,24 +1089,25 @@ where
             .remove(name)
             .map(|(_, id)| id);
         if let Some(id) = id {
-            self.release_claim(&id, &va.spec.node_name, name, None);
+            self.release_claim(&id, &va.spec.node_name, name);
         }
         Ok(())
     }
 
-    /// Releases `node`'s reservation of `id` for attachment `name`; with
-    /// `attempt_gen`, only that exact create attempt's reservation.
-    fn release_claim(&self, id: &VolumeId, node: &str, name: &str, attempt_gen: Option<u64>) {
+    /// Releases `node`'s reservation of `id` for attachment `name`.
+    fn release_claim(&self, id: &VolumeId, node: &str, name: &str) {
         let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
-        if claims.get(id).is_some_and(|r| {
-            r.node == node && r.attachment == name && attempt_gen.is_none_or(|g| r.attempt_gen == g)
-        }) {
+        if claims
+            .get(id)
+            .is_some_and(|r| r.node == node && r.attachment == name)
+        {
             claims.remove(id);
         }
     }
 
     /// Reserves `id` for `node` with its create in flight, under a fresh
-    /// generation (returned).
+    /// generation (returned). A retry of `node`'s own reservation keeps its
+    /// `had_ambiguous` mark and takeover fence.
     fn reserve(
         &self,
         claims: &mut BTreeMap<VolumeId, Reservation>,
@@ -908,6 +1116,10 @@ where
         name: &str,
     ) -> u64 {
         let attempt_gen = self.attempt_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (had_ambiguous, takeover_not_before) = claims
+            .get(id)
+            .filter(|r| r.node == node && r.attachment == name)
+            .map_or((false, None), |r| (r.had_ambiguous, r.takeover_not_before));
         claims.insert(
             id.clone(),
             Reservation {
@@ -915,6 +1127,8 @@ where
                 attachment: name.to_owned(),
                 in_flight: true,
                 attempt_gen,
+                had_ambiguous,
+                takeover_not_before,
             },
         );
         attempt_gen
@@ -943,7 +1157,10 @@ where
     /// owner's attachment does not exist (`404`), AND the reservation is
     /// still exactly the `(node, attachment, attempt_gen)` captured before
     /// the `GET` was issued (an owner retry meanwhile -- which may have
-    /// committed -- bumps the generation and voids the stale `404`).
+    /// committed -- bumps the generation and voids the stale `404`). A
+    /// reservation fenced by an unanswered create attempt is never taken
+    /// over before its fence elapsed (checked before the `GET` and again
+    /// after its `404`): the owner's POST may still commit until then.
     async fn attached_elsewhere(
         &self,
         node: &str,
@@ -969,9 +1186,12 @@ where
         }
         let held = {
             let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = self.ctx.clock.now_monotonic();
             match claims.get(&d.id) {
                 // The owner's create may commit any moment: never race it.
-                Some(r) if r.node != node && r.in_flight => return Ok(Placement::Blocked),
+                Some(r) if r.node != node && (r.in_flight || r.fenced(now)) => {
+                    return Ok(Placement::Blocked);
+                }
                 Some(r) if r.node != node => {
                     Err((r.node.clone(), r.attachment.clone(), r.attempt_gen))
                 }
@@ -998,8 +1218,9 @@ where
             Ok(_) => Ok(Placement::Blocked),
             Err(e) if e.is_not_found() => {
                 let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
-                // Only an idle (not in-flight) reservation that is still
-                // EXACTLY the attempt the `404` was about may be taken
+                let now = self.ctx.clock.now_monotonic();
+                // Only an idle (not in-flight), unfenced reservation that is
+                // still EXACTLY the attempt the `404` was about may be taken
                 // over; a vanished or re-generated one is re-evaluated on
                 // the next pass (from the cache first).
                 let stale = claims.get(&d.id).is_some_and(|r| {
@@ -1007,6 +1228,7 @@ where
                         && r.attachment == other_va
                         && r.attempt_gen == seen_gen
                         && !r.in_flight
+                        && !r.fenced(now)
                 });
                 if stale {
                     Ok(Placement::Reserved(self.reserve(
@@ -1059,16 +1281,17 @@ where
             } else {
                 None
             };
-            // Pins the reservation while the create is in flight; dropped
-            // (even on cancellation) once the create returned, leaving the
-            // reservation idle -- never removed -- unless the create was
-            // definitively rejected.
-            let _in_flight = attempt_gen.map(|attempt_gen| InFlight {
+            // Pins the reservation while the create is in flight; settled on
+            // drop (even on cancellation: `Unanswered`) per the outcome.
+            let mut in_flight = attempt_gen.map(|attempt_gen| InFlight {
                 claims: &self.claims,
+                clock: &self.ctx.clock,
+                fence: self.create_fence,
                 id: d.id.clone(),
                 node: node.to_owned(),
                 attachment: name.clone(),
                 attempt_gen,
+                outcome: CreateOutcome::Unanswered,
             });
             self.ids
                 .lock()
@@ -1089,22 +1312,22 @@ where
                 },
                 ..Default::default()
             };
-            match self
+            let res = self
                 .ctx
                 .sink
                 .create_typed(&self.ctx.request, &Kube::new(va), &CreateOptions::default())
-                .await
-            {
-                Ok(_) => {}
-                Err(e) if is_already_exists(&e) => {}
-                Err(e) => {
-                    // An ambiguous failure (lost response, decode error,
-                    // timeout, `5xx`) may have committed: keep the idle
-                    // reservation so another node must see a live `404`
-                    // of THIS attempt before taking over.
-                    if let Some(g) = attempt_gen.filter(|_| create_definitely_not_committed(&e)) {
-                        self.release_claim(&d.id, node, name, Some(g));
-                    }
+                .await;
+            let outcome = match &res {
+                Err(e) if !is_already_exists(e) => create_outcome(e),
+                _ => CreateOutcome::Committed,
+            };
+            if let Some(f) = in_flight.as_mut() {
+                f.outcome = outcome;
+            }
+            // Settle the reservation (see [`InFlight`]) before returning.
+            drop(in_flight);
+            if let Err(e) = res {
+                if !is_already_exists(&e) {
                     return Err(e);
                 }
             }
@@ -1209,5 +1432,170 @@ where
         _ctx: &ReconcileContext,
     ) -> Result<ReconcileAction, ControllerError> {
         Box::pin(self.sync(key.name())).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rk_client_api::ClientError;
+    use rk_controller_runtime::ManualRuntimeClock;
+
+    use super::*;
+
+    const FENCE: Duration = Duration::from_secs(65);
+
+    fn id() -> VolumeId {
+        VolumeId::new("csi.example.com", "h")
+    }
+
+    fn reserved(claims: &Reservations, had_ambiguous: bool) {
+        claims.lock().unwrap().insert(
+            id(),
+            Reservation {
+                node: "a".to_owned(),
+                attachment: "va".to_owned(),
+                in_flight: true,
+                attempt_gen: 7,
+                had_ambiguous,
+                takeover_not_before: None,
+            },
+        );
+    }
+
+    /// Drops an [`InFlight`] guard of the reservation with `outcome`.
+    fn settle(claims: &Reservations, clock: &RuntimeClock, outcome: CreateOutcome) {
+        drop(InFlight {
+            claims,
+            clock,
+            fence: FENCE,
+            id: id(),
+            node: "a".to_owned(),
+            attachment: "va".to_owned(),
+            attempt_gen: 7,
+            outcome,
+        });
+    }
+
+    fn manual() -> (Arc<ManualRuntimeClock>, RuntimeClock) {
+        let m = ManualRuntimeClock::paused();
+        (Arc::clone(&m), RuntimeClock::Manual(m))
+    }
+
+    fn err(e: ClientError) -> ControllerError {
+        ControllerError::from(e)
+    }
+
+    fn status(code: i32, reason: &str) -> ClientError {
+        ClientError::from_status(rk_api_meta::Status {
+            status: "Failure".to_owned(),
+            reason: reason.to_owned(),
+            code,
+            ..rk_api_meta::Status::default()
+        })
+    }
+
+    #[test]
+    fn create_errors_are_classified_by_whether_the_server_finished() {
+        assert_eq!(
+            create_outcome(&err(status(403, "Forbidden"))),
+            CreateOutcome::Rejected
+        );
+        assert_eq!(
+            create_outcome(&err(status(422, "Invalid"))),
+            CreateOutcome::Rejected
+        );
+        assert_eq!(
+            create_outcome(&err(ClientError::codec("undecodable"))),
+            CreateOutcome::AmbiguousFinished
+        );
+        assert_eq!(
+            create_outcome(&err(status(429, "TooManyRequests"))),
+            CreateOutcome::AmbiguousFinished
+        );
+        for pending in [
+            status(500, "InternalError"),
+            status(504, "Timeout"),
+            ClientError::timeout("t"),
+            ClientError::transport("t"),
+            ClientError::cancelled("t"),
+        ] {
+            assert_eq!(
+                create_outcome(&err(pending)),
+                CreateOutcome::AmbiguousPending
+            );
+        }
+    }
+
+    #[test]
+    fn delete_conflict_never_rolls_back_the_deleting_record() {
+        assert!(!delete_definitely_not_applied(&err(status(
+            409, "Conflict"
+        ))));
+        assert!(delete_definitely_not_applied(&err(status(
+            403,
+            "Forbidden"
+        ))));
+        assert!(!delete_definitely_not_applied(&err(status(
+            500,
+            "InternalError"
+        ))));
+    }
+
+    /// A cancelled create (guard dropped without a server answer) fences
+    /// takeovers for the full fence window, measured on the injected clock.
+    #[test]
+    fn cancelled_create_fences_the_reservation() {
+        let (m, clock) = manual();
+        let claims: Reservations = Mutex::new(BTreeMap::new());
+        reserved(&claims, false);
+        m.advance(Duration::from_secs(10));
+        settle(&claims, &clock, CreateOutcome::Unanswered);
+        let r = claims.lock().unwrap().get(&id()).cloned().unwrap();
+        assert!(!r.in_flight && r.had_ambiguous);
+        assert!(r.fenced(clock.now_monotonic()));
+        m.advance(FENCE - Duration::from_secs(1));
+        assert!(r.fenced(clock.now_monotonic()));
+        m.advance(Duration::from_secs(1));
+        assert!(!r.fenced(clock.now_monotonic()));
+    }
+
+    /// The fence only ever grows: a later unanswered attempt extends it, a
+    /// later answered one never shortens it.
+    #[test]
+    fn fence_is_monotonic_across_attempts() {
+        let (m, clock) = manual();
+        let claims: Reservations = Mutex::new(BTreeMap::new());
+        reserved(&claims, false);
+        settle(&claims, &clock, CreateOutcome::AmbiguousPending);
+        m.advance(Duration::from_secs(30));
+        claims.lock().unwrap().get_mut(&id()).unwrap().in_flight = true;
+        settle(&claims, &clock, CreateOutcome::AmbiguousPending);
+        claims.lock().unwrap().get_mut(&id()).unwrap().in_flight = true;
+        settle(&claims, &clock, CreateOutcome::AmbiguousFinished);
+        let r = claims.lock().unwrap().get(&id()).cloned().unwrap();
+        m.advance(FENCE - Duration::from_secs(1));
+        assert!(
+            r.fenced(clock.now_monotonic()),
+            "fence extended to 30s + 65s"
+        );
+    }
+
+    /// A definitive rejection releases a fresh reservation, but never one
+    /// with an earlier ambiguous attempt.
+    #[test]
+    fn rejection_only_releases_a_never_ambiguous_reservation() {
+        let (_m, clock) = manual();
+        let claims: Reservations = Mutex::new(BTreeMap::new());
+        reserved(&claims, false);
+        settle(&claims, &clock, CreateOutcome::Rejected);
+        assert!(claims.lock().unwrap().is_empty());
+        reserved(&claims, true);
+        settle(&claims, &clock, CreateOutcome::Rejected);
+        let r = claims.lock().unwrap().get(&id()).cloned().unwrap();
+        assert!(!r.in_flight && r.had_ambiguous);
+        assert!(
+            !r.fenced(clock.now_monotonic()),
+            "a finished answer never fences"
+        );
     }
 }
