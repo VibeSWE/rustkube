@@ -82,14 +82,39 @@ async fn sleep_or_shutdown(d: Duration, shutdown: &mut ShutdownSignal) -> bool {
     }
 }
 
+/// Decodes an item's metadata and extracts any decodable numeric RV from the
+/// envelope or decoded metadata BEFORE rejecting missing/empty `metadata.uid`.
+fn decode_meta_and_rv(raw: &RawObject) -> (Option<ObjectMeta>, Option<u64>) {
+    let mut rv = raw.resource_version.parse::<u64>().ok();
+    let Ok(meta) = decode_object_meta(&raw.body) else {
+        return (None, rv);
+    };
+    if let Ok(n) = meta.resource_version.parse::<u64>() {
+        rv = Some(rv.map_or(n, |cur| cur.max(n)));
+    }
+    if meta.uid.is_empty() {
+        (None, rv)
+    } else {
+        (Some(meta), rv)
+    }
+}
+
 /// Decodes an item's metadata, treating a missing / empty `metadata.uid`
-/// as a decode (integrity) failure: a UID-less observation can not be
-/// diffed against the snapshot, and committing it would synthesize the
-/// deletion of the object's real UID (dropping a known blocker).
+/// as a decode (integrity) failure.
+#[cfg(test)]
 fn decode_meta_with_uid(raw: &RawObject) -> Option<ObjectMeta> {
-    decode_object_meta(&raw.body)
-        .ok()
-        .filter(|m| !m.uid.is_empty())
+    decode_meta_and_rv(raw).0
+}
+
+/// `true` when `incoming` is stale relative to `existing` in the metadata
+/// monitor: either both are numeric with `incoming < existing`, or `existing`
+/// carries a valid numeric RV while `incoming` is empty or non-numeric.
+fn is_stale_monitor_item_rv(incoming: &str, existing: &str) -> bool {
+    match (incoming.parse::<u64>(), existing.parse::<u64>()) {
+        (Ok(i), Ok(e)) => i < e,
+        (Err(_), Ok(_)) => true,
+        _ => false,
+    }
 }
 
 /// Why a paged relist did not produce a complete snapshot.
@@ -186,44 +211,116 @@ impl<C: RkClient> Monitor<C> {
         let mut fresh: HashMap<String, ObjectMeta> = HashMap::with_capacity(items.len());
         for m in items {
             self.record_rv(&m.resource_version);
-            let replace = fresh
-                .get(&m.uid)
-                .is_none_or(|prev| !is_stale_rv(&m.resource_version, &prev.resource_version));
+            let replace = fresh.get(&m.uid).is_none_or(|prev| {
+                !is_stale_monitor_item_rv(&m.resource_version, &prev.resource_version)
+            });
             if replace {
                 fresh.insert(m.uid.clone(), m);
             }
         }
-        let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
-        let cache = &self.cache;
-        let keys = self.state.with_graph(|g| {
-            let mut keys = Vec::new();
-            for (uid, old) in cache {
-                if !fresh.contains_key(uid) {
-                    // Only THIS monitor stops observing the UID.
-                    keys.extend(g.observe_deleted_by_source(source_id, api_version, old));
+        // Index existing cached items by `(namespace, name)` so a fresh
+        // collection RV carrying a stale predecessor `A@10` at the same
+        // coordinate as cached `B@20` NEVER withdraws `B@20` or reinstalls
+        // `A@10` across UIDs.
+        let mut cached_by_coord: HashMap<(&str, &str), Vec<&ObjectMeta>> =
+            HashMap::with_capacity(self.cache.len());
+        for existing in self.cache.values() {
+            cached_by_coord
+                .entry((existing.namespace.as_str(), existing.name.as_str()))
+                .or_default()
+                .push(existing);
+        }
+
+        let mut effective_fresh: HashMap<String, ObjectMeta> = HashMap::with_capacity(fresh.len());
+        let mut accepted_coords: HashSet<(String, String)> = HashSet::with_capacity(fresh.len());
+        let mut rejected_incoming_coords: HashSet<(String, String)> = HashSet::new();
+        let mut preserved_uids: HashSet<String> = HashSet::new();
+
+        for (uid, meta) in fresh {
+            if let Some(existing) = self.cache.get(&uid) {
+                if is_stale_monitor_item_rv(&meta.resource_version, &existing.resource_version) {
+                    rejected_incoming_coords.insert((meta.namespace.clone(), meta.name.clone()));
+                    continue;
                 }
             }
-            for (uid, meta) in &fresh {
-                keys.extend(g.observe_from_source(
+            if let Some(existing_at_coord) =
+                cached_by_coord.get(&(meta.namespace.as_str(), meta.name.as_str()))
+            {
+                let stale_against_coord = existing_at_coord.iter().any(|existing| {
+                    existing.uid != uid
+                        && is_stale_monitor_item_rv(
+                            &meta.resource_version,
+                            &existing.resource_version,
+                        )
+                });
+                if stale_against_coord {
+                    rejected_incoming_coords.insert((meta.namespace.clone(), meta.name.clone()));
+                    continue;
+                }
+            }
+            accepted_coords.insert((meta.namespace.clone(), meta.name.clone()));
+            effective_fresh.insert(uid, meta);
+        }
+
+        // Preserve every existing cached entry at a coordinate where a stale
+        // incoming item (same UID or predecessor UID) was rejected and no newer
+        // replacement at that coordinate was accepted.
+        for (uid, existing) in &self.cache {
+            let coord = (existing.namespace.clone(), existing.name.clone());
+            if rejected_incoming_coords.contains(&coord) && !accepted_coords.contains(&coord) {
+                preserved_uids.insert(uid.clone());
+                effective_fresh
+                    .entry(uid.clone())
+                    .or_insert_with(|| existing.clone());
+            }
+        }
+
+        let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
+        let cache = &self.cache;
+        let (keys, graph_rejected_coords) = self.state.with_graph(|g| {
+            let mut keys = Vec::new();
+            let mut graph_rejected: HashSet<(String, String)> = HashSet::new();
+            // 1. Ingest accepted replacements BEFORE withdrawing absent cached
+            //    entries so there is never a 0-blocker window.
+            for (uid, meta) in &effective_fresh {
+                if preserved_uids.contains(uid) {
+                    continue;
+                }
+                let (accepted, k) = g.observe_checked_from_source(
                     source_id,
                     meta,
                     cache.get(uid),
                     api_version,
                     kind,
-                ));
+                );
+                keys.extend(k);
+                if !accepted {
+                    graph_rejected.insert((meta.namespace.clone(), meta.name.clone()));
+                }
             }
-            keys
+            // 2. Withdraw only cached items truly absent from the list and NOT
+            //    preserved by a rejected stale predecessor at their coordinate.
+            for (uid, old) in cache {
+                if !effective_fresh.contains_key(uid)
+                    && !graph_rejected.contains(&(old.namespace.clone(), old.name.clone()))
+                {
+                    // Only THIS monitor stops observing the UID.
+                    keys.extend(g.observe_deleted_by_source(source_id, api_version, old));
+                }
+            }
+            (keys, graph_rejected)
         });
-        // Never downgrade a cached item's RV on a stale relist (keeps monitor
-        // cache consistent with the dependency graph, which ignores stale RVs).
-        for (uid, meta) in &mut fresh {
-            if let Some(existing) = self.cache.get(uid) {
-                if is_stale_rv(&meta.resource_version, &existing.resource_version) {
-                    *meta = existing.clone();
+        if !graph_rejected_coords.is_empty() {
+            effective_fresh.retain(|_, m| {
+                !graph_rejected_coords.contains(&(m.namespace.clone(), m.name.clone()))
+            });
+            for (uid, old) in &self.cache {
+                if graph_rejected_coords.contains(&(old.namespace.clone(), old.name.clone())) {
+                    effective_fresh.insert(uid.clone(), old.clone());
                 }
             }
         }
-        self.cache = fresh;
+        self.cache = effective_fresh;
         self.state.enqueue_all(keys);
     }
 
@@ -239,10 +336,16 @@ impl<C: RkClient> Monitor<C> {
             }
             ClientWatchEvent::Error(_) => return EventOutcome::Relist,
         };
-        let Some(meta) = decode_meta_with_uid(&raw) else {
+        // Record any decodable numeric RV BEFORE validating/rejecting an empty
+        // UID or malformed body so a UID-less watch event at RV 20 advances the
+        // watermark and prevents a stale LIST at RV 15 from reopening GC.
+        let (decoded, rv_num) = decode_meta_and_rv(&raw);
+        if let Some(n) = rv_num {
+            self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
+        }
+        let Some(meta) = decoded else {
             return EventOutcome::Corrupt;
         };
-        self.record_rv(&meta.resource_version);
         let (source_id, api_version, kind) = (self.source_id, &self.api_version, &self.info.kind);
         let keys = if deleted {
             if self.cache.remove(&meta.uid).is_none() {
@@ -256,17 +359,24 @@ impl<C: RkClient> Monitor<C> {
                 g.observe_deleted_for_source(source_id, api_version, kind, &meta, None)
             })
         } else {
-            let stale = self.cache.get(&meta.uid).is_some_and(|existing| {
-                is_stale_rv(&meta.resource_version, &existing.resource_version)
+            let stale = self.cache.values().any(|existing| {
+                (existing.uid == meta.uid
+                    || (existing.namespace == meta.namespace && existing.name == meta.name))
+                    && is_stale_monitor_item_rv(&meta.resource_version, &existing.resource_version)
             });
-            let old = if stale {
-                self.cache.get(&meta.uid).cloned()
+            if stale {
+                Vec::new()
             } else {
-                self.cache.insert(meta.uid.clone(), meta.clone())
-            };
-            self.state.with_graph(|g| {
-                g.observe_from_source(source_id, &meta, old.as_ref(), api_version, kind)
-            })
+                self.cache.retain(|uid, existing| {
+                    !(uid != &meta.uid
+                        && existing.namespace == meta.namespace
+                        && existing.name == meta.name)
+                });
+                let old = self.cache.insert(meta.uid.clone(), meta.clone());
+                self.state.with_graph(|g| {
+                    g.observe_from_source(source_id, &meta, old.as_ref(), api_version, kind)
+                })
+            }
         };
         self.state.enqueue_all(keys);
         EventOutcome::Applied
@@ -278,15 +388,21 @@ impl<C: RkClient> Monitor<C> {
     /// shutdown; otherwise the FIRST page's `resourceVersion` (the snapshot
     /// every later page belongs to) and all items.
     async fn list_paged(
-        &self,
+        &mut self,
         collection: &CollectionRef,
         shutdown: &mut ShutdownSignal,
     ) -> Option<Result<(String, Vec<ObjectMeta>), ListFailure>> {
         let mut expired_restarts = 0usize;
+        let record_seen = |acc: &mut Option<u64>, rv: &str| {
+            if let Ok(n) = rv.parse::<u64>() {
+                *acc = Some(acc.map_or(n, |cur| cur.max(n)));
+            }
+        };
         'restart: loop {
             let mut items = Vec::new();
             let mut rv = String::new();
             let mut cont = String::new();
+            let mut seen_rv: Option<u64> = None;
             loop {
                 let opts = ListOptions {
                     limit: LIST_PAGE_SIZE,
@@ -310,10 +426,14 @@ impl<C: RkClient> Monitor<C> {
                     Err(_) if !cont.is_empty() => return Some(Err(ListFailure::Continuation)),
                     Err(e) => return Some(Err(ListFailure::Client(e))),
                 };
+                record_seen(&mut seen_rv, &page.metadata.resource_version);
                 if cont.is_empty() {
                     rv.clone_from(&page.metadata.resource_version);
                     if rv.is_empty() && !page.metadata.continue_.is_empty() {
                         // A paginated snapshot must name its revision.
+                        if let Some(n) = seen_rv {
+                            self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
+                        }
                         return Some(Err(ListFailure::Inconsistent));
                     }
                 } else if page.metadata.resource_version != rv {
@@ -322,13 +442,23 @@ impl<C: RkClient> Monitor<C> {
                     // that the WATCH from page 1's revision will never
                     // replay. Discard the partial snapshot; the caller
                     // stays unsynced and restarts from page 1.
+                    if let Some(n) = seen_rv {
+                        self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
+                    }
                     return Some(Err(ListFailure::Inconsistent));
                 }
                 for raw in &page.items {
-                    match decode_meta_with_uid(raw) {
-                        Some(m) => items.push(m),
-                        None => return Some(Err(ListFailure::Decode)),
+                    let (decoded, rv_num) = decode_meta_and_rv(raw);
+                    if let Some(n) = rv_num {
+                        seen_rv = Some(seen_rv.map_or(n, |cur| cur.max(n)));
                     }
+                    let Some(m) = decoded else {
+                        if let Some(n) = seen_rv {
+                            self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
+                        }
+                        return Some(Err(ListFailure::Decode));
+                    };
+                    items.push(m);
                 }
                 if page.metadata.continue_.is_empty() {
                     return Some(Ok((rv, items)));

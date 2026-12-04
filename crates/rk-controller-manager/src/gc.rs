@@ -566,7 +566,7 @@ impl DependencyGraph {
         out.extend(verify.into_iter().map(GcKey::Delete));
     }
 
-    fn observe_checked_from_source(
+    pub(crate) fn observe_checked_from_source(
         &mut self,
         source_id: u64,
         meta: &ObjectMeta,
@@ -1340,11 +1340,21 @@ pub struct GcStats {
 /// Callback enqueuing a work item onto the collector's active workqueue.
 pub type GcEnqueue = Arc<dyn Fn(GcKey) + Send + Sync>;
 
+type TypedCacheRelistContains = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 struct TypedCacheSnapshotData {
     generation: u64,
     relist_generation: u64,
     last_relist_rv: String,
+    last_write_was_relist: bool,
+    last_relist_contains: TypedCacheRelistContains,
     items: Vec<ObjectMeta>,
+}
+
+impl TypedCacheSnapshotData {
+    fn last_relist_contains(&self, namespace: &str, name: &str) -> bool {
+        (self.last_relist_contains)(namespace, name)
+    }
 }
 
 type TypedCacheSnapshot = Arc<dyn Fn() -> Option<TypedCacheSnapshotData> + Send + Sync>;
@@ -1750,12 +1760,16 @@ impl GcState {
             // present in the informer cache (even with opaque RVs), AND ingest
             // replacement `B` FIRST under the same graph lock before removing
             // `A` so there is zero blocker gap even if `Added(B)` is paused.
+            // If replacement ingestion is rejected as stale (e.g. `B@10`
+            // against newer cached blocker `A@20`), preserve `A` and do NOT
+            // withdraw it.
             let live_at_coord = cache_handle.and_then(|h| (h.get)(&meta.namespace, &meta.name));
             return self.with_graph(|g| {
                 let mut keys = Vec::new();
+                let mut accepted_live = true;
                 if let Some(cur) = live_at_coord.as_ref() {
                     if !cur.uid.is_empty() && cur.uid != meta.uid {
-                        let (_, k) = g.observe_checked_from_source(
+                        let (accepted, k) = g.observe_checked_from_source(
                             informer_id,
                             cur,
                             None,
@@ -1763,15 +1777,18 @@ impl GcState {
                             kind,
                         );
                         keys.extend(k);
+                        accepted_live = accepted;
                     }
                 }
-                keys.extend(g.observe_deleted_for_source(
-                    informer_id,
-                    api_version,
-                    kind,
-                    meta,
-                    live_at_coord.as_ref(),
-                ));
+                if accepted_live {
+                    keys.extend(g.observe_deleted_for_source(
+                        informer_id,
+                        api_version,
+                        kind,
+                        meta,
+                        live_at_coord.as_ref(),
+                    ));
+                }
                 keys
             });
         }
@@ -1797,11 +1814,23 @@ impl GcState {
         // `Deleted` must NEVER bypass `typed_gate_clears`:
         // - if the informer cache currently holds a replacement object at this
         //   coordinate, it MUST carry a non-empty UID AND pass `typed_gate_clears`;
-        // - if the coordinate is absent from the cache (or direct `informer_id == 0`),
-        //   the deleted event's RV MUST pass `typed_gate_clears`.
+        // - if the coordinate is absent after a full relist (`last_write_was_relist`),
+        //   this is a synthetic relist delete carrying `old_object` — NEVER check
+        //   `old_object.resource_version`! Instead require the relist itself to
+        //   pass `typed_gate_snapshot_eligible` (newer `relist_generation`,
+        //   `typed_gate_clears(gate, &last_relist_rv)`, and absent from that relist);
+        // - if the coordinate is absent after a real watch `DELETED` (or direct
+        //   `informer_id == 0`), the deleted event's RV MUST pass `typed_gate_clears`.
+        let is_relist_absent_delete =
+            live_at_coord.is_none() && snap.as_ref().is_some_and(|s| s.last_write_was_relist);
         let clears_gate = gates.get(key).is_some_and(|gate| match live_at_coord {
             Some(cur) => !cur.uid.is_empty() && typed_gate_clears(gate, &cur.resource_version),
-            None => typed_gate_clears(gate, &meta.resource_version),
+            None => match &snap {
+                Some(s) if s.last_write_was_relist => {
+                    typed_gate_snapshot_eligible(gate, s, &key.namespace, &key.name, None)
+                }
+                _ => typed_gate_clears(gate, &meta.resource_version),
+            },
         });
         if !clears_gate {
             if let (Some(handle), Some(s)) = (cache_handle, &snap) {
@@ -1818,7 +1847,20 @@ impl GcState {
         }
 
         // Ingest any live replacement `B` FIRST under the same graph lock
-        // before withdrawing `A`, guaranteeing zero blocker gap.
+        // before withdrawing `A`, guaranteeing zero blocker gap. If live
+        // replacement ingestion is rejected as stale, preserve `A` and keep
+        // the gate shut. For a relist-originated absent delete, use `list_rv`
+        // as the delete evidence RV rather than `old_object.resource_version`.
+        let relist_delete_meta = if is_relist_absent_delete {
+            snap.as_ref().map(|s| {
+                let mut m = meta.clone();
+                m.resource_version.clone_from(&s.last_relist_rv);
+                m
+            })
+        } else {
+            None
+        };
+        let delete_meta = relist_delete_meta.as_ref().unwrap_or(meta);
         let (accepted_live, mut keys) = self.with_graph(|g| {
             let mut keys = Vec::new();
             let mut accepted_live = true;
@@ -1830,13 +1872,15 @@ impl GcState {
                     accepted_live = accepted;
                 }
             }
-            keys.extend(g.observe_deleted_for_source(
-                informer_id,
-                api_version,
-                kind,
-                meta,
-                live_at_coord,
-            ));
+            if accepted_live {
+                keys.extend(g.observe_deleted_for_source(
+                    informer_id,
+                    api_version,
+                    kind,
+                    delete_meta,
+                    live_at_coord,
+                ));
+            }
             (accepted_live, keys)
         });
 
@@ -2061,7 +2105,13 @@ impl GcState {
                         let meta = present
                             .get(&(gate_key.namespace.as_str(), gate_key.name.as_str()))
                             .copied();
-                        typed_gate_snapshot_eligible(gate, &snap, meta)
+                        typed_gate_snapshot_eligible(
+                            gate,
+                            &snap,
+                            &gate_key.namespace,
+                            &gate_key.name,
+                            meta,
+                        )
                     })
                 });
                 if !any_eligible {
@@ -2080,45 +2130,15 @@ impl GcState {
                 );
 
                 for gate_key in keys_for_informer {
-                    let Some(gate) = gates.get(&gate_key) else {
-                        continue;
-                    };
-                    let present_meta = present
-                        .get(&(gate_key.namespace.as_str(), gate_key.name.as_str()))
-                        .copied();
-                    if !typed_gate_snapshot_eligible(gate, &snap, present_meta) {
-                        continue;
-                    }
-                    match present_meta {
-                        None => {
-                            let k = self.with_graph(|g| {
-                                g.observe_deleted_at_source(
-                                    informer_id,
-                                    &handle.api_version,
-                                    &handle.kind,
-                                    &gate_key.namespace,
-                                    &gate_key.name,
-                                )
-                            });
-                            enq.extend(k);
-                            gates.remove(&gate_key);
-                        }
-                        Some(meta) => {
-                            let (accepted, k) = self.with_graph(|g| {
-                                g.observe_checked_from_source(
-                                    informer_id,
-                                    meta,
-                                    None,
-                                    &handle.api_version,
-                                    &handle.kind,
-                                )
-                            });
-                            enq.extend(k);
-                            if accepted {
-                                gates.remove(&gate_key);
-                            }
-                        }
-                    }
+                    self.reconcile_one_typed_gate(
+                        &mut gates,
+                        informer_id,
+                        handle,
+                        &snap,
+                        &present,
+                        &gate_key,
+                        &mut enq,
+                    );
                 }
             }
             if was_non_empty && gates.is_empty() {
@@ -2126,6 +2146,64 @@ impl GcState {
             }
         }
         self.enqueue_all(enq);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_one_typed_gate(
+        &self,
+        gates: &mut BTreeMap<TypedGateKey, TypedGate>,
+        informer_id: u64,
+        handle: &TypedCacheHandle,
+        snap: &TypedCacheSnapshotData,
+        present: &HashMap<(&str, &str), &ObjectMeta>,
+        gate_key: &TypedGateKey,
+        enq: &mut Vec<GcKey>,
+    ) {
+        let Some(gate) = gates.get(gate_key) else {
+            return;
+        };
+        let present_meta = present
+            .get(&(gate_key.namespace.as_str(), gate_key.name.as_str()))
+            .copied();
+        if !typed_gate_snapshot_eligible(
+            gate,
+            snap,
+            &gate_key.namespace,
+            &gate_key.name,
+            present_meta,
+        ) {
+            return;
+        }
+        match present_meta {
+            None => {
+                let k = self.with_graph(|g| {
+                    g.observe_deleted_at_source(
+                        informer_id,
+                        &handle.api_version,
+                        &handle.kind,
+                        &gate_key.namespace,
+                        &gate_key.name,
+                    )
+                });
+                enq.extend(k);
+                gates.remove(gate_key);
+            }
+            Some(meta) => {
+                let (accepted, k) = self.with_graph(|g| {
+                    g.observe_checked_from_source(
+                        informer_id,
+                        meta,
+                        None,
+                        &handle.api_version,
+                        &handle.kind,
+                    )
+                });
+                enq.extend(k);
+                if accepted {
+                    gates.remove(gate_key);
+                }
+            }
+        }
     }
 
     /// Reconciles `typed_uidless` for `(api_version, kind)` against a full
@@ -2169,16 +2247,25 @@ impl GcState {
         // into the graph BEFORE returning (even in a mixed relist containing a
         // UID-less item), so repairing the UID-less item later can never open
         // the gate while a newly relisted clean blocker is still missing.
+        // Track every coordinate where an incoming replacement was rejected as
+        // stale so the absent-UID cleanup pass below NEVER erases the existing
+        // newer blocker at that coordinate.
+        let mut rejected_coords: HashSet<(&str, &str)> = HashSet::new();
         for meta in present {
             if meta.uid.is_empty() {
                 continue;
             }
             let item_key = TypedGateKey::new(0, api_version, kind, meta);
             if !gates.contains_key(&item_key) {
-                let (_, keys) = self.with_graph(|g| {
+                let (accepted, keys) = self.with_graph(|g| {
                     g.observe_checked_from_source(0, meta, None, api_version, kind)
                 });
                 out.extend(keys);
+                if accepted {
+                    rejected_coords.remove(&(meta.namespace.as_str(), meta.name.as_str()));
+                } else {
+                    rejected_coords.insert((meta.namespace.as_str(), meta.name.as_str()));
+                }
             }
         }
         if any_uidless {
@@ -2209,7 +2296,10 @@ impl GcState {
                     });
                     out.extend(keys);
                     if accepted {
+                        rejected_coords.remove(&(meta.namespace.as_str(), meta.name.as_str()));
                         gates.remove(&gate_key);
+                    } else {
+                        rejected_coords.insert((meta.namespace.as_str(), meta.name.as_str()));
                     }
                 }
                 None => {
@@ -2227,17 +2317,39 @@ impl GcState {
                 }
             }
         }
-        // Clean full relist: withdraw ALL previously-observed source-0
-        // `(api_version, kind)` items absent from `present` (not just gated
-        // coordinates), skipping any coordinate still protected by an uncleared
-        // gate.
+        let absent_keys = self.withdraw_absent_source0(
+            api_version,
+            kind,
+            &gates,
+            &present_uids,
+            &rejected_coords,
+        );
+        out.extend(absent_keys);
+        if was_non_empty && gates.is_empty() {
+            self.monitor_synced();
+        }
+        out
+    }
+
+    /// Clean full relist: withdraws all previously-observed source-0
+    /// `(api_version, kind)` items absent from `present_uids`, skipping any
+    /// coordinate still protected by an uncleared gate or where an incoming
+    /// stale replacement was rejected.
+    fn withdraw_absent_source0(
+        &self,
+        api_version: &str,
+        kind: &str,
+        gates: &BTreeMap<TypedGateKey, TypedGate>,
+        present_uids: &HashSet<&str>,
+        rejected_coords: &HashSet<(&str, &str)>,
+    ) -> Vec<GcKey> {
         let still_gated: HashSet<(&str, &str)> = gates
             .keys()
             .filter(|k| k.informer_id == 0 && k.api_version == api_version && k.kind == kind)
             .map(|k| (k.namespace.as_str(), k.name.as_str()))
             .collect();
         let obs_key = ObservationKey::new(0, api_version);
-        let absent_keys = self.with_graph(|g| {
+        self.with_graph(|g| {
             let absent: Vec<(Arc<str>, String, String)> = g
                 .nodes
                 .values()
@@ -2247,6 +2359,7 @@ impl GcState {
                         && n.observations.contains_key(&obs_key)
                         && !present_uids.contains(n.uid.as_ref())
                         && !still_gated.contains(&(n.namespace.as_str(), n.name.as_str()))
+                        && !rejected_coords.contains(&(n.namespace.as_str(), n.name.as_str()))
                 })
                 .map(|n| (Arc::clone(&n.uid), n.namespace.clone(), n.name.clone()))
                 .collect();
@@ -2261,12 +2374,7 @@ impl GcState {
                 keys.extend(g.observe_deleted_by_source(0, api_version, &gone));
             }
             keys
-        });
-        out.extend(absent_keys);
-        if was_non_empty && gates.is_empty() {
-            self.monitor_synced();
-        }
-        out
+        })
     }
 
     /// Raises (or tightens) the typed-integrity gate entry `key` for a
@@ -2458,6 +2566,8 @@ impl GcState {
 fn typed_gate_snapshot_eligible(
     gate: &TypedGate,
     snap: &TypedCacheSnapshotData,
+    namespace: &str,
+    name: &str,
     present_meta: Option<&ObjectMeta>,
 ) -> bool {
     match present_meta {
@@ -2465,6 +2575,7 @@ fn typed_gate_snapshot_eligible(
             gate.raised_relist_gen
                 .is_some_and(|rrg| snap.relist_generation > rrg)
                 && typed_gate_clears(gate, &snap.last_relist_rv)
+                && !snap.last_relist_contains(namespace, name)
         }
         Some(meta) => {
             gate.raised_gen.is_some_and(|rg| snap.generation > rg)
@@ -3241,14 +3352,6 @@ where
                     node.namespace.clone(),
                     node.name.clone(),
                 ));
-                for version in self.alternate_versions(&node.uid, &node.api_version, &node.kind) {
-                    checked.insert((
-                        version,
-                        node.kind.clone(),
-                        node.namespace.clone(),
-                        node.name.clone(),
-                    ));
-                }
                 return Ok(ObservedFetch::Absent(checked));
             }
             Lookup::Uncertain => return Ok(ObservedFetch::Uncertain),
@@ -3604,15 +3707,20 @@ pub fn watch_kind<T, C, S>(
             let generation = snap.generation();
             let relist_generation = snap.relist_generation();
             let last_relist_rv = snap.last_relist_resource_version().to_owned();
+            let last_write_was_relist = snap.last_write_was_relist();
             let items = snap
                 .list_all()
                 .into_iter()
                 .map(|o| o.meta().clone())
                 .collect();
+            let last_relist_contains: TypedCacheRelistContains =
+                Arc::new(move |ns, name| snap.last_relist_contains(ns, name));
             Some(TypedCacheSnapshotData {
                 generation,
                 relist_generation,
                 last_relist_rv,
+                last_write_was_relist,
+                last_relist_contains,
                 items,
             })
         }),
