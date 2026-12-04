@@ -1128,7 +1128,8 @@
   title: Upstream k8s storage correctness suite (Porcupine) against RustKube storage
   phase: 1
   track: test
-  status: todo
+  status: in-progress
+  owner: opus-5.5 (wave-5)
   depends_on:
   - rk-etcd-shim
   - rk-raft-store-single
