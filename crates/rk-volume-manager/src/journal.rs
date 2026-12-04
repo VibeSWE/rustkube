@@ -175,15 +175,26 @@ impl VolData {
     }
 
     /// Adds `pods` to the consumers of the global journal in `dir` (no-op
-    /// when the journal is absent or already lists them).
+    /// when the journal is absent). Whenever the journal exists, its
+    /// directory chain up to `durable_root` is `fsync`ed through `dirs` —
+    /// *also* when it already lists every pod: an earlier attempt may have
+    /// renamed the updated journal into place and then failed its
+    /// directory `fsync`, so a retry must never return before the rename
+    /// is durable (the caller deletes the pod journal right after).
     ///
     /// # Errors
     /// I/O failures.
-    pub fn add_consumers(dir: &Path, pods: &[String]) -> Result<()> {
+    pub fn add_consumers(
+        dir: &Path,
+        pods: &[String],
+        durable_root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<()> {
         if let Some(mut d) = Self::load(dir)? {
             if d.merge_consumers(pods) {
-                d.store(dir)?;
+                d.write_renamed(dir)?;
             }
+            dirs.sync_chain(dir, durable_root)?;
         }
         Ok(())
     }
@@ -348,7 +359,13 @@ mod tests {
         assert!(d.merge_consumers(&["b".into(), "a".into()]));
         assert!(!d.merge_consumers(&["a".into()]));
         d.store(tmp.path()).unwrap();
-        VolData::add_consumers(tmp.path(), &["c".into(), "a".into()]).unwrap();
+        VolData::add_consumers(
+            tmp.path(),
+            &["c".into(), "a".into()],
+            tmp.path(),
+            &DurableDirs::default(),
+        )
+        .unwrap();
         let back = VolData::load(tmp.path()).unwrap().unwrap();
         assert_eq!(back.consumers, ["a", "b", "c"]);
         assert!(!tmp.path().join(VOL_DATA_TMP_FILE).exists());
@@ -382,7 +399,7 @@ mod tests {
         assert_eq!(synced, [chain.clone(), chain].concat());
         // Absent journal: no-op, never creates one.
         let empty = tempfile::tempdir().unwrap();
-        VolData::add_consumers(empty.path(), &["a".into()]).unwrap();
+        VolData::add_consumers(empty.path(), &["a".into()], empty.path(), &dirs).unwrap();
         assert!(VolData::load(empty.path()).unwrap().is_none());
     }
 }

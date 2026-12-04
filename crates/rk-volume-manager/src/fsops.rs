@@ -111,9 +111,17 @@ pub(crate) fn prepare_stage(
 }
 
 /// Records `pod` as a consumer of the global stage in `global_dir` (before
-/// a staged `NodePublishVolume`).
-pub(crate) fn add_stage_consumer(global_dir: &Path, pod: &PodUid) -> Result<()> {
-    VolData::add_consumers(global_dir, &[pod.as_str().to_owned()])
+/// a staged `NodePublishVolume`, and before an unpublish deletes the pod
+/// journal), durably: the directory chain is `fsync`ed through `dirs` on
+/// every call, even when `pod` is already listed (see
+/// [`VolData::add_consumers`]).
+pub(crate) fn add_stage_consumer(
+    paths: &KubeletPaths,
+    dirs: &DurableDirs,
+    global_dir: &Path,
+    pod: &PodUid,
+) -> Result<()> {
+    VolData::add_consumers(global_dir, &[pod.as_str().to_owned()], paths.root(), dirs)
 }
 
 /// Records completion (or teardown intent) in a journal directory.

@@ -52,7 +52,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::fsops::{self, MemoryBacking, MemoryPolicy};
 use crate::journal::{DurableDirs, JournalState, VolData};
 use crate::mountinfo::{MountInfoSource, MountTable};
-use crate::paths::KubeletPaths;
+use crate::paths::{CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_TMP_FILE};
 use crate::reconstruct::{ReconstructionReport, reconstruct, rescan_pod_tree};
 use crate::state::{
     ActualPodMount, ActualStateOfWorld, ActualVolume, CsiIdentity, DesiredMount,
@@ -787,27 +787,33 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     let holds_before = st.holds.clone();
     let mut reason: Option<String> = None;
     let mut readable: BTreeSet<PathBuf> = BTreeSet::new();
+    // Still-unreadable children of a re-scanned hold: the hold narrows down
+    // to them (its readable siblings' journals are adopted right away).
+    let mut narrowed: Vec<PathBuf> = Vec::new();
     let mut touched: Vec<UniqueVolumeName> = Vec::new();
+    let mut removed_orphan = false;
     for (dir, r) in rescans {
-        match r {
-            Ok((found, report)) => {
-                touched.extend(adopt_rescanned(&mut st, &found));
-                if let Some(bad) = report.unreadable_dirs.first() {
-                    reason.get_or_insert_with(|| {
-                        format!("pod directory {} still cannot be re-scanned", bad.display())
-                    });
-                } else {
-                    readable.insert(dir);
-                }
+        touched.extend(adopt_rescanned(&mut st, &r.asw));
+        let mut resolved = true;
+        for bad in &r.report.unreadable_dirs {
+            reason.get_or_insert_with(|| {
+                format!("pod directory {} still cannot be re-scanned", bad.display())
+            });
+            if *bad == dir {
+                resolved = false;
+            } else {
+                narrowed.push(bad.clone());
             }
-            Err(e) => {
-                reason.get_or_insert_with(|| {
-                    format!(
-                        "pod directory {} still cannot be re-scanned ({e})",
-                        dir.display()
-                    )
-                });
+        }
+        for (pod, name) in &r.orphans {
+            match remove_rescanned_orphan(shared, &st, &mounts, pod, name) {
+                Some(removed) => removed_orphan |= removed,
+                // Retried by the next re-scan of the still-held `dir`.
+                None => resolved = false,
             }
+        }
+        if resolved {
+            readable.insert(dir);
         }
     }
     // Attribution is computed *after* adoption: a re-scanned, confirmed
@@ -852,6 +858,10 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
             st.holds.remove(&hold);
         }
     }
+    for bad in narrowed {
+        st.holds.insert(bad, HoldKind::Unreadable);
+    }
+    ensure_hold_rescanner(shared, &mut st);
     touched.sort();
     touched.dedup();
     for key in &touched {
@@ -859,7 +869,7 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
     }
     let holds_changed = st.holds != holds_before;
     drop(st);
-    if !touched.is_empty() || holds_changed {
+    if !touched.is_empty() || holds_changed || removed_orphan {
         shared.bump();
     }
     match reason {
@@ -868,6 +878,65 @@ async fn check_unresolved_holds<B: VolumeBackend>(shared: &Arc<Shared<B>>) -> Re
             format!("NodeUnstageVolume held: {reason} may still use a staged volume"),
         )),
         None => Ok(()),
+    }
+}
+
+/// Removes an unmounted, journal-less pod CSI volume directory a hold
+/// re-scan found ([`crate::reconstruct::Rescan::orphans`]: a crash between
+/// creating it and writing its journal, hidden at startup by an unreadable
+/// parent), exactly like startup reconstruction does, so
+/// [`VolumeManager::is_pod_unmounted`] can become `true`.
+///
+/// Runs under the state lock, which every publish takes (`begin`) before
+/// it creates its directory, so it never races one: a directory of a pod
+/// that is desired at that directory, or has an in-memory publication
+/// there, is left alone (`Some(false)`). Before the desired state is
+/// populated nothing is removed and `None` asks for a retry; so does a
+/// journal that appeared meanwhile (the next re-scan adopts it) or a
+/// failed removal. A directory that is not exactly the manager-owned
+/// layout is left untouched (`Some(false)`).
+fn remove_rescanned_orphan<B: VolumeBackend>(
+    shared: &Shared<B>,
+    st: &State,
+    mounts: &MountTable,
+    pod: &PodUid,
+    name: &str,
+) -> Option<bool> {
+    let desired = st.dsw.pod_volumes(pod).iter().any(|key| {
+        st.dsw
+            .volume(key)
+            .and_then(|d| d.pods.get(pod))
+            .is_some_and(|w| w.dir_name == name)
+    });
+    let active = st.asw.iter().any(|(_, v)| {
+        v.plugin == VolumePlugin::Csi
+            && v.publications()
+                .any(|(p, m)| p == pod && m.dir_name == name)
+    });
+    if desired || active {
+        return Some(false);
+    }
+    if !st.populated {
+        return None;
+    }
+    let dir = shared.paths.pod_volume_dir(pod, VolumePlugin::Csi, name);
+    if !matches!(VolData::load_classified(&dir), Ok(Ok(None))) {
+        return None;
+    }
+    match fsops::has_only_manager_layout(&dir, &[CSI_MOUNT_DIR], &[VOL_DATA_TMP_FILE]) {
+        Ok(true) => fsops::cleanup_pod_volume(
+            &shared.root,
+            &shared.paths,
+            mounts,
+            pod,
+            VolumePlugin::Csi,
+            name,
+        )
+        .ok()
+        .map(|()| true),
+        Ok(false) => Some(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -995,7 +1064,7 @@ async fn publish_csi<B: VolumeBackend>(
         blocking(move || {
             if let Some(global) = global {
                 // Associate the pod with the stage before it can depend on it.
-                fsops::add_stage_consumer(&global, &pod)?;
+                fsops::add_stage_consumer(&s.paths, &s.durable, &global, &pod)?;
             }
             fsops::prepare_publish(&s.root, &s.paths, &s.durable, &pod, &name, &journal)
         })
@@ -1051,9 +1120,10 @@ async fn unpublish_csi<B: VolumeBackend>(
     // pod stays pinned across restarts until the global unstage succeeds.
     let global = staged.then(|| shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle));
     let consumer = pod.clone();
+    let s = Arc::clone(shared);
     blocking(move || {
         if let Some(global) = global {
-            fsops::add_stage_consumer(&global, &consumer)?;
+            fsops::add_stage_consumer(&s.paths, &s.durable, &global, &consumer)?;
         }
         fsops::set_journal_state(&dir, JournalState::TearingDown)
     })

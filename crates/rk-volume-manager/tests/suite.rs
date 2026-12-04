@@ -2717,3 +2717,206 @@ async fn concurrent_sibling_volume_sync_always_fsyncs_shared_parent_after_mkdir(
         assert!(trace.iter().filter(|r| r.dir == pod_csi_dir).count() >= N);
     }
 }
+
+// ------------------------------------------------------------------ Astra 6.2 R5 regressions
+
+/// Turns `dir` into a regular file (`ENOTDIR` on enumeration, independent
+/// of privileges), stashing the real directory at `<dir>.hidden`.
+fn hide_dir(dir: &Path) -> PathBuf {
+    let hidden = dir.with_file_name(format!(
+        "{}.hidden",
+        dir.file_name().unwrap().to_str().unwrap()
+    ));
+    std::fs::rename(dir, &hidden).unwrap();
+    std::fs::write(dir, b"").unwrap();
+    hidden
+}
+
+fn unhide_dir(dir: &Path, hidden: &Path) {
+    std::fs::remove_file(dir).unwrap();
+    std::fs::rename(hidden, dir).unwrap();
+}
+
+/// [R5 P1-1] `pods/` was unreadable at startup and recovers while
+/// `pods/b/volumes` still fails (`ENOTDIR`): the re-scan is best-effort
+/// across siblings, so pod `a`'s journal is adopted (and its deleted pod's
+/// publication unpublished) right away, while the hold narrows down to the
+/// still-unreadable `pods/b/volumes` and pod `b` stays untouched until it
+/// reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rescan_adopts_readable_pod_while_retaining_unreadable_sibling_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    // Publish-only driver: nothing is ever unstaged, so only the re-scanner
+    // can discover the hidden publications.
+    let d = driver("sib.csi", false, &mounts);
+    let backend = in_process(&[&d]);
+    let (a, b) = (uid("a"), uid("b"));
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&pod("a").with_volume("v", pv("sib.csi", "ha")))
+            .unwrap();
+        mgr1.add_pod(&pod("b").with_volume("v", pv("sib.csi", "hb")))
+            .unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    }
+    let paths = canonical_paths(&root);
+    let pods_dir = paths.pods_dir();
+    let vols_b = paths.pod_volumes_dir(&b);
+    let target_a = paths.csi_publish_target(&a, "pv-ha");
+    let target_b = paths.csi_publish_target(&b, "pv-hb");
+    let pods_hidden = hide_dir(&pods_dir);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![pods_dir.clone()], "{report:?}");
+    // Both pods were deleted while the kubelet was down.
+    mgr2.mark_desired_state_populated();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    // `pods/` recovers, but `pods/b/volumes` still cannot be enumerated.
+    hide_dir(&pods_hidden.join("b").join("volumes"));
+    unhide_dir(&pods_dir, &pods_hidden);
+    assert!(
+        mgr2.wait_for_pod_volumes_torn_down(&a, T).await,
+        "readable sibling a adopted and unpublished despite unreadable b: {:?}",
+        mgr2.volume_status(&UniqueVolumeName::csi("sib.csi", "ha"))
+    );
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    let live = mounts.0.mount_points();
+    assert!(
+        !live.contains(&target_a) && live.contains(&target_b),
+        "{live:?}"
+    );
+    wait_until("hold narrowed to pods/b/volumes", || {
+        mgr2.unresolved_mounts().contains(&vols_b)
+    })
+    .await;
+    assert!(!mgr2.is_pod_unmounted(&b), "b stays held");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1, "b untouched");
+    // `pods/b/volumes` recovers too: b is adopted and unpublished.
+    unhide_dir(&vols_b, &vols_b.with_file_name("volumes.hidden"));
+    assert!(mgr2.wait_for_pod_volumes_torn_down(&b, T).await);
+    wait_until("holds cleared", || mgr2.unresolved_mounts().is_empty()).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 2);
+    assert!(mounts.0.mount_points().is_empty());
+}
+
+/// [R5 P1-2] A crash after creating a pod CSI volume directory but before
+/// writing its `vol_data.json`, hidden at startup behind an unreadable
+/// `pods/<uid>/volumes`: once it reads again (and the desired state is
+/// populated, the pod not wanting that directory) the hold re-scan removes
+/// the unmounted, journal-less, manager-owned directory exactly like
+/// startup reconstruction would, so `is_pod_unmounted()` becomes `true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rescan_cleans_up_unmounted_orphan_csi_dir_so_is_pod_unmounted_becomes_true() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    std::fs::create_dir_all(&root).unwrap();
+    let mounts = FakeMounts::default();
+    let paths = canonical_paths(&root);
+    let o = uid("o");
+    let orphan = paths.pod_volume_dir(&o, VolumePlugin::Csi, "pv-x");
+    std::fs::create_dir_all(orphan.join("mount")).unwrap();
+    let vols = paths.pod_volumes_dir(&o);
+    let hidden = hide_dir(&vols);
+
+    let mgr = manager(&root, in_process(&[]), &mounts);
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![vols.clone()], "{report:?}");
+    assert!(!mgr.is_pod_unmounted(&o));
+    // Access recovers before the desired state is populated: nothing is
+    // removed yet (the pod may still be about to be added).
+    unhide_dir(&vols, &hidden);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(orphan.join("mount").exists(), "kept until DSW populated");
+    assert!(mgr.unresolved_mounts().contains(&vols));
+    assert!(!mgr.is_pod_unmounted(&o));
+    // Pod `o` is gone: the orphan is cleaned up.
+    mgr.mark_desired_state_populated();
+    assert!(
+        mgr.wait_for_pod_volumes_torn_down(&o, T).await,
+        "orphan dir left behind: {:?}",
+        std::fs::read_dir(&vols).map(Iterator::count)
+    );
+    assert!(!orphan.exists());
+    wait_until("holds cleared", || mgr.unresolved_mounts().is_empty()).await;
+}
+
+/// [R5 P1-3] On a legacy global journal (no `rkConsumers`) the unpublish
+/// path persists the consumer: the updated journal is renamed into place,
+/// then the global dir's `fsync` fails. The retry finds the consumer
+/// already listed and must *still* sync the global dir chain before
+/// `NodeUnpublishVolume` (after which the pod journal is deleted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn add_consumers_retry_still_fsyncs_after_post_rename_sync_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("ac.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let p = uid("p");
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&pod("p").with_volume("v", pv("ac.csi", "h")))
+            .unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    }
+    let paths = canonical_paths(&root);
+    let gdir = paths.csi_global_dir("ac.csi", "h");
+    let pdir = paths.pod_volume_dir(&p, VolumePlugin::Csi, "pv-h");
+    let target = paths.csi_publish_target(&p, "pv-h");
+    let mut g = VolData::load(&gdir).unwrap().unwrap();
+    g.consumers.clear();
+    g.store(&gdir).unwrap();
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "keep stage", 1_000);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    let trace = SyncTrace::default();
+    mgr2.durable_dirs().trace_into(Arc::clone(&trace));
+    // Record how many fsyncs happened before NodeUnpublishVolume unmounted.
+    let unpublished_at = Arc::new(std::sync::Mutex::new(None::<usize>));
+    {
+        let (mirror, trace, at, target) = (
+            mounts.0.clone(),
+            Arc::clone(&trace),
+            Arc::clone(&unpublished_at),
+            target.clone(),
+        );
+        d.set_mount_hook(move |e| {
+            if let MountEvent::Unpublished { path, .. } = e {
+                if Path::new(path) == target {
+                    at.lock()
+                        .unwrap()
+                        .get_or_insert(trace.lock().unwrap().len());
+                }
+            }
+            mirror.apply(e);
+        });
+    }
+    mgr2.durable_dirs().inject_failure(&gdir, 1);
+    // Pod `p` was deleted while the kubelet was down.
+    mgr2.mark_desired_state_populated();
+    wait_until("unpublished and pod journal deleted", || !pdir.exists()).await;
+    assert_eq!(
+        mgr2.durable_dirs().pending_failures(),
+        0,
+        "post-rename sync failed"
+    );
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(VolData::load(&gdir).unwrap().unwrap().consumers, ["p"]);
+    let n = unpublished_at.lock().unwrap().expect("unpublish traced");
+    let before = trace.lock().unwrap()[..n].to_vec();
+    for dir in gdir.ancestors().take_while(|a| a.starts_with(paths.root())) {
+        assert!(
+            before.iter().any(|r| r.dir == dir),
+            "{} not re-synced by the add_consumers retry before NodeUnpublishVolume: {before:?}",
+            dir.display()
+        );
+    }
+    assert!(!mgr2.is_pod_unmounted(&p), "pinned until unstage succeeds");
+}

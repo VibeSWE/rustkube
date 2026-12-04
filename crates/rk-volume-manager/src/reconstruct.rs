@@ -9,7 +9,7 @@
 //! | `pending` | no | `Staging` | `Publishing` |
 //! | `tearingDown` | any | `Unstaging` | `Unpublishing` (a live mount is **also an unresolved hold**) |
 //! | missing / corrupt | yes | leaked, untouched | leaked, untouched, **and an unresolved hold** |
-//! | missing | no | removed only if the exact manager layout | removed only if the exact manager layout |
+//! | missing | no | removed only if the exact manager layout | removed only if the exact manager layout (also by a hold re-scan once the desired state is populated, unless that pod is desired / publishing at that directory) |
 //! | pod journal unreadable (`EIO`, `EACCES`, ...; not corrupt JSON) | any | n/a | **unreadable-dir hold** on its volume dir, re-read by every hold re-scan until it loads |
 //! | built-in payload dir (`Secret` / `ConfigMap` / `downwardAPI` / `projected`) | any | n/a | `Publishing` (setup re-establishes a memory-backed tmpfs and rewrites the payload) |
 //! | built-in `emptyDir` | no (tmpfs gone, medium unknown) | n/a | `Publishing` (setup re-establishes the tmpfs) |
@@ -163,6 +163,9 @@ struct Ctx<'a> {
     /// stage consumer (the caller keeps it only if the in-memory stage is
     /// still present).
     rescan: bool,
+    /// Re-scan only: unmounted, journal-less pod CSI volume directories
+    /// (see [`Rescan::orphans`]).
+    orphans: Vec<(PodUid, String)>,
 }
 
 impl Ctx<'_> {
@@ -360,6 +363,10 @@ impl Ctx<'_> {
             // Mounted without a (readable) journal: left untouched, reported
             // as leaked and held by `find_leaks`.
             Ok(None) if mounted => {}
+            // A runtime re-scan may race a publish that has just created the
+            // directory but not yet its journal: the caller decides under
+            // the state lock (see [`Rescan::orphans`]).
+            Ok(None) if self.rescan => self.orphans.push((pod.clone(), name.to_owned())),
             Ok(None) => {
                 let rel = self.paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi);
                 self.remove_if_manager_owned(&rel, name, dir, CSI_MOUNT_DIR);
@@ -465,60 +472,41 @@ impl Ctx<'_> {
     }
 }
 
-/// Re-runs reconstruction's enumeration of the `pods/` side directory `dir`
-/// (`pods/`, `pods/<uid>/volumes`, a plugin or a CSI volume directory) with
-/// the same strictness: any entry / file-type error is an error.
-///
-/// # Errors
-/// The first I/O error met (a missing directory is fine).
-fn enumerate_pod_tree(paths: &KubeletPaths, dir: &Path) -> io::Result<()> {
-    fn volumes(vols: &Path) -> io::Result<()> {
-        for plugin_dir in read_dir_names(vols)? {
-            if VolumePlugin::from_dir_name(&plugin_dir).is_some() {
-                read_dir_names(&vols.join(plugin_dir))?;
-            }
-        }
-        Ok(())
-    }
-    let pods_dir = paths.pods_dir();
-    let depth = dir
-        .strip_prefix(&pods_dir)
-        .map_or(usize::MAX, |rel| rel.components().count());
-    match depth {
-        0 => {
-            for uid in read_dir_names(dir)? {
-                if let Ok(pod) = PodUid::new(uid) {
-                    volumes(&paths.pod_volumes_dir(&pod))?;
-                }
-            }
-            Ok(())
-        }
-        2 => volumes(dir),
-        _ => read_dir_names(dir).map(drop),
-    }
+/// What [`rescan_pod_tree`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Rescan {
+    /// Publications (and stage consumers) of every journal that loaded.
+    pub(crate) asw: ActualStateOfWorld,
+    /// `unreadable_dirs` lists every directory / journal beneath (or equal
+    /// to) the re-scanned one that still failed to read.
+    pub(crate) report: ReconstructionReport,
+    /// Unmounted pod CSI volume directories without a journal (e.g. a crash
+    /// between creating the directory and writing `vol_data.json`, hidden
+    /// at startup by an unreadable parent): nothing is removed here; the
+    /// caller removes them like startup reconstruction does, under the
+    /// state lock, only while no publication of that pod at that directory
+    /// is desired or in flight.
+    pub(crate) orphans: Vec<(PodUid, String)>,
 }
 
 /// Re-scans the previously unreadable `pods/` side directory `dir` (`pods/`,
 /// `pods/<uid>/volumes`, a plugin directory beneath it, or a pod CSI volume
-/// directory whose `vol_data.json` could not be read): once it
-/// enumerates cleanly, its journals are discovered and loaded exactly like
-/// at startup (but nothing is removed), so the caller can adopt the
-/// publications it was hiding (e.g. a mounted publication of a deleted pod
-/// that must now be unpublished).
+/// directory whose `vol_data.json` could not be read) with reconstruction's
+/// strictness, but *best-effort across siblings*: every journal beneath a
+/// readable directory is loaded exactly like at startup (but nothing is
+/// removed), so the caller can adopt the publications it was hiding (e.g. a
+/// mounted publication of a deleted pod that must now be unpublished) even
+/// while a sibling (`pods/B/volumes`) still fails to read.
 ///
-/// The returned report's `unreadable_dirs` lists subdirectories that
-/// failed again while loading (a race with the strict enumeration).
-///
-/// # Errors
-/// The first I/O error of the strict enumeration (a missing directory is
-/// fine); nothing was discovered then.
+/// [`Rescan::report`]`.unreadable_dirs` lists the directories that still
+/// failed: `dir` itself when it cannot be enumerated at all, otherwise the
+/// specific still-unreadable children the caller narrows its hold down to.
 pub(crate) fn rescan_pod_tree(
     root: &File,
     paths: &KubeletPaths,
     mounts: &MountTable,
     dir: &Path,
-) -> io::Result<(ActualStateOfWorld, ReconstructionReport)> {
-    enumerate_pod_tree(paths, dir)?;
+) -> Rescan {
     let mut ctx = Ctx {
         root,
         paths,
@@ -527,6 +515,7 @@ pub(crate) fn rescan_pod_tree(
         report: ReconstructionReport::default(),
         accounted: BTreeSet::new(),
         rescan: true,
+        orphans: Vec::new(),
     };
     let pods_dir = paths.pods_dir();
     let rel: Vec<&str> = dir
@@ -571,7 +560,11 @@ pub(crate) fn rescan_pod_tree(
     }
     ctx.report.unreadable_dirs.sort();
     ctx.report.unreadable_dirs.dedup();
-    Ok((ctx.asw, ctx.report))
+    Rescan {
+        asw: ctx.asw,
+        report: ctx.report,
+        orphans: ctx.orphans,
+    }
 }
 
 /// Rebuilds the ASW from disk + `mounts`.
@@ -588,6 +581,7 @@ pub(crate) fn reconstruct(
         report: ReconstructionReport::default(),
         accounted: BTreeSet::new(),
         rescan: false,
+        orphans: Vec::new(),
     };
     ctx.scan_globals();
     ctx.scan_pods();
