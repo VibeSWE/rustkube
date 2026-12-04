@@ -11,6 +11,7 @@
 7. `diff` client validation against the pinned matrix and documented exit codes
 """
 
+import importlib.util
 import io
 import json
 import os
@@ -349,6 +350,73 @@ class StrictWatch410(unittest.TestCase):
         self.assertTrue(w._bookmark_checks(http_res(json.dumps(bm).encode() + b"\n"), ctx)[0])
         self.assertFalse(w._bookmark_checks(http_res(json.dumps(bm["object"]).encode()), ctx)[0])
         self.assertFalse(w._bookmark_checks(http_res(b"BOOKMARK"), ctx)[0])
+
+
+class StrictWatchListOrdering(unittest.TestCase):
+    @staticmethod
+    def _added(name: str, rv: str) -> dict:
+        return {"type": "ADDED", "object": {"kind": "ConfigMap", "apiVersion": "v1", "metadata": {"name": name, "resourceVersion": rv}}}
+
+    @staticmethod
+    def _progress_bm(rv: str) -> dict:
+        return {"type": "BOOKMARK", "object": {"kind": "ConfigMap", "apiVersion": "v1", "metadata": {"resourceVersion": rv}}}
+
+    @staticmethod
+    def _end_bm(rv: str) -> dict:
+        return {
+            "type": "BOOKMARK",
+            "object": {
+                "kind": "ConfigMap",
+                "apiVersion": "v1",
+                "metadata": {"resourceVersion": rv, "annotations": {w.INITIAL_EVENTS_END: "true"}},
+            },
+        }
+
+    def test_accepts_exact_seeded_added_then_end_bookmark_and_trailing_progress(self):
+        good = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12")]
+        ok, desc = w._initial_events_end(Res(0, data=good), None)
+        self.assertTrue(ok)
+        self.assertEqual(desc, "2 initial ADDED events then a BOOKMARK annotated k8s.io/initial-events-end=true")
+        self.assertTrue(w._bookmark_covers_initial(Res(0, data=good), None)[0])
+
+        # Reverse order of seeded objects + optional progress bookmark after end bookmark is valid.
+        good_rev = [self._added("w3b", "11"), self._added("w3a", "10"), self._end_bm("11"), self._progress_bm("15")]
+        self.assertTrue(w._initial_events_end(Res(0, data=good_rev), None)[0])
+        self.assertTrue(w._bookmark_covers_initial(Res(0, data=good_rev), None)[0])
+
+    def test_rejects_added_after_end_bookmark_and_interleaved_progress(self):
+        # Exact P1-1 regression: ADDED w3a, progress bookmark, end bookmark, then ADDED w3b.
+        repro = [self._added("w3a", "10"), self._progress_bm("11"), self._end_bm("12"), self._added("w3b", "13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=repro), None)[0])
+
+        # Extra ADDED after the end bookmark must also be rejected.
+        extra_after = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12"), self._added("w3c", "13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=extra_after), None)[0])
+
+        # Duplicate seeded object (missing w3b) or wrong object name before end bookmark.
+        dup_before = [self._added("w3a", "10"), self._added("w3a", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=dup_before), None)[0])
+        wrong_name = [self._added("w3a", "10"), self._added("w3x", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=wrong_name), None)[0])
+
+        # Progress bookmark before initial events shifts end bookmark off index 2.
+        early_bm = [self._progress_bm("9"), self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12")]
+        self.assertFalse(w._initial_events_end(Res(0, data=early_bm), None)[0])
+
+        # Duplicate end bookmark or non-bookmark event after end bookmark.
+        dup_end = [self._added("w3a", "10"), self._added("w3b", "11"), self._end_bm("12"), self._end_bm("13")]
+        self.assertFalse(w._initial_events_end(Res(0, data=dup_end), None)[0])
+        mod_after = [
+            self._added("w3a", "10"),
+            self._added("w3b", "11"),
+            self._end_bm("12"),
+            {"type": "MODIFIED", "object": {"kind": "ConfigMap", "metadata": {"name": "w3a", "resourceVersion": "13"}}},
+        ]
+        self.assertFalse(w._initial_events_end(Res(0, data=mod_after), None)[0])
+
+        # End bookmark RV older than initial ADDED RV fails _bookmark_covers_initial.
+        stale_bm = [self._added("w3a", "10"), self._added("w3b", "12"), self._end_bm("11")]
+        self.assertFalse(w._bookmark_covers_initial(Res(0, data=stale_bm), None)[0])
 
 
 # ---- 4. process groups -------------------------------------------------------------------
@@ -883,6 +951,73 @@ class DiffExitCodes(unittest.TestCase):
         self.assertEqual(diff_rc(str(self.exp), str(self.act), "--client", "helm-4"), 2)  # pinned, but no transcripts
         self.assertEqual(diff_rc(str(self.exp)), 2)  # argparse: missing positional
         self.assertEqual(diff_rc(str(self.exp), str(self.act), "--max-lines", "many"), 2)
+
+
+# ---- 8. kubectl-watch: strict LIST-before-WATCH request ordering ---------------------------
+
+def _load_test_watch():
+    path = HERE.parent / "kubectl-watch" / "test_watch.py"
+    spec = importlib.util.spec_from_file_location("rk_test_watch_r3", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class StrictListBeforeWatchOrder(unittest.TestCase):
+    COLLECTION = "/api/v1/namespaces/watch-1-37/configmaps"
+    ITEM = "/api/v1/namespaces/watch-1-37/configmaps/res-auto"
+    SELECTOR = "res=auto"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tw = _load_test_watch()
+
+    def _req(self, target: str, *, method: str = "GET", status: int = 200) -> dict:
+        return {"method": method, "status": status, "target": target}
+
+    def test_accepts_list_then_watch_with_exact_path_and_selector(self):
+        list_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto")
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        self.assertEqual(
+            self.tw._find_list_before_watch([list_req, watch_req], self.COLLECTION, self.SELECTOR),
+            (list_req, watch_req),
+        )
+        # Explicit watch=false on LIST is also accepted.
+        list_false = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&watch=false")
+        self.assertEqual(
+            self.tw._find_list_before_watch([list_false, watch_req], self.COLLECTION, self.SELECTOR),
+            (list_false, watch_req),
+        )
+
+    def test_rejects_watch_before_list(self):
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        list_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto")
+        self.assertIsNone(
+            self.tw._find_list_before_watch([watch_req, list_req], self.COLLECTION, self.SELECTOR)
+        )
+        # Even if a second WATCH appears after the trailing LIST, the first matching WATCH had no prior LIST.
+        self.assertIsNone(
+            self.tw._find_list_before_watch([watch_req, list_req, watch_req], self.COLLECTION, self.SELECTOR)
+        )
+
+    def test_rejects_item_get_instead_of_collection_list(self):
+        item_get = self._req(f"{self.ITEM}?labelSelector=res%3Dauto")
+        watch_req = self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&resourceVersion=42&watch=true")
+        self.assertIsNone(
+            self.tw._find_list_before_watch([item_get, watch_req], self.COLLECTION, self.SELECTOR)
+        )
+        # Also reject non-200 LIST, wrong selector, or missing selector.
+        for bad_list in (
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto", status=500),
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dother"),
+            self._req(f"{self.COLLECTION}"),
+            self._req(f"{self.COLLECTION}?labelSelector=res%3Dauto&watch="),
+        ):
+            self.assertIsNone(
+                self.tw._find_list_before_watch([bad_list, watch_req], self.COLLECTION, self.SELECTOR),
+                bad_list,
+            )
 
 
 if __name__ == "__main__":

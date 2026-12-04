@@ -1912,3 +1912,49 @@ fn apf_r5_p1_2_hidden_snapshot_releases_seat_before_stalled_live_event() {
         assert_eq!(apf.metrics().current_seats_in_use, 0);
     });
 }
+
+#[test]
+fn watch_invalid_resource_version_matches_upstream_diagnostic() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+        let (code, _, body) = c
+            .req(
+                "GET",
+                &format!("{CMS}?watch=1&timeoutSeconds=3&resourceVersion=notanumber"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code, 400);
+        let st: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(st["kind"], "Status");
+        assert_eq!(st["code"], 400);
+        let msg = st["message"].as_str().unwrap_or("");
+        assert_eq!(
+            msg,
+            r#"resourceVersion: Invalid value: "notanumber": strconv.ParseUint: parsing "notanumber": invalid syntax"#,
+        );
+
+        let (code_ovf, _, body_ovf) = c
+            .req(
+                "GET",
+                &format!("{CMS}?watch=1&timeoutSeconds=3&resourceVersion=99999999999999999999999999"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(code_ovf, 400);
+        let st_ovf: Value = serde_json::from_slice(&body_ovf).unwrap();
+        assert_eq!(st_ovf["kind"], "Status");
+        assert_eq!(st_ovf["code"], 400);
+        assert_eq!(
+            st_ovf["message"].as_str().unwrap_or(""),
+            r#"resourceVersion: Invalid value: "99999999999999999999999999": strconv.ParseUint: parsing "99999999999999999999999999": value out of range"#,
+        );
+        srv.shutdown().await;
+    });
+}
