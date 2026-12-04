@@ -43,55 +43,80 @@ use tokio::net::{TcpListener, TcpStream};
 
 const BOOTSTRAP_ID: &str = "rktest";
 const BOOTSTRAP_SECRET: &str = "0123456789abcdef";
-const MAX_OBSERVED_REQUESTS: usize = 4096;
+const MAX_OBSERVED_REQUESTS: usize = 512;
 const MAX_OBSERVED_BYTES: usize = 256 * 1024;
+const MAX_RING_SLOT_BYTES: usize = MAX_OBSERVED_REQUESTS * core::mem::size_of::<ObservedRequest>();
+const _: () = assert!(MAX_RING_SLOT_BYTES <= MAX_OBSERVED_BYTES / 2);
 const DEMO_GROUP: &str = "discovery-demo.rustkube.dev";
 
 struct RequestRing {
     entries: VecDeque<ObservedRequest>,
-    retained_bytes: usize,
+    retained_payload_bytes: usize,
 }
 
 impl RequestRing {
-    fn with_capacity(cap: usize) -> Self {
+    fn new() -> Self {
+        let entries = VecDeque::with_capacity(MAX_OBSERVED_REQUESTS);
+        let slot_bytes = entries
+            .capacity()
+            .saturating_mul(core::mem::size_of::<ObservedRequest>());
+        assert!(
+            slot_bytes < MAX_OBSERVED_BYTES,
+            "RequestRing backing slots ({slot_bytes} B) exceeded budget ({MAX_OBSERVED_BYTES} B)"
+        );
         Self {
-            entries: VecDeque::with_capacity(cap),
-            retained_bytes: 0,
+            entries,
+            retained_payload_bytes: 0,
         }
     }
 
-    fn observed_bytes(rec: &ObservedRequest) -> usize {
-        core::mem::size_of::<ObservedRequest>()
-            + rec.method.len()
-            + rec.target.len()
-            + rec.accept.len()
-            + rec.if_none_match.len()
-            + rec.accept_encoding.len()
-            + rec.content_type.len()
-            + rec.etag.len()
-            + rec.content_encoding.len()
-            + rec.cache_control.len()
+    fn slot_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(core::mem::size_of::<ObservedRequest>())
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.slot_bytes()
+            .saturating_add(self.retained_payload_bytes)
+    }
+
+    fn payload_bytes(rec: &ObservedRequest) -> usize {
+        rec.method.capacity()
+            + rec.target.capacity()
+            + rec.accept.capacity()
+            + rec.if_none_match.capacity()
+            + rec.accept_encoding.capacity()
+            + rec.content_type.capacity()
+            + rec.etag.capacity()
+            + rec.content_encoding.capacity()
+            + rec.cache_control.capacity()
     }
 
     fn push(&mut self, rec: ObservedRequest) {
-        let bytes = Self::observed_bytes(&rec);
-        if bytes > MAX_OBSERVED_BYTES {
-            self.entries.clear();
-            self.retained_bytes = 0;
+        let payload = Self::payload_bytes(&rec);
+        let payload_budget = MAX_OBSERVED_BYTES.saturating_sub(self.slot_bytes());
+        if payload > payload_budget {
+            self.clear();
             return;
         }
         while self.entries.len() >= MAX_OBSERVED_REQUESTS
-            || self.retained_bytes.saturating_add(bytes) > MAX_OBSERVED_BYTES
+            || self.retained_payload_bytes.saturating_add(payload) > payload_budget
         {
             let Some(old) = self.entries.pop_front() else {
                 break;
             };
-            self.retained_bytes = self
-                .retained_bytes
-                .saturating_sub(Self::observed_bytes(&old));
+            self.retained_payload_bytes = self
+                .retained_payload_bytes
+                .saturating_sub(Self::payload_bytes(&old));
         }
-        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        self.retained_payload_bytes = self.retained_payload_bytes.saturating_add(payload);
         self.entries.push_back(rec);
+        assert!(
+            self.total_bytes() <= MAX_OBSERVED_BYTES,
+            "RequestRing total bytes ({}) exceeded budget ({MAX_OBSERVED_BYTES} B)",
+            self.total_bytes()
+        );
     }
 
     fn snapshot(&self) -> Vec<ObservedRequest> {
@@ -101,7 +126,10 @@ impl RequestRing {
     fn clear(&mut self) -> usize {
         let n = self.entries.len();
         self.entries.clear();
-        self.retained_bytes = 0;
+        if self.entries.capacity() > MAX_OBSERVED_REQUESTS {
+            self.entries = VecDeque::with_capacity(MAX_OBSERVED_REQUESTS);
+        }
+        self.retained_payload_bytes = 0;
         n
     }
 }
@@ -460,7 +488,7 @@ fn main() -> Result<(), String> {
         let admin_listener =
             TcpListener::from_std(admin_std).map_err(|e| format!("tokio admin listener: {e}"))?;
 
-        let requests: RequestLog = Arc::new(Mutex::new(RequestRing::with_capacity(256)));
+        let requests: RequestLog = Arc::new(Mutex::new(RequestRing::new()));
         let obs_log = Arc::clone(&requests);
         let server = ApiServer::new(Arc::clone(&pipeline))
             .with_authenticator(authn)

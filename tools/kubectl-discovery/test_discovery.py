@@ -10,9 +10,10 @@ Verifies every exit criterion of `test-kubectl-discovery`:
      for all 10 Phase-1 served groups.
   3. `kubectl api-resources -o wide` across all 10 Phase-1 served groups and
      all 7 columns (`NAME`, `SHORTNAMES`, `APIVERSION`, `NAMESPACED`, `KIND`,
-     `VERBS`, `CATEGORIES`) derived programmatically from K3s v1.37.3
-     discovery goldens + upstream Kubernetes v1.37.3 IR (cross-checked against
-     K3s goldens), plus filtering and sorting checks.
+     `VERBS`, `CATEGORIES`) derived independently from K3s v1.37.3 discovery
+     goldens (`api-resources-core`, `raw-apis-apps-v1`) and the frozen K3s
+     v1.37.3 per-version fixture `golden_k3s_v1_37_3_resources.json` (zero
+     runtime dependency on `apigen/ir`), plus filtering and sorting checks.
   4. `kubectl explain pods`, `deployments.spec.template.spec.containers`,
      `pods --recursive`, `configmap`, `configmap --recursive` (byte-exact vs
      K3s golden), `deployment.spec.strategy`, all other served groups, unknown
@@ -51,7 +52,7 @@ from urllib.parse import urlsplit
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
 GOLDEN_K3S = SKEW_DIR / "golden" / "k3s-v1.37.3" / "full-cluster" / "discovery"
-APIGEN_IR_DIR = REPO_ROOT / "apigen" / "ir" / "v1.37.3"
+GOLDEN_K3S_RESOURCES = Path(__file__).resolve().parent / "golden_k3s_v1_37_3_resources.json"
 
 sys.path.insert(0, str(SKEW_DIR))
 from skewharness import install as skew_install  # noqa: E402
@@ -74,21 +75,21 @@ OPENAPI_V3_PB_SERVED = "application/com.github.proto-openapi.spec.v3.v1.0+protob
 WIDE_HEADERS = ["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND", "VERBS", "CATEGORIES"]
 DEFAULT_STARTUP_TIMEOUT_S = 30.0
 
-# Phase-1 served group/versions mapped to their upstream Kubernetes v1.37.3 IR file.
-SERVED_IR_FILES: dict[str, str] = {
-    "apps/v1": "apps_v1.json",
-    "autoscaling/v1": "autoscaling_v1.json",
-    "coordination.k8s.io/v1": "coordination_v1.json",
-    "discovery.k8s.io/v1": "discovery_v1.json",
-    "events.k8s.io/v1": "events_v1.json",
-    "networking.k8s.io/v1": "networking_v1.json",
-    "policy/v1": "policy_v1.json",
-    "rbac.authorization.k8s.io/v1": "rbac_v1.json",
-    "scheduling.k8s.io/v1": "scheduling_v1.json",
-    "v1": "core_v1.json",
-}
-SERVED_API_VERSIONS: tuple[str, ...] = tuple(SERVED_IR_FILES)
+# All 10 Phase-1 served group-versions (core `v1` + 9 named groups).
+SERVED_API_VERSIONS: tuple[str, ...] = (
+    "apps/v1",
+    "autoscaling/v1",
+    "coordination.k8s.io/v1",
+    "discovery.k8s.io/v1",
+    "events.k8s.io/v1",
+    "networking.k8s.io/v1",
+    "policy/v1",
+    "rbac.authorization.k8s.io/v1",
+    "scheduling.k8s.io/v1",
+    "v1",
+)
 SERVED_API_VERSIONS_SET: frozenset[str] = frozenset(SERVED_API_VERSIONS)
+GOLDEN_EXTRA_GROUPS: frozenset[str] = SERVED_API_VERSIONS_SET - frozenset({"v1", "apps/v1"})
 SERVED_NAMED_GROUPS: frozenset[str] = frozenset(
     gv.split("/", 1)[0] for gv in SERVED_API_VERSIONS if "/" in gv
 )
@@ -188,11 +189,11 @@ class HarnessServer:
                     proc.wait(timeout=10)
                 except Exception:  # noqa: BLE001 - fall back to hard kill
                     pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -400,35 +401,33 @@ def _rows_from_api_resource_list(doc: dict) -> list[WideRow]:
     return rows
 
 
-def _rows_from_apigen_ir(gv: str, crud_verbs: str, ns_verbs: str) -> list[WideRow]:
-    ir_path = APIGEN_IR_DIR / SERVED_IR_FILES[gv]
-    expect(ir_path.is_file(), f"missing upstream v1.37.3 IR file: {ir_path}")
-    doc = json.loads(ir_path.read_text())
-    ir_gv = f"{doc['group']}/{doc['version']}" if doc["group"] else doc["version"]
-    expect(ir_gv == gv, f"IR file {ir_path} declares {ir_gv}, expected {gv}")
-    rows: list[WideRow] = []
-    for kind in doc["kinds"]:
-        if gv == "v1" and kind["plural"] in UNSERVED_CORE_RESOURCES:
-            continue
-        verbs = ns_verbs if (gv == "v1" and kind["plural"] == "namespaces") else crud_verbs
-        rows.append(
-            (
-                kind["plural"],
-                ",".join(kind.get("short_names", [])),
-                gv,
-                "true" if kind["namespaced"] else "false",
-                kind["kind"],
-                verbs,
-                ",".join(kind.get("categories", [])),
-            )
-        )
-    return rows
+def load_frozen_k3s_resource_lists() -> dict[str, dict]:
+    """Loads the independent frozen K3s v1.37.3 per-version `APIResourceList`
+    fixture for the 8 Phase-1 served groups beyond core `v1` and `apps/v1`."""
+    if not GOLDEN_K3S_RESOURCES.is_file():
+        raise FileNotFoundError(f"missing frozen K3s v1.37.3 resource golden: {GOLDEN_K3S_RESOURCES}")
+    raw = json.loads(GOLDEN_K3S_RESOURCES.read_text())
+    expect(raw.get("kubernetesVersion") == "v1.37.3", f"unexpected golden version: {raw.get('kubernetesVersion')!r}")
+    gvs = raw.get("groupVersions")
+    expect(isinstance(gvs, dict), f"expected groupVersions map in {GOLDEN_K3S_RESOURCES}")
+    expect(
+        frozenset(gvs) == GOLDEN_EXTRA_GROUPS,
+        f"frozen K3s resource golden group mismatch: got {sorted(gvs)} want {sorted(GOLDEN_EXTRA_GROUPS)}",
+    )
+    for gv, doc in gvs.items():
+        expect(doc.get("kind") == "APIResourceList", f"{gv}: unexpected kind {doc.get('kind')!r}")
+        expect(doc.get("apiVersion") == "v1", f"{gv}: unexpected apiVersion {doc.get('apiVersion')!r}")
+        expect(doc.get("groupVersion") == gv, f"{gv}: mismatched groupVersion {doc.get('groupVersion')!r}")
+        expect(isinstance(doc.get("resources"), list) and bool(doc["resources"]), f"{gv}: empty resources")
+    return gvs
 
 
 def build_expected_api_resources(golden: dict[str, dict]) -> list[WideRow]:
-    """Programmatically derives all 7 `kubectl api-resources -o wide` columns across
-    all 10 Phase-1 served group-versions from the recorded K3s v1.37.3 goldens and
-    upstream Kubernetes v1.37.3 IR, cross-checking every group recorded in K3s."""
+    """Derives all 7 `kubectl api-resources -o wide` columns across all 10
+    Phase-1 served group-versions independently from K3s v1.37.3 goldens
+    (`api-resources-core` for core `v1`, `raw-apis-apps-v1` for `apps/v1`, and
+    the frozen `golden_k3s_v1_37_3_resources.json` fixture for the remaining 8
+    groups), cross-checked against K3s goldens with zero `apigen/ir` dependency."""
     # 1. Core `v1`: directly from K3s `api-resources-core` golden (all 7 columns).
     k3s_core_all = parse_wide_table(golden["api-resources-core"]["stdout"])
     k3s_core_names = {r[0] for r in k3s_core_all}
@@ -437,46 +436,43 @@ def build_expected_api_resources(golden: dict[str, dict]) -> list[WideRow]:
         f"expected unserved core resources {UNSERVED_CORE_RESOURCES} in K3s golden, got {k3s_core_names}",
     )
     core_rows = [r for r in k3s_core_all if r[0] not in UNSERVED_CORE_RESOURCES]
-    crud_verbs = next(r[5] for r in core_rows if r[0] == "configmaps")
-    ns_verbs = next(r[5] for r in core_rows if r[0] == "namespaces")
 
     # 2. `apps/v1`: directly from K3s `raw-apis-apps-v1` golden (all 7 columns).
     apps_rows = _rows_from_api_resource_list(golden["raw-apis-apps-v1"]["stdout"])
 
-    # 3. Verify upstream v1.37.3 IR derivation matches K3s goldens 100% wherever
-    #    K3s recorded resource rows (core/v1, apps/v1, networking.k8s.io/v1, cluster RBAC).
+    # 3. Remaining 8 served groups: from frozen K3s v1.37.3 per-version fixture,
+    #    cross-checked against every recorded K3s golden (`api-versions`,
+    #    `raw-apis`, `aggregated-apis`, `api-resources-sorted`, `api-resources-cluster-rbac`).
+    frozen_gvs = load_frozen_k3s_resource_lists()
+    k3s_projected_versions = set(project_k3s_api_versions(golden))
     expect(
-        _rows_from_apigen_ir("v1", crud_verbs, ns_verbs) == core_rows,
-        "upstream IR core/v1 derivation disagreed with K3s api-resources-core golden",
+        GOLDEN_EXTRA_GROUPS <= k3s_projected_versions,
+        f"frozen K3s resource groups missing from K3s api-versions golden: {sorted(GOLDEN_EXTRA_GROUPS - k3s_projected_versions)}",
     )
-    expect(
-        _rows_from_apigen_ir("apps/v1", crud_verbs, ns_verbs) == apps_rows,
-        "upstream IR apps/v1 derivation disagreed with K3s raw-apis-apps-v1 golden",
-    )
+    # Explicitly assert the `autoscaling/v2 -> autoscaling/v1` projection is still valid in K3s goldens.
+    project_k3s_raw_apis(golden)
+    project_k3s_aggregated_apis(golden)
 
     net_headers, k3s_net_rows = parse_table(golden["api-resources-sorted"]["stdout"])
     expect(net_headers == WIDE_HEADERS[:5], f"unexpected K3s networking header: {net_headers}")
-    net_rows = _rows_from_apigen_ir("networking.k8s.io/v1", crud_verbs, ns_verbs)
+    net_rows = _rows_from_api_resource_list(frozen_gvs["networking.k8s.io/v1"])
     expect(
         [r[:5] for r in net_rows] == k3s_net_rows,
-        f"upstream IR networking.k8s.io/v1 disagreed with K3s api-resources-sorted: got {[r[:5] for r in net_rows]} want {k3s_net_rows}",
+        f"frozen K3s networking.k8s.io/v1 disagreed with K3s api-resources-sorted: got {[r[:5] for r in net_rows]} want {k3s_net_rows}",
     )
 
-    rbac_rows = _rows_from_apigen_ir("rbac.authorization.k8s.io/v1", crud_verbs, ns_verbs)
+    rbac_rows = _rows_from_api_resource_list(frozen_gvs["rbac.authorization.k8s.io/v1"])
     k3s_cluster_rbac = [ln.strip() for ln in golden["api-resources-cluster-rbac"]["stdout"].splitlines() if ln.strip()]
-    ir_cluster_rbac = [f"{r[0]}.rbac.authorization.k8s.io" for r in rbac_rows if r[3] == "false"]
+    frozen_cluster_rbac = [f"{r[0]}.rbac.authorization.k8s.io" for r in rbac_rows if r[3] == "false"]
     expect(
-        ir_cluster_rbac == k3s_cluster_rbac,
-        f"upstream IR cluster RBAC disagreed with K3s golden: got {ir_cluster_rbac} want {k3s_cluster_rbac}",
+        frozen_cluster_rbac == k3s_cluster_rbac,
+        f"frozen K3s cluster RBAC disagreed with K3s golden: got {frozen_cluster_rbac} want {k3s_cluster_rbac}",
     )
 
-    # 4. Assemble all 10 served group-versions (K3s direct for core/v1 & apps/v1,
-    #    K3s-cross-checked v1.37.3 IR for the remaining 8 served groups).
+    # 4. Assemble all 10 served group-versions (core/v1 + apps/v1 + 8 frozen K3s groups).
     combined: list[WideRow] = list(core_rows) + list(apps_rows)
-    for gv in SERVED_API_VERSIONS:
-        if gv in ("v1", "apps/v1"):
-            continue
-        combined.extend(_rows_from_apigen_ir(gv, crud_verbs, ns_verbs))
+    for gv in sorted(frozen_gvs):
+        combined.extend(_rows_from_api_resource_list(frozen_gvs[gv]))
     combined.sort(key=lambda r: ("" if "/" not in r[2] else r[2].split("/", 1)[0], r[0]))
     return combined
 
@@ -587,7 +583,7 @@ class Runner:
 
     def test_03_api_resources_all_served_groups(self) -> str:
         # Full 7-column table across all 10 served group-versions derived
-        # programmatically from K3s v1.37.3 goldens + K3s-cross-checked v1.37.3 IR.
+        # independently from K3s v1.37.3 goldens + frozen per-version fixture.
         expected_rows = build_expected_api_resources(self.golden)
         r = self.run_kubectl("api-resources", "-o", "wide")
         expect(r.returncode == 0, f"rc={r.returncode} stderr={r.stderr}")
@@ -641,7 +637,7 @@ class Runner:
         r_verbs = self.run_kubectl("api-resources", "--verbs=list,watch", "--api-group=apps", "-o", "name")
         expect(r_verbs.returncode == 0, r_verbs.stderr)
         expect("deployments.apps" in r_verbs.stdout and "statefulsets.apps" in r_verbs.stdout, r_verbs.stdout)
-        return f"{len(rows)} resources across {len(got_gvs)} groups exact vs K3s+IR"
+        return f"{len(rows)} resources across {len(got_gvs)} groups exact vs K3s goldens"
 
     def test_04_explain_pods_via_openapi_v3(self) -> str:
         self.server.clear_requests()
@@ -891,6 +887,31 @@ class Runner:
         r_apps_v1 = self.run_kubectl("get", "--raw", "/apis/apps/v1")
         expect(r_apps_v1.returncode == 0, r_apps_v1.stderr)
         self._assert_golden_stdout("raw-apis-apps-v1", json.loads(r_apps_v1.stdout), "raw /apis/apps/v1")
+
+        # Verify all 8 remaining served `/apis/{group}/{version}` `APIResourceList`
+        # endpoints (including subresources) against the frozen K3s v1.37.3 fixture.
+        for gv, exp_doc in sorted(load_frozen_k3s_resource_lists().items()):
+            r_gv = self.run_kubectl("get", "--raw", f"/apis/{gv}")
+            expect(r_gv.returncode == 0, f"raw /apis/{gv} failed: {r_gv.stderr}")
+            got_doc = json.loads(r_gv.stdout)
+            expect(got_doc.get("kind") == exp_doc["kind"], f"/apis/{gv} kind: {got_doc.get('kind')!r}")
+            expect(got_doc.get("apiVersion") == exp_doc["apiVersion"], f"/apis/{gv} apiVersion: {got_doc.get('apiVersion')!r}")
+            expect(got_doc.get("groupVersion") == exp_doc["groupVersion"], f"/apis/{gv} groupVersion: {got_doc.get('groupVersion')!r}")
+            normalized_res: list[dict] = []
+            for entry in got_doc.get("resources", []):
+                cleaned = dict(entry)
+                if "/" in entry["name"]:
+                    expect("storageVersionHash" not in entry, f"/apis/{gv} subresource {entry['name']} has storageVersionHash")
+                else:
+                    svh = cleaned.pop("storageVersionHash", "")
+                    expect(isinstance(svh, str) and bool(svh), f"/apis/{gv} resource {entry['name']} missing storageVersionHash")
+                normalized_res.append(cleaned)
+            expect(
+                normalized_res == exp_doc["resources"],
+                f"raw /apis/{gv} differed from frozen K3s v1.37.3 golden:\n"
+                f"expected={json.dumps(exp_doc['resources'], sort_keys=True)}\n"
+                f"actual  ={json.dumps(normalized_res, sort_keys=True)}",
+            )
 
         r_core_v1 = self.run_kubectl("get", "--raw", "/api/v1")
         expect(r_core_v1.returncode == 0, r_core_v1.stderr)
