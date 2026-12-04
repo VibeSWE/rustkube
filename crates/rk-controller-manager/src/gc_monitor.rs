@@ -183,10 +183,13 @@ impl<C: RkClient> Monitor<C> {
             return EventOutcome::Corrupt;
         };
         let keys = if deleted {
-            self.cache.remove(&meta.uid);
-            let api_version = &self.api_version;
+            if self.cache.remove(&meta.uid).is_none() {
+                self.cache
+                    .retain(|_, m| !(m.namespace == meta.namespace && m.name == meta.name));
+            }
+            let (api_version, kind) = (&self.api_version, &self.info.kind);
             self.state
-                .with_graph(|g| g.observe_deleted_by(api_version, &meta))
+                .with_graph(|g| g.observe_deleted_for(api_version, kind, &meta))
         } else {
             let old = self.cache.insert(meta.uid.clone(), meta.clone());
             let (api_version, kind) = (&self.api_version, &self.info.kind);

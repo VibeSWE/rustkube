@@ -29,7 +29,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use rk_api_meta::{DeleteOptions, ObjectMeta, OwnerReference, Preconditions, write_json_string};
-use rk_client_api::{GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RkClient};
+use rk_client_api::{
+    GetOptions, NamespaceScope, ObjectRef, PatchBody, PatchOptions, ResourceObject, RkClient,
+};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -201,6 +203,27 @@ fn is_stale_rv(incoming: &str, existing: &str) -> bool {
     }
 }
 
+/// Picks the newer of two non-empty `resourceVersion` strings when both are
+/// numeric, otherwise prefers `b` if non-empty.
+fn pick_newer_rv(a: &str, b: &str) -> String {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(va), Ok(vb)) => {
+            if vb >= va {
+                b.to_owned()
+            } else {
+                a.to_owned()
+            }
+        }
+        _ => {
+            if !b.is_empty() {
+                b.to_owned()
+            } else {
+                a.to_owned()
+            }
+        }
+    }
+}
+
 /// Strict identity of a live read: the object answering a `GET` by
 /// `name` (in `namespace`, `""` for cluster-scoped kinds) must carry a
 /// non-empty UID and exactly that name and namespace.
@@ -241,6 +264,13 @@ fn same_ref_ignoring_block(a: &OwnerReference, b: &OwnerReference) -> bool {
         && a.name == b.name
         && a.kind == b.kind
         && api_group(&a.api_version) == api_group(&b.api_version)
+}
+
+/// Exact `(apiVersion, kind, name, uid)` identity of an [`OwnerReference`] for
+/// cleanup removal: never matches by `uid` alone, so a dangling alias sharing
+/// a live owner's UID can never strip the solid reference.
+fn same_owner_ref_entry(a: &OwnerReference, b: &OwnerReference) -> bool {
+    a.api_version == b.api_version && a.kind == b.kind && a.name == b.name && a.uid == b.uid
 }
 
 /// API group of an `apiVersion` (`"apps/v1"` → `"apps"`, `"v1"` → `""`).
@@ -521,6 +551,14 @@ impl DependencyGraph {
         let prev = self.nodes.get(meta.uid.as_str()).cloned();
         let prev_owners = prev.as_ref().map(|p| p.owners.clone()).unwrap_or_default();
         let prev_observed = prev.as_ref().filter(|p| p.observed);
+        let prev_was_orphaning = prev_observed.is_some_and(|p| p.orphaning);
+        let prev_was_foreground = prev_observed.is_some_and(|p| p.deleting_dependents);
+        // If `old` lacked a UID (e.g. UID repair on `Modified` after a
+        // UID-less update), belonged to another UID, or this UID was never
+        // previously observed, treat `meta` as having no prior transitioned
+        // state so orphan / foreground work is always scheduled.
+        let effective_old =
+            old.filter(|o| !o.uid.is_empty() && o.uid == meta.uid && prev_observed.is_some());
         let mut observations = prev_observed
             .map(|p| p.observations.clone())
             .unwrap_or_default();
@@ -562,10 +600,18 @@ impl DependencyGraph {
         self.nodes.insert(Arc::clone(&uid), node.clone());
         self.rewire(&node, &prev_owners, &mut out);
         // processTransitions.
-        if deletion_starts_with(old, meta, FINALIZER_ORPHAN) {
+        if deletion_starts_with(effective_old, meta, FINALIZER_ORPHAN)
+            || (meta.deletion_timestamp.is_some()
+                && has_finalizer(meta, FINALIZER_ORPHAN)
+                && !prev_was_orphaning)
+        {
             out.push(GcKey::Orphan(Arc::clone(&uid)));
         }
-        if deletion_starts_with(old, meta, FINALIZER_FOREGROUND) {
+        if deletion_starts_with(effective_old, meta, FINALIZER_FOREGROUND)
+            || (meta.deletion_timestamp.is_some()
+                && has_finalizer(meta, FINALIZER_FOREGROUND)
+                && !prev_was_foreground)
+        {
             if let Some(n) = self.nodes.get_mut(meta.uid.as_str()) {
                 n.deleting_dependents = true;
                 out.extend(n.dependents.iter().map(|d| GcKey::Delete(Arc::clone(d))));
@@ -792,6 +838,203 @@ impl DependencyGraph {
         out
     }
 
+    /// Delete event for `meta` at `(api_version, kind, namespace, name)` as
+    /// seen by the observer of `api_version`.
+    ///
+    /// Withdraws `api_version`'s observation of `meta.uid` (when non-empty)
+    /// AND also withdraws `api_version`'s observation of any non-stale
+    /// predecessor UID still indexed at those coordinates (so `Deleted(B)`
+    /// after a UID-less replacement never leaves prior blocking UID `A` alive
+    /// at the same coordinates).
+    pub fn observe_deleted_for(
+        &mut self,
+        api_version: &str,
+        kind: &str,
+        meta: &ObjectMeta,
+    ) -> Vec<GcKey> {
+        let mut out = Vec::new();
+        if !meta.uid.is_empty() {
+            out.extend(self.observe_deleted_by(api_version, meta));
+        }
+        let key = coords_key(api_version, kind, &meta.namespace, &meta.name);
+        let predecessors: Vec<Arc<str>> = self
+            .by_coords
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|u| u.as_ref() != meta.uid.as_str())
+            .filter(|u| {
+                self.nodes
+                    .get(u.as_ref())
+                    .filter(|n| n.observed)
+                    .and_then(|n| n.observations.get(api_version))
+                    .is_some_and(|obs| !is_stale_rv(&meta.resource_version, &obs.resource_version))
+            })
+            .cloned()
+            .collect();
+        for uid in predecessors {
+            let gone = ObjectMeta {
+                uid: uid.to_string(),
+                namespace: meta.namespace.clone(),
+                name: meta.name.clone(),
+                ..ObjectMeta::default()
+            };
+            out.extend(self.observe_deleted_by(api_version, &gone));
+        }
+        out
+    }
+
+    /// Returns the non-empty `resourceVersion` currently observed by
+    /// `api_version` at `(api_version, kind, namespace, name)`, if any.
+    fn observed_rv_at(
+        &self,
+        api_version: &str,
+        kind: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Option<String> {
+        let key = coords_key(api_version, kind, namespace, name);
+        let mut best: Option<String> = None;
+        for uid in self.by_coords.get(&key).into_iter().flatten() {
+            let Some(rv) = self
+                .nodes
+                .get(uid.as_ref())
+                .filter(|n| n.observed)
+                .and_then(|n| n.observations.get(api_version))
+                .map(|o| o.resource_version.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            best = Some(match best {
+                None => rv.to_owned(),
+                Some(prev) => pick_newer_rv(&prev, rv),
+            });
+        }
+        best
+    }
+
+    /// Distinct `(api_version, kind, namespace, name)` coordinates referenced
+    /// by current dependents of virtual owner `uid` (falling back to the
+    /// virtual node's stored coordinates if none).
+    #[must_use]
+    pub(crate) fn virtual_owner_coords(&self, uid: &str) -> Vec<(String, String, String, String)> {
+        let Some(node) = self.nodes.get(uid) else {
+            return Vec::new();
+        };
+        let mut set: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+        for dep_uid in &node.dependents {
+            let Some(dep) = self.nodes.get(dep_uid.as_ref()) else {
+                continue;
+            };
+            for r in &dep.owners {
+                if r.uid == uid {
+                    set.insert((
+                        r.api_version.clone(),
+                        r.kind.clone(),
+                        dep.namespace.clone(),
+                        r.name.clone(),
+                    ));
+                }
+            }
+        }
+        if set.is_empty() && !node.name.is_empty() {
+            set.insert((
+                node.api_version.clone(),
+                node.kind.clone(),
+                node.namespace.clone(),
+                node.name.clone(),
+            ));
+        }
+        set.into_iter().collect()
+    }
+
+    /// Updates a still-virtual owner's stored coordinates once a live lookup
+    /// confirms `uid` exists at `(api_version, kind, namespace, name)`, and
+    /// returns work items for dependents whose reference to `uid` mismatches
+    /// those real coordinates (without removing any dependent edge).
+    pub(crate) fn confirm_virtual_owner(
+        &mut self,
+        uid: &str,
+        api_version: &str,
+        kind: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Vec<GcKey> {
+        let Some(node) = self.nodes.get_mut(uid) else {
+            return Vec::new();
+        };
+        if !node.observed {
+            node.api_version = api_version.to_owned();
+            node.kind = kind.to_owned();
+            node.namespace = namespace.to_owned();
+            node.name = name.to_owned();
+        }
+        let dependents: Vec<Arc<str>> = node.dependents.iter().cloned().collect();
+        let real = GcNode {
+            api_version: api_version.to_owned(),
+            kind: kind.to_owned(),
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            ..GcNode::default()
+        };
+        let mut verify = Vec::new();
+        for dep_uid in dependents {
+            if dep_uid.as_ref() == uid {
+                continue;
+            }
+            let Some(dep) = self.nodes.get(dep_uid.as_ref()) else {
+                continue;
+            };
+            let cross_ns = !namespace.is_empty() && dep.namespace != namespace;
+            let has_mismatch = dep
+                .owners
+                .iter()
+                .filter(|r| r.uid == uid)
+                .any(|r| cross_ns || !ref_matches_node(r, &real));
+            if has_mismatch {
+                verify.push(GcKey::Delete(dep_uid));
+            }
+        }
+        verify
+    }
+
+    /// Returns work items for dependents of `uid` that reference any
+    /// coordinate in `absent` (without removing the virtual node or its edges).
+    pub(crate) fn dependents_referencing_coords(
+        &self,
+        uid: &str,
+        absent: &BTreeSet<(String, String, String, String)>,
+    ) -> Vec<GcKey> {
+        if absent.is_empty() {
+            return Vec::new();
+        }
+        let Some(node) = self.nodes.get(uid) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for dep_uid in &node.dependents {
+            if dep_uid.as_ref() == uid {
+                continue;
+            }
+            let Some(dep) = self.nodes.get(dep_uid.as_ref()) else {
+                continue;
+            };
+            let matches_absent = dep.owners.iter().any(|r| {
+                r.uid == uid
+                    && absent.contains(&(
+                        r.api_version.clone(),
+                        r.kind.clone(),
+                        dep.namespace.clone(),
+                        r.name.clone(),
+                    ))
+            });
+            if matches_absent {
+                out.push(GcKey::Delete(Arc::clone(dep_uid)));
+            }
+        }
+        out
+    }
     /// Upstream *virtual* delete event: a live lookup proved `uid` absent
     /// (or recreated under a different UID). Returns one work item per
     /// dependent (never `uid` itself, so an absent self-referencing node can
@@ -860,7 +1103,14 @@ impl DependencyGraph {
         let group = api_group(api_version);
         self.nodes
             .values()
-            .filter(|n| !n.observed && n.kind == kind && api_group(&n.api_version) == group)
+            .filter(|n| {
+                !n.observed
+                    && ((n.kind == kind && api_group(&n.api_version) == group)
+                        || self
+                            .virtual_owner_coords(&n.uid)
+                            .iter()
+                            .any(|(av, k, _, _)| k == kind && api_group(av) == group))
+            })
             .map(|n| GcKey::Delete(Arc::clone(&n.uid)))
             .collect()
     }
@@ -993,6 +1243,52 @@ pub struct GcStats {
 /// Callback enqueuing a work item onto the collector's active workqueue.
 pub type GcEnqueue = Arc<dyn Fn(GcKey) + Send + Sync>;
 
+type TypedCacheLookup =
+    Arc<dyn Fn(&[(String, String)]) -> Option<(u64, Vec<Option<ObjectMeta>>)> + Send + Sync>;
+type TypedCacheGen = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+#[derive(Clone)]
+struct TypedCacheHandle {
+    lookup: TypedCacheLookup,
+    generation: TypedCacheGen,
+}
+
+/// Coordinates key for one gated typed-informer object in [`GcState::typed_uidless`].
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct TypedGateKey {
+    api_version: String,
+    kind: String,
+    namespace: String,
+    name: String,
+}
+
+impl TypedGateKey {
+    fn new(api_version: &str, kind: &str, meta: &ObjectMeta) -> Self {
+        Self {
+            api_version: api_version.to_owned(),
+            kind: kind.to_owned(),
+            namespace: meta.namespace.clone(),
+            name: meta.name.clone(),
+        }
+    }
+}
+
+/// State tracked for one UID-less typed-informer coordinate in
+/// [`GcState::typed_uidless`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TypedGate {
+    /// Newest numeric `resourceVersion` carried by a UID-less delivery (`None`
+    /// when the UID-less delivery had an empty or opaque RV).
+    pub(crate) gate_rv: Option<u64>,
+    /// Non-empty `resourceVersion` already observed at these coordinates
+    /// BEFORE the UID-less delivery arrived (from the graph or `old`). When
+    /// `gate_rv` is `None`, replaying this exact (or older) RV can NEVER
+    /// reopen the gate.
+    pub(crate) pre_gate_rv: Option<String>,
+    /// Typed informer store `generation()` at the time this gate was raised.
+    pub(crate) raised_gen: Option<u64>,
+}
+
 /// Shared GC state handle (graph + counters).
 #[derive(Clone, Default)]
 pub struct GcState {
@@ -1016,12 +1312,14 @@ pub struct GcState {
     /// before a registration's gate is raised, or it observes the raised
     /// gate and is aborted — never in between.
     gate: Arc<Mutex<()>>,
-    /// Typed-informer objects (`apiVersion|kind|namespace|name`) last
-    /// delivered WITHOUT `metadata.uid`, each with the NEWEST numeric
-    /// `resourceVersion` such a delivery carried (`None` when none was
-    /// numeric). While any is present the collector is gated exactly like
-    /// an unsynced monitor; see [`typed_gate_clears`].
-    typed_uidless: Arc<Mutex<BTreeMap<String, Option<u64>>>>,
+    /// Typed-informer objects last delivered WITHOUT `metadata.uid`, keyed by
+    /// `(apiVersion, kind, namespace, name)`. While any is present the
+    /// collector is gated exactly like an unsynced monitor; see
+    /// [`typed_gate_clears`] and [`Self::reconcile_typed_gates`].
+    typed_uidless: Arc<Mutex<BTreeMap<TypedGateKey, TypedGate>>>,
+    /// Registered typed informer cache handles (`(apiVersion, kind)`) used to
+    /// reconcile `typed_uidless` after a clean full relist or live deletion.
+    typed_caches: Arc<Mutex<BTreeMap<(String, String), TypedCacheHandle>>>,
     /// Test seam: the next finalizer dispatch parks on this before its
     /// final gate check (see [`Self::pause_next_finalize_dispatch`]).
     dispatch_pause: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
@@ -1144,29 +1442,44 @@ impl GcState {
         old: Option<&ObjectMeta>,
         deleted: bool,
     ) -> Vec<GcKey> {
-        let key = typed_gate_key(api_version, kind, meta);
+        let key = TypedGateKey::new(api_version, kind, meta);
+        let raised_gen = if !deleted && meta.uid.is_empty() {
+            self.typed_cache_gen(api_version, kind)
+        } else {
+            None
+        };
         let mut gates = self
             .typed_uidless
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !deleted && meta.uid.is_empty() {
-            self.raise_typed_gate(&mut gates, key, &meta.resource_version);
+            let pre_gate_rv = self.pre_gate_rv_for(api_version, kind, meta, old);
+            self.raise_typed_gate(
+                &mut gates,
+                key,
+                &meta.resource_version,
+                pre_gate_rv,
+                raised_gen,
+            );
             return Vec::new();
         }
+        let was_gated = gates.contains_key(&key);
         if !deleted
             && gates
                 .get(&key)
-                .is_some_and(|gate| !typed_gate_clears(*gate, &meta.resource_version))
+                .is_some_and(|gate| !typed_gate_clears(gate, &meta.resource_version))
         {
             return Vec::new();
         }
-        let (accepted, keys) = self.with_graph(|g| match (deleted, meta.uid.is_empty()) {
-            (true, true) => (
-                true,
-                g.observe_deleted_at(api_version, kind, &meta.namespace, &meta.name),
-            ),
-            (true, false) => (true, g.observe_deleted_by(api_version, meta)),
-            (false, _) => g.observe_checked(meta, old, api_version, kind),
+        // When a coordinate was gated under `typed_uidless`, ignore `old` so
+        // UID repair on `Modified` always triggers orphan / foreground work.
+        let effective_old = if was_gated { None } else { old };
+        let (accepted, keys) = self.with_graph(|g| {
+            if deleted {
+                (true, g.observe_deleted_for(api_version, kind, meta))
+            } else {
+                g.observe_checked(meta, effective_old, api_version, kind)
+            }
         });
         if accepted && gates.remove(&key).is_some() && gates.is_empty() {
             self.monitor_synced();
@@ -1174,23 +1487,250 @@ impl GcState {
         keys
     }
 
+    fn pre_gate_rv_for(
+        &self,
+        api_version: &str,
+        kind: &str,
+        meta: &ObjectMeta,
+        old: Option<&ObjectMeta>,
+    ) -> Option<String> {
+        let from_graph =
+            self.with_graph(|g| g.observed_rv_at(api_version, kind, &meta.namespace, &meta.name));
+        let from_old = old
+            .map(|o| o.resource_version.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        match (from_graph, from_old) {
+            (Some(a), Some(b)) => Some(pick_newer_rv(&a, &b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn register_typed_cache(
+        &self,
+        api_version: &str,
+        kind: &str,
+        lookup: TypedCacheLookup,
+        generation: TypedCacheGen,
+    ) {
+        self.typed_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                (api_version.to_owned(), kind.to_owned()),
+                TypedCacheHandle { lookup, generation },
+            );
+    }
+
+    fn typed_cache_gen(&self, api_version: &str, kind: &str) -> Option<u64> {
+        let gen_fn = self
+            .typed_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(api_version.to_owned(), kind.to_owned()))
+            .map(|h| Arc::clone(&h.generation));
+        gen_fn.map(|f| f())
+    }
+
+    /// Reconciles any active `typed_uidless` gates against their registered
+    /// typed informers' current synced cache snapshots once a newer snapshot
+    /// (live deletion or clean full relist) has committed to the store.
+    ///
+    /// Any gated coordinate that is absent from the newer synced snapshot is
+    /// withdrawn from the graph and removed from `typed_uidless`; any gated
+    /// coordinate now carrying a valid UID is applied to the graph before its
+    /// gate entry is lowered.
+    pub fn reconcile_typed_gates(&self) {
+        let caches: BTreeMap<(String, String), TypedCacheLookup> = self
+            .typed_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, h)| (k.clone(), Arc::clone(&h.lookup)))
+            .collect();
+        if caches.is_empty() {
+            return;
+        }
+        let mut enq = Vec::new();
+        {
+            let mut gates = self
+                .typed_uidless
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if gates.is_empty() {
+                return;
+            }
+            let mut by_kind: BTreeMap<(String, String), Vec<TypedGateKey>> = BTreeMap::new();
+            for key in gates.keys() {
+                by_kind
+                    .entry((key.api_version.clone(), key.kind.clone()))
+                    .or_default()
+                    .push(key.clone());
+            }
+            let was_non_empty = !gates.is_empty();
+            for ((api_version, kind), keys_for_kind) in by_kind {
+                let Some(lookup) = caches.get(&(api_version.clone(), kind.clone())) else {
+                    continue;
+                };
+                let coords: Vec<(String, String)> = keys_for_kind
+                    .iter()
+                    .map(|k| (k.namespace.clone(), k.name.clone()))
+                    .collect();
+                let Some((snap_gen, found)) = lookup(&coords) else {
+                    continue;
+                };
+                for (gate_key, maybe_meta) in keys_for_kind.into_iter().zip(found) {
+                    let should_reconcile = gates
+                        .get(&gate_key)
+                        .and_then(|g| g.raised_gen)
+                        .is_some_and(|rg| snap_gen > rg);
+                    if !should_reconcile {
+                        continue;
+                    }
+                    match maybe_meta {
+                        None => {
+                            let k = self.with_graph(|g| {
+                                g.observe_deleted_at(
+                                    &api_version,
+                                    &kind,
+                                    &gate_key.namespace,
+                                    &gate_key.name,
+                                )
+                            });
+                            enq.extend(k);
+                            gates.remove(&gate_key);
+                        }
+                        Some(meta) if !meta.uid.is_empty() => {
+                            let (accepted, k) = self.with_graph(|g| {
+                                g.observe_checked(&meta, None, &api_version, &kind)
+                            });
+                            enq.extend(k);
+                            if accepted {
+                                gates.remove(&gate_key);
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            if was_non_empty && gates.is_empty() {
+                self.monitor_synced();
+            }
+        }
+        self.enqueue_all(enq);
+    }
+
+    /// Reconciles `typed_uidless` for `(api_version, kind)` against a full
+    /// relist snapshot `present`.
+    ///
+    /// If ANY item in `present` lacks a UID, the relist is NOT clean: gates
+    /// are raised for the UID-less items and no existing gate entries are
+    /// cleared. When EVERY item in `present` carries a non-empty UID (clean
+    /// full relist), every gated entry for `(api_version, kind)` is either
+    /// applied from `present` (if still present) or withdrawn and cleared (if
+    /// absent from the clean relist).
+    pub fn reconcile_typed_relist(
+        &self,
+        api_version: &str,
+        kind: &str,
+        present: &[ObjectMeta],
+    ) -> Vec<GcKey> {
+        let raised_gen = self.typed_cache_gen(api_version, kind);
+        let mut gates = self
+            .typed_uidless
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut any_uidless = false;
+        for meta in present {
+            if meta.uid.is_empty() {
+                any_uidless = true;
+                let key = TypedGateKey::new(api_version, kind, meta);
+                let pre_gate_rv = self.pre_gate_rv_for(api_version, kind, meta, None);
+                self.raise_typed_gate(
+                    &mut gates,
+                    key,
+                    &meta.resource_version,
+                    pre_gate_rv,
+                    raised_gen,
+                );
+            }
+        }
+        if any_uidless {
+            return Vec::new();
+        }
+        let present_by_coords: HashMap<(&str, &str), &ObjectMeta> = present
+            .iter()
+            .map(|m| ((m.namespace.as_str(), m.name.as_str()), m))
+            .collect();
+        let matching_keys: Vec<TypedGateKey> = gates
+            .keys()
+            .filter(|k| k.api_version == api_version && k.kind == kind)
+            .cloned()
+            .collect();
+        let was_non_empty = !gates.is_empty();
+        let mut out = Vec::new();
+        for gate_key in matching_keys {
+            match present_by_coords.get(&(gate_key.namespace.as_str(), gate_key.name.as_str())) {
+                Some(meta) => {
+                    let (accepted, keys) =
+                        self.with_graph(|g| g.observe_checked(meta, None, api_version, kind));
+                    out.extend(keys);
+                    if accepted {
+                        gates.remove(&gate_key);
+                    }
+                }
+                None => {
+                    let keys = self.with_graph(|g| {
+                        g.observe_deleted_at(api_version, kind, &gate_key.namespace, &gate_key.name)
+                    });
+                    out.extend(keys);
+                    gates.remove(&gate_key);
+                }
+            }
+        }
+        if was_non_empty && gates.is_empty() {
+            self.monitor_synced();
+        }
+        out
+    }
+
     /// Raises (or tightens) the typed-integrity gate entry `key` for a
     /// UID-less delivery at `resource_version`.
     fn raise_typed_gate(
         &self,
-        gates: &mut BTreeMap<String, Option<u64>>,
-        key: String,
+        gates: &mut BTreeMap<TypedGateKey, TypedGate>,
+        key: TypedGateKey,
         resource_version: &str,
+        pre_gate_rv: Option<String>,
+        raised_gen: Option<u64>,
     ) {
         let rv = resource_version.parse::<u64>().ok();
         match gates.get_mut(&key) {
             Some(gate) => {
                 if let Some(rv) = rv {
-                    *gate = Some(gate.map_or(rv, |g| g.max(rv)));
+                    gate.gate_rv = Some(gate.gate_rv.map_or(rv, |g| g.max(rv)));
+                }
+                if let Some(prev) = pre_gate_rv {
+                    gate.pre_gate_rv = Some(match gate.pre_gate_rv.as_deref() {
+                        Some(existing) => pick_newer_rv(existing, &prev),
+                        None => prev,
+                    });
+                }
+                if let Some(rg) = raised_gen {
+                    gate.raised_gen = Some(gate.raised_gen.map_or(rg, |cur| cur.max(rg)));
                 }
             }
             None => {
-                gates.insert(key, rv);
+                gates.insert(
+                    key,
+                    TypedGate {
+                        gate_rv: rv,
+                        pre_gate_rv,
+                        raised_gen,
+                    },
+                );
                 self.stats
                     .integrity_violations
                     .fetch_add(1, Ordering::Relaxed);
@@ -1223,19 +1763,31 @@ impl GcState {
         meta: &ObjectMeta,
         deleted: bool,
     ) {
-        let key = typed_gate_key(api_version, kind, meta);
+        let key = TypedGateKey::new(api_version, kind, meta);
+        let raised_gen = if !deleted && meta.uid.is_empty() {
+            self.typed_cache_gen(api_version, kind)
+        } else {
+            None
+        };
         let mut gates = self
             .typed_uidless
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !deleted && meta.uid.is_empty() {
-            self.raise_typed_gate(&mut gates, key, &meta.resource_version);
+            let pre_gate_rv = self.pre_gate_rv_for(api_version, kind, meta, None);
+            self.raise_typed_gate(
+                &mut gates,
+                key,
+                &meta.resource_version,
+                pre_gate_rv,
+                raised_gen,
+            );
             return;
         }
         let clears = deleted
             || gates
                 .get(&key)
-                .is_some_and(|gate| typed_gate_clears(*gate, &meta.resource_version));
+                .is_some_and(|gate| typed_gate_clears(gate, &meta.resource_version));
         if clears && gates.remove(&key).is_some() && gates.is_empty() {
             self.monitor_synced();
         }
@@ -1329,18 +1881,41 @@ impl GcState {
     }
 }
 
-/// Typed-integrity gate key (`apiVersion|kind|namespace|name`).
-fn typed_gate_key(api_version: &str, kind: &str, meta: &ObjectMeta) -> String {
-    format!("{api_version}|{kind}|{}|{}", meta.namespace, meta.name)
+/// `true` when a UID-bearing observation at `resource_version` may lower a
+/// typed-integrity gate raised by a UID-less delivery:
+///
+/// * When the UID-less delivery carried a numeric RV (`gate.gate_rv = Some(g)`),
+///   only a numeric RV `>= g` clears the gate (fail closed on older or
+///   unordered/opaque replays).
+/// * When the UID-less delivery carried NO numeric RV (`gate.gate_rv = None`),
+///   if a non-empty `pre_gate_rv` was already observed at these coordinates:
+///   - numeric `pre_gate_rv = p` requires a STRICTLY newer numeric RV (`> p`),
+///     so replaying the pre-corruption RV (e.g. `10`) NEVER reopens the gate;
+///   - opaque `pre_gate_rv` requires a non-empty DIFFERENT RV (`!= pre_gate_rv`).
+/// * Otherwise (neither numeric `gate_rv` nor prior `pre_gate_rv`), a live
+///   UID-bearing observation clears the gate.
+#[must_use]
+pub(crate) fn typed_gate_clears(gate: &TypedGate, resource_version: &str) -> bool {
+    if let Some(g) = gate.gate_rv {
+        return resource_version.parse::<u64>().is_ok_and(|rv| rv >= g);
+    }
+    if let Some(prev) = gate.pre_gate_rv.as_deref().filter(|s| !s.is_empty()) {
+        if let Ok(prev_num) = prev.parse::<u64>() {
+            return resource_version
+                .parse::<u64>()
+                .is_ok_and(|rv| rv > prev_num);
+        }
+        return !resource_version.is_empty() && resource_version != prev;
+    }
+    true
 }
 
-/// `true` when a UID-bearing observation at `resource_version` may lower a
-/// typed-integrity gate raised by a UID-less delivery at `gate`: always
-/// when the gate's RV was not numeric, otherwise only for a numeric RV at
-/// least as new (fail closed: a stale or unordered replay keeps it shut).
-#[must_use]
-pub(crate) fn typed_gate_clears(gate: Option<u64>, resource_version: &str) -> bool {
-    gate.is_none_or(|g| resource_version.parse::<u64>().is_ok_and(|rv| rv >= g))
+/// Outcome of reading an observed node across all served versions of its kind.
+enum ObservedFetch {
+    Present(Box<ObjectMeta>, String),
+    Absent,
+    UnknownKind,
+    Uncertain,
 }
 
 /// Outcome of a live owner lookup.
@@ -1648,11 +2223,16 @@ where
     async fn delete_node(
         &self,
         node: &GcNode,
+        api_version: &str,
         latest: &ObjectMeta,
         policy: &str,
     ) -> Result<ReconcileAction, ControllerError> {
-        let Some(info) = self.resolve(&node.api_version, &node.kind) else {
-            return Ok(ReconcileAction::Done);
+        let Some(info) = self.resolve(api_version, &node.kind) else {
+            return Ok(if self.fetch_same_uid(node).await?.is_some() {
+                ReconcileAction::Requeue
+            } else {
+                ReconcileAction::Done
+            });
         };
         if latest.resource_version.is_empty() {
             // Fail closed: a UID-only DELETE would let an adoption racing
@@ -1680,7 +2260,15 @@ where
             .await
         {
             Ok(_) => Ok(ReconcileAction::Done),
-            Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
+            Err(e) if is_not_found(&e) => {
+                // The addressed version may have retired right before DELETE
+                // while another version still serves the same UID.
+                Ok(if self.fetch_same_uid(node).await?.is_some() {
+                    ReconcileAction::Requeue
+                } else {
+                    ReconcileAction::Done
+                })
+            }
             Err(e) if is_conflict(&e) => {
                 if self.fetch_same_uid(node).await?.is_none() {
                     return Ok(ReconcileAction::Done);
@@ -2033,6 +2621,130 @@ where
         out
     }
 
+    /// Resolves an OBSERVED node across its primary `api_version` and every
+    /// surviving alternate served version of `(group, kind)` so a retired
+    /// primary version (`404` / unregistered) never drops a live object or
+    /// stalls owner-reference cleanup on a surviving version.
+    async fn fetch_observed_for_delete(
+        &self,
+        node: &GcNode,
+    ) -> Result<ObservedFetch, ControllerError> {
+        let mut resolved = match self
+            .lookup(&node.api_version, &node.kind, &node.namespace, &node.name)
+            .await?
+        {
+            Lookup::Present(m) if m.uid == *node.uid => {
+                return Ok(ObservedFetch::Present(m, node.api_version.clone()));
+            }
+            Lookup::Present(_) => return Ok(ObservedFetch::Absent),
+            Lookup::Uncertain => return Ok(ObservedFetch::Uncertain),
+            Lookup::Absent | Lookup::CrossScope => true,
+            Lookup::UnknownKind => false,
+        };
+        for version in self.alternate_versions(&node.uid, &node.api_version, &node.kind) {
+            match self
+                .lookup(&version, &node.kind, &node.namespace, &node.name)
+                .await?
+            {
+                Lookup::Present(m) if m.uid == *node.uid => {
+                    return Ok(ObservedFetch::Present(m, version));
+                }
+                Lookup::Uncertain => return Ok(ObservedFetch::Uncertain),
+                Lookup::Present(_) | Lookup::Absent | Lookup::CrossScope => resolved = true,
+                Lookup::UnknownKind => {}
+            }
+        }
+        Ok(if resolved {
+            ObservedFetch::Absent
+        } else {
+            ObservedFetch::UnknownKind
+        })
+    }
+
+    /// Resolves a VIRTUAL (not yet observed) owner across ALL distinct
+    /// `(api_version, kind, namespace, name)` coordinates referenced by its
+    /// dependents, across all served versions of each kind.
+    ///
+    /// Only removes the virtual node when EVERY distinct referenced coordinate
+    /// (re-checked atomically under the graph lock so a concurrently arriving
+    /// dependent with a new coordinate is never dropped) is absent or
+    /// UID-mismatched across all served versions.
+    async fn resolve_virtual_owner(&self, uid: &str) -> Result<ReconcileAction, ControllerError> {
+        let mut checked: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+        let mut absent: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+        let mut any_uncertain = false;
+        let mut any_kept_unverified = false;
+
+        for _ in 0..PATCH_RETRIES {
+            let pending: Vec<(String, String, String, String)> = self.state.with_graph(|g| {
+                let Some(n) = g.nodes.get(uid) else {
+                    return Vec::new();
+                };
+                if n.observed {
+                    return Vec::new();
+                }
+                g.virtual_owner_coords(uid)
+                    .into_iter()
+                    .filter(|c| !checked.contains(c))
+                    .collect()
+            });
+            if pending.is_empty() {
+                break;
+            }
+            for coord in pending {
+                let (av, kind, ns, name) = &coord;
+                match self.lookup_any_version(uid, av, kind, ns, name).await? {
+                    Lookup::Present(m) if m.uid == uid => {
+                        let verify = self.state.with_graph(|g| {
+                            g.confirm_virtual_owner(uid, av, kind, &m.namespace, &m.name)
+                        });
+                        self.state.enqueue_all(verify);
+                        return Ok(ReconcileAction::Done);
+                    }
+                    Lookup::Uncertain => any_uncertain = true,
+                    Lookup::UnknownKind | Lookup::CrossScope => any_kept_unverified = true,
+                    Lookup::Absent | Lookup::Present(_) => {
+                        absent.insert(coord.clone());
+                    }
+                }
+                checked.insert(coord);
+            }
+        }
+
+        if any_uncertain {
+            return Ok(ReconcileAction::Requeue);
+        }
+        if any_kept_unverified {
+            let verify = self
+                .state
+                .with_graph(|g| g.dependents_referencing_coords(uid, &absent));
+            self.state.enqueue_all(verify);
+            return Ok(ReconcileAction::Done);
+        }
+        let removal = self.state.with_graph(|g| {
+            let Some(n) = g.nodes.get(uid) else {
+                return Some(Vec::new());
+            };
+            if n.observed {
+                return Some(Vec::new());
+            }
+            if g.virtual_owner_coords(uid)
+                .iter()
+                .any(|c| !checked.contains(c))
+            {
+                return None;
+            }
+            Some(g.remove_virtual(uid))
+        });
+        match removal {
+            Some(keys) => {
+                self.state.enqueue_all(keys);
+                Ok(ReconcileAction::Done)
+            }
+            None => Ok(ReconcileAction::Requeue),
+        }
+    }
+
     /// Upstream `attemptToDeleteItem`.
     async fn attempt_to_delete(
         &self,
@@ -2045,42 +2757,19 @@ where
         if node.being_deleted && !node.deleting_dependents {
             return Ok(ReconcileAction::Done);
         }
-        // A VIRTUAL owner is resolved across every served version of its
-        // group + kind: its reference may name a version that is retired or
-        // was never discovered (`UnknownKind`) while another one serves —
-        // or proves absent — the same object. Only when NO version of the
-        // group + kind is served is it left alone (its dependents stay
-        // solid).
-        let latest = if node.observed {
-            self.lookup(&node.api_version, &node.kind, &node.namespace, &node.name)
-                .await?
-        } else {
-            self.lookup_any_version(
-                &node.uid,
-                &node.api_version,
-                &node.kind,
-                &node.namespace,
-                &node.name,
-            )
-            .await?
-        };
-        let meta = match latest {
-            Lookup::UnknownKind => return Ok(ReconcileAction::Done),
-            Lookup::Uncertain => return Ok(ReconcileAction::Requeue),
-            Lookup::Present(m) if m.uid == *node.uid => m,
-            // `CrossScope`: a cluster-scoped dependent's namespaced owner —
-            // the dependents are re-classified and kept as uncollectable.
-            Lookup::Absent | Lookup::Present(_) | Lookup::CrossScope => {
-                // Absent or recreated under another UID: virtual delete event.
-                // Every dependent becomes an independent work item.
+        if !node.observed {
+            return self.resolve_virtual_owner(uid).await;
+        }
+        let (meta, active_version) = match self.fetch_observed_for_delete(&node).await? {
+            ObservedFetch::UnknownKind => return Ok(ReconcileAction::Done),
+            ObservedFetch::Uncertain => return Ok(ReconcileAction::Requeue),
+            ObservedFetch::Present(m, v) => (m, v),
+            ObservedFetch::Absent => {
                 let keys = self.state.with_graph(|g| g.remove_virtual(uid));
                 self.state.enqueue_all(keys);
                 return Ok(ReconcileAction::Done);
             }
         };
-        if !node.observed {
-            return Ok(ReconcileAction::Done);
-        }
         if meta.resource_version.is_empty() {
             // Unverifiable read: every write below is preconditioned on it.
             self.note_unverifiable();
@@ -2106,26 +2795,26 @@ where
             if c.dangling.is_empty() && c.waiting.is_empty() {
                 return Ok(ReconcileAction::Done);
             }
-            let drop: Vec<&str> = c
-                .dangling
-                .iter()
-                .chain(c.waiting.iter())
-                .map(|r| r.uid.as_str())
-                .collect();
+            let drop_refs: Vec<&OwnerReference> =
+                c.dangling.iter().chain(c.waiting.iter()).collect();
             let keep: Vec<OwnerReference> = meta
                 .owner_references
                 .iter()
-                .filter(|r| !drop.contains(&r.uid.as_str()))
+                .filter(|r| !drop_refs.iter().any(|d| same_owner_ref_entry(r, d)))
                 .cloned()
                 .collect();
+            if keep.len() == meta.owner_references.len() {
+                return Ok(ReconcileAction::Done);
+            }
             // Computed from `meta`: the `resourceVersion` precondition makes a
             // concurrent ownerReference change fail with 409 → requeue and
             // reclassify against fresh state. A `404` (the addressed version
-            // retired after the read) is re-decided, never assumed done.
+            // retired after the read) is re-decided across all surviving
+            // served versions, never assumed done.
             return match self
                 .patch_meta(
                     &node,
-                    &node.api_version,
+                    &active_version,
                     owner_refs_patch(&keep, &node.uid, &meta.resource_version),
                     None,
                 )
@@ -2149,7 +2838,9 @@ where
                     .fetch_add(1, Ordering::Relaxed);
                 self.unblock(dep, &node.uid).await?;
             }
-            return self.delete_node(&node, &meta, "Foreground").await;
+            return self
+                .delete_node(&node, &active_version, &meta, "Foreground")
+                .await;
         }
         let policy = if has_finalizer(&meta, FINALIZER_ORPHAN) {
             "Orphan"
@@ -2158,7 +2849,8 @@ where
         } else {
             "Background"
         };
-        self.delete_node(&node, &meta, policy).await
+        self.delete_node(&node, &active_version, &meta, policy)
+            .await
     }
 
     /// Upstream `attemptToOrphanWorker` / `orphanDependents`.
@@ -2203,6 +2895,9 @@ where
         key: GcKey,
         _ctx: &ReconcileContext,
     ) -> Result<ReconcileAction, ControllerError> {
+        if !self.state.monitors_synced() {
+            self.state.reconcile_typed_gates();
+        }
         // Epoch FIRST, gate second: a registration racing this check either
         // shows up as an unsynced gate here or as an epoch change right
         // before any GC finalizer is removed.
@@ -2228,6 +2923,33 @@ pub fn watch_kind<T, C, S>(
     S: WriteSink + Clone + 'static,
 {
     let state = ctrl.reconciler().state();
+    let lister_lookup = informer.lister();
+    let lister_gen = informer.lister();
+    let inf_synced = informer.clone();
+    state.register_typed_cache(
+        T::API_VERSION,
+        T::KIND,
+        Arc::new(move |coords: &[(String, String)]| {
+            if !inf_synced.has_synced() {
+                return None;
+            }
+            let snap = lister_lookup.snapshot();
+            let snap_gen = snap.generation();
+            let found = coords
+                .iter()
+                .map(|(ns, name)| {
+                    let obj = if <Kube<T> as ResourceObject>::is_namespaced() {
+                        snap.get(ns, name)
+                    } else {
+                        snap.get_cluster(name)
+                    };
+                    obj.map(|o| o.meta().clone())
+                })
+                .collect();
+            Some((snap_gen, found))
+        }),
+        Arc::new(move || lister_gen.generation()),
+    );
     ctrl.watch_informer_many(informer, move |ev| {
         // UID-less objects can not enter the graph: gate the collector
         // until a later observation replaces them (fail closed); the gate
@@ -2237,7 +2959,11 @@ pub fn watch_kind<T, C, S>(
             InformerEvent::Modified { old, new } => (new.meta(), Some(old.meta()), false),
             InformerEvent::Deleted(o) => (o.meta(), None, true),
         };
-        state.observe_typed(T::API_VERSION, T::KIND, meta, old, deleted)
+        let keys = state.observe_typed(T::API_VERSION, T::KIND, meta, old, deleted);
+        if !state.monitors_synced() {
+            state.reconcile_typed_gates();
+        }
+        keys
     });
 }
 
@@ -3072,13 +3798,6 @@ mod tests {
                 1
             );
         }
-        // Gate RV bookkeeping: the newest numeric RV wins.
-        assert!(typed_gate_clears(None, ""));
-        assert!(typed_gate_clears(None, "x"));
-        assert!(typed_gate_clears(Some(11), "11"));
-        assert!(typed_gate_clears(Some(11), "12"));
-        assert!(!typed_gate_clears(Some(11), "10"));
-        assert!(!typed_gate_clears(Some(11), "opaque"));
         let state = GcState::default();
         let mut blank = meta("c", &[]);
         blank.uid.clear();
@@ -3097,9 +3816,9 @@ mod tests {
         state.observe_typed("v1", "ConfigMap", &c, None, false);
         assert!(state.monitors_synced());
         assert_eq!(state.stats.integrity_violations.load(Ordering::Relaxed), 1);
-        // Even when the UID-less event carries no numeric RV, a stale replay
-        // rejected by the graph (older than the already-observed RV) never
-        // lowers the gate.
+        // Even when the UID-less event carries no numeric RV, replaying an
+        // older OR equal (already-seen pre-corruption) RV must NEVER clear the
+        // gate — only a strictly newer RV (or clean relist / deletion) may.
         let mut blank_no_rv = meta("c", &[]);
         blank_no_rv.uid.clear();
         state.observe_typed("v1", "ConfigMap", &blank_no_rv, None, false);
@@ -3113,7 +3832,44 @@ mod tests {
         );
         "13".clone_into(&mut stale_c.resource_version);
         state.observe_typed("v1", "ConfigMap", &stale_c, None, false);
+        assert!(
+            !state.monitors_synced(),
+            "replayed pre-corruption RV 13 must not clear gate"
+        );
+        "14".clone_into(&mut stale_c.resource_version);
+        state.observe_typed("v1", "ConfigMap", &stale_c, None, false);
         assert!(state.monitors_synced());
+    }
+
+    #[test]
+    fn r7_p1_2_typed_gate_clears_rules() {
+        let gate_none = TypedGate::default();
+        let gate_11 = TypedGate {
+            gate_rv: Some(11),
+            ..TypedGate::default()
+        };
+        let gate_pre_10 = TypedGate {
+            pre_gate_rv: Some("10".to_owned()),
+            ..TypedGate::default()
+        };
+        let gate_pre_opaque = TypedGate {
+            pre_gate_rv: Some("opaque-a".to_owned()),
+            ..TypedGate::default()
+        };
+        assert!(typed_gate_clears(&gate_none, ""));
+        assert!(typed_gate_clears(&gate_none, "x"));
+        assert!(typed_gate_clears(&gate_11, "11"));
+        assert!(typed_gate_clears(&gate_11, "12"));
+        assert!(!typed_gate_clears(&gate_11, "10"));
+        assert!(!typed_gate_clears(&gate_11, "opaque"));
+        assert!(!typed_gate_clears(&gate_pre_10, "10"));
+        assert!(!typed_gate_clears(&gate_pre_10, "9"));
+        assert!(!typed_gate_clears(&gate_pre_10, ""));
+        assert!(!typed_gate_clears(&gate_pre_10, "opaque"));
+        assert!(typed_gate_clears(&gate_pre_10, "11"));
+        assert!(!typed_gate_clears(&gate_pre_opaque, ""));
+        assert!(!typed_gate_clears(&gate_pre_opaque, "opaque-a"));
+        assert!(typed_gate_clears(&gate_pre_opaque, "opaque-b"));
     }
 
     /// R6 P2-8 (Astra's exact sequence): blocking UID `A` observed, then a

@@ -2269,3 +2269,216 @@ fn controller_reuses_queue_and_fires_delayed_key_across_dropped_and_new_tokio_ru
         run2.await.unwrap().unwrap();
     });
 }
+
+/// Astra 6.2 R7 root cause (`controller.rs` startup-seed replay ordering):
+/// live informer events (opaque-RV replacement and deletion) delivered while
+/// startup seeding is in progress MUST NOT be followed by a stale replay of
+/// those keys from the startup lister snapshot.
+#[tokio::test(flavor = "current_thread")]
+async fn startup_seed_never_replays_stale_snapshot_after_live_event() {
+    struct NoopReconciler;
+    impl Reconciler<ObjectKey> for NoopReconciler {
+        async fn reconcile(
+            &self,
+            _key: ObjectKey,
+            _ctx: &ReconcileContext,
+        ) -> Result<ReconcileAction, ControllerError> {
+            Ok(ReconcileAction::Done)
+        }
+    }
+
+    let api_mock = MockClient::with_format(ContentFormat::Json);
+    let (watch_handle, watch_stream) = MockWatchStream::pair();
+    api_mock.enqueue_watch(watch_stream);
+
+    // Two full 64-item cooperative seed batches (`a-000..a-063`, `b-000..b-063`)
+    // followed by two target keys in batch 3 (`z-deleted`, `z-replaced`).
+    for (prefix, base) in [("a", 1u64), ("b", 100u64)] {
+        for idx in 0..64u64 {
+            let pod = TestPod {
+                meta: ObjectMeta {
+                    namespace: "default".to_owned(),
+                    name: format!("{prefix}-{idx:03}"),
+                    uid: format!("uid-{prefix}-{idx:03}"),
+                    resource_version: (base + idx).to_string(),
+                    ..ObjectMeta::default()
+                },
+                phase: "Running".to_owned(),
+            };
+            api_mock
+                .seed_object(
+                    &pod.object_ref().unwrap(),
+                    RawObject::from_body(pod.encode(ContentFormat::Json).unwrap())
+                        .with_resource_version((base + idx).to_string()),
+                )
+                .unwrap();
+        }
+    }
+    let orig_replaced = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-replaced".to_owned(),
+            uid: "uid-a".to_owned(),
+            resource_version: "opaque-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Running".to_owned(),
+    };
+    api_mock
+        .seed_object(
+            &orig_replaced.object_ref().unwrap(),
+            RawObject::from_body(orig_replaced.encode(ContentFormat::Json).unwrap())
+                .with_resource_version("opaque-1"),
+        )
+        .unwrap();
+    let orig_deleted = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-deleted".to_owned(),
+            uid: "uid-del".to_owned(),
+            resource_version: "opaque-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Running".to_owned(),
+    };
+    api_mock
+        .seed_object(
+            &orig_deleted.object_ref().unwrap(),
+            RawObject::from_body(orig_deleted.encode(ContentFormat::Json).unwrap())
+                .with_resource_version("opaque-1"),
+        )
+        .unwrap();
+
+    let inf_clock = InformerManualClock::paused();
+    let informer = SharedIndexInformer::<TestPod>::new(
+        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+    )
+    .unwrap();
+    let inf_shutdown = ShutdownController::new();
+    let inf_task = {
+        let inf = informer.clone();
+        let client = api_mock.clone();
+        let sig = inf_shutdown.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+    informer.wait_for_sync().await.unwrap();
+
+    let ctrl = Arc::new(
+        Controller::new(NoopReconciler, ControllerConfig::new("seed-order-ctrl")).unwrap(),
+    );
+    let batch1_done = Arc::new(tokio::sync::Notify::new());
+    let live_seen = Arc::new(tokio::sync::Notify::new());
+    type EventLog = Arc<Mutex<Vec<(&'static str, String, String, String)>>>;
+    let log: EventLog = Arc::new(Mutex::new(Vec::new()));
+    let count = Arc::new(AtomicUsize::new(0));
+
+    let b1 = Arc::clone(&batch1_done);
+    let ls = Arc::clone(&live_seen);
+    let log_cb = Arc::clone(&log);
+    let count_cb = Arc::clone(&count);
+    ctrl.watch_informer_many(&informer, move |ev| {
+        let tag = match ev {
+            rk_informer::InformerEvent::Added(_) => "Added",
+            rk_informer::InformerEvent::Modified { .. } => "Modified",
+            rk_informer::InformerEvent::Deleted(_) => "Deleted",
+            rk_informer::InformerEvent::Resync(_) => "Resync",
+        };
+        let m = ev.object().metadata();
+        if m.name.starts_with("z-") {
+            log_cb.lock().unwrap().push((
+                tag,
+                m.name.clone(),
+                m.uid.clone(),
+                m.resource_version.clone(),
+            ));
+            if tag == "Deleted" {
+                ls.notify_one();
+            }
+        }
+        if count_cb.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
+            b1.notify_one();
+        }
+        ObjectKey::from_meta(m, true).ok()
+    });
+
+    let ctrl_shut = ShutdownController::new();
+    let ctrl_task = {
+        let c = Arc::clone(&ctrl);
+        let sig = ctrl_shut.signal();
+        tokio::spawn(async move { c.run(sig).await })
+    };
+
+    // Wait for batch 1 (64 items) to finish, then push live replacement + live
+    // deletion for batch 3 keys while seeding is still yielded mid-flight.
+    tokio::time::timeout(Duration::from_secs(2), batch1_done.notified())
+        .await
+        .expect("batch 1 seeded");
+
+    let live_replaced = TestPod {
+        meta: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "z-replaced".to_owned(),
+            uid: "uid-b".to_owned(),
+            resource_version: "opaque-2".to_owned(),
+            ..ObjectMeta::default()
+        },
+        phase: "Succeeded".to_owned(),
+    };
+    watch_handle.push_event(ClientWatchEvent::Modified(
+        RawObject::from_body(live_replaced.encode(ContentFormat::Json).unwrap())
+            .with_resource_version("opaque-2"),
+    ));
+    watch_handle.push_event(ClientWatchEvent::Deleted(
+        RawObject::from_body(orig_deleted.encode(ContentFormat::Json).unwrap())
+            .with_resource_version("opaque-2"),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), live_seen.notified())
+        .await
+        .expect("live events delivered");
+
+    // Wait for seeding to finish all remaining batches and reconciles to run.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ctrl.stats().succeeded < 128 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("seeding and reconciles completed");
+
+    ctrl_shut.shutdown();
+    ctrl_task.await.unwrap().unwrap();
+    inf_shutdown.shutdown();
+    inf_task.await.unwrap().unwrap();
+
+    let entries = log.lock().unwrap().clone();
+    let replaced_events: Vec<_> = entries
+        .iter()
+        .filter(|(_, name, _, _)| name == "z-replaced")
+        .collect();
+    let deleted_events: Vec<_> = entries
+        .iter()
+        .filter(|(_, name, _, _)| name == "z-deleted")
+        .collect();
+
+    assert!(
+        !replaced_events.is_empty(),
+        "expected live replacement event for z-replaced"
+    );
+    assert_eq!(
+        replaced_events.last().map(|(_, _, _, rv)| rv.as_str()),
+        Some("opaque-2"),
+        "stale seed opaque-1 replayed after live opaque-RV replacement opaque-2: {replaced_events:?}"
+    );
+    assert!(
+        !replaced_events
+            .iter()
+            .any(|(tag, _, _, rv)| *tag == "Added" && rv == "opaque-1"),
+        "stale seed snapshot opaque-1 must not be delivered after live replacement: {replaced_events:?}"
+    );
+    assert_eq!(
+        deleted_events.last().map(|(tag, _, _, _)| *tag),
+        Some("Deleted"),
+        "stale seed replayed after live Deleted: {deleted_events:?}"
+    );
+}

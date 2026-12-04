@@ -415,10 +415,11 @@ async fn r4_p1_6_retired_reference_version_is_verified_through_survivor() {
 // P2-8 Switching to a surviving version re-enqueues the node
 // ---------------------------------------------------------------------------
 
-/// R4 P2-8: the blocker's live GET hits retired `v1` (`404`) BEFORE the v1
-/// monitor withdraws, ending its work item. When `v1` is withdrawn and the
-/// node switches to `v2`, it must be re-enqueued and collected through
-/// `v2`, so the foreground owner does not terminate forever.
+/// R4 P2-8 (upgraded by R7 P2-6): the blocker's live GET hits retired `v1`
+/// (`404`) BEFORE the `v1` monitor withdraws. The delete worker falls back to
+/// surviving `v2` immediately to collect the blocker, and when `v1` withdraws
+/// the node switches cleanly to `v2` so the foreground owner does not
+/// terminate forever once the blocker's finalizer is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r4_p2_8_version_switch_requeues_blocker_through_survivor() {
     let server = FakeServer::new();
@@ -466,19 +467,15 @@ async fn r4_p2_8_version_switch_requeues_blocker_through_survivor() {
         server.unserved_hits.load(Ordering::SeqCst) > hits
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!being_deleted(
-        &server,
-        "example.com",
-        "widgets",
-        "switch",
-        "w"
-    ));
+    eventually(&server, "switch", "blocker collected through v2", || {
+        being_deleted(&server, "example.com", "widgets", "switch", "w")
+    })
+    .await;
     assert!(has_foreground_finalizer(&server, "switch", "owner"));
     // The v1 watchers notice now: relist `404` -> withdraw -> switch to v2.
     server.unserve_version("example.com", "v1", "widgets");
-    eventually(&server, "switch", "blocker collected through v2", || {
-        being_deleted(&server, "example.com", "widgets", "switch", "w")
+    eventually(&server, "switch", "node switched to v2", || {
+        observed_through(&state, &w.uid).is_some_and(|(n, v)| n == 1 && v == "example.com/v2")
     })
     .await;
     assert!(has_foreground_finalizer(&server, "switch", "owner"));

@@ -8,6 +8,7 @@ use core::future::Future;
 use core::hash::Hash;
 use core::pin::Pin;
 use core::time::Duration;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -263,6 +264,66 @@ impl AtomicControllerStats {
 /// checking shutdown / lease validity.
 const SEED_YIELD_BATCH_SIZE: usize = 64;
 
+/// Coordinates key `(namespace, name)` used to serialize startup lister
+/// seeding against concurrent live informer deliveries for the same object.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SeedCoords {
+    namespace: String,
+    name: String,
+}
+
+fn seed_coords<T: ResourceObject>(obj: &T) -> SeedCoords {
+    let meta = obj.metadata();
+    SeedCoords {
+        namespace: if T::is_namespaced() {
+            meta.namespace.clone()
+        } else {
+            String::new()
+        },
+        name: meta.name.clone(),
+    }
+}
+
+/// Per-watched-informer delivery coordinator guaranteeing strict monotonic
+/// ordering between startup cache seeding and inline live informer events:
+///
+/// * Before `lister.list_all()` snapshots the cache, `active_run` is armed and
+///   `live_keys` is cleared.
+/// * Every inline informer callback acquires this mutex, records the object's
+///   [`SeedCoords`] in `live_keys` while a seed run is active, and runs the
+///   mapper while holding the lock.
+/// * Each seeded snapshot entry acquires the same mutex and is skipped if a
+///   live event for its [`SeedCoords`] has already been delivered during this
+///   seed run — otherwise its mapper runs strictly before any subsequent live
+///   event for that key.
+///
+/// Because `SharedIndexInformer` commits every mutation to its snapshot BEFORE
+/// invoking inline handlers, no snapshot entry can ever be replayed after a
+/// newer live update, replacement, or deletion (even when `resourceVersion`
+/// values are opaque or missing).
+#[derive(Default)]
+struct SeedTracker {
+    active_run: u64,
+    next_run: u64,
+    live_keys: HashSet<SeedCoords>,
+}
+
+struct SeedRunGuard {
+    tracker: Arc<Mutex<SeedTracker>>,
+    run_id: u64,
+}
+
+impl Drop for SeedRunGuard {
+    fn drop(&mut self) {
+        let mut state = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.active_run == self.run_id {
+            state.active_run = 0;
+            state.live_keys.clear();
+            state.live_keys.shrink_to_fit();
+        }
+    }
+}
+
 type GuardHandle = Box<dyn Any + Send + Sync>;
 type SyncWaitFuture = Pin<Box<dyn Future<Output = Result<(), ControllerError>> + Send>>;
 type SyncWaitFn = Arc<dyn Fn() -> SyncWaitFuture + Send + Sync>;
@@ -435,70 +496,16 @@ where
         T: ResourceObject,
         F: Fn(&InformerEvent<T>) -> Option<K> + Send + Sync + 'static,
     {
-        let mapper = Arc::new(mapper);
-        let mapper_handler = Arc::clone(&mapper);
-        let q_slot = Arc::clone(&self.queue);
-        let guard = informer.add_sync_handler(move |event| {
-            if let Some(key) = mapper_handler(event) {
-                q_slot
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .add(key);
-            }
-        });
-        self.sync_guards
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Box::new(guard));
-
-        let inf_sync = informer.clone();
-        let wait_for_sync: SyncWaitFn = Arc::new(move || {
-            let inf = inf_sync.clone();
-            Box::pin(async move { inf.wait_for_sync().await.map_err(ControllerError::from) })
-        });
-        let lister = informer.lister();
-        let seed_queue: SeedQueueFn<K> = Arc::new(move |queue, mut shutdown, lease_term| {
-            let lister = lister.clone();
-            let mapper = Arc::clone(&mapper);
-            Box::pin(async move {
-                let Some(objs) =
-                    snapshot_lister_cancellable(lister, &mut shutdown, lease_term.as_ref()).await
-                else {
-                    return false;
-                };
-                let mut processed_in_batch = 0usize;
-                for obj in objs {
-                    if processed_in_batch == 0
-                        && (shutdown.is_triggered()
-                            || lease_term.as_ref().is_some_and(|t| !t.is_valid()))
-                    {
-                        return false;
-                    }
-                    let event = InformerEvent::Added(obj);
-                    if let Some(key) = mapper(&event) {
-                        queue.add(key);
-                    }
-                    processed_in_batch += 1;
-                    if processed_in_batch >= SEED_YIELD_BATCH_SIZE {
-                        processed_in_batch = 0;
-                        tokio::task::yield_now().await;
-                    }
-                }
-                !(shutdown.is_triggered() || lease_term.as_ref().is_some_and(|t| !t.is_valid()))
-            })
-        });
-        self.informers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(RegisteredInformer {
-                wait_for_sync,
-                seed_queue: Some(seed_queue),
-            });
+        self.watch_informer_many(informer, mapper);
     }
 
     /// Wires an inline synchronous handler on `informer` that maps each
     /// [`InformerEvent<T>`] to zero or more keys (e.g. secondary/owner watches),
     /// recording both its cache-sync barrier and initial-object enumeration.
+    ///
+    /// Startup cache seeding is strictly serialized with live inline deliveries
+    /// per watched informer: any key that receives a live event at or after
+    /// seeding begins is never replayed from the startup snapshot.
     pub fn watch_informer_many<T, F, I>(&self, informer: &SharedIndexInformer<T>, mapper: F)
     where
         T: ResourceObject,
@@ -508,10 +515,24 @@ where
         let mapper = Arc::new(mapper);
         let mapper_handler = Arc::clone(&mapper);
         let q_slot = Arc::clone(&self.queue);
+        let tracker = Arc::new(Mutex::new(SeedTracker::default()));
+        let tracker_handler = Arc::clone(&tracker);
         let guard = informer.add_sync_handler(move |event| {
-            let q = q_slot.read().unwrap_or_else(PoisonError::into_inner);
-            for key in mapper_handler(event) {
-                q.add(key);
+            let keys = {
+                let mut state = tracker_handler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.active_run != 0 {
+                    state.live_keys.insert(seed_coords(event.object().as_ref()));
+                }
+                mapper_handler(event)
+            };
+            let mut iter = keys.into_iter().peekable();
+            if iter.peek().is_some() {
+                let q = q_slot.read().unwrap_or_else(PoisonError::into_inner);
+                for key in iter {
+                    q.add(key);
+                }
             }
         });
         self.sync_guards
@@ -528,7 +549,19 @@ where
         let seed_queue: SeedQueueFn<K> = Arc::new(move |queue, mut shutdown, lease_term| {
             let lister = lister.clone();
             let mapper = Arc::clone(&mapper);
+            let tracker = Arc::clone(&tracker);
             Box::pin(async move {
+                let run_id = {
+                    let mut state = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.next_run = state.next_run.wrapping_add(1).max(1);
+                    state.active_run = state.next_run;
+                    state.live_keys.clear();
+                    state.active_run
+                };
+                let _seed_guard = SeedRunGuard {
+                    tracker: Arc::clone(&tracker),
+                    run_id,
+                };
                 let Some(objs) =
                     snapshot_lister_cancellable(lister, &mut shutdown, lease_term.as_ref()).await
                 else {
@@ -542,9 +575,22 @@ where
                     {
                         return false;
                     }
-                    let event = InformerEvent::Added(obj);
-                    for key in mapper(&event) {
-                        queue.add(key);
+                    {
+                        let coords = seed_coords(obj.as_ref());
+                        let maybe_keys = {
+                            let state = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+                            if state.live_keys.contains(&coords) {
+                                None
+                            } else {
+                                let event = InformerEvent::Added(obj);
+                                Some(mapper(&event))
+                            }
+                        };
+                        if let Some(keys) = maybe_keys {
+                            for key in keys {
+                                queue.add(key);
+                            }
+                        }
                     }
                     processed_in_batch += 1;
                     if processed_in_batch >= SEED_YIELD_BATCH_SIZE {
