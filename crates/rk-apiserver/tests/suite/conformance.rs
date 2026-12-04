@@ -1312,3 +1312,57 @@ fn priority_classes_are_served_and_used_by_admission() {
     );
     assert_eq!(c, 403, "{o}");
 }
+
+// ---------------------------------------------------------------------------
+// Break-glass DELETE of an undecodable stored object
+// (`ignoreStoreReadErrorWithClusterBreakingPotential`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unsafe_delete_of_corrupt_object_requires_extra_verb() {
+    use rk_store_api::{KvStore as _, TxnRequest};
+
+    let a = api().with_authorizer(Rules(vec![
+        ("admin", "*", "*", "*"),
+        ("bob", "delete", "configmaps", "*"),
+        ("bob", "get", "configmaps", "*"),
+    ]));
+    block_on(a.store().txn(TxnRequest::put(
+        b"/registry/configmaps/ns/bad".as_slice(),
+        b"\xff\xff\xff\xff\x00corrupt".as_slice(),
+    )))
+    .unwrap();
+    let path = format!("{CMS}/bad");
+    let unsafe_opts = json!({"apiVersion": "v1", "kind": "DeleteOptions",
+        "ignoreStoreReadErrorWithClusterBreakingPotential": true});
+    let admin = Identity::new("admin");
+    let bob = Identity::new("bob");
+
+    // A plain DELETE cannot decode the object.
+    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &Value::Null, JSON);
+    assert_eq!(c, 500, "{body}");
+    // `delete` alone is not enough: the extra `unsafe-delete-ignore-read-errors` verb is required.
+    let (c, body) = req_as(&a, &bob, Method::Delete, &path, &unsafe_opts, JSON);
+    assert_eq!(c, 403, "{body}");
+    assert!(
+        msg(&body).contains("unsafe-delete-ignore-read-errors"),
+        "{body}"
+    );
+    // A caller holding every verb removes it; afterwards it is gone.
+    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &unsafe_opts, JSON);
+    assert_eq!(c, 200, "{body}");
+    let (c, _) = req_as(&a, &admin, Method::Get, &path, &Value::Null, JSON);
+    assert_eq!(c, 404);
+    // On a decodable object the flag is a normal DELETE.
+    let (c, body) = req_as(&a, &admin, Method::Post, CMS, &cm("ok"), JSON);
+    assert_eq!(c, 201, "{body}");
+    let (c, body) = req_as(
+        &a,
+        &admin,
+        Method::Delete,
+        &format!("{CMS}/ok"),
+        &unsafe_opts,
+        JSON,
+    );
+    assert_eq!(c, 200, "{body}");
+}

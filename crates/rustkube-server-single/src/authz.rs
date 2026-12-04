@@ -40,16 +40,119 @@ use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
 
-/// Server-private `RaftStore` key storing the durable versioned bootstrap
-/// completion marker outside all Kubernetes API resource prefixes so no API
-/// caller (including `kube-system` ConfigMap writers) can read, modify, or
-/// delete it.
+/// Server-private `RaftStore` key storing the durable 2-state bootstrap
+/// marker outside all Kubernetes API resource prefixes so no API caller
+/// (including `kube-system` ConfigMap writers) can read, modify, or delete it.
 pub const KEY_BOOTSTRAP_MARKER: &[u8] = b"/registry/rustkube.internal/single-node-bootstrap";
-/// Key name inside the internal bootstrap completion marker payload.
+/// Marker payload written BEFORE Wave 1 of a genuinely fresh first boot.
+pub const MARKER_IN_PROGRESS: &[u8] = b"in-progress";
+/// Marker payload written ONLY AFTER Waves 1-3 completed cleanly.
+pub const MARKER_V2_COMPLETE: &[u8] = b"v2-complete";
+/// Key name of the legacy (R3) `bootstrap-version=<v>` marker payload.
 pub const BOOTSTRAP_VERSION_KEY: &str = "bootstrap-version";
-/// Current durable bootstrap version (v2 adds versioned marker + narrowed `system:node`
-/// stripping `persistentvolumeclaims/status` and dedicated internal component roles).
+/// Current durable bootstrap version (v2 adds the private marker + narrowed
+/// `system:node` stripping `persistentvolumeclaims/status` and dedicated
+/// internal component roles).
 pub const CURRENT_BOOTSTRAP_VERSION: u32 = 2;
+
+/// Parsed server-private bootstrap marker ([`KEY_BOOTSTRAP_MARKER`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapMarker {
+    /// `"in-progress"`: a fresh first boot started but never committed completion.
+    InProgress,
+    /// `"v2-complete"` (or legacy `bootstrap-version=<v >= 2>`): Waves 1-3 completed.
+    Complete,
+    /// Legacy `bootstrap-version=<v < 2>` (or unrecognized payload): an older
+    /// completed store that must be upgraded conservatively (never resurrecting
+    /// admin-deleted RBAC).
+    Legacy,
+}
+
+/// Startup bootstrap decision taken at ONE consistent MVCC revision from the
+/// private marker and the persisted RBAC object count (never from any
+/// API-writable object such as a `kube-system` ConfigMap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapPlan {
+    /// Fresh first boot, or a recorded interrupted first boot: write
+    /// `"in-progress"` (if not already), run full idempotent Waves 1-3, then
+    /// commit `"v2-complete"`.
+    Full,
+    /// Existing pre-marker (or legacy-marker) store WITH persisted RBAC: never
+    /// recreate admin-deleted roles/bindings; only narrow server-managed
+    /// `ClusterRole/system:node` (if present), ensure namespaces / default
+    /// ServiceAccounts / `default/kubernetes` Service, reconcile the active
+    /// `system:node:<node-name>` subject (if the binding exists), then commit
+    /// `"v2-complete"`.
+    UpgradePreMarker,
+    /// Bootstrap already completed: skip recreating any RBAC (preserves all
+    /// admin deletions); namespaces / SAs / Service still reconciled.
+    Steady,
+}
+
+impl BootstrapPlan {
+    /// Decides the startup plan from the private marker and whether ANY
+    /// `Role`/`RoleBinding`/`ClusterRole`/`ClusterRoleBinding` is persisted.
+    #[must_use]
+    pub const fn decide(marker: Option<BootstrapMarker>, persisted_rbac_objects: usize) -> Self {
+        match marker {
+            Some(BootstrapMarker::Complete) => Self::Steady,
+            Some(BootstrapMarker::InProgress) => Self::Full,
+            None if persisted_rbac_objects == 0 => Self::Full,
+            Some(BootstrapMarker::Legacy) | None => Self::UpgradePreMarker,
+        }
+    }
+}
+
+/// Encodes a legacy (R3) `bootstrap-version=<v>` marker payload (kept so
+/// upgrade paths from such stores can be exercised in tests).
+#[must_use]
+pub fn encode_legacy_bootstrap_marker(version: u32) -> Vec<u8> {
+    format!("{BOOTSTRAP_VERSION_KEY}={version}").into_bytes()
+}
+
+/// Parses the server-private bootstrap marker payload.
+///
+/// `"in-progress"` -> [`BootstrapMarker::InProgress`]; `"v2-complete"` or a
+/// legacy `bootstrap-version=<v>` with `v >= CURRENT_BOOTSTRAP_VERSION` ->
+/// [`BootstrapMarker::Complete`]; anything else -> [`BootstrapMarker::Legacy`].
+#[must_use]
+pub fn parse_bootstrap_marker(raw: &[u8]) -> BootstrapMarker {
+    let trimmed = raw.trim_ascii();
+    if trimmed == MARKER_IN_PROGRESS {
+        return BootstrapMarker::InProgress;
+    }
+    if trimmed == MARKER_V2_COMPLETE {
+        return BootstrapMarker::Complete;
+    }
+    let legacy = core::str::from_utf8(trimmed)
+        .ok()
+        .and_then(|t| t.strip_prefix(BOOTSTRAP_VERSION_KEY))
+        .and_then(|t| t.strip_prefix('='))
+        .and_then(|v| v.parse::<u32>().ok());
+    match legacy {
+        Some(v) if v >= CURRENT_BOOTSTRAP_VERSION => BootstrapMarker::Complete,
+        _ => BootstrapMarker::Legacy,
+    }
+}
+
+/// Persists `payload` ([`MARKER_IN_PROGRESS`] / [`MARKER_V2_COMPLETE`])
+/// directly in `RaftStore` under [`KEY_BOOTSTRAP_MARKER`] (outside all
+/// Kubernetes API resource prefixes).
+///
+/// # Errors
+/// [`ServerError`] on storage write failure.
+pub async fn write_bootstrap_marker(store: &RaftStore, payload: &[u8]) -> Result<(), ServerError> {
+    let outcome = store
+        .txn(TxnRequest::put(KEY_BOOTSTRAP_MARKER, payload.to_vec()))
+        .await
+        .map_err(|e| err_storage(format!("write internal bootstrap marker: {e}")))?;
+    match outcome {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing internal bootstrap marker",
+        )),
+    }
+}
 
 /// Username of the in-process single-node lifecycle/taint controller.
 pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
@@ -79,43 +182,6 @@ const PREFIX_PODS: &str = "/registry/pods/";
 const PREFIX_PVCS: &str = "/registry/persistentvolumeclaims/";
 
 const SNAPSHOT_MAX_RETRIES: usize = 8;
-
-/// Encodes the server-private bootstrap completion marker payload (`bootstrap-version=<v>`).
-#[must_use]
-pub fn encode_bootstrap_marker(version: u32) -> Vec<u8> {
-    format!("{BOOTSTRAP_VERSION_KEY}={version}").into_bytes()
-}
-
-/// Parses the server-private bootstrap completion marker payload (`bootstrap-version=<v>`).
-#[must_use]
-pub fn parse_bootstrap_marker(raw: &[u8]) -> Option<u32> {
-    let text = core::str::from_utf8(raw).ok()?.trim();
-    let val = text
-        .strip_prefix(BOOTSTRAP_VERSION_KEY)?
-        .strip_prefix('=')?;
-    val.parse::<u32>().ok()
-}
-
-/// Persists the server-private bootstrap completion marker directly in `RaftStore`
-/// under [`KEY_BOOTSTRAP_MARKER`] (outside all Kubernetes API resource prefixes).
-///
-/// # Errors
-/// [`ServerError`] on storage write failure.
-pub async fn write_bootstrap_marker(store: &RaftStore, version: u32) -> Result<(), ServerError> {
-    let outcome = store
-        .txn(TxnRequest::put(
-            KEY_BOOTSTRAP_MARKER,
-            encode_bootstrap_marker(version),
-        ))
-        .await
-        .map_err(|e| err_storage(format!("write internal bootstrap marker: {e}")))?;
-    match outcome {
-        TxnOutcome::Committed { .. } => Ok(()),
-        TxnOutcome::Conflict { .. } => Err(err_storage(
-            "unexpected conflict writing internal bootstrap marker",
-        )),
-    }
-}
 
 /// Least-privilege identity for the startup cluster bootstrapper (NOT `system:masters`).
 #[must_use]
@@ -849,22 +915,19 @@ pub async fn load_rbac_snapshot_from_store(
     )))
 }
 
-/// Loads all four RBAC collections and the server-private durable versioned
-/// bootstrap marker ([`KEY_BOOTSTRAP_MARKER`]) directly from `RaftStore` at
-/// **one single consistent MVCC revision** starting from an **empty**
-/// [`RbacObjectCache`].
+/// Loads all four RBAC collections and the server-private bootstrap marker
+/// ([`KEY_BOOTSTRAP_MARKER`]) directly from `RaftStore` at **one single
+/// consistent MVCC revision** starting from an **empty** [`RbacObjectCache`].
 ///
-/// Returns `(cache, bootstrap_version)` where `bootstrap_version` is `Some(v)`
-/// only if the internal completion marker was written after all bootstrap waves
-/// succeeded (supporting clean recovery from interrupted runs and version
-/// upgrades, while preserving admin RBAC deletions once
-/// `v >= CURRENT_BOOTSTRAP_VERSION`).
+/// Returns `(cache, plan)` where `plan` is [`BootstrapPlan::decide`] applied to
+/// the marker and the persisted RBAC object count read at that SAME revision
+/// (never consulting API-writable objects such as `kube-system` ConfigMaps).
 ///
 /// # Errors
 /// [`ServerError`] on storage or protobuf decode failure.
 pub async fn load_rbac_from_store_consistent(
     store: &RaftStore,
-) -> Result<(RbacObjectCache, Option<u32>), ServerError> {
+) -> Result<(RbacObjectCache, BootstrapPlan), ServerError> {
     let mut last_err: Option<StoreError> = None;
     for _ in 0..SNAPSHOT_MAX_RETRIES {
         let rev = store
@@ -884,8 +947,9 @@ pub async fn load_rbac_from_store_consistent(
 
         match pass {
             Ok((marker_entry, crs, crbs, roles, rbs)) => {
-                let marker_version =
-                    marker_entry.and_then(|entry| parse_bootstrap_marker(&entry.value));
+                let marker = marker_entry.map(|entry| parse_bootstrap_marker(&entry.value));
+                let persisted = crs.len() + crbs.len() + roles.len() + rbs.len();
+                let plan = BootstrapPlan::decide(marker, persisted);
                 let mut cache = RbacObjectCache::new();
                 for cr in crs {
                     cache.upsert_cluster_role(cr);
@@ -899,7 +963,7 @@ pub async fn load_rbac_from_store_consistent(
                 for rb in rbs {
                     cache.upsert_role_binding(rb);
                 }
-                return Ok((cache, marker_version));
+                return Ok((cache, plan));
             }
             Err(SnapshotLoadError::Store(e @ StoreError::Compacted { .. })) => {
                 last_err = Some(e);
@@ -920,16 +984,82 @@ pub async fn load_rbac_from_store_consistent(
     )))
 }
 
+/// Deny reason returned for every non-superuser request evaluated against
+/// RBAC while the live RBAC snapshot syncer is unhealthy.
+pub const RBAC_UNHEALTHY_DENY_REASON: &str =
+    "RBAC policy syncer unhealthy; refusing stale authorization";
+
+fn is_health_probe_target(target: &Target<'_>) -> bool {
+    let Target::NonResource { path } = target else {
+        return false;
+    };
+    ["/healthz", "/livez", "/readyz"].iter().any(|p| {
+        path.strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// Live RBAC authorizer that FAILS CLOSED while the RBAC snapshot syncer is
+/// unhealthy (`healthy == false`, e.g. a corrupt RBAC object or a failing
+/// refresh): every request reaching it — except the `/healthz`, `/livez`,
+/// `/readyz` probe paths — is DENIED instead of being evaluated against the
+/// possibly stale snapshot (so a revoked user can never retain access during
+/// the fault). `system:masters` break-glass is decided earlier in the chain
+/// and is unaffected, letting an admin inspect and repair the fault.
+struct HealthGatedRbacAuthorizer {
+    inner: RbacAuthorizer,
+    healthy: Arc<AtomicBool>,
+}
+
+impl HealthGatedRbacAuthorizer {
+    fn fail_closed(&self, attrs: &Attributes<'_>) -> bool {
+        !self.healthy.load(Ordering::Acquire) && !is_health_probe_target(&attrs.request.target)
+    }
+}
+
+impl RbacTraitAuthorizer for HealthGatedRbacAuthorizer {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if self.fail_closed(attrs) {
+            return RbacDecision::Deny;
+        }
+        self.inner.decide(attrs)
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        if self.fail_closed(attrs) {
+            return AuthorizerResult {
+                decision: RbacDecision::Deny,
+                reason: RBAC_UNHEALTHY_DENY_REASON.to_owned(),
+                error: String::new(),
+            };
+        }
+        self.inner.explain(attrs)
+    }
+
+    fn rules_for(&self, user: &rk_authz::Subject<'_>, namespace: &str) -> rk_authz::RuleResolution {
+        if !self.healthy.load(Ordering::Acquire) {
+            return rk_authz::RuleResolution {
+                incomplete: true,
+                error: RBAC_UNHEALTHY_DENY_REASON.to_owned(),
+                ..rk_authz::RuleResolution::default()
+            };
+        }
+        self.inner.rules_for(user, namespace)
+    }
+}
+
 /// Builds the [`SnapshotStore`] (starting **empty**, never pre-seeded with
 /// compiled bootstrap defaults!), the startup-only `bootstrap_active` gate,
 /// and the [`AuthorizerChain`] (`system:masters` -> startup-only bootstrap ->
-/// node-scoped resource graph -> live RBAC; default-deny for everything else).
+/// node-scoped resource graph -> live RBAC gated on `rbac_healthy`, failing
+/// closed while the RBAC syncer is unhealthy; default-deny for everything else).
 ///
 /// # Errors
 /// [`ServerError`] if authorizer chain construction fails.
 pub fn build_authorizer(
     store: RaftStore,
     local_node_name: String,
+    rbac_healthy: Arc<AtomicBool>,
 ) -> Result<(Arc<SnapshotStore>, Arc<AtomicBool>, ChainAuthorizerAdapter), ServerError> {
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
@@ -942,7 +1072,10 @@ pub fn build_authorizer(
         store,
         local_node_name,
     });
-    let rbac_authz = Arc::new(RbacAuthorizer::new(Arc::clone(&snapshot_store)));
+    let rbac_authz = Arc::new(HealthGatedRbacAuthorizer {
+        inner: RbacAuthorizer::new(Arc::clone(&snapshot_store)),
+        healthy: rbac_healthy,
+    });
 
     let chain = AuthorizerChain::with_privileged_group(vec![
         ("bootstrap".to_owned(), bootstrap_authz),

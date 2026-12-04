@@ -112,6 +112,13 @@ pub struct SchedulerOptions {
     /// Apply the system-default topology-spread constraints (watches
     /// Services, ReplicationControllers, ReplicaSets and StatefulSets).
     pub default_spread: bool,
+    /// When `Some(name)`, ONLY the Node named `name` is ever admitted into the
+    /// scheduling snapshot as a binding candidate: every other Node is treated
+    /// as absent regardless of the Pod's tolerations, `nodeSelector`, or
+    /// affinity (used by `rustkube-server-single` so an abandoned former Node
+    /// can never receive a binding after a `--node-name` rename). `None` (the
+    /// default) leaves multi-node scheduling completely unchanged.
+    pub allowed_node: Option<String>,
 }
 
 impl Default for SchedulerOptions {
@@ -126,6 +133,7 @@ impl Default for SchedulerOptions {
             assume_ttl: Duration::from_secs(30),
             status_patch_attempts: 3,
             default_spread: true,
+            allowed_node: None,
         }
     }
 }
@@ -339,6 +347,7 @@ pub struct SchedulerCore<K: Clock> {
     watch_confirmed: Vec<WatchConfirmedBind>,
     defaults: DefaultSpreadSources,
     default_spread: bool,
+    allowed_node: Option<String>,
     invalid_objects: u64,
     last_invalid: Option<(String, String)>,
     /// `(attempt, uid)` of binds the Pod watch confirmed whose
@@ -370,6 +379,7 @@ impl<K: Clock> SchedulerCore<K> {
             watch_confirmed: Vec::new(),
             defaults: DefaultSpreadSources::default(),
             default_spread: options.default_spread,
+            allowed_node: options.allowed_node.clone(),
             invalid_objects: 0,
             last_invalid: None,
             confirmed_binds: Vec::new(),
@@ -809,6 +819,19 @@ impl<K: Clock> SchedulerCore<K> {
                     .admit_upsert(&m.name, &m.uid, &m.resource_version)
                 {
                     return false;
+                }
+                if self
+                    .allowed_node
+                    .as_deref()
+                    .is_some_and(|allowed| allowed != m.name)
+                {
+                    // Not the single allowed binding candidate: never admit it
+                    // (and evict it if it was somehow admitted before).
+                    let had = self.nodes.remove(&m.name).is_some();
+                    if self.snapshot.remove_node(&m.name) || had {
+                        self.queue.on_event(ClusterEvent::NODE_DELETE);
+                    }
+                    return true;
                 }
                 let input = node_to_input(&obj.0);
                 if self.snapshot.upsert_node(&input).is_err() {

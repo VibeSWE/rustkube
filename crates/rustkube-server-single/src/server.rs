@@ -256,14 +256,22 @@ impl SingleNodeServer {
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
 
         // 3. Build empty SnapshotStore + authorizer chain + audit sink + not-yet-ready pipeline.
-        let (snapshot_store, bootstrap_active, rbac_authz) =
-            match build_authorizer(store.clone(), config.node_name.clone()) {
-                Ok(v) => v,
-                Err(e) => {
-                    shutdown_store(store).await;
-                    return Err(e);
-                }
-            };
+        //    The live RBAC authorizer FAILS CLOSED (non-superusers denied) whenever
+        //    `rbac_syncer_healthy` is `false`; it is raised only once an authoritative
+        //    single-revision snapshot has been published (after bootstrap) and dropped
+        //    by the live syncer on any decode/refresh fault.
+        let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
+        let (snapshot_store, bootstrap_active, rbac_authz) = match build_authorizer(
+            store.clone(),
+            config.node_name.clone(),
+            Arc::clone(&rbac_syncer_healthy),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
         let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
             Ok(a) => Arc::new(a),
             Err(e) => {
@@ -291,15 +299,15 @@ impl SingleNodeServer {
             Arc::clone(&audit),
         );
 
-        // 4. Load persisted RBAC + durable bootstrap version from storage at ONE consistent revision BEFORE any HTTPS accept.
-        let (persisted_rbac, bootstrap_version) =
-            match load_rbac_from_store_consistent(&store).await {
-                Ok(v) => v,
-                Err(e) => {
-                    shutdown_store(store).await;
-                    return Err(e);
-                }
-            };
+        // 4. Load persisted RBAC + private bootstrap marker (-> `BootstrapPlan`) from
+        //    storage at ONE consistent revision BEFORE any HTTPS accept.
+        let (persisted_rbac, bootstrap_plan) = match load_rbac_from_store_consistent(&store).await {
+            Ok(v) => v,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
         snapshot_store.store(persisted_rbac.compile());
 
         // 5. Reserve TCP listener sockets to discover ephemeral ports WITHOUT accepting yet.
@@ -329,7 +337,7 @@ impl SingleNodeServer {
                 &store,
                 &config,
                 actual_addr.port(),
-                bootstrap_version,
+                bootstrap_plan,
             )) => res,
         };
         // Permanently deactivate startup-only bootstrap authorizer BEFORE external HTTPS opens.
@@ -349,8 +357,11 @@ impl SingleNodeServer {
             }
         };
         snapshot_store.store(authoritative_rbac.compile());
+        // The snapshot just published is authoritative at a single consistent
+        // revision: RBAC may now be evaluated (the live syncer drops this flag
+        // again on any refresh/decode fault, failing closed).
+        rbac_syncer_healthy.store(true, Ordering::Release);
         let rbac_authoritative = Arc::new(AtomicBool::new(true));
-        let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
 
         // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
         let server_url = format!("https://{}:{}", config.advertise_host(), actual_addr.port());
@@ -418,7 +429,14 @@ impl SingleNodeServer {
         //    reconciliation to complete BEFORE spawning `rk-scheduler` so the scheduler
         //    can never observe an untainted abandoned former Node and bind a persisted
         //    pending Pod onto it.
-        let scheduler = match Scheduler::new(loopback.clone(), SchedulerOptions::default()) {
+        // `allowed_node` pins the ONLY admissible binding candidate to the active
+        // `local_node_name`, so an abandoned former Node can never receive a
+        // binding regardless of a Pod's tolerations or `nodeSelector`.
+        let sched_opts = SchedulerOptions {
+            allowed_node: Some(config.node_name.clone()),
+            ..SchedulerOptions::default()
+        };
+        let scheduler = match Scheduler::new(loopback.clone(), sched_opts) {
             Ok(s) => s,
             Err(e) => {
                 cleanup_listeners(api_https, metrics_https, store).await;
@@ -428,33 +446,49 @@ impl SingleNodeServer {
         let rbac_source = make_rbac_source(&store);
         let (rbac_ready_tx, rbac_ready_rx) = oneshot::channel();
         let (node_init_tx, node_init_rx) = oneshot::channel();
-        let (bg_shutdown, mut bg_tasks) = spawn_controllers(
-            &config,
-            &store,
+        let bg_shutdown = ShutdownController::new();
+        let mut bg_tasks = vec![tokio::spawn(run_rbac_syncer_with_source(
+            store.clone(),
             rbac_source,
-            &loopback,
-            &snapshot_store,
-            &rbac_syncer_healthy,
-            rbac_ready_tx,
-            node_init_tx,
-        );
+            Arc::clone(&snapshot_store),
+            Arc::clone(&rbac_syncer_healthy),
+            Some(rbac_ready_tx),
+            bg_shutdown.signal(),
+        ))];
 
-        // Wait for live RBAC syncer's initial consistent snapshot + initial abandoned-node
-        // taint reconciliation (both cancellable and bounded by `startup_timeout`).
+        // Wait for the live RBAC syncer's initial consistent snapshot FIRST (the
+        // RBAC authorizer fails closed while the syncer is unhealthy, e.g. during
+        // transient initial-sync retries), THEN start the node/SA controllers and
+        // wait for the initial abandoned-node reconciliation (all cancellable and
+        // bounded by `startup_timeout`).
         let init_deadline = tokio::time::Instant::now() + config.startup_timeout;
+        let rbac_ready = tokio::select! {
+            () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during RBAC syncer sync")),
+            () = tokio::time::sleep_until(init_deadline) => Err(err_server("timed out waiting for RBAC syncer initial snapshot sync")),
+            res = rbac_ready_rx => if matches!(res, Ok(true)) {
+                Ok(())
+            } else {
+                Err(err_server("RBAC syncer failed initial snapshot sync"))
+            },
+        };
+        if let Err(e) = rbac_ready {
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
+        }
+        bg_tasks.extend(spawn_controllers(
+            &config,
+            &loopback,
+            node_init_tx,
+            &bg_shutdown,
+        ));
         let controllers_ready = tokio::select! {
             () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during controller sync")),
-            () = tokio::time::sleep_until(init_deadline) => Err(err_server("timed out waiting for RBAC syncer and initial node reconciliation")),
-            res = async {
-                let (rbac_res, node_res) = tokio::join!(rbac_ready_rx, node_init_rx);
-                if !matches!(rbac_res, Ok(true)) {
-                    return Err(err_server("RBAC syncer failed initial snapshot sync"));
-                }
-                if !matches!(node_res, Ok(true)) {
-                    return Err(err_server("node controller failed initial abandoned-node reconciliation"));
-                }
+            () = tokio::time::sleep_until(init_deadline) => Err(err_server("timed out waiting for initial node reconciliation")),
+            res = node_init_rx => if matches!(res, Ok(true)) {
                 Ok(())
-            } => res,
+            } else {
+                Err(err_server("node controller failed initial abandoned-node reconciliation"))
+            },
         };
         if let Err(e) = controllers_ready {
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
@@ -744,27 +778,15 @@ async fn cleanup_bg_and_listeners(
     cleanup_listeners(api_https, metrics_https, store).await;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_controllers<S: RbacSnapshotSource>(
+/// Spawns the node-lifecycle and default-ServiceAccount controllers (started
+/// only after the RBAC syncer's initial healthy snapshot).
+fn spawn_controllers(
     config: &ServerConfig,
-    store: &RaftStore,
-    rbac_source: S,
     loopback: &SingleNodeLoopback,
-    snapshot_store: &Arc<rk_authz::SnapshotStore>,
-    rbac_syncer_healthy: &Arc<AtomicBool>,
-    rbac_ready_tx: oneshot::Sender<bool>,
     node_init_tx: oneshot::Sender<bool>,
-) -> (ShutdownController, Vec<JoinHandle<()>>) {
-    let bg_shutdown = ShutdownController::new();
-    let bg_tasks = vec![
-        tokio::spawn(run_rbac_syncer_with_source(
-            store.clone(),
-            rbac_source,
-            Arc::clone(snapshot_store),
-            Arc::clone(rbac_syncer_healthy),
-            Some(rbac_ready_tx),
-            bg_shutdown.signal(),
-        )),
+    bg_shutdown: &ShutdownController,
+) -> [JoinHandle<()>; 2] {
+    [
         tokio::spawn(run_node_controller_with_ready(
             loopback.clone(),
             config.node_name.clone(),
@@ -777,8 +799,7 @@ fn spawn_controllers<S: RbacSnapshotSource>(
             config.automount_default_sa_token,
             bg_shutdown.signal(),
         )),
-    ];
-    (bg_shutdown, bg_tasks)
+    ]
 }
 
 async fn shutdown_store(store: RaftStore) {

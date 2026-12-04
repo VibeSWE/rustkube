@@ -1063,8 +1063,27 @@ impl<S: KvStore> ApiPipeline<S> {
         admit: bool,
     ) -> ApiResult<DeleteOutcome<K>> {
         let key = K::DEF.key(ns, name);
+        let unsafe_ignore_read_errors =
+            opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
         for _ in 0..MAX_RETRIES {
-            let (entry, obj) = self.fetch_obj::<K>(ns, name).await?;
+            let entry = self
+                .fetch(&key)
+                .await
+                .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
+                .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
+            let obj = match decode_stored::<K>(&entry) {
+                Ok(obj) => obj,
+                Err(_) if unsafe_ignore_read_errors => {
+                    match self
+                        .unsafe_delete_corrupt::<K>(ns, name, &key, &entry, w)
+                        .await?
+                    {
+                        Some(out) => return Ok(out),
+                        None => continue,
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             check_preconditions(&obj, opts)?;
             if let Some(why) = obj.delete_forbidden() {
                 return Err(ApiError::forbidden(qr::<K>(), name, &why));
@@ -1091,6 +1110,51 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         Err(ApiError::conflict_modified(qr::<K>(), name))
+    }
+
+    /// Upstream `ignoreStoreReadErrorWithClusterBreakingPotential`: removes a
+    /// stored object that can no longer be decoded (corrupt / undecodable
+    /// bytes), skipping admission, finalizers and graceful deletion. Requires
+    /// the extra verb `unsafe-delete-ignore-read-errors` on the target in
+    /// addition to `delete` (so only explicitly privileged callers, e.g.
+    /// `system:masters`, can break-glass delete). `Ok(None)` = CAS race.
+    async fn unsafe_delete_corrupt<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Option<DeleteOutcome<K>>> {
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity: w.identity,
+                verb: "unsafe-delete-ignore-read-errors",
+                resource_request: true,
+                api_group: K::DEF.group,
+                resource: K::DEF.resource,
+                subresource: "",
+                namespace: ns,
+                name,
+                path: "",
+            },
+        )?;
+        if !w.dry_run
+            && self
+                .write::<K>(name, key, ExpectRev::Exact(entry.mod_rev), WriteOp::Delete)
+                .await?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let mut obj = K::default();
+        let meta = obj.meta_mut();
+        name.clone_into(&mut meta.name);
+        ns.clone_into(&mut meta.namespace);
+        meta.resource_version = rv_string(entry.mod_rev);
+        obj.stamp_type_meta();
+        Ok(Some(DeleteOutcome::Deleted(obj)))
     }
 
     /// First DELETE of a namespace: `deletionTimestamp` + `Terminating`,

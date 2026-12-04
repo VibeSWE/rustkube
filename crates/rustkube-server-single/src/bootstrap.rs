@@ -22,8 +22,8 @@ use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
 
 use crate::authz::{
-    CURRENT_BOOTSTRAP_VERSION, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
-    ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
+    BootstrapPlan, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER,
+    ROLE_RBAC_SYNCER, ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
     bootstrap_identity, rbac_syncer_identity, write_bootstrap_marker,
 };
 use crate::config::ServerConfig;
@@ -377,6 +377,7 @@ async fn upsert_server_managed_cluster_role<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     desired: ClusterRole,
+    create_if_missing: bool,
 ) -> Result<(), ServerError> {
     let name = desired.metadata.name.clone();
     let existing = match client
@@ -391,6 +392,9 @@ async fn upsert_server_managed_cluster_role<C: RkClient>(
     };
 
     let Some(mut existing) = existing else {
+        if !create_if_missing {
+            return Ok(());
+        }
         return create_if_absent(
             client,
             ctx,
@@ -412,38 +416,48 @@ async fn upsert_server_managed_cluster_role<C: RkClient>(
 
 /// Bootstraps namespaces, default ServiceAccounts, the `kubernetes` Service,
 /// and RBAC roles/bindings over authenticated `Loopback` using least-privilege
-/// `system:rk-bootstrap` (NEVER `system:masters`).
+/// `system:rk-bootstrap` (NEVER `system:masters`), driven by the
+/// [`BootstrapPlan`] decided at ONE consistent MVCC revision from the
+/// server-private marker ([`crate::authz::KEY_BOOTSTRAP_MARKER`]) and the
+/// persisted RBAC object count:
 ///
-/// When `persisted_bootstrap_version` is `Some(v)` with
-/// `v >= CURRENT_BOOTSTRAP_VERSION` (steady-state cluster restart), user-deleted
-/// bootstrap RBAC roles/bindings are NOT resurrected; namespaces, default SAs,
-/// the `default/kubernetes` Service (validated against config), and the active
-/// `system:node:<node-name>` subject in `ClusterRoleBinding/system:node` are
-/// still reconciled idempotently.
-///
-/// When the server-private internal marker is absent (fresh start or interrupted
-/// earlier bootstrap) or has version `< CURRENT_BOOTSTRAP_VERSION` (upgrade from
-/// an earlier store), full idempotent bootstrap runs — creating any missing
-/// roles/bindings, reconciling server-managed internal ClusterRoles (such as
-/// `system:node`), and writing the durable versioned marker directly to
-/// `RaftStore` under [`crate::authz::KEY_BOOTSTRAP_MARKER`] (outside all
-/// Kubernetes API resource prefixes) ONLY AFTER all waves succeed.
+/// * [`BootstrapPlan::Full`] (fresh first boot, or interrupted first boot with
+///   marker `"in-progress"` / no marker and zero persisted RBAC): writes
+///   `"in-progress"` BEFORE Wave 1, runs full idempotent Waves 1-3 (creating
+///   any missing roles/bindings and reconciling server-managed internal
+///   ClusterRoles), then commits `"v2-complete"`.
+/// * [`BootstrapPlan::UpgradePreMarker`] (existing pre-marker store WITH
+///   persisted RBAC): NEVER recreates admin-deleted roles/bindings; only
+///   narrows `ClusterRole/system:node` (if present), ensures namespaces,
+///   default ServiceAccounts and the `default/kubernetes` Service, reconciles
+///   the active node subject of `ClusterRoleBinding/system:node` (if present),
+///   then commits `"v2-complete"`.
+/// * [`BootstrapPlan::Steady`] (`"v2-complete"`): no RBAC recreation at all
+///   (admin deletions preserved); namespaces, SAs, Service and the active
+///   node subject are still reconciled idempotently.
 ///
 /// # Errors
 /// [`ServerError`] if any bootstrap API call, marker write, or config validation fails.
+#[allow(clippy::too_many_lines)]
 pub async fn bootstrap_cluster<C>(
     client: &C,
     store: &RaftStore,
     config: &ServerConfig,
     apiserver_port: u16,
-    persisted_bootstrap_version: Option<u32>,
+    plan: BootstrapPlan,
 ) -> Result<(), ServerError>
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
     let ctx = RequestContext::new(bootstrap_identity());
-    let needs_full_bootstrap =
-        persisted_bootstrap_version.is_none_or(|v| v < CURRENT_BOOTSTRAP_VERSION);
+    let needs_full_bootstrap = plan == BootstrapPlan::Full;
+
+    // Wave 0: durably record a fresh first boot BEFORE any object is written so
+    // an interruption at ANY later point is recognised as an interrupted first
+    // boot (never confused with a pre-marker store with admin RBAC deletions).
+    if needs_full_bootstrap {
+        write_bootstrap_marker(store, MARKER_IN_PROGRESS).await?;
+    }
 
     // Wave 1: bootstrap namespaces concurrently.
     let mut wave1 = JoinSet::new();
@@ -482,6 +496,20 @@ where
         let cfg = config.clone();
         wave2.spawn(async move { ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await });
     }
+    if plan == BootstrapPlan::UpgradePreMarker {
+        // Narrow ONLY the server-managed `ClusterRole/system:node` (if it still
+        // exists); never create or resurrect anything else on a pre-marker store.
+        if let Some(cr) = bootstrap_cluster_roles()
+            .into_iter()
+            .find(|cr| cr.metadata.name == "system:node")
+        {
+            let c = client.clone();
+            let ctx = ctx.clone();
+            wave2.spawn(
+                async move { upsert_server_managed_cluster_role(&c, &ctx, cr, false).await },
+            );
+        }
+    }
     if needs_full_bootstrap {
         for cr in bootstrap_cluster_roles() {
             let c = client.clone();
@@ -489,7 +517,7 @@ where
             wave2.spawn(async move {
                 let name = cr.metadata.name.clone();
                 if is_server_managed_cluster_role(&name) {
-                    upsert_server_managed_cluster_role(&c, &ctx, cr).await
+                    upsert_server_managed_cluster_role(&c, &ctx, cr, true).await
                 } else {
                     create_if_absent(
                         &c,
@@ -512,8 +540,8 @@ where
     }
     drain_wave(wave2).await?;
 
-    // Wave 3: ClusterRoleBindings and RoleBindings (on steady-state restart with
-    // current marker version, reconcile only `system:node` subject if the binding
+    // Wave 3: ClusterRoleBindings and RoleBindings (on steady-state restart or
+    // pre-marker upgrade, reconcile only the `system:node` subject if the binding
     // exists so deleted bootstrap bindings are never resurrected).
     let mut wave3 = JoinSet::new();
     for crb in bootstrap_cluster_role_bindings(&config.node_name) {
@@ -548,10 +576,10 @@ where
     }
     drain_wave(wave3).await?;
 
-    // Wave 4: persist the server-private durable completion marker directly in
+    // Wave 4: commit the server-private `"v2-complete"` marker directly in
     // RaftStore ONLY AFTER all bootstrap waves succeeded.
-    if needs_full_bootstrap {
-        write_bootstrap_marker(store, CURRENT_BOOTSTRAP_VERSION).await?;
+    if plan != BootstrapPlan::Steady {
+        write_bootstrap_marker(store, MARKER_V2_COMPLETE).await?;
     }
 
     Ok(())

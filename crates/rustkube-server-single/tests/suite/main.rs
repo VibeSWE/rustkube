@@ -25,8 +25,8 @@ use rk_api_coordination::Lease;
 use rk_api_core::{
     ConfigMap, Container, EnvFromSource, LocalObjectReference, Namespace, Node,
     PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, Pod,
-    PodSpec, Secret, SecretEnvSource, Service, ServiceAccount, Volume, VolumeResourceRequirements,
-    VolumeSource,
+    PodSpec, Secret, SecretEnvSource, Service, ServiceAccount, Toleration, Volume,
+    VolumeResourceRequirements, VolumeSource,
 };
 use rk_api_meta::ObjectMeta;
 use rk_api_meta::wellknown::{Format, Quantity};
@@ -43,9 +43,11 @@ use rk_raft_store::{RaftConfig, RaftStore};
 use rk_store_api::{KvStore as _, Revision, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
-    BOOTSTRAP_VERSION_KEY, CURRENT_BOOTSTRAP_VERSION, KEY_BOOTSTRAP_MARKER, bootstrap_identity,
-    load_rbac_from_store_consistent, load_rbac_snapshot_from_store, node_controller_identity,
-    parse_bootstrap_marker, rbac_syncer_identity, serviceaccount_controller_identity,
+    BOOTSTRAP_VERSION_KEY, BootstrapMarker, BootstrapPlan, CURRENT_BOOTSTRAP_VERSION,
+    KEY_BOOTSTRAP_MARKER, MARKER_IN_PROGRESS, MARKER_V2_COMPLETE, RBAC_UNHEALTHY_DENY_REASON,
+    bootstrap_identity, encode_legacy_bootstrap_marker, load_rbac_from_store_consistent,
+    load_rbac_snapshot_from_store, node_controller_identity, parse_bootstrap_marker,
+    rbac_syncer_identity, serviceaccount_controller_identity,
 };
 use rustkube_server_single::controllers::RbacSnapshotSource;
 use rustkube_server_single::pki::create_dir_all_durable_with_sync;
@@ -2587,9 +2589,9 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
         .unwrap();
     let marker_entry = marker_entry.expect("server-private internal bootstrap marker must exist");
     assert_eq!(
-        parse_bootstrap_marker(&marker_entry.value),
-        Some(CURRENT_BOOTSTRAP_VERSION),
-        "completed bootstrap must persist server-private versioned marker"
+        marker_entry.value.as_ref(),
+        MARKER_V2_COMPLETE,
+        "completed (interrupted-first-boot recovery) bootstrap must commit `v2-complete`"
     );
     // Must NOT store the bootstrap marker as a normal kube-system ConfigMap.
     let cm_err = remote1
@@ -2623,27 +2625,21 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
             .unwrap();
     }
 
-    // 2. Simulated pre-v2 upgrade: remove server-private internal marker, remove
-    // `system:rk-rbac-syncer`, and broaden `ClusterRole/system:node` back to full upstream `node_rules()`.
+    // 2. [R4 P1-1] Simulated PRE-MARKER store (e.g. an R3 store): NO private marker
+    // key, persisted RBAC present, admin deleted
+    // `ClusterRoleBinding/system:kube-controller-manager`, and `ClusterRole/system:node`
+    // is still the broad upstream `node_rules()`. A tampered `kube-system` ConfigMap
+    // claiming an interrupted/legacy bootstrap must have ZERO effect.
     handle1
         .store()
         .txn(TxnRequest::delete(KEY_BOOTSTRAP_MARKER, None))
         .await
         .unwrap();
     remote1
-        .delete_typed::<CrObj>(
-            &admin_ctx,
-            NamespaceScope::Cluster,
-            "system:rk-rbac-syncer",
-            &DeleteOptions::default(),
-        )
-        .await
-        .unwrap();
-    remote1
         .delete_typed::<CrbObj>(
             &admin_ctx,
             NamespaceScope::Cluster,
-            "system:rk-rbac-syncer",
+            "system:kube-controller-manager",
             &DeleteOptions::default(),
         )
         .await
@@ -2662,34 +2658,69 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
         .update_typed(&admin_ctx, &node_cr, &UpdateOptions::default())
         .await
         .unwrap();
+    let mut tamper_data = BTreeMap::new();
+    tamper_data.insert(BOOTSTRAP_VERSION_KEY.to_owned(), "0".to_owned());
+    tamper_data.insert("state".to_owned(), "in-progress".to_owned());
+    remote1
+        .create_typed(
+            &admin_ctx,
+            &CmObj(ConfigMap {
+                type_meta: ConfigMap::type_meta(),
+                metadata: ObjectMeta {
+                    name: "rustkube-single-bootstrap".to_owned(),
+                    namespace: "kube-system".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                data: Some(tamper_data),
+                ..ConfigMap::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (_, plan_pre) = load_rbac_from_store_consistent(handle1.store())
+        .await
+        .unwrap();
+    assert_eq!(
+        plan_pre,
+        BootstrapPlan::UpgradePreMarker,
+        "absent marker + non-empty persisted RBAC must be classified as a pre-marker store"
+    );
     handle1.shutdown().await.unwrap();
 
-    // Restart must upgrade store: install `system:rk-rbac-syncer`, narrow `system:node`,
-    // write server-private v2 marker, and become Ready.
+    // Restart: must NOT recreate the admin-deleted binding, must narrow
+    // `system:node`, and must commit `v2-complete`.
     let mut cfg2 = ServerConfig::for_tests(dir.path());
     cfg2.storage = StorageMode::Durable;
     cfg2.node_name = "bootstrap-r2-node".to_owned();
     let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
     let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
 
-    remote2
-        .get_typed::<CrObj>(
-            &admin_ctx,
-            NamespaceScope::Cluster,
-            "system:rk-rbac-syncer",
-            &GetOptions::default(),
-        )
-        .await
-        .expect("upgrade must install missing ClusterRole/system:rk-rbac-syncer");
-    remote2
+    let kcm_err = remote2
         .get_typed::<CrbObj>(
             &admin_ctx,
             NamespaceScope::Cluster,
-            "system:rk-rbac-syncer",
+            "system:kube-controller-manager",
             &GetOptions::default(),
         )
         .await
-        .expect("upgrade must install missing ClusterRoleBinding/system:rk-rbac-syncer");
+        .unwrap_err();
+    assert_eq!(
+        kcm_err.status_code(),
+        Some(404),
+        "pre-marker store upgrade must NEVER recreate admin-deleted ClusterRoleBinding/system:kube-controller-manager"
+    );
+    for ns in ["kube-system", "default"] {
+        remote2
+            .get_typed::<NsObj>(
+                &admin_ctx,
+                NamespaceScope::Cluster,
+                ns,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("pre-marker upgrade must ensure Namespace/{ns}: {e}"));
+    }
 
     let narrowed_node_cr = remote2
         .get_typed::<CrObj>(
@@ -2718,9 +2749,19 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
         .await
         .unwrap();
     assert_eq!(
-        marker2_entry.and_then(|e| parse_bootstrap_marker(&e.value)),
-        Some(CURRENT_BOOTSTRAP_VERSION),
+        marker2_entry.map(|e| parse_bootstrap_marker(&e.value)),
+        Some(BootstrapMarker::Complete),
+        "pre-marker upgrade must commit `v2-complete`"
     );
+    remote2
+        .delete_typed::<CmObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("kube-system".to_owned()),
+            "rustkube-single-bootstrap",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
 
     // 3. Deliberate deletion of a bootstrap binding AFTER v2 marker is written
     // must be preserved across restart, AND a kube-system ConfigMap writer
@@ -2787,10 +2828,118 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
         .await
         .unwrap();
     assert_eq!(
-        marker3_entry.and_then(|e| parse_bootstrap_marker(&e.value)),
-        Some(CURRENT_BOOTSTRAP_VERSION),
+        marker3_entry.map(|e| parse_bootstrap_marker(&e.value)),
+        Some(BootstrapMarker::Complete),
     );
+    assert!(
+        remote3
+            .get_typed::<CrbObj>(
+                &admin_ctx,
+                NamespaceScope::Cluster,
+                "system:kube-controller-manager",
+                &GetOptions::default(),
+            )
+            .await
+            .is_err_and(|e| e.status_code() == Some(404)),
+        "steady-state restart must keep the pre-marker admin deletion"
+    );
+
+    // 4. Interrupted first boot recorded by the private marker (`in-progress`) with
+    // PARTIAL RBAC persisted: restart MUST complete all waves (recreating the
+    // missing `system:discovery` binding) and commit `v2-complete`.
+    handle3
+        .store()
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_MARKER,
+            MARKER_IN_PROGRESS.to_vec(),
+        ))
+        .await
+        .unwrap();
+    let (_, plan_ip) = load_rbac_from_store_consistent(handle3.store())
+        .await
+        .unwrap();
+    assert_eq!(plan_ip, BootstrapPlan::Full);
     handle3.shutdown().await.unwrap();
+
+    let mut cfg4 = ServerConfig::for_tests(dir.path());
+    cfg4.storage = StorageMode::Durable;
+    cfg4.node_name = "bootstrap-r2-node".to_owned();
+    let handle4 = SingleNodeServer::start(cfg4).await.unwrap();
+    let remote4 = RemoteClient::from_kubeconfig_file(handle4.kubeconfig_path()).unwrap();
+    for crb in ["system:discovery", "system:kube-controller-manager"] {
+        remote4
+            .get_typed::<CrbObj>(
+                &admin_ctx,
+                NamespaceScope::Cluster,
+                crb,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!("interrupted (`in-progress`) first boot must complete Wave 3 ({crb}): {e}")
+            });
+    }
+    let (marker4_entry, _) = handle4
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        marker4_entry.map(|e| e.value.to_vec()),
+        Some(MARKER_V2_COMPLETE.to_vec())
+    );
+    handle4.shutdown().await.unwrap();
+}
+
+/// [R4 P1-1] Pure 2-state marker + plan contract (no API-writable input).
+#[test]
+fn r4_p1_1_bootstrap_marker_and_plan_contract() {
+    assert_eq!(
+        parse_bootstrap_marker(MARKER_IN_PROGRESS),
+        BootstrapMarker::InProgress
+    );
+    assert_eq!(
+        parse_bootstrap_marker(MARKER_V2_COMPLETE),
+        BootstrapMarker::Complete
+    );
+    assert_eq!(
+        parse_bootstrap_marker(&encode_legacy_bootstrap_marker(CURRENT_BOOTSTRAP_VERSION)),
+        BootstrapMarker::Complete,
+        "legacy R3 `bootstrap-version=2` marker is a completed bootstrap"
+    );
+    assert_eq!(
+        parse_bootstrap_marker(&encode_legacy_bootstrap_marker(1)),
+        BootstrapMarker::Legacy
+    );
+    assert_eq!(parse_bootstrap_marker(b"garbage"), BootstrapMarker::Legacy);
+
+    // Marker states.
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::Complete), 0),
+        BootstrapPlan::Steady
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::Complete), 40),
+        BootstrapPlan::Steady
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::InProgress), 0),
+        BootstrapPlan::Full
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::InProgress), 40),
+        BootstrapPlan::Full
+    );
+    // Absent marker: fresh / interrupted-before-RBAC vs. existing pre-marker store.
+    assert_eq!(BootstrapPlan::decide(None, 0), BootstrapPlan::Full);
+    assert_eq!(
+        BootstrapPlan::decide(None, 1),
+        BootstrapPlan::UpgradePreMarker
+    );
+    assert_eq!(
+        BootstrapPlan::decide(Some(BootstrapMarker::Legacy), 0),
+        BootstrapPlan::UpgradePreMarker
+    );
 }
 
 /// Barrier-gated fault-injecting [`RbacSnapshotSource`] wired directly into a
@@ -2999,6 +3148,57 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    // [R4 P1-2] DURING the refresh fault the revoked `bob` MUST be refused
+    // (fail closed) instead of being allowed by the stale snapshot that still
+    // contains `bob-cm-reader`.
+    let bob_during_fault = lb
+        .list_typed::<CmObj>(
+            &bob_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
+        .await
+        .expect_err(
+            "revoked bob must NOT be authorized by the stale RBAC snapshot during the fault",
+        );
+    assert_eq!(bob_during_fault.status_code(), Some(403));
+    assert!(
+        format!("{bob_during_fault:?}").contains(RBAC_UNHEALTHY_DENY_REASON),
+        "fault-time denial must name the unhealthy RBAC syncer: {bob_during_fault:?}"
+    );
+    // `system:masters` break-glass still works during the fault (inspect + write RBAC),
+    // and the unauthenticated-style probe endpoints keep answering.
+    remote
+        .list_typed::<CrbObj>(&admin_ctx, NamespaceScope::Cluster, &ListOptions::default())
+        .await
+        .expect("system:masters must still list RBAC during the RBAC syncer fault");
+    let mut bob_cr = remote
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "bob-cm-reader",
+            &GetOptions::default(),
+        )
+        .await
+        .expect("system:masters must still read RBAC during the fault");
+    bob_cr
+        .0
+        .metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert("repaired-during-fault".to_owned(), "true".to_owned());
+    remote
+        .update_typed(&admin_ctx, &bob_cr, &UpdateOptions::default())
+        .await
+        .expect("system:masters must still write RBAC during the fault");
+    for probe in ["/healthz", "/livez"] {
+        let (code, _) = raw_https_get(handle.local_addr(), probe, &kc.ca_cert_pem, creds).await;
+        assert_eq!(
+            code, 200,
+            "{probe} must keep answering during the RBAC fault"
+        );
+    }
+
     // Release the fault barrier and assert `/readyz` recovers to `200` AND enforces
     // `bob`'s revocation WITHOUT issuing another RBAC write!
     hold_failure.store(false, Ordering::Release);
@@ -3111,21 +3311,72 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    // Remove corrupt entry and confirm `/readyz` recovers to 200.
-    handle
-        .store()
-        .txn(TxnRequest::delete(corrupt_key.as_slice(), None))
+    // [R4 P1-2] While the corrupt entry keeps the syncer unhealthy, even the still
+    // GRANTED `carol` is refused (fail closed: no decision from a stale snapshot).
+    let carol_during_fault = lb
+        .list_typed::<CmObj>(
+            &carol_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
         .await
-        .unwrap();
+        .expect_err("RBAC-dependent requests must fail closed while the syncer is unhealthy");
+    assert_eq!(carol_during_fault.status_code(), Some(403));
+    assert!(format!("{carol_during_fault:?}").contains(RBAC_UNHEALTHY_DENY_REASON));
+
+    // `system:masters` repairs the fault over HTTPS: a plain DELETE cannot decode the
+    // corrupt object, the upstream break-glass
+    // `ignoreStoreReadErrorWithClusterBreakingPotential` DELETE removes it.
+    assert!(
+        remote
+            .delete_typed::<CrObj>(
+                &admin_ctx,
+                NamespaceScope::Cluster,
+                "corrupt-rbac-entry",
+                &DeleteOptions::default(),
+            )
+            .await
+            .is_err(),
+        "plain DELETE of an undecodable object must fail"
+    );
+    remote
+        .delete_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "corrupt-rbac-entry",
+            &DeleteOptions {
+                ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+                ..DeleteOptions::default()
+            },
+        )
+        .await
+        .expect("system:masters must be able to break-glass delete the corrupt RBAC object during the fault");
+    assert!(
+        handle
+            .store()
+            .get(corrupt_key.as_slice(), None)
+            .await
+            .unwrap()
+            .0
+            .is_none(),
+        "corrupt entry must be gone from storage"
+    );
     let clean_deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let (code, _) = raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
-        if code == 200 {
+        let carol_res = lb
+            .list_typed::<CmObj>(
+                &carol_ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                &ListOptions::default(),
+            )
+            .await;
+        if code == 200 && carol_res.is_ok() {
             break;
         }
         assert!(
             Instant::now() < clean_deadline,
-            "live /readyz did not recover to 200 after removing corrupt RBAC entry (got {code})"
+            "live /readyz + authorized carol did not recover after the admin repair (readyz={code}, carol={carol_res:?})"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -4202,6 +4453,38 @@ async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
             ))
             .await
             .unwrap();
+
+        // [R4 P1-3] A persisted pending Pod that tolerates `not-ready:NoSchedule`
+        // (AND every taint via a blanket `operator: Exists`) AND selects the
+        // abandoned node's hostname must NEVER bind to `alpha` after rename.
+        let mut tolerant_pod = sample_pod("default", "persisted-tolerant-alpha").0;
+        tolerant_pod.metadata.uid = "persisted-tolerant-alpha-uid".to_owned();
+        tolerant_pod.spec.node_name.clear();
+        tolerant_pod.status.phase = "Pending".to_owned();
+        let mut sel = BTreeMap::new();
+        sel.insert("kubernetes.io/hostname".to_owned(), "alpha".to_owned());
+        tolerant_pod.spec.node_selector = Some(sel);
+        tolerant_pod.spec.tolerations = vec![
+            Toleration {
+                key: "node.kubernetes.io/not-ready".to_owned(),
+                operator: "Exists".to_owned(),
+                effect: "NoSchedule".to_owned(),
+                ..Toleration::default()
+            },
+            Toleration {
+                operator: "Exists".to_owned(),
+                ..Toleration::default()
+            },
+        ];
+        let mut encoded = Vec::new();
+        rk_wire::encode_protobuf(&tolerant_pod, &mut encoded).unwrap();
+        store
+            .txn(TxnRequest::create(
+                "/registry/pods/default/persisted-tolerant-alpha",
+                encoded,
+            ))
+            .await
+            .unwrap();
         tokio::task::spawn_blocking(move || store.shutdown())
             .await
             .unwrap();
@@ -4241,6 +4524,10 @@ async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
     assert!(
         rustkube_server_single::controllers::node_has_not_ready_taint(&alpha_node.0),
         "abandoned former node `alpha` must be tainted with not-ready:NoSchedule"
+    );
+    assert!(
+        alpha_node.0.spec.unschedulable,
+        "abandoned former node `alpha` must be cordoned (`spec.unschedulable = true`)"
     );
 
     // Active `beta` is Ready=True without `not-ready` taint.
@@ -4300,6 +4587,40 @@ async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
         "scheduler MUST NOT bind Pod to tainted abandoned node `alpha` (got nodeName={:?})",
         still_pending.0.spec.node_name
     );
+    // Poll until the scheduler reports `PodScheduled=False`, asserting on EVERY
+    // observation that the tolerant alpha-pinned Pod was never bound.
+    let unsched_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let tolerant_pending = remote
+            .get_typed::<PodObj>(
+                &admin_ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "persisted-tolerant-alpha",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            tolerant_pending.0.spec.node_name.is_empty(),
+            "persisted Pod tolerating not-ready (and all taints) + selecting `alpha` MUST stay Unscheduled (got nodeName={:?})",
+            tolerant_pending.0.spec.node_name
+        );
+        if tolerant_pending
+            .0
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "PodScheduled" && c.status == "False")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < unsched_deadline,
+            "tolerant alpha-pinned Pod must report PodScheduled=False: {:?}",
+            tolerant_pending.0.status.conditions
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     handle2.shutdown().await.unwrap();
 }

@@ -14,8 +14,8 @@
 //!   bidirectionally reconciles `node.kubernetes.io/not-ready:NoSchedule`
 //!   (removing ONLY on `local_node_name` when `Ready=True`, applying on
 //!   `local_node_name` when not Ready and ALWAYS applying on abandoned former
-//!   Nodes whose name `!= local_node_name`) and assigns `spec.podCIDR` from
-//!   `--pod-cidr`.
+//!   Nodes whose name `!= local_node_name`, which are also cordoned with
+//!   `spec.unschedulable = true`) and assigns `spec.podCIDR` from `--pod-cidr`.
 //! * **Default ServiceAccount Controller** (`system:controller:serviceaccount-controller`):
 //!   watches BOTH `Namespaces` and `ServiceAccounts` (recreating `default` if
 //!   deleted in an active namespace) and retries failed creates with bounded
@@ -370,6 +370,14 @@ async fn reconcile_node<C: RkClient>(
                 effect: EFFECT_NO_SCHEDULE.to_owned(),
                 time_added: None,
             });
+            changed = true;
+        }
+        if !is_local && !node.0.spec.unschedulable {
+            // Cordon abandoned former Nodes so API consumers observe
+            // `NotReady,SchedulingDisabled` (the single-node scheduler itself
+            // never admits any Node other than `local_node_name` as a binding
+            // candidate via `SchedulerOptions::allowed_node`).
+            node.0.spec.unschedulable = true;
             changed = true;
         }
         if !changed {

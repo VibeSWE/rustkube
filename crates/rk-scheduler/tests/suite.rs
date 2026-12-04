@@ -2173,6 +2173,74 @@ fn core_scoring_strategy_and_system_default_spread() {
     assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
 }
 
+/// `allowed_node`: a single-node server never admits any other Node as a
+/// binding candidate — not even for a Pod that tolerates every taint AND
+/// selects the abandoned Node's hostname — while `None` is unchanged.
+#[test]
+fn core_allowed_node_excludes_every_other_node_regardless_of_tolerations() {
+    let options = SchedulerOptions {
+        allowed_node: Some("beta".to_owned()),
+        ..SchedulerOptions::default()
+    };
+    let mut c = SchedulerCore::new(&options, FakeClock::new());
+    let mut alpha = taint_node(
+        node("alpha", "64", "256Gi"),
+        "node.kubernetes.io/not-ready",
+        "NoSchedule",
+    );
+    alpha.spec.unschedulable = true;
+    add_node(&mut c, alpha.clone());
+    add_node(&mut c, node("beta", "4", "8Gi"));
+    assert_eq!(c.snapshot().num_nodes(), 1, "only beta is admitted");
+
+    let mut pinned = pod("ns", "pinned", "1", "1Gi");
+    pinned.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "alpha")]));
+    pinned.spec.tolerations = vec![
+        Toleration {
+            key: "node.kubernetes.io/not-ready".to_owned(),
+            operator: "Exists".to_owned(),
+            effect: "NoSchedule".to_owned(),
+            ..Toleration::default()
+        },
+        Toleration {
+            operator: "Exists".to_owned(),
+            ..Toleration::default()
+        },
+    ];
+    add_pod(&mut c, pinned);
+    assert_eq!(cycle(&mut c), None, "must never bind to abandoned alpha");
+
+    // A later Modified event for `alpha` is still never admitted.
+    alpha.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&InformerEvent::Modified {
+        old: Arc::new(NodeObject(alpha.clone())),
+        new: Arc::new(NodeObject(alpha)),
+    }));
+    assert_eq!(c.snapshot().num_nodes(), 1, "only beta is admitted");
+
+    add_pod(&mut c, pod("ns", "normal", "1", "1Gi"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("beta"));
+
+    // Default (`None`): the same tolerant, hostname-pinned Pod binds to alpha.
+    let (mut c, _) = core();
+    let mut alpha = taint_node(
+        node("alpha", "64", "256Gi"),
+        "node.kubernetes.io/not-ready",
+        "NoSchedule",
+    );
+    alpha.spec.unschedulable = true;
+    add_node(&mut c, alpha);
+    add_node(&mut c, node("beta", "4", "8Gi"));
+    let mut pinned = pod("ns", "pinned", "1", "1Gi");
+    pinned.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "alpha")]));
+    pinned.spec.tolerations = vec![Toleration {
+        operator: "Exists".to_owned(),
+        ..Toleration::default()
+    }];
+    add_pod(&mut c, pinned);
+    assert_eq!(cycle(&mut c).as_deref(), Some("alpha"));
+}
+
 /// P2-2: Namespace and Node deletions wake affinity waiters; status-only
 /// updates (e.g. the scheduler's own condition patch) do not requeue.
 #[test]
