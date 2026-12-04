@@ -1984,7 +1984,7 @@
   title: Secrets encryption at rest (AEAD, KMS v2 envelope)
   phase: 2
   track: '04'
-  status: todo
+  status: done
   depends_on:
   - rk-raft-store-single
   soft_after: []
