@@ -2,7 +2,7 @@
 //!
 //! * P1-1: `Deleted` must NEVER bypass `typed_gate_clears` RV check (including relist replacement `B@15 < 20`)
 //! * P1-2: Pending relist synthetic `Deleted(A)` must NEVER evict replacement `B` already present in cache (opaque RVs)
-//! * P1-3: Clearing a gate on `Deleted` ALWAYS scans that informer's full snapshot (never guarded by `gates.len() == 1`)
+//! * P1-3: Clearing a gate (repair or `Deleted`) ALWAYS scans that informer's full snapshot (never guarded by `gates.len() == 1`)
 //! * P1-4: Graph observations are scoped by unique `source_id`, not shared `api_version` alone
 //! * P1-5: `reconcile_typed_relist` ingests ALL clean snapshot items & raises gates for ALL UID-less items before clearing any gate
 //! * P1-6: `remove_virtual_if_stable` locks `gate` then `graph` together (strict lock order, zero race/deadlock)
@@ -407,11 +407,18 @@ async fn r9_p1_2_pending_relist_deleted_a_never_evicts_replacement_b_opaque_rvs(
     .await
     .expect("initial owner, A, and UID-less x gate ready");
 
-    // Clean relist: omit `a-x`, replace `dep` (UID A -> blocking UID B, opaque RV!).
-    // `replace_map` emits deltas in exact order:
-    //   0: Deleted(a-x) -> sync_cb scans snapshot, ingests B, opens gate -> fills Wait buffer (1/1)
-    //   1: Deleted(A)   -> sync_cb runs observe_deleted_for_source -> BLOCKS on Wait buffer!
-    //   2: Added(B)     -> PAUSED (has NOT run sync_cb yet)!
+    // Clean relist: update `owner`, omit `a-x`, replace `dep` (UID A -> blocking UID B, opaque RV!).
+    // `replace_map` emits installs first, then the adjacent same-key replacement
+    // pair, then absent-key withdrawals:
+    //   0: Modified(owner) -> sync_cb reconciles gates: scans the clean snapshot,
+    //                         ingests B, opens the `a-x` gate -> fills Wait buffer (1/1)
+    //   1: Deleted(A)      -> sync_cb runs observe_deleted_for_source -> BLOCKS on Wait buffer!
+    //   2: Added(B)        -> PAUSED (has NOT run sync_cb yet)!
+    //   3: Deleted(a-x)    -> PAUSED
+    seed_cm(
+        &api_mock,
+        &fg_deleting_cm(ns, "owner", "uid-owner", "opaque-owner-2"),
+    );
     api_mock
         .delete(
             &rk_client_api::RequestContext::default(),
@@ -447,7 +454,7 @@ async fn r9_p1_2_pending_relist_deleted_a_never_evicts_replacement_b_opaque_rvs(
     );
     assert!(
         state.monitors_synced(),
-        "clean relist Deleted(a-x) must have opened the gate"
+        "clean relist omitting a-x must have opened the gate"
     );
 
     // While paused after Deleted(A) and BEFORE Added(B):
@@ -538,12 +545,14 @@ async fn r9_p1_3_clearing_gate_on_deleted_always_scans_snapshot_even_with_multip
     watch_kind(&ctrl, &inf_a);
     watch_kind(&ctrl, &inf_b);
 
-    let deleted_x_seen = Arc::new(AtomicUsize::new(0));
+    let repaired_x_seen = Arc::new(AtomicUsize::new(0));
     let added_y_seen = Arc::new(AtomicUsize::new(0));
-    let dx = Arc::clone(&deleted_x_seen);
+    let dx = Arc::clone(&repaired_x_seen);
     let ay = Arc::clone(&added_y_seen);
     let _probe_a = inf_a.add_sync_handler(move |ev| match ev {
-        InformerEvent::Deleted(o) if o.metadata().name == "x-dep" => {
+        InformerEvent::Modified { new, .. }
+            if new.metadata().name == "x-dep" && !new.metadata().uid.is_empty() =>
+        {
             dx.fetch_add(1, Ordering::SeqCst);
         }
         InformerEvent::Added(o) if o.metadata().name == "y-dep" => {
@@ -601,26 +610,27 @@ async fn r9_p1_3_clearing_gate_on_deleted_always_scans_snapshot_even_with_multip
     .await
     .expect("both informers raised their UID-less gates (gates.len() == 2)");
 
-    // Informer A relists: deletes `a-filler` and `x-dep`, adds UID-less blocker `y-dep`!
-    // Delta 0 = Deleted(a-filler) -> fills capacity-1 Wait buffer
-    // Delta 1 = Deleted(x-dep)    -> runs watch_kind (gates.len() == 2!) then blocks on Wait buffer
-    // Delta 2 = Added(y-dep)      -> NOT YET DELIVERED!
-    api_mock
-        .delete(
-            &rk_client_api::RequestContext::default(),
-            &filler_a.object_ref().unwrap(),
-            &rk_api_meta::DeleteOptions::default(),
-        )
-        .await
-        .unwrap();
-    api_mock
-        .delete(
-            &rk_client_api::RequestContext::default(),
-            &uidless_x.object_ref().unwrap(),
-            &rk_api_meta::DeleteOptions::default(),
-        )
-        .await
-        .unwrap();
+    // Informer A relists: updates `a-filler`, repairs `x-dep` (now UID-bearing,
+    // clearing its gate), adds UID-less blocker `y-dep`! Relist installs are
+    // delivered in key order BEFORE any withdrawal:
+    // Delta 0 = Modified(a-filler) -> fills capacity-1 Wait buffer
+    // Delta 1 = Modified(x-dep)    -> clears x's gate in watch_kind (gates.len() == 2!) then
+    //                                 blocks on Wait buffer
+    // Delta 2 = Added(y-dep)       -> NOT YET DELIVERED!
+    seed_cm(
+        &api_mock,
+        &kube_cm("ns-a", "a-filler", "uid-filler-a", "5", Vec::new()),
+    );
+    seed_cm(
+        &api_mock,
+        &kube_cm(
+            "ns-a",
+            "x-dep",
+            "uid-x",
+            "6",
+            vec![owner_ref("v1", "ConfigMap", "owner-a", "uid-owner-a", true)],
+        ),
+    );
     let uidless_y = kube_cm(
         "ns-a",
         "y-dep",
@@ -632,14 +642,15 @@ async fn r9_p1_3_clearing_gate_on_deleted_always_scans_snapshot_even_with_multip
 
     watch_a1_tx.push_event(gone_410_event());
 
-    // Wait until Deleted(x-dep) has finished watch_kind while Added(y-dep) is still paused.
+    // Wait until the gate-clearing repair Modified(x-dep) has finished
+    // watch_kind while Added(y-dep) is still paused.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while deleted_x_seen.load(Ordering::SeqCst) == 0 {
+        while repaired_x_seen.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("Deleted(x-dep) processed on Informer A");
+    .expect("Modified(x-dep) repair processed on Informer A");
     assert_eq!(
         added_y_seen.load(Ordering::SeqCst),
         0,
@@ -647,7 +658,7 @@ async fn r9_p1_3_clearing_gate_on_deleted_always_scans_snapshot_even_with_multip
     );
 
     // Now repair `z-dep` in Informer B!
-    // If Deleted(x-dep) had skipped scanning A's snapshot due to `gates.len() == 2`,
+    // If clearing x-dep's gate had skipped scanning A's snapshot due to `gates.len() == 2`,
     // repairing B would now open GC while UID-less `y-dep` is undelivered!
     let repaired_z = kube_cm("ns-b", "z-dep", "uid-z", "21", Vec::new());
     seed_cm(&api_mock, &repaired_z);

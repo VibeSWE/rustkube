@@ -48,7 +48,7 @@ use super::regress_r3::{gc, generic, in_graph, owner_ref, widgets};
 use super::regress_r5::{gc_config, setup};
 use super::{cm_with_owner, consistently, eventually, start, stop};
 
-fn kube_cm(
+pub(super) fn kube_cm(
     ns: &str,
     name: &str,
     uid: &str,
@@ -68,7 +68,7 @@ fn kube_cm(
     })
 }
 
-fn fg_deleting_cm(ns: &str, name: &str, uid: &str, rv: &str) -> Kube<ConfigMap> {
+pub(super) fn fg_deleting_cm(ns: &str, name: &str, uid: &str, rv: &str) -> Kube<ConfigMap> {
     Kube::new(ConfigMap {
         metadata: ObjectMeta {
             namespace: ns.to_owned(),
@@ -83,7 +83,7 @@ fn fg_deleting_cm(ns: &str, name: &str, uid: &str, rv: &str) -> Kube<ConfigMap> 
     })
 }
 
-fn seed_cm(mock: &MockClient, cm: &Kube<ConfigMap>) {
+pub(super) fn seed_cm(mock: &MockClient, cm: &Kube<ConfigMap>) {
     let rv = cm.metadata().resource_version.clone();
     let raw = RawObject::from_body(cm.encode(ContentFormat::Json).unwrap());
     let raw = if rv.is_empty() {
@@ -94,7 +94,7 @@ fn seed_cm(mock: &MockClient, cm: &Kube<ConfigMap>) {
     mock.seed_object(&cm.object_ref().unwrap(), raw).unwrap();
 }
 
-fn raw_cm(cm: &Kube<ConfigMap>) -> RawObject {
+pub(super) fn raw_cm(cm: &Kube<ConfigMap>) -> RawObject {
     let rv = cm.metadata().resource_version.clone();
     let raw = RawObject::from_body(cm.encode(ContentFormat::Json).unwrap());
     if rv.is_empty() {
@@ -104,7 +104,7 @@ fn raw_cm(cm: &Kube<ConfigMap>) -> RawObject {
     }
 }
 
-fn gone_410_event() -> ClientWatchEvent<RawObject> {
+pub(super) fn gone_410_event() -> ClientWatchEvent<RawObject> {
     ClientWatchEvent::Error(Box::new(Status {
         status: "Failure".to_owned(),
         message: "too old resource version".to_owned(),
@@ -114,7 +114,7 @@ fn gone_410_event() -> ClientWatchEvent<RawObject> {
     }))
 }
 
-async fn bump_mock_revision(mock: &MockClient, ns: &str, target: u64) {
+pub(super) async fn bump_mock_revision(mock: &MockClient, ns: &str, target: u64) {
     let mut i = 0u64;
     while mock.current_revision() < target {
         let rev = mock.current_revision();

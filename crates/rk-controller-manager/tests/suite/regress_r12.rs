@@ -1,0 +1,682 @@
+//! Regression tests for Astra 6.2 R12 review findings (4 P1):
+//!
+//! 1. An UNGATED stale typed relist (`list_rv` 15) omitting blocking `A@20`
+//!    emits a synthetic `Deleted(A@20)`; the relist's `list_rv` must be
+//!    compared with the source observation (`20`) and `A` must NOT be
+//!    withdrawn (the owner must not finalize). A later fresh relist
+//!    (`list_rv >= 20`) withdraws it cleanly.
+//! 2. A numeric typed gate never clears below the highest numeric RV recorded
+//!    for its coordinate: blocking `A@20` + stale UID-less update at RV 10 +
+//!    relist at RV 15 omitting the coordinate (with `reconcile_typed_gates`
+//!    running before the synthetic delete) keeps the gate shut and `A`
+//!    blocking; a relist at RV 25 clears it.
+//! 3. A clean typed relist installs new blockers (`Added` / `Modified`)
+//!    BEFORE exposing `Deleted` withdrawals: replacing blocking `dep-a` with
+//!    blocking `dep-b` (different name) never shows the owner 0 blockers
+//!    after ANY single informer callback.
+//! 4. `gc_monitor` persists `max_seen_rv` across rejected pages and
+//!    pagination `410` restarts: (a) a rejected first page (empty collection
+//!    RV + continue token + UID-less item at RV 20) and (b) a page 1 at RV 20
+//!    whose continuation answers `410 Gone` both advance the watermark, so a
+//!    subsequent empty LIST at RV 15 is rejected.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rk_api_core::ConfigMap;
+use rk_api_meta::{DeleteOptions, ListMeta};
+use rk_client_api::mock::{MockClient, MockWatchStream};
+use rk_client_api::{
+    ClientWatchEvent, ContentFormat, ListResult, RawObject, RequestContext, ResourceObject,
+    RkClient,
+};
+use rk_controller_manager::gc::{GcState, watch_kind};
+use rk_controller_manager::resource::encode_message;
+use rk_controller_manager::{ControllerContext, GarbageCollector, Kube, ResourceRegistry};
+use rk_controller_runtime::{ControllerConfig, LiveWriteSink, RuntimeClock};
+use rk_informer::{
+    InformerClock, InformerConfig, InformerEvent, ManualClock, SharedIndexInformer,
+    ShutdownController, SyncHandlerGuard,
+};
+use tokio::task::JoinHandle;
+
+use super::fake::{FakeServer, gone_err};
+use super::regress_r3::{gc, generic, in_graph, owner_ref, widgets};
+use super::regress_r5::{gc_config, setup};
+use super::regress_r11::{
+    bump_mock_revision, fg_deleting_cm, gone_410_event, kube_cm, raw_cm, seed_cm,
+};
+use super::{cm_with_owner, consistently, eventually, start, stop};
+
+type Inf = SharedIndexInformer<Kube<ConfigMap>>;
+type Guards = Vec<SyncHandlerGuard<Kube<ConfigMap>>>;
+
+/// One typed `ConfigMap` informer feeding a real GC controller over a
+/// [`MockClient`] (manual watch streams), with optional inline sync hooks
+/// registered BEFORE (`pre`) and AFTER (`post`) the collector's own handler.
+struct Rig {
+    informer: Inf,
+    state: GcState,
+    _guards: Guards,
+    ctrl_shut: ShutdownController,
+    ctrl_task: JoinHandle<()>,
+    inf_shut: ShutdownController,
+    inf_task: JoinHandle<()>,
+}
+
+impl Rig {
+    async fn start(
+        mock: &MockClient,
+        name: &str,
+        pre: impl FnOnce(&Inf, &GcState) -> Guards,
+        post: impl FnOnce(&Inf, &GcState) -> Guards,
+    ) -> Self {
+        let informer = Inf::new(
+            InformerConfig::new().with_clock(InformerClock::Manual(ManualClock::instant())),
+        )
+        .unwrap();
+        let inf_shut = ShutdownController::new();
+        let inf_task = {
+            let inf = informer.clone();
+            let client = mock.clone();
+            let sig = inf_shut.signal();
+            tokio::spawn(async move {
+                inf.run(&client, sig).await.unwrap();
+            })
+        };
+        informer.wait_for_sync().await.unwrap();
+
+        let ctx = ControllerContext::new(
+            mock.clone(),
+            LiveWriteSink::new(mock.clone()),
+            RequestContext::default(),
+            RuntimeClock::default(),
+        );
+        let gc_reconciler = GarbageCollector::new(ctx, ResourceRegistry::builtin());
+        let state = gc_reconciler.state();
+        let ctrl = gc_reconciler
+            .into_controller(ControllerConfig::new(name))
+            .unwrap();
+        let mut guards = pre(&informer, &state);
+        watch_kind(&ctrl, &informer);
+        guards.extend(post(&informer, &state));
+
+        let ctrl_shut = ShutdownController::new();
+        let ctrl_task = {
+            let c = Arc::clone(&ctrl);
+            let sig = ctrl_shut.signal();
+            tokio::spawn(async move {
+                let _stats = c.run(sig).await.unwrap();
+            })
+        };
+        Self {
+            informer,
+            state,
+            _guards: guards,
+            ctrl_shut,
+            ctrl_task,
+            inf_shut,
+            inf_task,
+        }
+    }
+
+    fn relist_generation(&self) -> u64 {
+        self.informer.lister().relist_generation()
+    }
+
+    /// Forces a relist through `watch` (in-band `410`) and waits until it
+    /// committed to the informer store.
+    async fn relist_via(&self, watch: &rk_client_api::mock::MockWatchHandle, what: &str) {
+        let before = self.relist_generation();
+        watch.push_event(gone_410_event());
+        until(what, || self.relist_generation() > before).await;
+    }
+
+    fn blockers(&self, owner_uid: &str) -> Vec<String> {
+        self.state
+            .graph
+            .lock()
+            .unwrap()
+            .blocking_dependents(owner_uid)
+            .iter()
+            .map(|n| n.uid.to_string())
+            .collect()
+    }
+
+    fn observed_at(&self, uid: &str, rv: &str) -> bool {
+        self.state.graph.lock().unwrap().node(uid).is_some_and(|n| {
+            n.observed && n.observations.values().any(|o| o.resource_version == rv)
+        })
+    }
+
+    fn finalizers_removed(&self) -> u64 {
+        self.state.stats.finalizers_removed.load(Ordering::Relaxed)
+    }
+
+    async fn stop(self) {
+        self.ctrl_shut.shutdown();
+        self.ctrl_task.await.unwrap();
+        self.inf_shut.shutdown();
+        self.inf_task.await.unwrap();
+    }
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+}
+
+fn blocking_dep(ns: &str, name: &str, uid: &str, rv: &str) -> Kube<ConfigMap> {
+    kube_cm(
+        ns,
+        name,
+        uid,
+        rv,
+        vec![owner_ref("v1", "ConfigMap", "owner", "uid-owner", true)],
+    )
+}
+
+async fn delete_on_server(mock: &MockClient, cm: &Kube<ConfigMap>) {
+    mock.delete(
+        &RequestContext::default(),
+        &cm.object_ref().unwrap(),
+        &DeleteOptions::default(),
+    )
+    .await
+    .unwrap();
+}
+
+fn event_label(ev: &InformerEvent<Kube<ConfigMap>>) -> String {
+    let verb = match ev {
+        InformerEvent::Added(_) => "add",
+        InformerEvent::Modified { .. } => "mod",
+        InformerEvent::Deleted(_) => "del",
+        _ => "other",
+    };
+    format!("{verb}:{}", ev.object().metadata().name)
+}
+
+// ---------------------------------------------------------------------------
+// P1-1: ungated stale typed relist never withdraws a newer source observation
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r12_1_ungated_stale_relist_never_withdraws_newer_blocker() {
+    let ns = "r12f1";
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let (w1, w1_stream) = MockWatchStream::pair();
+    let (w2, w2_stream) = MockWatchStream::pair();
+    let (_w3, w3_stream) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_stream);
+    mock.enqueue_watch(w2_stream);
+    mock.enqueue_watch(w3_stream);
+
+    let owner = kube_cm(ns, "owner", "uid-owner", "5", Vec::new());
+    let dep_a10 = blocking_dep(ns, "dep", "uid-a", "10");
+    seed_cm(&mock, &owner);
+    seed_cm(&mock, &dep_a10);
+
+    let rig = Rig::start(&mock, "r12-1-gc", |_, _| Vec::new(), |_, _| Vec::new()).await;
+    until("initial owner and blocking A observed", || {
+        rig.state.monitors_synced()
+            && in_graph(&rig.state, "uid-owner")
+            && in_graph(&rig.state, "uid-a")
+    })
+    .await;
+
+    // Ungated (UID-bearing) watch update: the graph now holds blocking `A@20`.
+    let dep_a20 = blocking_dep(ns, "dep", "uid-a", "20");
+    w1.push_event(ClientWatchEvent::Modified(raw_cm(&dep_a20)));
+    until("ungated blocking A@20 observed", || {
+        rig.observed_at("uid-a", "20")
+    })
+    .await;
+    assert!(rig.state.monitors_synced(), "A@20 is UID-bearing: no gate");
+
+    // A STALE relist (list_rv 15 < 20) omits `dep` and moves `owner` into
+    // foreground deletion. Its synthetic `Deleted(A@20)` proves nothing about
+    // revision 20: `A` must stay blocking and `owner` must NOT finalize.
+    seed_cm(&mock, &fg_deleting_cm(ns, "owner", "uid-owner", "12"));
+    delete_on_server(&mock, &dep_a10).await;
+    bump_mock_revision(&mock, ns, 15).await;
+    assert!(
+        mock.current_revision() < 19,
+        "test precondition: stale list_rv {} must be < 19",
+        mock.current_revision()
+    );
+    rig.relist_via(&w1, "stale relist at RV < 20 committed")
+        .await;
+    assert!(rig.informer.lister().get(ns, "dep").is_none());
+    assert!(
+        rig.informer
+            .lister()
+            .get(ns, "owner")
+            .is_some_and(|o| o.metadata().deletion_timestamp.is_some()),
+        "owner's foreground deletion delivered by the same relist"
+    );
+    let stale_list_rv: u64 = rig
+        .informer
+        .lister()
+        .last_relist_resource_version()
+        .parse()
+        .unwrap();
+    assert!(stale_list_rv < 20, "stale list_rv {stale_list_rv}");
+
+    consistently(
+        "stale ungated relist keeps A@20 blocking and the owner unfinalized",
+        Duration::from_millis(350),
+        || {
+            !rig.state.monitors_synced()
+                && rig.observed_at("uid-a", "20")
+                && rig.blockers("uid-owner") == ["uid-a"]
+                && rig.finalizers_removed() == 0
+        },
+    )
+    .await;
+
+    // A fresh relist at list_rv >= 20 omitting `dep` withdraws A cleanly.
+    bump_mock_revision(&mock, ns, 21).await;
+    rig.relist_via(&w2, "fresh relist at RV >= 21 committed")
+        .await;
+    until("fresh relist withdraws A@20 and reopens GC", || {
+        rig.state.monitors_synced() && !in_graph(&rig.state, "uid-a")
+    })
+    .await;
+
+    rig.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// P1-2: numeric typed gate never clears below the highest recorded numeric RV
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r12_2_numeric_gate_never_clears_below_newest_observation() {
+    let ns = "r12f2";
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let (w1, w1_stream) = MockWatchStream::pair();
+    let (w2, w2_stream) = MockWatchStream::pair();
+    let (_w3, w3_stream) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_stream);
+    mock.enqueue_watch(w2_stream);
+    mock.enqueue_watch(w3_stream);
+
+    let owner = kube_cm(ns, "owner", "uid-owner", "5", Vec::new());
+    let dep_a20 = blocking_dep(ns, "dep", "uid-a", "20");
+    seed_cm(&mock, &owner);
+    seed_cm(&mock, &dep_a20);
+
+    // Hook registered BEFORE the collector's handler: once armed, every
+    // informer callback runs `reconcile_typed_gates` FIRST — i.e. on the
+    // relist's leading install deltas, before its synthetic `Deleted` is
+    // ever delivered to the collector.
+    let armed = Arc::new(AtomicBool::new(false));
+    let reconciles = Arc::new(AtomicUsize::new(0));
+    let (hook_armed, hook_reconciles) = (Arc::clone(&armed), Arc::clone(&reconciles));
+    let rig = Rig::start(
+        &mock,
+        "r12-2-gc",
+        move |inf, state| {
+            let state = state.clone();
+            vec![inf.add_sync_handler(move |_ev| {
+                if hook_armed.load(Ordering::SeqCst) {
+                    state.reconcile_typed_gates();
+                    hook_reconciles.fetch_add(1, Ordering::SeqCst);
+                }
+            })]
+        },
+        |_, _| Vec::new(),
+    )
+    .await;
+    until("initial owner and blocking A@20 observed", || {
+        rig.state.monitors_synced() && rig.observed_at("uid-a", "20")
+    })
+    .await;
+
+    // A STALE UID-less update at RV 10 raises the gate; the gate records
+    // both its own RV (10) and the newer observation already held (20).
+    let uidless_10 = blocking_dep(ns, "dep", "", "10");
+    w1.push_event(ClientWatchEvent::Modified(raw_cm(&uidless_10)));
+    until("stale UID-less@10 cached and gate raised", || {
+        !rig.state.monitors_synced()
+            && rig
+                .informer
+                .lister()
+                .get(ns, "dep")
+                .is_some_and(|o| o.metadata().uid.is_empty())
+    })
+    .await;
+
+    let owner_fg = fg_deleting_cm(ns, "owner", "uid-owner", "12");
+    seed_cm(&mock, &owner_fg);
+    w1.push_event(ClientWatchEvent::Modified(raw_cm(&owner_fg)));
+    until("owner foreground deletion observed", || {
+        rig.state
+            .graph
+            .lock()
+            .unwrap()
+            .node("uid-owner")
+            .is_some_and(|n| n.deleting_dependents)
+    })
+    .await;
+
+    // Relist at RV 15 (>= 10 but < 20) omitting the coordinate.
+    delete_on_server(&mock, &dep_a20).await;
+    bump_mock_revision(&mock, ns, 15).await;
+    assert!(
+        mock.current_revision() < 19,
+        "test precondition: list_rv {} must be < 19",
+        mock.current_revision()
+    );
+    armed.store(true, Ordering::SeqCst);
+    rig.relist_via(&w1, "relist at RV 15 committed").await;
+    assert!(rig.informer.lister().get(ns, "dep").is_none());
+    rig.state.reconcile_typed_gates();
+    assert!(
+        reconciles.load(Ordering::SeqCst) > 0,
+        "reconcile_typed_gates ran inside the relist's callbacks"
+    );
+
+    consistently(
+        "gate stays shut and A@20 stays blocking against relist RV 15",
+        Duration::from_millis(350),
+        || {
+            rig.state.reconcile_typed_gates();
+            !rig.state.monitors_synced()
+                && rig.observed_at("uid-a", "20")
+                && rig.blockers("uid-owner") == ["uid-a"]
+                && rig.finalizers_removed() == 0
+        },
+    )
+    .await;
+
+    // A relist at RV >= 20 (here 25) omitting the coordinate clears cleanly.
+    bump_mock_revision(&mock, ns, 25).await;
+    rig.relist_via(&w2, "relist at RV 25 committed").await;
+    until("relist at RV 25 clears the gate and withdraws A@20", || {
+        rig.state.monitors_synced() && !in_graph(&rig.state, "uid-a")
+    })
+    .await;
+
+    rig.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// P1-3: clean relist installs new blockers before exposing withdrawals
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r12_3_clean_relist_installs_blockers_before_withdrawals() {
+    let ns = "r12f3";
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let (w1, w1_stream) = MockWatchStream::pair();
+    let (_w2, w2_stream) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_stream);
+    mock.enqueue_watch(w2_stream);
+
+    let owner = kube_cm(ns, "owner", "uid-owner", "5", Vec::new());
+    let dep_a = blocking_dep(ns, "dep-a", "uid-a", "10");
+    seed_cm(&mock, &owner);
+    seed_cm(&mock, &dep_a);
+
+    // Hook registered AFTER the collector's handler: inspects the graph
+    // immediately after EVERY single informer callback of the relist.
+    let armed = Arc::new(AtomicBool::new(false));
+    let log: Arc<Mutex<Vec<(String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (hook_armed, hook_log) = (Arc::clone(&armed), Arc::clone(&log));
+    let rig = Rig::start(
+        &mock,
+        "r12-3-gc",
+        |_, _| Vec::new(),
+        move |inf, state| {
+            let state = state.clone();
+            vec![inf.add_sync_handler(move |ev| {
+                if hook_armed.load(Ordering::SeqCst) {
+                    let n = state
+                        .graph
+                        .lock()
+                        .unwrap()
+                        .blocking_dependents("uid-owner")
+                        .len();
+                    hook_log.lock().unwrap().push((event_label(ev), n));
+                }
+            })]
+        },
+    )
+    .await;
+    until("owner blocked by dep-a", || {
+        rig.state.monitors_synced() && rig.blockers("uid-owner") == ["uid-a"]
+    })
+    .await;
+
+    // One clean relist: `dep-a` disappears, blocking `dep-b` appears under a
+    // DIFFERENT name, and `owner` enters foreground deletion.
+    delete_on_server(&mock, &dep_a).await;
+    seed_cm(&mock, &blocking_dep(ns, "dep-b", "uid-b", "11"));
+    seed_cm(&mock, &fg_deleting_cm(ns, "owner", "uid-owner", "12"));
+    bump_mock_revision(&mock, ns, 13).await;
+    armed.store(true, Ordering::SeqCst);
+    rig.relist_via(&w1, "clean relist committed").await;
+    until("relist withdrawal delivered", || {
+        log.lock().unwrap().iter().any(|(l, _)| l == "del:dep-a")
+    })
+    .await;
+    armed.store(false, Ordering::SeqCst);
+
+    let seen = log.lock().unwrap().clone();
+    let pos = |label: &str| seen.iter().position(|(l, _)| l == label);
+    let (add_b, mod_owner, del_a) = (pos("add:dep-b"), pos("mod:owner"), pos("del:dep-a"));
+    assert!(
+        add_b.is_some() && mod_owner.is_some() && del_a.is_some(),
+        "relist deltas: {seen:?}"
+    );
+    assert!(
+        add_b < del_a && mod_owner < del_a,
+        "installs must precede withdrawals: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(_, n)| *n >= 1),
+        "owner observed 0 blockers after an intermediate callback: {seen:?}"
+    );
+
+    consistently(
+        "dep-b replaces dep-a as the owner's only blocker; owner never finalizes",
+        Duration::from_millis(300),
+        || {
+            rig.state.monitors_synced()
+                && !in_graph(&rig.state, "uid-a")
+                && rig.blockers("uid-owner") == ["uid-b"]
+                && rig.finalizers_removed() == 0
+        },
+    )
+    .await;
+
+    rig.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// P1-4: gc_monitor persists max_seen_rv across rejected pages / 410 restarts
+// ---------------------------------------------------------------------------
+
+/// Owner in foreground deletion blocked by widget `w` (already removed from
+/// the server silently), with the monitor's watermark at the widget's RV.
+/// Returns `(handle, state, owner_uid, widget_uid, rv_hi)` where `rv_hi` is
+/// 20 revisions past the server's current revision.
+async fn blocked_owner_with_vanished_widget(
+    server: &FakeServer,
+    ns: &str,
+) -> (
+    rk_controller_manager::ManagerHandle,
+    GcState,
+    String,
+    String,
+    u64,
+) {
+    setup(server, ns).await;
+    let cfg = gc_config();
+    cfg.registry.register(widgets("v1"));
+    let h = start(server, cfg).await;
+    let state = gc(&h);
+
+    let owner = server.create_obj(cm_with_owner(ns, "owner", &[])).await;
+    let mut w_a = generic("example.com/v1", "Widget", ns, "w");
+    w_a.0.metadata.owner_references = vec![owner_ref(
+        "v1",
+        "ConfigMap",
+        "owner",
+        &owner.metadata.uid,
+        true,
+    )];
+    let w_a_meta = server
+        .create_generic("example.com", "v1", "widgets", w_a)
+        .await;
+    eventually(server, ns, "blocking widget A observed", || {
+        let g = state.graph.lock().unwrap();
+        state.monitors_synced()
+            && g.node(&w_a_meta.uid).is_some_and(|n| n.observed)
+            && g.blocking_dependents(&owner.metadata.uid).len() == 1
+    })
+    .await;
+
+    server
+        .delete_obj::<ConfigMap>(ns, "owner", Some("Foreground"))
+        .await
+        .unwrap();
+    server.remove_silent("example.com", "widgets", ns, "w");
+    let probe = server.create_obj(cm_with_owner(ns, "probe", &[])).await;
+    let cur: u64 = probe.metadata.resource_version.parse().unwrap();
+    (h, state, owner.metadata.uid, w_a_meta.uid, cur + 20)
+}
+
+/// After the scripted LIST(s) were consumed, every following (real, stale)
+/// LIST must be rejected: the monitor stays unsynced, the vanished widget
+/// keeps blocking, and the owner is not finalized; once the server's
+/// revision passes `rv_hi` a fresh LIST withdraws the widget.
+async fn assert_stale_retry_rejected_then_recovers(
+    server: &FakeServer,
+    ns: &str,
+    state: &GcState,
+    owner_uid: &str,
+    widget_uid: &str,
+    lists_before: usize,
+    scripted: usize,
+) {
+    eventually(
+        server,
+        ns,
+        "scripted LIST(s) consumed and a stale retry issued",
+        || {
+            server.scripted_lists_pending("example.com", "widgets") == 0
+                && server.list_log("example.com", "widgets").len() > lists_before + scripted
+        },
+    )
+    .await;
+    consistently(
+        "stale retry LIST rejected: monitor unsynced, widget still blocking",
+        Duration::from_millis(350),
+        || {
+            let g = state.graph.lock().unwrap();
+            let blockers = g.blocking_dependents(owner_uid);
+            !state.monitors_synced()
+                && g.node(widget_uid).is_some_and(|n| n.observed)
+                && blockers.len() == 1
+                && blockers[0].uid.as_ref() == widget_uid
+                && server.get::<ConfigMap>(ns, "owner").is_some()
+        },
+    )
+    .await;
+
+    for i in 0..25u32 {
+        server
+            .create_obj(cm_with_owner(ns, &format!("rv-fresh-{i}"), &[]))
+            .await;
+    }
+    eventually(
+        server,
+        ns,
+        "fresh LIST past the watermark withdraws the vanished widget",
+        || state.monitors_synced() && !in_graph(state, widget_uid),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_4a_rejected_inconsistent_page_still_advances_watermark() {
+    let server = FakeServer::new();
+    let ns = "r12f4a";
+    let (h, state, owner_uid, widget_uid, rv_hi) =
+        Box::pin(blocked_owner_with_vanished_widget(&server, ns)).await;
+
+    // Page 1: empty collection RV + continue token + UID-less item at rv_hi
+    // -> `Inconsistent` (rejected before any item is applied), but the item's
+    // RV must still be recorded.
+    let mut uidless = generic("example.com/v1", "Widget", ns, "w-uidless");
+    uidless.0.metadata.uid.clear();
+    uidless.0.metadata.resource_version = rv_hi.to_string();
+    let raw = RawObject::from_body(encode_message(&uidless.0, ContentFormat::Json).unwrap())
+        .with_resource_version(rv_hi.to_string());
+    let page1 = ListResult::new(
+        ListMeta {
+            resource_version: String::new(),
+            continue_: "c-1".to_owned(),
+            ..ListMeta::default()
+        },
+        vec![raw],
+    );
+    server.script_lists("example.com", "widgets", vec![Ok(page1)]);
+    let lists_before = server.list_log("example.com", "widgets").len();
+    server.error_watches("example.com", "widgets");
+
+    assert_stale_retry_rejected_then_recovers(
+        &server,
+        ns,
+        &state,
+        &owner_uid,
+        &widget_uid,
+        lists_before,
+        1,
+    )
+    .await;
+    stop(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_4b_continuation_410_keeps_page1_watermark() {
+    let server = FakeServer::new();
+    let ns = "r12f4b";
+    let (h, state, owner_uid, widget_uid, rv_hi) =
+        Box::pin(blocked_owner_with_vanished_widget(&server, ns)).await;
+
+    // Page 1 at collection RV rv_hi with a continue token; page 2 answers
+    // `410 Gone` -> restart from page 1, which the real (stale) server serves
+    // at its current revision < rv_hi and must therefore be rejected.
+    let page1 = ListResult::new(
+        ListMeta {
+            resource_version: rv_hi.to_string(),
+            continue_: "c-1".to_owned(),
+            ..ListMeta::default()
+        },
+        Vec::new(),
+    );
+    server.script_lists("example.com", "widgets", vec![Ok(page1), Err(gone_err())]);
+    let lists_before = server.list_log("example.com", "widgets").len();
+    server.error_watches("example.com", "widgets");
+
+    assert_stale_retry_rejected_then_recovers(
+        &server,
+        ns,
+        &state,
+        &owner_uid,
+        &widget_uid,
+        lists_before,
+        2,
+    )
+    .await;
+    stop(h).await;
+}

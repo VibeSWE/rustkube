@@ -13,6 +13,7 @@ mod fake;
 mod regress;
 mod regress_r10;
 mod regress_r11;
+mod regress_r12;
 mod regress_r2;
 mod regress_r3;
 mod regress_r4;

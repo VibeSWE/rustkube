@@ -157,8 +157,14 @@ struct Monitor<C> {
 impl<C: RkClient> Monitor<C> {
     fn record_rv(&mut self, rv: &str) {
         if let Ok(n) = rv.parse::<u64>() {
-            self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
+            self.record_rv_num(n);
         }
+    }
+
+    /// Folds numeric RV `n` into the persistent [`Self::max_seen_rv`]
+    /// watermark (monotonic: never lowered).
+    fn record_rv_num(&mut self, n: u64) {
+        self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
     }
 
     /// `true` when a `LIST` response's `list_rv` is strictly older than any
@@ -341,7 +347,7 @@ impl<C: RkClient> Monitor<C> {
         // watermark and prevents a stale LIST at RV 15 from reopening GC.
         let (decoded, rv_num) = decode_meta_and_rv(&raw);
         if let Some(n) = rv_num {
-            self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
+            self.record_rv_num(n);
         }
         let Some(meta) = decoded else {
             return EventOutcome::Corrupt;
@@ -387,22 +393,25 @@ impl<C: RkClient> Monitor<C> {
     /// `410 Expired` continuation restarts from page 1. Returns `None` on
     /// shutdown; otherwise the FIRST page's `resourceVersion` (the snapshot
     /// every later page belongs to) and all items.
+    ///
+    /// Every RECEIVED page is evidence of server state, even one that is then
+    /// rejected: its collection `resourceVersion` and EVERY decodable item RV
+    /// (UID-less or not) are folded into [`Self::max_seen_rv`] as soon as the
+    /// page arrives — BEFORE any `Inconsistent` / `Decode` rejection and
+    /// independently of later pages — so neither a rejected page nor a
+    /// `410 Expired` restart on page 2+ can discard a newer watermark and let
+    /// a stale retry (e.g. an empty LIST at RV 15 after an item at RV 20 was
+    /// seen) withdraw a cached blocker and reopen GC.
     async fn list_paged(
         &mut self,
         collection: &CollectionRef,
         shutdown: &mut ShutdownSignal,
     ) -> Option<Result<(String, Vec<ObjectMeta>), ListFailure>> {
         let mut expired_restarts = 0usize;
-        let record_seen = |acc: &mut Option<u64>, rv: &str| {
-            if let Ok(n) = rv.parse::<u64>() {
-                *acc = Some(acc.map_or(n, |cur| cur.max(n)));
-            }
-        };
         'restart: loop {
             let mut items = Vec::new();
             let mut rv = String::new();
             let mut cont = String::new();
-            let mut seen_rv: Option<u64> = None;
             loop {
                 let opts = ListOptions {
                     limit: LIST_PAGE_SIZE,
@@ -426,14 +435,25 @@ impl<C: RkClient> Monitor<C> {
                     Err(_) if !cont.is_empty() => return Some(Err(ListFailure::Continuation)),
                     Err(e) => return Some(Err(ListFailure::Client(e))),
                 };
-                record_seen(&mut seen_rv, &page.metadata.resource_version);
+                // Record the page envelope AND every decodable item RV into the
+                // persistent watermark FIRST (never into a page-local
+                // accumulator a rejection or a `410` restart could drop).
+                self.record_rv(&page.metadata.resource_version);
+                let decoded: Vec<Option<ObjectMeta>> = page
+                    .items
+                    .iter()
+                    .map(|raw| {
+                        let (m, rv_num) = decode_meta_and_rv(raw);
+                        if let Some(n) = rv_num {
+                            self.record_rv_num(n);
+                        }
+                        m
+                    })
+                    .collect();
                 if cont.is_empty() {
                     rv.clone_from(&page.metadata.resource_version);
                     if rv.is_empty() && !page.metadata.continue_.is_empty() {
                         // A paginated snapshot must name its revision.
-                        if let Some(n) = seen_rv {
-                            self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
-                        }
                         return Some(Err(ListFailure::Inconsistent));
                     }
                 } else if page.metadata.resource_version != rv {
@@ -442,20 +462,10 @@ impl<C: RkClient> Monitor<C> {
                     // that the WATCH from page 1's revision will never
                     // replay. Discard the partial snapshot; the caller
                     // stays unsynced and restarts from page 1.
-                    if let Some(n) = seen_rv {
-                        self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
-                    }
                     return Some(Err(ListFailure::Inconsistent));
                 }
-                for raw in &page.items {
-                    let (decoded, rv_num) = decode_meta_and_rv(raw);
-                    if let Some(n) = rv_num {
-                        seen_rv = Some(seen_rv.map_or(n, |cur| cur.max(n)));
-                    }
-                    let Some(m) = decoded else {
-                        if let Some(n) = seen_rv {
-                            self.max_seen_rv = Some(self.max_seen_rv.map_or(n, |cur| cur.max(n)));
-                        }
+                for m in decoded {
+                    let Some(m) = m else {
                         return Some(Err(ListFailure::Decode));
                     };
                     items.push(m);

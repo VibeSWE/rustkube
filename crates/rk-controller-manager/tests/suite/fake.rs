@@ -15,7 +15,7 @@
 //! to the pre-created [`FAKE_NODE`].
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -237,6 +237,10 @@ struct KindStore {
     /// Client LISTs carrying a `continue` token answer `404` (the
     /// continuation fails after page 1 was served).
     not_found_continue: bool,
+    /// Scripted client LIST responses served (FIFO) before any real page:
+    /// models arbitrary page envelopes (empty collection RVs, continuation
+    /// tokens, `410` on page 2+, UID-less items at chosen RVs).
+    scripted_lists: VecDeque<Result<ListResult<RawObject>, ClientError>>,
 }
 
 impl KindStore {
@@ -261,6 +265,7 @@ impl KindStore {
             stale_continue_rv: None,
             empty_first_page: false,
             not_found_continue: false,
+            scripted_lists: VecDeque::new(),
         }
     }
 }
@@ -402,6 +407,15 @@ pub(crate) struct FakeServer {
     mangled_gets: Arc<Mutex<Vec<MangledGet>>>,
     /// Requests answered `404` because their version is not served.
     pub(crate) unserved_hits: Arc<AtomicUsize>,
+}
+
+/// A `410 Expired` LIST error (e.g. an expired `continue` token).
+pub(crate) fn gone_err() -> ClientError {
+    status_err(
+        410,
+        "Expired",
+        "The provided continue parameter is too old".to_owned(),
+    )
 }
 
 fn status_err(code: i32, reason: &str, message: String) -> ClientError {
@@ -767,6 +781,22 @@ impl FakeServer {
     /// The next LIST of the kind carrying a `continue` token fails `410`.
     pub(crate) fn expire_next_continue(&self, group: &str, resource: &str) {
         self.with_kind(group, resource, |ks| ks.expire_next_continue = true);
+    }
+
+    /// Queues `responses` to answer the next client LISTs of the kind (one
+    /// per LIST, in order) before any real page is served.
+    pub(crate) fn script_lists(
+        &self,
+        group: &str,
+        resource: &str,
+        responses: Vec<Result<ListResult<RawObject>, ClientError>>,
+    ) {
+        self.with_kind(group, resource, |ks| ks.scripted_lists.extend(responses));
+    }
+
+    /// Scripted client LISTs of the kind not yet served.
+    pub(crate) fn scripted_lists_pending(&self, group: &str, resource: &str) -> usize {
+        self.with_kind(group, resource, |ks| ks.scripted_lists.len())
     }
 
     /// `(limit, continue)` of every client LIST of the kind so far.
@@ -1654,6 +1684,9 @@ impl FakeServer {
         let (limit, cont) = client.map_or((0, String::new()), |o| (o.limit, o.continue_.clone()));
         if client.is_some() {
             ks.list_log.push((limit, cont.clone()));
+            if let Some(scripted) = ks.scripted_lists.pop_front() {
+                return scripted;
+            }
             if ks.codec_list {
                 return Err(ClientError::codec(
                     "malformed LIST response: unexpected end of JSON input",

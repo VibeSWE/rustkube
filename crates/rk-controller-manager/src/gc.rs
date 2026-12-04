@@ -230,6 +230,19 @@ pub(crate) fn is_stale_rv(incoming: &str, existing: &str) -> bool {
     }
 }
 
+/// `true` when relist ABSENCE evidence at `list_rv` is too old to withdraw an
+/// observation made at `existing`: `existing` is numeric and `list_rv` is
+/// either numeric and strictly older, or empty / non-numeric (unordered
+/// evidence never dominates a known numeric revision). An opaque / empty
+/// `existing` can not be ordered and never makes the evidence stale.
+pub(crate) fn absence_is_stale(list_rv: &str, existing: &str) -> bool {
+    match (list_rv.parse::<u64>(), existing.parse::<u64>()) {
+        (Ok(l), Ok(e)) => l < e,
+        (Err(_), Ok(_)) => true,
+        _ => false,
+    }
+}
+
 /// Picks the newer of two non-empty `resourceVersion` strings when both are
 /// numeric, otherwise prefers `b` if non-empty.
 fn pick_newer_rv(a: &str, b: &str) -> String {
@@ -1011,6 +1024,40 @@ impl DependencyGraph {
         best
     }
 
+    /// Newest numeric `resourceVersion` observed by `(source_id, api_version)`
+    /// for `uid` or at `(api_version, kind, namespace, name)` that relist
+    /// ABSENCE evidence at `list_rv` fails to dominate ([`absence_is_stale`]),
+    /// or `None` when `list_rv` is at least as new as every such observation.
+    ///
+    /// A relist omitting an object only proves it absent AT `list_rv`: a
+    /// stale LIST (`15`) can never withdraw an observation made at a newer
+    /// revision (`20`), neither by UID nor by coordinates.
+    pub(crate) fn stale_absence_rv(
+        &self,
+        source_id: u64,
+        api_version: &str,
+        kind: &str,
+        target: (&str, &str, &str),
+        list_rv: &str,
+    ) -> Option<u64> {
+        let (uid, namespace, name) = target;
+        let obs_key = ObservationKey::new(source_id, api_version);
+        let key = coords_key(api_version, kind, namespace, name);
+        let by_uid = (!uid.is_empty()).then_some(uid);
+        by_uid
+            .into_iter()
+            .chain(self.by_coords.get(&key).into_iter().flatten().map(|u| &**u))
+            .filter_map(|u| {
+                self.nodes
+                    .get(u)
+                    .filter(|n| n.observed)
+                    .and_then(|n| n.observations.get(&obs_key))
+            })
+            .filter(|o| absence_is_stale(list_rv, &o.resource_version))
+            .filter_map(|o| o.resource_version.parse::<u64>().ok())
+            .max()
+    }
+
     /// Distinct `(api_version, kind, namespace, name)` coordinates referenced
     /// by current dependents of virtual owner `uid` (falling back to the
     /// virtual node's stored coordinates if none).
@@ -1359,7 +1406,21 @@ impl TypedCacheSnapshotData {
 
 type TypedCacheSnapshot = Arc<dyn Fn() -> Option<TypedCacheSnapshotData> + Send + Sync>;
 type TypedCacheGet = Arc<dyn Fn(&str, &str) -> Option<ObjectMeta> + Send + Sync>;
-type TypedCacheGen = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
+/// Cheap (no item copy) view of a typed informer store's write provenance.
+#[derive(Clone, Debug, Default)]
+struct TypedCacheGens {
+    /// Store `generation()` (bumped on every write).
+    generation: u64,
+    /// Store `relist_generation()` (bumped on full relists only).
+    relist_generation: u64,
+    /// `resourceVersion` of the last full relist (`""` when it carried none).
+    last_relist_rv: String,
+    /// `true` while the store's LAST write was a full relist (so a coordinate
+    /// absent from the live cache was omitted by THAT relist).
+    last_write_was_relist: bool,
+}
+
+type TypedCacheGen = Arc<dyn Fn() -> TypedCacheGens + Send + Sync>;
 
 #[derive(Clone)]
 struct TypedCacheHandle {
@@ -1455,6 +1516,11 @@ pub struct GcState {
     /// (`>= 1`), used to reconcile `typed_uidless` after a clean full relist or
     /// live deletion without cross-talk between scoped informers of the same kind.
     typed_caches: Arc<Mutex<BTreeMap<u64, TypedCacheHandle>>>,
+    /// Per registered typed informer: the newest `relist_generation` whose
+    /// committed snapshot was already ingested into the graph ahead of that
+    /// relist's withdrawals (see [`Self::ingest_relist_snapshot_once`]).
+    /// Leaf lock: never held while acquiring another [`GcState`] mutex.
+    relist_ingested: Arc<Mutex<BTreeMap<u64, u64>>>,
     /// Monotonic generator for observer source IDs (`1, 2, ...`, shared across
     /// registered typed informers and metadata monitors; `0` is reserved for
     /// direct `DependencyGraph::observe` / `observe_typed` /
@@ -1640,7 +1706,7 @@ impl GcState {
         let cache_handle = self.typed_cache_handle(informer_id);
         let (raised_gen, raised_relist_gen) = if !deleted && meta.uid.is_empty() {
             match cache_handle.as_ref().map(|h| (h.generations)()) {
-                Some((g, rg)) => (Some(g), Some(rg)),
+                Some(g) => (Some(g.generation), Some(g.relist_generation)),
                 None => (None, None),
             }
         } else {
@@ -1755,42 +1821,7 @@ impl GcState {
         let api_version = key.api_version.as_str();
         let kind = key.kind.as_str();
         if !was_gated {
-            // Fast O(1) lookup of this informer's live cache: never let a
-            // synthetic relist `Deleted(A)` evict replacement `B` already
-            // present in the informer cache (even with opaque RVs), AND ingest
-            // replacement `B` FIRST under the same graph lock before removing
-            // `A` so there is zero blocker gap even if `Added(B)` is paused.
-            // If replacement ingestion is rejected as stale (e.g. `B@10`
-            // against newer cached blocker `A@20`), preserve `A` and do NOT
-            // withdraw it.
-            let live_at_coord = cache_handle.and_then(|h| (h.get)(&meta.namespace, &meta.name));
-            return self.with_graph(|g| {
-                let mut keys = Vec::new();
-                let mut accepted_live = true;
-                if let Some(cur) = live_at_coord.as_ref() {
-                    if !cur.uid.is_empty() && cur.uid != meta.uid {
-                        let (accepted, k) = g.observe_checked_from_source(
-                            informer_id,
-                            cur,
-                            None,
-                            api_version,
-                            kind,
-                        );
-                        keys.extend(k);
-                        accepted_live = accepted;
-                    }
-                }
-                if accepted_live {
-                    keys.extend(g.observe_deleted_for_source(
-                        informer_id,
-                        api_version,
-                        kind,
-                        meta,
-                        live_at_coord.as_ref(),
-                    ));
-                }
-                keys
-            });
+            return self.observe_typed_deleted_ungated(gates, cache_handle, key, meta);
         }
 
         // Gated `deleted == true` path: take one atomic snapshot of this
@@ -1828,6 +1859,7 @@ impl GcState {
             None => match &snap {
                 Some(s) if s.last_write_was_relist => {
                     typed_gate_snapshot_eligible(gate, s, &key.namespace, &key.name, None)
+                        && !self.relist_absence_stale_at(informer_id, key, &meta.uid, s)
                 }
                 _ => typed_gate_clears(gate, &meta.resource_version),
             },
@@ -1904,6 +1936,145 @@ impl GcState {
             self.monitor_synced();
         }
         keys
+    }
+
+    /// Ungated `Deleted` for `key`.
+    ///
+    /// Fast O(1) lookup of this informer's live cache: never let a synthetic
+    /// relist `Deleted(A)` evict replacement `B` already present in the
+    /// informer cache (even with opaque RVs), AND ingest replacement `B` FIRST
+    /// under the same graph lock before removing `A` so there is zero blocker
+    /// gap even if `Added(B)` is paused. If replacement ingestion is rejected
+    /// as stale (e.g. `B@10` against newer cached blocker `A@20`), preserve
+    /// `A` and do NOT withdraw it.
+    ///
+    /// When the coordinate is ABSENT and the store's last write was a full
+    /// relist (a synthetic relist `Deleted`, whose payload is the OLD object
+    /// and therefore proves nothing about absence):
+    ///
+    /// 1. the committed relist snapshot is ingested into the graph FIRST
+    ///    (once per relist generation), so every blocker that relist
+    ///    installed — even under a different name whose `Added` delta has not
+    ///    been delivered yet — is wired before anything is withdrawn;
+    /// 2. the absence evidence is the relist's `list_rv`, never the payload
+    ///    RV: when `list_rv` does not dominate the newest observation of the
+    ///    UID / coordinate ([`absence_is_stale`], e.g. a stale LIST at `15`
+    ///    omitting `A@20`), `A` is NOT withdrawn. Instead the coordinate is
+    ///    gated at that observation's revision, so the collector stays fail
+    ///    closed until a relist at `list_rv >= 20` (or a newer observation at
+    ///    the coordinate) settles it through [`Self::reconcile_typed_gates`].
+    fn observe_typed_deleted_ungated(
+        &self,
+        gates: &mut BTreeMap<TypedGateKey, TypedGate>,
+        cache_handle: Option<&TypedCacheHandle>,
+        key: &TypedGateKey,
+        meta: &ObjectMeta,
+    ) -> Vec<GcKey> {
+        let informer_id = key.informer_id;
+        let api_version = key.api_version.as_str();
+        let kind = key.kind.as_str();
+        let live_at_coord = cache_handle.and_then(|h| (h.get)(&meta.namespace, &meta.name));
+        let mut keys = Vec::new();
+        let relist = match (cache_handle, &live_at_coord) {
+            (Some(h), None) => {
+                Some((h, (h.generations)())).filter(|(_, g)| g.last_write_was_relist)
+            }
+            _ => None,
+        };
+        let mut relist_delete_meta = None;
+        if let Some((handle, gens)) = relist {
+            self.ingest_relist_snapshot_once(
+                gates,
+                informer_id,
+                handle,
+                gens.relist_generation,
+                &mut keys,
+            );
+            let stale = self.with_graph(|g| {
+                g.stale_absence_rv(
+                    informer_id,
+                    api_version,
+                    kind,
+                    (&meta.uid, &meta.namespace, &meta.name),
+                    &gens.last_relist_rv,
+                )
+            });
+            if let Some(existing) = stale {
+                let existing = existing.to_string();
+                self.raise_typed_gate(
+                    gates,
+                    key.clone(),
+                    &existing,
+                    Some(existing.clone()),
+                    Some(gens.generation),
+                    Some(gens.relist_generation),
+                );
+                return keys;
+            }
+            let mut m = meta.clone();
+            m.resource_version.clone_from(&gens.last_relist_rv);
+            relist_delete_meta = Some(m);
+        }
+        let delete_meta = relist_delete_meta.as_ref().unwrap_or(meta);
+        let withdrawn = self.with_graph(|g| {
+            let mut out = Vec::new();
+            let mut accepted_live = true;
+            if let Some(cur) = live_at_coord.as_ref() {
+                if !cur.uid.is_empty() && cur.uid != meta.uid {
+                    let (accepted, k) =
+                        g.observe_checked_from_source(informer_id, cur, None, api_version, kind);
+                    out.extend(k);
+                    accepted_live = accepted;
+                }
+            }
+            if accepted_live {
+                out.extend(g.observe_deleted_for_source(
+                    informer_id,
+                    api_version,
+                    kind,
+                    delete_meta,
+                    live_at_coord.as_ref(),
+                ));
+            }
+            out
+        });
+        keys.extend(withdrawn);
+        keys
+    }
+
+    /// Ingests every UID-bearing, non-gated item of informer `informer_id`'s
+    /// committed relist snapshot into the graph — at most once per
+    /// `relist_generation`, and only while that relist is still the store's
+    /// last write — so a relist's withdrawals never run ahead of the
+    /// blockers it installed.
+    fn ingest_relist_snapshot_once(
+        &self,
+        gates: &BTreeMap<TypedGateKey, TypedGate>,
+        informer_id: u64,
+        handle: &TypedCacheHandle,
+        relist_generation: u64,
+        keys: &mut Vec<GcKey>,
+    ) {
+        let done = self
+            .relist_ingested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&informer_id)
+            .is_some_and(|g| *g >= relist_generation);
+        if done {
+            return;
+        }
+        let Some(snap) = (handle.snapshot)() else {
+            return;
+        };
+        if !snap.last_write_was_relist || snap.relist_generation != relist_generation {
+            return;
+        }
+        self.ingest_ungated_snapshot_items(gates, informer_id, handle, &snap.items, keys);
+        self.relist_ingested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(informer_id, relist_generation);
     }
 
     fn ingest_ungated_snapshot_items(
@@ -2148,6 +2319,28 @@ impl GcState {
         self.enqueue_all(enq);
     }
 
+    /// `true` when `snap`'s relist (`last_relist_rv`) is too old to withdraw
+    /// the newest observation `informer_id` holds for `uid` or at
+    /// `gate_key`'s coordinate ([`DependencyGraph::stale_absence_rv`]).
+    fn relist_absence_stale_at(
+        &self,
+        informer_id: u64,
+        gate_key: &TypedGateKey,
+        uid: &str,
+        snap: &TypedCacheSnapshotData,
+    ) -> bool {
+        self.with_graph(|g| {
+            g.stale_absence_rv(
+                informer_id,
+                &gate_key.api_version,
+                &gate_key.kind,
+                (uid, &gate_key.namespace, &gate_key.name),
+                &snap.last_relist_rv,
+            )
+            .is_some()
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reconcile_one_typed_gate(
         &self,
@@ -2176,6 +2369,11 @@ impl GcState {
         }
         match present_meta {
             None => {
+                if self.relist_absence_stale_at(informer_id, gate_key, "", snap) {
+                    // Absence evidence older than the newest observation at
+                    // this coordinate: keep the gate (and the blocker).
+                    return;
+                }
                 let k = self.with_graph(|g| {
                     g.observe_deleted_at_source(
                         informer_id,
@@ -2584,12 +2782,20 @@ fn typed_gate_snapshot_eligible(
     }
 }
 
-/// `true` when a UID-bearing observation at `resource_version` may lower a
-/// typed-integrity gate raised by a UID-less delivery:
+/// `true` when a UID-bearing observation (or relist absence evidence) at
+/// `resource_version` may lower a typed-integrity gate raised by a UID-less
+/// delivery. The candidate must dominate EVERY revision recorded on the gate,
+/// never just the smallest one:
 ///
 /// * When the UID-less delivery carried a numeric RV (`gate.gate_rv = Some(g)`),
 ///   only a numeric RV `>= g` clears the gate (fail closed on older or
-///   unordered/opaque replays).
+///   unordered/opaque replays) — AND, when a numeric `pre_gate_rv = p` was
+///   already observed at these coordinates, also `>= p`: i.e. the candidate
+///   must be `>= max(g, p)`. A STALE UID-less update (`g = 10`) arriving
+///   after a newer observation (`p = 20`) can therefore never let evidence
+///   at `15` withdraw the newer blocker. (An opaque `pre_gate_rv` can not be
+///   ordered against the required numeric candidate, which always differs
+///   from it.)
 /// * When the UID-less delivery carried NO numeric RV (`gate.gate_rv = None`),
 ///   if a non-empty `pre_gate_rv` was already observed at these coordinates:
 ///   - numeric `pre_gate_rv = p` requires a STRICTLY newer numeric RV (`> p`),
@@ -2600,7 +2806,14 @@ fn typed_gate_snapshot_eligible(
 #[must_use]
 pub(crate) fn typed_gate_clears(gate: &TypedGate, resource_version: &str) -> bool {
     if let Some(g) = gate.gate_rv {
-        return resource_version.parse::<u64>().is_ok_and(|rv| rv >= g);
+        let Ok(rv) = resource_version.parse::<u64>() else {
+            return false;
+        };
+        let pre_num = gate
+            .pre_gate_rv
+            .as_deref()
+            .and_then(|p| p.parse::<u64>().ok());
+        return rv >= pre_num.map_or(g, |p| g.max(p));
     }
     if let Some(prev) = gate.pre_gate_rv.as_deref().filter(|s| !s.is_empty()) {
         if let Ok(prev_num) = prev.parse::<u64>() {
@@ -3727,7 +3940,12 @@ pub fn watch_kind<T, C, S>(
         Arc::new(move |ns, name| lister_get.get(ns, name).map(|o| o.meta().clone())),
         Arc::new(move || {
             let snap = lister_gen.snapshot();
-            (snap.generation(), snap.relist_generation())
+            TypedCacheGens {
+                generation: snap.generation(),
+                relist_generation: snap.relist_generation(),
+                last_relist_rv: snap.last_relist_resource_version().to_owned(),
+                last_write_was_relist: snap.last_write_was_relist(),
+            }
         }),
     );
     ctrl.watch_informer_many(informer, move |ev| {
@@ -4651,6 +4869,50 @@ mod tests {
         assert!(!typed_gate_clears(&gate_pre_opaque, ""));
         assert!(!typed_gate_clears(&gate_pre_opaque, "opaque-a"));
         assert!(typed_gate_clears(&gate_pre_opaque, "opaque-b"));
+    }
+
+    /// R12 P1-2: a numeric gate clears only at `>= max(gate_rv, pre_gate_rv)`
+    /// (a stale UID-less update at `10` after `A@20` never lets `15` clear),
+    /// and relist absence evidence never dominates a newer numeric observation.
+    #[test]
+    fn r12_p1_2_gate_clears_only_above_every_recorded_numeric_rv() {
+        let stale_uidless = TypedGate {
+            gate_rv: Some(10),
+            pre_gate_rv: Some("20".to_owned()),
+            ..TypedGate::default()
+        };
+        assert!(!typed_gate_clears(&stale_uidless, "10"));
+        assert!(!typed_gate_clears(&stale_uidless, "15"));
+        assert!(!typed_gate_clears(&stale_uidless, "19"));
+        assert!(!typed_gate_clears(&stale_uidless, ""));
+        assert!(!typed_gate_clears(&stale_uidless, "opaque"));
+        assert!(typed_gate_clears(&stale_uidless, "20"));
+        assert!(typed_gate_clears(&stale_uidless, "25"));
+        // Newer UID-less update: `gate_rv` dominates `pre_gate_rv`.
+        let newer_uidless = TypedGate {
+            gate_rv: Some(30),
+            pre_gate_rv: Some("20".to_owned()),
+            ..TypedGate::default()
+        };
+        assert!(!typed_gate_clears(&newer_uidless, "25"));
+        assert!(typed_gate_clears(&newer_uidless, "30"));
+        // Mixed: opaque prior observation can not be ordered; numeric rule holds.
+        let opaque_prior = TypedGate {
+            gate_rv: Some(10),
+            pre_gate_rv: Some("opaque".to_owned()),
+            ..TypedGate::default()
+        };
+        assert!(!typed_gate_clears(&opaque_prior, "9"));
+        assert!(!typed_gate_clears(&opaque_prior, "opaque"));
+        assert!(typed_gate_clears(&opaque_prior, "10"));
+
+        assert!(absence_is_stale("15", "20"));
+        assert!(absence_is_stale("", "20"));
+        assert!(absence_is_stale("opaque", "20"));
+        assert!(!absence_is_stale("20", "20"));
+        assert!(!absence_is_stale("25", "20"));
+        assert!(!absence_is_stale("15", "opaque"));
+        assert!(!absence_is_stale("15", ""));
     }
 
     /// R6 P2-8 (Astra's exact sequence): blocking UID `A` observed, then a

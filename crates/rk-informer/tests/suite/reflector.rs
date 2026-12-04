@@ -336,41 +336,40 @@ async fn gone_410_both_open_and_midstream_triggers_relist_with_exact_synthetic_d
     // Trigger mid-stream 410 Expired on Watch #1!
     w1_tx.push_event(ClientWatchEvent::error(Status::expired("compacted RV")));
 
-    // Collect the exact 5 synthetic delta events from relist #1:
-    // 1. Deleted(gone)
-    // 2. Added(fresh)
-    // 3. Modified(mod)
-    // 4. Deleted(reborn uid-old)
-    // 5. Added(reborn uid-new)
-    let mut saw_deleted_gone = false;
-    let mut saw_added_fresh = false;
-    let mut saw_modified_mod = false;
-    let mut saw_deleted_reborn_old = false;
-    let mut saw_added_reborn_new = false;
+    // Collect the exact 5 synthetic delta events from relist #1, in the
+    // install-before-withdraw order `replace_map` guarantees:
+    // 1. Added(fresh) / Modified(mod)            (installs, key order)
+    // 2. Deleted(reborn uid-old), Added(reborn uid-new) (adjacent pair)
+    // 3. Deleted(gone)                            (absent keys LAST)
+    let mut order: Vec<&'static str> = Vec::new();
     for _ in 0..5 {
         match sub.recv().await.expect("relist delta") {
-            InformerEvent::Deleted(p) if p.meta.name == "gone" => saw_deleted_gone = true,
+            InformerEvent::Deleted(p) if p.meta.name == "gone" => order.push("del-gone"),
             InformerEvent::Deleted(p) if p.meta.name == "reborn" && p.meta.uid == "uid-old" => {
-                saw_deleted_reborn_old = true;
+                order.push("del-reborn-old");
             }
-            InformerEvent::Added(p) if p.meta.name == "fresh" => saw_added_fresh = true,
+            InformerEvent::Added(p) if p.meta.name == "fresh" => order.push("add-fresh"),
             InformerEvent::Added(p) if p.meta.name == "reborn" && p.meta.uid == "uid-new" => {
-                saw_added_reborn_new = true;
+                order.push("add-reborn-new");
             }
             InformerEvent::Modified { old, new } if new.meta.name == "mod" => {
                 assert_eq!(old.meta.resource_version, "11");
                 assert_eq!(new.meta.resource_version, "30");
-                saw_modified_mod = true;
+                order.push("mod-mod");
             }
             other => panic!("unexpected relist delta: {other:?}"),
         }
     }
-    assert!(
-        saw_deleted_gone
-            && saw_added_fresh
-            && saw_modified_mod
-            && saw_deleted_reborn_old
-            && saw_added_reborn_new
+    assert_eq!(
+        order,
+        [
+            "add-fresh",
+            "mod-mod",
+            "del-reborn-old",
+            "add-reborn-new",
+            "del-gone"
+        ],
+        "relist deltas must install before they withdraw"
     );
 
     // Unchanged object preserved exact Arc pointer identity (zero churn!).

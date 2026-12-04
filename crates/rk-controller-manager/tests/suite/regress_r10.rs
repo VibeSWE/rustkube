@@ -429,19 +429,15 @@ async fn r10_p1_2_synthetic_deleted_a_ingests_live_replacement_b_before_withdraw
     .await
     .expect("initial ungated blocking A observed");
 
-    // Single relist: delete `a-filler` and replace `dep` (ungated blocking A -> blocking B).
-    // `replace_map` emits deltas in exact order:
-    //   0: Deleted(a-filler) -> sync_cb runs, fills Wait channel (1/1)
-    //   1: Deleted(A)        -> sync_cb runs `observe_typed_deleted_from`, then BLOCKS on Wait!
-    //   2: Added(B)          -> PAUSED (sync_cb has NOT run yet)!
-    api_mock
-        .delete(
-            &RequestContext::default(),
-            &filler.object_ref().unwrap(),
-            &DeleteOptions::default(),
-        )
-        .await
-        .unwrap();
+    // Single relist: update `a-filler` and replace `dep` (ungated blocking A -> blocking B).
+    // `replace_map` emits installs first, then the adjacent same-key replacement pair:
+    //   0: Modified(a-filler) -> sync_cb runs, fills Wait channel (1/1)
+    //   1: Deleted(A)         -> sync_cb runs `observe_typed_deleted_from`, then BLOCKS on Wait!
+    //   2: Added(B)           -> PAUSED (sync_cb has NOT run yet)!
+    seed_cm(
+        &api_mock,
+        &kube_cm(ns, "a-filler", "uid-filler", "7", Vec::new()),
+    );
     let dep_b = kube_cm(
         ns,
         "dep",

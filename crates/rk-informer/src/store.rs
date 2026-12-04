@@ -763,25 +763,32 @@ impl<T: ResourceObject> WriterState<T> {
 
         let mut next_flat: BTreeMap<ObjectKey, Arc<T>> = BTreeMap::new();
         let mut next_by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>> = BTreeMap::new();
-        let mut deltas: Vec<InformerEvent<T>> = Vec::new();
         let mut index_keys: Vec<(ObjectKey, bool)> = Vec::with_capacity(incoming.len());
 
-        // 1. Deleted: keys present in old_flat but absent in incoming.
-        for (old_key, old_obj) in &old_flat {
-            if !incoming.contains_key(old_key) {
-                deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
-            }
-        }
-
-        // 2. Added & Modified / Unchanged.
+        // Delta ORDER is part of the contract: every relist delta that
+        // INSTALLS state is delivered before any delta that WITHDRAWS it, so a
+        // consumer inspecting its derived state between two inline callbacks
+        // (e.g. a GC worker counting an owner's blocking dependents) never
+        // observes a window in which an object that disappeared has already
+        // been withdrawn while its replacement under a DIFFERENT key — already
+        // part of this committed snapshot — has not yet been installed:
+        //
+        // 1. `Added` (new keys) and `Modified` (same key, same UID);
+        // 2. same-key UID replacements as `Deleted(old)` immediately followed
+        //    by `Added(new)` (kept adjacent and in that order so key-indexed
+        //    consumers never drop the new object);
+        // 3. `Deleted` for keys absent from the relist, LAST.
+        let mut installs: Vec<InformerEvent<T>> = Vec::new();
+        let mut replacements: Vec<InformerEvent<T>> = Vec::new();
         for (key, new_obj) in incoming {
             let (final_obj, retained_old) = match old_flat.get(&key) {
                 None => {
-                    deltas.push(InformerEvent::Added(Arc::clone(&new_obj)));
+                    installs.push(InformerEvent::Added(Arc::clone(&new_obj)));
                     (new_obj, false)
                 }
                 Some(old_obj) => {
-                    let chosen = classify_relist_update(old_obj, new_obj, &mut deltas);
+                    let chosen =
+                        classify_relist_update(old_obj, new_obj, &mut installs, &mut replacements);
                     let retained = Arc::ptr_eq(&chosen, old_obj);
                     (chosen, retained)
                 }
@@ -800,6 +807,14 @@ impl<T: ResourceObject> WriterState<T> {
                 .insert(Arc::clone(canonical_key.name_arc()), Arc::clone(&final_obj));
             index_keys.push((canonical_key.clone(), retained_old));
             next_flat.insert(canonical_key, final_obj);
+        }
+
+        let mut deltas = installs;
+        deltas.append(&mut replacements);
+        for (old_key, old_obj) in &old_flat {
+            if !next_flat.contains_key(old_key) {
+                deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+            }
         }
 
         // Rebuild all secondary indexes atomically without invoking user extractors.
@@ -854,10 +869,15 @@ impl<T: ResourceObject> WriterState<T> {
 
 /// Decides what synthetic delta(s) a relist produces when `key` existed before
 /// and exists after relist. Returns the `Arc<T>` to retain in the store.
+///
+/// A plain `Modified` goes to `installs`; a same-key UID replacement goes to
+/// `replacements` as an adjacent `Deleted(old)`, `Added(new)` pair (see the
+/// ordering contract in [`WriterState::replace_map`]).
 fn classify_relist_update<T: ResourceObject>(
     old_obj: &Arc<T>,
     new_obj: Arc<T>,
-    deltas: &mut Vec<InformerEvent<T>>,
+    installs: &mut Vec<InformerEvent<T>>,
+    replacements: &mut Vec<InformerEvent<T>>,
 ) -> Arc<T> {
     let old_meta = old_obj.metadata();
     let new_meta = new_obj.metadata();
@@ -866,8 +886,8 @@ fn classify_relist_update<T: ResourceObject>(
         !old_meta.uid.is_empty() && !new_meta.uid.is_empty() && old_meta.uid != new_meta.uid;
     if uid_replaced {
         // Object was deleted and recreated with the same `(ns, name)` between relists.
-        deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
-        deltas.push(InformerEvent::Added(Arc::clone(&new_obj)));
+        replacements.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+        replacements.push(InformerEvent::Added(Arc::clone(&new_obj)));
         return new_obj;
     }
 
@@ -880,7 +900,7 @@ fn classify_relist_update<T: ResourceObject>(
         return Arc::clone(old_obj);
     }
 
-    deltas.push(InformerEvent::Modified {
+    installs.push(InformerEvent::Modified {
         old: Arc::clone(old_obj),
         new: Arc::clone(&new_obj),
     });
