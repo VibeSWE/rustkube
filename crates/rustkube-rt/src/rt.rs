@@ -216,10 +216,11 @@ impl RtConfig {
         Ok(())
     }
 
-    /// API socket path.
+    /// API socket path (always `<run_dir>/`[`SOCKET_NAME`]: it is bound
+    /// through the pinned run-dir fd, see [`run`]).
     #[must_use]
     pub fn socket_path(&self) -> PathBuf {
-        self.run_dir.join("rt.sock")
+        self.run_dir.join(SOCKET_NAME)
     }
 }
 
@@ -268,6 +269,43 @@ pub struct Rt {
     pub(crate) reexec: bool,
 }
 
+/// Name of the API socket inside the run dir.
+pub const SOCKET_NAME: &str = "rt.sock";
+/// Name of the journal directory inside the run dir.
+pub const JOURNAL_DIR: &str = "journal";
+
+/// Pins the run dir ([`crate::journal::prepare_private_dir`]: created `0700`
+/// when missing, else it must already be OUR private `0700` directory — an
+/// existing one is never chmod-ed) and opens the journal STRICTLY through
+/// that pinned fd: `journal/` is created / validated with
+/// [`crate::journal::prepare_private_dir_at`] relative to it and opened,
+/// repaired and compacted with [`Journal::open_at`] — the run dir's pathname
+/// is never walked again. The returned run-dir fd is kept for the socket
+/// bind ([`Rt::bind_api`]).
+///
+/// # Errors
+/// A refused run dir / journal dir, or the journal open failure.
+fn open_run_dir(
+    run_dir: &Path,
+    limits: JournalLimits,
+) -> io::Result<(OwnedFd, Journal, crate::journal::LoadReport)> {
+    open_run_dir_with(run_dir, limits, &mut || {})
+}
+
+/// [`open_run_dir`] with a hook run right after the run dir was pinned
+/// (tests replace the directory at its path there).
+fn open_run_dir_with(
+    run_dir: &Path,
+    limits: JournalLimits,
+    after_pin: &mut dyn FnMut(),
+) -> io::Result<(OwnedFd, Journal, crate::journal::LoadReport)> {
+    let run_dir_fd = crate::journal::prepare_private_dir(run_dir)?;
+    after_pin();
+    let journal_dir_fd = crate::journal::prepare_private_dir_at(&run_dir_fd, JOURNAL_DIR)?;
+    let (journal, report) = Journal::open_at(journal_dir_fd, limits)?;
+    Ok((run_dir_fd, journal, report))
+}
+
 /// Runs rt until the anchor connection closes.
 ///
 /// # Errors
@@ -283,10 +321,11 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
     );
     // The run dir first: created 0700 when missing, else it must already be
     // OUR private 0700 directory — an existing one is never chmod-ed (and
-    // nothing, not even `journal/`, is created inside a refused one).
-    crate::journal::prepare_private_dir(&cfg.run_dir)?;
+    // nothing, not even `journal/`, is created inside a refused one). Its
+    // pinned fd lives until `run` returns: the journal and the API socket
+    // are reached through it only.
+    let (run_dir_fd, journal, report) = open_run_dir(&cfg.run_dir, cfg.journal)?;
     let support = probe_support(cfg.force_fallback)?;
-    let (journal, report) = Journal::open(&cfg.run_dir.join("journal"), cfg.journal)?;
     emit!(
         "RK rt journal_loaded records={} events={} truncated_bytes={} head_seq={} sandboxes={} containers={}",
         report.records,
@@ -306,7 +345,7 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
         );
     }
     rt.recover()?;
-    rt.bind_api()?;
+    rt.bind_api(&run_dir_fd)?;
     emit!(
         "RK rt ready gen={} pid={pid} containers={} head_seq={} socket={} took_ms={}",
         rt.cfg.generation,
@@ -860,10 +899,17 @@ impl Rt {
         }
     }
 
-    fn bind_api(&mut self) -> io::Result<()> {
-        // Validated (never chmod-ed when it already exists): see `run`.
-        crate::journal::prepare_private_dir(&self.cfg.run_dir)?;
-        let l = transport::listen(&self.cfg.socket_path())?;
+    /// Binds the API socket `<run_dir>/`[`SOCKET_NAME`] through the run
+    /// dir's PINNED, validated fd (see [`open_run_dir`]): lock, stale probe,
+    /// unlink, bind and chmod all happen relative to `run_dir_fd`
+    /// ([`transport::listen_at`]) — a directory renamed / replaced at the
+    /// run dir's path is never touched.
+    fn bind_api(&mut self, run_dir_fd: &OwnedFd) -> io::Result<()> {
+        let l = transport::listen_at(
+            run_dir_fd,
+            std::ffi::OsStr::new(SOCKET_NAME),
+            &self.cfg.socket_path(),
+        )?;
         epoll::add(
             &self.epoll,
             &l,
@@ -1338,5 +1384,84 @@ mod tests {
         );
         assert!(!dir.join("journal").exists(), "nothing created inside");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// R5 P1-5 / P1-6: startup reaches `journal/` (created, opened and
+    /// repaired) AND binds the API socket strictly through the PINNED run-dir
+    /// fd. The run dir is renamed away right after it was pinned and a
+    /// private replacement — holding a stale socket at `rt.sock` — is put
+    /// at its path: the journal and the live socket land inside the ORIGINAL
+    /// (pinned) directory, and the replacement is never touched.
+    #[test]
+    fn startup_journal_and_socket_stay_inside_the_pinned_run_dir() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+        let base = std::env::temp_dir().join(format!(
+            "rk-rt-pinned-run-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let run = base.join("run");
+        let original = base.join("run-original");
+        let mut stale_ino = None;
+        let (run_fd, journal, _) = open_run_dir_with(&run, JournalLimits::default(), &mut || {
+            std::fs::rename(&run, &original).unwrap();
+            std::fs::create_dir(&run).unwrap();
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let stale = transport::seqpacket(false).unwrap();
+            let sock = run.join(SOCKET_NAME);
+            rustix::net::bind(&stale, &SocketAddrUnix::new(sock.as_path()).unwrap()).unwrap();
+            drop(stale);
+            stale_ino = Some(std::fs::symlink_metadata(&sock).unwrap().ino());
+        })
+        .unwrap();
+        let stale_ino = stale_ino.expect("the run dir was replaced right after pinning");
+        assert!(
+            original
+                .join(JOURNAL_DIR)
+                .join(crate::journal::JOURNAL_FILE)
+                .is_file(),
+            "the journal lives in the pinned run dir"
+        );
+        assert!(
+            !run.join(JOURNAL_DIR).exists(),
+            "nothing is created in the replacement"
+        );
+        drop(journal);
+
+        let (mut rt, _peer, tdir) = testkit::rt("pinned-bind");
+        rt.cfg.run_dir = run.clone();
+        rt.bind_api(&run_fd).unwrap();
+        let ours = original.join(SOCKET_NAME);
+        assert!(
+            std::fs::symlink_metadata(&ours)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the API socket is bound inside the pinned run dir"
+        );
+        drop(transport::connect_timeout(&ours, Duration::from_secs(1)).unwrap());
+        assert_eq!(
+            std::fs::symlink_metadata(run.join(SOCKET_NAME))
+                .unwrap()
+                .ino(),
+            stale_ino,
+            "the replacement's stale socket is never unlinked or rebound"
+        );
+        assert!(
+            transport::connect_timeout(&run.join(SOCKET_NAME), Duration::from_secs(1)).is_err()
+        );
+        for bad in ["../x", "a/b", "", "."] {
+            assert_eq!(
+                crate::journal::prepare_private_dir_at(&run_fd, bad)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&tdir);
     }
 }

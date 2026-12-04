@@ -170,20 +170,11 @@ fn open_dir_at(parent: BorrowedFd<'_>, name: &str) -> io::Result<Option<OwnedFd>
     }
 }
 
-/// Removes the cgroup directory tree `name` of the pinned `parent`
-/// bottom-up — every directory opened `O_DIRECTORY | O_NOFOLLOW` relative to
-/// its pinned parent and removed with `unlinkat(parent, name, REMOVEDIR)`;
-/// no pathname is ever resolved. `ENOENT` is success.
-fn remove_cgroup_tree_at(parent: BorrowedFd<'_>, name: &str, depth: usize) -> io::Result<()> {
+/// Names of the subdirectories of the pinned `dir` (`.` / `..` skipped).
+fn subdir_names(dir: &OwnedFd) -> io::Result<Vec<String>> {
     use rustix::fs::{AtFlags, FileType};
-    if depth > POD_CGROUP_MAX_DEPTH {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    let Some(dir) = open_dir_at(parent, name)? else {
-        return Ok(());
-    };
     let mut subdirs = Vec::new();
-    for ent in rustix::fs::Dir::read_from(&dir)? {
+    for ent in rustix::fs::Dir::read_from(dir)? {
         let ent = ent?;
         let n = ent.file_name();
         if n.to_bytes() == b"." || n.to_bytes() == b".." {
@@ -191,7 +182,7 @@ fn remove_cgroup_tree_at(parent: BorrowedFd<'_>, name: &str, depth: usize) -> io
         }
         let is_dir = match ent.file_type() {
             FileType::Directory => true,
-            FileType::Unknown => rustix::fs::statat(&dir, n, AtFlags::SYMLINK_NOFOLLOW)
+            FileType::Unknown => rustix::fs::statat(dir, n, AtFlags::SYMLINK_NOFOLLOW)
                 .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory),
             _ => false,
         };
@@ -201,12 +192,119 @@ fn remove_cgroup_tree_at(parent: BorrowedFd<'_>, name: &str, depth: usize) -> io
             }
         }
     }
+    Ok(subdirs)
+}
+
+/// Removes the cgroup directory tree `name` of the pinned `parent`
+/// bottom-up — every directory opened `O_DIRECTORY | O_NOFOLLOW` relative to
+/// its pinned parent and removed with `unlinkat(parent, name, REMOVEDIR)`;
+/// no pathname is ever resolved. `ENOENT` is success.
+fn remove_cgroup_tree_at(parent: BorrowedFd<'_>, name: &str, depth: usize) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    if depth > POD_CGROUP_MAX_DEPTH {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let Some(dir) = open_dir_at(parent, name)? else {
+        return Ok(());
+    };
+    let subdirs = subdir_names(&dir)?;
     for sub in &subdirs {
         remove_cgroup_tree_at(dir.as_fd(), sub, depth + 1)?;
     }
     match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// `true` once the directory behind the pinned `fd` has been removed
+/// (`rmdir`ed), wherever its name went: `st_nlink == 0` (tmpfs, ext4, ...)
+/// or `getdents` refused with `ENOENT` — the VFS marks an `rmdir`ed inode
+/// dead on every filesystem, including cgroupfs / kernfs, which keeps
+/// reporting `st_nlink == 2` for a removed directory.
+fn pinned_dir_is_removed(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    if rustix::fs::fstat(fd)?.st_nlink == 0 {
+        return Ok(true);
+    }
+    let mut dir = match rustix::fs::Dir::read_from(fd) {
+        Ok(d) => d,
+        Err(rustix::io::Errno::NOENT) => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
+    match dir.read() {
+        Some(Err(rustix::io::Errno::NOENT)) => Ok(true),
+        Some(Err(e)) => Err(e.into()),
+        Some(Ok(_)) | None => Ok(false),
+    }
+}
+
+/// A point inside [`release_pod_cgroup_at`] where tests swap the entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseStage {
+    /// Right after `pod-<uid>` was pinned (`openat`).
+    Pinned,
+    /// After the name re-check, right before `unlinkat`.
+    BeforeUnlink,
+}
+
+/// Removes the pod cgroup `name` of the pinned `root` and PROVES that the
+/// pinned pod directory itself is gone — never treating the removal of
+/// whatever the name resolves to as completion:
+///
+/// 1. pin `pod-<uid>` with `openat(root, name, O_DIRECTORY | O_NOFOLLOW |
+///    O_CLOEXEC)` (`ENOENT` = already released: `Ok`);
+/// 2. remove its descendants relative to THAT fd;
+/// 3. re-check that `name` still names the pinned `(st_dev, st_ino)` and
+///    that the pinned inode is still live — a pod cgroup moved away or
+///    replaced at its name is an error, and nothing is unlinked;
+/// 4. `unlinkat(root, name, REMOVEDIR)` (`Ok` or `ENOENT`);
+/// 5. require the PINNED inode to be removed (`st_nlink == 0` /
+///    `getdents` `ENOENT`): if it is still alive, the name was swapped and
+///    a replacement was removed instead — an error, never completion.
+fn release_pod_cgroup_at(
+    root: BorrowedFd<'_>,
+    name: &str,
+    on_stage: &mut dyn FnMut(ReleaseStage),
+) -> io::Result<()> {
+    use rustix::fs::AtFlags;
+    let Some(pod) = open_dir_at(root, name)? else {
+        return Ok(());
+    };
+    on_stage(ReleaseStage::Pinned);
+    let st = rustix::fs::fstat(&pod)?;
+    let refused = |what: &str| {
+        io::Error::other(format!(
+            "pod cgroup {name}: {what}; refusing to treat it as released"
+        ))
+    };
+    let subdirs = subdir_names(&pod)?;
+    for sub in &subdirs {
+        remove_cgroup_tree_at(pod.as_fd(), sub, 1)?;
+    }
+    match rustix::fs::statat(root, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(now) if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) => {}
+        Ok(_) => return Err(refused("replaced at its name while being released")),
+        // Removed concurrently (the pinned inode itself is gone): released.
+        Err(rustix::io::Errno::NOENT) if pinned_dir_is_removed(pod.as_fd())? => return Ok(()),
+        Err(rustix::io::Errno::NOENT) => {
+            return Err(refused("moved away (name gone, pinned directory alive)"));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if rustix::fs::fstat(&pod)?.st_nlink == 0 {
+        return Err(refused("pinned directory unlinked under us"));
+    }
+    on_stage(ReleaseStage::BeforeUnlink);
+    match rustix::fs::unlinkat(root, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    if pinned_dir_is_removed(pod.as_fd())? {
+        Ok(())
+    } else {
+        Err(refused(
+            "the pinned directory is still alive after unlinkat (its name was swapped)",
+        ))
     }
 }
 
@@ -1063,7 +1161,7 @@ impl Inner {
             // Relative to the PINNED root fd only: never the pathname.
             match pod_cgroup_name(uid) {
                 Ok(name) => {
-                    if let Err(e) = remove_cgroup_tree_at(root.fd(), &name, 0) {
+                    if let Err(e) = release_pod_cgroup_at(root.fd(), &name, &mut |_| {}) {
                         first.get_or_insert(rt_err("remove pod cgroup", &e));
                     }
                 }
@@ -1777,6 +1875,60 @@ mod tests {
             std::fs::read(cg.join("pod-p1/cgroup.kill")).expect("read"),
             b""
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R5 P1-3: offline pod-cgroup release pins `pod-<uid>` and proves the
+    /// PINNED directory removed. When `pod-<uid>` is renamed aside and an
+    /// empty replacement is put at its name — right before `unlinkat` (so
+    /// the replacement is what gets removed) or right after pinning (caught
+    /// by the name re-check) — the still-alive pinned directory makes the
+    /// release fail instead of reporting completion.
+    #[test]
+    fn offline_pod_release_refuses_a_swapped_pod_cgroup_name() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-swap-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cg = dir.join("cg");
+        let root = |cg: &Path| {
+            rustix::fs::open(cg, pinned_dir_flags(), rustix::fs::Mode::empty()).unwrap()
+        };
+        for stage in [ReleaseStage::BeforeUnlink, ReleaseStage::Pinned] {
+            std::fs::remove_dir_all(&cg).ok();
+            std::fs::create_dir_all(cg.join("pod-p1/ctr-a")).expect("cgroup");
+            let root_fd = root(&cg);
+            let mut swapped = false;
+            let e = release_pod_cgroup_at(root_fd.as_fd(), "pod-p1", &mut |s| {
+                if s == stage {
+                    swapped = true;
+                    std::fs::rename(cg.join("pod-p1"), cg.join("pod-p1-aside")).expect("aside");
+                    std::fs::create_dir(cg.join("pod-p1")).expect("replacement");
+                }
+            })
+            .expect_err("a still-alive pinned pod cgroup is never reported released");
+            assert!(swapped, "{stage:?} reached");
+            assert!(e.to_string().contains("refusing"), "{stage:?}: {e}");
+            assert!(
+                cg.join("pod-p1-aside").is_dir(),
+                "{stage:?}: the pinned pod cgroup still exists"
+            );
+            assert!(
+                !cg.join("pod-p1-aside/ctr-a").exists(),
+                "{stage:?}: its descendants were removed through the pinned fd"
+            );
+            if stage == ReleaseStage::Pinned {
+                assert!(
+                    cg.join("pod-p1").is_dir(),
+                    "the replacement is never unlinked once the name check fails"
+                );
+            }
+        }
+        // Unswapped: removed and confirmed; already gone: Ok.
+        std::fs::remove_dir_all(&cg).ok();
+        std::fs::create_dir_all(cg.join("pod-p2/ctr-a")).expect("cgroup");
+        let root_fd = root(&cg);
+        release_pod_cgroup_at(root_fd.as_fd(), "pod-p2", &mut |_| {}).expect("release");
+        assert!(!cg.join("pod-p2").exists());
+        release_pod_cgroup_at(root_fd.as_fd(), "pod-p2", &mut |_| {}).expect("idempotent");
         std::fs::remove_dir_all(&dir).ok();
     }
 

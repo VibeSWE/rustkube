@@ -364,6 +364,30 @@ pub fn prepare_private_dir(dir: &Path) -> io::Result<OwnedFd> {
     prepare_private_dir_with(dir, &mut |_, _| {})
 }
 
+/// [`prepare_private_dir`] for the single component `name` RELATIVE to the
+/// already pinned, validated directory `parent` (e.g. `journal/` inside the
+/// pinned `--run-dir`): the parent's pathname is never re-resolved, so a
+/// parent renamed / replaced at its path after it was pinned cannot
+/// redirect the child. Same creation / validation rules; `name` must be one
+/// normal path component.
+///
+/// # Errors
+/// `InvalidInput` for a `name` that is not one normal component, else as
+/// [`prepare_private_dir`].
+pub fn prepare_private_dir_at(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    use std::path::Component;
+    let shown = Path::new("<pinned dir>").join(name);
+    let mut comps = Path::new(name).components();
+    let (Some(Component::Normal(n)), None) = (comps.next(), comps.next()) else {
+        return Err(private_dir_err(
+            io::ErrorKind::InvalidInput,
+            &shown,
+            "must be a single path component",
+        ));
+    };
+    walk_private_dir(parent.try_clone()?, &[n], &shown, &mut |_, _| {})
+}
+
 #[cold]
 #[inline(never)]
 fn private_dir_err(kind: io::ErrorKind, dir: &Path, what: &str) -> io::Error {
@@ -383,8 +407,7 @@ fn prepare_private_dir_with(
     dir: &Path,
     after_mkdir: &mut dyn FnMut(&OwnedFd, &std::ffi::OsStr),
 ) -> io::Result<OwnedFd> {
-    use rustix::fs::{FileType, Mode, OFlags};
-    use rustix::io::Errno;
+    use rustix::fs::{Mode, OFlags};
     use std::path::Component;
     let mut names = Vec::new();
     for c in dir.components() {
@@ -400,13 +423,27 @@ fn prepare_private_dir_with(
             Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
         }
     }
-    let euid = rustix::process::geteuid().as_raw();
     let start = if dir.is_absolute() { "/" } else { "." };
-    let mut cur = rustix::fs::open(
+    let start = rustix::fs::open(
         start,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
+    walk_private_dir(start, &names, dir, after_mkdir)
+}
+
+/// The component walk of [`prepare_private_dir`] from the pinned `start`
+/// directory (`dir` is for diagnostics only).
+fn walk_private_dir(
+    start: OwnedFd,
+    names: &[&std::ffi::OsStr],
+    dir: &Path,
+    after_mkdir: &mut dyn FnMut(&OwnedFd, &std::ffi::OsStr),
+) -> io::Result<OwnedFd> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    let euid = rustix::process::geteuid().as_raw();
+    let mut cur = start;
     let mut created_last = false;
     let last = names.len().saturating_sub(1);
     for (i, name) in names.iter().enumerate() {
@@ -763,6 +800,17 @@ impl Journal {
     ) -> io::Result<(Self, LoadReport)> {
         let dir_fd = prepare_private_dir(dir)?;
         after_pin();
+        Self::open_at(dir_fd, limits)
+    }
+
+    /// [`Self::open`] on an ALREADY pinned, validated journal directory
+    /// (see [`prepare_private_dir`] / [`prepare_private_dir_at`]): the
+    /// journal is opened, its torn tail repaired and later compactions done
+    /// strictly relative to `dir_fd` — no pathname is ever walked.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_at(dir_fd: OwnedFd, limits: JournalLimits) -> io::Result<(Self, LoadReport)> {
         let mut file = open_journal_file(&dir_fd, JOURNAL_FILE)?;
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;

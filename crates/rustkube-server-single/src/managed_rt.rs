@@ -62,9 +62,12 @@
 //!    generations) plus the `SO_PEERCRED` owner of `rt.sock`, sends `SIGTERM`
 //!    to the anchor, waits — re-scanning the group, never blocking — for the
 //!    anchor and every member within [`STOP_GRACE`], escalates to `SIGKILL`
-//!    (whole process group + every pinned pidfd) past it and confirms the
-//!    exits within [`KILL_CONFIRM`], reaps the anchor with a bounded
-//!    `try_wait` poll, then `cgroup.kill`s and removes the owned subtree —
+//!    (every pinned pidfd) past it, then — with the anchor still UNREAPED,
+//!    so its pid (the pgid) cannot be recycled — repeats `kill(-pgid,
+//!    SIGKILL)` until no other member, alive OR zombie, is left (bounded by
+//!    [`KILL_CONFIRM`]), reaps the anchor only then, and requires ONE
+//!    read-only `kill(-pgid, 0)` to report `ESRCH` (never a signal after
+//!    the reap), then `cgroup.kill`s and removes the owned subtree —
 //!    every destructive step relative to the subtree's pinned, `(st_dev,
 //!    st_ino)`-verified fd (see [`OwnedCgroup`]), never by pathname. The
 //!    recovery record is deleted ONLY when both the process exits were
@@ -117,9 +120,11 @@ pub const RUNTIME_BINARIES: [&str; 3] = ["rustkube-anchor", "rustkube-rt", "rust
 /// A running, server-owned `rustkube-anchor` (+ its `rustkube-rt`).
 #[derive(Debug)]
 pub struct ManagedRuntime {
-    /// Reaped ONLY at the very end of shutdown (bounded `try_wait` poll):
-    /// until then the exited anchor stays a zombie, which keeps its pid —
-    /// the process-group id of every rt generation — from being recycled.
+    /// Reaped ONLY once its process group was drained (see
+    /// [`stop_group_then_reap`]): until then the exited anchor stays a
+    /// zombie, which keeps its pid — the process-group id of every rt
+    /// generation — from being recycled, so `kill(-pgid, SIGKILL)` can
+    /// never hit a foreign group.
     anchor: Child,
     /// Supervision `pidfd` of the anchor, opened right after `spawn` and
     /// retained for its whole lifetime (never re-opened).
@@ -134,6 +139,10 @@ pub struct ManagedRuntime {
     rt: Option<PidWatch>,
     /// Exclusive `flock` on `<run-dir>/`[`RUN_LOCK_FILE`] (released on drop).
     _run_lock: File,
+    /// The procfs the shutdown's process-group scan reads (`/proc`; tests
+    /// substitute one that hides a member to exercise the final
+    /// `kill(-pgid, 0)` probe).
+    proc_root: PathBuf,
 }
 
 fn resolve_bin_dir(cfg: &ManagedRuntimeConfig) -> Result<PathBuf, ServerError> {
@@ -508,8 +517,11 @@ fn check_socket_path_free(socket: &Path) -> Result<(), ServerError> {
 /// The fields of `/proc/<pid>/stat` the supervisor needs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ProcStat {
+    /// `comm` (lossily decoded; diagnostics and tests only — the kernel
+    /// allows ANY bytes but `/` and NUL in it).
     comm: String,
-    state: char,
+    /// The single-byte state field (`R`, `S`, `Z`, ...).
+    state: u8,
     ppid: i32,
     pgrp: i32,
 }
@@ -517,23 +529,36 @@ struct ProcStat {
 impl ProcStat {
     /// Exited (zombie / dead): no longer a live process.
     fn is_dead(&self) -> bool {
-        matches!(self.state, 'Z' | 'X' | 'x')
+        matches!(self.state, b'Z' | b'X' | b'x')
     }
 }
 
-/// Parses `/proc/<pid>/stat` (`comm` may contain spaces and parens).
+/// Parses `/proc/<pid>/stat` (`comm` may contain spaces, parens and
+/// non-UTF-8 bytes: the file is read as raw bytes).
 fn proc_stat(pid: i32) -> Option<ProcStat> {
-    parse_proc_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    parse_proc_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
 }
 
-fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
-    let open = stat.find('(')?;
-    let close = stat.rfind(')')?;
-    let comm = stat.get(open + 1..close)?.to_owned();
-    let mut rest = stat.get(close + 1..)?.split_ascii_whitespace();
-    let state = rest.next()?.chars().next()?;
-    let ppid = rest.next()?.parse().ok()?;
-    let pgrp = rest.next()?.parse().ok()?;
+/// Byte-level `/proc/<pid>/stat` parser: `comm` ends at the LAST `)` (it
+/// may itself contain `)` and arbitrary non-UTF-8 bytes), and the ASCII
+/// `state`, `ppid` and `pgrp` fields are parsed strictly from the bytes
+/// after it — an unrelated process with a non-UTF-8 name can never make a
+/// group scan fail.
+fn parse_proc_stat(stat: &[u8]) -> Option<ProcStat> {
+    let open = stat.iter().position(|&b| b == b'(')?;
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let comm = String::from_utf8_lossy(stat.get(open + 1..close)?).into_owned();
+    let mut rest = stat
+        .get(close + 1..)?
+        .split(u8::is_ascii_whitespace)
+        .filter(|f| !f.is_empty());
+    let state = match rest.next()? {
+        [b] => *b,
+        _ => return None,
+    };
+    let ascii_i32 = |f: &[u8]| std::str::from_utf8(f).ok()?.parse::<i32>().ok();
+    let ppid = ascii_i32(rest.next()?)?;
+    let pgrp = ascii_i32(rest.next()?)?;
     Some(ProcStat {
         comm,
         state,
@@ -556,6 +581,19 @@ fn live_group_members(pgid: i32) -> io::Result<Vec<i32>> {
 
 /// [`live_group_members`] over the procfs mounted at `proc`.
 fn live_group_members_in(proc: &Path, pgid: i32) -> io::Result<Vec<i32>> {
+    Ok(group_members_in(proc, pgid)?
+        .into_iter()
+        .filter(|(_, st)| !st.is_dead())
+        .map(|(pid, _)| pid)
+        .collect())
+}
+
+/// EVERY process — alive OR zombie — whose process group is `pgid`, as
+/// listed by the procfs mounted at `proc` (each `stat` read as raw bytes).
+///
+/// # Errors
+/// As [`live_group_members`]; an unparsable `stat` is `InvalidData`.
+fn group_members_in(proc: &Path, pgid: i32) -> io::Result<Vec<(i32, ProcStat)>> {
     let rd = std::fs::read_dir(proc)
         .map_err(|e| io::Error::new(e.kind(), format!("list {}: {e}", proc.display())))?;
     let mut out = Vec::new();
@@ -566,7 +604,7 @@ fn live_group_members_in(proc: &Path, pgid: i32) -> io::Result<Vec<i32>> {
             continue;
         };
         let path = ent.path().join("stat");
-        let raw = match std::fs::read_to_string(&path) {
+        let raw = match std::fs::read(&path) {
             Ok(raw) => raw,
             // Exited mid-scan.
             Err(e)
@@ -588,11 +626,153 @@ fn live_group_members_in(proc: &Path, pgid: i32) -> io::Result<Vec<i32>> {
                 format!("unparsable {}", path.display()),
             )
         })?;
-        if st.pgrp == pgid && !st.is_dead() {
-            out.push(pid);
+        if st.pgrp == pgid {
+            out.push((pid, st));
         }
     }
     Ok(out)
+}
+
+/// `true` once our UNREAPED child `pid` has exited, WITHOUT reaping it:
+/// `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` only peeks, so the
+/// zombie keeps pinning its pid (and thus the process-group id) until
+/// [`stop_group_then_reap`] reaps it on purpose.
+fn child_exited_unreaped(pid: i32) -> io::Result<bool> {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let p = Pid::from_raw(pid).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    loop {
+        match waitid(WaitId::Pid(p), opts) {
+            Ok(st) => return Ok(st.is_some()),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// One externally visible step of [`stop_group_then_reap`] (the order is
+/// the contract; tests observe it).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GroupStep {
+    /// `kill(-pgid, SIGKILL)`: only ever while the anchor is UNREAPED.
+    KillGroup,
+    /// The anchor is reaped (`waitpid`): its pid — the pgid — is released.
+    ReapAnchor,
+    /// The one read-only `kill(-pgid, 0)` probe after the reap.
+    ProbeGroup,
+}
+
+/// The authoritative stop of the anchor's process group, shared by the
+/// failed-spawn rollback and the ordinary shutdown. Free of any pid-reuse
+/// hazard by construction:
+///
+/// 1. While the anchor (`pgid == anchor pid`) is UNREAPED — alive or a
+///    zombie — the kernel cannot hand its pid to anyone else, so `pgid`
+///    still names OUR group: `kill(-pgid, SIGKILL)` is sent on every tick
+///    until the anchor has exited (peeked with `WNOWAIT`, never reaped) AND
+///    a `/proc` scan of `proc` finds ZERO other processes — alive OR zombie
+///    — in `pgid`.
+/// 2. Only then is the anchor reaped.
+/// 3. Then ONE read-only `kill(-pgid, 0)`: `ESRCH` is the kernel's atomic
+///    confirmation that the group is empty. `Ok` / `EPERM` mean a member
+///    still exists (one the scan could not see): reported as an error and
+///    NEVER signalled again — the reaped anchor no longer pins the id.
+///
+/// Not drained within `within`: an error; the anchor is reaped only when
+/// it has itself exited (no signal ever follows), else left unreaped.
+/// Returns the anchor's exit status when it was reaped, and `Ok` ONLY for
+/// a confirmed-empty group.
+fn stop_group_then_reap(
+    anchor: &mut Child,
+    pgid: i32,
+    within: Duration,
+    proc: &Path,
+    on_step: &mut dyn FnMut(GroupStep),
+) -> (Option<ExitStatus>, Result<(), String>) {
+    let Some(group) =
+        Pid::from_raw(pgid).filter(|_| pgid > 1 && i32::try_from(anchor.id()).ok() == Some(pgid))
+    else {
+        return (
+            None,
+            Err(format!(
+                "invalid process group {pgid} for anchor pid {}",
+                anchor.id()
+            )),
+        );
+    };
+    let deadline = Instant::now() + within;
+    let mut last = String::new();
+    let mut exited = false;
+    let drained = loop {
+        exited = match child_exited_unreaped(pgid) {
+            Ok(x) => x,
+            Err(e) => {
+                last = format!("waitid(anchor {pgid}, WNOWAIT): {e}");
+                break false;
+            }
+        };
+        let others = group_members_in(proc, pgid).map(|m| {
+            m.into_iter()
+                .filter(|(pid, _)| *pid != pgid)
+                .map(|(pid, st)| (pid, char::from(st.state)))
+                .collect::<Vec<_>>()
+        });
+        match &others {
+            Ok(o) if exited && o.is_empty() => break true,
+            Ok(o) => last = format!("anchor exited: {exited}; other members: {o:?}"),
+            Err(e) => last = format!("anchor exited: {exited}; scan: {e}"),
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        // Safe: the anchor is unreaped, so `pgid` still names OUR group.
+        on_step(GroupStep::KillGroup);
+        match rustix::process::kill_process_group(group, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(e) => last = format!("{last}; SIGKILL process group {pgid}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let reap = |anchor: &mut Child, on_step: &mut dyn FnMut(GroupStep)| {
+        on_step(GroupStep::ReapAnchor);
+        match anchor.try_wait() {
+            Ok(Some(s)) => Ok(s),
+            Ok(None) => Err(format!(
+                "rustkube-anchor pid {pgid} exited but was not reapable"
+            )),
+            Err(e) => Err(format!("reap rustkube-anchor: {e}")),
+        }
+    };
+    if !drained {
+        let status = if exited {
+            reap(anchor, on_step).ok()
+        } else {
+            None
+        };
+        return (
+            status,
+            Err(format!(
+                "process group {pgid} not drained within {}ms ({last}); exits unconfirmed \
+                 (kill(-{pgid}, 0) never reached ESRCH)",
+                within.as_millis()
+            )),
+        );
+    }
+    let status = match reap(anchor, on_step) {
+        Ok(s) => s,
+        Err(e) => return (None, Err(e)),
+    };
+    on_step(GroupStep::ProbeGroup);
+    let probed = match rustix::process::test_kill_process_group(group) {
+        Err(Errno::SRCH) => Ok(()),
+        Ok(()) | Err(Errno::PERM) => Err(format!(
+            "process group {pgid} still has a member after the anchor was reaped (kill(-{pgid}, \
+             0) did not report ESRCH); never signalled again (the reaped anchor no longer pins \
+             the id)"
+        )),
+        Err(e) => Err(format!("kill(-{pgid}, 0): {e}")),
+    };
+    (Some(status), probed)
 }
 
 /// Poll period of a [`PidWatch`] wait (non-blocking `poll(2)` checks; the
@@ -794,6 +974,25 @@ const CGROUP_MAX_DEPTH: usize = 16;
 /// happens only after re-verifying that `name` still resolves to the
 /// pinned inode: a directory that replaced it at the same path is never
 /// touched.
+///
+/// # Linux kernel boundary
+///
+/// Linux has no atomic "`mkdirat` + `openat`" (create-and-open a
+/// directory) and no `funlinkat(dirfd)` (remove THIS inode, not whatever the
+/// name resolves to). A peer running as the SAME uid with write access to
+/// the shared parent cgroup can therefore still rename / replace an entry
+/// in the nanoseconds between two syscalls; closing that window is outside
+/// what user space can express. `OwnedCgroup` enforces the full syscall
+/// floor short of that:
+///
+/// * a 128-bit random name, created exclusively with `mkdirat(0700)`;
+/// * `fstat` freshness / emptiness verification of the opened fd before
+///   ownership is accepted (see `validate_fresh_dir`);
+/// * the pinned root `OwnedFd` for the `cgroup.kill` write and every
+///   descendant removal (`openat` / `unlinkat` relative to it);
+/// * a pre-`unlinkat` `(st_dev, st_ino)` re-check of the name and a
+///   post-`unlinkat` confirmation that the PINNED inode is removed
+///   (`st_nlink == 0`, or `getdents` `ENOENT` on cgroupfs).
 #[derive(Debug)]
 pub struct OwnedCgroup {
     path: PathBuf,
@@ -1409,87 +1608,36 @@ pub fn recover_recorded_cgroup(
     Ok(Recovery::Reaped(path.clone()))
 }
 
-/// Polls `child.try_wait()` (never a blocking `wait`) until it is reaped or
-/// `within` elapsed.
-fn reap_child_bounded_sync(child: &mut Child, within: Duration) -> io::Result<ExitStatus> {
-    let deadline = Instant::now() + within;
-    loop {
-        if let Some(s) = child.try_wait()? {
-            return Ok(s);
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "pid {} not reaped within {}ms",
-                    child.id(),
-                    within.as_millis()
-                ),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+/// Stops an anchor that could not be pinned by a pidfd (a failed spawn)
+/// with its whole process group through [`stop_group_then_reap`]: the
+/// anchor stays UNREAPED while `kill(-pgid, SIGKILL)` is repeated until it
+/// and every other member (alive or zombie) are gone, is reaped only then,
+/// and the group is confirmed empty by ONE read-only `kill(-pgid, 0)`
+/// reporting `ESRCH`. No signal is ever sent to `pgid` after the reap. `Ok`
+/// ONLY when every exit was confirmed that way; otherwise (members left,
+/// timeout) an error — the caller then keeps the recovery record.
+fn stop_unpinned_anchor(anchor: &mut Child, pgid: i32, within: Duration) -> Result<(), String> {
+    stop_unpinned_anchor_with(anchor, pgid, within, Path::new("/proc"), &mut |_| {})
 }
 
-/// Stops an anchor that could not be pinned by a pidfd (a failed spawn):
-/// `SIGKILL`s its whole process group and the anchor itself (errors other
-/// than `ESRCH` are reported), reaps the anchor with a bounded `try_wait`
-/// poll, then — bounded by `within`, re-`SIGKILL`ing the group on every
-/// tick — waits until the KERNEL reports the group empty: `kill(-pgid, 0)`
-/// failing with `ESRCH` is an atomic guarantee that no process (not even an
-/// unreaped zombie) is left in it, independent of `/proc`. `Ok` ONLY when
-/// every exit was confirmed that way; `Ok(())` / `EPERM` from the probe
-/// mean a member still exists, and a timeout is an error (the caller then
-/// keeps the recovery record).
-///
-/// While members remain, the group id cannot be recycled (the kernel keeps
-/// the pid number allocated while any process still carries it as pgid).
-fn stop_unpinned_anchor(anchor: &mut Child, pgid: i32, within: Duration) -> Result<(), String> {
+/// [`stop_unpinned_anchor`] over the procfs at `proc`, reporting every
+/// [`GroupStep`] to `on_step` (tests observe the order).
+fn stop_unpinned_anchor_with(
+    anchor: &mut Child,
+    pgid: i32,
+    within: Duration,
+    proc: &Path,
+    on_step: &mut dyn FnMut(GroupStep),
+) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
-    let deadline = Instant::now() + within;
-    let Some(group) = Pid::from_raw(pgid).filter(|_| pgid > 1) else {
-        return Err(format!("invalid process group {pgid}"));
-    };
-    // Safe: the anchor is not reaped yet, so `pgid` still names OUR group.
-    match rustix::process::kill_process_group(group, Signal::KILL) {
-        Ok(()) | Err(Errno::SRCH) => {}
-        Err(e) => errors.push(format!("SIGKILL process group {pgid}: {e}")),
-    }
+    // Safe: the anchor is unreaped, so its pid cannot have been recycled.
     if let Err(e) = anchor.kill() {
         if e.kind() != io::ErrorKind::InvalidInput {
             errors.push(format!("SIGKILL rustkube-anchor: {e}"));
         }
     }
-    // The anchor first: as an unreaped zombie it would itself keep the
-    // group non-empty.
-    let left = deadline.saturating_duration_since(Instant::now());
-    if let Err(e) = reap_child_bounded_sync(anchor, left.max(Duration::from_millis(10))) {
-        errors.push(format!("reap rustkube-anchor: {e}"));
-    }
-    loop {
-        match rustix::process::test_kill_process_group(group) {
-            Err(Errno::SRCH) => break,
-            Ok(()) | Err(Errno::PERM) => {}
-            Err(e) => {
-                errors.push(format!("kill(-{pgid}, 0): {e}"));
-                break;
-            }
-        }
-        if Instant::now() >= deadline {
-            let members = match live_group_members(pgid) {
-                Ok(m) => format!("{m:?}"),
-                Err(e) => format!("unknown ({e})"),
-            };
-            errors.push(format!(
-                "process group {pgid} still has members after SIGKILL (kill(-{pgid}, 0) never \
-                 reported ESRCH within {}ms; live members: {members})",
-                within.as_millis()
-            ));
-            break;
-        }
-        // Keep signalling: catches a member forked after the first kill.
-        let _again = rustix::process::kill_process_group(group, Signal::KILL);
-        std::thread::sleep(Duration::from_millis(10));
+    if let (_, Err(e)) = stop_group_then_reap(anchor, pgid, within, proc, on_step) {
+        errors.push(e);
     }
     if errors.is_empty() {
         Ok(())
@@ -1620,6 +1768,7 @@ impl ManagedRuntime {
             run_dir: run,
             rt: None,
             _run_lock: run_lock,
+            proc_root: PathBuf::from("/proc"),
         })
     }
 
@@ -1795,13 +1944,16 @@ impl ManagedRuntime {
     /// Stops the anchor and EVERY `rustkube-rt` generation it ever spawned
     /// (all share its process group, even re-parented after the anchor's
     /// death): `SIGTERM` to the anchor, then — within `grace`, re-scanning
-    /// the group — waits for all of them; past it `SIGKILL`s the whole
-    /// process group and every pinned pidfd and confirms the exits within
-    /// [`KILL_CONFIRM`]. The anchor is reaped with a bounded `try_wait` poll
-    /// (never a blocking `wait`). Then `cgroup.kill`s and removes the owned
-    /// subtree; the recovery record is deleted ONLY when the process exits
-    /// were confirmed AND the subtree was removed. Returns the anchor's exit
-    /// status description.
+    /// the group — waits for all of them; past it `SIGKILL`s the anchor and
+    /// every pinned pidfd. The exits are then confirmed by
+    /// [`stop_group_then_reap`] (bounded by [`KILL_CONFIRM`]): group
+    /// `SIGKILL`s only while the anchor is unreaped, the reap only once no
+    /// other member (alive or zombie) is left, then a single read-only
+    /// `kill(-pgid, 0)` that must report `ESRCH` — an unreaped member left
+    /// in the group is NEVER reported as a confirmed exit. Then `cgroup.kill`s
+    /// and removes the owned subtree; the recovery record is deleted ONLY
+    /// when the process exits were confirmed AND the subtree was removed.
+    /// Returns the anchor's exit status description.
     ///
     /// # Errors
     /// [`ServerError`] when a process cannot be confirmed dead, a signal
@@ -1825,14 +1977,6 @@ impl ManagedRuntime {
         let mut killed = false;
         if !self.wait_all_exited(pgid, &mut members, deadline).await {
             killed = true;
-            // Safe: the anchor is not reaped yet, so `pgid` still names
-            // OUR process group (its pid cannot have been recycled).
-            if let Some(p) = Pid::from_raw(pgid).filter(|_| pgid > 1) {
-                match rustix::process::kill_process_group(p, Signal::KILL) {
-                    Ok(()) | Err(Errno::SRCH) => {}
-                    Err(e) => errors.push(format!("SIGKILL process group {pgid}: {e}")),
-                }
-            }
             if let Err(e) = self.anchor_fd.signal(Signal::KILL) {
                 errors.push(format!("SIGKILL rustkube-anchor: {e}"));
             }
@@ -1841,59 +1985,37 @@ impl ManagedRuntime {
                     errors.push(format!("SIGKILL rustkube-rt pid {}: {e}", m.pid));
                 }
             }
-            let confirm = tokio::time::Instant::now() + KILL_CONFIRM;
-            if !self.wait_all_exited(pgid, &mut members, confirm).await {
-                let mut alive: Vec<i32> = members
-                    .iter()
-                    .filter(|m| !m.has_exited())
-                    .map(|m| m.pid)
-                    .collect();
-                match live_group_members(pgid) {
-                    Ok(m) => alive.extend(m),
-                    Err(e) => errors.push(format!("scan process group {pgid}: {e}")),
-                }
-                if !self.anchor_fd.has_exited() {
-                    alive.push(pgid);
-                }
-                alive.sort_unstable();
-                alive.dedup();
-                errors.push(format!(
-                    "rustkube-anchor / rustkube-rt processes {alive:?} still alive after SIGKILL"
-                ));
-            }
         }
         let stopped: Vec<i32> = members.iter().map(|m| m.pid).collect();
         drop(members);
-        // The anchor exited (pidfd readable): reap it with a bounded poll.
-        let status = if self.anchor_fd.has_exited() {
-            let reap_deadline = tokio::time::Instant::now() + KILL_CONFIRM;
-            loop {
-                match self.anchor.try_wait() {
-                    Ok(Some(s)) => {
-                        break if already {
-                            format!("already exited ({s})")
-                        } else if killed {
-                            format!("{s} (SIGKILL)")
-                        } else {
-                            format!("{s}")
-                        };
-                    }
-                    Ok(None) if tokio::time::Instant::now() < reap_deadline => {
-                        // PERF-ALLOW(fast-polling-timer): bounded reap of an exited child
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    Ok(None) => {
-                        errors.push(format!("rustkube-anchor pid {pgid} not reaped in time"));
-                        break "unreaped".to_owned();
-                    }
-                    Err(e) => {
-                        errors.push(format!("reap rustkube-anchor: {e}"));
-                        break "unreaped".to_owned();
-                    }
+        // The authoritative stop (see `stop_group_then_reap`): `SIGKILL`s to
+        // `-pgid` ONLY while the anchor is unreaped, until no other member —
+        // alive OR zombie — is left; then the reap; then ONE read-only
+        // `kill(-pgid, 0)` that must report `ESRCH`. Bounded, blocking ticks.
+        let mut anchor = self.anchor;
+        let proc_root = self.proc_root;
+        let stop = tokio::task::spawn_blocking(move || {
+            stop_group_then_reap(&mut anchor, pgid, KILL_CONFIRM, &proc_root, &mut |_| {})
+        })
+        .await;
+        let status = match stop {
+            Ok((reaped, confirmed)) => {
+                if let Err(e) = confirmed {
+                    errors.push(format!(
+                        "rustkube-anchor / rustkube-rt process group not confirmed empty: {e}"
+                    ));
+                }
+                match reaped {
+                    Some(s) if already => format!("already exited ({s})"),
+                    Some(s) if killed => format!("{s} (SIGKILL)"),
+                    Some(s) => format!("{s}"),
+                    None => "unreaped".to_owned(),
                 }
             }
-        } else {
-            "unconfirmed (SIGKILL)".to_owned()
+            Err(e) => {
+                errors.push(format!("process-group stop task: {e}"));
+                "unconfirmed".to_owned()
+            }
         };
 
         // `cgroup.kill` + removal of the owned subtree is attempted in any
@@ -2997,6 +3119,210 @@ mod tests {
             rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
             Err(Errno::SRCH),
             "group empty once every member is gone"
+        );
+    }
+
+    /// R5 P1-7c: `/proc/<pid>/stat` is parsed as raw bytes — an unrelated
+    /// process whose `comm` holds non-UTF-8 bytes (and `)`) never fails the
+    /// group scan; `state` / `ppid` / `pgrp` come from the bytes after the
+    /// LAST `)`. Genuine `/proc` failures are still errors.
+    #[test]
+    fn group_scan_parses_non_utf8_comm_bytes() {
+        let st = parse_proc_stat(b"12345 (bad\xffname) S 1 9999 9999 0 -1 4194560\n").unwrap();
+        assert_eq!((st.state, st.ppid, st.pgrp), (b'S', 1, 9999));
+        assert_eq!(st.comm, "bad\u{fffd}name");
+        let st = parse_proc_stat(b"7 (a) b)\xfe\xff) Z 3 9999 0\n").unwrap();
+        assert_eq!((st.state, st.ppid, st.pgrp), (b'Z', 3, 9999));
+        assert!(parse_proc_stat(b"7 (a) SS 3 9999 0\n").is_none());
+        assert!(parse_proc_stat(b"7 (a) S 3 9\xff99 0\n").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("proc");
+        for (pid, stat) in [
+            ("12345", &b"12345 (bad\xffname) S 1 9999 9999 0\n"[..]),
+            ("12346", &b"12346 (\xc3(z\xff)) Z 1 9999 9999 0\n"[..]),
+            ("12347", &b"12347 (\xfe) S 1 4242 4242 0\n"[..]),
+        ] {
+            std::fs::create_dir_all(proc.join(pid)).unwrap();
+            std::fs::write(proc.join(pid).join("stat"), stat).unwrap();
+        }
+        assert_eq!(live_group_members_in(&proc, 9999).unwrap(), vec![12345]);
+        let mut all: Vec<(i32, u8)> = group_members_in(&proc, 9999)
+            .unwrap()
+            .into_iter()
+            .map(|(pid, st)| (pid, st.state))
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, vec![(12345, b'S'), (12346, b'Z')]);
+        // Unreadable `/proc` and an unreadable `stat` are still errors.
+        assert!(live_group_members_in(&dir.path().join("absent"), 9999).is_err());
+        std::fs::create_dir_all(proc.join("12348/stat")).unwrap();
+        assert!(group_members_in(&proc, 9999).is_err());
+    }
+
+    /// R5 P1-7b: the failed-spawn rollback keeps the anchor UNREAPED (its
+    /// pid pins the pgid) for every `kill(-pgid, SIGKILL)` — including the
+    /// ticks after the anchor itself exited while another member (here our
+    /// own zombie, reaped by the test after a few ticks) is still in the
+    /// group — reaps it only once the group is drained, and after the reap
+    /// issues exactly ONE read-only probe — never another signal to `pgid`.
+    #[test]
+    fn rollback_signals_the_group_only_while_the_anchor_is_unreaped() {
+        let mut anchor = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(anchor.id()).unwrap();
+        let mut member = Some(
+            Command::new("sleep")
+                .arg("30")
+                .process_group(pgid)
+                .spawn()
+                .unwrap(),
+        );
+        let mut steps = Vec::new();
+        let mut kills_after_anchor_exit = 0;
+        stop_unpinned_anchor_with(
+            &mut anchor,
+            pgid,
+            Duration::from_secs(5),
+            Path::new("/proc"),
+            &mut |s| {
+                if s == GroupStep::KillGroup {
+                    // `waitid` on a reaped child fails with ECHILD.
+                    let exited = child_exited_unreaped(pgid).unwrap_or_else(|e| {
+                        panic!("kill(-{pgid}, SIGKILL) after the anchor was reaped: {e}")
+                    });
+                    if exited {
+                        kills_after_anchor_exit += 1;
+                        if kills_after_anchor_exit == 3 {
+                            // The lingering member finally goes away.
+                            member.take().unwrap().wait().unwrap();
+                        }
+                    }
+                }
+                steps.push(s);
+            },
+        )
+        .unwrap();
+        assert!(
+            kills_after_anchor_exit >= 3,
+            "the exited-but-unreaped anchor window was exercised: {steps:?}"
+        );
+        let reap_at = steps
+            .iter()
+            .position(|&s| s == GroupStep::ReapAnchor)
+            .expect("anchor reaped");
+        assert!(
+            steps
+                .iter()
+                .take(reap_at)
+                .all(|&s| s == GroupStep::KillGroup),
+            "{steps:?}"
+        );
+        assert_eq!(
+            steps.iter().skip(reap_at).copied().collect::<Vec<_>>(),
+            vec![GroupStep::ReapAnchor, GroupStep::ProbeGroup],
+            "nothing but the read-only probe after the reap"
+        );
+        assert!(anchor.try_wait().unwrap().is_some(), "anchor reaped");
+        assert_eq!(
+            rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
+            Err(Errno::SRCH)
+        );
+    }
+
+    /// R5 P1-7a (probe): a group member the `/proc` scan cannot see (here a
+    /// substituted, empty procfs hides our unreaped member) still makes the
+    /// post-reap `kill(-pgid, 0)` succeed: the stop is NOT confirmed, and
+    /// the member is never signalled after the reap.
+    #[test]
+    fn a_member_hidden_from_the_scan_fails_the_post_reap_esrch_probe() {
+        let fake = tempfile::tempdir().unwrap();
+        let mut anchor = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(anchor.id()).unwrap();
+        let mut member = Command::new("sleep")
+            .arg("30")
+            .process_group(pgid)
+            .spawn()
+            .unwrap();
+        let mut steps = Vec::new();
+        let (status, r) = stop_group_then_reap(
+            &mut anchor,
+            pgid,
+            Duration::from_secs(5),
+            fake.path(),
+            &mut |s| steps.push(s),
+        );
+        let why = r.unwrap_err();
+        assert!(why.contains("did not report ESRCH"), "{why}");
+        assert!(status.is_some(), "the anchor itself was reaped");
+        assert_eq!(
+            steps.iter().rev().take(2).copied().collect::<Vec<_>>(),
+            vec![GroupStep::ProbeGroup, GroupStep::ReapAnchor],
+            "{steps:?}"
+        );
+        assert_eq!(
+            steps.iter().filter(|&&s| s != GroupStep::KillGroup).count(),
+            2,
+            "{steps:?}"
+        );
+        member.wait().unwrap();
+        assert_eq!(
+            rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
+            Err(Errno::SRCH)
+        );
+    }
+
+    /// R5 P1-7a (shutdown): an unreaped member of the anchor's process group
+    /// (a zombie — invisible to a live-member scan, yet `kill(-pgid, 0)`
+    /// still succeeds) keeps the ordinary shutdown from reporting confirmed
+    /// exits: it fails and RETAINS the recovery record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_with_an_unreaped_group_member_keeps_the_recovery_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        let run = dir.path().join("run");
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: dir.path().join("cg"),
+        };
+        let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let pgid = i32::try_from(rt.anchor_pid()).unwrap();
+        let mut member = Command::new("sleep")
+            .arg("30")
+            .process_group(pgid)
+            .spawn()
+            .unwrap();
+        let err = rt
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("not confirmed empty"), "{err}");
+        assert!(err.message().contains("not drained"), "{err}");
+        assert!(
+            run.join(OWNED_CGROUP_STATE_FILE).exists(),
+            "recovery record kept"
+        );
+        assert_eq!(
+            rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
+            Ok(()),
+            "the unreaped member is still in the group"
+        );
+        member.wait().unwrap();
+        assert_eq!(
+            rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
+            Err(Errno::SRCH)
         );
     }
 }

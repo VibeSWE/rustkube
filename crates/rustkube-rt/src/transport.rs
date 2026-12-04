@@ -172,6 +172,9 @@ fn lock_listen_path(parent: &OwnedFd, sock_name: &OsStr, path: &Path) -> io::Res
 /// (any socket type), the connect error for an unusable / foreign socket,
 /// `WouldBlock` when another caller holds the lock past
 /// [`LISTEN_LOCK_WAIT`], else the `bind`/`listen`/`chmod` failure.
+///
+/// This convenience form opens the parent by pathname; a caller holding a
+/// validated parent fd (rt's pinned run dir) uses [`listen_at`] instead.
 pub fn listen(path: &Path) -> io::Result<OwnedFd> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::new(
@@ -212,7 +215,14 @@ fn fd_sock_addr(fd: &OwnedFd, name: Option<&OsStr>) -> io::Result<SocketAddrUnix
 /// that socket inode); `bind` goes to `/proc/self/fd/<parent>/<sock_name>`.
 /// A directory renamed/replaced at `path` meanwhile can therefore never make
 /// a stale socket THERE look like ours and get our live listener unlinked.
-fn listen_at(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
+///
+/// This is how rt binds its API socket: `dir` is the run dir's pinned,
+/// validated fd (never dropped and re-opened by pathname).
+///
+/// # Errors
+/// `InvalidInput` when `name` is not one path component, else as
+/// [`listen`].
+pub fn listen_at(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
     use std::os::unix::ffi::OsStrExt as _;
     let raw = name.as_bytes();
     if raw.is_empty() || raw.contains(&b'/') || raw == b"." || raw == b".." {
