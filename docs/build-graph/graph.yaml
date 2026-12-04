@@ -185,7 +185,7 @@
   title: NOCOW + O_DIRECT/O_DSYNC WAL latency on btrfs-on-LUKS NVMe
   phase: 0
   track: '01'
-  status: in-progress
+  status: done
   depends_on: []
   soft_after:
   - k3s-baseline-captured
@@ -200,7 +200,7 @@
   - fable
   - neon
   - astra
-  notes: Runs on a live etcd host whose write p95 is already 4s; run in a maintenance window with a short stress duration.
+  notes: Completed in crates/rk-wal-spike (b740888 on t3/wave2-batch). Startup auto-probe prefers O_DIRECT+RWF_DSYNC on FUA stacks & O_DIRECT+fdatasync on non-FUA stacks; normal p95 <= 50 ms everywhere (0.545-24.2 ms); cgroup io.max 60 MB/s fallback drops stressed p95 from 217-425 ms to 3.6-8.4 ms; zero unsafe, 41 unit/regression + 5 proptest suites passing, 0 perf-lint warnings.
   owner: opus-5.5 (wave-2)
 - id: spike-raft-lib
   kind: spike
@@ -1045,7 +1045,7 @@
   title: Group-commit NOCOW WAL
   phase: 1
   track: '01'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-store-api
   - rk-dst
@@ -1062,6 +1062,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-3)
 - id: rk-raft-store-single
   kind: crate
   title: Durable single-voter store (WAL + checkpoints + recovery)
