@@ -122,6 +122,7 @@ where
         content_type,
         body,
         identity: &id,
+        user_agent: "",
         raw_items: false,
     }))
 }
@@ -145,6 +146,7 @@ where
         content_type,
         body,
         identity: id,
+        user_agent: "",
         raw_items: false,
     }))
 }

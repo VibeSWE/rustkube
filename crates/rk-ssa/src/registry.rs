@@ -9,8 +9,8 @@
 //! upstream `PatchMetaFromStruct` (`reflect.Type`) and `PatchMeta`.
 
 use rk_api_meta::schema::{
-    FieldDesc, INLINE, Kind, KindEntry, Message, MessageDesc, MsgId, NameRef, PATCH_MERGE,
-    PATCH_REPLACE, Schema, Shape, SmpMeta, smp_lookup,
+    DefaultEntry, FieldDesc, INLINE, Kind, KindEntry, Message, MessageDesc, MsgId, NameRef,
+    PATCH_MERGE, PATCH_REPLACE, Schema, Shape, SmpMeta, smp_lookup,
 };
 
 use crate::error::{PatchError, unknown};
@@ -34,6 +34,10 @@ pub struct GroupTables {
     pub smp: &'static [SmpMeta],
     /// `KINDS` (served resources).
     pub kinds: &'static [KindEntry],
+    /// `NAME_LISTS` (`+listMapKey` runs referenced by [`SmpMeta::keys_off`]).
+    pub name_lists: &'static [NameRef],
+    /// `DEFAULTS` (`+default` markers resolve associative-list key defaults).
+    pub defaults: &'static [DefaultEntry],
 }
 
 /// Builds a [`GroupTables`] row from a generated group module path, e.g.
@@ -50,6 +54,8 @@ macro_rules! group_tables {
             tag_lut: &$($m)::+::TAG_LUT,
             smp: &$($m)::+::SMP,
             kinds: &$($m)::+::KINDS,
+            name_lists: &$($m)::+::NAME_LISTS,
+            defaults: &$($m)::+::DEFAULTS,
         }
     };
 }

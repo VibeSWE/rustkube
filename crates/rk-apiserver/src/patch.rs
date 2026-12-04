@@ -15,7 +15,9 @@
 //! patch decoder (duplicate / unknown patch members) and then to the typed
 //! decode of the patched object (unknown fields).
 //!
-//! Server-side apply (`application/apply-patch+yaml`) is not served (`415`).
+//! Server-side apply (`application/apply-patch+yaml`) is served by
+//! [`crate::ssa`] (structured merge diff with field ownership);
+//! `application/apply-patch+cbor` is `415`.
 
 use rk_api_meta::schema::Message;
 use rk_ssa::{

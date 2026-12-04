@@ -500,7 +500,7 @@ fn status_scale_and_patch() {
         "application/json",
     ));
     assert_eq!(c, 422);
-    // Apply patch → 415.
+    // Apply patch without a fieldManager → 422 (`ValidatePatchOptions`).
     let (c, _) = json_of(call_raw(
         &a,
         Method::Patch,
@@ -509,7 +509,7 @@ fn status_scale_and_patch() {
         "application/apply-patch+yaml",
         "application/json",
     ));
-    assert_eq!(c, 415);
+    assert_eq!(c, 422);
     // Patch missing object → 404.
     assert_eq!(
         req(&a, Method::Patch, &format!("{deps}/nope"), json!({})).0,

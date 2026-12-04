@@ -162,10 +162,7 @@ fn bind_ephemeral() -> Result<StdTcpListener, String> {
 
 async fn seed_namespaces(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), String> {
     let admin = Identity::new("system:apiserver").with_group("system:masters");
-    let opts = WriteOpts {
-        identity: &admin,
-        dry_run: false,
-    };
+    let opts = WriteOpts::new(&admin, false);
     for name in ["default", "kube-system"] {
         let ns = Namespace {
             metadata: ObjectMeta {

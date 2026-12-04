@@ -51,6 +51,7 @@ use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, LifecycleDelete};
 use crate::registry::ResourceId;
 use crate::selector::Selectors;
+use crate::ssa::Tracking;
 
 /// Upper bound of objects counted for `remainingItemCount`; a longer tail
 /// omits the field instead of issuing an unbounded read.
@@ -110,6 +111,21 @@ pub struct WriteOpts<'a> {
     pub identity: &'a Identity,
     /// `dryRun=All`.
     pub dry_run: bool,
+    /// `metadata.managedFields` maintenance ([`Tracking::Off`] for
+    /// internal writes).
+    pub tracking: Tracking<'a>,
+}
+
+impl<'a> WriteOpts<'a> {
+    /// Untracked options for `identity`.
+    #[must_use]
+    pub const fn new(identity: &'a Identity, dry_run: bool) -> Self {
+        Self {
+            identity,
+            dry_run,
+            tracking: Tracking::Off,
+        }
+    }
 }
 
 /// Which strategy a PUT runs.
@@ -124,6 +140,19 @@ pub enum UpdateMode {
     /// `/scale`: the main strategy; admission already ran on the `Scale`
     /// objects (sub-resource `scale`), so the kind admission is skipped.
     Scale,
+}
+
+impl UpdateMode {
+    /// The subresource this mode writes through (`""` = main resource).
+    #[must_use]
+    pub const fn subresource(self) -> &'static str {
+        match self {
+            Self::Main => "",
+            Self::Status => "status",
+            Self::Finalize => "finalize",
+            Self::Scale => "scale",
+        }
+    }
 }
 
 /// Result of a DELETE.
@@ -202,6 +231,11 @@ pub fn rv_string(rev: Revision) -> String {
 pub fn parse_rv(raw: &str) -> ApiResult<Option<Revision>> {
     if raw.is_empty() {
         return Ok(None);
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid resource version: {raw:?}"
+        )));
     }
     raw.parse::<u64>()
         .map(|v| Some(Revision(v)))
@@ -590,6 +624,13 @@ impl<S: KvStore> ApiPipeline<S> {
                 "resourceVersion should not be set on objects to be created",
             ));
         }
+        // The versioned -> internal conversion (Secret `stringData` folded
+        // into `data`) precedes field tracking, so ownership is recorded on
+        // the stored fields.
+        obj.convert_incoming();
+        if let Tracking::Update(manager) = w.tracking {
+            crate::ssa::track::<K>(None, &mut obj, manager, "", self.now());
+        }
         let name = obj.meta().name.clone();
         self.check_rbac_write::<K>(ns, "", None, &obj, w.identity)
             .await?;
@@ -620,7 +661,7 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
     ) -> ApiResult<K> {
         let generated = obj.meta().name.is_empty() && !obj.meta().generate_name.is_empty();
-        self.prepare_create(&mut obj);
+        self.prepare_create(&mut obj, w.tracking.is_on());
         let requested = obj.service().is_some().then(|| obj.clone());
         let mut plan = self.allocate_and_validate(a, &mut obj, w).await?;
         let (mut renames, mut reallocs) = (0, 0);
@@ -680,13 +721,17 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// `rest.BeforeCreate` up to validation: `PrepareForCreate`, system
-    /// fields and the `generateName` name (see [`validate_create`]).
-    pub(crate) fn prepare_create<K: ApiKind>(&self, obj: &mut K) {
+    /// fields and the `generateName` name (see [`validate_create`]). The
+    /// managed fields the field manager computed survive (`tracked`); an
+    /// untracked internal create stores none.
+    pub(crate) fn prepare_create<K: ApiKind>(&self, obj: &mut K, tracked: bool) {
         {
             let m = obj.meta_mut();
             m.deletion_timestamp = None;
             m.deletion_grace_period_seconds = None;
-            m.managed_fields.clear();
+            if !tracked {
+                m.managed_fields.clear();
+            }
             m.self_link.clear();
         }
         obj.prepare_for_create();
@@ -721,7 +766,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 .map_err(|e| ApiError::store(qr::<K>(), &name, &e))?
                 .is_some()
             {
-                return Err(ApiError::already_exists(qr::<K>(), &name));
+                return Err(ApiError::already_exists(qr::<K>(), &name).storage_race());
             }
             let mut out = obj.clone();
             out.stamp_type_meta();
@@ -746,7 +791,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     self.unchanged_at::<K>(&name, &key, expect).await?
                 };
                 let Some(at) = at else {
-                    return Err(ApiError::already_exists(qr::<K>(), &name));
+                    return Err(ApiError::already_exists(qr::<K>(), &name).storage_race());
                 };
                 if let Some(svc) = obj.service() {
                     self.check_lost_explicit(svc, plan, at).await?;
@@ -814,13 +859,13 @@ impl<S: KvStore> ApiPipeline<S> {
                     drop(alloc);
                     return Box::pin(self.create(ns, obj, w)).await.map(|o| (o, true));
                 }
-                return Err(ApiError::not_found(qr::<K>(), name));
+                return Err(ApiError::not_found(qr::<K>(), name).storage_race());
             };
             if want.is_none() && !K::DEF.unconditional_update {
                 return Err(unconditional_update_invalid::<K>(name));
             }
             if want.is_some_and(|r| r != entry.mod_rev) {
-                return Err(ApiError::conflict_modified(qr::<K>(), name));
+                return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
             }
             let old = decode_stored::<K>(&entry)?;
             let mut attempt = obj.clone();
@@ -828,6 +873,16 @@ impl<S: KvStore> ApiPipeline<S> {
                 // Unconditional update (`AllowUnconditionalUpdate`): adopt
                 // the latest stored resourceVersion.
                 attempt.meta_mut().resource_version = rv_string(entry.mod_rev);
+            }
+            attempt.convert_incoming();
+            if let Tracking::Update(manager) = w.tracking {
+                crate::ssa::track(
+                    Some(&old),
+                    &mut attempt,
+                    manager,
+                    mode.subresource(),
+                    self.now(),
+                );
             }
             if mode == UpdateMode::Main {
                 self.check_rbac_write::<K>(ns, name, Some(&old), &attempt, w.identity)
@@ -854,10 +909,10 @@ impl<S: KvStore> ApiPipeline<S> {
                     match cur {
                         Some(c) if c.mod_rev == entry.mod_rev => return Err(e),
                         None if want.is_some() => {
-                            return Err(ApiError::not_found(qr::<K>(), name));
+                            return Err(ApiError::not_found(qr::<K>(), name).storage_race());
                         }
                         Some(_) if want.is_some() => {
-                            return Err(ApiError::conflict_modified(qr::<K>(), name));
+                            return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
                         }
                         _ => continue,
                     }
@@ -870,7 +925,7 @@ impl<S: KvStore> ApiPipeline<S> {
             {
                 Commit::Done(out) => return Ok((out, false)),
                 Commit::Changed if want.is_some() => {
-                    return Err(ApiError::conflict_modified(qr::<K>(), name));
+                    return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
                 }
                 // Unconditional: retry against the fresh object (a re-created
                 // Service is re-planned under its new uid).
@@ -898,12 +953,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, SvcPlan)> {
-        let sub = match mode {
-            UpdateMode::Main => "",
-            UpdateMode::Status => "status",
-            UpdateMode::Finalize => "finalize",
-            UpdateMode::Scale => "scale",
-        };
+        let sub = mode.subresource();
         let mut new = new;
         let a = Admit {
             op: AdmissionOperation::Update,
@@ -930,7 +980,28 @@ impl<S: KvStore> ApiPipeline<S> {
                 plan = self.allocate_service(svc, old.service(), reserve).await?;
             }
         }
-        let new = before_update(old, new, mode)?;
+        // The tracked managed fields survive `BeforeUpdate` (which
+        // otherwise keeps the live object's, like an untracked write).
+        let managed = w
+            .tracking
+            .is_on()
+            .then(|| core::mem::take(&mut new.meta_mut().managed_fields));
+        let mut new = before_update(old, new, mode)?;
+        if let Some(m) = managed {
+            new.meta_mut().managed_fields = m;
+            keep_managed_timestamps(&mut new, old);
+        }
+        // A `/status` (or `/finalize`) write that removes the last
+        // finalizer of a deleting Service deletes it too: its spec is the
+        // stored one (reset by the strategy), so every reservation it still
+        // owns is released in the same atomic batch as the delete — exactly
+        // the plan of an immediate DELETE.
+        let finalizing = matches!(mode, UpdateMode::Status | UpdateMode::Finalize)
+            && !w.dry_run
+            && should_delete_during_update(&new, old);
+        if let Some(svc) = old.service().filter(|_| finalizing) {
+            plan = self.release_plan(svc).await?;
+        }
         if mode != UpdateMode::Scale {
             self.admit_validate::<K>(&a, &new, Some(old), w).await?;
         }
@@ -938,7 +1009,7 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// Create-on-update authorization (verb `create` on the target).
-    fn authorize_create_on_update<K: ApiKind>(
+    pub(crate) fn authorize_create_on_update<K: ApiKind>(
         &self,
         ns: &str,
         name: &str,
@@ -1414,7 +1485,7 @@ pub fn validate_list_params(p: &ListParams) -> ApiResult<()> {
 /// as the kind).
 #[cold]
 #[inline(never)]
-fn unconditional_update_invalid<K: ApiKind>(name: &str) -> ApiError {
+pub(crate) fn unconditional_update_invalid<K: ApiKind>(name: &str) -> ApiError {
     let mut errs = ErrorList::new();
     errs.push(rk_api_meta::validation::FieldError::invalid(
         &FieldPath::new("metadata").child("resourceVersion"),
@@ -1539,13 +1610,7 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
             }
             n
         }
-        UpdateMode::Status => {
-            let rv = new.meta().resource_version.clone();
-            let mut base = old.clone();
-            base.adopt_status(&new);
-            base.meta_mut().resource_version = rv;
-            base
-        }
+        UpdateMode::Status => status_base(old, new),
         UpdateMode::Finalize => {
             let mut n = new;
             n.meta_mut().generation = old.meta().generation;
@@ -1563,6 +1628,88 @@ pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> Ap
         return Err(invalid::<K>(&new.meta().name, &errs));
     }
     Ok(new)
+}
+
+/// The object a `/status` write stores: `old` with the request's status
+/// (and, under a [`ApiKind::STATUS_RESET`] strategy, the request's metadata
+/// minus the reset paths).
+fn status_base<K: ApiKind>(old: &K, mut new: K) -> K {
+    let rv = core::mem::take(&mut new.meta_mut().resource_version);
+    let mut base = old.clone();
+    base.adopt_status(&new);
+    if let Some(reset) = K::STATUS_RESET {
+        *base.meta_mut() = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), reset);
+    }
+    base.meta_mut().resource_version = rv;
+    base
+}
+
+/// The status strategy keeps only `spec` (and the listed metadata paths):
+/// metadata comes from the request.
+fn status_reset_meta(
+    mut meta: rk_api_meta::ObjectMeta,
+    old: &rk_api_meta::ObjectMeta,
+    reset: &[&[&str]],
+) -> rk_api_meta::ObjectMeta {
+    meta.generation = old.generation;
+    for path in reset {
+        if let ["metadata", field] = path {
+            keep_meta_field(&mut meta, old, field);
+        }
+    }
+    meta
+}
+
+/// Restores `metadata.<field>` of a `/status` write from the stored object
+/// (a status strategy's metadata reset path).
+fn keep_meta_field(meta: &mut rk_api_meta::ObjectMeta, old: &rk_api_meta::ObjectMeta, field: &str) {
+    match field {
+        "labels" => meta.labels.clone_from(&old.labels),
+        "annotations" => meta.annotations.clone_from(&old.annotations),
+        "ownerReferences" => meta.owner_references.clone_from(&old.owner_references),
+        "finalizers" => meta.finalizers.clone_from(&old.finalizers),
+        "deletionTimestamp" => meta.deletion_timestamp = old.deletion_timestamp,
+        _ => {}
+    }
+}
+
+/// `IgnoreManagedFieldsTimestampsTransformer`: when a tracked write leaves
+/// the object semantically unchanged (typed equality, so `2048Mi` equals a
+/// stored `2Gi`) and its managed fields differ from the stored ones only in
+/// `time`, the stored managed fields are kept, so the write is a true no-op
+/// (no new `resourceVersion` once the bytes match).
+fn keep_managed_timestamps<K: ApiKind>(new: &mut K, old: &K) {
+    let (nm, om) = (&new.meta().managed_fields, &old.meta().managed_fields);
+    let same_but_time = nm.len() == om.len()
+        && nm != om
+        && nm.iter().zip(om).all(|(a, b)| {
+            a.manager == b.manager
+                && a.operation == b.operation
+                && a.api_version == b.api_version
+                && a.fields_type == b.fields_type
+                && a.fields_v1 == b.fields_v1
+                && a.subresource == b.subresource
+        });
+    if !same_but_time {
+        return;
+    }
+    // Compare everything but the type meta, resourceVersion and managed
+    // fields (rare path: only reached when just the timestamps differ).
+    let mut probe = old.clone();
+    probe.type_meta_mut().clone_from(new.type_meta_mut());
+    probe
+        .meta_mut()
+        .resource_version
+        .clone_from(&new.meta().resource_version);
+    probe
+        .meta_mut()
+        .managed_fields
+        .clone_from(&new.meta().managed_fields);
+    if probe == *new {
+        new.meta_mut()
+            .managed_fields
+            .clone_from(&old.meta().managed_fields);
+    }
 }
 
 fn fill_identity(new: &mut rk_api_meta::ObjectMeta, old: &rk_api_meta::ObjectMeta) {

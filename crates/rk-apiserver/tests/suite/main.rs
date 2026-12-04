@@ -27,6 +27,16 @@
 //!   orphan reservation newly held on update is preconditioned, conflict
 //!   diagnosis at one pinned revision, `spec.clusterIP` vs
 //!   `spec.clusterIPs[0]` field paths of a lost ClusterIP).
+//! * [`ssa`] — server-side apply and `managedFields` tracking (conflicts,
+//!   `force`, pruning, status / scale isolation, create-on-apply RBAC,
+//!   option and YAML validation, protobuf round trips).
+//! * [`ssa_r1`] — regression tests for the SSA R1 review findings (pinned
+//!   apply revisions, uid on create, `before-first-apply`, Secret
+//!   `stringData`, `/scale` apply, `/status` metadata, typed retries).
+//! * [`ssa_r2`] — regression tests for the SSA R2 review findings (explicit
+//!   resourceVersions checked against the merge input, Service `/status`
+//!   finalization, `/scale` namespace / ownership / timestamps, upstream
+//!   `/status` metadata strategies, escaped `managedFields: []`).
 
 #![allow(
     clippy::unwrap_used,
@@ -53,3 +63,6 @@ mod r5;
 mod r6;
 mod r7;
 mod semantics;
+mod ssa;
+mod ssa_r1;
+mod ssa_r2;

@@ -19,7 +19,10 @@ use rk_api_core::core_v1::{
     PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource,
     PodTemplateSpec, TypedLocalObjectReference, TypedObjectReference, Volume, VolumeSource,
 };
-use rk_api_core::validation::{validate_pod_specific_annotations, validate_pod_template_spec};
+use rk_api_core::validation::{
+    PodValidationOptions, validate_pod_specific_annotations_with_options,
+    validate_pod_template_spec_with_options,
+};
 use rk_api_meta::IntOrString;
 use rk_api_meta::Quantity;
 use rk_api_meta::generated::meta_v1::LabelSelector;
@@ -205,6 +208,7 @@ fn template_labels_mismatch(
 fn validate_template_for_replica_set(
     t: &PodTemplateSpec,
     selector: Option<&LabelSelector>,
+    opts: PodValidationOptions,
     path: &FieldPath,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -216,7 +220,7 @@ fn validate_template_for_replica_set(
             "`selector` does not match template `labels`",
         ));
     }
-    errs.append(validate_pod_template_spec(t, path));
+    errs.append(validate_pod_template_spec_with_options(t, opts, path));
     let sp = path.child("spec");
     if t.spec.restart_policy != "Always" {
         errs.push(FieldError::not_supported(
@@ -260,6 +264,7 @@ fn validate_required_selector(
 fn validate_selector_and_template(
     sel: Option<&LabelSelector>,
     t: &PodTemplateSpec,
+    opts: PodValidationOptions,
     path: &FieldPath,
 ) -> ErrorList {
     if sel.is_some_and(|s| s.validate().is_err()) {
@@ -270,7 +275,7 @@ fn validate_selector_and_template(
         )
         .into();
     }
-    validate_template_for_replica_set(t, sel, &path.child("template"))
+    validate_template_for_replica_set(t, sel, opts, &path.child("template"))
 }
 
 /// `apps/v1` strategies: `spec.selector` is immutable.
@@ -349,11 +354,11 @@ fn validate_deployment_strategy(s: &DeploymentStrategy, path: &FieldPath) -> Err
 #[must_use]
 pub fn validate_deployment(d: &Deployment) -> ErrorList {
     let mut errs = validate_object_meta(&d.metadata, true, name_is_dns_subdomain, &metadata_path());
-    errs.append(validate_deployment_spec(d));
+    errs.append(validate_deployment_spec(d, PodValidationOptions::TEMPLATE));
     errs
 }
 
-fn validate_deployment_spec(d: &Deployment) -> ErrorList {
+fn validate_deployment_spec(d: &Deployment, opts: PodValidationOptions) -> ErrorList {
     let sp = FieldPath::new("spec");
     let spec = &d.spec;
     let sel = spec.selector.as_deref();
@@ -364,7 +369,12 @@ fn validate_deployment_spec(d: &Deployment) -> ErrorList {
         "deployment",
         &sp.child("selector"),
     ));
-    errs.append(validate_selector_and_template(sel, &spec.template, &sp));
+    errs.append(validate_selector_and_template(
+        sel,
+        &spec.template,
+        opts,
+        &sp,
+    ));
     errs.append(validate_deployment_strategy(
         &spec.strategy,
         &sp.child("strategy"),
@@ -397,7 +407,8 @@ fn validate_deployment_spec(d: &Deployment) -> ErrorList {
 #[must_use]
 pub fn validate_deployment_update(new: &Deployment, old: &Deployment) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
-    errs.append(validate_deployment_spec(new));
+    let opts = PodValidationOptions::for_pod_template_update(&old.spec.template);
+    errs.append(validate_deployment_spec(new, opts));
     errs.append(validate_selector_immutable(
         new.spec.selector.as_deref(),
         old.spec.selector.as_deref(),
@@ -416,11 +427,14 @@ pub fn validate_deployment_update(new: &Deployment, old: &Deployment) -> ErrorLi
 pub fn validate_replica_set(rs: &ReplicaSet) -> ErrorList {
     let mut errs =
         validate_object_meta(&rs.metadata, true, name_is_dns_subdomain, &metadata_path());
-    errs.append(validate_replica_set_spec(rs));
+    errs.append(validate_replica_set_spec(
+        rs,
+        PodValidationOptions::TEMPLATE,
+    ));
     errs
 }
 
-fn validate_replica_set_spec(rs: &ReplicaSet) -> ErrorList {
+fn validate_replica_set_spec(rs: &ReplicaSet, opts: PodValidationOptions) -> ErrorList {
     let sp = FieldPath::new("spec");
     let spec = &rs.spec;
     let sel = spec.selector.as_deref();
@@ -435,7 +449,12 @@ fn validate_replica_set_spec(rs: &ReplicaSet) -> ErrorList {
         "deployment",
         &sp.child("selector"),
     ));
-    errs.append(validate_selector_and_template(sel, &spec.template, &sp));
+    errs.append(validate_selector_and_template(
+        sel,
+        &spec.template,
+        opts,
+        &sp,
+    ));
     errs
 }
 
@@ -443,7 +462,8 @@ fn validate_replica_set_spec(rs: &ReplicaSet) -> ErrorList {
 #[must_use]
 pub fn validate_replica_set_update(new: &ReplicaSet, old: &ReplicaSet) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
-    errs.append(validate_replica_set_spec(new));
+    let opts = PodValidationOptions::for_pod_template_update(&old.spec.template);
+    errs.append(validate_replica_set_spec(new, opts));
     errs.append(validate_selector_immutable(
         new.spec.selector.as_deref(),
         old.spec.selector.as_deref(),
@@ -508,8 +528,12 @@ fn validate_daemon_set_update_strategy(s: &DaemonSetUpdateStrategy, path: &Field
 }
 
 /// DaemonSet template rules (`ValidateDaemonSetSpec`'s template part).
-fn validate_daemon_set_template(t: &PodTemplateSpec, path: &FieldPath) -> ErrorList {
-    let mut errs = validate_pod_template_spec(t, path);
+fn validate_daemon_set_template(
+    t: &PodTemplateSpec,
+    opts: PodValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = validate_pod_template_spec_with_options(t, opts, path);
     let sp = path.child("spec");
     if t.spec.restart_policy != "Always" {
         errs.push(FieldError::not_supported(
@@ -528,7 +552,7 @@ fn validate_daemon_set_template(t: &PodTemplateSpec, path: &FieldPath) -> ErrorL
     errs
 }
 
-fn validate_daemon_set_spec(ds: &DaemonSet) -> ErrorList {
+fn validate_daemon_set_spec(ds: &DaemonSet, opts: PodValidationOptions) -> ErrorList {
     let sp = FieldPath::new("spec");
     let spec = &ds.spec;
     let sel = spec.selector.as_deref();
@@ -553,6 +577,7 @@ fn validate_daemon_set_spec(ds: &DaemonSet) -> ErrorList {
     }
     errs.append(validate_daemon_set_template(
         &spec.template,
+        opts,
         &sp.child("template"),
     ));
     errs.append(validate_nonnegative_field(
@@ -579,7 +604,7 @@ fn validate_daemon_set_spec(ds: &DaemonSet) -> ErrorList {
 pub fn validate_daemon_set(ds: &DaemonSet) -> ErrorList {
     let mut errs =
         validate_object_meta(&ds.metadata, true, name_is_dns_subdomain, &metadata_path());
-    errs.append(validate_daemon_set_spec(ds));
+    errs.append(validate_daemon_set_spec(ds, PodValidationOptions::TEMPLATE));
     errs
 }
 
@@ -587,7 +612,8 @@ pub fn validate_daemon_set(ds: &DaemonSet) -> ErrorList {
 #[must_use]
 pub fn validate_daemon_set_update(new: &DaemonSet, old: &DaemonSet) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
-    errs.append(validate_daemon_set_spec(new));
+    let opts = PodValidationOptions::for_pod_template_update(&old.spec.template);
+    errs.append(validate_daemon_set_spec(new, opts));
     errs.append(validate_selector_immutable(
         new.spec.selector.as_deref(),
         old.spec.selector.as_deref(),
@@ -952,6 +978,7 @@ fn validate_pod_template_spec_for_stateful_set(
     t: &PodTemplateSpec,
     selector: Option<&LabelSelector>,
     path: &FieldPath,
+    pod_opts: PodValidationOptions,
     set_opts: StatefulSetValidationOptions,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -964,7 +991,7 @@ fn validate_pod_template_spec_for_stateful_set(
         ));
     }
     if !set_opts.skip_validate_pod_template_spec {
-        errs.append(validate_pod_template_spec(t, path));
+        errs.append(validate_pod_template_spec_with_options(t, pod_opts, path));
     }
     let ap = path.child("annotations");
     errs.append(validate_labels(
@@ -972,10 +999,11 @@ fn validate_pod_template_spec_for_stateful_set(
         &path.child("labels"),
     ));
     errs.append(validate_annotations(t.metadata.annotations.as_ref(), &ap));
-    errs.append(validate_pod_specific_annotations(
+    errs.append(validate_pod_specific_annotations_with_options(
         t.metadata.annotations.as_ref(),
         &t.spec,
         &ap,
+        pod_opts,
     ));
     errs
 }
@@ -984,6 +1012,7 @@ fn validate_pod_template_spec_for_stateful_set(
 fn validate_stateful_set_spec(
     spec: &StatefulSetSpec,
     sp: &FieldPath,
+    pod_opts: PodValidationOptions,
     set_opts: StatefulSetValidationOptions,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
@@ -1057,6 +1086,7 @@ fn validate_stateful_set_spec(
             &stateful_set_template_to_validate(spec),
             sel,
             &sp.child("template"),
+            pod_opts,
             set_opts,
         ));
     }
@@ -1096,6 +1126,7 @@ pub fn validate_stateful_set(ss: &StatefulSet) -> ErrorList {
     errs.append(validate_stateful_set_spec(
         &ss.spec,
         &FieldPath::new("spec"),
+        PodValidationOptions::TEMPLATE,
         StatefulSetValidationOptions::CREATE,
     ));
     errs
@@ -1109,6 +1140,7 @@ pub fn validate_stateful_set(ss: &StatefulSet) -> ErrorList {
 #[must_use]
 pub fn validate_stateful_set_update(new: &StatefulSet, old: &StatefulSet) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    let pod_opts = PodValidationOptions::for_pod_template_update(&old.spec.template);
     let mut set_opts = StatefulSetValidationOptions {
         allow_invalid_service_name: true,
         skip_validate_volume_claim_templates: true,
@@ -1116,11 +1148,13 @@ pub fn validate_stateful_set_update(new: &StatefulSet, old: &StatefulSet) -> Err
             || old.spec.update_strategy.type_ == "Recreate",
         ..StatefulSetValidationOptions::default()
     };
-    if !validate_stateful_set_spec(&old.spec, &FieldPath::new(""), set_opts).is_empty() {
+    if !validate_stateful_set_spec(&old.spec, &FieldPath::new(""), pod_opts, set_opts).is_empty() {
         set_opts.skip_validate_pod_template_spec = true;
     }
     let sp = FieldPath::new("spec");
-    errs.append(validate_stateful_set_spec(&new.spec, &sp, set_opts));
+    errs.append(validate_stateful_set_spec(
+        &new.spec, &sp, pod_opts, set_opts,
+    ));
     errs.append(validate_selector_immutable(
         new.spec.selector.as_deref(),
         old.spec.selector.as_deref(),

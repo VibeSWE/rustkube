@@ -65,6 +65,57 @@ pub fn scale_of<K: ApiKind>(obj: &K) -> ApiResult<Scale> {
     })
 }
 
+/// A `/scale` write's name must match the URL and its replicas must be
+/// non-negative.
+fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
+    if scale.metadata.name != name {
+        return Err(ApiError::bad_request(format!(
+            "the name of the object ({}) does not match the name on the URL ({name})",
+            scale.metadata.name
+        )));
+    }
+    if scale.spec.replicas < 0 {
+        let mut errs = ErrorList::new();
+        errs.append(rk_api_meta::validation::validate_nonnegative_field(
+            i64::from(scale.spec.replicas),
+            &FieldPath::new("spec").child("replicas"),
+        ));
+        return Err(ApiError::invalid("autoscaling", "Scale", name, &errs));
+    }
+    Ok(())
+}
+
+/// `rest.EnsureObjectNamespaceMatchesRequestNamespace` on an applied
+/// `Scale` (upstream `patcher.applyPatch`): a non-empty namespace other
+/// than the URL's is a `400`.
+fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
+    let got = &scale.metadata.namespace;
+    let want = if K::DEF.namespaced { ns } else { "" };
+    if got.is_empty() || got == want || want.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(
+        "the namespace of the provided object does not match the namespace sent on the request",
+    ))
+}
+
+/// The `Scale`'s `metadata.uid` precondition against the parent.
+fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<()> {
+    let uid = &scale.metadata.uid;
+    if uid.is_empty() || *uid == obj.meta().uid {
+        return Ok(());
+    }
+    let scale_gr = format!("{}/scale", K::DEF.resource);
+    Err(ApiError::conflict(
+        gr(K::DEF.group, &scale_gr),
+        name,
+        &format!(
+            "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
+            obj.meta().uid
+        ),
+    ))
+}
+
 fn bind_conflict(name: &str, why: &str) -> ApiError {
     ApiError::conflict(gr("", "pods/binding"), name, why)
 }
@@ -143,51 +194,16 @@ impl<S: KvStore> ApiPipeline<S> {
         scale: &Scale,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Scale> {
-        if scale.metadata.name != name {
-            return Err(ApiError::bad_request(format!(
-                "the name of the object ({}) does not match the name on the URL ({name})",
-                scale.metadata.name
-            )));
-        }
-        if scale.spec.replicas < 0 {
-            let mut errs = ErrorList::new();
-            errs.append(rk_api_meta::validation::validate_nonnegative_field(
-                i64::from(scale.spec.replicas),
-                &FieldPath::new("spec").child("replicas"),
-            ));
-            return Err(ApiError::invalid("autoscaling", "Scale", name, &errs));
-        }
-        let scale_gr = format!("{}/scale", K::DEF.resource);
+        check_scale_namespace::<K>(ns, scale)?;
+        check_scale(name, scale)?;
         let rv = &scale.metadata.resource_version;
         for _ in 0..MAX_RETRIES {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
-            let uid = &scale.metadata.uid;
-            if !uid.is_empty() && *uid != obj.meta().uid {
-                return Err(ApiError::conflict(
-                    gr(K::DEF.group, &scale_gr),
-                    name,
-                    &format!(
-                        "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
-                        obj.meta().uid
-                    ),
-                ));
+            check_scale_uid(&obj, scale, name)?;
+            if !rv.is_empty() && crate::rest::parse_rv_u64(rv) != Some(entry.mod_rev.get()) {
+                return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
             }
-            if !rv.is_empty() && *rv != rv_string(entry.mod_rev) {
-                return Err(ApiError::conflict_modified(qr::<K>(), name));
-            }
-            let old_scale = scale_of(&obj)?;
-            let a = Admit {
-                op: AdmissionOperation::Update,
-                ns,
-                name,
-                sub: "scale",
-            };
-            let old_ao = AdmissionObject::other(old_scale.metadata.clone());
-            let mut ao = AdmissionObject::other(scale.metadata.clone());
-            self.admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
-                .await?;
-            self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
-                .await?;
+            self.admit_scale(&obj, scale, ns, name, w).await?;
             if !obj.set_replicas(scale.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
@@ -199,6 +215,73 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         Err(ApiError::conflict_modified(qr::<K>(), name))
+    }
+
+    /// Server-side apply PATCH of `/scale` (`application/apply-patch+yaml`
+    /// with an `autoscaling/v1.Scale` configuration): applied in `Scale`
+    /// space against the parent's `spec.replicas` ownership
+    /// ([`crate::ssa::apply_scale`]), then written through the main update
+    /// strategy pinned to the revision the apply was computed from. A
+    /// configuration's non-empty `metadata.resourceVersion` must equal that
+    /// revision (else a final `409`); a lost race re-applies unless the
+    /// configuration pins a resourceVersion.
+    pub(crate) async fn apply_scale<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        req: &crate::ssa::ApplyRequest<'_>,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(Scale, Vec<String>)> {
+        for _ in 0..MAX_RETRIES {
+            let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
+            obj.stamp_type_meta();
+            let live_scale = scale_of(&obj)?;
+            let out = crate::ssa::apply_scale(&obj, &live_scale, req)?;
+            let scale = &out.obj.scale;
+            check_scale_namespace::<K>(ns, scale)?;
+            check_scale(name, scale)?;
+            check_scale_uid(&obj, scale, name)?;
+            let read_rv = rv_string(entry.mod_rev);
+            let pinned =
+                crate::rest::check_apply_rv(qr::<K>(), name, out.pinned.as_deref(), entry.mod_rev)?;
+            self.admit_scale(&obj, scale, ns, name, w).await?;
+            if !obj.set_replicas(scale.spec.replicas) {
+                return Err(ApiError::route_not_found());
+            }
+            obj.meta_mut().managed_fields = out.obj.parent_managed;
+            obj.meta_mut().resource_version = read_rv;
+            match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, w)).await {
+                Ok((written, _)) => return Ok((scale_of(&written)?, out.warnings)),
+                Err(e) if !pinned && e.is_storage_race() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ApiError::conflict_modified(qr::<K>(), name))
+    }
+
+    /// Admission of a `/scale` write on the `Scale` objects (sub-resource
+    /// `scale`) instead of the parent kind.
+    async fn admit_scale<K: ApiKind>(
+        &self,
+        obj: &K,
+        scale: &Scale,
+        ns: &str,
+        name: &str,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        let old_scale = scale_of(obj)?;
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub: "scale",
+        };
+        let old_ao = AdmissionObject::other(old_scale.metadata.clone());
+        let mut ao = AdmissionObject::other(scale.metadata.clone());
+        self.admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
+            .await?;
+        self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
+            .await
     }
 
     /// POST `pods/{name}/binding`.
@@ -310,10 +393,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let mut orig = ev.delete_options.as_deref().cloned().unwrap_or_default();
         let dry_run = w.dry_run || !orig.dry_run.is_empty();
-        let wo = WriteOpts {
-            identity: w.identity,
-            dry_run,
-        };
+        let wo = WriteOpts::new(w.identity, dry_run);
         self.admit_pod_subresource(
             ns,
             name,

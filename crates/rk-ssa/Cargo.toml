@@ -1,6 +1,6 @@
 [package]
 name = "rk-ssa"
-description = "Tier 1: RFC 6902 JSON Patch, RFC 7386 JSON Merge Patch and descriptor-driven Kubernetes strategic merge patch over rk-dyndoc with exact apiserver Status mapping (zero async, zero I/O)."
+description = "Tier 1: RFC 6902 JSON Patch, RFC 7386 JSON Merge Patch, descriptor-driven Kubernetes strategic merge patch and structured-merge-diff server-side apply (managedFields) over rk-dyndoc with exact apiserver Status mapping (zero async, zero I/O)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

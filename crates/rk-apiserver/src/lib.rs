@@ -45,6 +45,7 @@ pub mod registry;
 pub mod rest;
 pub mod selector;
 pub mod server;
+pub mod ssa;
 pub mod subresource;
 pub mod watch;
 
@@ -64,6 +65,7 @@ pub use pipeline::{
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut};
 pub use server::{ApiServer, ServerHandle, TlsConfig};
+pub use ssa::{Tracking, manager_or_user_agent};
 pub use watch::{KindWatch, WatchItem, WatchParams};
 
 /// The default single-process pipeline over the in-memory MVCC store.

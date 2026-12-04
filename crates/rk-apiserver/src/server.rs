@@ -405,7 +405,8 @@ fn full(r: RestResponse) -> Response<ResBody> {
     *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
-    for w in &r.warnings {
+    // At most as many `Warning` headers as the decoders retain diagnostics.
+    for w in r.warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
         if let Some(v) = warning_value(w) {
             h.append(http::header::WARNING, v);
         }
@@ -469,6 +470,7 @@ where
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let accept = header(&req, http::header::ACCEPT).to_owned();
     let content_type = header(&req, CONTENT_TYPE).to_owned();
+    let user_agent = header(&req, http::header::USER_AGENT).to_owned();
     let authorization = req
         .headers()
         .get(http::header::AUTHORIZATION)
@@ -516,6 +518,7 @@ where
         content_type: &content_type,
         body: &body,
         identity: &identity,
+        user_agent: &user_agent,
         raw_items: false,
     };
     match shared.pipeline.handle(&rest).await {

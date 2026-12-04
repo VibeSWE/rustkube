@@ -21,7 +21,7 @@ use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
 use rk_api_meta::{DeleteOptions, ListMeta, Status, StatusDetails, TypeMeta};
 use rk_api_policy::Eviction;
 use rk_client_api::Identity;
-use rk_store_api::{KvStore, WatchCursor};
+use rk_store_api::{KvStore, Revision, WatchCursor};
 use rk_wire::{
     DecodeOptions, EndpointKind, EventType, IncludeObject, Method, Negotiated, NegotiationContext,
     NonResourcePath, PropagationPolicy, QueryOptions, RequestInfo, RequestKind,
@@ -36,9 +36,12 @@ use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts, clear_type_meta,
-    qr, scope_ns,
+    qr, rv_string, scope_ns, unconditional_update_invalid,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
+use crate::ssa::{
+    ApplyRequest, Tracking, check_patch_options, check_write_options, manager_or_user_agent,
+};
 use crate::watch::{KindWatch, WatchItem, WatchParams, bookmark_object};
 
 /// Served wire formats (JSON + protobuf).
@@ -59,6 +62,8 @@ pub struct RestRequest<'a> {
     pub body: &'a [u8],
     /// Authenticated caller.
     pub identity: &'a Identity,
+    /// `User-Agent` (the default field manager is its prefix up to `/`).
+    pub user_agent: &'a str,
     /// Return LIST / DELETECOLLECTION results as individually encoded items
     /// ([`RestReply::List`]) instead of one `<Kind>List` (Loopback).
     pub raw_items: bool,
@@ -292,7 +297,19 @@ fn decode_object<K: ApiKind>(
 ) -> ApiResult<(K, Vec<String>)> {
     let (mut obj, w) = decode_body::<K>(req, q)?;
     obj.apply_defaults();
+    mark_managed_fields_reset(&mut obj, req.body);
     Ok((obj, w))
+}
+
+/// An explicit `metadata.managedFields: []` in a JSON body resets field
+/// ownership like `[{}]` (`isResetManagedFields`: a non-nil empty slice),
+/// but decodes to the same empty list as an omitted field: substitute the
+/// `[{}]` marker the field manager recognizes. (A protobuf body cannot
+/// express an empty-but-present repeated field.)
+fn mark_managed_fields_reset<K: ApiKind>(obj: &mut K, json: &[u8]) {
+    if obj.meta().managed_fields.is_empty() && rk_ssa::smd::explicit_empty_managed_fields(json) {
+        obj.meta_mut().managed_fields = rk_ssa::smd::reset_marker();
+    }
 }
 
 fn check_type_meta(tm: &TypeMeta, def: &ResourceDef) -> ApiResult<()> {
@@ -691,6 +708,8 @@ struct Call<'r, 'a> {
     ns: &'r str,
     /// Verb (`info.verb`; kept separately for the dispatch match).
     verb: Verb,
+    /// `managerOrUserAgent(fieldManager, User-Agent)`.
+    manager: String,
 }
 
 impl Call<'_, '_> {
@@ -706,10 +725,12 @@ impl Call<'_, '_> {
         n.pretty() || self.info.query.pretty()
     }
 
+    /// Tracked write options (`managedFields` owned by [`Self::manager`]).
     fn write_opts(&self) -> WriteOpts<'_> {
         WriteOpts {
             identity: self.req.identity,
             dry_run: self.info.query.dry_run(),
+            tracking: Tracking::Update(&self.manager),
         }
     }
 }
@@ -840,6 +861,7 @@ where
             req,
             ns: if def.namespaced { info.namespace } else { "" },
             verb,
+            manager: manager_or_user_agent(info.query.field_manager, req.user_agent),
         };
         Box::pin(self.dispatch_kind(def.id, &call)).await
     }
@@ -891,6 +913,7 @@ where
         ns: &str,
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("UpdateOptions", c.q().field_manager)?;
         let (scale, warnings) = decode_body::<rk_api_autoscaling::Scale>(c.req, c.q())?;
         let out = self
             .update_scale::<K>(ns, c.name(), &scale, &c.write_opts())
@@ -898,7 +921,8 @@ where
         with_warnings(message_reply(n, c.pretty(n), 200, &out), warnings)
     }
 
-    /// PATCH `/scale` (JSON / merge / strategic over `autoscaling/v1.Scale`).
+    /// PATCH `/scale` (JSON / merge / strategic over `autoscaling/v1.Scale`,
+    /// or a server-side apply of a `Scale` configuration).
     async fn patch_scale_reply<K: ApiKind>(
         &self,
         c: &Call<'_, '_>,
@@ -906,33 +930,64 @@ where
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         let kind = patch_kind(c.req.content_type)?;
+        check_patch_options(kind.is_none(), c.q().field_manager, c.q().force())?;
+        let (out, warnings) = match kind {
+            None => self.apply_scale_patch::<K>(c, ns).await?,
+            Some(kind) => self.merge_scale_patch::<K>(c, ns, kind).await?,
+        };
+        with_warnings(message_reply(n, c.pretty(n), 200, &out), warnings)
+    }
+
+    /// Server-side apply of a `Scale` configuration.
+    async fn apply_scale_patch<K: ApiKind>(
+        &self,
+        c: &Call<'_, '_>,
+        ns: &str,
+    ) -> ApiResult<(rk_api_autoscaling::Scale, Vec<String>)> {
+        let mut w = c.write_opts();
+        w.tracking = Tracking::Applied;
+        let req = ApplyRequest {
+            body: c.req.body,
+            manager: c.q().field_manager,
+            force: c.q().force() == Some(true),
+            validation: c.q().field_validation,
+            sub: "scale",
+            now: self.now(),
+        };
+        self.apply_scale::<K>(ns, c.name(), &req, &w).await
+    }
+
+    /// JSON / merge / strategic PATCH over `autoscaling/v1.Scale`.
+    async fn merge_scale_patch<K: ApiKind>(
+        &self,
+        c: &Call<'_, '_>,
+        ns: &str,
+        kind: PatchKind,
+    ) -> ApiResult<(rk_api_autoscaling::Scale, Vec<String>)> {
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
         for _ in 0..MAX_RETRIES {
-            let cur = self.get_scale::<K>(ns, c.name()).await?;
+            let (entry, obj) = self.fetch_obj::<K>(ns, c.name()).await?;
+            let read_rev = entry.mod_rev;
+            let cur = crate::subresource::scale_of(&obj)?;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) =
                 patch::apply::<rk_api_autoscaling::Scale>(kind, &cur_json, c.req.body, fv)?;
-            let scale: rk_api_autoscaling::Scale =
+            let mut scale: rk_api_autoscaling::Scale =
                 rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))?;
-            let explicit_rv = scale.metadata.resource_version != cur.metadata.resource_version;
-            let mut scale = scale;
-            if !explicit_rv {
-                // Optimistic concurrency against the state the patch saw.
-                scale
-                    .metadata
-                    .resource_version
-                    .clone_from(&cur.metadata.resource_version);
+            let patched_rv = scale.metadata.resource_version.as_str();
+            if !patched_rv.is_empty() {
+                check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
             }
+            // Always pin the store CAS write to the exact revision the patch saw.
+            scale.metadata.resource_version = rv_string(read_rev);
             match self
                 .update_scale::<K>(ns, c.name(), &scale, &c.write_opts())
                 .await
             {
-                Err(e) if e.code() == 409 && !explicit_rv => {}
+                Err(e) if e.code() == 409 && e.is_storage_race() => {}
                 Err(e) => return Err(e),
-                Ok(out) => {
-                    return with_warnings(message_reply(n, c.pretty(n), 200, &out), warnings);
-                }
+                Ok(out) => return Ok((out, warnings)),
             }
         }
         Err(ApiError::conflict_modified(qr::<K>(), c.name()))
@@ -1077,6 +1132,7 @@ where
 
     async fn create_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("CreateOptions", c.q().field_manager)?;
         let (obj, warnings) = decode_object::<K>(c.req, c.q())?;
         check_type_meta(&obj_type_meta(&obj), K::DEF)?;
         let out = self.create::<K>(ns, obj, &c.write_opts()).await?;
@@ -1085,6 +1141,7 @@ where
 
     async fn pod_subresource(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("CreateOptions", c.q().field_manager)?;
         let w = c.write_opts();
         let warnings = if c.info.subresource == "binding" {
             let (b, warnings) = decode_body::<Binding>(c.req, c.q())?;
@@ -1103,6 +1160,7 @@ where
 
     async fn update_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        check_write_options("UpdateOptions", c.q().field_manager)?;
         let (obj, warnings) = decode_object::<K>(c.req, c.q())?;
         check_type_meta(&obj_type_meta(&obj), K::DEF)?;
         let mode = match c.info.subresource {
@@ -1119,28 +1177,55 @@ where
     async fn patch_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         let kind = patch_kind(c.req.content_type)?;
+        check_patch_options(kind.is_none(), c.q().field_manager, c.q().force())?;
         let mode = if c.info.subresource == "status" {
             UpdateMode::Status
         } else {
             UpdateMode::Main
         };
+        match kind {
+            Some(kind) => Box::pin(self.merge_patch_reply::<K>(c, ns, n, kind, mode)).await,
+            None => Box::pin(self.apply_reply::<K>(c, ns, n, mode)).await,
+        }
+    }
+
+    /// JSON / merge / strategic merge PATCH (`GuaranteedUpdate` retry
+    /// against the latest object unless the patch pins a resourceVersion).
+    async fn merge_patch_reply<K: ApiKind>(
+        &self,
+        c: &Call<'_, '_>,
+        ns: &str,
+        n: Negotiated,
+        kind: PatchKind,
+        mode: UpdateMode,
+    ) -> ApiResult<RestReply> {
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
         for _ in 0..MAX_RETRIES {
-            let (_, mut cur) = self.fetch_obj::<K>(ns, c.name()).await?;
+            let (entry, mut cur) = self.fetch_obj::<K>(ns, c.name()).await?;
             cur.stamp_type_meta();
-            let cur_rv = cur.meta().resource_version.clone();
+            let read_rev = entry.mod_rev;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (raw, mut warnings) = patch::apply::<K>(kind, &cur_json, c.req.body, fv)?;
             let mut new: K =
                 rk_wire::decode_json(&raw, &opts, &mut warnings).map_err(|e| ApiError::wire(&e))?;
             new.apply_defaults();
-            let explicit_rv = new.meta().resource_version != cur_rv;
+            mark_managed_fields_reset(&mut new, &raw);
+            let patched_rv = new.meta().resource_version.as_str();
+            if !patched_rv.is_empty() {
+                check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
+            } else if !K::DEF.unconditional_update {
+                return Err(unconditional_update_invalid::<K>(c.name()));
+            }
+            // Always pin the store CAS write to the exact revision the patch
+            // read, so a non-apply PATCH can never fall through to
+            // create-on-update if the object is concurrently deleted.
+            new.meta_mut().resource_version = rv_string(read_rev);
             match self
                 .update::<K>(ns, c.name(), new, mode, &c.write_opts())
                 .await
             {
-                Err(e) if e.code() == 409 && !explicit_rv => {}
+                Err(e) if e.code() == 409 && e.is_storage_race() => {}
                 Err(e) => return Err(e),
                 Ok((out, _)) => return self.object_reply(c, n, 200, &out, warnings),
             }
@@ -1148,13 +1233,108 @@ where
         Err(ApiError::conflict_modified(qr::<K>(), c.name()))
     }
 
+    /// Server-side apply (`application/apply-patch+yaml`): applied onto
+    /// the latest object (retrying lost races unless the configuration
+    /// pins a resourceVersion), or onto the empty object — a create
+    /// authorized as verb `create` too — when it does not exist (`201`).
+    async fn apply_reply<K: ApiKind>(
+        &self,
+        c: &Call<'_, '_>,
+        ns: &str,
+        n: Negotiated,
+        mode: UpdateMode,
+    ) -> ApiResult<RestReply> {
+        let mut w = c.write_opts();
+        w.tracking = Tracking::Applied;
+        let mut req = ApplyRequest {
+            body: c.req.body,
+            manager: c.q().field_manager,
+            force: c.q().force() == Some(true),
+            validation: c.q().field_validation,
+            sub: mode.subresource(),
+            now: self.now(),
+        };
+        for _ in 0..MAX_RETRIES {
+            req.now = self.now();
+            if let ApplyRound::Done(out, warnings, code) =
+                Box::pin(self.apply_once::<K>(c, ns, mode, &req, &w)).await?
+            {
+                return self.object_reply(c, n, code, &out, warnings);
+            }
+        }
+        Err(ApiError::conflict_modified(qr::<K>(), c.name()))
+    }
+
+    /// One apply round against the latest stored state. A configuration's
+    /// own non-empty `metadata.resourceVersion` must equal the revision
+    /// the merge input was read at (else a final `409`), and the write is
+    /// always pinned to exactly that read revision — never to the
+    /// configuration's version, which could otherwise authorize writing a
+    /// merge of an older read over a newer concurrent update. A lost race
+    /// (the typed storage-race marker only) re-applies from scratch unless
+    /// the configuration pinned a version.
+    async fn apply_once<K: ApiKind>(
+        &self,
+        c: &Call<'_, '_>,
+        ns: &str,
+        mode: UpdateMode,
+        req: &ApplyRequest<'_>,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<ApplyRound<K>> {
+        let live = match self.fetch_obj::<K>(ns, c.name()).await {
+            Ok((entry, mut cur)) => {
+                cur.stamp_type_meta();
+                Some((entry, cur))
+            }
+            Err(e) if e.code() == 404 && mode == UpdateMode::Main => None,
+            Err(e) => return Err(e),
+        };
+        let out = crate::ssa::apply::<K>(live.as_ref().map(|(_, cur)| cur), req)?;
+        let (mut new, warnings) = (out.obj, out.warnings);
+        let Some((entry, _)) = live else {
+            check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
+            let new = self.apply_create_prepare::<K>(ns, c.name(), new, w)?;
+            return match self.create::<K>(ns, new, w).await {
+                Ok(o) => Ok(ApplyRound::Done(o, warnings, 201)),
+                Err(e) if e.is_storage_race() => Ok(ApplyRound::Retry),
+                Err(e) => Err(e),
+            };
+        };
+        let read_rv = rv_string(entry.mod_rev);
+        let pinned = check_apply_rv(qr::<K>(), c.name(), out.pinned.as_deref(), entry.mod_rev)?;
+        new.meta_mut().resource_version = read_rv;
+        match self.update::<K>(ns, c.name(), new, mode, w).await {
+            Ok((o, _)) => Ok(ApplyRound::Done(o, warnings, 200)),
+            Err(e) if !pinned && e.is_storage_race() => Ok(ApplyRound::Retry),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The create half of an apply: the name must match the URL, a
+    /// configured resourceVersion is dropped and the caller must also be
+    /// allowed to `create`.
+    fn apply_create_prepare<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        mut new: K,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<K> {
+        if new.meta().name != name {
+            return Err(ApiError::bad_request(format!(
+                "the name of the object ({}) does not match the name on the URL ({name})",
+                new.meta().name
+            )));
+        }
+        self.authorize_create_on_update::<K>(ns, name, w.identity)?;
+        new.meta_mut().resource_version.clear();
+        Ok(new)
+    }
+
     async fn delete_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         let opts = delete_options(c.req, c.q())?;
-        let w = WriteOpts {
-            identity: c.req.identity,
-            dry_run: !opts.dry_run.is_empty(),
-        };
+        let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
         match self.delete::<K>(ns, c.name(), &opts, &w).await? {
             DeleteOutcome::Deleted(o) if !K::DEF.return_deleted => {
                 status_reply(n, c.pretty(n), 200, &deleted_status(&o))
@@ -1178,10 +1358,7 @@ where
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         let opts = delete_options(c.req, c.q())?;
-        let w = WriteOpts {
-            identity: c.req.identity,
-            dry_run: !opts.dry_run.is_empty(),
-        };
+        let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
         let (meta, mut items) = self
             .delete_collection::<K>(ns, &list_params(c.q()), &opts, &w)
             .await?;
@@ -1190,16 +1367,70 @@ where
     }
 }
 
-/// The PATCH flavour of a `Content-Type` (server-side apply is `415`).
-fn patch_kind(content_type: &str) -> ApiResult<PatchKind> {
-    match rk_wire::negotiate_patch(content_type, true, false).map_err(|e| ApiError::wire(&e))? {
-        rk_wire::PatchType::JsonPatch => Ok(PatchKind::Json),
-        rk_wire::PatchType::MergePatch => Ok(PatchKind::Merge),
-        rk_wire::PatchType::StrategicMergePatch => Ok(PatchKind::Strategic),
-        rk_wire::PatchType::ApplyYaml | rk_wire::PatchType::ApplyCbor => Err(
-            ApiError::unsupported_patch("server-side apply is not supported by this server"),
-        ),
+/// Parses a non-empty decimal `u64` resourceVersion (upstream
+/// `APIObjectVersioner.ObjectResourceVersion`, `api_object_versioner.go:83`:
+/// `strconv.ParseUint(version, 10, 64)` — ASCII digits only, no `+`/`-`).
+pub(crate) fn parse_rv_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    raw.parse::<u64>().ok()
+}
+
+/// The resourceVersion precondition of a write whose input was read at
+/// `read_rev`: a non-empty `metadata.resourceVersion` is parsed as a decimal
+/// `u64` (upstream `api_object_versioner.go:83`) and must equal `read_rev`
+/// (else a final `409 Conflict`). Returns whether the request pinned a
+/// version (a lost CAS race is then final too).
+pub(crate) fn check_apply_rv(
+    qr: rk_api_meta::GroupResource<'_>,
+    name: &str,
+    client_rv: Option<&str>,
+    read_rev: Revision,
+) -> ApiResult<bool> {
+    match client_rv {
+        None | Some("") => Ok(false),
+        Some(rv) if parse_rv_u64(rv) == Some(read_rev.get()) => Ok(true),
+        Some(_) => Err(ApiError::conflict_modified(qr, name)),
+    }
+}
+
+/// The PATCH flavour of a `Content-Type`: `None` for server-side apply
+/// (`application/apply-patch+yaml`; the CBOR flavour is `415`).
+/// `applyPatch`: a configuration naming a uid cannot create.
+#[cold]
+#[inline(never)]
+fn check_create_uid(qr: rk_api_meta::GroupResource<'_>, name: &str, uid: &str) -> ApiResult<()> {
+    if uid.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        qr,
+        name,
+        &format!(
+            "uid mismatch: the provided object specified uid {uid}, and no existing object was found"
+        ),
+    ))
+}
+
+fn patch_kind(content_type: &str) -> ApiResult<Option<PatchKind>> {
+    match rk_wire::negotiate_patch(content_type, true, false).map_err(|e| ApiError::wire(&e))? {
+        rk_wire::PatchType::JsonPatch => Ok(Some(PatchKind::Json)),
+        rk_wire::PatchType::MergePatch => Ok(Some(PatchKind::Merge)),
+        rk_wire::PatchType::StrategicMergePatch => Ok(Some(PatchKind::Strategic)),
+        rk_wire::PatchType::ApplyYaml => Ok(None),
+        rk_wire::PatchType::ApplyCbor => Err(ApiError::unsupported_patch(
+            "application/apply-patch+cbor is not supported by this server",
+        )),
+    }
+}
+
+/// Outcome of one server-side apply round.
+enum ApplyRound<K> {
+    /// Written: object, strict-decoding warnings, HTTP code.
+    Done(K, Vec<String>, u16),
+    /// Lost a race: re-apply onto the fresh state.
+    Retry,
 }
 
 /// Attaches decode / patch `Warning`s to a complete response.
@@ -1247,5 +1478,24 @@ fn obj_type_meta<K: ApiKind>(obj: &K) -> TypeMeta {
     TypeMeta {
         kind: core::mem::take(&mut tm.kind),
         api_version: core::mem::take(&mut tm.api_version),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::gr;
+
+    #[test]
+    fn apply_rv_parsed_as_decimal_u64() {
+        let cm = gr("", "configmaps");
+        assert!(!check_apply_rv(cm, "cm", None, Revision(7)).unwrap());
+        assert!(!check_apply_rv(cm, "cm", Some(""), Revision(7)).unwrap());
+        assert!(check_apply_rv(cm, "cm", Some("7"), Revision(7)).unwrap());
+        assert!(check_apply_rv(cm, "cm", Some("007"), Revision(7)).unwrap());
+        for bad in ["008", "0", "+7", "-7", "abc", "99999999999999999999999"] {
+            let err = check_apply_rv(cm, "cm", Some(bad), Revision(7)).unwrap_err();
+            assert_eq!(err.code(), 409, "{bad}: {err:?}");
+        }
     }
 }

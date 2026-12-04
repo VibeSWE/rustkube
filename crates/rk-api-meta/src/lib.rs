@@ -51,6 +51,7 @@ pub use generated::meta_v1::{
     TypeMeta, UpdateOptions, WatchEvent,
 };
 pub use generated::schema;
+pub use go_isprint::is_print;
 pub use selector::SelectorError;
 pub use status::GroupResource;
 pub use wellknown::{

@@ -1,0 +1,1025 @@
+//! Field ownership (`metadata.managedFields`) and the server-side apply /
+//! update algorithms of `k8s.io/apimachinery/pkg/util/managedfields` +
+//! `sigs.k8s.io/structured-merge-diff/v6/merge.Updater`, composed exactly
+//! like `NewDefaultFieldManager`:
+//!
+//! `VersionCheck → ManagedFieldsUpdater → CapManagers(10) →
+//! SkipNonApplied → BuildManagerInfo → StripMeta → StructuredMerge`.
+//!
+//! The client-side-apply `last-applied-configuration` interop managers
+//! (`LastAppliedManager` / `LastAppliedUpdater`) are not modelled.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rk_api_meta::meta_v1::StatusDetails;
+use rk_api_meta::{FieldsV1, ManagedFieldsEntry, Status, StatusCause, Time};
+
+use super::fieldset::{FieldSet, Path, PathElement};
+use super::schema::{Ty, root};
+use super::value::{Value, equals};
+use super::walk::{Comparison, ToSet, compare, ensure_named, merge, remove_items, to_field_set};
+use crate::registry::{MessageDescriptor, Registry};
+
+/// `metav1.ManagedFieldsOperationApply`.
+pub const OPERATION_APPLY: &str = "Apply";
+/// `metav1.ManagedFieldsOperationUpdate`.
+pub const OPERATION_UPDATE: &str = "Update";
+/// `metav1.CauseTypeFieldManagerConflict`.
+pub const CAUSE_FIELD_MANAGER_CONFLICT: &str = "FieldManagerConflict";
+/// `validation.FieldManagerMaxLength`.
+pub const FIELD_MANAGER_MAX_LENGTH: usize = 128;
+/// `DefaultMaxUpdateManagers`.
+pub const MAX_UPDATE_MANAGERS: usize = 10;
+/// The bucket the oldest update managers are merged into.
+pub const ANCIENT_CHANGES: &str = "ancient-changes";
+/// The `Update` manager that takes ownership of every populated field of an
+/// object without managed fields on its first apply (`skipNonApplied`).
+pub const BEFORE_FIRST_APPLY: &str = "before-first-apply";
+
+/// Server-side apply / field-tracking failure: an 8-byte pointer to the
+/// exact upstream `metav1.Status`.
+#[derive(Clone, Debug)]
+pub struct SsaError(Box<Status>);
+
+const _: () = assert!(core::mem::size_of::<SsaError>() <= 24);
+
+impl SsaError {
+    /// HTTP status code.
+    #[must_use]
+    pub fn code(&self) -> u16 {
+        u16::try_from(self.0.code).unwrap_or(500)
+    }
+
+    /// The `metav1.Status` body.
+    #[must_use]
+    pub fn status(&self) -> &Status {
+        &self.0
+    }
+
+    /// Takes the `metav1.Status` body.
+    #[must_use]
+    pub fn into_status(self) -> Status {
+        *self.0
+    }
+}
+
+impl core::fmt::Display for SsaError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} ({}): {}", self.0.code, self.0.reason, self.0.message)
+    }
+}
+
+impl std::error::Error for SsaError {}
+
+#[cold]
+#[inline(never)]
+fn bad_request(msg: impl Into<String>) -> SsaError {
+    SsaError(Box::new(Status::bad_request(&msg.into())))
+}
+
+/// A plain Go `error` surfaced through `ErrorToAPIStatus` (500, no reason).
+#[cold]
+#[inline(never)]
+fn internal(msg: impl Into<String>) -> SsaError {
+    SsaError(Box::new(Status::failure(500, "", msg)))
+}
+
+/// Which fields an operation may own (`ResetFieldsStrategy`): the main
+/// resource never owns `status` of a kind with a status subresource; the
+/// `status` subresource owns what its strategy lets it write (`status`
+/// only, or everything but the reset paths, e.g. `spec` of a Service).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldScope {
+    /// Every field.
+    #[default]
+    All,
+    /// Every top-level field except these.
+    Exclude(&'static [&'static str]),
+    /// Only these top-level fields.
+    Only(&'static [&'static str]),
+    /// Everything except these field paths and their descendants
+    /// (`GetResetFields`, e.g. `[["spec"], ["metadata", "labels"]]`).
+    Reset(&'static [&'static [&'static str]]),
+}
+
+impl FieldScope {
+    fn keeps(self, pe: &PathElement) -> bool {
+        let name = match pe {
+            PathElement::Field(n) => n.as_str(),
+            _ => return !matches!(self, Self::Only(_)),
+        };
+        match self {
+            Self::All | Self::Reset(_) => true,
+            Self::Exclude(x) => !x.contains(&name),
+            Self::Only(x) => x.contains(&name),
+        }
+    }
+
+    fn filter(self, s: &FieldSet) -> FieldSet {
+        match self {
+            Self::All => s.clone(),
+            Self::Reset(paths) => {
+                let mut reset = FieldSet::new();
+                for p in paths {
+                    let path: Vec<PathElement> = p.iter().map(|n| PathElement::field(n)).collect();
+                    reset.insert(&path);
+                }
+                s.recursive_difference(&reset)
+            }
+            _ => s.filter_top(|pe| self.keeps(pe)),
+        }
+    }
+}
+
+/// `BuildManagerIdentifier` fields (the time and field set excluded; the
+/// `apiVersion` only for `Update` operations).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ManagerId {
+    /// The identifier JSON, which is also the upstream sort key.
+    json: String,
+    manager: String,
+    operation: String,
+    api_version: String,
+    subresource: String,
+}
+
+impl ManagerId {
+    fn new(manager: &str, operation: &str, api_version: &str, subresource: &str) -> Self {
+        let api_version = if operation == OPERATION_APPLY {
+            ""
+        } else {
+            api_version
+        };
+        let mut j = Vec::with_capacity(64);
+        j.push(b'{');
+        let mut first = true;
+        for (k, v) in [
+            ("manager", manager),
+            ("operation", operation),
+            ("apiVersion", api_version),
+            ("subresource", subresource),
+        ] {
+            if v.is_empty() {
+                continue;
+            }
+            if !core::mem::replace(&mut first, false) {
+                j.push(b',');
+            }
+            rk_api_meta::write_json_string(k, &mut j);
+            j.push(b':');
+            rk_api_meta::write_json_string(v, &mut j);
+        }
+        j.push(b'}');
+        Self {
+            json: String::from_utf8_lossy(&j).into_owned(),
+            manager: manager.to_owned(),
+            operation: operation.to_owned(),
+            api_version: api_version.to_owned(),
+            subresource: subresource.to_owned(),
+        }
+    }
+
+    fn applied(&self) -> bool {
+        self.operation == OPERATION_APPLY
+    }
+
+    /// `printManager`.
+    fn display(&self) -> String {
+        let mut s = crate::gofmt::go_quote(&self.manager);
+        if !self.subresource.is_empty() {
+            s.push_str(" with subresource ");
+            s.push_str(&crate::gofmt::go_quote(&self.subresource));
+        }
+        if self.operation == OPERATION_UPDATE {
+            s.push_str(" using ");
+            s.push_str(&self.api_version);
+        }
+        s
+    }
+}
+
+/// One manager's versioned set and time.
+#[derive(Clone, Debug)]
+struct Owned {
+    set: FieldSet,
+    api_version: String,
+    time: Option<Time>,
+}
+
+type Managed = BTreeMap<ManagerId, Owned>;
+
+/// `DecodeManagedFields`.
+fn decode(entries: &[ManagedFieldsEntry]) -> Result<Managed, String> {
+    let mut out = Managed::new();
+    for (i, e) in entries.iter().enumerate() {
+        if e.operation != OPERATION_APPLY && e.operation != OPERATION_UPDATE {
+            return Err("operation must be `Apply` or `Update`".to_owned());
+        }
+        if e.api_version.is_empty() {
+            return Err("apiVersion must not be empty".to_owned());
+        }
+        match e.fields_type.as_str() {
+            "FieldsV1" => {}
+            "" => return Err(format!("missing fieldsType in managed fields entry {i}")),
+            other => {
+                return Err(format!(
+                    "invalid fieldsType {} in managed fields entry {i}",
+                    crate::gofmt::go_quote(other)
+                ));
+            }
+        }
+        let set = match e.fields_v1.as_ref().filter(|f| !f.is_zero()) {
+            Some(f) => FieldSet::from_fields_v1(f.raw())
+                .map_err(|err| format!("error decoding versioned set: {err}"))?,
+            None => FieldSet::new(),
+        };
+        let id = ManagerId::new(&e.manager, &e.operation, &e.api_version, &e.subresource);
+        out.insert(
+            id,
+            Owned {
+                set,
+                api_version: e.api_version.clone(),
+                time: e.time,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// `encodeManagedFields` + `sortEncodedManagedFields`.
+fn encode(managed: &Managed) -> Vec<ManagedFieldsEntry> {
+    let mut out: Vec<ManagedFieldsEntry> = managed
+        .iter()
+        .map(|(id, o)| ManagedFieldsEntry {
+            manager: id.manager.clone(),
+            operation: id.operation.clone(),
+            api_version: o.api_version.clone(),
+            time: o.time,
+            fields_type: "FieldsV1".to_owned(),
+            fields_v1: Some(FieldsV1::new(o.set.to_fields_v1())),
+            subresource: id.subresource.clone(),
+        })
+        .collect();
+    out.sort_by(|p, q| {
+        let secs = |t: Option<Time>| t.map_or(0, |t| t.unix_seconds());
+        p.operation
+            .cmp(&q.operation)
+            .then_with(|| secs(p.time).cmp(&secs(q.time)))
+            .then_with(|| p.manager.cmp(&q.manager))
+            .then_with(|| p.api_version.cmp(&q.api_version))
+            .then_with(|| p.subresource.cmp(&q.subresource))
+    });
+    out
+}
+
+/// `true` for the `[{}]` reset marker (`isResetManagedFields`). An explicit
+/// `managedFields: []` resets too, but is indistinguishable from an omitted
+/// list once decoded: the request decoder detects it in the raw body
+/// ([`explicit_empty_managed_fields`]) and substitutes this marker.
+#[must_use]
+pub fn is_reset(entries: &[ManagedFieldsEntry]) -> bool {
+    matches!(entries, [only] if *only == ManagedFieldsEntry::default())
+}
+
+/// The `[{}]` reset marker [`is_reset`] recognizes.
+#[must_use]
+pub fn reset_marker() -> Vec<ManagedFieldsEntry> {
+    vec![ManagedFieldsEntry::default()]
+}
+
+/// `true` when a JSON object body carries an explicit, empty
+/// `metadata.managedFields: []` (a Go non-nil empty slice: a reset), as
+/// opposed to an omitted or `null` list. Keys are compared after JSON
+/// unescaping, so every valid spelling counts (`"managed\u0046ields"` is
+/// `managedFields`). Cheap for the common case: the body is only parsed
+/// when it mentions `managedFields` literally or contains a `\u` escape.
+#[must_use]
+pub fn explicit_empty_managed_fields(json: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"managedFields";
+    // Any other JSON spelling of a key letter is a `\uXXXX` escape.
+    const ESCAPE: &[u8] = b"\\u";
+    let mentions = |n: &[u8]| json.windows(n.len()).any(|w| w == n);
+    if !mentions(NEEDLE) && !mentions(ESCAPE) {
+        return false;
+    }
+    let limits = rk_dyndoc::ParseLimits {
+        max_bytes: json.len(),
+        max_depth: 512,
+        max_nodes: usize::MAX,
+    };
+    let Ok(doc) = rk_dyndoc::DynDoc::parse_with_limits(json, limits) else {
+        return false;
+    };
+    fn field<'d>(v: rk_dyndoc::ValueRef<'d>, k: &str) -> Option<rk_dyndoc::ValueRef<'d>> {
+        v.object_entries()
+            .filter(|(name, _)| *name == k)
+            .last()
+            .map(|(_, x)| x)
+    }
+    let root = doc.root_ref();
+    if root.kind() != rk_dyndoc::ValueKind::Object {
+        return false;
+    }
+    field(root, "metadata")
+        .filter(|m| m.kind() == rk_dyndoc::ValueKind::Object)
+        .and_then(|m| field(m, "managedFields"))
+        .is_some_and(|mf| {
+            mf.kind() == rk_dyndoc::ValueKind::Array && mf.array_iter().next().is_none()
+        })
+}
+
+/// `StripMetaManager`: server-owned metadata is never tracked.
+fn strip_meta(set: &FieldSet) -> FieldSet {
+    let mut strip = FieldSet::new();
+    let f = PathElement::field;
+    strip.insert(&[f("apiVersion")]);
+    strip.insert(&[f("kind")]);
+    strip.insert(&[f("metadata")]);
+    for n in [
+        "name",
+        "namespace",
+        "creationTimestamp",
+        "selfLink",
+        "uid",
+        "clusterName",
+        "generation",
+        "managedFields",
+        "resourceVersion",
+    ] {
+        strip.insert(&[f("metadata"), f(n)]);
+    }
+    set.difference(&strip)
+}
+
+/// Removes `metadata.managedFields` from an object value.
+pub fn strip_managed_fields(v: &mut Value) {
+    if let Some(m) = v.as_map_mut().and_then(|m| m.get_mut("metadata")) {
+        if let Some(meta) = m.as_map_mut() {
+            meta.remove("managedFields");
+        }
+    }
+}
+
+/// One field-manager conflict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    /// `printManager` of the conflicting manager.
+    pub manager: String,
+    /// The conflicting field path (`.spec.replicas`).
+    pub path: String,
+}
+
+/// `NewConflictError` (409 `Conflict` with `FieldManagerConflict` causes).
+fn conflict_error(conflicts: &[(ManagerId, Path)]) -> SsaError {
+    let causes = conflicts
+        .iter()
+        .map(|(m, p)| StatusCause {
+            reason: CAUSE_FIELD_MANAGER_CONFLICT.to_owned(),
+            message: format!("conflict with {}", m.display()),
+            field: p.to_string(),
+        })
+        .collect();
+    let message = match conflicts {
+        [(m, p)] => format!(
+            "Apply failed with 1 conflict: conflict with {}: {p}",
+            m.display()
+        ),
+        _ => {
+            let mut lines: Vec<String> = Vec::new();
+            let mut last: Option<&ManagerId> = None;
+            for (m, p) in conflicts {
+                if last != Some(m) {
+                    lines.push(format!("conflicts with {}:", m.display()));
+                    last = Some(m);
+                }
+                lines.push(format!("- {p}"));
+            }
+            format!(
+                "Apply failed with {} conflicts: {}",
+                conflicts.len(),
+                lines.join("\n")
+            )
+        }
+    };
+    let mut s = Status::failure(409, rk_api_meta::status::reason::CONFLICT, message);
+    s.details = Some(Box::new(StatusDetails {
+        causes,
+        ..StatusDetails::default()
+    }));
+    SsaError(Box::new(s))
+}
+
+/// Static context of one operation.
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    /// Root type of the object.
+    pub descriptor: MessageDescriptor,
+    /// `apiVersion` of the served object (`v1`, `apps/v1`).
+    pub api_version: &'a str,
+    /// `kind` of the served object.
+    pub kind: &'a str,
+    /// Field manager.
+    pub manager: &'a str,
+    /// Subresource (`""`, `status`, `scale`, ...).
+    pub subresource: &'a str,
+    /// Fields the operation may own.
+    pub scope: FieldScope,
+    /// `time` of a changed entry.
+    pub now: Time,
+    /// The empty object of the kind (its typed zero value as unstructured):
+    /// the base `before-first-apply` ownership is computed from. `None` =
+    /// `{}`.
+    pub empty: Option<&'a Value>,
+}
+
+impl Target<'_> {
+    fn reg(&self) -> &'static Registry {
+        self.descriptor.registry()
+    }
+
+    fn ty(&self) -> Ty {
+        root(self.reg(), self.descriptor.msg())
+    }
+}
+
+/// `merge.Updater.update`: strips the fields `new` changed relative to
+/// `live` from every other manager (conflicts when `force` is off) and the
+/// removed fields from everyone.
+fn update_owners(
+    t: &Target<'_>,
+    live: &Value,
+    new: &Value,
+    managed: &mut Managed,
+    me: &ManagerId,
+    force: bool,
+) -> Result<Comparison, SsaError> {
+    let mut cmp = compare(t.reg(), t.ty(), live, new);
+    cmp.added = t.scope.filter(&cmp.added);
+    cmp.modified = t.scope.filter(&cmp.modified);
+    cmp.removed = t.scope.filter(&cmp.removed);
+    let changed = cmp.changed();
+    let mut conflicts: Vec<(ManagerId, FieldSet)> = Vec::new();
+    for (id, owned) in managed.iter() {
+        if id == me {
+            continue;
+        }
+        let c = owned.set.intersection(&changed);
+        if !c.is_empty() {
+            conflicts.push((id.clone(), c));
+        }
+    }
+    if !force && !conflicts.is_empty() {
+        let flat: Vec<(ManagerId, Path)> = conflicts
+            .iter()
+            .flat_map(|(id, s)| s.paths().into_iter().map(move |p| (id.clone(), p)))
+            .collect();
+        return Err(conflict_error(&flat));
+    }
+    for (id, c) in &conflicts {
+        if let Some(o) = managed.get_mut(id) {
+            o.set = o.set.difference(c);
+        }
+    }
+    if !cmp.removed.is_empty() {
+        for (id, o) in managed.iter_mut() {
+            if id != me {
+                o.set = o.set.difference(&cmp.removed);
+            }
+        }
+    }
+    managed.retain(|_, o| !o.set.is_empty());
+    Ok(cmp)
+}
+
+/// `merge.Updater.prune`: removes what the applier owned last time, no
+/// longer applies, and nobody else owns.
+fn prune(t: &Target<'_>, merged: Value, managed: &Managed, last: &FieldSet) -> Value {
+    if last.is_empty() {
+        return merged;
+    }
+    let (reg, ty) = (t.reg(), t.ty());
+    let mset = ensure_named(reg, ty, &to_field_set(reg, ty, &merged));
+    let last = ensure_named(reg, ty, last);
+    let pruned1 = remove_items(reg, ty, &merged, &last);
+    let p1set = ensure_named(reg, ty, &to_field_set(reg, ty, &pruned1));
+    let owned = managed
+        .values()
+        .fold(FieldSet::new(), |acc, o| acc.union(&o.set));
+    let owned = ensure_named(reg, ty, &owned);
+    let pruned2 = remove_items(reg, ty, &merged, &mset.difference(&p1set.union(&owned)));
+    let p2set = ensure_named(reg, ty, &to_field_set(reg, ty, &pruned2));
+    remove_items(
+        reg,
+        ty,
+        &merged,
+        &mset.difference(&p2set).intersection(&last),
+    )
+}
+
+/// `capManagersManager.capUpdateManagers`.
+fn cap_update_managers(managed: &mut Managed) {
+    let mut updaters: Vec<(ManagerId, Option<Time>)> = managed
+        .iter()
+        .filter(|(id, _)| !id.applied())
+        .map(|(id, o)| (id.clone(), o.time))
+        .collect();
+    if updaters.len() <= MAX_UPDATE_MANAGERS {
+        return;
+    }
+    updaters.sort_by(|(a, ta), (b, tb)| {
+        let secs = |t: &Option<Time>| t.map_or(0, |t| t.unix_seconds());
+        secs(ta).cmp(&secs(tb)).then_with(|| a.json.cmp(&b.json))
+    });
+    let mut first_by_version: BTreeMap<String, ManagerId> = BTreeMap::new();
+    let mut len = updaters.len();
+    for (id, time) in updaters {
+        if len <= MAX_UPDATE_MANAGERS {
+            break;
+        }
+        let Some(owned) = managed.get(&id).cloned() else {
+            continue;
+        };
+        let version = owned.api_version.clone();
+        let bucket = ManagerId::new(ANCIENT_CHANGES, OPERATION_UPDATE, &version, "");
+        match first_by_version.get(&version) {
+            // An existing bucket sorted among the oldest entries is the merge
+            // target, never a source: folding it into itself and then
+            // deleting `id` would drop the freshly merged bucket.
+            Some(_) if id == bucket => {}
+            Some(first) => {
+                if !managed.contains_key(&bucket) {
+                    if let Some(s) = managed.remove(first) {
+                        managed.insert(bucket.clone(), s);
+                    }
+                }
+                let prev = managed
+                    .get(&bucket)
+                    .map(|o| o.set.clone())
+                    .unwrap_or_default();
+                managed.insert(
+                    bucket,
+                    Owned {
+                        set: owned.set.union(&prev),
+                        api_version: version,
+                        time,
+                    },
+                );
+                managed.remove(&id);
+                len -= 1;
+            }
+            None => {
+                first_by_version.insert(version, id);
+            }
+        }
+    }
+}
+
+/// Result of [`apply`].
+#[derive(Clone, Debug)]
+pub struct Applied {
+    /// The new object (`metadata.managedFields` stripped); equals the live
+    /// object when the apply was a no-op.
+    pub object: Value,
+    /// `false` when the object itself did not change (only ownership may
+    /// have).
+    pub changed: bool,
+    /// The new `metadata.managedFields`.
+    pub managed_fields: Vec<ManagedFieldsEntry>,
+}
+
+/// `gvk.String()` of a configuration (`group/version, Kind=kind`).
+fn gvk_string(api_version: &str, kind: &str) -> String {
+    let (g, v) = api_version.split_once('/').unwrap_or(("", api_version));
+    format!("{g}/{v}, Kind={kind}")
+}
+
+/// Server-side apply of `config` by `t.manager` onto `live` (the empty
+/// object of the kind when creating), owned by `(manager, Apply,
+/// subresource)`.
+///
+/// * the configuration must name the served `apiVersion` / `kind` (`400
+///   invalid object type: ...`) and must not carry `metadata.managedFields`
+///   (`400`); undeclared fields, mistyped values, duplicate or key-less
+///   associative-list elements fail typed conversion (`500 failed to create
+///   typed patch object (...)`);
+/// * fields this manager applied last time and dropped now are removed
+///   unless another manager still owns them;
+/// * a field set or changed while owned by another manager (any other
+///   applier, or an updater — including this manager's own `Update`
+///   identity) is a conflict: `409` with one `FieldManagerConflict` cause
+///   per field unless `force`, which transfers ownership;
+/// * other managers' entries are preserved (emptied ones dropped) and the
+///   result is sorted like `sortEncodedManagedFields`.
+pub fn apply(
+    t: &Target<'_>,
+    live: &Value,
+    live_managed: &[ManagedFieldsEntry],
+    config: &Value,
+    force: bool,
+) -> Result<Applied, SsaError> {
+    let api_version = config
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let kind = config.get("kind").and_then(Value::as_str).unwrap_or("");
+    if api_version != t.api_version || kind != t.kind {
+        return Err(bad_request(format!(
+            "invalid object type: {}",
+            gvk_string(api_version, kind)
+        )));
+    }
+    if matches!(
+        config.get("metadata").and_then(|m| m.get("managedFields")),
+        Some(Value::List(_))
+    ) {
+        return Err(bad_request("metadata.managedFields must be nil"));
+    }
+    let mut managed = decode(live_managed)
+        .map_err(|e| internal(format!("failed to decode managed fields: {e}")))?;
+    let mut live = live.clone();
+    strip_managed_fields(&mut live);
+    let (reg, ty) = (t.reg(), t.ty());
+    if managed.is_empty() && has_uid(&live) {
+        before_first_apply(t, &live, &mut managed);
+    }
+    let mut walker = ToSet::new(reg);
+    walker.walk(ty, config, &mut Vec::new());
+    if !walker.errs.is_empty() {
+        let meta = config.get("metadata");
+        let s = |k: &str| {
+            meta.and_then(|m| m.get(k))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
+        let detail = if let [one] = walker.errs.as_slice() {
+            one.clone()
+        } else {
+            let mut m = vec!["errors:".to_owned()];
+            m.extend(walker.errs.iter().map(|e| format!("  {e}")));
+            m.join("\n")
+        };
+        return Err(internal(format!(
+            "failed to create typed patch object ({}/{}; {}): {detail}",
+            s("namespace"),
+            s("name"),
+            gvk_string(api_version, kind)
+        )));
+    }
+    let me = ManagerId::new(t.manager, OPERATION_APPLY, t.api_version, t.subresource);
+    let merged = merge(reg, ty, Some(&live), Some(config)).unwrap_or_default();
+    let last = managed.get(&me).cloned();
+    let time = last.as_ref().and_then(|o| o.time);
+    managed.insert(
+        me.clone(),
+        Owned {
+            set: t.scope.filter(&walker.set),
+            api_version: t.api_version.to_owned(),
+            time,
+        },
+    );
+    let merged = match &last {
+        Some(l) => prune(t, merged, &managed, &l.set),
+        None => merged,
+    };
+    update_owners(t, &live, &merged, &mut managed, &me, force)?;
+    let changed = !equals(&live, &merged);
+    if let Some(o) = managed.get_mut(&me) {
+        if changed {
+            o.time = Some(t.now);
+        }
+        o.set = strip_meta(&o.set);
+        if o.set.is_empty() {
+            managed.remove(&me);
+        }
+    }
+    Ok(Applied {
+        object: if changed { merged } else { live },
+        changed,
+        managed_fields: encode(&managed),
+    })
+}
+
+/// `true` when the object exists (`hasUID`).
+fn has_uid(v: &Value) -> bool {
+    v.get("metadata")
+        .and_then(|m| m.get("uid"))
+        .and_then(Value::as_str)
+        .is_some_and(|u| !u.is_empty())
+}
+
+/// `skipNonAppliedManager.Apply`: the first apply onto an existing object
+/// without managed fields (a legacy object, or one whose ownership was
+/// reset with `[]` / `[{}]`) first records every populated field (within
+/// the operation's scope) as owned by `before-first-apply` (`Update`), as
+/// the update from the empty object to the live one, so a conflicting
+/// change by the applier is a `409` unless forced.
+fn before_first_apply(t: &Target<'_>, live: &Value, managed: &mut Managed) {
+    let empty_map = Value::Map(BTreeMap::new());
+    let empty = t.empty.unwrap_or(&empty_map);
+    let cmp = compare(t.reg(), t.ty(), empty, live);
+    let set = strip_meta(&t.scope.filter(&cmp.changed()));
+    if set.is_empty() {
+        return;
+    }
+    managed.insert(
+        ManagerId::new(
+            BEFORE_FIRST_APPLY,
+            OPERATION_UPDATE,
+            t.api_version,
+            t.subresource,
+        ),
+        Owned {
+            set,
+            api_version: t.api_version.to_owned(),
+            // `managedFieldsUpdater.Update` stamps the entry it creates.
+            time: Some(t.now),
+        },
+    );
+}
+
+/// Outcome of [`track_update`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tracked {
+    /// The new `metadata.managedFields` (empty = none).
+    Managed(Vec<ManagedFieldsEntry>),
+    /// The managed fields could not be decoded: the object keeps whatever
+    /// `metadata.managedFields` the request carried (`FieldManager.Update`
+    /// returns the new object untouched).
+    Untouched,
+}
+
+/// Inputs of [`track_update`].
+#[derive(Clone, Copy, Debug)]
+pub struct UpdateInput<'a> {
+    /// The live object (the empty object of the kind on create).
+    pub live: &'a Value,
+    /// `metadata.managedFields` of the live object.
+    pub live_managed: &'a [ManagedFieldsEntry],
+    /// The `metadata.uid` of the live object (`""` on create).
+    pub live_uid: &'a str,
+    /// The object being written.
+    pub new: &'a Value,
+    /// `metadata.managedFields` the request carried.
+    pub new_managed: &'a [ManagedFieldsEntry],
+}
+
+/// Field tracking of a non-apply write (`Create`, `Update`, every PATCH
+/// flavour, `status` / `scale` / `finalize` subresources) by
+/// `(manager, Update, apiVersion, subresource)`:
+///
+/// * the base ownership is the request's `managedFields` on the main
+///   resource when present and decodable (`[{}]` resets it), the live
+///   object's otherwise and always on a subresource (`decodeLiveOrNew`);
+/// * an update of an object without managed fields stays untracked
+///   (`skipNonAppliedManager`), a create is always tracked;
+/// * the fields the write added or modified move to the writer (stripped
+///   from every other manager, appliers included, so the next apply of a
+///   changed field conflicts unless forced), removed fields leave every
+///   manager, and empty entries are pruned;
+/// * the writer's entry is unioned with its previous ownership and
+///   time-stamped only when it took fields; update managers are capped at
+///   [`MAX_UPDATE_MANAGERS`] (`ancient-changes`).
+pub fn track_update(t: &Target<'_>, input: &UpdateInput<'_>) -> Tracked {
+    let base = if !t.subresource.is_empty() {
+        decode(input.live_managed)
+    } else if is_reset(input.new_managed) {
+        Ok(Managed::new())
+    } else {
+        match decode(input.new_managed) {
+            Ok(m) if !m.is_empty() => Ok(m),
+            _ => decode(input.live_managed),
+        }
+    };
+    let Ok(mut managed) = base else {
+        return Tracked::Untouched;
+    };
+    if managed.is_empty() && !input.live_uid.is_empty() {
+        return Tracked::Managed(Vec::new());
+    }
+    let mut live = input.live.clone();
+    strip_managed_fields(&mut live);
+    let mut new = input.new.clone();
+    strip_managed_fields(&mut new);
+    let cur = ManagerId::new(
+        "\u{0}current-operation",
+        OPERATION_UPDATE,
+        t.api_version,
+        "",
+    );
+    let Ok(cmp) = update_owners(t, &live, &new, &mut managed, &cur, true) else {
+        return Tracked::Untouched;
+    };
+    let mut took = t.scope.filter(&cmp.modified.union(&cmp.added));
+    took = strip_meta(&took);
+    if !took.is_empty() {
+        let me = ManagerId::new(t.manager, OPERATION_UPDATE, t.api_version, t.subresource);
+        let prev = managed.get(&me).map(|o| o.set.clone()).unwrap_or_default();
+        managed.insert(
+            me,
+            Owned {
+                set: took.union(&prev),
+                api_version: t.api_version.to_owned(),
+                time: Some(t.now),
+            },
+        );
+    }
+    cap_update_managers(&mut managed);
+    Tracked::Managed(encode(&managed))
+}
+
+/// Field path of `replicas` in the `autoscaling/v1.Scale` subresource.
+const SCALE_REPLICAS: [&str; 2] = ["spec", "replicas"];
+
+/// `apiVersion` of the `Scale` subresource.
+pub const SCALE_API_VERSION: &str = "autoscaling/v1";
+
+fn path_of(names: &[&str]) -> Vec<PathElement> {
+    names.iter().map(|n| PathElement::field(n)).collect()
+}
+
+/// `(manager, operation, subresource)`: the identity a manager keeps across
+/// the parent / `Scale` mapping (the `Update` apiVersion differs).
+#[derive(Clone, Copy, Debug, Eq)]
+struct ScaleKey<'a>(&'a str, &'a str, &'a str);
+
+impl PartialEq for ScaleKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        SCALE_KEY_COMPARISONS.with(|c| c.set(c.get() + 1));
+        (self.0, self.1, self.2) == (other.0, other.1, other.2)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of [`ScaleKey`] comparisons on this thread (complexity
+    /// regression test of the `Scale` ownership mapping).
+    pub(crate) static SCALE_KEY_COMPARISONS: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(0) };
+}
+
+impl Ord for ScaleKey<'_> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        #[cfg(test)]
+        SCALE_KEY_COMPARISONS.with(|c| c.set(c.get() + 1));
+        (self.0, self.1, self.2).cmp(&(other.0, other.1, other.2))
+    }
+}
+
+impl PartialOrd for ScaleKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn scale_key(id: &ManagerId) -> ScaleKey<'_> {
+    ScaleKey(&id.manager, &id.operation, &id.subresource)
+}
+
+/// `ScaleHandler.ToSubresource`: the parent's managers that own the
+/// replicas path (`replicas`, e.g. `["spec", "replicas"]` in the parent's
+/// `parent_api_version`) become `Scale` managers owning `.spec.replicas`
+/// (same identity and time); every other entry is dropped.
+pub fn scale_to_subresource(
+    parent: &[ManagedFieldsEntry],
+    parent_api_version: &str,
+    replicas: &[&str],
+) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
+    let pm =
+        decode(parent).map_err(|e| internal(format!("failed to decode managed fields: {e}")))?;
+    let path = path_of(replicas);
+    let mut scale_set = FieldSet::new();
+    scale_set.insert(&path_of(&SCALE_REPLICAS));
+    let mut out = Managed::new();
+    for (id, o) in &pm {
+        if o.api_version != parent_api_version || !o.set.has(&path) {
+            continue;
+        }
+        out.insert(
+            ManagerId::new(
+                &id.manager,
+                &id.operation,
+                SCALE_API_VERSION,
+                &id.subresource,
+            ),
+            Owned {
+                set: scale_set.clone(),
+                api_version: SCALE_API_VERSION.to_owned(),
+                time: o.time,
+            },
+        );
+    }
+    Ok(encode(&out))
+}
+
+/// `ScaleHandler.ToParent`: the parent's managed fields after a `Scale`
+/// write whose result ownership is `scale`.
+///
+/// * A parent manager owning the replicas path keeps its entry as is while
+///   it is still a `Scale` manager, and otherwise loses the path (the
+///   entry is dropped once empty); every other parent entry is kept.
+/// * A `Scale` manager that is not such a parent owner becomes a parent
+///   manager of just the replicas path (in the parent's apiVersion) only
+///   when its `Scale` entry owns `.spec.replicas` — a `Scale` apply of
+///   metadata alone claims nothing on the parent. Its time is the prior
+///   parent entry's of the same identity (none for a new manager), like
+///   upstream's `decodedParentEntries.Times()[manager]`.
+///
+/// Identities are indexed once, so mapping `N` managers is `O(N log N)`.
+pub fn scale_from_subresource(
+    parent: &[ManagedFieldsEntry],
+    scale: &[ManagedFieldsEntry],
+    parent_api_version: &str,
+    replicas: &[&str],
+) -> Result<Vec<ManagedFieldsEntry>, SsaError> {
+    let dec = |e: &[ManagedFieldsEntry]| {
+        decode(e).map_err(|err| internal(format!("failed to decode managed fields: {err}")))
+    };
+    let pm = dec(parent)?;
+    let sm = dec(scale)?;
+    let path = path_of(replicas);
+    let scale_path = path_of(&SCALE_REPLICAS);
+    let mut replicas_set = FieldSet::new();
+    replicas_set.insert(&path);
+    let scale_present: BTreeSet<ScaleKey<'_>> = sm.keys().map(scale_key).collect();
+    let mut parent_times: BTreeMap<ScaleKey<'_>, Option<Time>> = BTreeMap::new();
+    let mut out = Managed::new();
+    for (id, o) in &pm {
+        let key = scale_key(id);
+        if o.api_version == parent_api_version {
+            parent_times.insert(key, o.time);
+        } else {
+            parent_times.entry(key).or_insert(o.time);
+        }
+        let mut o = o.clone();
+        if o.api_version == parent_api_version && o.set.has(&path) && !scale_present.contains(&key)
+        {
+            o.set = o.set.difference(&replicas_set);
+            if o.set.is_empty() {
+                continue;
+            }
+        }
+        out.insert(id.clone(), o);
+    }
+    for (id, o) in &sm {
+        if !o.set.has(&scale_path) {
+            continue;
+        }
+        let key = scale_key(id);
+        let target_id = ManagerId::new(
+            &id.manager,
+            &id.operation,
+            parent_api_version,
+            &id.subresource,
+        );
+        match out.get_mut(&target_id) {
+            Some(existing) if existing.api_version == parent_api_version => {
+                if !existing.set.has(&path) {
+                    existing.set = existing.set.union(&replicas_set);
+                }
+            }
+            _ => {
+                out.insert(
+                    target_id,
+                    Owned {
+                        set: replicas_set.clone(),
+                        api_version: parent_api_version.to_owned(),
+                        time: parent_times.get(&key).copied().flatten(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(encode(&out))
+}
+
+/// `ToFieldSet` of a whole object (diagnostics and tests).
+#[must_use]
+pub fn field_set(descriptor: MessageDescriptor, v: &Value) -> FieldSet {
+    let reg = descriptor.registry();
+    to_field_set(reg, root(reg, descriptor.msg()), v)
+}
+
+/// The conflicts a `force=false` apply would report (`manager`, `path`) —
+/// convenience for callers that render their own diagnostics.
+#[must_use]
+pub fn conflicts_of(err: &SsaError) -> Vec<Conflict> {
+    err.status()
+        .details
+        .as_ref()
+        .map(|d| {
+            d.causes
+                .iter()
+                .filter(|c| c.reason == CAUSE_FIELD_MANAGER_CONFLICT)
+                .map(|c| Conflict {
+                    manager: c
+                        .message
+                        .strip_prefix("conflict with ")
+                        .unwrap_or(&c.message)
+                        .to_owned(),
+                    path: c.field.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}

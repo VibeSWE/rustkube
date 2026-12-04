@@ -132,6 +132,23 @@ pub trait ApiKind:
     /// update), e.g. legacy `Secret.stringData` folded into `data`.
     fn normalize_stored(&mut self) {}
 
+    /// The versioned -> internal conversion of a **request** object
+    /// (`pkg/apis/core/v1/conversion.go`), run before field tracking so a
+    /// non-apply write owns the fields that are actually stored: Secret
+    /// `stringData` becomes `data`.
+    fn convert_incoming(&mut self) {}
+
+    /// The `/status` strategy's reset fields (`GetResetFields`):
+    ///
+    /// * `None`: `/status` writes only `status` (everything else, `metadata`
+    ///   included, is kept from the stored object) and owns only `status`;
+    /// * `Some(paths)`: `/status` adopts everything from the request except
+    ///   `status`-unrelated top-level fields (`spec`) and the listed
+    ///   `metadata` paths, which are kept from the stored object and never
+    ///   owned through `/status` (e.g. a Service `/status` write may set
+    ///   labels and annotations: `service/strategy.go`).
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = None;
+
     /// `/status` `PrepareForUpdate`: `self` is a copy of the stored object;
     /// adopt the status of `new`.
     fn adopt_status(&mut self, _new: &Self) {}
@@ -487,6 +504,32 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
         }
     }
 
+    /// `podStatusStrategy`: `spec`, `metadata.deletionTimestamp`, and
+    /// `metadata.ownerReferences` are reset; the rest of the metadata
+    /// (annotations, labels, finalizers, ...) stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[
+        &["spec"],
+        &["metadata", "deletionTimestamp"],
+        &["metadata", "ownerReferences"],
+    ]);
+
+    /// `ValidatePodStatusUpdate`: generic `ValidateObjectMetaUpdate` plus
+    /// Pod-specific annotation update validation (`pod-deletion-cost` with
+    /// `pkg/api/pod/util.go:498` compatibility for pre-existing invalid values,
+    /// mirror-pod and legacy AppArmor annotation immutability).
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        let mp = FieldPath::new("metadata");
+        let mut errs = validate_object_meta_update(&self.metadata, &old.metadata, &mp);
+        errs.append(
+            rk_api_core::validation::validate_pod_specific_annotation_updates(
+                self,
+                old,
+                &mp.child("annotations"),
+            ),
+        );
+        errs
+    }
+
     fn field(&self, label: &str) -> Option<Cow<'_, str>> {
         let s = &self.spec;
         Some(match label {
@@ -524,6 +567,9 @@ api_kind!(Service, rk_api_core::ServiceList, SERVICES {
     printer_table!();
     admission_variant!(Service);
     status_kind!(reset);
+
+    /// `serviceStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
     fn service_mut(&mut self) -> Option<&mut Service> {
         Some(self)
@@ -591,6 +637,10 @@ api_kind!(Secret, rk_api_core::SecretList, SECRETS {
         merge_secret_string_data(self);
     }
 
+    fn convert_incoming(&mut self) {
+        merge_secret_string_data(self);
+    }
+
     /// Pre-R2 objects may have been stored with `stringData`: fold it into
     /// `data` on every read so it is never returned and a later PATCH to
     /// `data` is applied on top of (not clobbered by) the legacy values.
@@ -633,6 +683,9 @@ api_kind!(Namespace, rk_api_core::NamespaceList, NAMESPACES {
     fn adopt_status(&mut self, new: &Self) {
         self.status.clone_from(&new.status);
     }
+
+    /// `namespaceStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
     fn deletable_on_update(&self) -> bool {
         self.spec.finalizers.is_empty()
@@ -731,6 +784,9 @@ api_kind!(Node, rk_api_core::NodeList, NODES {
     // Nodes register with their initial status (no reset on create).
     status_kind!();
 
+    /// `nodeStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
     fn field(&self, label: &str) -> Option<Cow<'_, str>> {
         (label == "spec.unschedulable").then(|| bool_str(self.spec.unschedulable))
     }
@@ -739,6 +795,9 @@ api_kind!(Node, rk_api_core::NodeList, NODES {
 api_kind!(PersistentVolume, rk_api_core::PersistentVolumeList, PERSISTENTVOLUMES {
     default_table!();
     status_kind!();
+
+    /// `persistentvolumeStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
     fn prepare_for_create(&mut self) {
         self.status = rk_api_core::PersistentVolumeStatus {
@@ -845,6 +904,9 @@ api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSIST
     admission_variant!(PersistentVolumeClaim);
     status_kind!();
 
+    /// `persistentvolumeclaimStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
     fn validate_update(&self, old: &Self) -> ErrorList {
         validate_pvc_update(self, old)
     }
@@ -886,6 +948,9 @@ api_kind!(LimitRange, rk_api_core::LimitRangeList, LIMITRANGES {
 api_kind!(ResourceQuota, rk_api_core::ResourceQuotaList, RESOURCEQUOTAS {
     default_table!();
     status_kind!(reset);
+
+    /// `resourcequotaStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 });
 
 /// Accumulates `ValidateObjectMetaUpdate` plus status count rules.
@@ -932,6 +997,9 @@ impl StatusRules {
 api_kind!(ReplicationController, rk_api_core::ReplicationControllerList, REPLICATIONCONTROLLERS {
     default_table!();
     status_kind!(reset);
+
+    /// `rcStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
     spec_eq!();
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -1020,6 +1088,11 @@ api_kind!(Deployment, rk_api_apps::DeploymentList, DEPLOYMENTS {
     printer_table!();
     admission_variant!(Deployment);
     status_kind!(reset);
+
+    /// `deploymentStatusStrategy`: `spec` and `metadata.labels` are reset;
+    /// the rest of the metadata (annotations, ...) stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> =
+        Some(&[&["spec"], &["metadata", "labels"]]);
     apps_scale!();
 
     /// `deploymentStrategy.PrepareForUpdate` (`strategy.go:117`): spec
@@ -1058,6 +1131,9 @@ api_kind!(ReplicaSet, rk_api_apps::ReplicaSetList, REPLICASETS {
     printer_table!();
     admission_variant!(ReplicaSet);
     status_kind!(reset);
+
+    /// `rsStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
     spec_eq!();
     apps_scale!();
 
@@ -1091,6 +1167,9 @@ api_kind!(DaemonSet, rk_api_apps::DaemonSetList, DAEMONSETS {
     printer_table!();
     admission_variant!(DaemonSet);
     status_kind!(reset);
+
+    /// `daemonSetStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
     spec_eq!();
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -1117,6 +1196,9 @@ api_kind!(StatefulSet, rk_api_apps::StatefulSetList, STATEFULSETS {
     );
     default_table!();
     status_kind!(reset);
+
+    /// `statefulSetStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
     spec_eq!();
     apps_scale!();
 
@@ -1240,6 +1322,9 @@ api_kind!(ClusterRoleBinding, rk_api_rbac::ClusterRoleBindingList, CLUSTERROLEBI
 api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
     default_table!();
     status_kind!(reset);
+
+    /// `ingressStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
     spec_eq!();
 });
 
@@ -1270,6 +1355,9 @@ api_kind!(ServiceCIDR, rk_api_networking::ServiceCIDRList, SERVICECIDRS {
 api_kind!(PodDisruptionBudget, rk_api_policy::PodDisruptionBudgetList, PODDISRUPTIONBUDGETS {
     default_table!();
     status_kind!(reset);
+
+    /// `podDisruptionBudgetStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
     spec_eq!();
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
@@ -1288,6 +1376,9 @@ api_kind!(HorizontalPodAutoscaler, rk_api_autoscaling::HorizontalPodAutoscalerLi
     defaults!(rk_api_autoscaling::defaults::apply_defaults_horizontal_pod_autoscaler);
     default_table!();
     status_kind!(reset);
+
+    /// `autoscalerStatusStrategy`: `spec` is reset; metadata stays writable.
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 });
 
 // ---------------------------------------------------------------------------

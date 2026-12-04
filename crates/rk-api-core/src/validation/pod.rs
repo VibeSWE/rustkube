@@ -37,7 +37,7 @@ pub const MIRROR_POD_ANNOTATION_KEY: &str = "kubernetes.io/config.mirror";
 pub const APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX: &str =
     "container.apparmor.security.beta.kubernetes.io/";
 /// `core.PodDeletionCost`.
-const POD_DELETION_COST: &str = "controller.kubernetes.io/pod-deletion-cost";
+pub const POD_DELETION_COST: &str = "controller.kubernetes.io/pod-deletion-cost";
 
 /// The subset of upstream `PodValidationOptions` whose answer differs
 /// between a Pod and a pod template; everything else follows the v1.37
@@ -59,6 +59,12 @@ pub struct PodValidationOptions {
     /// on update, when the *old* pod already held such a value (see
     /// [`Self::for_pod_update`]).
     pub allow_indivisible_hugepages: bool,
+    /// `opts.AllowInvalidPodDeletionCost`: skip the
+    /// `controller.kubernetes.io/pod-deletion-cost` check. Only ever `true`
+    /// on update / `/status` update when the *old* pod already persisted an
+    /// invalid deletion-cost annotation (`pkg/api/pod/util.go:498`, see
+    /// [`Self::for_pod_update`]).
+    pub allow_invalid_pod_deletion_cost: bool,
 }
 
 impl PodValidationOptions {
@@ -67,6 +73,7 @@ impl PodValidationOptions {
         resource_is_pod: true,
         allow_invalid_label_value_in_required_node_affinity: false,
         allow_indivisible_hugepages: false,
+        allow_invalid_pod_deletion_cost: false,
     };
     /// Options for an embedded `PodTemplateSpec` (Deployment, ReplicaSet,
     /// DaemonSet, StatefulSet, Job, PodTemplate, ...).
@@ -74,22 +81,64 @@ impl PodValidationOptions {
         resource_is_pod: false,
         allow_invalid_label_value_in_required_node_affinity: false,
         allow_indivisible_hugepages: false,
+        allow_invalid_pod_deletion_cost: false,
     };
 
     /// `GetValidationOptionsFromPodSpecAndMeta(new, old, ...)` for
     /// `ValidatePodUpdate`: [`Self::POD`], relaxed only for legacy values
-    /// the *old* spec already persisted, so an existing pod carrying them
-    /// can still take an image-only update or a scheduling-gate removal
-    /// while create stays strict.
+    /// the *old* pod already persisted, so an existing pod carrying them
+    /// can still take an image-only update, scheduling-gate removal or
+    /// `/status` update while create stays strict.
     #[must_use]
-    pub fn for_pod_update(old: &PodSpec) -> Self {
+    pub fn for_pod_update(old: &Pod) -> Self {
         Self {
             allow_invalid_label_value_in_required_node_affinity:
-                has_invalid_label_value_in_required_node_affinity(old),
-            allow_indivisible_hugepages: uses_indivisible_huge_pages_values(old),
+                has_invalid_label_value_in_required_node_affinity(&old.spec),
+            allow_indivisible_hugepages: uses_indivisible_huge_pages_values(&old.spec),
+            allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
+                old.metadata.annotations.as_ref(),
+            ),
             ..Self::POD
         }
     }
+
+    /// `GetValidationOptionsFromPodTemplate(new, old)` (`pkg/api/pod/util.go:667`)
+    /// for workload template updates: [`Self::TEMPLATE`], relaxed only for
+    /// legacy values the *old* template already persisted (invalid required
+    /// node-affinity label values, indivisible hugepages quantities, or an
+    /// invalid `controller.kubernetes.io/pod-deletion-cost` annotation).
+    #[must_use]
+    pub fn for_pod_template_update(old: &PodTemplateSpec) -> Self {
+        Self {
+            allow_invalid_label_value_in_required_node_affinity:
+                has_invalid_label_value_in_required_node_affinity(&old.spec),
+            allow_indivisible_hugepages: uses_indivisible_huge_pages_values(&old.spec),
+            allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
+                old.metadata.annotations.as_ref(),
+            ),
+            ..Self::TEMPLATE
+        }
+    }
+}
+
+/// `helper.GetDeletionCostFromPodAnnotations`
+/// (`pkg/apis/core/helper/helpers.go:529`): strict base-10 32-bit signed
+/// integer check matching upstream `validFirstDigit` +
+/// `strconv.ParseInt(value, 10, 32)`. Rejects leading `'+'` (e.g. `"+10"`)
+/// and leading zeros (e.g. `"008"`).
+fn is_valid_pod_deletion_cost(v: &str) -> bool {
+    let valid_first_digit = matches!(v.as_bytes().first(), Some(b'-' | b'1'..=b'9')) || v == "0";
+    valid_first_digit && v.parse::<i32>().is_ok()
+}
+
+/// `oldPodMeta` compatibility check in
+/// `GetValidationOptionsFromPodSpecAndMeta` (`pkg/api/pod/util.go:498`):
+/// `true` when existing annotations already carry an invalid
+/// `controller.kubernetes.io/pod-deletion-cost` value.
+fn has_invalid_pod_deletion_cost(annotations: Option<&BTreeMap<String, String>>) -> bool {
+    annotations
+        .and_then(|a| a.get(POD_DELETION_COST))
+        .is_some_and(|v| !is_valid_pod_deletion_cost(v))
 }
 
 /// `hasInvalidLabelValueInRequiredNodeAffinity`
@@ -2916,12 +2965,13 @@ pub fn validate_pod_spec_with_options(
 
 /// `ValidatePodSpecificAnnotations`: a mirror-pod annotation requires
 /// `spec.nodeName`, and `controller.kubernetes.io/pod-deletion-cost` is a
-/// 32-bit integer.
+/// strict 32-bit integer (unless `opts.allow_invalid_pod_deletion_cost`).
 #[must_use]
-pub fn validate_pod_specific_annotations(
+pub fn validate_pod_specific_annotations_with_options(
     annotations: Option<&BTreeMap<String, String>>,
     spec: &PodSpec,
     path: &FieldPath,
+    opts: PodValidationOptions,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
     let Some(a) = annotations else {
@@ -2936,22 +2986,45 @@ pub fn validate_pod_specific_annotations(
             ));
         }
     }
-    if let Some(v) = a.get(POD_DELETION_COST) {
-        if v.parse::<i32>().is_err() {
-            errs.push(FieldError::invalid(
-                &path.key(POD_DELETION_COST),
-                v,
-                "must be a 32bit integer",
-            ));
+    if !opts.allow_invalid_pod_deletion_cost {
+        if let Some(v) = a.get(POD_DELETION_COST) {
+            if !is_valid_pod_deletion_cost(v) {
+                errs.push(FieldError::invalid(
+                    &path.key(POD_DELETION_COST),
+                    v,
+                    "must be a 32bit integer",
+                ));
+            }
         }
     }
     errs
 }
 
+/// `ValidatePodSpecificAnnotations` with strict defaults
+/// ([`PodValidationOptions::POD`]).
+#[must_use]
+pub fn validate_pod_specific_annotations(
+    annotations: Option<&BTreeMap<String, String>>,
+    spec: &PodSpec,
+    path: &FieldPath,
+) -> ErrorList {
+    validate_pod_specific_annotations_with_options(
+        annotations,
+        spec,
+        path,
+        PodValidationOptions::POD,
+    )
+}
+
 /// `ValidatePodSpecificAnnotationUpdates`: the mirror-pod annotation and
 /// the legacy `container.apparmor.security.beta.kubernetes.io/*`
 /// annotations can neither be added, removed nor changed by an update.
-fn validate_pod_specific_annotation_updates(new: &Pod, old: &Pod, path: &FieldPath) -> ErrorList {
+#[must_use]
+pub fn validate_pod_specific_annotation_updates(
+    new: &Pod,
+    old: &Pod,
+    path: &FieldPath,
+) -> ErrorList {
     let mut errs = ErrorList::new();
     let empty = BTreeMap::new();
     let na = new.metadata.annotations.as_ref().unwrap_or(&empty);
@@ -2987,7 +3060,47 @@ fn validate_pod_specific_annotation_updates(new: &Pod, old: &Pod, path: &FieldPa
             ));
         }
     }
-    errs.append(validate_pod_specific_annotations(Some(na), &new.spec, path));
+    let opts = PodValidationOptions {
+        allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
+            old.metadata.annotations.as_ref(),
+        ),
+        ..PodValidationOptions::POD
+    };
+    errs.append(validate_pod_specific_annotations_with_options(
+        Some(na),
+        &new.spec,
+        path,
+        opts,
+    ));
+    errs
+}
+
+/// `ValidatePodTemplateSpec` (labels / annotations are reported on
+/// `<path>.labels` / `<path>.annotations`, without `metadata`, like
+/// upstream) with explicit [`PodValidationOptions`].
+#[must_use]
+pub fn validate_pod_template_spec_with_options(
+    t: &PodTemplateSpec,
+    opts: PodValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = validate_labels(t.metadata.labels.as_ref(), &path.child("labels"));
+    let ap = path.child("annotations");
+    errs.append(validate_annotations(t.metadata.annotations.as_ref(), &ap));
+    errs.append(validate_pod_specific_annotations_with_options(
+        t.metadata.annotations.as_ref(),
+        &t.spec,
+        &ap,
+        opts,
+    ));
+    let sp = path.child("spec");
+    errs.append(validate_pod_spec_with_options(&t.spec, opts, &sp));
+    if !t.spec.ephemeral_containers.is_empty() {
+        errs.push(FieldError::forbidden(
+            &sp.child("ephemeralContainers"),
+            "ephemeral containers not allowed in pod template",
+        ));
+    }
     errs
 }
 
@@ -2997,27 +3110,7 @@ fn validate_pod_specific_annotation_updates(new: &Pod, old: &Pod, path: &FieldPa
 /// `hostNetwork: true` template may leave `hostPort` unset.
 #[must_use]
 pub fn validate_pod_template_spec(t: &PodTemplateSpec, path: &FieldPath) -> ErrorList {
-    let mut errs = validate_labels(t.metadata.labels.as_ref(), &path.child("labels"));
-    let ap = path.child("annotations");
-    errs.append(validate_annotations(t.metadata.annotations.as_ref(), &ap));
-    errs.append(validate_pod_specific_annotations(
-        t.metadata.annotations.as_ref(),
-        &t.spec,
-        &ap,
-    ));
-    let sp = path.child("spec");
-    errs.append(validate_pod_spec_with_options(
-        &t.spec,
-        PodValidationOptions::TEMPLATE,
-        &sp,
-    ));
-    if !t.spec.ephemeral_containers.is_empty() {
-        errs.push(FieldError::forbidden(
-            &sp.child("ephemeralContainers"),
-            "ephemeral containers not allowed in pod template",
-        ));
-    }
-    errs
+    validate_pod_template_spec_with_options(t, PodValidationOptions::TEMPLATE, path)
 }
 
 /// `validateContainersOnlyForPod`: no leading / trailing whitespace in images.
@@ -3040,10 +3133,11 @@ fn validate_pod_metadata_and_spec(pod: &Pod, opts: PodValidationOptions) -> Erro
     let mp = FieldPath::new("metadata");
     let sp = FieldPath::new("spec");
     let mut errs = validate_object_meta(&pod.metadata, true, name_is_dns_subdomain, &mp);
-    errs.append(validate_pod_specific_annotations(
+    errs.append(validate_pod_specific_annotations_with_options(
         pod.metadata.annotations.as_ref(),
         &pod.spec,
         &mp.child("annotations"),
+        opts,
     ));
     errs.append(validate_pod_spec_with_options(&pod.spec, opts, &sp));
     if pod.spec.service_account_name.is_empty() {
@@ -3393,7 +3487,7 @@ pub fn validate_pod_update(new: &Pod, old: &Pod) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &mp);
     errs.append(validate_pod_metadata_and_spec(
         new,
-        PodValidationOptions::for_pod_update(&old.spec),
+        PodValidationOptions::for_pod_update(old),
     ));
     errs.append(validate_pod_specific_annotation_updates(
         new,

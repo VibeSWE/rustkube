@@ -18,12 +18,14 @@ use rk_api_apps::defaults::{
 };
 use rk_api_apps::validation::{
     ErrorList, FieldError, FieldErrorType as T, validate_daemon_set, validate_daemon_set_update,
-    validate_deployment, validate_deployment_update, validate_replica_set, validate_stateful_set,
-    validate_stateful_set_update,
+    validate_deployment, validate_deployment_update, validate_replica_set,
+    validate_replica_set_update, validate_stateful_set, validate_stateful_set_update,
 };
 use rk_api_core::core_v1::{
-    PersistentVolumeClaim, TypedLocalObjectReference, TypedObjectReference, VolumeMount,
+    PersistentVolumeClaim, PodTemplateSpec, TypedLocalObjectReference, TypedObjectReference,
+    VolumeMount,
 };
+use rk_api_core::validation::POD_DELETION_COST;
 use rk_api_meta::{IntOrString, LabelSelector, TypeMeta};
 
 fn tables() -> wire::Tables {
@@ -720,4 +722,99 @@ fn stateful_set_claim_template_data_sources() {
         errs.as_slice().first().map(FieldError::body).as_deref(),
         Some("Invalid value: {}: may not be specified when dataSourceRef.namespace is specified")
     );
+}
+
+#[test]
+fn workload_template_pod_deletion_cost_update_compat() {
+    let cost_field = format!("spec.template.annotations[{POD_DELETION_COST}]");
+    let set_cost = |t: &mut PodTemplateSpec, v: &str| {
+        t.metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(POD_DELETION_COST.to_owned(), v.to_owned());
+    };
+    let replica_set = || {
+        let mut rs = ReplicaSet {
+            metadata: fixtures::meta("web-abc", "default", &[]),
+            spec: ReplicaSetSpec {
+                selector: selector(),
+                template: fixtures::pod_template(),
+                ..ReplicaSetSpec::default()
+            },
+            ..ReplicaSet::default()
+        };
+        apply_defaults_replica_set(&mut rs);
+        rs
+    };
+
+    for legacy in ["+10", "008", "invalid"] {
+        // Deployment: strict on create and clean->bad update; compat on legacy update.
+        let mut d = deployment();
+        set_cost(&mut d.spec.template, legacy);
+        assert_only(&validate_deployment(&d), T::Invalid, &cost_field);
+        let clean_d = deployment();
+        assert_only(
+            &validate_deployment_update(&d, &clean_d),
+            T::Invalid,
+            &cost_field,
+        );
+        let mut d_scaled = d.clone();
+        d_scaled.spec.replicas = Some(3);
+        let errs = validate_deployment_update(&d_scaled, &d);
+        assert!(errs.is_empty(), "deployment legacy {legacy}: {errs}");
+
+        // ReplicaSet: strict on create and clean->bad update; compat on legacy update.
+        let mut rs = replica_set();
+        set_cost(&mut rs.spec.template, legacy);
+        assert_only(&validate_replica_set(&rs), T::Invalid, &cost_field);
+        let clean_rs = replica_set();
+        assert_only(
+            &validate_replica_set_update(&rs, &clean_rs),
+            T::Invalid,
+            &cost_field,
+        );
+        let mut rs_scaled = rs.clone();
+        rs_scaled.spec.replicas = Some(4);
+        let errs = validate_replica_set_update(&rs_scaled, &rs);
+        assert!(errs.is_empty(), "replicaset legacy {legacy}: {errs}");
+
+        // DaemonSet: strict on create and clean->bad update; compat on legacy update.
+        let mut ds = daemon_set();
+        set_cost(&mut ds.spec.template, legacy);
+        assert_only(&validate_daemon_set(&ds), T::Invalid, &cost_field);
+        let clean_ds = daemon_set();
+        assert_only(
+            &validate_daemon_set_update(&ds, &clean_ds),
+            T::Invalid,
+            &cost_field,
+        );
+        let mut ds_upd = ds.clone();
+        ds_upd.spec.min_ready_seconds = 5;
+        let errs = validate_daemon_set_update(&ds_upd, &ds);
+        assert!(errs.is_empty(), "daemonset legacy {legacy}: {errs}");
+
+        // StatefulSet: strict on create and clean->bad update; compat on legacy update,
+        // without disabling unrelated template validation.
+        let mut ss = stateful_set();
+        set_cost(&mut ss.spec.template, legacy);
+        assert_only(&validate_stateful_set(&ss), T::Invalid, &cost_field);
+        let clean_ss = stateful_set();
+        assert_only(
+            &validate_stateful_set_update(&ss, &clean_ss),
+            T::Invalid,
+            &cost_field,
+        );
+        let mut ss_scaled = ss.clone();
+        ss_scaled.spec.replicas = Some(2);
+        let errs = validate_stateful_set_update(&ss_scaled, &ss);
+        assert!(errs.is_empty(), "statefulset legacy {legacy}: {errs}");
+
+        let mut ss_bad_tpl = ss.clone();
+        ss_bad_tpl.spec.template.spec.restart_policy = "Never".into();
+        let errs = validate_stateful_set_update(&ss_bad_tpl, &ss);
+        assert!(
+            errs.contains(T::NotSupported, "spec.template.spec.restartPolicy"),
+            "statefulset unrelated invalid edit {legacy}: {errs}"
+        );
+    }
 }

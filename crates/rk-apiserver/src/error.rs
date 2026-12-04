@@ -12,15 +12,27 @@ use rk_api_meta::{GroupResource, Status, StatusCause, StatusDetails};
 use rk_store_api::StoreError;
 use rk_wire::WireError;
 
-/// Pipeline error: an 8-byte pointer to the upstream [`Status`].
-pub struct ApiError(Box<Status>);
+/// Pipeline error: an 8-byte pointer to the upstream [`Status`] (plus an
+/// internal, never-serialized storage-race marker).
+pub struct ApiError(Box<Inner>);
+
+struct Inner {
+    status: Status,
+    /// The target object's storage state changed under a pinned write
+    /// (CAS revision mismatch, deleted, or created concurrently): see
+    /// [`ApiError::is_storage_race`].
+    race: bool,
+}
 
 const _: () = assert!(core::mem::size_of::<ApiError>() <= 24);
 
 #[cold]
 #[inline(never)]
 fn boxed(status: Status) -> ApiError {
-    ApiError(Box::new(status))
+    ApiError(Box::new(Inner {
+        status,
+        race: false,
+    }))
 }
 
 /// `schema.GroupResource` for a registered resource.
@@ -41,31 +53,49 @@ impl ApiError {
     /// The HTTP status code.
     #[must_use]
     pub fn code(&self) -> u16 {
-        u16::try_from(self.0.code).unwrap_or(500)
+        u16::try_from(self.0.status.code).unwrap_or(500)
     }
 
     /// The `metav1.StatusReason`.
     #[must_use]
     pub fn reason(&self) -> &str {
-        &self.0.reason
+        &self.0.status.reason
     }
 
     /// The human-readable message.
     #[must_use]
     pub fn message(&self) -> &str {
-        &self.0.message
+        &self.0.status.message
     }
 
     /// Borrows the wire [`Status`].
     #[must_use]
     pub fn status(&self) -> &Status {
-        &self.0
+        &self.0.status
     }
 
     /// Consumes into the wire [`Status`].
     #[must_use]
     pub fn into_status(self) -> Status {
-        *self.0
+        self.0.status
+    }
+
+    /// Marks a storage race on the target object itself: a CAS write
+    /// pinned to a revision that is no longer current (`409`), the object
+    /// deleted since (`404`), or created since by a create-on-write
+    /// (`409 AlreadyExists`). Only such errors may be retried by
+    /// re-reading (server-side apply); admission / validation errors with
+    /// the same codes (e.g. `NamespaceLifecycle`'s `404`) never are.
+    #[must_use]
+    pub(crate) fn storage_race(mut self) -> Self {
+        self.0.race = true;
+        self
+    }
+
+    /// `true` for an error marked by [`Self::storage_race`].
+    #[must_use]
+    pub fn is_storage_race(&self) -> bool {
+        self.0.race
     }
 
     /// `errors.NewNotFound`.
@@ -316,16 +346,17 @@ impl ApiError {
 impl fmt::Debug for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiError")
-            .field("code", &self.0.code)
-            .field("reason", &self.0.reason)
-            .field("message", &self.0.message)
+            .field("code", &self.0.status.code)
+            .field("reason", &self.0.status.reason)
+            .field("message", &self.0.status.message)
             .finish()
     }
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}): {}", self.0.code, self.0.reason, self.0.message)
+        let s = &self.0.status;
+        write!(f, "{} ({}): {}", s.code, s.reason, s.message)
     }
 }
 

@@ -266,6 +266,7 @@ pub(crate) fn poll_once_then_drop<S: KvStore>(
         content_type: "application/json",
         body: &raw,
         identity: &id,
+        user_agent: "",
         raw_items: false,
     };
     let fut = pin!(a.handle(&r));

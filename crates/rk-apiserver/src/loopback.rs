@@ -202,6 +202,7 @@ where
             content_type,
             body,
             identity,
+            user_agent: &ctx.user_agent,
             raw_items,
         };
         self.pipeline.handle(&req).await

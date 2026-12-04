@@ -19,10 +19,14 @@
 //! patch never touches the original (atomicity) and no subtree is ever
 //! deep-copied twice (peak extra memory = overlay + one result arena).
 //!
-//! Server-side apply (`application/apply-patch+yaml`) and the typed
-//! `FromUnstructured` decode that follows a strategic merge upstream (which
-//! turns field type errors into `422 Invalid` on field `patch`) belong to the
-//! request pipeline, not to this crate.
+//! Server-side apply (`application/apply-patch+yaml`) lives in [`smd`]: a
+//! clean-room structured merge diff (field sets with the exact `FieldsV1`
+//! encoding, schema-directed merge / compare / prune) plus the
+//! `managedFields` field manager ([`smd::apply`], [`smd::track_update`]).
+//! [`yaml`] is the bounded, fail-closed YAML decoder for apply bodies. The
+//! typed `FromUnstructured` decode that follows a strategic merge upstream
+//! (which turns field type errors into `422 Invalid` on field `patch`)
+//! belongs to the request pipeline.
 //!
 //! Zero async, zero I/O, zero `unsafe`; dependencies are the Tier-0 arena DOM
 //! and generated API-group tables only.
@@ -45,8 +49,10 @@ pub mod json_patch;
 pub mod merge_patch;
 mod ov;
 pub mod registry;
+pub mod smd;
 pub mod strategic_merge;
 pub mod validation;
+pub mod yaml;
 
 pub use error::{GENERIC_422_MESSAGE, PatchError, PatchErrorKind};
 pub use registry::{BUILTIN, BUILTIN_GROUPS, GroupTables, MessageDescriptor, Registry};

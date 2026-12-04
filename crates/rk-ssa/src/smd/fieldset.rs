@@ -1,0 +1,558 @@
+//! Field paths and field sets (`sigs.k8s.io/structured-merge-diff/v6/fieldpath`)
+//! with the exact `FieldsV1` wire encoding.
+//!
+//! A [`FieldSet`] is a trie: `members` are the path elements that are
+//! themselves in the set, `children` the sub-sets below a path element. The
+//! `FieldsV1` JSON form writes, at every level and in path-element order
+//! ([`PathElement`]'s `Ord`, the upstream `PathElement.Compare`), one key
+//! per element: `f:<name>` (struct / map field), `k:<sorted JSON object>`
+//! (associative-list key), `v:<JSON value>` (set value) or `i:<index>`,
+//! whose value is `{}` for a bare member, the child object for a child, and
+//! the child object led by `".": {}` when the element is both.
+
+use core::cmp::Ordering;
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+
+use rk_dyndoc::ParseLimits;
+
+use super::value::{Value, compare};
+
+/// One step of a field path.
+#[derive(Clone, Debug)]
+pub enum PathElement {
+    /// Struct field or map key (`f:`).
+    Field(String),
+    /// Associative-list element key fields, sorted by name (`k:`).
+    Key(Vec<(String, Value)>),
+    /// Set element value (`v:`).
+    Value(Value),
+    /// List index (`i:`).
+    Index(i64),
+}
+
+const fn pe_rank(pe: &PathElement) -> u8 {
+    match pe {
+        PathElement::Field(_) => 0,
+        PathElement::Key(_) => 1,
+        PathElement::Value(_) => 2,
+        PathElement::Index(_) => 3,
+    }
+}
+
+fn key_cmp(a: &[(String, Value)], b: &[(String, Value)]) -> Ordering {
+    for ((na, va), (nb, vb)) in a.iter().zip(b) {
+        let c = na.cmp(nb).then_with(|| compare(va, vb));
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of [`PathElement`] comparisons on this thread (complexity
+    /// regression tests of the list walkers).
+    pub(crate) static PE_COMPARISONS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+impl Ord for PathElement {
+    fn cmp(&self, other: &Self) -> Ordering {
+        #[cfg(test)]
+        PE_COMPARISONS.with(|c| c.set(c.get() + 1));
+        match (self, other) {
+            (Self::Field(a), Self::Field(b)) => a.cmp(b),
+            (Self::Key(a), Self::Key(b)) => key_cmp(a, b),
+            (Self::Value(a), Self::Value(b)) => compare(a, b),
+            (Self::Index(a), Self::Index(b)) => a.cmp(b),
+            _ => pe_rank(self).cmp(&pe_rank(other)),
+        }
+    }
+}
+
+impl PartialOrd for PathElement {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for PathElement {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for PathElement {}
+
+impl PathElement {
+    /// A field element.
+    #[must_use]
+    pub fn field(name: &str) -> Self {
+        Self::Field(name.to_owned())
+    }
+
+    /// `PathElement.String()` (`.name`, `[k=v,...]`, `[=v]`, `[i]`).
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            Self::Field(n) => format!(".{n}"),
+            Self::Key(kv) => {
+                let parts: Vec<String> = kv
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.to_go_string()))
+                    .collect();
+                format!("[{}]", parts.join(","))
+            }
+            Self::Value(v) => format!("[={}]", v.to_go_string()),
+            Self::Index(i) => format!("[{i}]"),
+        }
+    }
+
+    /// The `FieldsV1` key of this element.
+    #[must_use]
+    pub fn serialize(&self) -> String {
+        match self {
+            Self::Field(n) => format!("f:{n}"),
+            Self::Key(kv) => {
+                let mut out = b"k:{".to_vec();
+                for (i, (k, v)) in kv.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    rk_api_meta::write_json_string(k, &mut out);
+                    out.push(b':');
+                    v.write_json(&mut out);
+                }
+                out.push(b'}');
+                String::from_utf8_lossy(&out).into_owned()
+            }
+            Self::Value(v) => {
+                let mut out = b"v:".to_vec();
+                v.write_json(&mut out);
+                String::from_utf8_lossy(&out).into_owned()
+            }
+            Self::Index(i) => format!("i:{i}"),
+        }
+    }
+
+    /// `DeserializePathElement`: every key is `<type>:<rest>`. A key
+    /// without the `:` delimiter (`"f-data"`) is malformed (an error, so the
+    /// whole `FieldsV1` is rejected rather than a path silently dropped);
+    /// `Ok(None)` for a properly delimited but unknown type (`x:...`, kept
+    /// for a future version and dropped like upstream).
+    pub fn deserialize(s: &str) -> Result<Option<Self>, String> {
+        let b = s.as_bytes();
+        let (Some(&kind), Some(&sep)) = (b.first(), b.get(1)) else {
+            return Err("key must be 2 characters long".to_owned());
+        };
+        if sep != b':' {
+            return Err(format!("missing colon: {s}"));
+        }
+        // Both bytes are ASCII (`sep` is `:`; a non-ASCII lead byte is an
+        // unknown type), so the split lands on a char boundary.
+        let Some(rest) = s.get(2..) else {
+            return Ok(None);
+        };
+        let prefix = kind;
+        let json = |r: &str| {
+            Value::from_json(r.as_bytes(), ParseLimits::default()).map_err(|e| e.to_string())
+        };
+        match prefix {
+            b'f' => Ok(Some(Self::Field(rest.to_owned()))),
+            b'v' => Ok(Some(Self::Value(json(rest)?))),
+            b'i' => rest
+                .parse::<i64>()
+                .map(|i| Some(Self::Index(i)))
+                .map_err(|e| e.to_string()),
+            b'k' => match json(rest)? {
+                Value::Map(m) => Ok(Some(Self::Key(m.into_iter().collect()))),
+                _ => Err(format!("expected a JSON object key, got {rest}")),
+            },
+            _ => Ok(None),
+        }
+    }
+}
+
+/// A path (sequence of [`PathElement`]s).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Path(pub Vec<PathElement>);
+
+impl fmt::Display for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for pe in &self.0 {
+            f.write_str(&pe.render())?;
+        }
+        Ok(())
+    }
+}
+
+/// A set of field paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldSet {
+    members: BTreeSet<PathElement>,
+    children: BTreeMap<PathElement, FieldSet>,
+}
+
+impl FieldSet {
+    /// The empty set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// No member at any depth.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty() && self.children.values().all(Self::is_empty)
+    }
+
+    /// Inserts `path` (the empty path is ignored).
+    pub fn insert(&mut self, path: &[PathElement]) {
+        match path {
+            [] => {}
+            [last] => {
+                self.members.insert(last.clone());
+            }
+            [first, rest @ ..] => self.children.entry(first.clone()).or_default().insert(rest),
+        }
+    }
+
+    /// `true` when `path` is a member.
+    #[must_use]
+    pub fn has(&self, path: &[PathElement]) -> bool {
+        match path {
+            [] => false,
+            [last] => self.members.contains(last),
+            [first, rest @ ..] => self.children.get(first).is_some_and(|c| c.has(rest)),
+        }
+    }
+
+    /// `true` when `pe` is a member at this level.
+    #[must_use]
+    pub fn has_member(&self, pe: &PathElement) -> bool {
+        self.members.contains(pe)
+    }
+
+    /// The child set below `pe` (`WithPrefix`).
+    #[must_use]
+    pub fn child(&self, pe: &PathElement) -> Option<&Self> {
+        self.children.get(pe).filter(|c| !c.is_empty())
+    }
+
+    /// Members at this level.
+    pub fn members(&self) -> impl Iterator<Item = &PathElement> {
+        self.members.iter()
+    }
+
+    /// Children at this level.
+    pub fn children(&self) -> impl Iterator<Item = (&PathElement, &Self)> {
+        self.children.iter()
+    }
+
+    pub(crate) fn insert_member(&mut self, pe: PathElement) {
+        self.members.insert(pe);
+    }
+
+    pub(crate) fn set_child(&mut self, pe: PathElement, child: Self) {
+        if child.is_empty() {
+            self.children.remove(&pe);
+        } else {
+            self.children.insert(pe, child);
+        }
+    }
+
+    /// `s ∪ o`.
+    #[must_use]
+    pub fn union(&self, o: &Self) -> Self {
+        let mut out = self.clone();
+        out.members.extend(o.members.iter().cloned());
+        for (pe, c) in &o.children {
+            let merged = match out.children.get(pe) {
+                Some(mine) => mine.union(c),
+                None => c.clone(),
+            };
+            out.set_child(pe.clone(), merged);
+        }
+        out
+    }
+
+    /// `s − o` (exact paths; children of removed members survive).
+    #[must_use]
+    pub fn difference(&self, o: &Self) -> Self {
+        let mut out = Self::new();
+        out.members = self.members.difference(&o.members).cloned().collect();
+        for (pe, c) in &self.children {
+            let rest = match o.children.get(pe) {
+                Some(oc) => c.difference(oc),
+                None => c.clone(),
+            };
+            out.set_child(pe.clone(), rest);
+        }
+        out
+    }
+
+    /// `s ∩ o`.
+    #[must_use]
+    pub fn intersection(&self, o: &Self) -> Self {
+        let mut out = Self::new();
+        out.members = self.members.intersection(&o.members).cloned().collect();
+        for (pe, c) in &self.children {
+            if let Some(oc) = o.children.get(pe) {
+                out.set_child(pe.clone(), c.intersection(oc));
+            }
+        }
+        out
+    }
+
+    /// `RecursiveDifference`: removes every path of `o` together with
+    /// everything below a member of `o`.
+    #[must_use]
+    pub fn recursive_difference(&self, o: &Self) -> Self {
+        let mut out = Self::new();
+        out.members = self.members.difference(&o.members).cloned().collect();
+        for (pe, c) in &self.children {
+            if o.members.contains(pe) {
+                continue;
+            }
+            let rest = match o.children.get(pe) {
+                Some(oc) => c.recursive_difference(oc),
+                None => c.clone(),
+            };
+            out.set_child(pe.clone(), rest);
+        }
+        out
+    }
+
+    /// Keeps only the top-level field elements for which `keep` holds
+    /// (with everything below them).
+    #[must_use]
+    pub fn filter_top(&self, keep: impl Fn(&PathElement) -> bool) -> Self {
+        let mut out = Self::new();
+        out.members = self.members.iter().filter(|p| keep(p)).cloned().collect();
+        for (pe, c) in &self.children {
+            if keep(pe) {
+                out.set_child(pe.clone(), c.clone());
+            }
+        }
+        out
+    }
+
+    /// Every member path in `Set.Iterate` order (members of a level, then
+    /// its children recursively).
+    #[must_use]
+    pub fn paths(&self) -> Vec<Path> {
+        let mut out = Vec::new();
+        self.collect_paths(&mut Vec::new(), &mut out);
+        out
+    }
+
+    fn collect_paths(&self, prefix: &mut Vec<PathElement>, out: &mut Vec<Path>) {
+        for m in &self.members {
+            let mut p = prefix.clone();
+            p.push(m.clone());
+            out.push(Path(p));
+        }
+        for (pe, c) in &self.children {
+            prefix.push(pe.clone());
+            c.collect_paths(prefix, out);
+            prefix.pop();
+        }
+    }
+
+    /// The `FieldsV1` JSON encoding (`Set.ToJSON`).
+    #[must_use]
+    pub fn to_fields_v1(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        self.emit(false, &mut out);
+        out
+    }
+
+    fn emit(&self, is_member: bool, out: &mut Vec<u8>) {
+        out.push(b'{');
+        let mut first = true;
+        let mut sep = |out: &mut Vec<u8>| {
+            if !core::mem::replace(&mut first, false) {
+                out.push(b',');
+            }
+        };
+        if is_member {
+            sep(out);
+            out.extend_from_slice(br#"".":{}"#);
+        }
+        let mut members = self.members.iter().peekable();
+        let mut children = self
+            .children
+            .iter()
+            .filter(|(_, c)| !c.is_empty())
+            .peekable();
+        loop {
+            let order = match (members.peek(), children.peek()) {
+                (None, None) => break,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(m), Some((c, _))) => (*m).cmp(*c),
+            };
+            sep(out);
+            match order {
+                Ordering::Less => {
+                    if let Some(m) = members.next() {
+                        rk_api_meta::write_json_string(&m.serialize(), out);
+                        out.extend_from_slice(b":{}");
+                    }
+                }
+                Ordering::Greater => {
+                    if let Some((pe, c)) = children.next() {
+                        rk_api_meta::write_json_string(&pe.serialize(), out);
+                        out.push(b':');
+                        c.emit(false, out);
+                    }
+                }
+                Ordering::Equal => {
+                    members.next();
+                    if let Some((pe, c)) = children.next() {
+                        rk_api_meta::write_json_string(&pe.serialize(), out);
+                        out.push(b':');
+                        c.emit(true, out);
+                    }
+                }
+            }
+        }
+        out.push(b'}');
+    }
+
+    /// Decodes a `FieldsV1` JSON object (`Set.FromJSON`).
+    pub fn from_fields_v1(raw: &[u8]) -> Result<Self, String> {
+        let v = Value::from_json(raw, ParseLimits::default()).map_err(|e| e.to_string())?;
+        match &v {
+            Value::Map(_) => Ok(read_level(&v)?.0.unwrap_or_default()),
+            Value::Null => Ok(Self::new()),
+            _ => Err("FieldsV1 must be a JSON object".to_owned()),
+        }
+    }
+}
+
+/// `readIterV1`: the child set of one object and whether the object marks
+/// its own element as a member.
+fn read_level(v: &Value) -> Result<(Option<FieldSet>, bool), String> {
+    let Value::Map(m) = v else {
+        return Err("FieldsV1 entries must be JSON objects".to_owned());
+    };
+    let mut set: Option<FieldSet> = None;
+    let mut is_member = false;
+    for (k, child) in m {
+        if k == "." {
+            is_member = true;
+            continue;
+        }
+        let Some(pe) = PathElement::deserialize(k)? else {
+            continue;
+        };
+        let (grand, child_member) = read_level(child)?;
+        let s = set.get_or_insert_with(FieldSet::new);
+        if child_member {
+            s.insert_member(pe.clone());
+        }
+        if let Some(g) = grand {
+            s.set_child(pe, g);
+        }
+    }
+    if set.is_none() {
+        is_member = true;
+    }
+    Ok((set, is_member))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(n: &str) -> PathElement {
+        PathElement::field(n)
+    }
+
+    #[test]
+    fn fields_v1_canonical_order_and_markers() {
+        let mut s = FieldSet::new();
+        s.insert(&[f("spec"), f("replicas")]);
+        let key = PathElement::Key(vec![("name".into(), Value::Str("app".into()))]);
+        s.insert(&[f("spec"), f("containers"), key.clone()]);
+        s.insert(&[f("spec"), f("containers"), key, f("image")]);
+        s.insert(&[f("metadata"), f("labels"), f("a")]);
+        s.insert(&[
+            f("metadata"),
+            f("finalizers"),
+            PathElement::Value(Value::Str("x".into())),
+        ]);
+        let json = String::from_utf8(s.to_fields_v1()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"f:metadata":{"f:finalizers":{"v:\"x\"":{}},"f:labels":{"f:a":{}}},"f:spec":{"f:containers":{"k:{\"name\":\"app\"}":{".":{},"f:image":{}}},"f:replicas":{}}}"#
+        );
+        let back = FieldSet::from_fields_v1(json.as_bytes()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.to_fields_v1(), json.as_bytes());
+    }
+
+    #[test]
+    fn set_algebra() {
+        let mut a = FieldSet::new();
+        a.insert(&[f("a"), f("b")]);
+        a.insert(&[f("a")]);
+        a.insert(&[f("c")]);
+        let mut b = FieldSet::new();
+        b.insert(&[f("a")]);
+        let d = a.difference(&b);
+        assert!(d.has(&[f("a"), f("b")]) && !d.has(&[f("a")]) && d.has(&[f("c")]));
+        let r = a.recursive_difference(&b);
+        assert!(!r.has(&[f("a"), f("b")]) && r.has(&[f("c")]));
+        let i = a.intersection(&b);
+        assert!(i.has(&[f("a")]) && !i.has(&[f("c")]));
+        assert_eq!(a.union(&b), a);
+        assert_eq!(
+            a.paths()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [".a", ".c", ".a.b"]
+        );
+    }
+
+    #[test]
+    fn fields_v1_keys_require_the_colon_delimiter() {
+        // A malformed key is an error (PUT then falls back to the live
+        // ownership) instead of a silently dropped path.
+        let err = FieldSet::from_fields_v1(br#"{"f-data":{}}"#).unwrap_err();
+        assert_eq!(err, "missing colon: f-data");
+        assert!(FieldSet::from_fields_v1(br#"{"f:a":{"fx":{}}}"#).is_err());
+        assert!(FieldSet::from_fields_v1(br#"{"f":{}}"#).is_err());
+        // A properly delimited unknown type is ignored (future versions).
+        let s = FieldSet::from_fields_v1(br#"{"f:a":{},"x:future":{}}"#).unwrap();
+        let mut want = FieldSet::new();
+        want.insert(&[f("a")]);
+        assert_eq!(s, want);
+        assert_eq!(PathElement::deserialize("x:").unwrap(), None);
+        assert_eq!(
+            PathElement::deserialize("f:").unwrap(),
+            Some(PathElement::field(""))
+        );
+    }
+
+    #[test]
+    fn path_rendering() {
+        let p = Path(vec![
+            f("spec"),
+            f("ports"),
+            PathElement::Key(vec![
+                ("containerPort".into(), Value::Int(80)),
+                ("protocol".into(), Value::Str("TCP".into())),
+            ]),
+            PathElement::Value(Value::Str("v".into())),
+            PathElement::Index(3),
+        ]);
+        assert_eq!(
+            p.to_string(),
+            r#".spec.ports[containerPort=80,protocol="TCP"][="v"][3]"#
+        );
+    }
+}
