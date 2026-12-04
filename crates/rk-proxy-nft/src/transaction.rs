@@ -1,0 +1,720 @@
+//! High-level transactional `nf_tables` IR (`NftOp`, `NftTransaction`) and
+//! encoder bridging [`crate::applier`] with both [`crate::NetlinkNftBackend`]
+//! and [`crate::FakeNftBackend`].
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use rk_proxy_model::{BackendEndpoint, DispatchKey, IpFamily, Protocol};
+
+use crate::error::{NftError, NftErrorKind};
+use crate::wire::{
+    BaseChainHook, FinalizedBatch, MAX_SET_ELEM_LIST_BYTES, MAX_SET_ELEMS_PER_MSG,
+    NFNL_BATCH_END_LEN, NFPROTO_INET, NftBatch, NftExpr, SetElem, SetSpec,
+};
+
+/// Default private `nf_tables` table name owned exclusively by `rk-proxy`.
+pub const RUSTKUBE_TABLE: &str = "rustkube_proxy";
+
+/// Tailscale-disjoint `nf_tables` base-chain priorities (deterministic ordering
+/// independent of table/chain registration order vs Tailscale's `-100` / `100` NAT hooks).
+///
+/// * `mangle_forward = -150`: SYN-only TCP MSS clamp on `tailscale0`.
+/// * `prerouting / output = -110`: dstnat, deterministically offset from Tailscale's `-100`.
+/// * `filter_prerouting / filter_output = 0`: 0-endpoint REJECT / Local DROP.
+/// * `postrouting = 110`: hairpin & scoped `0x4000` masquerade, deterministically offset from
+///   Tailscale's `100` (and strictly `< 150`).
+pub const PRIO_MANGLE_FORWARD: i32 = -150;
+/// Destination NAT base-chain priority (`-110`, disjoint from Tailscale's `-100`).
+pub const PRIO_DSTNAT: i32 = -110;
+/// Filter base-chain priority (`0`).
+pub const PRIO_FILTER: i32 = 0;
+/// Source NAT base-chain priority (`110`, disjoint from Tailscale's `100` and `< 150`).
+pub const PRIO_SRCNAT: i32 = 110;
+
+/// Single atomic operation inside an [`NftTransaction`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NftOp {
+    /// `NFT_MSG_NEWTABLE`.
+    AddTable {
+        /// Netfilter family (`NFPROTO_INET`).
+        family: u8,
+        /// Table name.
+        name: String,
+    },
+    /// `NFT_MSG_DELTABLE`.
+    DeleteTable {
+        /// Netfilter family (`NFPROTO_INET`).
+        family: u8,
+        /// Table name.
+        name: String,
+    },
+    /// `NFT_MSG_NEWCHAIN` (hooked base chain).
+    AddBaseChain {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Chain name.
+        name: String,
+        /// Hook parameters.
+        hook: BaseChainHook,
+    },
+    /// `NFT_MSG_NEWCHAIN` (regular jump/goto target chain).
+    AddRegularChain {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Chain name.
+        name: String,
+    },
+    /// `NFT_MSG_DELCHAIN`.
+    DeleteChain {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Chain name.
+        name: String,
+    },
+    /// `NFT_MSG_DELRULE` (flush all rules in `chain`).
+    FlushChain {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Chain name.
+        chain: String,
+    },
+    /// `NFT_MSG_NEWSET`.
+    AddSet {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Set/map specification.
+        spec: SetSpec,
+    },
+    /// `NFT_MSG_DELSET`.
+    DeleteSet {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Set/map name.
+        name: String,
+    },
+    /// `NFT_MSG_NEWSETELEM`.
+    AddSetElems {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Set/map name.
+        set: String,
+        /// Elements to insert or replace.
+        elems: Vec<SetElem>,
+    },
+    /// `NFT_MSG_DELSETELEM`.
+    DeleteSetElems {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Set/map name.
+        set: String,
+        /// Keys to delete.
+        keys: Vec<Vec<u8>>,
+    },
+    /// `NFT_MSG_DELSETELEM` without element list (flushes all elements from `set` in place).
+    FlushSet {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Set/map name.
+        set: String,
+    },
+    /// `NFT_MSG_NEWRULE`.
+    AddRule {
+        /// Netfilter family.
+        family: u8,
+        /// Table name.
+        table: String,
+        /// Chain name.
+        chain: String,
+        /// Ordered rule expressions.
+        exprs: Vec<NftExpr>,
+    },
+}
+
+/// Ordered sequence of [`NftOp`]s committed inside one atomic `NFNL_MSG_BATCH_BEGIN..END`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NftTransaction {
+    /// Operations executed in order inside one kernel transaction.
+    pub ops: Vec<NftOp>,
+}
+
+impl NftTransaction {
+    /// Creates an empty transaction.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { ops: Vec::new() }
+    }
+
+    /// Returns `true` when the transaction contains zero operations.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Number of netlink operations in this transaction.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Appends one [`NftOp`].
+    pub fn push(&mut self, op: NftOp) {
+        self.ops.push(op);
+    }
+
+    /// Counts total set elements added and removed across this transaction.
+    #[must_use]
+    pub fn element_counts(&self) -> (usize, usize) {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for op in &self.ops {
+            match op {
+                NftOp::AddSetElems { elems, .. } => added += elems.len(),
+                NftOp::DeleteSetElems { keys, .. } => removed += keys.len(),
+                _ => {}
+            }
+        }
+        (added, removed)
+    }
+
+    /// Encodes this transaction into a finalized `NETLINK_NETFILTER` wire batch.
+    pub fn encode(&self, expected_genid: Option<u32>) -> Result<FinalizedBatch, NftError> {
+        let mut batch = NftBatch::with_expected_genid(expected_genid);
+        for op in &self.ops {
+            encode_op_into_batch(&mut batch, op)?;
+        }
+        batch.finalize()
+    }
+}
+
+pub(crate) fn encode_op_into_batch(batch: &mut NftBatch, op: &NftOp) -> Result<(), NftError> {
+    match op {
+        NftOp::AddTable { family, name } => {
+            batch.add_table(*family, name)?;
+        }
+        NftOp::DeleteTable { family, name } => {
+            batch.delete_table(*family, name)?;
+        }
+        NftOp::AddBaseChain {
+            family,
+            table,
+            name,
+            hook,
+        } => {
+            batch.add_base_chain(*family, table, name, hook)?;
+        }
+        NftOp::AddRegularChain {
+            family,
+            table,
+            name,
+        } => {
+            batch.add_regular_chain(*family, table, name)?;
+        }
+        NftOp::DeleteChain {
+            family,
+            table,
+            name,
+        } => {
+            batch.delete_chain(*family, table, name)?;
+        }
+        NftOp::FlushChain {
+            family,
+            table,
+            chain,
+        } => {
+            batch.flush_chain(*family, table, chain)?;
+        }
+        NftOp::AddSet {
+            family,
+            table,
+            spec,
+        } => {
+            batch.add_set(*family, table, spec)?;
+        }
+        NftOp::DeleteSet {
+            family,
+            table,
+            name,
+        } => {
+            batch.delete_set(*family, table, name)?;
+        }
+        NftOp::AddSetElems {
+            family,
+            table,
+            set,
+            elems,
+        } => {
+            batch.add_set_elems(*family, table, set, elems)?;
+        }
+        NftOp::DeleteSetElems {
+            family,
+            table,
+            set,
+            keys,
+        } => {
+            batch.delete_set_elems(*family, table, set, keys)?;
+        }
+        NftOp::FlushSet { family, table, set } => {
+            batch.flush_set(*family, table, set)?;
+        }
+        NftOp::AddRule {
+            family,
+            table,
+            chain,
+            exprs,
+        } => {
+            batch.add_rule(*family, table, chain, exprs)?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomic group of [`NftOp`]s that MUST be committed together inside a single
+/// `NFNL_MSG_BATCH_BEGIN..END` datagram (never split across two datagrams).
+///
+/// Used by incremental cutover so each Service VIP's `DeleteSetElems(old)` and
+/// `AddSetElems(new)` execute in the exact same atomic kernel transaction.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CutoverGroup {
+    /// Ordered operations committed together in one datagram.
+    pub ops: Vec<NftOp>,
+}
+
+impl CutoverGroup {
+    /// Creates a new [`CutoverGroup`] from an operation list.
+    #[must_use]
+    pub fn new(ops: Vec<NftOp>) -> Self {
+        Self { ops }
+    }
+
+    /// Returns `true` when the group contains no operations.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// Splits an [`NftOp`] list into one or more self-contained [`NftTransaction`] batches,
+/// each encoding cleanly to a complete `NFNL_MSG_BATCH_BEGIN..END` datagram within
+/// `max_datagram_bytes`.
+///
+/// Oversized `AddSetElems` / `DeleteSetElems` operations are pre-chunked so every
+/// individual netlink message stays within `MAX_SET_ELEMS_PER_MSG` /
+/// `MAX_SET_ELEM_LIST_BYTES` and every resulting batch fits within `max_datagram_bytes`.
+pub fn pack_ops_into_batches(
+    ops: Vec<NftOp>,
+    max_datagram_bytes: usize,
+) -> Result<Vec<NftTransaction>, NftError> {
+    if ops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = max_datagram_bytes;
+    let elem_byte_cap = limit.saturating_sub(512).clamp(64, MAX_SET_ELEM_LIST_BYTES);
+
+    let normalized = normalize_ops(ops, elem_byte_cap);
+    let groups: Vec<CutoverGroup> = normalized
+        .into_iter()
+        .map(|op| CutoverGroup { ops: vec![op] })
+        .collect();
+    pack_groups_raw(groups, limit)
+}
+
+/// Packs atomic [`CutoverGroup`] units into complete `NFNL_MSG_BATCH_BEGIN..END`
+/// datagrams within `max_datagram_bytes` WITHOUT EVER splitting a [`CutoverGroup`]
+/// across two datagrams.
+///
+/// Single-op groups containing huge element lists (e.g. bulk hairpin adds) are
+/// safely pre-chunked; multi-op atomic cutover groups (e.g. `DeleteSetElems(old)` +
+/// `AddSetElems(new)` for one Service VIP) are kept strictly indivisible and rejected
+/// with [`NftErrorKind::InvalidInput`] if any single group exceeds `max_datagram_bytes`.
+pub fn pack_op_groups_into_batches(
+    groups: Vec<CutoverGroup>,
+    max_datagram_bytes: usize,
+) -> Result<Vec<NftTransaction>, NftError> {
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = max_datagram_bytes;
+    let elem_byte_cap = limit.saturating_sub(512).clamp(64, MAX_SET_ELEM_LIST_BYTES);
+
+    let mut normalized_groups = Vec::with_capacity(groups.len());
+    for group in groups {
+        if group.ops.is_empty() {
+            continue;
+        }
+        if group.ops.len() == 1 {
+            // Single-op group (e.g. bulk hairpin set update): safe to split across batches
+            // if the element list alone exceeds one datagram.
+            for op in normalize_ops(group.ops, elem_byte_cap) {
+                normalized_groups.push(CutoverGroup { ops: vec![op] });
+            }
+        } else {
+            // Multi-op atomic group (e.g. DeleteSetElems(old) + AddSetElems(new)):
+            // keep all ops strictly together in ONE indivisible CutoverGroup!
+            let ops = normalize_ops(group.ops, elem_byte_cap);
+            if !ops.is_empty() {
+                normalized_groups.push(CutoverGroup { ops });
+            }
+        }
+    }
+    pack_groups_raw(normalized_groups, limit)
+}
+
+fn normalize_ops(ops: Vec<NftOp>, elem_byte_cap: usize) -> Vec<NftOp> {
+    let mut normalized = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            NftOp::AddSetElems {
+                family,
+                table,
+                set,
+                elems,
+            } => {
+                if elems.is_empty() {
+                    continue;
+                }
+                let mut chunk = Vec::new();
+                let mut est_bytes = 0usize;
+                for elem in elems {
+                    let elem_est = estimate_set_elem_bytes(&elem);
+                    if !chunk.is_empty()
+                        && (chunk.len() >= MAX_SET_ELEMS_PER_MSG
+                            || est_bytes.saturating_add(elem_est) > elem_byte_cap)
+                    {
+                        normalized.push(NftOp::AddSetElems {
+                            family,
+                            table: table.clone(),
+                            set: set.clone(),
+                            elems: core::mem::take(&mut chunk),
+                        });
+                        est_bytes = 0;
+                    }
+                    est_bytes = est_bytes.saturating_add(elem_est);
+                    chunk.push(elem);
+                }
+                if !chunk.is_empty() {
+                    normalized.push(NftOp::AddSetElems {
+                        family,
+                        table,
+                        set,
+                        elems: chunk,
+                    });
+                }
+            }
+            NftOp::DeleteSetElems {
+                family,
+                table,
+                set,
+                keys,
+            } => {
+                if keys.is_empty() {
+                    continue;
+                }
+                let mut chunk = Vec::new();
+                let mut est_bytes = 0usize;
+                for key in keys {
+                    let key_est = key.len().saturating_add(32);
+                    if !chunk.is_empty()
+                        && (chunk.len() >= MAX_SET_ELEMS_PER_MSG
+                            || est_bytes.saturating_add(key_est) > elem_byte_cap)
+                    {
+                        normalized.push(NftOp::DeleteSetElems {
+                            family,
+                            table: table.clone(),
+                            set: set.clone(),
+                            keys: core::mem::take(&mut chunk),
+                        });
+                        est_bytes = 0;
+                    }
+                    est_bytes = est_bytes.saturating_add(key_est);
+                    chunk.push(key);
+                }
+                if !chunk.is_empty() {
+                    normalized.push(NftOp::DeleteSetElems {
+                        family,
+                        table,
+                        set,
+                        keys: chunk,
+                    });
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+fn pack_groups_raw(
+    groups: Vec<CutoverGroup>,
+    limit: usize,
+) -> Result<Vec<NftTransaction>, NftError> {
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut batches = Vec::new();
+    let mut cur_ops: Vec<NftOp> = Vec::new();
+    let begin_len = NftBatch::with_expected_genid(Some(0)).byte_len();
+    let mut cur_wire_len = begin_len;
+
+    for group in groups {
+        if group.ops.is_empty() {
+            continue;
+        }
+        let mut group_probe = NftBatch::with_expected_genid(Some(0));
+        for op in &group.ops {
+            encode_op_into_batch(&mut group_probe, op)?;
+        }
+        let group_bytes = group_probe.byte_len().saturating_sub(begin_len);
+        let single_group_wire_len = begin_len
+            .saturating_add(group_bytes)
+            .saturating_add(NFNL_BATCH_END_LEN);
+        if single_group_wire_len > limit {
+            return Err(NftError::new(
+                NftErrorKind::InvalidInput,
+                "pack_groups_raw",
+                format!(
+                    "indivisible CutoverGroup wire size {single_group_wire_len} exceeds max_datagram_bytes {limit}"
+                ),
+            ));
+        }
+
+        if !cur_ops.is_empty()
+            && cur_wire_len
+                .saturating_add(group_bytes)
+                .saturating_add(NFNL_BATCH_END_LEN)
+                > limit
+        {
+            batches.push(NftTransaction {
+                ops: core::mem::take(&mut cur_ops),
+            });
+            cur_wire_len = begin_len;
+        }
+        cur_wire_len = cur_wire_len.saturating_add(group_bytes);
+        cur_ops.extend(group.ops);
+    }
+
+    if !cur_ops.is_empty() {
+        batches.push(NftTransaction { ops: cur_ops });
+    }
+    Ok(batches)
+}
+
+/// Splits an [`NftTransaction`] into one or more complete, self-contained
+/// `NFNL_MSG_BATCH_BEGIN..END` sub-transactions, each fitting within `max_datagram_bytes`.
+pub fn split_transaction_into_batches(
+    txn: &NftTransaction,
+    max_datagram_bytes: usize,
+) -> Result<Vec<NftTransaction>, NftError> {
+    pack_ops_into_batches(txn.ops.clone(), max_datagram_bytes)
+}
+
+fn estimate_set_elem_bytes(elem: &SetElem) -> usize {
+    let data_len = match &elem.data {
+        crate::wire::SetElemData::None => 0,
+        crate::wire::SetElemData::Value(v) => v.len().saturating_add(16),
+        crate::wire::SetElemData::Verdict { chain, .. } => {
+            chain.as_ref().map_or(0, String::len).saturating_add(32)
+        }
+    };
+    elem.key.len().saturating_add(data_len).saturating_add(32)
+}
+
+/// Encodes an IPv4 VIP lookup key (`12 B`):
+/// `ip daddr` (4B BE) + `meta l4proto` (1B + 3B pad) + `th dport` (2B BE + 2B pad).
+#[must_use]
+pub fn encode_svc_key_v4(ip: Ipv4Addr, proto: Protocol, port: u16) -> [u8; 12] {
+    let [i0, i1, i2, i3] = ip.octets();
+    let [p0, p1] = port.to_be_bytes();
+    [i0, i1, i2, i3, proto.number(), 0, 0, 0, p0, p1, 0, 0]
+}
+
+/// Encodes an IPv6 VIP lookup key (`24 B`):
+/// `ip6 daddr` (16B BE) + `meta l4proto` (1B + 3B pad) + `th dport` (2B BE + 2B pad).
+#[must_use]
+pub fn encode_svc_key_v6(ip: Ipv6Addr, proto: Protocol, port: u16) -> [u8; 24] {
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+    ] = ip.octets();
+    let [p0, p1] = port.to_be_bytes();
+    [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+        proto.number(),
+        0,
+        0,
+        0,
+        p0,
+        p1,
+        0,
+        0,
+    ]
+}
+
+/// Encodes a NodePort lookup key (`8 B`):
+/// `meta l4proto` (1B + 3B pad) + `th dport` (2B BE + 2B pad).
+#[must_use]
+pub fn encode_nodeport_key(proto: Protocol, port: u16) -> [u8; 8] {
+    let [p0, p1] = port.to_be_bytes();
+    [proto.number(), 0, 0, 0, p0, p1, 0, 0]
+}
+
+/// Encodes a [`DispatchKey`] to its canonical concatenated wire key bytes.
+#[must_use]
+pub fn encode_dispatch_key(key: DispatchKey) -> Vec<u8> {
+    match key {
+        DispatchKey::Vip {
+            ip: IpAddr::V4(v4),
+            protocol,
+            port,
+        } => encode_svc_key_v4(v4, protocol, port).to_vec(),
+        DispatchKey::Vip {
+            ip: IpAddr::V6(v6),
+            protocol,
+            port,
+        } => encode_svc_key_v6(v6, protocol, port).to_vec(),
+        DispatchKey::NodePort { protocol, port, .. } => {
+            encode_nodeport_key(protocol, port).to_vec()
+        }
+    }
+}
+
+/// Encodes an IPv4 DNAT backend endpoint (`8 B`): `ip` (4B BE) + `port` (2B BE + 2B pad).
+#[must_use]
+pub fn encode_endpoint_v4(ip: Ipv4Addr, port: u16) -> [u8; 8] {
+    let [i0, i1, i2, i3] = ip.octets();
+    let [p0, p1] = port.to_be_bytes();
+    [i0, i1, i2, i3, p0, p1, 0, 0]
+}
+
+/// Encodes an IPv6 DNAT backend endpoint (`20 B`): `ip6` (16B BE) + `port` (2B BE + 2B pad).
+#[must_use]
+pub fn encode_endpoint_v6(ip: Ipv6Addr, port: u16) -> [u8; 20] {
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+    ] = ip.octets();
+    let [p0, p1] = port.to_be_bytes();
+    [
+        a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, p0, p1, 0, 0,
+    ]
+}
+
+/// Encodes a [`BackendEndpoint`] to its concatenated DNAT value bytes (`8 B` V4 / `20 B` V6).
+#[must_use]
+pub fn encode_endpoint(ep: BackendEndpoint) -> Vec<u8> {
+    match ep.ip {
+        IpAddr::V4(v4) => encode_endpoint_v4(v4, ep.port).to_vec(),
+        IpAddr::V6(v6) => encode_endpoint_v6(v6, ep.port).to_vec(),
+    }
+}
+
+/// Encodes an IPv4 hairpin key (`8 B`: `ip . ip`).
+#[must_use]
+pub fn encode_hairpin_v4(ip: Ipv4Addr) -> [u8; 8] {
+    let [b0, b1, b2, b3] = ip.octets();
+    [b0, b1, b2, b3, b0, b1, b2, b3]
+}
+
+/// Encodes an IPv6 hairpin key (`32 B`: `ip6 . ip6`).
+#[must_use]
+pub fn encode_hairpin_v6(ip: Ipv6Addr) -> [u8; 32] {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = ip.octets();
+    [
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b0, b1, b2, b3, b4,
+        b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+    ]
+}
+
+/// Returns the default `NFPROTO_INET` family constant.
+#[inline]
+#[must_use]
+pub const fn table_family() -> u8 {
+    NFPROTO_INET
+}
+
+/// Returns the set-name suffix (`"v4"` or `"v6"`).
+#[inline]
+#[must_use]
+pub const fn family_suffix(family: IpFamily) -> &'static str {
+    family.suffix()
+}

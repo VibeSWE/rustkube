@@ -110,6 +110,9 @@ members = [
     "crates/rk-crypto-kms",
     "crates/xtask",
     "crates/rk-cni",
+    "crates/rk-proxy-model",
+    "crates/rk-proxy-nft",
+    "crates/rk-proxy",
     "crates/rk-apigen-spike",
     "crates/rk-proxy-spike",
     "crates/rk-runtime-spike",
@@ -184,6 +187,9 @@ default-members = [
     "crates/rk-crypto-kms",
     "crates/xtask",
     "crates/rk-cni",
+    "crates/rk-proxy-model",
+    "crates/rk-proxy-nft",
+    "crates/rk-proxy",
     "crates/rk-proxy-spike",
     "crates/rustkube-anchor",
     "crates/rustkube-oci",
@@ -255,6 +261,9 @@ rk-controller-runtime = { path = "crates/rk-controller-runtime" }
 rk-scheduler-core = { path = "crates/rk-scheduler-core" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
+rk-proxy-model = { path = "crates/rk-proxy-model" }
+rk-proxy-nft = { path = "crates/rk-proxy-nft" }
+rk-proxy = { path = "crates/rk-proxy" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
 rustkube-oci = { path = "crates/rustkube-oci" }
 rustkube-rt = { path = "crates/rustkube-rt" }

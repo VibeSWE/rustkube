@@ -1,0 +1,1258 @@
+//! Consolidated integration & property test suite for `rk-proxy-model`.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use proptest::prelude::*;
+use rk_api_core::{
+    ClientIPConfig, LoadBalancerIngress, LoadBalancerStatus, Service, ServicePort, ServiceSpec,
+    ServiceStatus, SessionAffinityConfig,
+};
+use rk_api_discovery::{
+    Endpoint, EndpointConditions, EndpointHints, EndpointPort, EndpointSlice, ForZone,
+};
+use rk_api_meta::{IntOrString, ObjectMeta};
+use rk_proxy_model::{
+    BackendEndpoint, DEFAULT_CLIENT_IP_TIMEOUT_SECONDS, DispatchKey, IpCidr, IpFamily, Ipv4Cidr,
+    Ipv6Cidr, LABEL_SERVICE_NAME, LogicalNftState, Protocol, ProxyConfig, ProxyState,
+    RUSTKUBE_MASQ_MARK, SessionAffinity, TAILSCALE_RESERVED_MASK, TailscaleConfig, TrafficClass,
+    TrafficPolicy, diff, validate_host_port, validate_port,
+};
+
+fn make_service(ns: &str, name: &str, spec: ServiceSpec) -> Service {
+    Service {
+        metadata: ObjectMeta {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec,
+        ..Service::default()
+    }
+}
+
+fn make_slice(
+    ns: &str,
+    slice_name: &str,
+    svc_name: &str,
+    address_type: &str,
+    ports: Vec<EndpointPort>,
+    endpoints: Vec<Endpoint>,
+) -> EndpointSlice {
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_SERVICE_NAME.to_owned(), svc_name.to_owned());
+    EndpointSlice {
+        metadata: ObjectMeta {
+            namespace: ns.to_owned(),
+            name: slice_name.to_owned(),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        address_type: address_type.to_owned(),
+        ports: Some(ports),
+        endpoints: Some(endpoints),
+        ..EndpointSlice::default()
+    }
+}
+
+fn ep_ready(ip: &str, node: Option<&str>) -> Endpoint {
+    Endpoint {
+        addresses: Some(vec![ip.to_owned()]),
+        conditions: EndpointConditions {
+            ready: Some(true),
+            serving: Some(true),
+            terminating: Some(false),
+        },
+        node_name: node.map(str::to_owned),
+        ..Endpoint::default()
+    }
+}
+
+#[test]
+fn skips_headless_and_external_name_services() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let headless = make_service(
+        "default",
+        "db-headless",
+        ServiceSpec {
+            cluster_ip: "None".to_owned(),
+            ports: vec![ServicePort {
+                name: "pg".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 5432,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let headless_list = make_service(
+        "default",
+        "db-headless-ips",
+        ServiceSpec {
+            cluster_ips: vec!["None".to_owned()],
+            ports: vec![ServicePort {
+                port: 5432,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let external_name = make_service(
+        "default",
+        "ext-api",
+        ServiceSpec {
+            type_: "ExternalName".to_owned(),
+            external_name: "api.example.com".to_owned(),
+            ..ServiceSpec::default()
+        },
+    );
+
+    let state = ProxyState::from_snapshots(&cfg, &[headless, headless_list, external_name], &[]);
+    assert_eq!(state.service_count(), 0);
+    assert_eq!(state.dispatch_count(), 0);
+}
+
+#[test]
+fn dual_stack_cluster_ip_and_named_target_ports() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let svc = make_service(
+        "app",
+        "web",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.1.10".to_owned(),
+            cluster_ips: vec!["10.96.1.10".to_owned(), "fd00:10:96::10".to_owned()],
+            ports: vec![
+                ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    app_protocol: Some("http".to_owned()),
+                    port: 80,
+                    target_port: IntOrString::from_str("http-backend"),
+                    node_port: 0,
+                },
+                ServicePort {
+                    name: "dns".to_owned(),
+                    protocol: "UDP".to_owned(),
+                    port: 53,
+                    target_port: IntOrString::from_int(5353),
+                    ..ServicePort::default()
+                },
+                ServicePort {
+                    name: "sctp-ctrl".to_owned(),
+                    protocol: "SCTP".to_owned(),
+                    port: 38412,
+                    target_port: IntOrString::from_int(38412),
+                    ..ServicePort::default()
+                },
+            ],
+            ..ServiceSpec::default()
+        },
+    );
+
+    let slice_v4 = make_slice(
+        "app",
+        "web-v4",
+        "web",
+        "IPv4",
+        vec![
+            // EndpointSlice ports carry the owning ServicePort.name ("http"), with resolved port 8080.
+            EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(8080),
+                app_protocol: Some("http".to_owned()),
+            },
+            EndpointPort {
+                name: Some("dns".to_owned()),
+                protocol: Some("UDP".to_owned()),
+                port: Some(5353),
+                app_protocol: None,
+            },
+            EndpointPort {
+                name: Some("sctp-ctrl".to_owned()),
+                protocol: Some("SCTP".to_owned()),
+                port: Some(38412),
+                app_protocol: None,
+            },
+        ],
+        vec![ep_ready("10.244.1.2", Some("node-a"))],
+    );
+
+    let slice_v6 = make_slice(
+        "app",
+        "web-v6",
+        "web",
+        "IPv6",
+        vec![
+            EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(8080),
+                app_protocol: None,
+            },
+            EndpointPort {
+                name: Some("dns".to_owned()),
+                protocol: Some("UDP".to_owned()),
+                port: Some(5353),
+                app_protocol: None,
+            },
+            EndpointPort {
+                name: Some("sctp-ctrl".to_owned()),
+                protocol: Some("SCTP".to_owned()),
+                port: Some(38412),
+                app_protocol: None,
+            },
+        ],
+        vec![ep_ready("fd00:10:244::2", Some("node-a"))],
+    );
+
+    let state = ProxyState::from_snapshots(&cfg, &[svc], &[slice_v4, slice_v6]);
+    assert_eq!(state.service_count(), 6);
+    assert_eq!(state.dispatch_v4.len(), 3);
+    assert_eq!(state.dispatch_v6.len(), 3);
+    assert!(state.hairpin_v4.contains(&Ipv4Addr::new(10, 244, 1, 2)));
+    assert!(
+        state
+            .hairpin_v6
+            .contains(&"fd00:10:244::2".parse::<Ipv6Addr>().expect("v6"))
+    );
+
+    let v4_http = state
+        .dispatch_v4
+        .get(&DispatchKey::Vip {
+            ip: IpAddr::V4(Ipv4Addr::new(10, 96, 1, 10)),
+            protocol: Protocol::Tcp,
+            port: 80,
+        })
+        .expect("v4 http dispatch");
+    let v4_http_rule = state.services.get(&v4_http.service).expect("v4 http rule");
+    assert_eq!(v4_http_rule.app_protocol.as_deref(), Some("http"));
+    assert_eq!(
+        v4_http_rule.internal_endpoints,
+        vec![BackendEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 244, 1, 2)),
+            8080
+        )]
+    );
+}
+
+#[test]
+fn kep_1669_terminating_fallback_and_serving_false_filtering() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let svc = make_service(
+        "default",
+        "rolling",
+        ServiceSpec {
+            cluster_ip: "10.96.2.1".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+
+    // Case 1: 1 ready + 1 terminating-serving + 1 non-serving -> ONLY ready selected!
+    let slice_mixed = make_slice(
+        "default",
+        "rolling-1",
+        "rolling",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![
+            ep_ready("10.244.0.1", Some("node-a")),
+            Endpoint {
+                addresses: Some(vec!["10.244.0.2".to_owned()]),
+                conditions: EndpointConditions {
+                    ready: Some(false),
+                    serving: Some(true),
+                    terminating: Some(true),
+                },
+                node_name: Some("node-a".to_owned()),
+                ..Endpoint::default()
+            },
+            Endpoint {
+                addresses: Some(vec!["10.244.0.3".to_owned()]),
+                conditions: EndpointConditions {
+                    ready: Some(false),
+                    serving: Some(false),
+                    terminating: Some(true),
+                },
+                node_name: Some("node-a".to_owned()),
+                ..Endpoint::default()
+            },
+        ],
+    );
+    let st1 = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[slice_mixed]);
+    let r1 = st1.services.values().next().expect("rule");
+    assert_eq!(
+        r1.internal_endpoints,
+        vec![BackendEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 244, 0, 1)),
+            8080
+        )]
+    );
+
+    // Case 2: 0 ready + 1 terminating-serving + 1 serving=false -> falls back to terminating-serving!
+    let slice_term = make_slice(
+        "default",
+        "rolling-1",
+        "rolling",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![
+            Endpoint {
+                addresses: Some(vec!["10.244.0.2".to_owned()]),
+                conditions: EndpointConditions {
+                    ready: Some(false),
+                    serving: Some(true),
+                    terminating: Some(true),
+                },
+                node_name: Some("node-a".to_owned()),
+                ..Endpoint::default()
+            },
+            Endpoint {
+                addresses: Some(vec!["10.244.0.3".to_owned()]),
+                conditions: EndpointConditions {
+                    ready: Some(true),
+                    serving: Some(false),
+                    terminating: Some(false),
+                },
+                node_name: Some("node-a".to_owned()),
+                ..Endpoint::default()
+            },
+        ],
+    );
+    let st2 = ProxyState::from_snapshots(&cfg, &[svc], &[slice_term]);
+    let r2 = st2.services.values().next().expect("rule");
+    assert_eq!(
+        r2.internal_endpoints,
+        vec![BackendEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 244, 0, 2)),
+            8080
+        )]
+    );
+}
+
+#[test]
+fn external_and_internal_traffic_policy_local_and_load_balancer_and_affinity() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let mut svc = make_service(
+        "prod",
+        "ingress",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.10.1".to_owned(),
+            external_ips: vec!["203.0.113.5".to_owned(), "100.64.1.9".to_owned()],
+            external_traffic_policy: "Local".to_owned(),
+            internal_traffic_policy: Some("Cluster".to_owned()),
+            health_check_node_port: 31_999,
+            session_affinity: "ClientIP".to_owned(),
+            session_affinity_config: Some(Box::new(SessionAffinityConfig {
+                client_ip: Some(Box::new(ClientIPConfig {
+                    timeout_seconds: Some(3600),
+                })),
+            })),
+            load_balancer_source_ranges: vec!["198.51.100.0/24".to_owned()],
+            ports: vec![ServicePort {
+                name: "https".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 443,
+                target_port: IntOrString::from_int(8443),
+                node_port: 30_443,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    svc.status = ServiceStatus {
+        load_balancer: LoadBalancerStatus {
+            ingress: vec![
+                LoadBalancerIngress {
+                    ip: "198.51.100.10".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+                // Tailscale CGNAT IP excluded by default!
+                LoadBalancerIngress {
+                    ip: "100.100.1.2".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+                // KEP-1860 Proxy mode ingress skipped from VIP programming.
+                LoadBalancerIngress {
+                    ip: "198.51.100.11".to_owned(),
+                    ip_mode: Some("Proxy".to_owned()),
+                    ..LoadBalancerIngress::default()
+                },
+            ],
+        },
+        ..ServiceStatus::default()
+    };
+
+    // Only remote endpoint on `node-b` -> externalTrafficPolicy: Local yields 0 external endpoints,
+    // while internalTrafficPolicy: Cluster routes to node-b!
+    let slice_remote_only = make_slice(
+        "prod",
+        "ingress-1",
+        "ingress",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("https".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8443),
+            app_protocol: None,
+        }],
+        vec![ep_ready("10.244.2.5", Some("node-b"))],
+    );
+
+    let state = ProxyState::from_snapshots(&cfg, &[svc], &[slice_remote_only]);
+    let rule = state.services.values().next().expect("ingress rule");
+    assert_eq!(rule.node_port, Some(30_443));
+    assert_eq!(rule.health_check_node_port, Some(31_999));
+    assert_eq!(
+        rule.session_affinity,
+        SessionAffinity::ClientIp {
+            timeout_seconds: 3600
+        }
+    );
+    assert_eq!(rule.internal_traffic_policy, TrafficPolicy::Cluster);
+    assert_eq!(rule.external_traffic_policy, TrafficPolicy::Local);
+    assert_eq!(rule.internal_endpoints.len(), 1);
+    assert!(
+        rule.external_endpoints.is_empty(),
+        "externalTrafficPolicy: Local with 0 local endpoints must drop cleanly"
+    );
+    assert_eq!(rule.local_endpoint_count, 0);
+    // Tailscale CGNAT excluded from externalIPs and loadBalancer.ingress!
+    assert!(
+        rule.external_ips
+            .contains(&IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
+    );
+    assert!(
+        !rule
+            .external_ips
+            .contains(&IpAddr::V4(Ipv4Addr::new(100, 64, 1, 9)))
+    );
+    assert!(
+        rule.load_balancer_ips
+            .contains(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))
+    );
+    assert!(
+        !rule
+            .load_balancer_ips
+            .contains(&IpAddr::V4(Ipv4Addr::new(100, 100, 1, 2)))
+    );
+    assert!(
+        !rule
+            .load_balancer_ips
+            .contains(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)))
+    );
+
+    let np_target = state
+        .dispatch_v4
+        .get(&DispatchKey::NodePort {
+            family: IpFamily::V4,
+            protocol: Protocol::Tcp,
+            port: 30_443,
+        })
+        .expect("nodeport dispatch");
+    assert_eq!(np_target.traffic_class, TrafficClass::External);
+    assert!(
+        !np_target.masquerade,
+        "externalTrafficPolicy: Local must preserve client source IP (no masquerade)"
+    );
+
+    let lb_target = state
+        .dispatch_v4
+        .get(&DispatchKey::Vip {
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+            protocol: Protocol::Tcp,
+            port: 443,
+        })
+        .expect("lb dispatch");
+    assert_eq!(
+        lb_target.source_ranges,
+        vec![IpCidr::parse("198.51.100.0/24").expect("cidr")]
+    );
+}
+
+#[test]
+fn default_client_ip_affinity_timeout_and_zone_hints_and_validations() {
+    let cfg = ProxyConfig::for_node("node-a").with_node_zone("zone-a");
+    cfg.validate().expect("valid config");
+
+    let svc = make_service(
+        "default",
+        "sticky-zonal",
+        ServiceSpec {
+            cluster_ip: "10.96.3.3".to_owned(),
+            session_affinity: "ClientIP".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let slice = make_slice(
+        "default",
+        "sticky-zonal-1",
+        "sticky-zonal",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(80),
+            app_protocol: None,
+        }],
+        vec![
+            Endpoint {
+                addresses: Some(vec!["10.244.1.1".to_owned()]),
+                hints: Some(Box::new(EndpointHints {
+                    for_zones: vec![ForZone {
+                        name: "zone-a".to_owned(),
+                    }],
+                    for_nodes: Vec::new(),
+                })),
+                ..ep_ready("10.244.1.1", Some("node-a"))
+            },
+            Endpoint {
+                addresses: Some(vec!["10.244.2.2".to_owned()]),
+                hints: Some(Box::new(EndpointHints {
+                    for_zones: vec![ForZone {
+                        name: "zone-b".to_owned(),
+                    }],
+                    for_nodes: Vec::new(),
+                })),
+                ..ep_ready("10.244.2.2", Some("node-b"))
+            },
+        ],
+    );
+    let state = ProxyState::from_snapshots(&cfg, &[svc], &[slice]);
+    let rule = state.services.values().next().expect("rule");
+    assert_eq!(
+        rule.session_affinity,
+        SessionAffinity::ClientIp {
+            timeout_seconds: DEFAULT_CLIENT_IP_TIMEOUT_SECONDS
+        }
+    );
+    assert_eq!(
+        rule.internal_endpoints,
+        vec![BackendEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 244, 1, 1)),
+            80
+        )]
+    );
+
+    // Port & Tailscale validation checks.
+    assert!(validate_port(0).is_err());
+    assert!(validate_port(65_536).is_err());
+    assert_eq!(validate_port(8080).expect("port"), 8080);
+    assert!(cfg.validate_node_port(29_999).is_err());
+    assert_eq!(cfg.validate_node_port(30_080).expect("nodeport"), 30_080);
+    assert!(validate_host_port(30_080, Some((30_000, 32_767))).is_err());
+    assert_eq!(
+        validate_host_port(8080, Some((30_000, 32_767))).expect("hostport"),
+        8080
+    );
+
+    let ts = TailscaleConfig::default();
+    assert_eq!(RUSTKUBE_MASQ_MARK & TAILSCALE_RESERVED_MASK, 0);
+    assert!(ts.is_tailscale_cgnat(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+    assert!(ts.is_tailscale_cgnat(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))));
+    assert!(!ts.is_tailscale_cgnat(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
+    assert!(ts.is_tailscale_cgnat("fd7a:115c:a1e0::1".parse().expect("v6")));
+    assert!(!ts.is_tailscale_cgnat("fd00:10:96::1".parse().expect("v6")));
+
+    let bad_ts = TailscaleConfig {
+        fwmark_masq_bit: 0x0004_0000, // overlaps Tailscale subnet mark!
+        ..TailscaleConfig::default()
+    };
+    assert!(bad_ts.validate().is_err());
+    assert!(Ipv4Cidr::new(Ipv4Addr::new(10, 0, 0, 1), 33).is_err());
+    assert!(Ipv6Cidr::new(Ipv6Addr::LOCALHOST, 129).is_err());
+}
+
+#[derive(Clone, Debug)]
+struct GenService {
+    name_idx: u8,
+    svc_type: u8,
+    ip_octet: u8,
+    dual_stack: bool,
+    port: u16,
+    node_port: u16,
+    proto: u8,
+    ext_local: bool,
+    int_local: bool,
+    affinity: bool,
+    affinity_timeout: u32,
+    has_lb_ip: bool,
+    lb_octet: u8,
+}
+
+#[derive(Clone, Debug)]
+struct GenEndpoint {
+    svc_idx: u8,
+    v6: bool,
+    ip_octet: u8,
+    ready: bool,
+    serving: bool,
+    terminating: bool,
+    local_node: bool,
+}
+
+fn gen_service_strategy() -> impl Strategy<Value = GenService> {
+    let part_a = (
+        0u8..8,
+        0u8..5, // 0=ClusterIP, 1=NodePort, 2=LoadBalancer, 3=Headless, 4=ExternalName
+        1u8..250,
+        any::<bool>(),
+        prop_oneof![Just(80u16), Just(443u16), Just(53u16), Just(8080u16)],
+        30_000u16..30_020,
+        0u8..3, // TCP, UDP, SCTP
+    );
+    let part_b = (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        prop_oneof![Just(0u32), Just(600u32), Just(10_800u32)],
+        any::<bool>(),
+        1u8..50,
+    );
+    (part_a, part_b).prop_map(
+        |(
+            (name_idx, svc_type, ip_octet, dual_stack, port, node_port, proto),
+            (ext_local, int_local, affinity, affinity_timeout, has_lb_ip, lb_octet),
+        )| GenService {
+            name_idx,
+            svc_type,
+            ip_octet,
+            dual_stack,
+            port,
+            node_port,
+            proto,
+            ext_local,
+            int_local,
+            affinity,
+            affinity_timeout,
+            has_lb_ip,
+            lb_octet,
+        },
+    )
+}
+
+fn gen_endpoint_strategy() -> impl Strategy<Value = GenEndpoint> {
+    (
+        0u8..8,
+        any::<bool>(),
+        1u8..250,
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(svc_idx, v6, ip_octet, ready, serving, terminating, local_node)| GenEndpoint {
+                svc_idx,
+                v6,
+                ip_octet,
+                ready,
+                serving,
+                terminating,
+                local_node,
+            },
+        )
+}
+
+fn materialize_snapshot(
+    svcs: &[GenService],
+    eps: &[GenEndpoint],
+) -> (Vec<Service>, Vec<EndpointSlice>) {
+    let mut services = Vec::with_capacity(svcs.len());
+    for (idx, gs) in svcs.iter().enumerate() {
+        let name = format!("svc-{}", gs.name_idx);
+        let proto = match gs.proto {
+            0 => "TCP",
+            1 => "UDP",
+            _ => "SCTP",
+        };
+        let (type_, cluster_ip, cluster_ips) = match gs.svc_type {
+            3 => ("ClusterIP", "None".to_owned(), vec!["None".to_owned()]),
+            4 => ("ExternalName", String::new(), Vec::new()),
+            t => {
+                let kind = match t {
+                    1 => "NodePort",
+                    2 => "LoadBalancer",
+                    _ => "ClusterIP",
+                };
+                let v4 = format!("10.96.{}.{}", idx % 200 + 1, gs.ip_octet);
+                let ips = if gs.dual_stack {
+                    vec![
+                        v4.clone(),
+                        format!("fd00:10:96::{:x}:{:x}", idx + 1, gs.ip_octet),
+                    ]
+                } else {
+                    vec![v4.clone()]
+                };
+                (kind, v4, ips)
+            }
+        };
+        let mut svc = make_service(
+            "default",
+            &name,
+            ServiceSpec {
+                type_: type_.to_owned(),
+                cluster_ip,
+                cluster_ips,
+                external_traffic_policy: if gs.ext_local { "Local" } else { "Cluster" }.to_owned(),
+                internal_traffic_policy: Some(
+                    if gs.int_local { "Local" } else { "Cluster" }.to_owned(),
+                ),
+                session_affinity: if gs.affinity { "ClientIP" } else { "None" }.to_owned(),
+                session_affinity_config: if gs.affinity && gs.affinity_timeout > 0 {
+                    Some(Box::new(SessionAffinityConfig {
+                        client_ip: Some(Box::new(ClientIPConfig {
+                            timeout_seconds: i32::try_from(gs.affinity_timeout).ok(),
+                        })),
+                    }))
+                } else {
+                    None
+                },
+                ports: vec![ServicePort {
+                    name: "p0".to_owned(),
+                    protocol: proto.to_owned(),
+                    port: i32::from(gs.port),
+                    target_port: IntOrString::from_int(8080),
+                    node_port: i32::from(gs.node_port),
+                    ..ServicePort::default()
+                }],
+                ..ServiceSpec::default()
+            },
+        );
+        if gs.svc_type == 2 && gs.has_lb_ip {
+            svc.status.load_balancer.ingress.push(LoadBalancerIngress {
+                ip: format!("198.51.100.{}", gs.lb_octet),
+                ..LoadBalancerIngress::default()
+            });
+        }
+        services.push(svc);
+    }
+
+    let mut slices = Vec::with_capacity(eps.len());
+    for (idx, ge) in eps.iter().enumerate() {
+        let svc_name = format!("svc-{}", ge.svc_idx);
+        let addr_type = if ge.v6 { "IPv6" } else { "IPv4" };
+        let ip = if ge.v6 {
+            format!("fd00:10:244::{:x}:{:x}", idx + 1, ge.ip_octet)
+        } else {
+            format!("10.244.{}.{}", idx % 200 + 1, ge.ip_octet)
+        };
+        let node = if ge.local_node { "node-a" } else { "node-b" };
+        let slice = make_slice(
+            "default",
+            &format!("eps-{idx}"),
+            &svc_name,
+            addr_type,
+            vec![
+                EndpointPort {
+                    name: Some("p0".to_owned()),
+                    protocol: Some("TCP".to_owned()),
+                    port: Some(8080),
+                    app_protocol: None,
+                },
+                EndpointPort {
+                    name: Some("p0".to_owned()),
+                    protocol: Some("UDP".to_owned()),
+                    port: Some(8080),
+                    app_protocol: None,
+                },
+                EndpointPort {
+                    name: Some("p0".to_owned()),
+                    protocol: Some("SCTP".to_owned()),
+                    port: Some(8080),
+                    app_protocol: None,
+                },
+            ],
+            vec![Endpoint {
+                addresses: Some(vec![ip]),
+                conditions: EndpointConditions {
+                    ready: Some(ge.ready),
+                    serving: Some(ge.serving),
+                    terminating: Some(ge.terminating),
+                },
+                node_name: Some(node.to_owned()),
+                ..Endpoint::default()
+            }],
+        );
+        slices.push(slice);
+    }
+    (services, slices)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn incremental_diff_oracle_matches_fresh_full_reconcile(
+        steps in proptest::collection::vec(
+            (
+                proptest::collection::vec(gen_service_strategy(), 0..8),
+                proptest::collection::vec(gen_endpoint_strategy(), 0..12),
+            ),
+            2..6
+        )
+    ) {
+        let cfg = ProxyConfig::for_node("node-a");
+        let mut current = ProxyState::empty(cfg.clone());
+        let mut logical = LogicalNftState::from_proxy_state(&current);
+
+        for (svcs_spec, eps_spec) in steps {
+            let (svcs, slices) = materialize_snapshot(&svcs_spec, &eps_spec);
+            let target = ProxyState::from_snapshots(&cfg, &svcs, &slices);
+            let d = diff(&current, &target);
+
+            // Applying diff to logical state MUST equal compiling fresh from scratch!
+            logical.apply_diff(&d);
+            let fresh_logical = LogicalNftState::from_proxy_state(&target);
+            prop_assert_eq!(&logical, &fresh_logical);
+
+            // Applying diff to ProxyState MUST equal `target`!
+            let mut patched = current.clone();
+            d.apply_to_state(&mut patched);
+            prop_assert_eq!(&patched, &target);
+
+            // Diffing identical states MUST be completely empty.
+            prop_assert!(diff(&target, &target).is_empty());
+
+            current = target;
+        }
+    }
+}
+
+#[test]
+fn p1_and_p2_model_regressions() {
+    let cfg = ProxyConfig::for_node("node-a");
+
+    // P1-1: Overlapping externalIPs & loadBalancer.ingress preserves loadBalancerSourceRanges.
+    // P1-4: Internal ClusterIP dispatch has masquerade == false (source-classified in dataplane).
+    // P2-1: Explicit timeoutSeconds <= 0 clamps to 1s (not 10800s).
+    // P2-2: Explicit nodePort is still served when allocateLoadBalancerNodePorts == false.
+    let mut lb_svc = make_service(
+        "default",
+        "lb-overlap",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.20.1".to_owned(),
+            external_ips: vec!["198.51.100.50".to_owned()],
+            allocate_load_balancer_node_ports: Some(false),
+            load_balancer_source_ranges: vec![
+                "203.0.113.0/24".to_owned(),
+                "192.0.2.0/24".to_owned(),
+            ],
+            external_traffic_policy: "Local".to_owned(),
+            health_check_node_port: 31_500,
+            session_affinity: "ClientIP".to_owned(),
+            session_affinity_config: Some(Box::new(SessionAffinityConfig {
+                client_ip: Some(Box::new(ClientIPConfig {
+                    timeout_seconds: Some(0),
+                })),
+            })),
+            ports: vec![ServicePort {
+                name: "https".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 443,
+                target_port: IntOrString::from_int(8443),
+                node_port: 30_443,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    lb_svc.status = ServiceStatus {
+        load_balancer: LoadBalancerStatus {
+            ingress: vec![LoadBalancerIngress {
+                ip: "198.51.100.50".to_owned(),
+                ..LoadBalancerIngress::default()
+            }],
+        },
+        ..ServiceStatus::default()
+    };
+
+    // P1-10 + P2-3: Terminating local endpoint with omitted `serving` defaults to `serving: true`
+    // (independent of `ready: false`), uses ONLY the first IP address, AND does NOT count toward
+    // `local_endpoint_count` (which counts only ready non-terminating local endpoints)!
+    let slice_term = make_slice(
+        "default",
+        "lb-overlap-1",
+        "lb-overlap",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("https".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8443),
+            app_protocol: None,
+        }],
+        vec![Endpoint {
+            addresses: Some(vec!["10.244.1.10".to_owned(), "10.244.1.11".to_owned()]),
+            conditions: EndpointConditions {
+                ready: Some(false),
+                serving: None, // omitted -> must default to true!
+                terminating: Some(true),
+            },
+            node_name: Some("node-a".to_owned()),
+            ..Endpoint::default()
+        }],
+    );
+
+    let st = ProxyState::from_snapshots(&cfg, &[lb_svc], &[slice_term]);
+    let rule = st.services.values().next().expect("lb rule");
+    assert_eq!(
+        rule.session_affinity,
+        SessionAffinity::ClientIp { timeout_seconds: 1 },
+        "explicit timeoutSeconds <= 0 must clamp to 1s"
+    );
+    assert_eq!(
+        rule.node_port,
+        Some(30_443),
+        "explicit nodePort must be honored even when allocateLoadBalancerNodePorts == false"
+    );
+    assert_eq!(
+        rule.external_endpoints,
+        vec![BackendEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 244, 1, 10)),
+            8443
+        )],
+        "omitted serving defaults to true and only addresses.first() is used"
+    );
+    assert_eq!(
+        rule.local_endpoint_count, 0,
+        "healthCheckNodePort local_endpoint_count must exclude terminating fallback endpoints"
+    );
+
+    // P1-4: ClusterIP dispatch must NOT unconditionally set masquerade=true.
+    let cluster_target = st
+        .dispatch_v4
+        .get(&DispatchKey::Vip {
+            ip: IpAddr::V4(Ipv4Addr::new(10, 96, 20, 1)),
+            protocol: Protocol::Tcp,
+            port: 443,
+        })
+        .expect("cluster dispatch");
+    assert!(!cluster_target.masquerade);
+    assert_eq!(cluster_target.traffic_class, TrafficClass::Internal);
+
+    // P1-1: Overlapping externalIP + LB ingress preserves loadBalancerSourceRanges!
+    let lb_target = st
+        .dispatch_v4
+        .get(&DispatchKey::Vip {
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)),
+            protocol: Protocol::Tcp,
+            port: 443,
+        })
+        .expect("lb dispatch");
+    assert_eq!(
+        lb_target.source_ranges,
+        vec![
+            IpCidr::parse("192.0.2.0/24").expect("cidr"),
+            IpCidr::parse("203.0.113.0/24").expect("cidr"),
+        ]
+    );
+}
+
+#[test]
+fn strict_endpoint_slice_port_matching_and_order_independent_app_protocol() {
+    let cfg = ProxyConfig::for_node("node-a");
+
+    // Service with named port "http" (targetPort "http-backend" / 8080) and unnamed port.
+    let svc_named = make_service(
+        "default",
+        "strict",
+        ServiceSpec {
+            cluster_ip: "10.96.30.1".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+
+    // 1. Slice with empty `ports` must NOT synthesize numeric port 8080!
+    let slice_empty_ports = make_slice(
+        "default",
+        "strict-empty",
+        "strict",
+        "IPv4",
+        Vec::new(),
+        vec![ep_ready("10.244.1.1", Some("node-a"))],
+    );
+    // 2. Slice with mismatched EndpointPort.name ("other", port 8080) must NOT match "http"!
+    let slice_mismatch = make_slice(
+        "default",
+        "strict-mismatch",
+        "strict",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("other".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![ep_ready("10.244.1.2", Some("node-a"))],
+    );
+    let st_none = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc_named),
+        &[slice_empty_ports, slice_mismatch],
+    );
+    let r_none = st_none.services.values().next().expect("rule");
+    assert!(
+        r_none.internal_endpoints.is_empty(),
+        "empty slice.ports and mismatched EndpointPort.name must yield 0 endpoints"
+    );
+
+    // 3. Unnamed ServicePort (name == "") matches EndpointPort with name: None or Some("").
+    let svc_unnamed = make_service(
+        "default",
+        "unnamed",
+        ServiceSpec {
+            cluster_ip: "10.96.30.2".to_owned(),
+            ports: vec![ServicePort {
+                name: String::new(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let slice_unnamed = make_slice(
+        "default",
+        "unnamed-1",
+        "unnamed",
+        "IPv4",
+        vec![EndpointPort {
+            name: None,
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![ep_ready("10.244.1.3", Some("node-a"))],
+    );
+    let st_unnamed = ProxyState::from_snapshots(&cfg, &[svc_unnamed], &[slice_unnamed]);
+    assert_eq!(
+        st_unnamed
+            .services
+            .values()
+            .next()
+            .expect("rule")
+            .internal_endpoints
+            .len(),
+        1
+    );
+
+    // 4. P2-7: Reversing EndpointSlice order with different `appProtocol` produces identical ProxyState!
+    let slice_a = make_slice(
+        "default",
+        "strict-a",
+        "strict",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: Some("https".to_owned()),
+        }],
+        vec![ep_ready("10.244.1.4", Some("node-a"))],
+    );
+    let slice_b = make_slice(
+        "default",
+        "strict-b",
+        "strict",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: Some("http".to_owned()),
+        }],
+        vec![ep_ready("10.244.1.5", Some("node-a"))],
+    );
+    let st_ab = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc_named),
+        &[slice_a.clone(), slice_b.clone()],
+    );
+    let st_ba = ProxyState::from_snapshots(&cfg, &[svc_named], &[slice_b, slice_a]);
+    assert_eq!(st_ab, st_ba);
+    assert!(diff(&st_ab, &st_ba).is_empty());
+    assert_eq!(
+        st_ab
+            .services
+            .values()
+            .next()
+            .expect("rule")
+            .app_protocol
+            .as_deref(),
+        Some("http")
+    );
+}
+
+#[test]
+fn r3_cluster_endpoints_and_service_wide_distinct_local_endpoint_count() {
+    let cfg = ProxyConfig::for_node("node-a");
+
+    // 1. Both internalTrafficPolicy=Local and externalTrafficPolicy=Local with only remote pod ->
+    //    internal_endpoints & external_endpoints are empty, while cluster_endpoints retains remote pod!
+    let svc_both_local = make_service(
+        "default",
+        "both-local",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.70.1".to_owned(),
+            internal_traffic_policy: Some("Local".to_owned()),
+            external_traffic_policy: "Local".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                node_port: 30_701,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let remote_slice = make_slice(
+        "default",
+        "both-local-1",
+        "both-local",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![ep_ready("10.244.2.50", Some("node-b"))],
+    );
+    let st_local = ProxyState::from_snapshots(&cfg, &[svc_both_local], &[remote_slice]);
+    let r_local = st_local.services.values().next().expect("rule");
+    assert!(r_local.internal_endpoints.is_empty());
+    assert!(r_local.external_endpoints.is_empty());
+    assert_eq!(
+        r_local.cluster_endpoints,
+        vec![BackendEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 244, 2, 50)),
+            8080
+        )]
+    );
+
+    // 2. Multi-port Service with 2 distinct ready local endpoints serving different ports ->
+    //    local_endpoint_count == 2 (service-wide distinct IPs, NOT max over ports!).
+    let svc_multi = make_service(
+        "prod",
+        "multi-hc",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.70.2".to_owned(),
+            external_traffic_policy: "Local".to_owned(),
+            health_check_node_port: 31_702,
+            ports: vec![
+                ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 80,
+                    target_port: IntOrString::from_int(8080),
+                    node_port: 30_702,
+                    ..ServicePort::default()
+                },
+                ServicePort {
+                    name: "metrics".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 9090,
+                    target_port: IntOrString::from_int(9090),
+                    node_port: 30_703,
+                    ..ServicePort::default()
+                },
+            ],
+            ..ServiceSpec::default()
+        },
+    );
+    let slice_p1 = make_slice(
+        "prod",
+        "multi-hc-http",
+        "multi-hc",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![ep_ready("10.244.1.10", Some("node-a"))],
+    );
+    let slice_p2 = make_slice(
+        "prod",
+        "multi-hc-metrics",
+        "multi-hc",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("metrics".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(9090),
+            app_protocol: None,
+        }],
+        vec![ep_ready("10.244.1.11", Some("node-a"))],
+    );
+    let st_distinct = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc_multi),
+        &[slice_p1.clone(), slice_p2],
+    );
+    assert_eq!(st_distinct.services.len(), 2);
+    for rule in st_distinct.services.values() {
+        assert_eq!(rule.local_endpoint_count, 2);
+    }
+
+    // Same local pod serving BOTH ports deduplicates to 1!
+    let slice_same = make_slice(
+        "prod",
+        "multi-hc-metrics-same",
+        "multi-hc",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("metrics".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(9090),
+            app_protocol: None,
+        }],
+        vec![ep_ready("10.244.1.10", Some("node-a"))],
+    );
+    let st_dedup = ProxyState::from_snapshots(&cfg, &[svc_multi], &[slice_p1, slice_same]);
+    for rule in st_dedup.services.values() {
+        assert_eq!(rule.local_endpoint_count, 1);
+    }
+}

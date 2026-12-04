@@ -1859,6 +1859,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-proxy"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-meta",
+ "rk-client-api",
+ "rk-informer",
+ "rk-metrics",
+ "rk-proxy-model",
+ "rk-proxy-nft",
+ "rk-wire",
+ "rustix 1.1.6",
+ "tokio",
+]
+
+[[package]]
+name = "rk-proxy-model"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-meta",
+]
+
+[[package]]
+name = "rk-proxy-nft"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-meta",
+ "rk-proxy-model",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "rk-proxy-spike"
 version = "0.0.1"
 dependencies = [
