@@ -619,7 +619,7 @@
   title: SharedInformer hub with indexes
   phase: 1
   track: '06'
-  status: in-progress
+  status: done
   depends_on:
   - rk-client-api
   - rk-meta-soa
@@ -637,12 +637,14 @@
   - neon
   - astra
   owner: neon-4 (wave-4)
+  notes: "Landed in 3b02473 (SharedInformerFactory w/ canonical caller+impersonation isolation, atomic RunState + epoch_retired signaling, KEP-3157 WatchList + continuation-page RV validation, atomic seed-and-subscribe, PendingDeliveryGuard abort tracking, re-entrancy-safe custom indexes + rk-meta-soa label queries, Astra 6.2 R5 verified, 35/35 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-scheduler-core
   kind: crate
   title: Scheduler framework, queues and core plugins
   phase: 1
   track: '05'
-  status: todo
+  status: in-progress
+  owner: opus-5.5 (wave-5)
   depends_on:
   - rk-informer
   - rk-client-api
@@ -785,7 +787,8 @@
   title: Kubelet core (register, lease, pod workers, probes, status)
   phase: 1
   track: '07'
-  status: todo
+  status: in-progress
+  owner: opus-5.5-fast (wave-5)
   depends_on:
   - rk-informer
   - rk-client-api
@@ -886,7 +889,8 @@
   title: Service proxy, nftables mode (rk-proxy-model + rk-proxy-nft + rk-proxy)
   phase: 1
   track: 08
-  status: todo
+  status: in-progress
+  owner: neon-4 (wave-5)
   depends_on:
   - rk-informer
   - rk-api-core
@@ -935,7 +939,8 @@
   title: Workqueue, expectations, fenced Lease leader election
   phase: 1
   track: '06'
-  status: todo
+  status: in-progress
+  owner: neon-4 (wave-5)
   depends_on:
   - rk-informer
   - rk-client-api
@@ -1178,7 +1183,7 @@
   title: Pre-indexed RBAC authorizer
   phase: 1
   track: '04'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-core
   soft_after:
@@ -1195,7 +1200,7 @@
   - neon
   - astra
   owner: opus-5.5 (wave-4)
-  notes: The census RBAC objects make a free differential test against K3s SubjectAccessReview.
+  notes: "Landed in a0ab435 (hot opt-level=3 Tier-1 rk-authz-eval kernel w/ 0 cold deps, deny(indexing_slicing), 0 allocs on authorize & confirm_no_escalation; rk-authz snapshot compiler, deterministic cyclic ClusterRole aggregation, 59-object v1.37.3 bootstrap policy, AuthorizerChain + SAR/SSAR/LSAR/SSRR, Astra 6.2 R3 APPROVED, 84/84 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-admission-builtin
   kind: crate
   title: Built-in admission (NamespaceLifecycle, ServiceAccount, defaults, Priority)
