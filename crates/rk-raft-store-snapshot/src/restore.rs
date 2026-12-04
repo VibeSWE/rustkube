@@ -2455,6 +2455,154 @@ mod tests {
         assert_eq!(&loaded.entries[0].value[..], b"from-a-0");
     }
 
+    /// Every `rk-wal/` file of `d` with its bytes (sorted by name).
+    fn wal_bytes(d: &Path) -> Vec<(String, Vec<u8>)> {
+        let w = d.join(WAL_SUBDIR);
+        names(&w)
+            .into_iter()
+            .map(|n| (n.clone(), fs::read(w.join(&n)).unwrap()))
+            .collect()
+    }
+
+    fn cold_save_opts() -> crate::save::DataDirOptions {
+        crate::save::DataDirOptions {
+            sync: rk_wal::SyncChoice::Fixed(rk_wal::SyncMode::BufferedFdatasync),
+            allow_volatile: true,
+            ..crate::save::DataDirOptions::default()
+        }
+    }
+
+    /// Astra 6.2 R5 P1-1: two valid checkpoints (the restore checkpoint `idx1` and a
+    /// later `idx2`); the pre-open check verifies `idx2`, which then vanishes. The store
+    /// would load `idx1` (it verifies too) — `required_checkpoint_index` refuses before
+    /// the WAL is opened: no term-start `Noop`, `idx1` untouched, nothing pruned.
+    #[test]
+    fn a_vanished_preflighted_checkpoint_never_falls_back_to_an_older_one() {
+        let dir = scratch("required-idx");
+        let s = snap(&dir);
+        let one = parse_initial_cluster("a=http://a:1").unwrap();
+        let d = dir.join("d");
+        restore(&s, &one, &[target("a", &d)], &RestoreOptions::default()).unwrap();
+        let (st, _) = open1(&d).unwrap();
+        st.txn_blocking(rk_store_api::TxnRequest::put(
+            "/registry/things/ns/new".to_owned(),
+            b"later".to_vec(),
+        ))
+        .unwrap();
+        let idx2 = block_on(st.checkpoint()).unwrap();
+        st.shutdown();
+        let ck_dir = d.join(CHECKPOINT_SUBDIR);
+        let (n1, n2) = (
+            checkpoint_file_name(RESTORE_INDEX, false),
+            checkpoint_file_name(idx2, false),
+        );
+        assert!(idx2 > RESTORE_INDEX);
+        assert_eq!(names(&ck_dir), [n1.clone(), n2.clone()], "two valid");
+        let idx1_bytes = fs::read(ck_dir.join(&n1)).unwrap();
+        let wal_before = wal_bytes(&d);
+        let (gone, away) = (ck_dir.join(&n2), dir.join("away.chk"));
+        let (g2, a2) = (gone.clone(), away.clone());
+        fault::set_hook(move |point| {
+            if point == "open:before-store" {
+                fs::rename(&g2, &a2).unwrap();
+            }
+        });
+        let res = open1(&d);
+        fault::clear_hook();
+        let e = res.err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::Store, "{e}");
+        assert!(e.detail().contains("strict checkpoint recovery"), "{e}");
+        assert_eq!(
+            wal_bytes(&d),
+            wal_before,
+            "no WAL write, no term-start Noop"
+        );
+        assert_eq!(
+            names(&ck_dir),
+            core::slice::from_ref(&n1),
+            "idx1 not pruned"
+        );
+        assert_eq!(
+            fs::read(ck_dir.join(&n1)).unwrap(),
+            idx1_bytes,
+            "idx1 intact"
+        );
+        fs::rename(&away, &gone).unwrap();
+        let (st, rep) = open1(&d).unwrap();
+        assert_eq!(rep.checkpoint_index, Some(idx2));
+        assert_eq!(value_of(&st, "/registry/things/ns/new"), b"later");
+        st.shutdown();
+    }
+
+    /// Astra 6.2 R5 P1-2: a cold save of a **3-voter** restored voter whose WAL ring is
+    /// allocated but empty is refused inside the shared `open_restored_pinned` before any
+    /// writable storage opens: no archive, and its WAL bytes are exactly as they were
+    /// (no standalone single-voter `Noop` forked into the HA log).
+    #[test]
+    fn a_cold_save_never_writes_a_standalone_noop_into_a_multi_voter_dir() {
+        use rk_wal::BlockStore as _;
+        let dir = scratch("multi-voter-save");
+        let s = snap(&dir);
+        let three = parse_initial_cluster("n1=http://a:1,n2=http://b:1,n3=http://c:1").unwrap();
+        restore_all_voters(&s, &three, &dir.join("ha"), &RestoreOptions::default()).unwrap();
+        let v = dir.join("ha").join("n1");
+        {
+            let mut w = rk_wal::LinuxDirectStore::open(rk_wal::LinuxStoreConfig {
+                dir: v.join(WAL_SUBDIR),
+                ..wal()
+            })
+            .unwrap();
+            w.prepare_for_writes().unwrap();
+        }
+        let before = wal_bytes(&v);
+        assert!(!before.is_empty(), "WAL ring allocated");
+        let ck = fs::read(ckpt_path_in(&v)).unwrap();
+        let out = dir.join("out.rksnap");
+        let opts = crate::save::SaveOptions::default();
+        let e = crate::save::save_data_dir(&v, &out, &cold_save_opts(), &opts).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.detail().contains("3-voter"), "{e}");
+        assert!(!out.exists(), "no archive");
+        assert_eq!(wal_bytes(&v), before, "zero WAL writes, no standalone Noop");
+        assert_eq!(fs::read(ckpt_path_in(&v)).unwrap(), ck);
+    }
+
+    /// Astra 6.2 R5 P1-3: `save_data_dir` reads the manifest **once**; it vanishing right
+    /// after that read never downgrades the save to a lenient open carrying the restored
+    /// identity — the strict path (chosen from the same read) re-checks it and refuses,
+    /// writing no archive.
+    #[test]
+    fn a_cold_save_derives_identity_and_recovery_from_one_manifest_read() {
+        let dir = scratch("one-manifest-read");
+        let s = snap(&dir);
+        let one = parse_initial_cluster("a=http://a:1").unwrap();
+        let d = dir.join("d");
+        restore(&s, &one, &[target("a", &d)], &RestoreOptions::default()).unwrap();
+        open1(&d).unwrap().0.shutdown();
+        let (mf, away) = (d.join(MANIFEST_FILE), dir.join("away.manifest"));
+        let (m2, a2) = (mf.clone(), away.clone());
+        let manifest_reads = Rc::new(RefCell::new(0u32));
+        let seen = Rc::clone(&manifest_reads);
+        fault::set_hook(move |point| {
+            if point == "save:after-manifest" {
+                *seen.borrow_mut() += 1;
+                fs::rename(&m2, &a2).unwrap();
+            }
+        });
+        let out = dir.join("out.rksnap");
+        let opts = crate::save::SaveOptions::default();
+        let res = crate::save::save_data_dir(&d, &out, &cold_save_opts(), &opts);
+        fault::clear_hook();
+        assert_eq!(*manifest_reads.borrow(), 1);
+        assert!(res.is_err(), "lenient fallback after the manifest vanished");
+        assert!(!out.exists(), "no archive with the restored identity");
+        fs::rename(&away, &mf).unwrap();
+        let rep = crate::save::save_data_dir(&d, &out, &cold_save_opts(), &opts).unwrap();
+        drop(rep);
+        let loaded = load_verified(&out).unwrap();
+        assert_eq!(&loaded.entries[0].value[..], b"v0");
+    }
+
     /// Astra 6.2 R4 P1-5: `--data-dir-root` is reached through a symlinked ancestor that
     /// is re-pointed **between** two voters. The root is pinned once and every voter is
     /// identified, locked, staged and swapped relative to that one fd: all voters land

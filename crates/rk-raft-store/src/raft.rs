@@ -110,6 +110,13 @@ pub struct RaftConfig {
     /// come from a checkpoint (a restored data dir, a cold save of one), where silently
     /// starting below it would lose the restored keyspace.
     pub strict_checkpoint_recovery: bool,
+    /// With [`Self::strict_checkpoint_recovery`]: the exact checkpoint index the open
+    /// must load as the **newest** one (`None`: whichever is newest). A caller that
+    /// preflighted checkpoint `N` passes `Some(N)`; if `N` vanished (or a newer one
+    /// appeared) since, the open fails before syncing or pruning any checkpoint, opening
+    /// the WAL or writing a term-start `Noop` — never falling back to an older checkpoint
+    /// that also verifies (Astra 6.2 R5 P1-1).
+    pub required_checkpoint_index: Option<u64>,
 }
 
 impl Default for RaftConfig {
@@ -125,6 +132,7 @@ impl Default for RaftConfig {
             max_checkpoint_bytes: DEFAULT_MAX_CHECKPOINT_BYTES,
             max_checkpoint_waiters: 64,
             strict_checkpoint_recovery: false,
+            required_checkpoint_index: None,
         }
     }
 }
@@ -608,8 +616,16 @@ impl Tentative {
 /// [`RaftConfig::strict_checkpoint_recovery`]: the newest published checkpoint must be
 /// the one that loaded (`skipped` is newest first; nothing skipped below the loaded one
 /// matters — it is older). Runs before any checkpoint is pruned or the WAL is opened.
-fn strict_newest_loaded(loaded: &crate::checkpoint::LoadedCheckpoints) -> Result<()> {
+fn strict_newest_loaded(
+    loaded: &crate::checkpoint::LoadedCheckpoints,
+    required: Option<u64>,
+) -> Result<()> {
     let loaded_index = loaded.latest.as_ref().map(|c| c.meta.applied_index);
+    if let Some(want) = required.filter(|&want| loaded_index != Some(want)) {
+        return Err(strict_refusal(format!(
+            "newest loadable checkpoint is {loaded_index:?}, but the preflighted checkpoint {want} is required"
+        )));
+    }
     match (loaded_index, loaded.skipped.first()) {
         (None, None) => Err(strict_refusal(
             "no published checkpoint to recover from".to_owned(),
@@ -651,7 +667,7 @@ impl<S: BlockStore> RaftCore<S> {
         let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let loaded = load_latest(ckpts, cfg.retain_checkpoints, cfg.max_checkpoint_bytes)?;
         if cfg.strict_checkpoint_recovery {
-            strict_newest_loaded(&loaded)?;
+            strict_newest_loaded(&loaded, cfg.required_checkpoint_index)?;
         }
         // A `.chk` renamed into place right before a crash may be visible without its
         // directory entry being durable: make it durable before it becomes the floor.
@@ -2189,6 +2205,38 @@ mod tests {
         let e = RaftCore::open(&mut fresh, &mut none, strict).err().unwrap();
         assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
         assert_eq!(fresh.writes(), 0, "WAL untouched");
+    }
+
+    /// Astra 6.2 R5 P1-1: the preflighted checkpoint vanished while an older valid one
+    /// remains — `required_checkpoint_index` refuses before the WAL is written or the
+    /// older checkpoint is touched (never a silent fall back to it).
+    #[test]
+    fn required_checkpoint_index_refuses_an_older_fallback() {
+        let mut wal = mem(16 * 1024, 4);
+        let mut ck = EioCkpts::default();
+        {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            put(&mut core, &mut ck, "/r/0", b"0");
+            core.checkpoint_sync(&mut ck).unwrap();
+            put(&mut core, &mut ck, "/r/1", b"1");
+            core.checkpoint_sync(&mut ck).unwrap();
+        }
+        let mut idx = ck.inner.list().unwrap();
+        idx.sort_unstable();
+        let (older, newest) = (idx[idx.len() - 2], idx[idx.len() - 1]);
+        ck.inner.remove(newest).unwrap();
+        ck.removed.clear();
+        let writes = wal.writes();
+        let pinned = RaftConfig {
+            strict_checkpoint_recovery: true,
+            required_checkpoint_index: Some(newest),
+            ..cfg(2)
+        };
+        let e = RaftCore::open(&mut wal, &mut ck, pinned).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert_eq!(wal.writes(), writes, "no term-start Noop written");
+        assert!(ck.removed.is_empty(), "nothing pruned: {:?}", ck.removed);
+        assert!(ck.inner.list().unwrap().contains(&older), "older untouched");
     }
 
     #[test]

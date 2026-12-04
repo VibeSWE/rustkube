@@ -206,6 +206,14 @@ fn single_voter_manifest_at(
         return Err(no_manifest(data_dir));
     }
     let m = ClusterManifest::load_at(dir, data_dir)?;
+    require_single_voter(&m, data_dir)?;
+    Ok(m)
+}
+
+/// [`ErrorKind::Refused`] for a multi-voter manifest: only the multi-voter Raft server
+/// may start such a directory, never a standalone single-voter store (its term-start
+/// `Noop` would fork the restored cluster's log).
+fn require_single_voter(m: &ClusterManifest, data_dir: &std::path::Path) -> Result<()> {
     if !m.is_single_voter() {
         return Err(error::err(
             ErrorKind::Refused,
@@ -218,7 +226,7 @@ fn single_voter_manifest_at(
             ),
         ));
     }
-    Ok(m)
+    Ok(())
 }
 
 /// Opens a **1-voter** restored data dir as a single-voter `RaftStore`, fail-closed:
@@ -263,6 +271,8 @@ pub fn open_restored_single_voter(
 /// The shared restored-store open of [`open_restored_single_voter`] and of a cold save
 /// of a restored data dir ([`save_data_dir`]), on the already pinned and locked data dir:
 ///
+/// 0. a multi-voter manifest is [`ErrorKind::Refused`] before anything is opened, so a
+///    cold save can never write a standalone `Noop` into an HA voter (Astra 6.2 R5 P1-2);
 /// 1. the pre-open check ([`restore::verify_bootstrap_checkpoint`]) through the fd:
 ///    the newest checkpoint present, within `raft.max_checkpoint_bytes`, decoding
 ///    cleanly, carrying the manifest's header **and exact SHA-256** while it is the
@@ -277,8 +287,9 @@ pub fn open_restored_single_voter(
 ///    [`guard::GuardedCheckpoints`]: every checkpoint it reads is re-verified against the
 ///    manifest (by SHA-256 for the restore checkpoint) on the very bytes it decodes, and
 ///    a newest checkpoint that fails to read (`EIO` after the pre-open check), vanished,
-///    or no longer matches makes the open fail **before** any checkpoint is pruned or a
-///    term-start `Noop` is written (Astra 6.2 R4 P1-1);
+///    or no longer matches — or whose newest index is not the preflighted one
+///    (`RaftConfig::required_checkpoint_index`, Astra 6.2 R5 P1-1) — makes the open fail
+///    **before** any checkpoint is pruned or a term-start `Noop` is written (R4 P1-1);
 /// 4. post-open: the manifest is unchanged (through the fd) and the store loaded exactly
 ///    the verified checkpoint — the one the guard served (its SHA-256 equal to the
 ///    manifest's while it is the restore checkpoint) — standing at or above the restored
@@ -292,6 +303,9 @@ pub(crate) fn open_restored_pinned(
     raft: rk_raft_store::RaftConfig,
 ) -> Result<(rk_raft_store::RaftStore, rk_raft_store::OpenReport)> {
     use std::os::fd::AsFd;
+    // Astra 6.2 R5 P1-2: every caller (cold save included) is refused a multi-voter
+    // directory before any writable storage is opened.
+    require_single_voter(m, data_dir)?;
     let verified = restore::verify_bootstrap_checkpoint(
         lock.fd.as_fd(),
         data_dir,
@@ -319,6 +333,8 @@ pub(crate) fn open_restored_pinned(
     let guarded = guard::GuardedCheckpoints::new(ckpts, m.clone(), served.clone());
     let raft = rk_raft_store::RaftConfig {
         strict_checkpoint_recovery: true,
+        // Astra 6.2 R5 P1-1: exactly the preflighted checkpoint, or nothing is touched.
+        required_checkpoint_index: Some(verified),
         ..raft
     };
     let (store, report) = rk_raft_store::RaftStore::open(wal_store, guarded, raft)

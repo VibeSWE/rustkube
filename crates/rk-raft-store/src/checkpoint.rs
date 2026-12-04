@@ -601,23 +601,30 @@ impl CheckpointStore for DirCheckpointStore {
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
         let tmp = checkpoint_file_name(index, true);
         let target = checkpoint_file_name(index, false);
-        {
-            let mut f = File::from(rustix::fs::openat(
-                &self.fd,
-                tmp.as_str(),
-                OFlags::WRONLY
-                    | OFlags::CREATE
-                    | OFlags::TRUNC
-                    | OFlags::NOFOLLOW
-                    | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o644),
-            )?);
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
+        // Astra 6.2 R5 P1-4: exclusive creation, never `O_TRUNC` — a `.tmp` name that is
+        // already occupied (e.g. hard-linked to a durable `.chk` after the startup sweep)
+        // fails with `EEXIST` instead of truncating that inode.
+        let mut f = File::from(rustix::fs::openat(
+            &self.fd,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )?);
         let replaced =
             rustix::fs::statat(&self.fd, target.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
-        rustix::fs::renameat(&self.fd, tmp.as_str(), &self.fd, target.as_str())?;
+        let written = f
+            .write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .and_then(|()| {
+                rustix::fs::renameat(&self.fd, tmp.as_str(), &self.fd, target.as_str())
+                    .map_err(io::Error::from)
+            });
+        drop(f);
+        if let Err(e) = written {
+            // The `.tmp` is ours (created `O_EXCL`): unlink it so a retry can recreate it.
+            drop(self.unlink(&tmp));
+            return Err(e);
+        }
         self.sync_dir().map_err(|e| {
             // The file is visible (maybe durably): roll a brand-new one back, best effort.
             // Even a rollback that seems to succeed cannot prove the rename never reached
@@ -899,6 +906,30 @@ mod tests {
         .unwrap();
         assert!(s.read(11, 64).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Astra 6.2 R5 P1-4: a `.tmp` publication name hard-linked to a durable `.chk`
+    /// after the startup sweep makes `publish` fail with `EEXIST` — never `O_TRUNC` the
+    /// shared inode — and leaves the durable checkpoint's bytes intact.
+    #[test]
+    fn publish_never_truncates_a_hard_linked_tmp_name() {
+        let dir = std::env::temp_dir().join(format!("rk-raft-ckpt-excl-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let mut s = DirCheckpointStore::open_with(&dir, VOLATILE_OK).unwrap();
+        let durable = encode(&meta(5), &[]);
+        s.publish(5, &durable).unwrap();
+        let chk = dir.join(checkpoint_file_name(5, false));
+        let tmp = dir.join(checkpoint_file_name(9, true));
+        fs::hard_link(&chk, &tmp).unwrap();
+        let e = s.publish(9, &encode(&meta(9), &[])).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(fs::read(&chk).unwrap(), durable, "durable bytes intact");
+        assert_eq!(fs::read(&tmp).unwrap(), durable, "planted link untouched");
+        assert_eq!(s.list().unwrap(), vec![5]);
+        fs::remove_file(&tmp).unwrap();
+        s.publish(9, &encode(&meta(9), &[])).unwrap();
+        assert_eq!(fs::read(&chk).unwrap(), durable);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

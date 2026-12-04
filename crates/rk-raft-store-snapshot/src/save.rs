@@ -266,20 +266,17 @@ fn consistent_capture(store: &RaftStore) -> Result<(std::sync::Arc<Snapshot>, Re
 
 /// The data dir's recorded identity (`rk-cluster.manifest`, read relative to the pinned
 /// `src`, when present) with every non-empty field of `opts.identity` applied on top.
-fn identity_for(src: &SourceDir, opts: &SaveOptions) -> Result<SourceIdentity> {
-    let present =
-        crate::fsx::stat_at(src.fd.as_fd(), MANIFEST_FILE, &src.path.join(MANIFEST_FILE))?
-            .is_some();
-    let mut id = if present {
-        let m = ClusterManifest::load_at(src.fd.as_fd(), &src.path)?;
-        SourceIdentity {
-            voters: m.voters.iter().map(ToString::to_string).collect(),
-            cluster_id: m.cluster_id,
-            node_id: m.node_id,
-        }
-    } else {
-        SourceIdentity::default()
-    };
+///
+/// Takes the manifest the caller already read **once** ([`restored_manifest`]): the
+/// archive identity and the strict-recovery dispatch of [`save_data_dir`] derive from the
+/// very same read, so a manifest vanishing between two reads can never pair the restored
+/// identity with a lenient open (Astra 6.2 R5 P1-3).
+fn identity_for(manifest: Option<&ClusterManifest>, opts: &SaveOptions) -> SourceIdentity {
+    let mut id = manifest.map_or_else(SourceIdentity::default, |m| SourceIdentity {
+        voters: m.voters.iter().map(ToString::to_string).collect(),
+        cluster_id: m.cluster_id.clone(),
+        node_id: m.node_id.clone(),
+    });
     if let Some(o) = &opts.identity {
         if !o.cluster_id.is_empty() {
             id.cluster_id.clone_from(&o.cluster_id);
@@ -291,7 +288,7 @@ fn identity_for(src: &SourceDir, opts: &SaveOptions) -> Result<SourceIdentity> {
             id.voters.clone_from(&o.voters);
         }
     }
-    Ok(id)
+    id
 }
 
 /// The ring geometry of an existing WAL directory (read-only): `slots` = highest
@@ -417,8 +414,9 @@ pub fn save_data_dir(
         .try_clone()
         .map_err(|e| io_err("duplicate data dir fd", data_dir, e))?;
     let lock = DataDirLock::lock_pinned(fd, data_dir)?;
-    let identity = identity_for(&src, opts)?;
     let manifest = restored_manifest(&src)?;
+    let identity = identity_for(manifest.as_ref(), opts);
+    crate::fsx::fault::hit("save:after-manifest", data_dir)?;
     let geometry = {
         let wal_fd = src.subdir(WAL_SUBDIR, "WAL directory")?;
         infer_wal_geometry_at(wal_fd.as_fd(), &wal_dir)?
@@ -492,7 +490,7 @@ pub fn save_checkpoint_only(
     let ckpt_dir = data_dir.join(CHECKPOINT_SUBDIR);
     let ckpt_fd = src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?;
     out.refuse_inside(&src)?;
-    let identity = identity_for(&src, opts)?;
+    let identity = identity_for(restored_manifest(&src)?.as_ref(), opts);
     crate::fsx::fault::hit("save:after-identity", data_dir)?;
     let mut indexes: Vec<(u64, String)> = list_names(ckpt_fd.as_fd(), &ckpt_dir)?
         .into_iter()
