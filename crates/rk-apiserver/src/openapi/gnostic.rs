@@ -276,6 +276,9 @@ fn named_schemas(w: &mut W, tag: u32, m: &Map<String, Value>, depth: u32) -> Res
     Ok(())
 }
 
+/// `PrimitivesItems` (the `items` of a non-body parameter or header): every
+/// validation field at its `OpenAPIv2.proto` number (`type` 1 … `multipleOf`
+/// 17, vendor extensions 18).
 fn primitives_items(w: &mut W, v: &Value, depth: u32) -> Res {
     if depth > 16 {
         return Err(bad("items nesting too deep"));
@@ -290,12 +293,22 @@ fn primitives_items(w: &mut W, v: &Value, depth: u32) -> Res {
     if let Some(d) = m.get("default") {
         any(w, 5, d)?;
     }
+    w.f64(6, num(m, "maximum"));
+    w.bool(7, b(m, "exclusiveMaximum"));
+    w.f64(8, num(m, "minimum"));
+    w.bool(9, b(m, "exclusiveMinimum"));
+    w.i64(10, int(m, "maxLength"));
+    w.i64(11, int(m, "minLength"));
+    w.string(12, s(m, "pattern"));
+    w.i64(13, int(m, "maxItems"));
+    w.i64(14, int(m, "minItems"));
     w.bool(15, b(m, "uniqueItems"));
     if let Some(Value::Array(e)) = m.get("enum") {
         for x in e {
             any(w, 16, x)?;
         }
     }
+    w.f64(17, num(m, "multipleOf"));
     vendor(w, 18, m)
 }
 
@@ -739,5 +752,59 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Response-header array `items` keep every `PrimitivesItems`
+    /// constraint (`minimum: 1` …) at its proto field number, nested
+    /// `items` included.
+    #[test]
+    fn header_primitives_items_keep_every_constraint() {
+        let mut w = W { out: Vec::new() };
+        let h = json!({
+            "type": "array",
+            "items": {
+                "type": "integer",
+                "items": { "type": "string", "minItems": 2 },
+                "collectionFormat": "csv",
+                "maximum": 9,
+                "exclusiveMaximum": true,
+                "minimum": 1,
+                "exclusiveMinimum": true,
+                "maxLength": 3,
+                "minLength": 1,
+                "pattern": "p",
+                "maxItems": 4,
+                "uniqueItems": true,
+                "multipleOf": 2
+            }
+        });
+        header(&mut w, h.as_object().unwrap()).unwrap();
+        let items: Vec<u8> = [
+            &[0x0a, 7][..],
+            b"integer",
+            // items { type: "string" min_items: 2 }
+            &[0x1a, 10, 0x0a, 6],
+            b"string",
+            &[0x70, 2],
+            &[0x22, 3],
+            b"csv",
+            &[0x31],
+            &9f64.to_le_bytes(),
+            &[0x38, 1, 0x41],
+            &1f64.to_le_bytes(),
+            &[
+                0x48, 1, 0x50, 3, 0x58, 1, 0x62, 1, b'p', 0x68, 4, 0x78, 1, 0x89, 0x01,
+            ],
+            &2f64.to_le_bytes(),
+        ]
+        .concat();
+        let expected: Vec<u8> = [
+            &[0x0a, 5][..],
+            b"array",
+            &[0x1a, u8::try_from(items.len()).unwrap()],
+            &items,
+        ]
+        .concat();
+        assert_eq!(w.out, expected);
     }
 }

@@ -1789,3 +1789,266 @@ fn assert_no_dangling_refs(doc: &Value, what: &str) {
         assert!(doc.pointer(ptr).is_some(), "{what}: dangling {r}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Astra R2 findings
+// ---------------------------------------------------------------------------
+
+/// R2 P2-3 / P2-4: `/api` and `/apis` honour an explicit `q=0` exclusion
+/// across every representation, and an aggregated clause with an unusable
+/// `stream` falls back to the next clause.
+#[test]
+fn root_discovery_honours_exclusions_and_skips_unusable_clauses() {
+    let api = api();
+    for (target, kind) in [("/api", "APIVersions"), ("/apis", "APIGroupList")] {
+        let r = get(&api, target, "application/json;q=0, */*", "");
+        assert_eq!(r.code, 200, "{target}");
+        assert_eq!(
+            r.content_type, "application/vnd.kubernetes.protobuf",
+            "{target}"
+        );
+        assert!(r.body.starts_with(b"k8s\0"), "{target}");
+        let r = get(
+            &api,
+            target,
+            "application/vnd.kubernetes.protobuf;q=0, application/*",
+            "",
+        );
+        assert_eq!(r.content_type, "application/json", "{target}");
+        assert_eq!(body_json(&r)["kind"], kind, "{target}");
+        let r = get(&api, target, "application/*;q=0, */*", "");
+        assert_eq!(r.code, 406, "{target}");
+        let r = get(
+            &api,
+            target,
+            &format!("{AGGREGATED_JSON};stream=invalid, application/json;q=0.8"),
+            "",
+        );
+        assert_eq!(r.code, 200, "{target}");
+        assert_eq!(r.content_type, "application/json", "{target}");
+        assert_eq!(body_json(&r)["kind"], kind, "{target}");
+        let r = get(
+            &api,
+            target,
+            &format!("{AGGREGATED_PROTOBUF};stream=invalid, {AGGREGATED_JSON};q=0.5"),
+            "",
+        );
+        assert_eq!(r.content_type, AGGREGATED_JSON, "{target}");
+    }
+}
+
+/// R2 P2-5: an empty `Accept` list member is not `*/*`.
+#[test]
+fn empty_accept_members_are_ignored() {
+    let api = api();
+    for target in ["/openapi/v3", "/openapi/v2", "/openapi/v3/apis/apps/v1"] {
+        assert_eq!(get(&api, target, "text/html,", "").code, 406, "{target}");
+        assert_eq!(
+            get(&api, target, ", text/html ,,", "").code,
+            406,
+            "{target}"
+        );
+        assert_eq!(get(&api, target, "", "").code, 200, "{target}");
+        assert_eq!(get(&api, target, ",", "").code, 200, "{target}");
+        assert_eq!(
+            get(&api, target, "text/html, application/json", "").code,
+            200,
+            "{target}"
+        );
+    }
+    assert_eq!(get(&api, "/apis", "text/html,", "").code, 406);
+}
+
+/// Rejects every caller with `401 Unauthorized`.
+struct RejectAll;
+
+impl rk_apiserver::Authenticator for RejectAll {
+    fn authenticate<'a>(
+        &'a self,
+        _creds: &'a rk_apiserver::Credentials<'a>,
+    ) -> rk_apiserver::auth::AuthFuture<'a> {
+        Box::pin(async { Err(rk_apiserver::ApiError::unauthorized("Unauthorized")) })
+    }
+}
+
+/// R2 P2-6: early `401` / `400` responses to `HEAD` carry no body, over
+/// HTTP/1.1 and HTTP/2 alike (no DATA frame).
+#[test]
+fn http_head_early_errors_have_no_body() {
+    rt().block_on(async {
+        let srv = ApiServer::new(Arc::new(api()))
+            .with_authenticator(RejectAll)
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        for h2 in [true, false] {
+            for path in ["/openapi/v3", "/openapi/v2", "/apis", "/version"] {
+                let accept = [("accept", "application/json")];
+                let (c, _, gb) = send_raw(addr, h2, "GET", path, &accept).await;
+                assert_eq!(c, 401, "{path} h2={h2}");
+                assert!(!gb.is_empty(), "{path} h2={h2}");
+                let (c, hh, hb) = send_raw(addr, h2, "HEAD", path, &accept).await;
+                assert_eq!(c, 401, "{path} h2={h2}");
+                assert!(
+                    hb.is_empty(),
+                    "{path} h2={h2}: HEAD 401 streamed {} bytes",
+                    hb.len()
+                );
+                assert_eq!(
+                    hh["content-length"].to_str().unwrap(),
+                    gb.len().to_string(),
+                    "{path} h2={h2}"
+                );
+            }
+        }
+        srv.shutdown().await;
+    });
+    // A malformed impersonation header (400 before authentication).
+    rt().block_on(async {
+        let srv = ApiServer::new(Arc::new(api()))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        for h2 in [true, false] {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut b = Request::builder()
+                .method("HEAD")
+                .uri(format!("http://{addr}/openapi/v3"));
+            if !h2 {
+                b = b.header("host", addr.to_string());
+            }
+            let req = b
+                .header(
+                    "impersonate-user",
+                    http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+                )
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = if h2 {
+                let (mut s, c) = hyper::client::conn::http2::handshake(
+                    hyper_util::rt::TokioExecutor::new(),
+                    TokioIo::new(tcp),
+                )
+                .await
+                .unwrap();
+                tokio::spawn(c);
+                s.send_request(req).await.unwrap()
+            } else {
+                let (mut s, c) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                    .await
+                    .unwrap();
+                tokio::spawn(c);
+                s.send_request(req).await.unwrap()
+            };
+            assert_eq!(resp.status().as_u16(), 400, "h2={h2}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert!(body.is_empty(), "h2={h2}: {} bytes", body.len());
+        }
+        srv.shutdown().await;
+    });
+}
+
+/// R2 P2-7: `/version` is `GET` / `HEAD` only, decided after
+/// authorization.
+#[test]
+fn version_rejects_writes_after_authorization() {
+    let api = api().with_authorizer(BootstrapRbac::new());
+    let anon = Identity::new("system:anonymous").with_group("system:unauthenticated");
+    for method in [Method::Post, Method::Put, Method::Delete, Method::Patch] {
+        assert_eq!(
+            call(&api, &anon, method, "/version", "application/json").code,
+            403,
+            "{method:?}"
+        );
+        let r = call(&api, &admin(), method, "/version", "application/json");
+        assert_eq!(r.code, 405, "{method:?}");
+        assert_eq!(header(&r, "Allow"), Some("GET, HEAD"));
+        assert_eq!(body_json(&r)["reason"], "MethodNotAllowed");
+    }
+    // Reads stay public (`system:public-info-viewer` grants `get`).
+    assert_eq!(call(&api, &anon, Method::Get, "/version", "").code, 200);
+    assert_eq!(call(&api, &admin(), Method::Get, "/version", "").code, 200);
+    assert_eq!(call(&api, &admin(), Method::Head, "/version", "").code, 200);
+}
+
+/// R2 P2-8: nested `x-kubernetes-embedded-resource` objects get
+/// `apiVersion` / `kind` / `metadata` (v2 and v3), like upstream
+/// `addEmbeddedProperties`.
+#[test]
+fn embedded_resources_get_type_and_object_meta() {
+    let api = api();
+    let mut things = example_resource("things", "Thing");
+    things.schema = Some(Arc::new(json!({
+        "type": "object",
+        "properties": { "spec": {
+            "type": "object",
+            "properties": {
+                "template": {
+                    "type": "object",
+                    "x-kubernetes-embedded-resource": true,
+                    "required": ["spec"],
+                    "properties": { "spec": { "type": "object" } }
+                },
+                "bare": { "type": "object", "x-kubernetes-embedded-resource": true },
+                "list": { "type": "array", "items": {
+                    "type": "object", "x-kubernetes-embedded-resource": true,
+                    "properties": { "data": { "type": "string" } }
+                } },
+                "open": {
+                    "type": "object",
+                    "x-kubernetes-embedded-resource": true,
+                    "x-kubernetes-preserve-unknown-fields": true
+                }
+            }
+        } }
+    })));
+    api.catalog().install(
+        "example.com",
+        group_priority("example.com"),
+        &VersionInfo {
+            version: "v1".to_owned(),
+            resources: vec![things],
+        },
+    );
+    let v2 = body_json(&get(&api, "/openapi/v2", "application/json", ""));
+    let v3 = body_json(&get(
+        &api,
+        "/openapi/v3/apis/example.com/v1",
+        "application/json",
+        "",
+    ));
+    let om2 = &v2["definitions"]["com.example.v1.Thing"]["properties"]["metadata"];
+    assert!(
+        om2["$ref"].as_str().unwrap().ends_with(".ObjectMeta"),
+        "{om2}"
+    );
+    let d2 = &v2["definitions"]["com.example.v1.Thing"]["properties"]["spec"]["properties"];
+    let d3 =
+        &v3["components"]["schemas"]["com.example.v1.Thing"]["properties"]["spec"]["properties"];
+    let root_meta3 = &v3["components"]["schemas"]["com.example.v1.Thing"]["properties"]["metadata"];
+    for (d, meta) in [(d2, om2), (d3, root_meta3)] {
+        for node in [&d["template"], &d["bare"], &d["list"]["items"]] {
+            assert_eq!(
+                node["properties"]["apiVersion"],
+                json!({ "type": "string" })
+            );
+            assert_eq!(node["properties"]["kind"], json!({ "type": "string" }));
+            assert_eq!(&node["properties"]["metadata"], meta);
+            let req = node["required"].as_array().unwrap();
+            assert!(req.contains(&json!("apiVersion")) && req.contains(&json!("kind")));
+        }
+        assert_eq!(
+            d["template"]["required"],
+            json!(["spec", "kind", "apiVersion"])
+        );
+        assert!(d["template"]["properties"]["spec"].is_object());
+        assert!(d["list"]["items"]["properties"]["data"].is_object());
+    }
+    // v2 never fixes the properties of a node preserving unknown fields.
+    assert!(d2["open"].get("properties").is_none());
+    assert!(d2["open"].get("required").is_none());
+    assert!(d3["open"]["properties"]["kind"].is_object());
+    assert_eq!(get(&api, "/openapi/v2", MIME_V2_PB, "").code, 200);
+}

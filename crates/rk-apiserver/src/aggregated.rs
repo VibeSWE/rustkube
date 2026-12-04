@@ -2,16 +2,17 @@
 //! `/apis`, negotiated against legacy discovery on the same URLs.
 //!
 //! * [`negotiate_root`] follows upstream `NegotiateMediaTypeOptions` with the
-//!   aggregated `DiscoveryEndpointRestrictions`, evaluating **every** clause
-//!   of `Accept` across both formats: a clause asking for
-//!   `…;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList` (JSON or
-//!   protobuf) is an aggregated candidate, any other clause a legacy one
-//!   (kept only if legacy negotiation accepts it on its own, so an unusable
-//!   clause such as `application/json;stream=invalid` is skipped rather
-//!   than hiding a valid aggregated fallback). The highest `q` wins, then
+//!   aggregated `DiscoveryEndpointRestrictions`, evaluating **every**
+//!   representation (legacy JSON / protobuf, aggregated JSON / protobuf)
+//!   with the RFC 9110 most-specific-range matcher: a clause asking for
+//!   `…;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList` addresses the
+//!   aggregated documents, a clause without `g` / `v` / `as` the legacy ones,
+//!   and an unusable clause (`;stream=invalid`) is skipped rather than
+//!   hiding a valid fallback, while an explicit `q=0` exclusion
+//!   (`application/json;q=0, */*`) is honoured. The highest `q` wins, then
 //!   the more specific range, then the clause listed first. Any other `g` /
 //!   `v` / `as` (the removed `v2beta1`, a typo) never matches; if nothing
-//!   does, legacy negotiation answers `406 Not Acceptable`.
+//!   does, `406 Not Acceptable`.
 //! * Documents are rendered once per [`CatalogSnapshot`] (JSON in Go field
 //!   order and gogo-compatible `k8s\0` protobuf). Each encoding carries its
 //!   own strong ETag (`%X` SHA-512 of its body, plus the gzip suffix when
@@ -26,7 +27,7 @@ use std::sync::Arc;
 
 use rk_api_meta::{ListMeta, ObjectMeta};
 use rk_wire::protobuf::{begin_nested, end_nested, put_bytes, put_key};
-use rk_wire::{EndpointKind, Negotiated, NegotiationContext};
+use rk_wire::{EndpointKind, Negotiated, NegotiationContext, WireFormat};
 
 use crate::catalog::{CatalogSnapshot, GroupInfo, ResourceInfo, SubresourceInfo};
 use crate::error::{ApiError, ApiResult};
@@ -91,42 +92,135 @@ fn negotiate_legacy(accept: &str) -> ApiResult<Negotiated> {
     .map_err(|e| ApiError::wire(&e))
 }
 
-/// The choice one `Accept` clause (alone) would make, if any.
-fn clause_choice(raw: &str, c: &httpcache::AcceptClause<'_>) -> Option<RootChoice> {
+/// One `/api` / `/apis` representation: `(type, subtype, aggregated)`.
+type Candidate = (&'static str, &'static str, bool);
+
+/// Every root discovery representation, in server preference order.
+const CANDIDATES: [Candidate; 4] = [
+    ("application", "json", false),
+    ("application", "vnd.kubernetes.protobuf", false),
+    ("application", "json", true),
+    ("application", "vnd.kubernetes.protobuf", true),
+];
+
+/// Whether `c` addresses aggregated discovery (`Some(true)`: `g`, `v`, `as`
+/// exactly `apidiscovery.k8s.io` / `v2` / `APIGroupDiscoveryList`) or a
+/// legacy document (`Some(false)`: none of them); any other `g` / `v` /
+/// `as` (the removed `v2beta1`, `as=Table`, a typo) addresses nothing.
+fn clause_target(c: &httpcache::AcceptClause<'_>) -> Option<bool> {
     let (g, v, as_) = (c.param("g"), c.param("v"), c.param("as"));
     if g.is_empty() && v.is_empty() && as_.is_empty() {
-        return negotiate_legacy(raw).ok().map(RootChoice::Legacy);
-    }
-    if g != "apidiscovery.k8s.io" || v != "v2" || as_ != "APIGroupDiscoveryList" {
-        return None;
-    }
-    if c.matches("application", "json") {
-        Some(RootChoice::AggregatedJson)
-    } else if c.matches("application", "vnd.kubernetes.protobuf") {
-        Some(RootChoice::AggregatedProtobuf)
+        Some(false)
     } else {
-        None
+        (g == "apidiscovery.k8s.io" && v == "v2" && as_ == "APIGroupDiscoveryList").then_some(true)
     }
 }
 
-/// Negotiates `/api` / `/apis` (see the module docs).
+/// The choice clause `c` makes for candidate `cand` if it is **usable**
+/// for it (upstream `acceptMediaTypeOptions` with the discovery endpoint
+/// restrictions): its range covers the candidate, it addresses the
+/// candidate's kind of document, and its parameters are acceptable — a
+/// `stream` other than `watch` (`;stream=invalid`) rejects the clause for
+/// both kinds, unknown parameters are ignored like upstream. A legacy
+/// clause is checked by the legacy negotiator against the concrete
+/// candidate type, so `pretty=1` / `stream=watch` survive.
+fn usable(c: &httpcache::AcceptClause<'_>, cand: Candidate) -> Option<RootChoice> {
+    let (ty, subtype, aggregated) = cand;
+    if !c.matches(ty, subtype) || clause_target(c)? != aggregated {
+        return None;
+    }
+    let stream = c.param("stream");
+    if !stream.is_empty() && stream != "watch" {
+        return None;
+    }
+    if aggregated {
+        return Some(if subtype == "json" {
+            RootChoice::AggregatedJson
+        } else {
+            RootChoice::AggregatedProtobuf
+        });
+    }
+    let mut text = format!("{ty}/{subtype}");
+    for (k, v) in &c.params {
+        text.push(';');
+        text.push_str(k);
+        text.push('=');
+        if !v.is_empty()
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b))
+        {
+            text.push_str(v);
+        } else {
+            text.push('"');
+            for ch in v.chars() {
+                if matches!(ch, '"' | '\\') {
+                    text.push('\\');
+                }
+                text.push(ch);
+            }
+            text.push('"');
+        }
+    }
+    let n = negotiate_legacy(&text).ok()?;
+    let want = if subtype == "json" {
+        WireFormat::Json
+    } else {
+        WireFormat::Protobuf
+    };
+    (n.format == want).then_some(RootChoice::Legacy(n))
+}
+
+#[cold]
+#[inline(never)]
+fn not_acceptable() -> ApiError {
+    let types: Vec<&str> = SERVED.iter().map(WireFormat::media_type).collect();
+    ApiError::from_status(rk_api_meta::Status::failure(
+        406,
+        "NotAcceptable",
+        format!(
+            "only the following media types are accepted: {}",
+            types.join(", ")
+        ),
+    ))
+}
+
+/// Negotiates `/api` / `/apis` (see the module docs): RFC 9110 §12.5.1
+/// over all four representations — each takes the quality of the most
+/// specific `Accept` clause usable for it (`type/subtype` > `type/*` >
+/// `*/*`, then the higher `q`), and one whose most specific clause has
+/// `q=0` is excluded (`application/json;q=0, */*` selects legacy
+/// protobuf). Among the rest the highest `q` wins, then the more specific
+/// clause, then the clause listed first, then server preference
+/// ([`CANDIDATES`] order). Empty list members are ignored; nothing
+/// acceptable is `406 Not Acceptable`.
 pub fn negotiate_root(accept: &str) -> ApiResult<RootChoice> {
+    // Header order (one clause per non-empty member).
+    let clauses: Vec<httpcache::AcceptClause<'_>> = httpcache::accept_members(accept)
+        .filter_map(|m| httpcache::accept_clauses(m).into_iter().next())
+        .collect();
     // ((q, specificity, clause index), choice)
     let mut best: Option<((f32, u8, usize), RootChoice)> = None;
-    for (i, raw) in accept.split(',').enumerate() {
-        let Some(c) = httpcache::accept_clauses(raw).into_iter().next() else {
+    for cand in CANDIDATES {
+        // The most specific usable clause (higher q among equals).
+        let mut m: Option<((f32, u8, usize), RootChoice)> = None;
+        for (i, c) in clauses.iter().enumerate() {
+            let Some(choice) = usable(c, cand) else {
+                continue;
+            };
+            let spec = c.specificity();
+            if m.is_none_or(|((q, s, _), _)| spec > s || (spec == s && c.q > q)) {
+                m = Some(((c.q, spec, i), choice));
+            }
+        }
+        let Some((key @ (q, spec, i), choice)) = m else {
             continue;
         };
-        if c.q <= 0.0 || raw.trim().is_empty() {
+        if q <= 0.0 {
             continue;
         }
-        let Some(choice) = clause_choice(raw.trim(), &c) else {
-            continue;
-        };
-        let key = (c.q, c.specificity(), i);
         let wins = best.is_none_or(|((bq, bs, bi), _)| {
-            c.q.total_cmp(&bq)
-                .then(key.1.cmp(&bs))
+            q.total_cmp(&bq)
+                .then(spec.cmp(&bs))
                 .then(bi.cmp(&i))
                 .is_gt()
         });
@@ -134,10 +228,7 @@ pub fn negotiate_root(accept: &str) -> ApiResult<RootChoice> {
             best = Some((key, choice));
         }
     }
-    match best {
-        Some((_, choice)) => Ok(choice),
-        None => negotiate_legacy(accept).map(RootChoice::Legacy),
-    }
+    best.map(|(_, choice)| choice).ok_or_else(not_acceptable)
 }
 
 /// Serves aggregated discovery for `root` (JSON or protobuf).
@@ -493,6 +584,77 @@ mod tests {
             negotiate_root(&format!("{AGGREGATED_JSON};q=0, application/json")).unwrap(),
             RootChoice::Legacy(_)
         ));
+    }
+
+    fn legacy_format(accept: &str) -> WireFormat {
+        match negotiate_root(accept).unwrap() {
+            RootChoice::Legacy(n) => n.format,
+            other => panic!("{accept}: {other:?}"),
+        }
+    }
+
+    /// An explicit `q=0` exclusion is never revived by a wildcard.
+    #[test]
+    fn explicit_exclusions_are_honoured() {
+        assert_eq!(
+            legacy_format("application/json;q=0, */*"),
+            WireFormat::Protobuf
+        );
+        assert_eq!(
+            legacy_format("*/*, application/json;q=0"),
+            WireFormat::Protobuf
+        );
+        assert_eq!(
+            legacy_format("application/vnd.kubernetes.protobuf;q=0, application/*"),
+            WireFormat::Json
+        );
+        assert_eq!(
+            negotiate_root("application/*;q=0, */*").unwrap_err().code(),
+            406
+        );
+        // A q=0 aggregated clause does not exclude legacy, and vice versa.
+        assert_eq!(
+            negotiate_root(&format!("application/json;q=0, {AGGREGATED_JSON};q=0.1")).unwrap(),
+            RootChoice::AggregatedJson
+        );
+        assert_eq!(legacy_format(""), WireFormat::Json);
+        assert_eq!(legacy_format(" , "), WireFormat::Json);
+        assert_eq!(negotiate_root("text/html,").unwrap_err().code(), 406);
+        // pretty / stream=watch are kept on the legacy choice.
+        match negotiate_root("application/json;pretty=1").unwrap() {
+            RootChoice::Legacy(n) => assert!(n.pretty()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An aggregated clause with an unusable `stream` is skipped (upstream
+    /// `acceptMediaTypeOptions`), falling back to the next clause.
+    #[test]
+    fn unusable_aggregated_clauses_fall_back() {
+        assert_eq!(
+            negotiate_root(&format!(
+                "{AGGREGATED_JSON};stream=invalid, application/json;q=0.8"
+            ))
+            .unwrap(),
+            RootChoice::Legacy(Negotiated::default())
+        );
+        assert_eq!(
+            negotiate_root(&format!(
+                "{AGGREGATED_PROTOBUF};stream=x, {AGGREGATED_JSON};q=0.5"
+            ))
+            .unwrap(),
+            RootChoice::AggregatedJson
+        );
+        assert_eq!(
+            negotiate_root(&format!("{AGGREGATED_JSON};stream=invalid"))
+                .unwrap_err()
+                .code(),
+            406
+        );
+        assert_eq!(
+            negotiate_root(&format!("{AGGREGATED_JSON};pretty=1")).unwrap(),
+            RootChoice::AggregatedJson
+        );
     }
 
     #[test]

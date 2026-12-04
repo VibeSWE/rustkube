@@ -641,8 +641,11 @@ fn components(w: &mut W, v: &Value) -> Res {
 pub fn encode_document(doc: &Value) -> Result<Vec<u8>, GnosticError> {
     let m = obj(doc, "document must be an object")?;
     let version = s(m, "openapi");
-    if !version.starts_with("3.") {
-        return Err(bad("openapi must be 3.x"));
+    // `openapi.v3.Document` is the OpenAPI 3.0 wire schema (and Kubernetes
+    // serves 3.0 only): a 3.1 `type: ["string", "null"]` would silently
+    // become an unconstrained field.
+    if !version.starts_with("3.0.") {
+        return Err(bad("openapi must be 3.0.x"));
     }
     let mut w = W {
         out: Vec::with_capacity(256 * 1024),
@@ -736,6 +739,7 @@ mod tests {
         .concat();
         assert_eq!(pb, expected);
         assert!(encode_document(&json!({ "openapi": "2.0" })).is_err());
+        assert!(encode_document(&json!({ "openapi": "3.1.0", "info": {}, "paths": {} })).is_err());
         assert!(
             encode_document(
                 &json!({ "openapi": "3.0.0", "paths": { "/a": { "parameters": {} } } })

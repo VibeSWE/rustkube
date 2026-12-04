@@ -643,7 +643,7 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
         let om = defs.reference_msg(rk_api_meta::ObjectMeta::MSG);
         let lm = defs.reference_msg(rk_api_meta::ListMeta::MSG);
         let kind_ref = defs.flavor().reference(&kind_name);
-        let mut k = crd_kind_schema(schema, defs.flavor(), om);
+        let mut k = crd_kind_schema(schema, defs.flavor(), &om);
         if let Value::Object(obj) = &mut k {
             obj.insert(
                 "x-kubernetes-group-version-kind".to_owned(),
@@ -680,7 +680,7 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
 /// 2.0 gets [`structural_to_v2`] and, when the root preserves unknown
 /// fields, a bare `{"type": "object"}` (fixed `properties` would make
 /// `kubectl`'s v2 validation reject every custom field).
-fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: Value) -> Value {
+fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: &Value) -> Value {
     let preserve = schema
         .get("x-kubernetes-preserve-unknown-fields")
         .and_then(Value::as_bool)
@@ -699,10 +699,64 @@ fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: Value) -> Value 
         if let Value::Object(props) = props {
             props.insert("apiVersion".to_owned(), json!({ "type": "string" }));
             props.insert("kind".to_owned(), json!({ "type": "string" }));
-            props.insert("metadata".to_owned(), object_meta);
+            props.insert("metadata".to_owned(), object_meta.clone());
         }
     }
+    add_embedded_properties(&mut k, flavor, object_meta);
     k
+}
+
+/// Upstream `builder.addEmbeddedProperties`: every node (root included)
+/// marked `x-kubernetes-embedded-resource: true` (`spec.template`, …) gets
+/// `apiVersion` / `kind` (strings, both `required`) and `metadata`
+/// (`ObjectMeta`) properties, so `kubectl` validation accepts the embedded
+/// object's type and object meta — except, in Swagger 2.0, a node that
+/// also preserves unknown fields (fixed properties would make `kubectl`
+/// reject its unknown fields).
+fn add_embedded_properties(s: &mut Value, flavor: Flavor, object_meta: &Value) {
+    let Value::Object(m) = s else {
+        return;
+    };
+    if let Some(Value::Object(props)) = m.get_mut("properties") {
+        props
+            .values_mut()
+            .for_each(|p| add_embedded_properties(p, flavor, object_meta));
+    }
+    match m.get_mut("items") {
+        Some(Value::Array(xs)) => xs
+            .iter_mut()
+            .for_each(|x| add_embedded_properties(x, flavor, object_meta)),
+        Some(x) => add_embedded_properties(x, flavor, object_meta),
+        None => {}
+    }
+    if let Some(a @ Value::Object(_)) = m.get_mut("additionalProperties") {
+        add_embedded_properties(a, flavor, object_meta);
+    }
+    let flag = |k: &str| m.get(k).and_then(Value::as_bool) == Some(true);
+    if flavor == Flavor::V2 && flag("x-kubernetes-preserve-unknown-fields") {
+        return;
+    }
+    if !flag("x-kubernetes-embedded-resource") {
+        return;
+    }
+    let props = m
+        .entry("properties")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(props) = props {
+        props.insert("apiVersion".to_owned(), json!({ "type": "string" }));
+        props.insert("kind".to_owned(), json!({ "type": "string" }));
+        props.insert("metadata".to_owned(), object_meta.clone());
+    }
+    let req = m
+        .entry("required")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(req) = req {
+        for k in ["kind", "apiVersion"] {
+            if !req.iter().any(|r| r == k) {
+                req.push(Value::from(k));
+            }
+        }
+    }
 }
 
 /// Upstream `openapi/v2.ToStructuralOpenAPIV2`, applied pre-order to every

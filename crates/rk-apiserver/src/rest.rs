@@ -771,6 +771,9 @@ where
         self.authorize_path(info, req)?;
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
+                if let Some(r) = read_only(info, req) {
+                    return Ok(r);
+                }
                 return Ok(text(200, discovery::version_json(), "application/json"));
             }
             NonResourcePath::OpenApiV2 | NonResourcePath::OpenApiV3 => {
@@ -1262,8 +1265,8 @@ pub const PATCH_MEDIA_TYPES: [&str; 3] = [
 ];
 
 /// `405 Method Not Allowed` (`Allow: GET, HEAD`) for the read-only
-/// discovery and OpenAPI documents, decided **after** authorization so an
-/// unauthorized caller still gets `403`.
+/// discovery, `/version` and OpenAPI documents, decided **after**
+/// authorization so an unauthorized caller still gets `403`.
 fn read_only(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> Option<RestReply> {
     if matches!(req.method, Method::Get | Method::Head) {
         return None;

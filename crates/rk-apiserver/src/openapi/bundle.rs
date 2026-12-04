@@ -12,7 +12,7 @@
 //! length trailer must verify, concatenated members (RFC 1952 §2.2) are
 //! decoded up to the exact end of the input (trailing garbage or a
 //! truncated member is corrupt), and every document is validated
-//! (`swagger: "2.0"` / `openapi: 3.x`, object-typed `info` / `paths` /
+//! (`swagger: "2.0"` / `openapi: 3.0.x`, object-typed `info` / `paths` /
 //! `definitions` / `components.schemas`, protobuf-encodable v2 and v3).
 //!
 //! Pruning keeps only what the current [`CatalogSnapshot`] serves: paths of
@@ -210,9 +210,11 @@ fn validate_v3(key: &str, d: &Value) -> Result<(), BundleError> {
     if !m
         .get("openapi")
         .and_then(Value::as_str)
-        .is_some_and(|v| v.starts_with("3."))
+        .is_some_and(|v| v.starts_with("3.0."))
     {
-        return Err(bad(format!("{what}: `openapi` must be 3.x")));
+        // Kubernetes serves OpenAPI 3.0 only, and `openapi.v3.Document` is
+        // the 3.0 wire schema (3.1 type arrays would encode as nothing).
+        return Err(bad(format!("{what}: `openapi` must be 3.0.x")));
     }
     object_field(m, "info", &what)?;
     object_field(m, "paths", &what)?;
@@ -352,10 +354,7 @@ fn trim_gvks(v: &Value, served: &BTreeSet<(String, String, String)>) -> Option<V
     let kept: Vec<Value> = v
         .as_array()?
         .iter()
-        .filter(|e| {
-            let f = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-            served.contains(&(f("group"), f("version"), f("kind")))
-        })
+        .filter(|e| served.contains(&gvk_of(e)))
         .cloned()
         .collect();
     (!kept.is_empty()).then_some(Value::Array(kept))
@@ -384,15 +383,51 @@ const V3_SECTIONS: [(&str, &str); 8] = [
     ("#/components/callbacks/", "callbacks"),
 ];
 
-/// RFC 6901 unescaping of one reference token.
+/// RFC 6901 unescaping of one reference token (`~1` then `~0`).
 fn unescape_pointer(s: &str) -> String {
     s.replace("~1", "/").replace("~0", "~")
 }
 
-/// `(section index, component name)` a local `$ref` points into.
+/// RFC 6901 escaping of one reference token (`~` then `/`).
+fn escape_pointer(s: &str) -> String {
+    s.replace('~', "~0").replace('/', "~1")
+}
+
+/// RFC 3986 §2.1 percent-decoding of a URI fragment; `None` on a malformed
+/// escape or a non-UTF-8 result.
+fn percent_decode(s: &str) -> Option<String> {
+    if !s.contains('%') {
+        return Some(s.to_owned());
+    }
+    let hex = |c: u8| {
+        char::from(c)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%' {
+            let (hi, lo) = (hex(*b.get(i + 1)?)?, hex(*b.get(i + 2)?)?);
+            out.push(hi << 4 | lo);
+            i += 3;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `(section index, component name)` a local `$ref` points into: the URI
+/// fragment is percent-decoded into a JSON pointer (RFC 6901 §6), whose
+/// component token is then `~`-unescaped (`#/components/schemas/%57idget`
+/// and `#/definitions/a~1b` name `Widget` and `a/b`).
 fn resolve_ref(sections: &[(&str, &str)], r: &str) -> Option<(usize, String)> {
+    let pointer = percent_decode(r.strip_prefix('#')?)?;
     sections.iter().enumerate().find_map(|(i, (prefix, _))| {
-        let rest = r.strip_prefix(prefix)?;
+        let rest = pointer.strip_prefix(prefix.strip_prefix('#').unwrap_or(prefix))?;
         let name = rest.split('/').next().unwrap_or("");
         (!name.is_empty()).then(|| (i, unescape_pointer(name)))
     })
@@ -480,9 +515,36 @@ fn path_gv(path: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Whether `media` (a `consumes` entry or `requestBody.content` key) is a
+/// PATCH body the REST handler accepts ([`crate::rest::PATCH_MEDIA_TYPES`]).
+fn patch_media_served(media: &str) -> bool {
+    let base = media.split(';').next().unwrap_or("").trim();
+    crate::rest::PATCH_MEDIA_TYPES
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(base))
+}
+
+/// Restricts a bundled path item's PATCH request media types — v2
+/// `consumes`, v3 `requestBody.content` — to what the handler accepts, so
+/// a bundle never advertises server-side apply
+/// (`application/apply-patch+yaml`, `…+cbor`) before it is served.
+fn restrict_patch(item: &mut Value) {
+    let Some(Value::Object(op)) = item.get_mut("patch") else {
+        return;
+    };
+    if let Some(Value::Array(c)) = op.get_mut("consumes") {
+        c.retain(|t| t.as_str().is_some_and(patch_media_served));
+    }
+    if let Some(Value::Object(content)) =
+        op.get_mut("requestBody").and_then(|b| b.get_mut("content"))
+    {
+        content.retain(|t, _| patch_media_served(t));
+    }
+}
+
 /// Keeps served paths (and `x-` path extensions), dropping those of
 /// group-versions installed after the bundle was loaded (regenerated
-/// instead).
+/// instead); PATCH media types are restricted to the served ones.
 fn prune_paths(snap: &CatalogSnapshot, paths: &Map<String, Value>) -> Map<String, Value> {
     paths
         .iter()
@@ -491,7 +553,13 @@ fn prune_paths(snap: &CatalogSnapshot, paths: &Map<String, Value>) -> Map<String
                 || (path_served(snap, p)
                     && path_gv(p).is_none_or(|(g, v)| !snap.openapi_overridden(g, v)))
         })
-        .map(|(p, v)| (p.clone(), v.clone()))
+        .map(|(p, v)| {
+            let mut v = v.clone();
+            if !p.starts_with("x-") {
+                restrict_patch(&mut v);
+            }
+            (p.clone(), v)
+        })
         .collect()
 }
 
@@ -600,38 +668,135 @@ pub(crate) fn has_gv_paths(doc: &Value, group: &str, version: &str) -> bool {
 }
 
 /// Adds `add`'s entries to `dst` (`dst[key]`, created when absent): new
-/// names always, existing ones only when `owned` claims them.
-fn merge_map(dst: &mut Map<String, Value>, key: &str, add: Option<&Value>, owned: &[String]) {
+/// names always, existing ones only when `owned` claims them. Returns the
+/// names written.
+fn merge_map(
+    dst: &mut Map<String, Value>,
+    key: &str,
+    add: Option<&Value>,
+    owned: &[String],
+) -> BTreeSet<String> {
+    let mut written = BTreeSet::new();
     let Some(Value::Object(add)) = add else {
-        return;
+        return written;
     };
     let entry = dst
         .entry(key.to_owned())
         .or_insert_with(|| Value::Object(Map::new()));
     let Value::Object(dst) = entry else {
-        return;
+        return written;
     };
     for (k, v) in add {
         if !dst.contains_key(k) || owned.iter().any(|p| k.starts_with(p.as_str())) {
             dst.insert(k.clone(), v.clone());
+            written.insert(k.clone());
         }
+    }
+    written
+}
+
+/// `(group, version, kind)` of one `x-kubernetes-group-version-kind` entry.
+fn gvk_of(e: &Value) -> (String, String, String) {
+    let f = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    (f("group"), f("version"), f("kind"))
+}
+
+/// Makes the `written` definitions of `defs` the **only** ones claiming
+/// their GVKs: every other definition loses those
+/// `x-kubernetes-group-version-kind` entries, and one left claiming
+/// nothing (a stale bundled kind schema such as `z.Widget` superseded by
+/// the regenerated `com.example.v1.Widget`) is dropped. Returns
+/// `dropped name -> successor` for [`rewrite_refs`].
+fn evict_stale_claims(
+    defs: &mut Map<String, Value>,
+    written: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut claims: BTreeMap<(String, String, String), &String> = BTreeMap::new();
+    for name in written {
+        let list = defs
+            .get(name)
+            .and_then(|d| d.get(GVK_EXT))
+            .and_then(Value::as_array);
+        for e in list.into_iter().flatten() {
+            claims.entry(gvk_of(e)).or_insert(name);
+        }
+    }
+    let mut dropped = BTreeMap::new();
+    if claims.is_empty() {
+        return dropped;
+    }
+    for (name, d) in defs.iter_mut() {
+        if written.contains(name) {
+            continue;
+        }
+        let Some(Value::Array(list)) = d.get_mut(GVK_EXT) else {
+            continue;
+        };
+        let mut successor = None;
+        list.retain(|e| match claims.get(&gvk_of(e)) {
+            Some(n) => {
+                successor.get_or_insert_with(|| (*n).clone());
+                false
+            }
+            None => true,
+        });
+        if let (Some(s), true) = (successor, list.is_empty()) {
+            dropped.insert(name.clone(), s);
+        }
+    }
+    for old in dropped.keys() {
+        defs.remove(old);
+    }
+    dropped
+}
+
+/// Repoints every `$ref` to a `renamed` component (`prefix` + name) at its
+/// successor.
+fn rewrite_refs(v: &mut Value, prefix: &str, renamed: &BTreeMap<String, String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                if k != "$ref" {
+                    rewrite_refs(x, prefix, renamed);
+                    continue;
+                }
+                let succ = x
+                    .as_str()
+                    .and_then(|r| resolve_ref(&[(prefix, "")], r))
+                    .and_then(|(_, name)| renamed.get(&name));
+                if let Some(s) = succ {
+                    *x = Value::String(format!("{prefix}{}", escape_pointer(s)));
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| rewrite_refs(x, prefix, renamed)),
+        _ => {}
     }
 }
 
 /// Merges generated `extra` into bundled `doc` (v2): paths / definitions
 /// the bundle lacks are added; definitions under an `owned` prefix (kinds
 /// of group-versions installed after the bundle was loaded) replace the
-/// bundled ones.
+/// bundled ones. A merged definition becomes the only one claiming its
+/// GVKs ([`evict_stale_claims`]); `$ref`s to an evicted one follow it.
 pub(crate) fn merge_v2(doc: &mut Value, extra: &Value, owned: &[String]) {
     let Value::Object(dst) = doc else {
         return;
     };
     merge_map(dst, "paths", extra.get("paths"), &[]);
-    merge_map(dst, "definitions", extra.get("definitions"), owned);
+    let written = merge_map(dst, "definitions", extra.get("definitions"), owned);
+    let renamed = match dst.get_mut("definitions") {
+        Some(Value::Object(defs)) => evict_stale_claims(defs, &written),
+        _ => BTreeMap::new(),
+    };
+    if !renamed.is_empty() {
+        rewrite_refs(doc, V2_SECTIONS[0].0, &renamed);
+    }
 }
 
 /// Merges generated `extra` into bundled `doc` (v3): paths and
-/// `components.schemas` the bundle lacks are added.
+/// `components.schemas` the bundle lacks are added (each merged schema the
+/// only one claiming its GVKs, like [`merge_v2`]).
 pub(crate) fn merge_v3(doc: &mut Value, extra: &Value) {
     let Value::Object(dst) = doc else {
         return;
@@ -640,13 +805,20 @@ pub(crate) fn merge_v3(doc: &mut Value, extra: &Value) {
     let comps = dst
         .entry("components".to_owned())
         .or_insert_with(|| Value::Object(Map::new()));
+    let mut renamed = BTreeMap::new();
     if let Value::Object(c) = comps {
-        merge_map(
+        let written = merge_map(
             c,
             "schemas",
             extra.get("components").and_then(|c| c.get("schemas")),
             &[],
         );
+        if let Some(Value::Object(schemas)) = c.get_mut("schemas") {
+            renamed = evict_stale_claims(schemas, &written);
+        }
+    }
+    if !renamed.is_empty() {
+        rewrite_refs(doc, V3_SECTIONS[0].0, &renamed);
     }
 }
 
@@ -705,6 +877,9 @@ mod tests {
             json!({ "swagger": "2.0", "info": {}, "paths": [], "definitions": {} }),
             json!({ "openapi_v3": { "/abs": { "openapi": "3.0.0", "info": {}, "paths": {} } } }),
             json!({ "openapi_v3": { "api/v1": { "openapi": "2.0", "info": {}, "paths": {} } } }),
+            // OpenAPI 3.1 (type arrays) is not the gnostic 3.0 wire schema.
+            json!({ "openapi_v3": { "api/v1": { "openapi": "3.1.0", "info": {}, "paths": {} } } }),
+            json!({ "openapi_v3": { "api/v1": { "openapi": "3.10", "info": {}, "paths": {} } } }),
             json!({ "nothing": true }),
         ] {
             assert!(OpenApiBundle::from_json(&serde_json::to_vec(&bad_doc).unwrap()).is_err());
@@ -840,5 +1015,165 @@ mod tests {
         ] {
             assert_eq!(path_served(&snap, p), want, "{p}");
         }
+    }
+
+    /// Bundled PATCH operations advertise exactly the handler's PATCH media
+    /// types (no server-side apply until it is served).
+    #[test]
+    fn bundled_patch_media_types_match_handler() {
+        let snap = ApiCatalog::builtin().snapshot();
+        let all = json!([
+            "application/json-patch+json",
+            "application/merge-patch+json",
+            "application/strategic-merge-patch+json",
+            "application/apply-patch+yaml",
+            "application/apply-patch+cbor"
+        ]);
+        let mut v2 = sample_v2();
+        v2["paths"]["/api/v1/namespaces/{name}"] = json!({
+            "patch": { "consumes": all, "responses": {} },
+            "get": { "consumes": ["*/*"], "responses": {} }
+        });
+        let p = prune_v2(&snap, &v2);
+        let op = &p["paths"]["/api/v1/namespaces/{name}"];
+        assert_eq!(
+            op["patch"]["consumes"],
+            json!(crate::rest::PATCH_MEDIA_TYPES)
+        );
+        assert_eq!(op["get"]["consumes"], json!(["*/*"]));
+        let body = json!({ "schema": { "type": "object" } });
+        let content: Map<String, Value> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t.as_str().unwrap().to_owned(), body.clone()))
+            .collect();
+        let v3 = json!({
+            "openapi": "3.0.0", "info": {},
+            "paths": { "/api/v1/namespaces/{name}": { "patch": {
+                "requestBody": { "content": content, "required": true },
+                "responses": {}
+            } } }
+        });
+        let p = prune_v3(&snap, &v3);
+        let got: Vec<&String> =
+            p["paths"]["/api/v1/namespaces/{name}"]["patch"]["requestBody"]["content"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect();
+        let mut want = crate::rest::PATCH_MEDIA_TYPES.to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        super::super::gnostic_v3::encode_document(&p).unwrap();
+    }
+
+    /// A regenerated definition is the only one claiming its GVK; the
+    /// stale bundled one is evicted and `$ref`s follow the successor.
+    #[test]
+    fn merged_definitions_evict_stale_gvk_claims() {
+        let gvk = |k: &str| json!([{ "group": "example.com", "kind": k, "version": "v1" }]);
+        let mut doc = json!({
+            "swagger": "2.0", "info": {},
+            "paths": { "/x": { "get": { "responses": { "200": {
+                "description": "OK", "schema": { "$ref": "#/definitions/z.Widget" }
+            } } } } },
+            "definitions": {
+                "z.Widget": { "type": "object", GVK_EXT: gvk("Widget") },
+                "z.WidgetList": { "type": "object", "properties": {
+                    "items": { "type": "array", "items": { "$ref": "#/definitions/z.Widget" } }
+                }, GVK_EXT: gvk("WidgetList") },
+                "z.Shared": { "type": "object", GVK_EXT: [
+                    { "group": "example.com", "kind": "Widget", "version": "v1" },
+                    { "group": "other.io", "kind": "Gadget", "version": "v1" }
+                ] },
+                "z.Unrelated": { "type": "object", GVK_EXT: gvk("Gizmo") }
+            }
+        });
+        let extra = json!({
+            "paths": {},
+            "definitions": {
+                "com.example.v1.Widget": { "type": "object", GVK_EXT: gvk("Widget") },
+                "com.example.v1.WidgetList": { "type": "object", "properties": {
+                    "items": { "type": "array", "items": { "$ref": "#/definitions/com.example.v1.Widget" } }
+                }, GVK_EXT: gvk("WidgetList") }
+            }
+        });
+        merge_v2(&mut doc, &extra, &["com.example.v1.".to_owned()]);
+        let defs = doc["definitions"].as_object().unwrap();
+        let claimants: Vec<&String> = defs
+            .iter()
+            .filter(|(_, d)| {
+                d[GVK_EXT].as_array().is_some_and(|l| {
+                    l.iter()
+                        .any(|e| gvk_of(e) == ("example.com".into(), "v1".into(), "Widget".into()))
+                })
+            })
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(claimants, ["com.example.v1.Widget"]);
+        assert!(!defs.contains_key("z.Widget") && !defs.contains_key("z.WidgetList"));
+        // A definition still claiming other GVKs stays (trimmed).
+        assert_eq!(
+            defs["z.Shared"][GVK_EXT],
+            json!([{ "group": "other.io", "kind": "Gadget", "version": "v1" }])
+        );
+        assert!(defs.contains_key("z.Unrelated"));
+        assert_eq!(
+            doc["paths"]["/x"]["get"]["responses"]["200"]["schema"]["$ref"],
+            "#/definitions/com.example.v1.Widget"
+        );
+        let mut refs = Vec::new();
+        collect_refs(&doc, &mut refs);
+        for r in refs {
+            let (_, name) = resolve_ref(&V2_SECTIONS, r).unwrap();
+            assert!(defs.contains_key(&name), "dangling {r}");
+        }
+    }
+
+    /// Percent-encoded (and `~`-escaped) local `$ref`s keep their target.
+    #[test]
+    fn percent_encoded_refs_keep_their_component() {
+        assert_eq!(
+            resolve_ref(&V3_SECTIONS, "#/components/schemas/%57idget"),
+            Some((0, "Widget".to_owned()))
+        );
+        assert_eq!(
+            resolve_ref(&V3_SECTIONS, "#/components/%73chemas/a~1b~0c"),
+            Some((0, "a/b~c".to_owned()))
+        );
+        assert_eq!(
+            resolve_ref(&V2_SECTIONS, "#/definitions/a%7E1b"),
+            Some((0, "a/b".to_owned()))
+        );
+        assert_eq!(resolve_ref(&V3_SECTIONS, "#/components/schemas/%zz"), None);
+        assert_eq!(
+            resolve_ref(&V3_SECTIONS, "other.json#/components/schemas/W"),
+            None
+        );
+        let snap = ApiCatalog::builtin().snapshot();
+        let v3 = json!({
+            "openapi": "3.0.0", "info": {},
+            "paths": { "/api/v1/namespaces/{namespace}/pods": { "get": { "responses": { "200": {
+                "description": "OK",
+                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/%57idget" } } }
+            } } } } },
+            "components": { "schemas": {
+                "Widget": { "type": "object", "properties": { "p": { "$ref": "#/components/schemas/P%2Fart" } } },
+                "P/art": { "type": "string" },
+                "Orphan": { "type": "string" }
+            } }
+        });
+        let p = prune_v3(&snap, &v3);
+        let schemas = p["components"]["schemas"].as_object().unwrap();
+        assert!(schemas.contains_key("Widget"));
+        assert!(!schemas.contains_key("Orphan"));
+        // `%2F` decodes to a pointer separator: `P/art` is not addressed.
+        assert!(!schemas.contains_key("P/art"));
+        let mut v2 = sample_v2();
+        v2["paths"]["/api/v1/namespaces/{namespace}/pods"]["get"]["responses"]["200"]["schema"] =
+            json!({ "$ref": "#/definitions/io.k8s.api.core.v1.Pod%4Cist" });
+        let p = prune_v2(&snap, &v2);
+        assert!(p["definitions"].get("io.k8s.api.core.v1.PodList").is_some());
     }
 }

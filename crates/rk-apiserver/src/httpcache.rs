@@ -284,17 +284,25 @@ impl AcceptClause<'_> {
     }
 }
 
+/// The non-empty comma-separated members of an `Accept` value: RFC 9110
+/// §5.6.1.2 empty list elements (`text/html,`, `, ,`) do not count. A value
+/// with no member at all (absent, empty or only commas) is `*/*`.
+pub fn accept_members(header: &str) -> impl Iterator<Item = &str> {
+    let mut members = header
+        .split(',')
+        .filter(|m| !m.trim().is_empty())
+        .peekable();
+    let none = members.peek().is_none();
+    none.then_some("*/*").into_iter().chain(members)
+}
+
 /// `goautoneg.ParseAccept`: clauses sorted by q (descending) then
-/// specificity, header order among equals. An empty header is `*/*`.
+/// specificity, header order among equals. An empty header (or one of only
+/// empty list members) is `*/*`.
 #[must_use]
 pub fn accept_clauses(header: &str) -> Vec<AcceptClause<'_>> {
-    let header = if header.trim().is_empty() {
-        "*/*"
-    } else {
-        header
-    };
     let mut out: Vec<AcceptClause<'_>> = Vec::new();
-    for raw in header.split(',') {
+    for raw in accept_members(header) {
         let mut parts = raw.split(';');
         let range = parts.next().unwrap_or("").trim();
         let (ty, subtype) = match range.split_once('/') {
@@ -384,17 +392,14 @@ fn match_level(c: &AcceptClause<'_>, o: &Offer<'_>) -> Option<(u8, usize)> {
 /// parameters, then the higher `q`); an offer whose most specific match has
 /// `q=0` is excluded. Among acceptable offers the highest quality wins, then
 /// the more specific match, then the clause listed first, then server
-/// preference. An empty header accepts everything. Returns the offer index.
+/// preference. An empty header accepts everything; empty list members
+/// (`text/html,`) are ignored. Returns the offer index.
 #[must_use]
 pub fn negotiate(header: &str, offers: &[Offer<'_>]) -> Option<usize> {
-    let header = if header.trim().is_empty() {
-        "*/*"
-    } else {
-        header
-    };
-    // Header order (accept_clauses sorts by q).
+    // Header order (accept_clauses sorts by q); empty list members are
+    // skipped, never read as `*/*`.
     let mut clauses: Vec<AcceptClause<'_>> = Vec::new();
-    for raw in header.split(',') {
+    for raw in accept_members(header) {
         clauses.extend(accept_clauses(raw));
     }
     // ((q, range level, matched params, clause index), offer index)
@@ -535,6 +540,12 @@ mod tests {
             Some(1)
         );
         assert_eq!(negotiate("text/html", &offers), None);
+        // RFC 9110 §5.6.1.2: empty list members are not `*/*`.
+        assert_eq!(negotiate("text/html,", &offers), None);
+        assert_eq!(negotiate(", text/html, ,", &offers), None);
+        assert_eq!(negotiate(" , ", &offers), Some(0));
+        assert_eq!(negotiate(",application/json;q=0,", &offers), None);
+        assert_eq!(negotiate(",application/json;q=0, */*,", &offers), Some(1));
         // Unknown parameters never match; charset is ignored.
         assert_eq!(negotiate("application/json;g=x", &[json]), None);
         assert_eq!(

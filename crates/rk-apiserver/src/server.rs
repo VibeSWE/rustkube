@@ -434,12 +434,11 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&v).ok()
 }
 
-fn full(r: RestResponse) -> Response<ResBody> {
-    build(r, false)
-}
-
 /// Converts a pipeline response; `head` answers a `HEAD` request (body
-/// dropped, the `GET` representation's `Content-Length` kept).
+/// dropped, the `GET` representation's `Content-Length` kept). **Every**
+/// response of [`handle`] — early authentication (`401`), impersonation
+/// (`403`) and body-read errors included — goes through here, so a `HEAD`
+/// never sends a body (no HTTP/2 DATA frame) whatever its status.
 fn build(r: RestResponse, head: bool) -> Response<ResBody> {
     let not_modified = r.code == 304;
     let len = r.body.len();
@@ -549,10 +548,13 @@ where
         // non-ASCII UTF-8 (`Renée`) is accepted like Go's string headers;
         // `HeaderValue::to_str` would reject it.
         let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            return full(error_response(
-                &accept,
-                &ApiError::bad_request(format!("invalid {name} header value")),
-            ));
+            return build(
+                error_response(
+                    &accept,
+                    &ApiError::bad_request(format!("invalid {name} header value")),
+                ),
+                head,
+            );
         };
         imp.add_header(name, v);
     }
@@ -564,13 +566,13 @@ where
         Ok(i) if imp.is_empty() => i,
         Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
             Ok(i) => i,
-            Err(e) => return full(error_response(&accept, &e)),
+            Err(e) => return build(error_response(&accept, &e), head),
         },
-        Err(e) => return full(error_response(&accept, &e)),
+        Err(e) => return build(error_response(&accept, &e), head),
     };
     let body = match read_body(req).await {
         Ok(b) => b,
-        Err(e) => return full(error_response(&accept, &e)),
+        Err(e) => return build(error_response(&accept, &e), head),
     };
     let rest = RestRequest {
         method,
@@ -585,10 +587,10 @@ where
     };
     match shared.pipeline.handle(&rest).await {
         RestReply::Response(r) => build(r, head),
-        RestReply::List(_) => full(error_response(
-            &accept,
-            &ApiError::internal("unexpected raw list"),
-        )),
+        RestReply::List(_) => build(
+            error_response(&accept, &ApiError::internal("unexpected raw list")),
+            head,
+        ),
         RestReply::Watch(w) => stream_watch(w, &shared),
     }
 }
