@@ -11,9 +11,12 @@
 //!    [`ResourceRegistry`] (honouring objects already being deleted), then
 //!    re-lists to estimate what remains and which finalizers block it. A
 //!    resource whose `LIST` answers `405 MethodNotAllowed` is NOT assumed
-//!    empty: its content is removed with a collection `DELETE` first, and it
-//!    only counts as having nothing remaining when that delete was issued
-//!    (or the resource supports neither verb) — upstream
+//!    empty: its content is removed with a collection `DELETE`, whose OWN
+//!    response is the verification — every object it returns (deleted or
+//!    still terminating, e.g. held by a finalizer) counts as remaining, a
+//!    bare `Status` proves nothing, and the resource only counts as empty
+//!    once a later collection `DELETE` returns an EMPTY list (or the
+//!    resource supports neither verb) — upstream
 //!    `deleteAllContentForGroupVersionResource`;
 //! 4. publishes the five upstream deletion conditions
 //!    (`NamespaceDeletionDiscoveryFailure`,
@@ -29,8 +32,8 @@ use std::time::Duration;
 use rk_api_core::{Namespace, NamespaceCondition, NamespaceStatus};
 use rk_api_meta::{DeleteOptions, Preconditions, Time};
 use rk_client_api::{
-    CollectionRef, DeleteCollectionOptions, GetOptions, ListOptions, NamespaceScope, ObjectRef,
-    ResourceObject, RkClient, Subresource, UpdateOptions,
+    CollectionRef, DeleteCollectionOptions, DeleteCollectionResult, GetOptions, ListOptions,
+    NamespaceScope, ObjectRef, RawObject, ResourceObject, RkClient, Subresource, UpdateOptions,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -50,7 +53,8 @@ enum DeletePass {
     Listed,
     /// Resource not served (`404`): nothing can exist.
     NotServed,
-    /// `LIST` not allowed; a collection `DELETE` was issued.
+    /// `LIST` not allowed; a collection `DELETE` was issued and its response
+    /// (already recorded in the report) is the verification.
     CollectionDeleted,
     /// Neither `LIST` nor collection `DELETE` is allowed.
     Unsupported,
@@ -251,6 +255,52 @@ pub fn merge_conditions(status: &mut NamespaceStatus, fresh: Vec<NamespaceCondit
     }
 }
 
+/// Records what a collection `DELETE` response proves is still present.
+///
+/// Fails closed: every object in a returned `List` counts as remaining
+/// (a deleted object can not be told apart from one that is merely
+/// terminating — e.g. held by a finalizer — so only a LATER, EMPTY list
+/// proves the collection is gone), and a `Status` response proves
+/// nothing about remaining objects at all.
+fn record_collection_remaining(
+    info: &ResourceInfo,
+    result: &DeleteCollectionResult,
+    report: &mut DeletionReport,
+) {
+    match result {
+        DeleteCollectionResult::List(list) => {
+            record_remaining(info, &list.items, report);
+        }
+        DeleteCollectionResult::Status(_) => report.content_errors.push(format!(
+            "{}: collection delete returned a Status; remaining content cannot be verified",
+            group_resource(info)
+        )),
+    }
+}
+
+/// Adds `items` to the remaining-content totals (and their finalizers).
+fn record_remaining(info: &ResourceInfo, items: &[RawObject], report: &mut DeletionReport) {
+    if items.is_empty() {
+        return;
+    }
+    *report
+        .remaining_resources
+        .entry(group_resource(info))
+        .or_insert(0) += items.len();
+    for raw in items {
+        match decode_object_meta(&raw.body) {
+            Ok(meta) => {
+                for f in &meta.finalizers {
+                    *report.remaining_finalizers.entry(f.clone()).or_insert(0) += 1;
+                }
+            }
+            Err(e) => report
+                .content_errors
+                .push(format!("{}: {e}", group_resource(info))),
+        }
+    }
+}
+
 /// Namespace reconciler.
 pub struct NamespaceController<C, S> {
     ctx: ControllerContext<C, S>,
@@ -312,6 +362,9 @@ where
     /// answered `405`: the content cannot be enumerated, so it is removed
     /// with one collection `DELETE` (`405` there too ⇒ the resource supports
     /// neither verb and holds nothing this controller could ever delete).
+    /// The response is recorded as remaining content
+    /// ([`record_collection_remaining`]), so the namespace is only
+    /// finalized once a collection `DELETE` returns an empty list.
     async fn delete_unlistable(
         &self,
         info: &ResourceInfo,
@@ -332,7 +385,10 @@ where
             .delete_collection(&self.ctx.request, &collection, &opts)
             .await
         {
-            Ok(()) => DeletePass::CollectionDeleted,
+            Ok(result) => {
+                record_collection_remaining(info, &result, report);
+                DeletePass::CollectionDeleted
+            }
             Err(e) if is_not_found(&e) => DeletePass::NotServed,
             Err(e)
                 if e.client_error()
@@ -425,9 +481,10 @@ where
     /// Fails closed: any LIST error other than "resource not served"
     /// (`NotFound`) is recorded as a content error, so the namespace is NEVER
     /// declared empty (and the `kubernetes` finalizer is never removed) while
-    /// children may still exist. A `405 MethodNotAllowed` only counts as
-    /// "nothing remaining" when the delete pass actually removed the content
-    /// with a collection `DELETE` (or the resource supports neither verb).
+    /// children may still exist. A resource removed with a collection
+    /// `DELETE` is verified by that delete's own response (already in the
+    /// report) and is not re-listed; a `405 MethodNotAllowed` otherwise only
+    /// counts as "nothing remaining" when the resource supports neither verb.
     async fn estimate_remaining(
         &self,
         info: &ResourceInfo,
@@ -435,6 +492,9 @@ where
         pass: DeletePass,
         report: &mut DeletionReport,
     ) {
+        if pass == DeletePass::CollectionDeleted {
+            return;
+        }
         let collection = CollectionRef::namespaced(info.gvr.clone(), ns);
         let list = match self
             .ctx
@@ -446,14 +506,13 @@ where
             Err(e) if e.is_not_found() => return,
             Err(e) if e.is_method_not_allowed() => {
                 match pass {
-                    DeletePass::CollectionDeleted
-                    | DeletePass::Unsupported
-                    | DeletePass::NotServed
-                    | DeletePass::Failed => {}
-                    DeletePass::Listed => report.content_errors.push(format!(
-                        "{}: unable to verify remaining content: {e}",
-                        group_resource(info)
-                    )),
+                    DeletePass::Unsupported | DeletePass::NotServed | DeletePass::Failed => {}
+                    DeletePass::Listed | DeletePass::CollectionDeleted => {
+                        report.content_errors.push(format!(
+                            "{}: unable to verify remaining content: {e}",
+                            group_resource(info)
+                        ));
+                    }
                 }
                 return;
             }
@@ -465,25 +524,7 @@ where
                 return;
             }
         };
-        if list.items.is_empty() {
-            return;
-        }
-        *report
-            .remaining_resources
-            .entry(group_resource(info))
-            .or_insert(0) += list.items.len();
-        for raw in &list.items {
-            match decode_object_meta(&raw.body) {
-                Ok(meta) => {
-                    for f in &meta.finalizers {
-                        *report.remaining_finalizers.entry(f.clone()).or_insert(0) += 1;
-                    }
-                }
-                Err(e) => report
-                    .content_errors
-                    .push(format!("{}: {e}", group_resource(info))),
-            }
-        }
+        record_remaining(info, &list.items, report);
     }
 
     /// Upstream `deleteAllContent` (v1.37 `namespaced_resources_deleter.go`):
@@ -688,6 +729,64 @@ mod tests {
                 .conditions
                 .iter()
                 .all(|c| c.last_transition_time == Time::from_unix_seconds(1))
+        );
+    }
+
+    /// R3 P1-1: a collection `DELETE` response only proves the collection
+    /// empty when it is an EMPTY list; every returned object (e.g. one still
+    /// held by a finalizer) counts as remaining, and a bare `Status` proves
+    /// nothing.
+    #[test]
+    fn r3_p1_1_collection_delete_response_is_the_verification() {
+        use rk_api_meta::{ListMeta, ObjectMeta, PartialObjectMetadata, Status};
+        use rk_client_api::{ContentFormat, ListResult};
+        let info = ResourceInfo::new("example.com", "v1", "sinks", "Sink", true);
+        let held = PartialObjectMetadata {
+            metadata: ObjectMeta {
+                name: "s1".to_owned(),
+                uid: "u1".to_owned(),
+                finalizers: vec!["example.com/hold".to_owned()],
+                deletion_timestamp: Some(Time::from_unix_seconds(5)),
+                ..ObjectMeta::default()
+            },
+            ..PartialObjectMetadata::default()
+        };
+        let body = crate::resource::encode_message(&held, ContentFormat::Json);
+        let Ok(body) = body else {
+            panic!("encode failed");
+        };
+        let list = |items: Vec<RawObject>| {
+            DeleteCollectionResult::List(ListResult::new(ListMeta::default(), items))
+        };
+
+        let mut report = DeletionReport::default();
+        record_collection_remaining(&info, &list(vec![RawObject::from_body(body)]), &mut report);
+        assert_eq!(
+            report.remaining_resources.get("sinks.example.com"),
+            Some(&1)
+        );
+        assert_eq!(
+            report.remaining_finalizers.get("example.com/hold"),
+            Some(&1)
+        );
+        assert!(
+            !report.content_gone(),
+            "a terminating Sink must block finalization"
+        );
+
+        let mut report = DeletionReport::default();
+        record_collection_remaining(&info, &list(Vec::new()), &mut report);
+        assert!(
+            report.content_gone(),
+            "an empty list proves nothing remains"
+        );
+
+        let mut report = DeletionReport::default();
+        let status = DeleteCollectionResult::status(Status::default());
+        record_collection_remaining(&info, &status, &mut report);
+        assert!(
+            !report.content_gone(),
+            "a Status proves nothing: fail closed"
         );
     }
 }

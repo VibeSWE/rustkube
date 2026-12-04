@@ -25,14 +25,20 @@
 //!   [`ResourceRegistry::register`] (never asynchronously by the
 //!   supervisor);
 //! * a monitor lowers its gate only after a COMPLETE paged `LIST` whose
-//!   every item decoded; a single undecodable item aborts the relist without
-//!   touching the graph (no synthesized deletions) and is retried with
+//!   every item decoded with a non-empty `metadata.uid`; a single
+//!   undecodable (or UID-less) item aborts the relist without touching the
+//!   graph (no synthesized deletions of known blockers) and is retried with
 //!   backoff;
-//! * an undecodable `WATCH` event re-raises the gate (an event was lost, so
-//!   the graph may be missing a blocker) and forces a full relist;
-//! * a relist answered `404 NotFound` (the CRD was deleted) synthesizes
-//!   deletions for every cached object so vanished custom resources can not
-//!   hold foreground owners forever;
+//! * an undecodable or UID-less `WATCH` event, a wire-level stream error
+//!   (e.g. a malformed frame surfacing as `ClientError::codec`), a failure to
+//!   open the `WATCH`, and any failed relist (other than `404` / `405`)
+//!   re-raise the gate BEFORE relisting: events may have been lost, so the
+//!   graph may be missing a blocker until a clean relist completes;
+//! * a relist answered `404 NotFound` (the CRD — or just this served
+//!   version — was deleted) withdraws THIS version's observations only:
+//!   objects still observed through another served version stay in the
+//!   graph, while objects nobody observes any more are deleted from it, so
+//!   vanished custom resources can not hold foreground owners forever;
 //! * every time a monitor (re)syncs, the virtual owners of its kind are
 //!   requeued so references to owners of a just-registered (possibly empty)
 //!   kind are verified immediately.
@@ -50,7 +56,7 @@ use rk_informer::ShutdownSignal;
 use tokio::task::JoinSet;
 
 use crate::gc::GcState;
-use crate::registry::{ResourceInfo, ResourceRegistry};
+use crate::registry::{RegisterHookGuard, ResourceInfo, ResourceRegistry};
 use crate::resource::decode_object_meta;
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
@@ -70,11 +76,21 @@ async fn sleep_or_shutdown(d: Duration, shutdown: &mut ShutdownSignal) -> bool {
     }
 }
 
+/// Decodes an item's metadata, treating a missing / empty `metadata.uid`
+/// as a decode (integrity) failure: a UID-less observation can not be
+/// diffed against the snapshot, and committing it would synthesize the
+/// deletion of the object's real UID (dropping a known blocker).
+fn decode_meta_with_uid(raw: &RawObject) -> Option<ObjectMeta> {
+    decode_object_meta(&raw.body)
+        .ok()
+        .filter(|m| !m.uid.is_empty())
+}
+
 /// Why a paged relist did not produce a complete snapshot.
 enum ListFailure {
     /// The API returned an error.
     Client(ClientError),
-    /// At least one item's metadata did not decode.
+    /// At least one item's metadata did not decode, or had no UID.
     Decode,
 }
 
@@ -83,7 +99,8 @@ enum EventOutcome {
     Applied,
     /// Watch-level error event: relist.
     Relist,
-    /// Undecodable event: an observation was lost; re-gate and relist.
+    /// Undecodable (or UID-less) event: an observation was lost; re-gate
+    /// and relist.
     Corrupt,
 }
 
@@ -129,7 +146,8 @@ impl<C: RkClient> Monitor<C> {
             let mut keys = Vec::new();
             for (uid, old) in cache {
                 if !fresh.contains_key(uid) {
-                    keys.extend(g.observe_deleted(old));
+                    // Only THIS version stops observing the UID.
+                    keys.extend(g.observe_deleted_by(api_version, old));
                 }
             }
             for (uid, meta) in &fresh {
@@ -148,12 +166,14 @@ impl<C: RkClient> Monitor<C> {
             ClientWatchEvent::Bookmark { .. } => return EventOutcome::Applied,
             ClientWatchEvent::Error(_) => return EventOutcome::Relist,
         };
-        let Ok(meta) = decode_object_meta(&raw.body) else {
+        let Some(meta) = decode_meta_with_uid(&raw) else {
             return EventOutcome::Corrupt;
         };
         let keys = if deleted {
             self.cache.remove(&meta.uid);
-            self.state.with_graph(|g| g.observe_deleted(&meta))
+            let api_version = &self.api_version;
+            self.state
+                .with_graph(|g| g.observe_deleted_by(api_version, &meta))
         } else {
             let old = self.cache.insert(meta.uid.clone(), meta.clone());
             let (api_version, kind) = (&self.api_version, &self.info.kind);
@@ -205,9 +225,9 @@ impl<C: RkClient> Monitor<C> {
                     rv.clone_from(&page.metadata.resource_version);
                 }
                 for raw in &page.items {
-                    match decode_object_meta(&raw.body) {
-                        Ok(m) => items.push(m),
-                        Err(_) => return Some(Err(ListFailure::Decode)),
+                    match decode_meta_with_uid(raw) {
+                        Some(m) => items.push(m),
+                        None => return Some(Err(ListFailure::Decode)),
                     }
                 }
                 if page.metadata.continue_.is_empty() {
@@ -234,9 +254,9 @@ impl<C: RkClient> Monitor<C> {
                 Err(failure) => {
                     match failure {
                         ListFailure::Client(e) if e.is_not_found() => {
-                            // Not served (e.g. the CRD was deleted): nothing
-                            // of this kind exists any more, so every cached
-                            // object is gone — synthesize their deletions.
+                            // This version is not served (e.g. the CRD was
+                            // deleted): withdraw ITS observations; objects
+                            // still served through another version stay.
                             self.apply_list(Vec::new());
                             self.mark_synced();
                         }
@@ -245,8 +265,10 @@ impl<C: RkClient> Monitor<C> {
                             // this kind, so it must not wait for it.
                             self.mark_synced();
                         }
-                        ListFailure::Client(_) => {}
-                        ListFailure::Decode => self.mark_unsynced(),
+                        // Codec / transport / server errors: the snapshot is
+                        // unknown (events may have been missed since the
+                        // last watch), so fail closed until a clean relist.
+                        ListFailure::Client(_) | ListFailure::Decode => self.mark_unsynced(),
                     }
                     if !sleep_or_shutdown(backoff, &mut shutdown).await {
                         break;
@@ -267,6 +289,9 @@ impl<C: RkClient> Monitor<C> {
                 w = self.client.watch(&self.request, &collection, &opts) => w,
             };
             let Ok(mut stream) = watched else {
+                // Nothing is observed between the LIST and a successful
+                // WATCH: re-gate until the next clean relist.
+                self.mark_unsynced();
                 if !sleep_or_shutdown(backoff, &mut shutdown).await {
                     break;
                 }
@@ -287,7 +312,14 @@ impl<C: RkClient> Monitor<C> {
                             break;
                         }
                     },
-                    Some(Err(_)) | None => break,
+                    // Wire-level failure (malformed frame, transport
+                    // reset): an event may have been lost — re-gate BEFORE
+                    // relisting.
+                    Some(Err(_)) => {
+                        self.mark_unsynced();
+                        break;
+                    }
+                    None => break,
                 }
             }
         }
@@ -313,16 +345,20 @@ type Gated = Arc<Mutex<HashSet<GroupVersionResource>>>;
 /// Must be called before any controller runs and before [`supervise`];
 /// every gate raised here is lowered by exactly one monitor spawned by
 /// [`supervise`].
+///
+/// The returned guard owns the registry hook (and through it `state`); the
+/// manager drops it on shutdown so a registry shared by successive managers
+/// never retains (or keeps gating) a stopped manager's graph.
 pub(crate) fn install_gate(
     registry: &ResourceRegistry,
     state: &GcState,
     typed: &[GroupVersionResource],
-) {
+) -> RegisterHookGuard {
     let gated: Gated = Arc::new(Mutex::new(typed.iter().cloned().collect()));
     let (hook_gated, hook_state) = (Arc::clone(&gated), state.clone());
     // Hook FIRST, snapshot second: a kind registered in between is gated by
     // the hook and found already gated by the snapshot (counted once).
-    registry.add_register_hook(Arc::new(move |info: &ResourceInfo| {
+    let guard = registry.add_register_hook(Arc::new(move |info: &ResourceInfo| {
         if hook_gated
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -338,6 +374,7 @@ pub(crate) fn install_gate(
             state.monitor_started();
         }
     }
+    guard
 }
 
 /// Spawns one metadata monitor for every registry kind not in `typed` and
@@ -386,4 +423,60 @@ pub(crate) async fn supervise<C>(
         }
     }
     while set.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_meta::PartialObjectMetadata;
+    use rk_client_api::ContentFormat;
+
+    fn raw(uid: &str) -> RawObject {
+        let m = PartialObjectMetadata {
+            metadata: ObjectMeta {
+                name: "w".to_owned(),
+                uid: uid.to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..PartialObjectMetadata::default()
+        };
+        let Ok(body) = crate::resource::encode_message(&m, ContentFormat::Json) else {
+            panic!("encode failed");
+        };
+        RawObject::from_body(body)
+    }
+
+    /// R3 P1-4: an item without `metadata.uid` is an integrity failure.
+    #[test]
+    fn r3_p1_4_uid_less_metadata_is_a_decode_failure() {
+        assert!(decode_meta_with_uid(&raw("u1")).is_some());
+        assert!(decode_meta_with_uid(&raw("")).is_none());
+    }
+
+    /// R3 P2-4: the gate hook is owned by the returned guard; dropping it
+    /// unregisters the hook and releases the captured GC state, and later
+    /// registrations no longer touch it.
+    #[test]
+    fn r3_p2_4_gate_guard_releases_the_gc_state() {
+        let registry = ResourceRegistry::empty();
+        for _ in 0..3 {
+            let state = GcState::default();
+            let guard = install_gate(&registry, &state, &[]);
+            assert_eq!(registry.register_hook_count(), 1);
+            let graph = Arc::downgrade(&state.graph);
+            drop(guard);
+            assert_eq!(registry.register_hook_count(), 0);
+            let epoch = state.sync_epoch();
+            registry.register(ResourceInfo::new(
+                "example.com",
+                "v1",
+                "widgets",
+                "Widget",
+                true,
+            ));
+            assert_eq!(state.sync_epoch(), epoch, "a dropped hook still ran");
+            drop(state);
+            assert!(graph.upgrade().is_none(), "stopped GC graph retained");
+        }
+    }
 }

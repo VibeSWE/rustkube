@@ -280,6 +280,29 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
             })
     }
 
+    /// Time left before `controller_key`'s pending expectations expire,
+    /// measured from the timestamp recorded when they were SET (never a
+    /// fresh full TTL): `None` when nothing is pending (no entry, or already
+    /// fulfilled), `Some(Duration::ZERO)` once they have expired.
+    #[must_use]
+    pub fn remaining_ttl(&self, controller_key: &K) -> Option<Duration> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = state.store.get(controller_key)?;
+        if entry.fulfilled() {
+            return None;
+        }
+        let elapsed = self
+            .inner
+            .clock
+            .now_monotonic()
+            .saturating_duration_since(entry.timestamp);
+        Some(self.inner.ttl.saturating_sub(elapsed))
+    }
+
     /// Explicitly removes all fulfilled or expired expectation entries and
     /// returns the number of keys evicted.
     pub fn sweep_expired(&self) -> usize {

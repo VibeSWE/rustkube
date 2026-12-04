@@ -90,9 +90,28 @@ where
 /// expectation counter lowered) at most ONCE per Pod UID, so a graceful
 /// delete (`Modified` with `deletionTimestamp`) followed by the final
 /// `Deleted` event never double-decrements.
+///
+/// Every burst is tagged with a monotonic generation, and a victim's
+/// removal and the counter decrement happen under ONE lock acquisition
+/// (the same lock [`Self::expect`] holds while registering a burst), so an
+/// observation of an expired burst's victim can never decrement a newer
+/// burst's counter.
 #[derive(Clone, Debug, Default)]
 pub struct DeletionTracker {
-    pending: Arc<Mutex<HashMap<ObjectKey, HashSet<String>>>>,
+    state: Arc<Mutex<TrackerState>>,
+}
+
+/// One registered deletion burst.
+#[derive(Debug, Default)]
+struct Burst {
+    generation: u64,
+    victims: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct TrackerState {
+    next_generation: u64,
+    pending: HashMap<ObjectKey, Burst>,
 }
 
 impl DeletionTracker {
@@ -109,59 +128,70 @@ impl DeletionTracker {
         key: &ObjectKey,
         uids: impl IntoIterator<Item = String>,
     ) {
-        let set: HashSet<String> = uids.into_iter().collect();
-        let n = set.len();
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let victims: HashSet<String> = uids.into_iter().collect();
+        let n = victims.len();
+        let mut st = self.lock();
+        st.next_generation = st.next_generation.wrapping_add(1);
+        let generation = st.next_generation;
         expectations.expect_deletions(key.clone(), n);
-        pending.insert(key.clone(), set);
+        st.pending.insert(
+            key.clone(),
+            Burst {
+                generation,
+                victims,
+            },
+        );
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TrackerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Observes the deletion of Pod `uid` owned by `key`; lowers
-    /// `expectations` only the first time `uid` is seen.
+    /// `expectations` only the first time `uid` is seen, and only for the
+    /// burst `uid` belongs to: the victim is removed from the CURRENT
+    /// burst and the counter is lowered while the tracker lock is still
+    /// held, so no newer burst can be registered in between.
     pub fn observe(
         &self,
         expectations: &ControllerExpectations<ObjectKey>,
         key: &ObjectKey,
         uid: &str,
     ) -> bool {
-        let removed = {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            let removed = pending.get_mut(key).is_some_and(|s| s.remove(uid));
-            if pending.get(key).is_some_and(HashSet::is_empty) {
-                pending.remove(key);
-            }
-            removed
+        let mut st = self.lock();
+        let Some(burst) = st.pending.get_mut(key) else {
+            return false;
         };
-        if removed {
-            expectations.deletion_observed(key);
+        if !burst.victims.remove(uid) {
+            return false;
         }
-        removed
+        if burst.victims.is_empty() {
+            st.pending.remove(key);
+        }
+        expectations.deletion_observed(key);
+        true
     }
 
     /// Pending (not yet observed) victim UIDs of `key`.
     #[must_use]
     pub fn pending(&self, key: &ObjectKey) -> usize {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .map_or(0, HashSet::len)
+        self.lock().pending.get(key).map_or(0, |b| b.victims.len())
+    }
+
+    /// Generation of `key`'s current deletion burst, if any.
+    #[must_use]
+    pub fn generation(&self, key: &ObjectKey) -> Option<u64> {
+        self.lock().pending.get(key).map(|b| b.generation)
     }
 
     /// Forgets `key`.
     pub fn forget(&self, key: &ObjectKey) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
+        self.lock().pending.remove(key);
     }
 
     /// Forgets everything (new leadership term).
     pub fn clear(&self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.lock().pending.clear();
     }
 }
 
@@ -587,14 +617,32 @@ where
         }
         // Expectations are checked AFTER the write burst: a burst that left
         // them unsatisfied (even with an unchanged status) must still revisit
-        // the ReplicaSet no later than their expiry if no Pod event arrives.
-        let expiry =
-            (!self.expectations.satisfied_expectations(key)).then(|| self.expectations.ttl());
+        // the ReplicaSet no later than their expiry if no Pod event arrives —
+        // counted from when they were SET, never a fresh full TTL.
+        let expiry = expectation_requeue(self.expectations.remaining_ttl(key), needs_sync);
         let availability = next_availability_check(&current, &claimed, now);
         Ok(match earliest(expiry, availability) {
             Some(after) => ReconcileAction::RequeueAfter(after),
             None => ReconcileAction::Done,
         })
+    }
+}
+
+/// Requeue delay owed to pending expectations at the end of a sync.
+///
+/// * `remaining` is [`ControllerExpectations::remaining_ttl`]: the time left
+///   until the expectations recorded at their ORIGINAL timestamp expire
+///   (`ZERO` once expired ⇒ requeue immediately);
+/// * with nothing pending, a sync that skipped replica management
+///   (`managed == false`: the expectations were unsatisfied at entry and have
+///   been fulfilled or expired since) requeues immediately so the skipped
+///   management runs now — never `Done`.
+#[must_use]
+pub fn expectation_requeue(remaining: Option<Duration>, managed: bool) -> Option<Duration> {
+    match remaining {
+        Some(left) => Some(left),
+        None if !managed => Some(Duration::ZERO),
+        None => None,
     }
 }
 
@@ -848,6 +896,76 @@ mod tests {
                 "iteration {i}: counter left raised after its only victim was observed"
             );
             assert_eq!(tracker.pending(&key), 0);
+        }
+    }
+
+    /// R3 P2-1: the expectation requeue counts down from the ORIGINAL
+    /// timestamp (an availability retry at minute 4 of a 5-minute TTL waits
+    /// one more minute, not five), expired expectations requeue immediately,
+    /// and a sync that skipped management never ends `Done`.
+    #[test]
+    fn r3_p2_1_expectation_requeue_uses_the_remaining_ttl() {
+        use rk_controller_runtime::{ManualRuntimeClock, RuntimeClock};
+        let clock = ManualRuntimeClock::paused();
+        let exp: ControllerExpectations<ObjectKey> = ControllerExpectations::with_ttl(
+            Duration::from_secs(300),
+            RuntimeClock::Manual(Arc::clone(&clock)),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let key = ObjectKey::namespaced("ns", "rs");
+        exp.expect_creations(key.clone(), 2);
+        clock.advance(Duration::from_secs(240));
+        // Expectations have 60s left (not a fresh 300s): they win over a
+        // 90s availability wait.
+        let expiry = expectation_requeue(exp.remaining_ttl(&key), false);
+        assert_eq!(expiry, Some(Duration::from_secs(60)));
+        assert_eq!(
+            earliest(expiry, Some(Duration::from_secs(90))),
+            Some(Duration::from_secs(60))
+        );
+        // Expired mid-reconcile after management was skipped: immediate.
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(
+            expectation_requeue(exp.remaining_ttl(&key), false),
+            Some(Duration::ZERO)
+        );
+        assert!(exp.satisfied_expectations(&key));
+        // Evicted (nothing pending) but management was skipped: immediate.
+        assert_eq!(
+            expectation_requeue(exp.remaining_ttl(&key), false),
+            Some(Duration::ZERO)
+        );
+        // Nothing pending after a managed sync: no expectation requeue.
+        assert_eq!(expectation_requeue(None, true), None);
+    }
+
+    /// R3 P2-2: an observation of an EXPIRED burst's victim racing the
+    /// registration of a NEW burst never decrements the new burst's
+    /// counter (removal + decrement are one critical section with the
+    /// registration).
+    #[test]
+    fn r3_p2_2_old_burst_observation_never_decrements_a_new_burst() {
+        for i in 0..2_000 {
+            let exp: ControllerExpectations<ObjectKey> = ControllerExpectations::new();
+            let tracker = DeletionTracker::default();
+            let key = ObjectKey::namespaced("ns", "rs");
+            let (old, new) = (format!("old-{i}"), format!("new-{i}"));
+            tracker.expect(&exp, &key, [old.clone()]);
+            let g1 = tracker.generation(&key);
+            std::thread::scope(|scope| {
+                scope.spawn(|| tracker.observe(&exp, &key, &old));
+                // The old burst "expired": a new one replaces it.
+                scope.spawn(|| tracker.expect(&exp, &key, [new.clone()]));
+            });
+            assert_eq!(tracker.pending(&key), 1, "iteration {i}");
+            assert!(tracker.generation(&key) > g1, "iteration {i}");
+            assert!(
+                !exp.satisfied_expectations(&key),
+                "iteration {i}: the new burst's counter was decremented by an old victim"
+            );
+            assert!(!tracker.observe(&exp, &key, &old), "iteration {i}");
+            assert!(tracker.observe(&exp, &key, &new), "iteration {i}");
+            assert!(exp.satisfied_expectations(&key), "iteration {i}");
         }
     }
 }

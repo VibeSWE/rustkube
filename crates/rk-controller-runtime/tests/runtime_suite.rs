@@ -313,6 +313,29 @@ fn expectations_creations_deletions_and_monotonic_ttl_expiry() {
     assert!(exp.satisfied_expectations(&key));
 }
 
+/// `remaining_ttl` counts down from the timestamp recorded when the
+/// expectations were SET (a retry never gets a fresh full TTL), reports
+/// `ZERO` once expired, and `None` when nothing is pending.
+#[test]
+fn expectations_remaining_ttl_counts_from_the_recorded_timestamp() {
+    let clock = ManualRuntimeClock::paused();
+    let exp = ControllerExpectations::with_ttl(
+        Duration::from_secs(300),
+        RuntimeClock::Manual(Arc::clone(&clock)),
+    )
+    .expect("valid ttl");
+    let key = ObjectKey::namespaced("default", "rs-web");
+    assert_eq!(exp.remaining_ttl(&key), None);
+    exp.expect_creations(key.clone(), 2);
+    clock.advance(Duration::from_secs(240));
+    exp.creation_observed(&key);
+    assert_eq!(exp.remaining_ttl(&key), Some(Duration::from_secs(60)));
+    clock.advance(Duration::from_secs(61));
+    assert_eq!(exp.remaining_ttl(&key), Some(Duration::ZERO));
+    exp.creation_observed(&key);
+    assert_eq!(exp.remaining_ttl(&key), None, "fulfilled: nothing pending");
+}
+
 #[test]
 fn expectations_bounds_memory_via_fulfillment_eviction_and_periodic_sweep() {
     let clock = ManualRuntimeClock::paused();

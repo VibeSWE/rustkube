@@ -64,10 +64,10 @@ pub use manager::{
     default_holder_identity,
 };
 pub use namespace::NamespaceController;
-pub use registry::{ResourceInfo, ResourceRegistry};
+pub use registry::{RegisterHookGuard, ResourceInfo, ResourceRegistry};
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
 pub use rootca::RootCaPublisher;
 pub use serviceaccount::ServiceAccountController;
-pub use sink::{DeleteCollectionSink, ManagerWriteSink, NoFencing};
+pub use sink::{DeleteCollectionSink, FencedCollectionWriteClient, ManagerWriteSink, NoFencing};
 pub use util::ControllerContext;

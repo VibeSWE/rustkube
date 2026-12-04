@@ -14,9 +14,13 @@
 //! fencing). Managers built with `ControllerManager::new_fenced` (or
 //! `with_fencing`) use the fenced variant by default.
 //!
-//! Collection deletes (`deletecollection`, [`DeleteCollectionSink`]) have no
-//! commit-boundary fenced verb, so every elected variant gates them
-//! pre-dispatch only; the Namespace controller therefore uses them solely for
+//! Collection deletes (`deletecollection`, [`DeleteCollectionSink`]) follow
+//! the same split: [`ManagerWriteSink::Leased`] gates them pre-dispatch only,
+//! while [`ManagerWriteSink::Fenced`] sends them through
+//! [`FencedCollectionWriteClient::delete_collection_fenced`] with the current
+//! term's [`FencingToken`], so a collection `DELETE` delayed past a
+//! leadership transfer is rejected at the commit boundary exactly like every
+//! other fenced mutation. The Namespace controller uses them solely for
 //! resources that cannot be listed (and so cannot be deleted item by item).
 
 use core::fmt;
@@ -26,8 +30,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use rk_api_meta::Status;
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
-    DeleteOptions, DeleteResult, EncodedBody, ObjectRef, PatchBody, PatchOptions, RawObject,
-    RequestContext, RkClient, Subresource, UpdateOptions,
+    DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, ObjectRef, PatchBody,
+    PatchOptions, RawObject, RequestContext, RkClient, Subresource, UpdateOptions,
 };
 use rk_controller_runtime::{
     ControllerError, DryRunWriteSink, FencedWriteClient, FencedWriteSink, FencingToken, LeaseTerm,
@@ -126,6 +130,39 @@ impl FencedWriteClient for NoFencing {
     }
 }
 
+/// [`FencedWriteClient`] that can also delete a collection with the
+/// [`FencingToken`] validated at the commit boundary (atomically with the
+/// deletion of every matched object).
+///
+/// [`ManagerWriteSink::Fenced`] routes EVERY `deletecollection` through this
+/// verb, never through the plain API client, so a collection delete that
+/// passed the deposed leader's local write gate before stalling can not
+/// commit after leadership moved.
+pub trait FencedCollectionWriteClient: FencedWriteClient {
+    /// Deletes every object of `collection` matching `opts`, validating
+    /// `token` at commit time. Returns the server's `List` (or `Status`)
+    /// response unchanged.
+    fn delete_collection_fenced(
+        &self,
+        ctx: &RequestContext,
+        token: &FencingToken,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> impl Future<Output = Result<DeleteCollectionResult, ControllerError>> + Send;
+}
+
+impl FencedCollectionWriteClient for NoFencing {
+    async fn delete_collection_fenced(
+        &self,
+        _ctx: &RequestContext,
+        _token: &FencingToken,
+        _collection: &CollectionRef,
+        _opts: &DeleteCollectionOptions,
+    ) -> Result<DeleteCollectionResult, ControllerError> {
+        Err(no_fencing())
+    }
+}
+
 /// Shared slot holding the current leadership [`LeaseTerm`].
 #[derive(Clone, Default)]
 pub struct TermSlot(Arc<RwLock<Option<LeaseTerm>>>);
@@ -179,8 +216,8 @@ pub enum ManagerWriteSink<C, F = NoFencing> {
     Fenced {
         /// Commit-boundary fencing client.
         client: F,
-        /// Plain API client (used only for verbs without a fenced form,
-        /// i.e. collection deletes, behind the term's pre-dispatch gate).
+        /// Plain API client (kept for diagnostics; every mutation, including
+        /// collection deletes, goes through the fenced `client`).
         api: C,
         /// Current leadership term.
         slot: TermSlot,
@@ -324,13 +361,16 @@ where
 /// `deletecollection` through the manager's write path (upstream
 /// `NamespacedResourcesDeleter.deleteCollection`).
 pub trait DeleteCollectionSink: WriteSink {
-    /// Deletes every object of `collection` matching `opts`.
+    /// Deletes every object of `collection` matching `opts` and returns the
+    /// server's response: a `List` of the matched (deleted or still
+    /// terminating) objects, or a `Status`. Only an EMPTY `List` proves that
+    /// nothing remains in the collection.
     fn delete_collection(
         &self,
         ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &DeleteCollectionOptions,
-    ) -> impl Future<Output = Result<(), ControllerError>> + Send;
+    ) -> impl Future<Output = Result<DeleteCollectionResult, ControllerError>> + Send;
 }
 
 #[cold]
@@ -349,23 +389,28 @@ fn dry_run_no_collection_delete() -> ControllerError {
 impl<C, F> DeleteCollectionSink for ManagerWriteSink<C, F>
 where
     C: RkClient + Clone,
-    F: FencedWriteClient + Clone,
+    F: FencedCollectionWriteClient + Clone,
 {
     async fn delete_collection(
         &self,
         ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &DeleteCollectionOptions,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<DeleteCollectionResult, ControllerError> {
         let client = match self {
             Self::Live(s) => s.client(),
             Self::Leased { client, slot } => {
                 slot.current()?.check_write_gate()?;
                 client
             }
-            Self::Fenced { api, slot, .. } => {
-                slot.current()?.check_write_gate()?;
-                api
+            Self::Fenced { client, slot, .. } => {
+                // Same seam as every other fenced verb: the token from the
+                // term's write gate travels with the request and is checked
+                // by the server atomically with the deletion.
+                let token = slot.current()?.check_write_gate()?;
+                return client
+                    .delete_collection_fenced(ctx, &token, collection, opts)
+                    .await;
             }
             // Dry-run answers "not supported" so callers fall back to
             // per-item deletes, which ARE recorded.
@@ -374,7 +419,6 @@ where
         client
             .delete_collection(ctx, collection, opts)
             .await
-            .map(|_| ())
             .map_err(ControllerError::from)
     }
 }

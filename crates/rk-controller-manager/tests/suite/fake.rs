@@ -7,8 +7,10 @@
 //! lifecycle admission, JSON merge patch (with `uid` / `resourceVersion`
 //! preconditions), resumable watches, paged LISTs (`limit` / `continue`,
 //! optional server-side page cap and `410 Expired` continuations), fault
-//! injection (LIST `405`/`500`, undecodable objects, slow LISTs, hanging
-//! GETs, kinds that stop being served), fail-closed commit-boundary fencing
+//! injection (LIST `405`/`500`, undecodable or UID-less objects, malformed
+//! watch frames / LIST responses, slow LISTs, hanging / paused /
+//! `resourceVersion`-less GETs, kinds or single versions that stop being
+//! served), atomic `deletecollection`, fail-closed commit-boundary fencing
 //! against the live `Lease`, and an optional instant kubelet that binds Pods
 //! to the pre-created [`FAKE_NODE`].
 
@@ -37,7 +39,7 @@ use rk_client_api::{
     WatchOptions, watch_typed_mapped,
 };
 use rk_controller_manager::resource::{decode_object_meta, encode_message};
-use rk_controller_manager::{ApiKind, Kube};
+use rk_controller_manager::{ApiKind, FencedCollectionWriteClient, Kube};
 use rk_controller_runtime::{ControllerError, FencedWriteClient, FencingToken};
 
 // ---------------------------------------------------------------------------
@@ -185,14 +187,30 @@ where
 /// Node every Pod is bound to by the instant kubelet (created up front).
 pub(crate) const FAKE_NODE: &str = "fake-node";
 
+/// One recorded watch event: `(rv, type, namespace, name, body)`.
+type StoredEvent = (u64, u8, String, String, EncodedBody);
+
+/// One open watch: `(namespace filter, served version, handle)`.
+type Watcher = (Option<String>, String, MockWatchHandle);
+
 struct KindStore {
     decode: DecodeFn,
     namespaced: bool,
     objects: BTreeMap<(String, String), Box<dyn Obj>>,
-    events: Vec<(u64, u8, String, EncodedBody)>,
-    watchers: Vec<(Option<String>, MockWatchHandle)>,
+    events: Vec<StoredEvent>,
+    watchers: Vec<Watcher>,
     /// Names whose LIST items / watch events are served undecodable.
     corrupt: Vec<String>,
+    /// Names whose LIST items / watch events are served without
+    /// `metadata.uid` (decodable, but UID-less).
+    blank_uid: Vec<String>,
+    /// Names whose watch events arrive as a wire-level
+    /// `ClientError::codec` stream error (a malformed frame) instead.
+    codec_watch: Vec<String>,
+    /// Client LISTs fail with a wire-level `ClientError::codec`.
+    codec_list: bool,
+    /// Served versions answering `404` (e.g. a CRD version removed).
+    unserved_versions: Vec<String>,
     /// LIST answers `405 MethodNotAllowed` (collection DELETE still works).
     list_not_allowed: bool,
     /// Server-side cap on items per page when the client sends `limit`.
@@ -215,6 +233,10 @@ impl KindStore {
             events: Vec::new(),
             watchers: Vec::new(),
             corrupt: Vec::new(),
+            blank_uid: Vec::new(),
+            codec_watch: Vec::new(),
+            codec_list: false,
+            unserved_versions: Vec::new(),
             list_not_allowed: false,
             max_page: 0,
             require_paging: false,
@@ -228,6 +250,24 @@ fn garbage_body() -> EncodedBody {
     EncodedBody::json(b"{\"metadata\": <undecodable>".to_vec())
 }
 
+/// `obj` encoded with `metadata.uid` cleared.
+fn uid_less_body(obj: &dyn Obj) -> EncodedBody {
+    let mut o = obj.clone_box();
+    o.meta_mut().uid.clear();
+    o.encode_json()
+}
+
+/// `obj` encoded with `metadata.resourceVersion` cleared.
+fn rv_less_body(obj: &dyn Obj) -> EncodedBody {
+    let mut o = obj.clone_box();
+    o.meta_mut().resource_version.clear();
+    o.encode_json()
+}
+
+fn malformed_frame() -> ClientError {
+    ClientError::codec("malformed watch frame: unexpected end of JSON input")
+}
+
 const EV_ADDED: u8 = 0;
 const EV_MODIFIED: u8 = 1;
 const EV_DELETED: u8 = 2;
@@ -238,6 +278,8 @@ fn gvr_key(group: &str, resource: &str) -> String {
 
 type Observer = Box<dyn Fn(&[Pod]) + Send + Sync>;
 type FenceHook = Box<dyn FnOnce() + Send>;
+/// One-shot paused GET: `(kind key, name, release)`.
+type PausedGet = (String, String, Arc<tokio::sync::Notify>);
 type WriteHook = Box<dyn FnOnce(&FakeServer) + Send>;
 /// `(kind key, namespace)` of an injected LIST failure.
 type ListFault = (String, Option<String>);
@@ -317,6 +359,16 @@ pub(crate) struct FakeServer {
     pub(crate) hung_gets: Arc<AtomicUsize>,
     /// `(kind key, namespace)` of every collection DELETE served.
     collection_deletes: Arc<Mutex<Vec<CollectionDelete>>>,
+    /// One-shot hook run when a collection DELETE (plain or fenced)
+    /// arrives, after any pre-dispatch gate and before the commit lock.
+    collection_delete_hook: Arc<Mutex<Option<FenceHook>>>,
+    /// One-shot GETs parked until released (see [`Self::pause_get`]).
+    paused_gets: Arc<Mutex<Vec<PausedGet>>>,
+    /// `(kind key, name)`: GETs return the object WITHOUT a
+    /// `resourceVersion`.
+    rv_less_gets: Arc<Mutex<Vec<(String, String)>>>,
+    /// Requests answered `404` because their version is not served.
+    pub(crate) unserved_hits: Arc<AtomicUsize>,
 }
 
 fn status_err(code: i32, reason: &str, message: String) -> ClientError {
@@ -402,6 +454,10 @@ impl FakeServer {
             hang_gets: Arc::default(),
             hung_gets: Arc::default(),
             collection_deletes: Arc::default(),
+            collection_delete_hook: Arc::default(),
+            paused_gets: Arc::default(),
+            rv_less_gets: Arc::default(),
+            unserved_hits: Arc::default(),
         };
         server.create_now(Node {
             metadata: ObjectMeta {
@@ -426,6 +482,116 @@ impl FakeServer {
                 ks.corrupt.push(name.to_owned());
             }
         });
+    }
+
+    /// Serves `name`'s LIST items and watch events without `metadata.uid`.
+    pub(crate) fn blank_uid(&self, group: &str, resource: &str, name: &str, on: bool) {
+        self.with_kind(group, resource, |ks| {
+            ks.blank_uid.retain(|n| n != name);
+            if on {
+                ks.blank_uid.push(name.to_owned());
+            }
+        });
+    }
+
+    /// Delivers `name`'s watch events as a wire-level `ClientError::codec`
+    /// stream error (a malformed frame) instead of the event.
+    pub(crate) fn codec_watch(&self, group: &str, resource: &str, name: &str, on: bool) {
+        self.with_kind(group, resource, |ks| {
+            ks.codec_watch.retain(|n| n != name);
+            if on {
+                ks.codec_watch.push(name.to_owned());
+            }
+        });
+    }
+
+    /// Makes client LISTs of the kind fail with a wire-level codec error
+    /// (a malformed LIST response).
+    pub(crate) fn codec_list(&self, group: &str, resource: &str, on: bool) {
+        self.with_kind(group, resource, |ks| ks.codec_list = on);
+    }
+
+    /// Ends every open watch of the kind (cleanly: the stream returns `None`).
+    pub(crate) fn end_watches(&self, group: &str, resource: &str) {
+        let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {
+            ks.watchers.drain(..).map(|(_, _, h)| h).collect()
+        });
+        for h in handles {
+            h.close();
+        }
+    }
+
+    /// Stops serving ONE version of the kind (its requests answer `404`
+    /// and its open watches end); other versions keep serving the same
+    /// objects.
+    pub(crate) fn unserve_version(&self, group: &str, version: &str, resource: &str) {
+        let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {
+            ks.unserved_versions.push(version.to_owned());
+            let (gone, keep): (Vec<Watcher>, Vec<Watcher>) =
+                ks.watchers.drain(..).partition(|(_, v, _)| v == version);
+            ks.watchers = keep;
+            gone.into_iter().map(|(_, _, h)| h).collect()
+        });
+        for h in handles {
+            h.close();
+        }
+    }
+
+    /// The NEXT GET of `group/resource` `name` parks until the returned
+    /// [`tokio::sync::Notify`] is notified (counted in `hung_gets`).
+    pub(crate) fn pause_get(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+    ) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.paused_gets.lock().unwrap().push((
+            gvr_key(group, resource),
+            name.to_owned(),
+            Arc::clone(&release),
+        ));
+        release
+    }
+
+    /// GETs of `group/resource` `name` return it without a
+    /// `resourceVersion` (or stop doing so).
+    pub(crate) fn rv_less_get(&self, group: &str, resource: &str, name: &str, on: bool) {
+        let key = (gvr_key(group, resource), name.to_owned());
+        let mut v = self.rv_less_gets.lock().unwrap();
+        v.retain(|k| *k != key);
+        if on {
+            v.push(key);
+        }
+    }
+
+    /// Installs a one-shot hook run when the next collection DELETE arrives
+    /// (after any pre-dispatch gate, before the commit lock).
+    pub(crate) fn set_collection_delete_hook(&self, f: impl FnOnce() + Send + 'static) {
+        *self.collection_delete_hook.lock().unwrap() = Some(Box::new(f));
+    }
+
+    fn fire_collection_delete_hook(&self) {
+        let hook = self.collection_delete_hook.lock().unwrap().take();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    /// `404` for a request to a version of `ks` that is no longer served.
+    fn check_version(
+        &self,
+        ks: &KindStore,
+        gvr: &rk_client_api::GroupVersionResource,
+    ) -> Result<(), ClientError> {
+        if ks.unserved_versions.contains(&gvr.version) {
+            self.unserved_hits.fetch_add(1, Ordering::SeqCst);
+            return Err(not_found(&format!(
+                "{}/{} {}",
+                gvr.group, gvr.version, gvr.resource
+            )));
+        }
+        Ok(())
     }
 
     /// Makes client LISTs of the kind answer `405` (collection DELETE and
@@ -479,7 +645,7 @@ impl FakeServer {
     /// dropped, open watches end, and every later request answers `404`.
     pub(crate) fn unserve(&self, group: &str, resource: &str) {
         let removed = self.lock().kinds.remove(&gvr_key(group, resource));
-        for (_, h) in removed.into_iter().flat_map(|ks| ks.watchers) {
+        for (_, _, h) in removed.into_iter().flat_map(|ks| ks.watchers) {
             h.close();
         }
     }
@@ -813,15 +979,22 @@ impl FakeServer {
     // ----- core mechanics -----------------------------------------------------
 
     fn emit(ks: &mut KindStore, rv: u64, ev: u8, obj: &dyn Obj) {
-        let body = if ks.corrupt.contains(&obj.meta().name) {
+        let name = obj.meta().name.clone();
+        let body = if ks.corrupt.contains(&name) {
             garbage_body()
+        } else if ks.blank_uid.contains(&name) {
+            uid_less_body(obj)
         } else {
             obj.encode_json()
         };
         let ns = obj.meta().namespace.clone();
-        ks.watchers.retain(|(filter, h)| {
+        let malformed = ks.codec_watch.contains(&name);
+        ks.watchers.retain(|(filter, _, h)| {
             if filter.as_ref().is_some_and(|f| *f != ns) {
                 return true;
+            }
+            if malformed {
+                return h.push_error(malformed_frame());
             }
             let raw = RawObject::from_body(body.clone()).with_resource_version(rv.to_string());
             let event = match ev {
@@ -831,7 +1004,7 @@ impl FakeServer {
             };
             h.push_event(event)
         });
-        ks.events.push((rv, ev, ns, body));
+        ks.events.push((rv, ev, ns, name, body));
     }
 
     fn notify(&self, key: &str) {
@@ -1181,6 +1354,9 @@ impl FakeServer {
         self.fire_write_hook(&key, &target.name);
         let mut st = self.lock();
         self.check_token_locked(&st, token)?;
+        if let Some(ks) = st.kinds.get(&key) {
+            self.check_version(ks, &target.gvr)?;
+        }
         let mut obj = Self::existing(&st, &key, target)?;
         if let Some(p) = &opts.preconditions {
             if p.uid.as_ref().is_some_and(|u| *u != obj.meta().uid) {
@@ -1225,8 +1401,72 @@ impl FakeServer {
         ))
     }
 
-    /// Serves a LIST. `client == None` is an internal listing (collection
-    /// DELETE): no paging, no `405`, no corruption, not logged.
+    /// Upstream generic-registry `DeleteCollection`: deletes every matching
+    /// object in ONE critical section (fencing token checked first, under
+    /// the same lock) and returns the `List` of the deleted objects as the
+    /// delete left them — an object held by a finalizer comes back
+    /// terminating (`deletionTimestamp` set, finalizers intact) and stays
+    /// stored. Only an empty list means nothing matched.
+    fn do_delete_collection(
+        &self,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+        token: Option<&FencingToken>,
+    ) -> Result<DeleteCollectionResult, WriteErr> {
+        let key = Self::kind_key(&collection.gvr);
+        let ns = scope_ns(&collection.namespace);
+        let mut st = self.lock();
+        self.check_token_locked(&st, token)?;
+        let ks = st.kinds.get(&key).ok_or_else(|| not_found(&key))?;
+        self.check_version(ks, &collection.gvr)?;
+        let targets: Vec<Box<dyn Obj>> = ks
+            .objects
+            .iter()
+            .filter(|((n, _), _)| ns.as_ref().is_none_or(|want| want == n))
+            .map(|(_, o)| o.clone_box())
+            .collect();
+        self.collection_deletes
+            .lock()
+            .unwrap()
+            .push((key.clone(), ns.clone()));
+        let policy = opts.delete.propagation_policy.as_deref();
+        let mut items = Vec::with_capacity(targets.len());
+        for mut obj in targets {
+            let m = obj.meta_mut();
+            let add = match policy {
+                Some("Orphan") => Some("orphan"),
+                Some("Foreground") => Some("foregroundDeletion"),
+                _ => None,
+            };
+            if let Some(f) = add {
+                if !m.finalizers.iter().any(|x| x == f) {
+                    m.finalizers.push(f.to_owned());
+                }
+            }
+            if m.deletion_timestamp.is_none() {
+                m.deletion_timestamp = Some(now());
+            }
+            let out = Self::commit(&mut st, &key, obj, EV_MODIFIED);
+            items.push(
+                RawObject::from_body(out.encode_json())
+                    .with_resource_version(out.meta().resource_version.clone()),
+            );
+        }
+        let rv = st.rv;
+        drop(st);
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.notify(&key);
+        Ok(DeleteCollectionResult::List(ListResult::new(
+            ListMeta {
+                resource_version: rv.to_string(),
+                ..ListMeta::default()
+            },
+            items,
+        )))
+    }
+
+    /// Serves a LIST. `client == None` is an internal listing: no paging,
+    /// no `405`, no corruption, not logged.
     fn do_list(
         &self,
         collection: &CollectionRef,
@@ -1250,9 +1490,15 @@ impl FakeServer {
         let mut st = self.lock();
         let rv = st.rv;
         let ks = st.kinds.get_mut(&key).ok_or_else(|| not_found(&key))?;
+        self.check_version(ks, &collection.gvr)?;
         let (limit, cont) = client.map_or((0, String::new()), |o| (o.limit, o.continue_.clone()));
         if client.is_some() {
             ks.list_log.push((limit, cont.clone()));
+            if ks.codec_list {
+                return Err(ClientError::codec(
+                    "malformed LIST response: unexpected end of JSON input",
+                ));
+            }
             if ks.list_not_allowed {
                 return Err(status_err(
                     405,
@@ -1293,6 +1539,8 @@ impl FakeServer {
         for (k, o) in matching.by_ref().take(page) {
             let body = if client.is_some() && ks.corrupt.contains(&o.meta().name) {
                 garbage_body()
+            } else if client.is_some() && ks.blank_uid.contains(&o.meta().name) {
+                uid_less_body(o.as_ref())
             } else {
                 o.encode_json()
             };
@@ -1325,11 +1573,16 @@ impl FakeServer {
         let mut st = self.lock();
         let current = st.rv;
         let ks = st.kinds.get_mut(&key).ok_or_else(|| not_found(&key))?;
+        self.check_version(ks, &collection.gvr)?;
         let ns = scope_ns(&collection.namespace);
         let from = opts.resource_version.parse::<u64>().unwrap_or(current);
         let (handle, stream) = MockWatchStream::pair();
-        for (rv, ev, ev_ns, body) in &ks.events {
+        for (rv, ev, ev_ns, name, body) in &ks.events {
             if *rv <= from || ns.as_ref().is_some_and(|n| n != ev_ns) {
+                continue;
+            }
+            if ks.codec_watch.contains(name) {
+                handle.push_error(malformed_frame());
                 continue;
             }
             let raw = RawObject::from_body(body.clone()).with_resource_version(rv.to_string());
@@ -1339,7 +1592,8 @@ impl FakeServer {
                 _ => ClientWatchEvent::Deleted(raw),
             });
         }
-        ks.watchers.push((ns, handle));
+        ks.watchers
+            .push((ns, collection.gvr.version.clone(), handle));
         Ok(stream)
     }
 
@@ -1428,8 +1682,30 @@ impl RkClient for FakeServer {
             self.hung_gets.fetch_add(1, Ordering::SeqCst);
             std::future::pending::<()>().await;
         }
+        let paused = {
+            let mut p = self.paused_gets.lock().unwrap();
+            p.iter()
+                .position(|(k, n, _)| *k == key && *n == target.name)
+                .map(|i| p.remove(i).2)
+        };
+        if let Some(release) = paused {
+            self.hung_gets.fetch_add(1, Ordering::SeqCst);
+            release.notified().await;
+        }
+        let rv_less = self
+            .rv_less_gets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, n)| *k == key && *n == target.name);
         let st = self.lock();
+        if let Some(ks) = st.kinds.get(&key) {
+            self.check_version(ks, &target.gvr)?;
+        }
         let o = Self::existing(&st, &key, target)?;
+        if rv_less {
+            return Ok(RawObject::from_body(rv_less_body(o.as_ref())));
+        }
         Ok(RawObject::from_body(o.encode_json())
             .with_resource_version(o.meta().resource_version.clone()))
     }
@@ -1498,23 +1774,10 @@ impl RkClient for FakeServer {
         &self,
         _ctx: &RequestContext,
         collection: &CollectionRef,
-        _opts: &DeleteCollectionOptions,
+        opts: &DeleteCollectionOptions,
     ) -> Result<DeleteCollectionResult, ClientError> {
-        let list = self.do_list(collection, None)?;
-        self.collection_deletes.lock().unwrap().push((
-            Self::kind_key(&collection.gvr),
-            scope_ns(&collection.namespace),
-        ));
-        for raw in &list.items {
-            let meta = rk_controller_manager::resource::decode_object_meta(&raw.body)?;
-            let target = ObjectRef::new(
-                collection.gvr.clone(),
-                collection.namespace.clone(),
-                meta.name,
-            );
-            plain(self.do_delete(&target, &DeleteOptions::default(), None))?;
-        }
-        Ok(DeleteCollectionResult::List(list))
+        self.fire_collection_delete_hook();
+        plain(self.do_delete_collection(collection, opts, None))
     }
 
     async fn watch(
@@ -1588,6 +1851,20 @@ impl RkClient for FakeServer {
         opts: &WatchOptions,
     ) -> Result<Self::TypedWatch<T>, ClientError> {
         watch_typed_mapped(self, ctx, namespace, opts).await
+    }
+}
+
+impl FencedCollectionWriteClient for FakeServer {
+    async fn delete_collection_fenced(
+        &self,
+        _ctx: &RequestContext,
+        token: &FencingToken,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> Result<DeleteCollectionResult, ControllerError> {
+        self.fenced_writes.fetch_add(1, Ordering::SeqCst);
+        self.fire_collection_delete_hook();
+        fenced(self.do_delete_collection(collection, opts, Some(token)))
     }
 }
 

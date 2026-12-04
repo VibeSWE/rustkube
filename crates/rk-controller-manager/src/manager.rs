@@ -7,7 +7,7 @@
 //!   built once, run only while leading, and write through a
 //!   [`ManagerWriteSink`] bound to the current [`LeaseTerm`] (pre-dispatch
 //!   write gate, or end-to-end commit-boundary fencing when a
-//!   [`FencedWriteClient`] is supplied).
+//!   [`FencedCollectionWriteClient`] is supplied).
 //! * `--dry-run`: every mutation is recorded by a shared [`DryRunWriteSink`]
 //!   and nothing reaches the API server (leader election is skipped too).
 //! * Per-controller graceful shutdown ([`ManagerHandle::stop_controller`]):
@@ -26,13 +26,20 @@
 //!   carries the outcome of the one and only release.
 //! * Election is cancelled (and the Lease released) once every controller
 //!   has been stopped individually, so a manager with nothing to run never
-//!   spins re-acquiring the Lease.
+//!   spins re-acquiring the Lease; a leader-elected manager whose
+//!   configuration enables NO runnable controller (e.g. only the root-CA
+//!   publisher, without a CA bundle) fails fast in
+//!   [`ControllerManager::start`] and never campaigns for the Lease at all,
+//!   so it can not starve a healthy standby.
 //! * Unique default leader identity ([`default_holder_identity`]:
 //!   `<hostname>_<uuid>`), so two managers never share a holder identity.
 //! * Garbage-collector coverage for EVERY kind in the [`ResourceRegistry`]:
 //!   typed informers for the shared built-in caches plus metadata monitors
 //!   for every other registered kind, including kinds registered while the
-//!   manager runs.
+//!   manager runs. The registry hook that gates the collector is owned by
+//!   the [`ManagerHandle`] and unregistered when it shuts down (or is
+//!   dropped), so a registry shared by successive managers never retains a
+//!   stopped manager's graph.
 
 use core::fmt;
 use core::future::Future;
@@ -49,7 +56,7 @@ use rk_api_discovery::EndpointSlice;
 use rk_client_api::{GroupVersionResource, Identity, RequestContext, ResourceObject, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ControllerStats,
-    DryRunWriteSink, FencedWriteClient, LeaderElectionConfig, LeaseElector, LeaseTerm,
+    DEFAULT_EXPECTATIONS_TIMEOUT, DryRunWriteSink, LeaderElectionConfig, LeaseElector, LeaseTerm,
     LiveWriteSink, Reconciler, RecordedWrite, RuntimeClock,
 };
 use rk_informer::{
@@ -63,12 +70,12 @@ use crate::endpointslice::{DEFAULT_MAX_ENDPOINTS_PER_SLICE, EndpointSliceControl
 use crate::gc::{GarbageCollector, GcKey, GcState, watch_kind};
 use crate::gc_monitor;
 use crate::namespace::{DEFAULT_CONTENT_REQUEUE, NamespaceController};
-use crate::registry::ResourceRegistry;
+use crate::registry::{RegisterHookGuard, ResourceRegistry};
 use crate::replicaset::ReplicaSetController;
 use crate::resource::{ApiKind, Kube};
 use crate::rootca::RootCaPublisher;
 use crate::serviceaccount::ServiceAccountController;
-use crate::sink::{ManagerWriteSink, NoFencing, TermSlot};
+use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
 use crate::util::ControllerContext;
 
 /// Controllers the manager can run (upstream `--controllers` names).
@@ -228,6 +235,21 @@ pub fn default_holder_identity() -> String {
 #[inline(never)]
 fn bad_flag(msg: String) -> ControllerError {
     ControllerError::invalid_config(msg)
+}
+
+#[cold]
+#[inline(never)]
+fn no_controllers_enabled(cfg: &ControllerManagerConfig) -> ControllerError {
+    let hint = if cfg.controllers.contains(&ControllerName::RootCaPublisher)
+        && cfg.root_ca_pem.is_none()
+    {
+        " (root-ca-certificate-publisher-controller is disabled without --root-ca-pem)"
+    } else {
+        ""
+    };
+    ControllerError::invalid_config(format!(
+        "leader election is enabled but no controller is enabled{hint}; refusing to hold the leader Lease with nothing to run"
+    ))
 }
 
 fn parse_num(flag: &str, v: &str) -> Result<usize, ControllerError> {
@@ -450,13 +472,13 @@ impl<C: RkClient + Clone + 'static> ControllerManager<C, NoFencing> {
 
 impl<C> ControllerManager<C, C>
 where
-    C: RkClient + FencedWriteClient + Clone + 'static,
+    C: RkClient + FencedCollectionWriteClient + Clone + 'static,
 {
     /// Creates a manager whose leader-elected writes go through
     /// [`rk_controller_runtime::FencedWriteSink`] over `client` itself, so
     /// every mutation carries the current term's fencing token
     /// (`holderIdentity`, Lease UID, `acquireTime`, `leaseTransitions`) and is
-    /// validated at the commit boundary.
+    /// validated at the commit boundary — collection deletes included.
     #[must_use]
     pub fn new_fenced(client: C, config: ControllerManagerConfig) -> Self {
         Self {
@@ -551,11 +573,12 @@ struct GcWiring {
 impl<C, F> ControllerManager<C, F>
 where
     C: RkClient + Clone + 'static,
-    F: FencedWriteClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
 {
-    /// Supplies a commit-boundary [`FencedWriteClient`] used while leading.
+    /// Supplies a commit-boundary [`FencedCollectionWriteClient`] used while
+    /// leading (for every mutation, collection deletes included).
     #[must_use]
-    pub fn with_fencing<F2: FencedWriteClient + Clone + 'static>(
+    pub fn with_fencing<F2: FencedCollectionWriteClient + Clone + 'static>(
         self,
         fencing: F2,
     ) -> ControllerManager<C, F2> {
@@ -606,12 +629,15 @@ where
             let config = controller_config(name, w);
             let e = match name {
                 ControllerName::ReplicaSet => {
-                    let r = ReplicaSetController::new(
-                        ctx.clone(),
-                        &inf.rss,
-                        &inf.pods,
-                        ControllerExpectations::new(),
-                    );
+                    // Expectations run on the manager's clock, so their expiry
+                    // (and the remaining-TTL requeue) follow the same time
+                    // source as every controller.
+                    let expectations = ControllerExpectations::with_ttl(
+                        DEFAULT_EXPECTATIONS_TIMEOUT,
+                        cfg.clock.clone(),
+                    )?;
+                    let r =
+                        ReplicaSetController::new(ctx.clone(), &inf.rss, &inf.pods, expectations);
                     let reset = r.term_reset_hook();
                     let mut e = entry(name, r.into_controller(config, &inf.rss, &inf.pods)?);
                     e.pre_term = Some(Arc::new(reset));
@@ -684,8 +710,22 @@ where
     /// Builds every enabled controller, starts the shared informers, and
     /// launches the controllers (directly, or under leader election).
     ///
+    /// Fails fast — BEFORE any informer starts or the Lease is campaigned
+    /// for — when leader election is enabled but no controller would run
+    /// (e.g. `--controllers=root-ca-publisher` without a CA bundle): an
+    /// empty term would otherwise hold (and keep renewing) the Lease
+    /// forever, starving a healthy standby.
+    ///
     /// Must be called within a Tokio runtime.
     pub fn start(self) -> Result<ManagerHandle, ControllerError> {
+        if self.config.leader_election.is_some()
+            && !self.config.dry_run
+            && !ControllerName::ALL
+                .into_iter()
+                .any(|n| self.config.is_enabled(n))
+        {
+            return Err(no_controllers_enabled(&self.config));
+        }
         let factory = SharedInformerFactory::new(self.client.clone());
         let inf = Informers::new(&factory)?;
         let slot = TermSlot::default();
@@ -695,12 +735,17 @@ where
         let entries = self.build_controllers(&inf, &sink, &mut gc_wiring)?;
         let informers = factory.start()?;
         let global = ShutdownController::new();
+        let mut gc_gate = None;
         let gc_monitors = gc_wiring.as_ref().map(|w| {
             // Raise the gate for every monitored kind BEFORE any controller
             // runs — and, through a synchronous registry hook, inside every
             // later `register()` — so the collector is gated until the whole
             // graph is populated.
-            gc_monitor::install_gate(&self.config.registry, &w.state, &w.typed);
+            gc_gate = Some(gc_monitor::install_gate(
+                &self.config.registry,
+                &w.state,
+                &w.typed,
+            ));
             tokio::spawn(gc_monitor::supervise(
                 self.client.clone(),
                 self.config.request.clone(),
@@ -772,6 +817,7 @@ where
             dry_run: self.config.dry_run.then_some(dry_run),
             gc_state,
             gc_monitors,
+            gc_gate,
             slot,
             elector: elector.map(|e| e as Arc<dyn LeaderView>),
             registry: self.config.registry.clone(),
@@ -947,6 +993,9 @@ pub struct ManagerHandle {
     dry_run: Option<DryRunWriteSink>,
     gc_state: Option<GcState>,
     gc_monitors: Option<JoinHandle<()>>,
+    /// Owns the collector's registry hook; dropped on shutdown (or with the
+    /// handle) so the shared registry releases this manager's graph.
+    gc_gate: Option<RegisterHookGuard>,
     slot: TermSlot,
     elector: Option<Arc<dyn LeaderView>>,
     registry: ResourceRegistry,
@@ -1084,6 +1133,10 @@ impl ManagerHandle {
                     )));
             }
         }
+        // Unregister the collector's gate hook from the (possibly shared)
+        // registry: later registrations must neither run it nor keep this
+        // stopped manager's graph alive.
+        drop(self.gc_gate.take());
         if let Some(h) = self.informers.take() {
             report.informer_errors.extend(
                 h.shutdown_and_join()
