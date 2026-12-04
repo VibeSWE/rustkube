@@ -28,7 +28,41 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then
         echo "ERROR: unsupported RK_HARNESS_PROFILE=${profile} (expected debug or release)" >&2
         exit 1
     fi
-    build_json=$(cd "$repo_root" && cargo "${cargo_args[@]}")
+    cargo_pid=""
+    build_json_file=$(mktemp)
+
+    cleanup_build() {
+        if [[ -n "${cargo_pid}" ]] && kill -0 "${cargo_pid}" 2>/dev/null; then
+            kill -TERM "${cargo_pid}" 2>/dev/null || true
+            wait "${cargo_pid}" 2>/dev/null || true
+        fi
+        cargo_pid=""
+        if [[ -n "${build_json_file}" ]]; then
+            rm -f "${build_json_file}"
+            build_json_file=""
+        fi
+    }
+
+    on_build_signal() {
+        local code="$1"
+        trap - EXIT INT TERM
+        cleanup_build
+        exit "${code}"
+    }
+
+    trap cleanup_build EXIT
+    trap 'on_build_signal 130' INT
+    trap 'on_build_signal 143' TERM
+
+    (cd "$repo_root" && exec cargo "${cargo_args[@]}") >"$build_json_file" &
+    cargo_pid=$!
+    build_rc=0
+    wait "$cargo_pid" || build_rc=$?
+    cargo_pid=""
+    if [[ "$build_rc" -ne 0 ]]; then
+        exit "$build_rc"
+    fi
+
     harness_bin=$(
         python3 -c '
 import json, sys
@@ -48,8 +82,10 @@ for line in sys.stdin:
 if not exe:
     raise SystemExit("ERROR: cargo did not report client_go_harness executable path")
 print(exe)
-' <<< "$build_json"
+' < "$build_json_file"
     )
+    cleanup_build
+    trap - EXIT INT TERM
 else
     harness_bin="${RK_APISERVER_HARNESS_BIN}"
 fi

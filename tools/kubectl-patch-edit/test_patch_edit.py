@@ -404,10 +404,6 @@ def _deployment(
     }
 
 
-def _media_type(header_val: str) -> str:
-    return header_val.split(";", 1)[0].strip().lower()
-
-
 class Runner:
     """Executes targeted patch/edit/label/annotate/set exit-criteria tests for
     one pinned kubectl slot."""
@@ -483,7 +479,7 @@ class Runner:
             for q in reqs
             if q["method"] == "PATCH"
             and urlsplit(q["target"]).path == path
-            and _media_type(q.get("request_content_type", "")) == content_type
+            and q.get("request_content_type") == content_type
             and q["status"] in statuses
         ]
         prefix = f"{context}: " if context else ""
@@ -1080,10 +1076,14 @@ class Runner:
         )
         expect(rs_merge.returncode == 0, f"patch deployment status (merge) failed: {rs_merge.stderr}")
         dep_s1 = json.loads(rs_merge.stdout)
-        expect(dep_s1["spec"]["replicas"] == 2, f"status patch mutated spec.replicas: {dep_s1['spec']}")
+        expect(
+            dep_s1.get("spec") == dep0.get("spec"),
+            f"status patch mutated or dropped spec fields: before={dep0.get('spec')} after={dep_s1.get('spec')}",
+        )
         expect(dep_s1["metadata"]["generation"] == 1, f"status patch bumped generation: {dep_s1['metadata']}")
         expect(
-            dep_s1.get("status", {}).get("readyReplicas") == 2
+            dep_s1.get("status", {}).get("replicas") == 2
+            and dep_s1.get("status", {}).get("readyReplicas") == 2
             and dep_s1.get("status", {}).get("availableReplicas") == 2
             and dep_s1.get("status", {}).get("observedGeneration") == 1,
             dep_s1.get("status"),
@@ -1135,12 +1135,19 @@ class Runner:
         )
         expect(rs_json.returncode == 0, f"patch deployment status (json) failed: {rs_json.stderr}")
         dep_s2 = json.loads(rs_json.stdout)
-        expect(dep_s2["spec"]["replicas"] == 2, f"json status patch mutated spec.replicas: {dep_s2['spec']}")
-        expect(dep_s2["metadata"]["generation"] == 1, f"json status patch bumped generation: {dep_s2['metadata']}")
         expect(
-            dep_s2.get("status", {}).get("readyReplicas") == 1
-            and dep_s2.get("status", {}).get("availableReplicas") == 1,
-            dep_s2.get("status"),
+            dep_s2.get("spec") == dep_s1.get("spec"),
+            f"json status patch mutated or dropped spec fields: before={dep_s1.get('spec')} after={dep_s2.get('spec')}",
+        )
+        expect(dep_s2["metadata"]["generation"] == 1, f"json status patch bumped generation: {dep_s2['metadata']}")
+        expected_dep_s2_status = {
+            **(dep_s1.get("status") or {}),
+            "readyReplicas": 1,
+            "availableReplicas": 1,
+        }
+        expect(
+            dep_s2.get("status") == expected_dep_s2_status,
+            f"json status patch mutated or dropped status fields: expected={expected_dep_s2_status} got={dep_s2.get('status')}",
         )
         self._expect_patch_request(
             self.server.get_requests(),
@@ -1150,7 +1157,7 @@ class Runner:
             context="deployment /status json patch",
         )
 
-        # Main-resource patch updates .spec + bumps generation, and MUST NOT overwrite .status!
+        # Main-resource patch updates .spec + bumps generation, and MUST NOT overwrite or drop .status!
         self.server.clear_requests()
         rm_dep = self.run_kubectl(
             "patch",
@@ -1166,12 +1173,15 @@ class Runner:
         )
         expect(rm_dep.returncode == 0, f"main patch deployment failed: {rm_dep.stderr}")
         dep_m = json.loads(rm_dep.stdout)
-        expect(dep_m["spec"]["replicas"] == 4, dep_m["spec"])
+        expected_dep_m_spec = {**(dep_s2.get("spec") or {}), "replicas": 4}
+        expect(
+            dep_m.get("spec") == expected_dep_m_spec,
+            f"main patch mutated or dropped unrelated spec fields: expected={expected_dep_m_spec} got={dep_m.get('spec')}",
+        )
         expect(dep_m["metadata"]["generation"] == 2, dep_m["metadata"])
         expect(
-            dep_m.get("status", {}).get("readyReplicas") == 1
-            and dep_m.get("status", {}).get("availableReplicas") == 1,
-            f"main patch overwrote status: {dep_m.get('status')}",
+            dep_m.get("status") == dep_s2.get("status"),
+            f"main patch overwrote or dropped status fields: before={dep_s2.get('status')} after={dep_m.get('status')}",
         )
         self._expect_patch_request(
             self.server.get_requests(),
@@ -1182,8 +1192,9 @@ class Runner:
         )
 
         # 2. Pod /status subresource (merge + json) and main-resource isolation.
-        rp_cr = self.run_kubectl("create", "-n", self.ns, "-f", "-", stdin=_pod("pod-sub"))
+        rp_cr = self.run_kubectl("create", "-n", self.ns, "-f", "-", "-o", "json", stdin=_pod("pod-sub"))
         expect(rp_cr.returncode == 0, f"create pod-sub failed: {rp_cr.stderr}")
+        pod0 = json.loads(rp_cr.stdout)
 
         self.server.clear_requests()
         rps = self.run_kubectl(
@@ -1202,7 +1213,10 @@ class Runner:
         expect(rps.returncode == 0, f"patch pod status failed: {rps.stderr}")
         pod_s = json.loads(rps.stdout)
         expect(pod_s["status"].get("phase") == "Running" and pod_s["status"].get("podIP") == "10.0.0.42", pod_s["status"])
-        expect("activeDeadlineSeconds" not in pod_s["spec"], f"pod status patch mutated spec: {pod_s['spec']}")
+        expect(
+            pod_s.get("spec") == pod0.get("spec"),
+            f"pod status patch mutated or dropped spec fields: before={pod0.get('spec')} after={pod_s.get('spec')}",
+        )
         self._expect_patch_request(
             self.server.get_requests(),
             path=f"/api/v1/namespaces/{self.ns}/pods/pod-sub/status",
@@ -1211,7 +1225,7 @@ class Runner:
             context="pod /status merge patch",
         )
 
-        # Pod /status --type=json updates .status.message without touching .spec.
+        # Pod /status --type=json updates .status.message without touching .spec or other .status fields.
         self.server.clear_requests()
         rps_json = self.run_kubectl(
             "patch",
@@ -1228,7 +1242,15 @@ class Runner:
         )
         expect(rps_json.returncode == 0, f"patch pod status (json) failed: {rps_json.stderr}")
         pod_sj = json.loads(rps_json.stdout)
-        expect(pod_sj["status"].get("message") == "healthy" and pod_sj["status"].get("phase") == "Running", pod_sj["status"])
+        expect(
+            pod_sj.get("spec") == pod_s.get("spec"),
+            f"pod json status patch mutated or dropped spec fields: before={pod_s.get('spec')} after={pod_sj.get('spec')}",
+        )
+        expected_pod_sj_status = {**(pod_s.get("status") or {}), "message": "healthy"}
+        expect(
+            pod_sj.get("status") == expected_pod_sj_status,
+            f"pod json status patch mutated or dropped status fields: expected={expected_pod_sj_status} got={pod_sj.get('status')}",
+        )
         self._expect_patch_request(
             self.server.get_requests(),
             path=f"/api/v1/namespaces/{self.ns}/pods/pod-sub/status",
@@ -1237,7 +1259,7 @@ class Runner:
             context="pod /status json patch",
         )
 
-        # Main-resource pod patch preserves .status.phase == "Running".
+        # Main-resource pod patch preserves full .spec and full .status snapshot.
         rpm_pod = self.run_kubectl(
             "patch",
             "pod",
@@ -1253,9 +1275,16 @@ class Runner:
         expect(rpm_pod.returncode == 0, f"main patch pod failed: {rpm_pod.stderr}")
         pod_m = json.loads(rpm_pod.stdout)
         expect(pod_m["metadata"].get("labels", {}).get("touched") == "yes", pod_m["metadata"])
-        expect(pod_m["status"].get("phase") == "Running", f"main pod patch overwrote status: {pod_m['status']}")
+        expect(
+            pod_m.get("spec") == pod_sj.get("spec"),
+            f"main pod patch mutated or dropped spec fields: before={pod_sj.get('spec')} after={pod_m.get('spec')}",
+        )
+        expect(
+            pod_m.get("status") == pod_sj.get("status"),
+            f"main pod patch overwrote or dropped status fields: before={pod_sj.get('status')} after={pod_m.get('status')}",
+        )
 
-        # 3. Deployment /scale subresource (merge + json).
+        # 3. Deployment /scale subresource (merge + json), verifying full .spec and .status preservation.
         self.server.clear_requests()
         rsc1 = self.run_kubectl(
             "patch",
@@ -1279,6 +1308,18 @@ class Runner:
             content_type=CT_MERGE_PATCH,
             statuses=(200,),
             context="deployment /scale merge patch",
+        )
+        rg_dep1 = self.run_kubectl("get", "deployment", "dep-sub", "-n", self.ns, "-o", "json")
+        expect(rg_dep1.returncode == 0, f"get deployment after /scale merge failed: {rg_dep1.stderr}")
+        dep_sc1 = json.loads(rg_dep1.stdout)
+        expected_dep_sc1_spec = {**(dep_m.get("spec") or {}), "replicas": 5}
+        expect(
+            dep_sc1.get("spec") == expected_dep_sc1_spec,
+            f"/scale merge patch mutated or dropped spec fields: expected={expected_dep_sc1_spec} got={dep_sc1.get('spec')}",
+        )
+        expect(
+            dep_sc1.get("status") == dep_m.get("status"),
+            f"/scale merge patch mutated or dropped status fields: before={dep_m.get('status')} after={dep_sc1.get('status')}",
         )
 
         self.server.clear_requests()
@@ -1304,8 +1345,18 @@ class Runner:
             statuses=(200,),
             context="deployment /scale json patch",
         )
-        rg_dep = self.run_kubectl("get", "deployment", "dep-sub", "-n", self.ns, "-o", "jsonpath={.spec.replicas}")
-        expect(rg_dep.returncode == 0 and rg_dep.stdout == "3", f"out={rg_dep.stdout!r} err={rg_dep.stderr!r}")
+        rg_dep2 = self.run_kubectl("get", "deployment", "dep-sub", "-n", self.ns, "-o", "json")
+        expect(rg_dep2.returncode == 0, f"get deployment after /scale json failed: {rg_dep2.stderr}")
+        dep_sc2 = json.loads(rg_dep2.stdout)
+        expected_dep_sc2_spec = {**(dep_sc1.get("spec") or {}), "replicas": 3}
+        expect(
+            dep_sc2.get("spec") == expected_dep_sc2_spec,
+            f"/scale json patch mutated or dropped spec fields: expected={expected_dep_sc2_spec} got={dep_sc2.get('spec')}",
+        )
+        expect(
+            dep_sc2.get("status") == dep_sc1.get("status"),
+            f"/scale json patch mutated or dropped status fields: before={dep_sc1.get('status')} after={dep_sc2.get('status')}",
+        )
         return "Deployment & Pod /status (merge+json, spec/generation isolated) + main status isolation + /scale OK"
 
     def test_06_label_annotate_and_set(self) -> str:
@@ -1532,20 +1583,27 @@ class Runner:
 
 
 def _phase1_patch_edit_group():
-    """Return a Phase-1 view of the registered `GROUPS["patch-edit"]` group:
-    keeps every built-in (`ConfigMap`, `Deployment`) step verbatim while
-    excluding only the 12 `apiextensions.k8s.io/v1` CRD steps gated on
-    Phase-2 `rk-crd`."""
+    """Return a Phase-1 view of the registered `GROUPS["patch-edit"]` group and
+    the exact set of expected non-CRD built-in step IDs: keeps every built-in
+    (`ConfigMap`, `Deployment`) step verbatim while excluding only the 12
+    `apiextensions.k8s.io/v1` CRD steps gated on Phase-2 `rk-crd`."""
     base = GROUPS["patch-edit"]
     all_steps = base.build()
-    seen_ids = {s.id for s in all_steps}
+    all_ids = [s.id for s in all_steps]
+    seen_ids = frozenset(all_ids)
+    expect(
+        len(all_ids) == len(seen_ids),
+        f"GROUPS['patch-edit'] has duplicate step IDs: {len(all_ids)} steps vs {len(seen_ids)} unique",
+    )
     missing = PHASE2_CRD_STEP_IDS - seen_ids
     expect(not missing, f"PHASE2_CRD_STEP_IDS drifted from GROUPS['patch-edit']: missing {sorted(missing)}")
+    expected_step_ids = seen_ids - PHASE2_CRD_STEP_IDS
+    expect(bool(expected_step_ids), "filtered GROUPS['patch-edit'] has no built-in steps")
 
     def build_phase1():
         return [s for s in base.build() if s.id not in PHASE2_CRD_STEP_IDS]
 
-    return dataclasses.replace(base, build=build_phase1, uses_crd=False)
+    return dataclasses.replace(base, build=build_phase1, uses_crd=False), expected_step_ids
 
 
 def run_registered_patch_group(
@@ -1561,7 +1619,7 @@ def run_registered_patch_group(
     """Execute the repository's registered `patch-edit` capability group from
     `tools/kubectl-skew-harness` (`--profile apiserver`) against the live
     `HarnessServer` for every selected kubectl slot."""
-    group = _phase1_patch_edit_group()
+    group, expected_step_ids = _phase1_patch_edit_group()
     skew_work = workdir / "skew-patch-work"
     skew_out = workdir / "skew-patch-out"
     skew_work.mkdir(parents=True, exist_ok=True)
@@ -1592,7 +1650,7 @@ def run_registered_patch_group(
     plan = [(group, slot) for slot in slots]
     print(
         f"==> [test-kubectl-patch-edit] running registered skew-harness group '{group.name}' "
-        f"(--profile apiserver; {len(group.build())} Phase-1 built-in steps/slot, "
+        f"(--profile apiserver; {len(expected_step_ids)} Phase-1 built-in steps/slot, "
         f"{len(PHASE2_CRD_STEP_IDS)} Phase-2 CRD steps deferred to rk-crd)",
         flush=True,
     )
@@ -1627,19 +1685,36 @@ def run_registered_patch_group(
         failed += 1
         failures.append(f"skew-patch-edit: expected {len(slots)} slot results, got {len(results)}")
 
+    seen_clients: set[str] = set()
     for row in results:
         client_id = row["client"]
+        seen_clients.add(client_id)
         ver = row["version"]
         passed += int(row["pass"])
+        skipped = int(row.get("skip", 0))
         transcript_path = skew_out / group.name / f"{client_id}.json"
         step_failures = 0
-        if transcript_path.is_file():
+        passed_ids: set[str] = set()
+        failed_ids: set[str] = set()
+        skipped_ids: set[str] = set()
+        if not transcript_path.is_file():
+            step_failures += 1
+            failures.append(f"{client_id} ({ver}) skew-patch-edit missing transcript: {transcript_path}")
+        else:
             transcript = json.loads(transcript_path.read_text())
             if transcript.get("error"):
                 step_failures += 1
                 failures.append(f"{client_id} ({ver}) skew-patch-edit prepare: {transcript['error']}")
             for step in transcript.get("steps", []):
-                if step.get("status") == "fail":
+                step_id = str(step.get("id", ""))
+                status = step.get("status")
+                if status == "pass":
+                    if step_id in passed_ids:
+                        step_failures += 1
+                        failures.append(f"{client_id} ({ver}) skew-patch-edit/{step_id}: duplicate passing step")
+                    passed_ids.add(step_id)
+                elif status == "fail":
+                    failed_ids.add(step_id)
                     step_failures += 1
                     bad_checks = [
                         f"{c['check']} ({c.get('detail', '')})".strip()
@@ -1650,19 +1725,55 @@ def run_registered_patch_group(
                     detail = "; ".join(bad_checks) if bad_checks else "step failed"
                     if err_snip:
                         detail = f"{detail} [stderr: {err_snip}]"
-                    failures.append(f"{client_id} ({ver}) skew-patch-edit/{step['id']}: {detail}")
+                    failures.append(f"{client_id} ({ver}) skew-patch-edit/{step_id}: {detail}")
+                elif status == "skip":
+                    skipped_ids.add(step_id)
+                    step_failures += 1
+                    reason = str(step.get("reason") or step.get("skip_reason") or "").strip()
+                    suffix = f" ({reason})" if reason else ""
+                    failures.append(f"{client_id} ({ver}) skew-patch-edit/{step_id}: unexpectedly skipped{suffix}")
+                else:
+                    step_failures += 1
+                    failures.append(f"{client_id} ({ver}) skew-patch-edit/{step_id}: unexpected status {status!r}")
+            unaccounted_missing = sorted(expected_step_ids - passed_ids - failed_ids - skipped_ids)
+            if unaccounted_missing:
+                step_failures += len(unaccounted_missing)
+                failures.append(
+                    f"{client_id} ({ver}) skew-patch-edit missing expected built-in step(s): {unaccounted_missing}"
+                )
+            unexpected_passed = sorted(passed_ids - expected_step_ids)
+            if unexpected_passed:
+                step_failures += len(unexpected_passed)
+                failures.append(
+                    f"{client_id} ({ver}) skew-patch-edit unexpected built-in step(s): {unexpected_passed}"
+                )
         if row.get("cleanup_errors"):
             for ce in row["cleanup_errors"]:
                 step_failures += 1
                 failures.append(f"{client_id} ({ver}) skew-patch-edit cleanup: {ce}")
-        if row["status"] != "PASS" or int(row["pass"]) == 0:
+        if skipped != 0 and not skipped_ids:
+            step_failures += skipped
+            failures.append(f"{client_id} ({ver}) skew-patch-edit reported {skipped} skipped step(s)")
+        if (
+            row["status"] != "PASS"
+            or skipped != 0
+            or int(row["pass"]) != len(expected_step_ids)
+            or passed_ids != expected_step_ids
+        ):
             if step_failures == 0:
-                step_failures = max(1, int(row["fail"]))
+                step_failures = max(1, int(row["fail"]), skipped)
                 failures.append(
                     f"{client_id} ({ver}) skew-patch-edit status={row['status']} "
-                    f"(pass={row['pass']}, fail={row['fail']})"
+                    f"(pass={row['pass']}/{len(expected_step_ids)}, fail={row['fail']}, skip={skipped})"
                 )
         failed += step_failures
+
+    expected_clients = {f"kubectl-{s}" for s in slots}
+    if seen_clients != expected_clients:
+        failed += 1
+        failures.append(
+            f"skew-patch-edit client set mismatch: expected={sorted(expected_clients)} got={sorted(seen_clients)}"
+        )
 
     if summary["overall"] != "PASS" and failed == 0:
         failed += 1
