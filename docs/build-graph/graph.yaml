@@ -551,7 +551,7 @@
   title: URL parser, content negotiation, JSON + protobuf codecs, watch framing, Table
   phase: 1
   track: '02'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-meta
   - rk-api-core
@@ -568,7 +568,7 @@
   - neon
   - astra
   owner: opus-5.5 (wave-4)
-  notes: Build decode AND encode from day one; the Remote client exercises it against K3s months before our own server does.
+  notes: "Landed in c4aa2c8 (hot opt-level=3 Tier-1 kernel, forbid(unsafe_code), deny(indexing_slicing), 8 B WireError, 4/4 CountingAlloc zero-alloc tests, shared JSON+Protobuf element/memory Budget, v1+v1beta1 PartialObjectMetadataList, KubeMessage::GVK generated across all 11 rk-api-* crates, O(n) watch framing, v1.37.3 Table printers, Astra 6.2 R4 APPROVED, 91 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: test-k3s-corpus-roundtrip
   kind: test-gate
   title: Every real K3s built-in object round-trips through generated types
@@ -595,7 +595,8 @@
   title: RkClient::Remote (HTTP/2 mTLS, kubeconfig, protobuf)
   phase: 1
   track: '10'
-  status: todo
+  status: in-progress
+  owner: neon-4 (wave-5)
   depends_on:
   - rk-client-api
   - rk-wire
@@ -1155,7 +1156,7 @@
   title: Local CA bootstrap, x509 and bound ServiceAccount tokens
   phase: 1
   track: '04'
-  status: in-progress
+  status: done
   depends_on:
   - rk-api-core
   soft_after: []
@@ -1171,6 +1172,7 @@
   - neon
   - astra
   owner: neon-4 (wave-4)
+  notes: "Landed in 9b2fa48 (ClusterCa w/ Unix flock + read-only fast path + zeroized key reads, ECDSA P-256 X.509 w/ Kubernetes UID OID 1.3.6.1.4.1.57683.2 & keyCertSign/validity enforcement, SA JWT TokenRequest/TokenReview w/ live Pod SA/UID/grace verification & crit rejection, BootstrapToken & OIDC discovery/JWKS, indentation-aware kubeconfig, Astra 6.2 R4 verified, 39/39 tests, MSRV 1.85.0, ci-tier1.sh green)."
 - id: rk-authz-rbac
   kind: crate
   title: Pre-indexed RBAC authorizer
@@ -1219,7 +1221,8 @@
   title: API server request pipeline and built-in resource registry
   phase: 1
   track: '02'
-  status: todo
+  status: in-progress
+  owner: opus-5.5-fast (wave-5)
   depends_on:
   - rk-wire
   - rk-mvcc-cacher
