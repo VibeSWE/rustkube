@@ -270,6 +270,10 @@ pub struct ServerConfig {
     /// flag). Lets the kubelet stop a pod's processes through its cgroup
     /// when the node-owned runtime already died (offline teardown).
     pub rt_pod_cgroup_parent: Option<PathBuf>,
+    /// The PINNED fd of [`Self::rt_pod_cgroup_parent`] (a `dup` of the
+    /// owned subtree's identity-verified root fd): offline teardown opens
+    /// `pod-<uid>` relative to it, never through the pathname.
+    pub rt_pod_cgroup_root: Option<rustkube_kubelet_rt::PinnedDir>,
 }
 
 impl ServerConfig {
@@ -305,6 +309,7 @@ impl ServerConfig {
             insecure_registries: Vec::new(),
             managed_runtime: None,
             rt_pod_cgroup_parent: None,
+            rt_pod_cgroup_root: None,
         }
     }
 

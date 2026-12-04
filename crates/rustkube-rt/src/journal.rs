@@ -56,9 +56,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::os::fd::OwnedFd;
+use std::path::Path;
 
 use crate::api::{
     self, ContainerSpec, ContainerState, Event, EventKind, ExitInfo, Frame, SandboxSpec,
@@ -254,7 +253,10 @@ pub struct LoadReport {
 /// The journal (file + replay ring + rebuilt state).
 #[derive(Debug)]
 pub struct Journal {
-    dir: PathBuf,
+    /// The pinned, validated private journal directory (see
+    /// [`prepare_private_dir`]): the journal, its compaction temp file and
+    /// the rename all happen RELATIVE to it, never through `dir`.
+    dir_fd: OwnedFd,
     file: File,
     size: u64,
     max_bytes: u64,
@@ -292,28 +294,74 @@ impl Default for JournalLimits {
     }
 }
 
-fn nofollow_flag() -> i32 {
-    i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0)
-}
-
-fn open_append(path: &Path) -> io::Result<File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true)
-        .mode(0o600)
-        .custom_flags(nofollow_flag())
-        .open(path)
+/// Opens (creating `0600`) `name` RELATIVE to the pinned journal dir with
+/// `openat(O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC)` and
+/// verifies it through its own fd BEFORE anything mutates it: a regular file
+/// owned by the effective uid without group/other bits. An existing file
+/// that fails this is refused — never `fchmod`ed or truncated. Only owner
+/// bits an unusual umask stripped from a file of ours are restored.
+fn open_journal_file(dir: &OwnedFd, name: &str) -> io::Result<File> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let st = rustix::fs::fstat(&fd)?;
+    let euid = rustix::process::geteuid().as_raw();
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || st.st_uid != euid
+        || st.st_mode & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "journal file {name}: not a private regular file of euid {euid} (uid {}, mode \
+                 {:o}); refusing to modify it",
+                st.st_uid,
+                st.st_mode & 0o7777
+            ),
+        ));
+    }
+    if st.st_mode & 0o600 != 0o600 {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o600))?;
+    }
+    Ok(File::from(fd))
 }
 
 /// Makes `dir` a private (`0700`, owned by the effective uid) directory
-/// WITHOUT ever changing the permissions of a directory that already exists.
-/// See [`open_private_dir`].
+/// WITHOUT ever changing the permissions of a directory that already
+/// exists, and returns its pinned, validated fd (every later file operation
+/// on the directory goes through it — see [`Journal::open`]).
+///
+/// The path is walked one component at a time with
+/// `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` relative to the previous
+/// component's fd (a pathname is never re-resolved, so swapping an ancestor
+/// mid-walk cannot redirect a mutation):
+///
+/// * a MISSING component is created with `mkdirat(0700)`, re-opened
+///   `O_NOFOLLOW` and verified with `fstat` FIRST: a directory owned by the
+///   effective uid with NO group/other bits. `mkdirat(0700)` never grants
+///   group/other bits whatever the umask, so a directory showing any was
+///   swapped in between `mkdirat` and `openat`: refused, never `fchmod`ed.
+///   Only then — and only when an unusually restrictive umask stripped
+///   owner bits — is it `fchmod(fd, 0700)`ed through THAT fd;
+/// * a pre-existing *ancestor* symlink (e.g. `/var/run -> /run`) is followed
+///   once; the final component must be a real directory;
+/// * an EXISTING final directory is never modified: `fstat` on its pinned fd
+///   must show it owned by the effective uid with permission bits exactly
+///   `0700`, else it is refused (`PermissionDenied`) — so a `--run-dir` that
+///   names, or was swapped to, a shared / foreign directory is never
+///   `chmod`ed.
 ///
 /// # Errors
-/// See [`open_private_dir`].
-pub fn prepare_private_dir(dir: &Path) -> io::Result<()> {
-    open_private_dir(dir).map(drop)
+/// `InvalidInput` for a path with `..`; `PermissionDenied` for a directory
+/// that is foreign or not private; `AlreadyExists` when the final component
+/// is a symlink or not a directory; else the `openat` / `mkdirat` / `fstat`
+/// / `fchmod` failure.
+pub fn prepare_private_dir(dir: &Path) -> io::Result<OwnedFd> {
+    prepare_private_dir_with(dir, &mut |_, _| {})
 }
 
 #[cold]
@@ -329,31 +377,12 @@ fn dir_flags() -> rustix::fs::OFlags {
         | rustix::fs::OFlags::CLOEXEC
 }
 
-/// Opens `dir` as a private directory and returns its pinned fd.
-///
-/// The path is walked one component at a time with
-/// `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` relative to the previous
-/// component's fd (a pathname is never re-resolved, so swapping an ancestor
-/// mid-walk cannot redirect a mutation):
-///
-/// * a MISSING component is created with `mkdirat(0700)`, re-opened
-///   `O_NOFOLLOW`, verified with `fstat` (a directory owned by the effective
-///   uid) and only then `fchmod(fd, 0700)`ed — through THAT fd, and only
-///   because this call created it;
-/// * a pre-existing *ancestor* symlink (e.g. `/var/run -> /run`) is followed
-///   once; the final component must be a real directory;
-/// * an EXISTING final directory is never modified: `fstat` on its pinned fd
-///   must show it owned by the effective uid with permission bits exactly
-///   `0700`, else it is refused (`PermissionDenied`) — so a `--run-dir` that
-///   names, or was swapped to, a shared / foreign directory is never
-///   `chmod`ed.
-///
-/// # Errors
-/// `InvalidInput` for a path with `..`; `PermissionDenied` for an existing
-/// directory that is foreign or not `0700`; `AlreadyExists` when the final
-/// component is a symlink or not a directory; else the `openat` / `mkdirat`
-/// / `fstat` / `fchmod` failure.
-pub fn open_private_dir(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
+/// [`prepare_private_dir`] with a hook run right after each successful
+/// `mkdirat` (tests use it to swap the entry before it is re-opened).
+fn prepare_private_dir_with(
+    dir: &Path,
+    after_mkdir: &mut dyn FnMut(&OwnedFd, &std::ffi::OsStr),
+) -> io::Result<OwnedFd> {
     use rustix::fs::{FileType, Mode, OFlags};
     use rustix::io::Errno;
     use std::path::Component;
@@ -387,7 +416,10 @@ pub fn open_private_dir(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
             Ok(fd) => fd,
             Err(Errno::NOENT) => {
                 match rustix::fs::mkdirat(&cur, *name, Mode::from_raw_mode(0o700)) {
-                    Ok(()) => made = true,
+                    Ok(()) => {
+                        made = true;
+                        after_mkdir(&cur, name);
+                    }
                     Err(Errno::EXIST) => {} // raced: someone else's, never chmod-ed
                     Err(e) => return Err(e.into()),
                 }
@@ -412,16 +444,30 @@ pub fn open_private_dir(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
             Err(e) => return Err(e.into()),
         };
         if made {
+            // Checked FIRST, unconditionally: `mkdirat(0700)` never grants
+            // group/other bits, so any directory showing them is not the one
+            // this call created — refused WITHOUT `fchmod`.
             let st = rustix::fs::fstat(&next)?;
-            if FileType::from_raw_mode(st.st_mode) != FileType::Directory || st.st_uid != euid {
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+                || st.st_uid != euid
+                || st.st_mode & 0o077 != 0
+            {
                 return Err(private_dir_err(
                     io::ErrorKind::PermissionDenied,
                     dir,
-                    "a component changed under us right after mkdir (not our directory)",
+                    &format!(
+                        "a component changed under us right after mkdir (uid {}, mode {:04o}: \
+                         not our directory); refusing it unchanged",
+                        st.st_uid,
+                        st.st_mode & 0o7777
+                    ),
                 ));
             }
-            // Freshly created by THIS call and verified through its own fd.
-            rustix::fs::fchmod(&next, Mode::from_raw_mode(0o700))?;
+            // Freshly created by THIS call: only restore owner bits an
+            // unusually restrictive umask (e.g. 0277) stripped.
+            if st.st_mode & 0o700 != 0o700 {
+                rustix::fs::fchmod(&next, Mode::from_raw_mode(0o700))?;
+            }
             created_last = is_last;
         }
         cur = next;
@@ -704,15 +750,25 @@ impl Journal {
     /// I/O failure, or a structurally valid record that does not decode (corruption
     /// that the CRC cannot explain: refuse to guess).
     pub fn open(dir: &Path, limits: JournalLimits) -> io::Result<(Self, LoadReport)> {
-        prepare_private_dir(dir)?;
-        let path = dir.join(JOURNAL_FILE);
-        let mut file = open_append(&path)?;
-        rustix::fs::fchmod(&file, rustix::fs::Mode::from_raw_mode(0o600))?;
+        Self::open_with(dir, limits, &mut || {})
+    }
+
+    /// [`Self::open`] with a hook run right after the directory was pinned
+    /// (tests use it to replace the directory at its path). The journal file
+    /// is opened — and repaired — through the pinned `dir_fd` only.
+    fn open_with(
+        dir: &Path,
+        limits: JournalLimits,
+        after_pin: &mut dyn FnMut(),
+    ) -> io::Result<(Self, LoadReport)> {
+        let dir_fd = prepare_private_dir(dir)?;
+        after_pin();
+        let mut file = open_journal_file(&dir_fd, JOURNAL_FILE)?;
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
         let (bodies, valid) = scan_records(&data);
         let mut j = Self {
-            dir: dir.to_path_buf(),
+            dir_fd,
             file,
             size: 0,
             max_bytes: limits.max_bytes.max(64 * 1024),
@@ -873,27 +929,34 @@ impl Journal {
     /// * I/O failure (the old journal stays intact).
     pub fn compact(&mut self) -> io::Result<()> {
         let out = self.snapshot_bytes()?;
-        let tmp = self.dir.join("events.journal.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        // Opened `O_APPEND` now: this exact fd becomes the live journal after `rename`.
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .read(true)
-            .mode(0o600)
-            .custom_flags(nofollow_flag())
-            .open(&tmp)?;
+        const TMP: &str = "events.journal.tmp";
+        let _ = rustix::fs::unlinkat(&self.dir_fd, TMP, rustix::fs::AtFlags::empty());
+        // Opened `O_APPEND` now: this exact fd becomes the live journal after
+        // `renameat` — all relative to the pinned directory fd.
+        let fd = rustix::fs::openat(
+            &self.dir_fd,
+            TMP,
+            rustix::fs::OFlags::RDWR
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )?;
+        let mut f = File::from(fd);
         let res = f
             .write_all(&out)
             .and_then(|()| f.sync_all())
-            .and_then(|()| std::fs::rename(&tmp, self.dir.join(JOURNAL_FILE)));
+            .and_then(|()| {
+                rustix::fs::renameat(&self.dir_fd, TMP, &self.dir_fd, JOURNAL_FILE)
+                    .map_err(io::Error::from)
+            });
         if let Err(e) = res {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = rustix::fs::unlinkat(&self.dir_fd, TMP, rustix::fs::AtFlags::empty());
             return Err(e);
         }
-        if let Ok(d) = File::open(&self.dir) {
-            let _ = rustix::fs::fsync(d.as_fd());
-        }
+        let _ = rustix::fs::fsync(&self.dir_fd);
         self.file = f; // already open on the renamed inode: no reopen can fail
         self.size = u64::try_from(out.len()).unwrap_or(u64::MAX);
         self.poisoned = false;
@@ -1011,6 +1074,7 @@ mod tests {
     use crate::api::strategies;
     use crate::api::{ExitReason, ExitVia};
     use proptest::prelude::*;
+    use std::path::PathBuf;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -1526,7 +1590,17 @@ mod tests {
         ));
         frame_record(&mut framed, &ev);
         file.extend_from_slice(&framed);
-        std::fs::write(dir.join(JOURNAL_FILE), &file).unwrap();
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(JOURNAL_FILE))
+                .unwrap()
+                .write_all(&file)
+                .unwrap();
+        }
         let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
         assert_eq!((r.records, r.events, r.truncated_bytes), (2, 1, 0));
         assert_eq!(j.state().containers[&cid("old")], rec);
@@ -1642,5 +1716,108 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// R4 P1-4: a `0755` directory swapped in between `mkdirat(0700)` and
+    /// `openat` (so `made == true`) is refused and NEVER `fchmod`ed — its
+    /// mode stays `0755`. A fresh directory is still created `0700`.
+    #[test]
+    fn private_dir_never_chmods_a_directory_swapped_in_after_mkdir() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let base = tmpdir("private-swap");
+        let target = base.join("journal");
+        let mut swapped = false;
+        let e = prepare_private_dir_with(&target, &mut |_, name| {
+            if name == "journal" {
+                swapped = true;
+                std::fs::rename(&target, base.join("ours-aside")).unwrap();
+                std::fs::create_dir(&target).unwrap();
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        })
+        .unwrap_err();
+        assert!(swapped, "the mkdir -> openat window was exercised");
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(mode(&target), 0o755, "the swapped-in dir is never chmod-ed");
+        // Without a swap the directory is created private.
+        let fresh = base.join("fresh");
+        let fd = prepare_private_dir(&fresh).unwrap();
+        assert_eq!(rustix::fs::fstat(&fd).unwrap().st_mode & 0o7777, 0o700);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R4 P1-5: the journal is opened — and its torn tail repaired, and it
+    /// is compacted — through the PINNED directory fd. When the directory
+    /// is replaced at its path right after it was pinned, the replacement's
+    /// `events.journal` is never opened, truncated, chmod-ed or replaced.
+    #[test]
+    fn journal_repair_and_compaction_use_the_pinned_dir_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tmpdir("pinned");
+        let dir = base.join("journal");
+        let (mut j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        lifecycle(&mut j, "c1");
+        let good = j.file_size();
+        drop(j);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join(JOURNAL_FILE))
+                .unwrap();
+            f.write_all(&[40, 0, 0, 0, 1, 2, 3, 4, 9, 9]).unwrap(); // torn
+        }
+        let moved = base.join("journal-moved");
+        let foreign = b"foreign journal bytes, never to be touched".to_vec();
+        let (mut j, r) = Journal::open_with(&dir, JournalLimits::default(), &mut || {
+            std::fs::rename(&dir, &moved).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(dir.join(JOURNAL_FILE), &foreign).unwrap();
+            std::fs::set_permissions(
+                dir.join(JOURNAL_FILE),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        })
+        .unwrap();
+        assert_eq!(r.truncated_bytes, 10, "the PINNED journal was repaired");
+        assert_eq!(
+            std::fs::metadata(moved.join(JOURNAL_FILE)).unwrap().len(),
+            good
+        );
+        let untouched = |why: &str| {
+            assert_eq!(
+                std::fs::read(dir.join(JOURNAL_FILE)).unwrap(),
+                foreign,
+                "{why}"
+            );
+            assert_eq!(
+                std::fs::metadata(dir.join(JOURNAL_FILE))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644,
+                "{why}"
+            );
+        };
+        untouched("open/repair never touches the replacement");
+        j.append(EventKind::ContainerRemoved(cid("c1")), 9).unwrap();
+        j.compact().unwrap();
+        untouched("compaction never touches the replacement");
+        assert!(!dir.join("events.journal.tmp").exists());
+        drop(j);
+        let (j, _) = Journal::open(&moved, JournalLimits::default()).unwrap();
+        assert!(
+            j.state().containers.is_empty(),
+            "compacted in the pinned dir"
+        );
+        drop(j);
+        // An existing journal file with group/other bits is refused unchanged.
+        let e = Journal::open(&dir, JournalLimits::default()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        untouched("a non-private journal file is refused, never chmod-ed or truncated");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

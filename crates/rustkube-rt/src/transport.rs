@@ -189,23 +189,75 @@ pub fn listen(path: &Path) -> io::Result<OwnedFd> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let _lock = lock_listen_path(&dir, name, path)?;
-    match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+    listen_at(&dir, name, path)
+}
+
+/// `/proc/self/fd/<fd>[/<name>]`: an `AF_UNIX` address that resolves
+/// THROUGH the open fd (the magic link), never through the original path.
+fn fd_sock_addr(fd: &OwnedFd, name: Option<&OsStr>) -> io::Result<SocketAddrUnix> {
+    use std::os::fd::AsRawFd as _;
+    let mut p = std::ffi::OsString::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+    if let Some(n) = name {
+        p.push("/");
+        p.push(n);
+    }
+    Ok(SocketAddrUnix::new(Path::new(&p))?)
+}
+
+/// [`listen`] on `<parent_fd>/<sock_name>`: the lock, the `stat`, the stale
+/// probe, the unlink, the `bind` and the `chmod` ALL operate on the pinned
+/// `parent` inode — never on `path` (diagnostics only). The probe opens the
+/// existing entry `O_PATH | O_NOFOLLOW` relative to `parent`, checks it is a
+/// socket and connects to `/proc/self/fd/<that fd>` (resolves straight to
+/// that socket inode); `bind` goes to `/proc/self/fd/<parent>/<sock_name>`.
+/// A directory renamed/replaced at `path` meanwhile can therefore never make
+/// a stale socket THERE look like ours and get our live listener unlinked.
+fn listen_at(dir: &OwnedFd, name: &OsStr, path: &Path) -> io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let raw = name.as_bytes();
+    if raw.is_empty() || raw.contains(&b'/') || raw == b"." || raw == b".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: socket name must be one path component", path.display()),
+        ));
+    }
+    let _lock = lock_listen_path(dir, name, path)?;
+    match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
         Err(rustix::io::Errno::NOENT) => {}
         Err(e) => return Err(e.into()),
-        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::Socket => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} exists and is not a socket", path.display()),
-            ));
-        }
-        Ok(_) => {
-            // Non-blocking probe: never stalls on a full backlog.
+        Ok(entry) => {
+            let st = rustix::fs::fstat(&entry)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::Socket {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a socket", path.display()),
+                ));
+            }
+            // Non-blocking probe of THAT inode: never stalls on a full
+            // backlog, never resolves the original pathname.
             let probe = seqpacket(true)?;
-            match rustix::net::connect(&probe, &SocketAddrUnix::new(path)?) {
+            match rustix::net::connect(&probe, &fd_sock_addr(&entry, None)?) {
                 Err(rustix::io::Errno::CONNREFUSED) => {
-                    match rustix::fs::unlinkat(&dir, name, AtFlags::empty()) {
-                        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    // Only unlink if the name still names the probed inode.
+                    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(now) if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino) => {
+                            match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+                                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        Err(rustix::io::Errno::NOENT) => {}
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AddrInUse,
+                                format!("{} changed while probing it", path.display()),
+                            ));
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -235,8 +287,8 @@ pub fn listen(path: &Path) -> io::Result<OwnedFd> {
         }
     }
     let fd = seqpacket(true)?;
-    rustix::net::bind(&fd, &SocketAddrUnix::new(path)?)?;
-    rustix::fs::chmodat(&dir, name, Mode::from_raw_mode(0o600), AtFlags::empty())?;
+    rustix::net::bind(&fd, &fd_sock_addr(dir, Some(name))?)?;
+    rustix::fs::chmodat(dir, name, Mode::from_raw_mode(0o600), AtFlags::empty())?;
     rustix::net::listen(&fd, 128)?;
     Ok(fd)
 }
@@ -482,5 +534,56 @@ mod tests {
         );
         drop((c, live));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// R4 P1-6: the stale-socket probe and `bind` go through the PINNED
+    /// parent fd. A live listener lives in dir A; A is renamed away and a
+    /// new dir B at A's old path holds a STALE socket under the same name.
+    /// `listen` on A's pinned fd (with the original path now naming B's
+    /// stale socket) must see A's LIVE listener (`AddrInUse`) and never
+    /// unlink it.
+    #[test]
+    fn listen_probes_the_pinned_parent_never_the_original_path() {
+        let base = std::env::temp_dir().join(format!("rk-rt-pinned-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        let a = base.join("run");
+        std::fs::create_dir_all(&a).unwrap();
+        let path = a.join("rt.sock");
+        let live = listen(&path).unwrap();
+        let a_fd = rustix::fs::open(
+            &a,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let moved = base.join("run-moved");
+        std::fs::rename(&a, &moved).unwrap();
+        // Dir B at the original path, with a stale socket of the same name.
+        std::fs::create_dir(&a).unwrap();
+        let stale = seqpacket(false).unwrap();
+        rustix::net::bind(&stale, &SocketAddrUnix::new(path.as_path()).unwrap()).unwrap();
+        drop(stale);
+
+        let e = listen_at(&a_fd, OsStr::new("rt.sock"), &path).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        let still = moved.join("rt.sock");
+        assert!(
+            std::fs::symlink_metadata(&still).is_ok(),
+            "the live listener's socket is never unlinked"
+        );
+        let c = connect_timeout(&still, Duration::from_secs(1)).unwrap();
+        drop(c);
+        // Once A's listener is gone, ITS stale socket (not B's) is replaced,
+        // and the new socket is bound inside the pinned dir A.
+        drop(live);
+        let again = listen_at(&a_fd, OsStr::new("rt.sock"), &path).unwrap();
+        assert!(connect_timeout(&still, Duration::from_secs(1)).is_ok());
+        assert!(
+            std::fs::symlink_metadata(&path).is_ok(),
+            "B's stale socket untouched"
+        );
+        drop(again);
+        assert!(listen_at(&a_fd, OsStr::new("../x"), &path).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

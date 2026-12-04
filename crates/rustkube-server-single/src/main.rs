@@ -159,9 +159,30 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
     };
     // rt's pod cgroups live in the owned subtree: the kubelet can stop a
     // pod's processes through it if the runtime dies with live pods.
+    // The kubelet gets a PINNED fd of the verified subtree root (the path is
+    // for diagnostics only): offline teardown never re-resolves the path, so
+    // a tree that replaced it there is never killed.
     #[cfg(unix)]
-    if let Some(rt) = managed_rt.as_ref() {
-        cfg.rt_pod_cgroup_parent = Some(rt.owned_cgroup().to_path_buf());
+    {
+        let pinned = managed_rt.as_ref().map(|rt| {
+            rt.owned_cgroup_fd()
+                .map(|fd| (rt.owned_cgroup().to_path_buf(), fd))
+        });
+        match pinned {
+            None => {}
+            Some(Ok((path, fd))) => {
+                cfg.rt_pod_cgroup_parent = Some(path);
+                cfg.rt_pod_cgroup_root = Some(rustkube_kubelet_rt::PinnedDir::new(fd));
+            }
+            Some(Err(e)) => {
+                signal_task.abort();
+                write_stderr(&format!("error: pin managed runtime cgroup: {e}\n"));
+                if let Some(rt) = managed_rt.take() {
+                    let _status = stop_managed_runtime(rt).await;
+                }
+                return ExitCode::FAILURE;
+            }
+        }
     }
     let runtime_failed = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]

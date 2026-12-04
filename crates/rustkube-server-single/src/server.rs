@@ -1314,6 +1314,7 @@ fn build_kubelet(
                 state_dir: config.data_dir.join("kubelet-rt"),
                 event_buffer: 1024,
                 pod_cgroup_parent: config.rt_pod_cgroup_parent.clone(),
+                pod_cgroup_root: config.rt_pod_cgroup_root.clone(),
             };
             let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
             let registry = RegistryConfig {
