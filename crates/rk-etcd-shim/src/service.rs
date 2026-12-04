@@ -602,10 +602,13 @@ impl ServerHandle {
     /// Initiate graceful shutdown and wait for server tasks to terminate.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
+            // Receiver may already have dropped if the accept loop exited early.
+            #[allow(clippy::let_underscore_must_use)]
             let _ = tx.send(());
         }
-        let _ = self.accept_task.await;
-        let _ = self.expiry_task.await;
+        // Best-effort join during server shutdown.
+        drop(self.accept_task.await);
+        drop(self.expiry_task.await);
     }
 }
 
@@ -674,13 +677,16 @@ pub fn serve_on_listener<S: KvStore>(
             tokio::select! {
                 biased;
                 _ = &mut shutdown_oneshot => {
+                    // Receivers may already have been dropped during shutdown.
+                    #[allow(clippy::let_underscore_must_use)]
                     let _ = stop_tx.send(true);
                     break;
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _peer)) => {
-                            let _ = stream.set_nodelay(true);
+                            // Best-effort TCP_NODELAY; connection still functions if unsupported.
+                            drop(stream.set_nodelay(true));
                             let io = TokioIo::new(stream);
                             let routes = routes.clone();
                             let mut conn_stop = stop_rx.clone();
@@ -707,7 +713,8 @@ pub fn serve_on_listener<S: KvStore>(
                                     _ = &mut conn => {}
                                     _ = conn_stop.changed() => {
                                         conn.as_mut().graceful_shutdown();
-                                        let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+                                        // Best-effort bounded drain on graceful server shutdown.
+                                        drop(tokio::time::timeout(Duration::from_secs(2), conn).await);
                                     }
                                 }
                             }));

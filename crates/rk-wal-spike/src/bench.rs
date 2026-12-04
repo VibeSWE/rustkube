@@ -342,7 +342,8 @@ impl Stress {
             }
         }
         for f in self.files.drain(..) {
-            let _ = fs::remove_file(f);
+            // Best-effort cleanup of benchmark stressor temp files.
+            drop(fs::remove_file(f));
         }
         first_err.map_or(Ok(()), Err)
     }
@@ -350,6 +351,7 @@ impl Stress {
 
 impl Drop for Stress {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        // Best-effort teardown in Drop.
+        drop(self.shutdown());
     }
 }

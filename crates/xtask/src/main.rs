@@ -709,9 +709,9 @@ fn parse_run_config(args: &[String]) -> Result<Option<RunConfig>, String> {
             }
             "--nodes" => {
                 let raw = take_opt_val(args, &mut i, inline_val, "--nodes")?;
-                let parsed = raw
-                    .parse::<u32>()
-                    .map_err(|_| format!("--nodes must be a positive integer (got `{raw}`)"))?;
+                let parsed = raw.parse::<u32>().map_err(|err| {
+                    format!("--nodes must be a positive integer (got `{raw}`): {err}")
+                })?;
                 if parsed == 0 {
                     return Err("--nodes must be >= 1".to_owned());
                 }

@@ -162,7 +162,7 @@ impl Default for SessionConfig {
 
 impl SessionConfig {
     fn normalized(mut self) -> Self {
-        let max_window = MAX_WINDOW as u32;
+        let max_window = u32::try_from(MAX_WINDOW).unwrap_or(u32::MAX);
         self.initial_window_size = self.initial_window_size.clamp(1, max_window);
         self.session_window_size = self.session_window_size.clamp(DEFAULT_WINDOW, max_window);
         self.max_send_frame = self.max_send_frame.clamp(1, frame::MAX_FRAME_LEN);
@@ -401,7 +401,8 @@ impl Inner {
 
     /// Credit `len` consumed (or discarded) bytes to the session receive window.
     fn credit_session(&mut self, len: usize) {
-        self.session_recv_unacked = self.session_recv_unacked.saturating_add(len as u32);
+        let delta = u32::try_from(len).unwrap_or(u32::MAX);
+        self.session_recv_unacked = self.session_recv_unacked.saturating_add(delta);
         if self.session_recv_unacked >= self.cfg.session_window_size / 2 && self.can_emit() {
             frame::encode_window_update(&mut self.out, 0, self.session_recv_unacked);
             self.session_recv_outstanding = self
@@ -862,7 +863,9 @@ impl SpdyStream {
             slot.recv_bytes -= len;
             let mut update = None;
             if !slot.recv_fin && slot.reset.is_none() {
-                slot.recv_unacked += len as u32;
+                slot.recv_unacked = slot
+                    .recv_unacked
+                    .saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
                 if slot.recv_unacked >= window / 2 {
                     update = Some(core::mem::take(&mut slot.recv_unacked));
                 }
@@ -939,13 +942,14 @@ impl SpdyStream {
                     slot.send_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
-                n = n.min(window as usize);
+                n = n.min(usize::try_from(window).unwrap_or(usize::MAX));
             }
             ensure_replied(inner, &mut slot, self.id);
             let chunk = data.get(..n).unwrap_or(data);
             frame::encode_data(&mut inner.out, self.id, 0, chunk);
-            slot.send_window -= n as i64;
-            inner.session_send_window -= n as i64;
+            let n_i64 = i64::try_from(n).unwrap_or(i64::MAX);
+            slot.send_window -= n_i64;
+            inner.session_send_window -= n_i64;
             inner.wake_writer();
             Poll::Ready(Ok(n))
         })();
@@ -1148,7 +1152,8 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut wr: W) -> Re
         })
         .await;
         let Some(chunk) = chunk else {
-            let _ = wr.shutdown().await;
+            // Best-effort transport half-close on session writer shutdown.
+            drop(wr.shutdown().await);
             return Ok(());
         };
         wr.write_all(&chunk).await?;

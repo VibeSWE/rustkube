@@ -231,8 +231,9 @@ impl SimKvStore {
                 let stored_val = match rv_offset {
                     Some(off) => {
                         let mut buf = value.to_vec();
-                        rev.patch_fixed_ascii(&mut buf, *off as usize)
-                            .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+                        if rev.patch_fixed_ascii(&mut buf, *off as usize).is_err() {
+                            return Err(StoreError::Transient("invalid rv_offset"));
+                        }
                         Bytes::from(buf)
                     }
                     None => value.clone(),
@@ -360,9 +361,9 @@ impl SimKvStore {
                     let stored_val = match rv_offset {
                         Some(off) => {
                             let mut buf = value.to_vec();
-                            next_rev
-                                .patch_fixed_ascii(&mut buf, *off as usize)
-                                .map_err(|_| StoreError::Transient("invalid rv_offset"))?;
+                            if next_rev.patch_fixed_ascii(&mut buf, *off as usize).is_err() {
+                                return Err(StoreError::Transient("invalid rv_offset"));
+                            }
                             Bytes::from(buf)
                         }
                         None => value.clone(),

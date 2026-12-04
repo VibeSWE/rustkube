@@ -8,7 +8,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::frame::{CLOSE_NORMAL, Message, WsCodec, opcode};
@@ -96,7 +96,7 @@ impl<T: AsyncWrite + Unpin> WsTunnel<T> {
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            let _ = self.wbuf.split_to(n);
+            self.wbuf.advance(n);
         }
     }
 

@@ -232,6 +232,8 @@ pub fn clear_nocow<Fd: AsFd>(fd: Fd) -> Option<bool> {
     let fd = fd.as_fd();
     let flags = rustix::fs::ioctl_getflags(fd).ok()?;
     if flags.contains(IFlags::NOCOW) {
+        // Best effort: effective state is read back via `has_nocow` below.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = rustix::fs::ioctl_setflags(fd, flags & !IFlags::NOCOW);
     }
     has_nocow(fd)
@@ -502,7 +504,8 @@ pub fn create_segment_file(path: &Path, len: u64, want_nocow: bool) -> io::Resul
             // Never leave a short segment behind (e.g. ENOSPC): it would fail validation on
             // the next open. The file is ours (O_EXCL), so removing it is safe.
             drop(f);
-            let _ = fs::remove_file(path);
+            // Best-effort unlink of incomplete segment while propagating write error `e`.
+            drop(fs::remove_file(path));
             Err(e)
         }
     }

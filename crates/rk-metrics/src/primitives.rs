@@ -1197,6 +1197,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "histogram le_labels[i] must parse to exact bounds[i]")]
     fn mismatched_le_label_panics() {
-        let _ = BucketSpec::new_nanos([1_000_000], ["0.002"]);
+        let _spec = BucketSpec::new_nanos([1_000_000], ["0.002"]);
     }
 }

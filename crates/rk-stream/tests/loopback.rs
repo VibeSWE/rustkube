@@ -47,7 +47,7 @@ fn spawn_echo_server(server: Session) {
                         return;
                     }
                 }
-                let _ = stream.close();
+                drop(stream.close());
             });
         }
     });
@@ -559,8 +559,8 @@ fn decoders_reject_garbage_without_panicking() {
         }
         let mut buf = BytesMut::from(&bytes[..]);
         while let Ok(Some(_)) = frame::decode(&mut buf, 1 << 16) {}
-        let _ = Headers::decode_block(&bytes);
-        let _ = HeaderDecoder::new(1 << 16).decode(&bytes);
+        drop(Headers::decode_block(&bytes));
+        drop(HeaderDecoder::new(1 << 16).decode(&bytes));
         for role in [Role::Client, Role::Server] {
             let mut ws = WsCodec::new(role, 1 << 16);
             let mut buf = BytesMut::from(&bytes[..]);
@@ -568,15 +568,17 @@ fn decoders_reject_garbage_without_panicking() {
         }
         for proto in StreamProtocol::WEBSOCKET_PREFERENCE {
             for role in [Role::Client, Role::Server] {
-                let _ = ExecCodec::new(proto, role).decode(Bytes::from(bytes.clone()));
+                drop(ExecCodec::new(proto, role).decode(Bytes::from(bytes.clone())));
             }
         }
         for role in [Role::Client, Role::Server] {
-            let _ = rk_stream::ws::PortForwardCodec::new(role, vec![80, 443])
-                .unwrap()
-                .decode(Bytes::from(bytes.clone()));
+            drop(
+                rk_stream::ws::PortForwardCodec::new(role, vec![80, 443])
+                    .unwrap()
+                    .decode(Bytes::from(bytes.clone())),
+            );
         }
-        let _ = TerminalSize::decode_stream(&bytes);
-        let _ = rk_stream::channel::status::parse(&bytes);
+        drop(TerminalSize::decode_stream(&bytes));
+        drop(rk_stream::channel::status::parse(&bytes));
     }
 }

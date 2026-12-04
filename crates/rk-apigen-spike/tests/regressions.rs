@@ -228,6 +228,7 @@ fn large_maps_decode_in_linear_time() {
         if i > 0 {
             input.push(',');
         }
+        #[allow(clippy::let_underscore_must_use)]
         let _ = write!(input, "\"k{i}\":\"v\"");
     }
     input.push_str(r#","k0":"w"}}}"#);

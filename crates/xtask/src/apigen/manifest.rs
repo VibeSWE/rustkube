@@ -340,7 +340,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        let _ = fs::remove_dir_all(&d);
+        drop(fs::remove_dir_all(&d));
         fs::create_dir_all(d.join("apigen")).expect("mkdir");
         d
     }
@@ -360,7 +360,7 @@ mod tests {
             let r = Manifest::load(&root, Path::new(bad));
             assert!(matches!(r, Err(ApigenError::Manifest(_))), "{bad:?}: {r:?}");
         }
-        let _ = fs::remove_dir_all(&root);
+        drop(fs::remove_dir_all(&root));
     }
 
     #[cfg(unix)]
@@ -388,7 +388,7 @@ mod tests {
             "{r:?}"
         );
         for d in [root, root2, outside] {
-            let _ = fs::remove_dir_all(d);
+            drop(fs::remove_dir_all(d));
         }
     }
 

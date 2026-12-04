@@ -87,6 +87,8 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
 pub fn hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(64);
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
     for b in digest(data) {
         let _ = write!(s, "{b:02x}");
     }

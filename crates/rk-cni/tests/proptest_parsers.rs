@@ -453,7 +453,9 @@ fn dump_oracle(frames: &Frames) -> Result<(RouteDumpProgress, Vec<RouteView>), (
     let mut p = RouteDumpProgress::default();
     let mut routes = Vec::new();
     for f in frames {
-        let (ty, flags, seq, payload) = f.as_ref().map_err(|_| ())?;
+        let Ok((ty, flags, seq, payload)) = f.as_ref() else {
+            return Err(());
+        };
         if *seq != SEQ {
             continue;
         }
@@ -489,7 +491,9 @@ fn dump_oracle(frames: &Frames) -> Result<(RouteDumpProgress, Vec<RouteView>), (
 
 fn ack_oracle(frames: &Frames) -> Result<bool, ()> {
     for f in frames {
-        let (ty, _, seq, payload) = f.as_ref().map_err(|_| ())?;
+        let Ok((ty, _, seq, payload)) = f.as_ref() else {
+            return Err(());
+        };
         if *seq == SEQ && *ty == NLMSG_ERROR {
             return match payload.get(..4) {
                 Some(e) if i32::from_ne_bytes([e[0], e[1], e[2], e[3]]) == 0 => Ok(true),
@@ -520,7 +524,9 @@ fn link_oracle(body: &[u8]) -> Option<KernelLinkInfo> {
 
 fn getlink_oracle(frames: &Frames) -> Result<LinkLookup, ()> {
     for f in frames {
-        let (ty, _, seq, payload) = f.as_ref().map_err(|_| ())?;
+        let Ok((ty, _, seq, payload)) = f.as_ref() else {
+            return Err(());
+        };
         if *seq != SEQ {
             continue;
         }
@@ -565,10 +571,10 @@ mod proptest_netlink {
                     _ => prop_assert!(false, "framing mismatch: {:?} vs {:?}", got, want),
                 }
             }
-            let _ = parse_ack(&bytes, seq, "ack");
-            let _ = parse_getlink_reply(&bytes, seq, "eth0");
+            drop(parse_ack(&bytes, seq, "ack"));
+            drop(parse_getlink_reply(&bytes, seq, "eth0"));
             let mut routes = Vec::new();
-            let _ = parse_route_dump(&bytes, seq, &mut routes);
+            drop(parse_route_dump(&bytes, seq, &mut routes));
             prop_assert!(routes.len() <= bytes.len() / (NLMSG_HDRLEN + 12));
             let _ = parse_ifinfomsg(&bytes);
             let _ = parse_rtmsg(&bytes);
@@ -598,8 +604,8 @@ mod proptest_netlink {
                 (Err(_), Err(())) => {}
                 (got, want) => prop_assert!(false, "route dump {:?} vs oracle {:?}", got.map(|_| ()), want.map(|_| ())),
             }
-            prop_assert_eq!(parse_ack(&buf, SEQ, "ack").map_err(|_| ()), ack_oracle(&frames));
-            prop_assert_eq!(parse_getlink_reply(&buf, SEQ, "eth0").map_err(|_| ()), getlink_oracle(&frames));
+            prop_assert_eq!(parse_ack(&buf, SEQ, "ack").ok(), ack_oracle(&frames).ok());
+            prop_assert_eq!(parse_getlink_reply(&buf, SEQ, "eth0").ok(), getlink_oracle(&frames).ok());
         }
 
         #[test]
@@ -1057,7 +1063,7 @@ mod proptest_config {
             is_conflist in any::<bool>(),
         ) {
             if let Ok(c) = NetworkConfigList::from_json_str(&raw, is_conflist) {
-                let _ = c.candidate_versions();
+                drop(c.candidate_versions());
             }
         }
 
@@ -1258,7 +1264,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -1492,7 +1498,7 @@ mod proptest_journal {
                 Ok(listed) => prop_assert_eq!(listed.len(), by_key.len()),
                 Err(_) => prop_assert!(corrupt.is_some()),
             }
-            let _ = std::fs::remove_file(dir.0.join("torn.rkcni.pending"));
+            drop(std::fs::remove_file(dir.0.join("torn.rkcni.pending")));
             for ((n, c, i), e) in &by_key {
                 let committed = j.commit(e, result.clone()).unwrap();
                 prop_assert!(committed.exists());

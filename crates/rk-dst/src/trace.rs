@@ -83,6 +83,8 @@ impl Trace {
     }
 
     /// Render the retained tail.
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
     pub fn render_tail(&self) -> String {
         let t = self.lock();
         let mut out = String::new();

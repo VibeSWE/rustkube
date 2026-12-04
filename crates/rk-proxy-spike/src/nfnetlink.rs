@@ -308,8 +308,12 @@ fn push_nlmsghdr(buf: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32) -> usiz
 
 fn finalize_nlmsg_at(buf: &mut [u8], start: usize) -> Result<(), SpikeError> {
     let msg_len = buf.len().saturating_sub(start);
-    let len_u32 = u32::try_from(msg_len)
-        .map_err(|_| SpikeError::new("finalize_nlmsg", "message length exceeds u32::MAX"))?;
+    let len_u32 = u32::try_from(msg_len).map_err(|e| {
+        SpikeError::new(
+            "finalize_nlmsg",
+            format!("message length {msg_len} exceeds u32::MAX: {e}"),
+        )
+    })?;
     let Some(dst) = buf.get_mut(start..start + 4) else {
         return Err(SpikeError::new(
             "finalize_nlmsg",
@@ -331,8 +335,12 @@ fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Result<(), Spik
         .len()
         .checked_add(4)
         .ok_or_else(|| SpikeError::new("push_nla", "attribute length overflow"))?;
-    let nla_len = u16::try_from(total)
-        .map_err(|_| SpikeError::new("push_nla", "attribute exceeds u16::MAX"))?;
+    let nla_len = u16::try_from(total).map_err(|e| {
+        SpikeError::new(
+            "push_nla",
+            format!("attribute length {total} exceeds u16::MAX: {e}"),
+        )
+    })?;
     buf.extend_from_slice(&nla_len.to_ne_bytes());
     buf.extend_from_slice(&nla_type.to_ne_bytes());
     buf.extend_from_slice(payload);
@@ -835,7 +843,7 @@ impl NftBatch {
         let start = push_nlmsghdr(&mut buf, NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, begin_seq);
         push_nfgenmsg(&mut buf, AF_UNSPEC, NFNL_SUBSYS_NFTABLES);
         // Header is always 20 bytes here, well within u32::MAX.
-        let _ = finalize_nlmsg_at(&mut buf, start);
+        drop(finalize_nlmsg_at(&mut buf, start));
         Self {
             buf,
             begin_seq,
@@ -1704,14 +1712,20 @@ fn extract_rule_counter(
                 let (ck, cv) = counter_attr?;
                 match ck & NLA_TYPE_MASK {
                     NFTA_COUNTER_BYTES => {
-                        let b8 = <[u8; 8]>::try_from(cv).map_err(|_| {
-                            SpikeError::new("GETRULE counter", "NFTA_COUNTER_BYTES not 8 bytes")
+                        let b8 = <[u8; 8]>::try_from(cv).map_err(|e| {
+                            SpikeError::new(
+                                "GETRULE counter",
+                                format!("NFTA_COUNTER_BYTES not 8 bytes: {e}"),
+                            )
                         })?;
                         bytes = u64::from_be_bytes(b8);
                     }
                     NFTA_COUNTER_PACKETS => {
-                        let b8 = <[u8; 8]>::try_from(cv).map_err(|_| {
-                            SpikeError::new("GETRULE counter", "NFTA_COUNTER_PACKETS not 8 bytes")
+                        let b8 = <[u8; 8]>::try_from(cv).map_err(|e| {
+                            SpikeError::new(
+                                "GETRULE counter",
+                                format!("NFTA_COUNTER_PACKETS not 8 bytes: {e}"),
+                            )
                         })?;
                         packets = u64::from_be_bytes(b8);
                     }
@@ -1948,14 +1962,14 @@ mod tests {
         ) {
             let labels = vec![(seq.wrapping_sub(1), "OP".to_owned())];
             let mut first_err = None;
-            let _ = parse_batch_ack(&data, seq.wrapping_sub(2), seq, &labels, &mut first_err);
+            drop(parse_batch_ack(&data, seq.wrapping_sub(2), seq, &labels, &mut first_err));
 
             let mut tables = Vec::new();
-            let _ = parse_table_dump(&data, seq, &mut tables);
+            drop(parse_table_dump(&data, seq, &mut tables));
 
             let mut rule_idx = 0usize;
             let mut counters = Vec::new();
-            let _ = parse_rule_counter_dump(&data, seq, "t", "c", &mut rule_idx, &mut counters);
+            drop(parse_rule_counter_dump(&data, seq, "t", "c", &mut rule_idx, &mut counters));
 
             for _item in nla_iter(&data) {}
         }

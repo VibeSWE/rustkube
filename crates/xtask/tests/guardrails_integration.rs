@@ -27,7 +27,7 @@ impl TempWorkspace {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let root = std::env::temp_dir().join(format!("rustkube-xtask-test-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&root);
+        drop(fs::remove_dir_all(&root));
         fs::create_dir_all(&root).expect("create temp workspace dir");
         Self { root }
     }
@@ -53,7 +53,7 @@ impl TempWorkspace {
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        drop(fs::remove_dir_all(&self.root));
     }
 }
 

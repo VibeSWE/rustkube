@@ -160,11 +160,11 @@ impl Headers {
     /// Serialize the uncompressed name/value block.
     pub fn encode_block(&self, dst: &mut BytesMut) {
         dst.reserve(4 + 8 * self.entries.len() + self.encoded_len());
-        dst.put_u32(self.entries.len() as u32);
+        dst.put_u32(u32::try_from(self.entries.len()).unwrap_or(u32::MAX));
         for (name, value) in &self.entries {
-            dst.put_u32(name.len() as u32);
+            dst.put_u32(u32::try_from(name.len()).unwrap_or(u32::MAX));
             dst.put_slice(name.as_bytes());
-            dst.put_u32(value.len() as u32);
+            dst.put_u32(u32::try_from(value.len()).unwrap_or(u32::MAX));
             dst.put_slice(value.as_bytes());
         }
     }
@@ -226,6 +226,8 @@ fn take_str<'a>(buf: &mut &'a [u8]) -> Result<&'a str> {
     }
     let (s, rest) = buf.split_at(len);
     *buf = rest;
+    // Error::HeaderBlock intentionally carries a static wire-safe reason (keeps Error Clone+Eq).
+    #[allow(clippy::map_err_ignore)]
     core::str::from_utf8(s).map_err(|_| Error::HeaderBlock("non-UTF-8 header"))
 }
 
@@ -264,7 +266,7 @@ impl HeaderEncoder {
             dst.put_u32(ZLIB_DICTIONARY_ID);
         }
         for chunk in raw.chunks(STORED_MAX) {
-            let len = chunk.len() as u16;
+            let len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
             // BFINAL=0, BTYPE=00 (stored); the block header is byte-aligned here because
             // every previous block also ended on a byte boundary.
             dst.put_u8(0x00);

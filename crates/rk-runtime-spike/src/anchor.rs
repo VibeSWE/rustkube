@@ -481,6 +481,8 @@ impl Anchor {
     fn reaped(&mut self, pid: i32, raw: i32) {
         if self.rt.as_ref().is_some_and(|rt| rt.pid == pid) {
             if let Some(rt) = self.rt.take() {
+                // Best-effort epoll deregistration; fd is about to be closed on drop.
+                #[allow(clippy::let_underscore_must_use)]
                 let _ = epoll::delete(&self.epoll, &rt.pidfd);
             }
             self.drop_client("rt_exited");
@@ -544,6 +546,8 @@ impl Anchor {
     fn unpoll(&mut self, i: usize) {
         if let Some(slot) = self.table.get_mut(i) {
             if slot.polled {
+                // Best-effort epoll deregistration before dropping/reaping slot.
+                #[allow(clippy::let_underscore_must_use)]
                 let _ = epoll::delete(&self.epoll, &slot.fds[0]);
                 slot.polled = false;
             }
@@ -581,6 +585,8 @@ impl Anchor {
             // The current rt (re)connected: it replaces its own previous connection.
             self.drop_client("rt_reconnected");
             if let Some(sz) = self.cfg.client_sndbuf {
+                // Best-effort SO_SNDBUF tuning; kernel clamps or rejects on restricted envs.
+                #[allow(clippy::let_underscore_must_use)]
                 let _ = rustix::net::sockopt::set_socket_send_buffer_size(&fd, sz);
             }
             if epoll::add(
@@ -602,6 +608,8 @@ impl Anchor {
 
     fn drop_client(&mut self, reason: &str) {
         if let Some(c) = self.client.take() {
+            // Best-effort epoll deregistration; client fd is closed immediately on drop.
+            #[allow(clippy::let_underscore_must_use)]
             let _ = epoll::delete(&self.epoll, &c.fd);
             emit!("RK anchor client_dropped reason={reason}");
         }
@@ -877,13 +885,16 @@ impl Anchor {
                 if blocked {
                     interest |= epoll::EventFlags::OUT;
                 }
-                let _ = epoll::modify(
+                if epoll::modify(
                     &self.epoll,
                     &c.fd,
                     epoll::EventData::new_u64(TAG_CLIENT),
                     interest,
-                );
-                c.want_out = blocked;
+                )
+                .is_ok()
+                {
+                    c.want_out = blocked;
+                }
             }
         }
         if done {
@@ -945,8 +956,9 @@ pub fn verify_early_reaped(pidfd: BorrowedFd<'_>) -> Result<(), &'static str> {
 #[cold]
 #[inline(never)]
 fn kill_and_reap(child: &mut Child, err: io::Error) -> io::Error {
-    let _ = child.kill();
-    let _ = child.wait();
+    // Best-effort rollback kill + reap while returning original setup error.
+    drop(child.kill());
+    drop(child.wait());
     err
 }
 

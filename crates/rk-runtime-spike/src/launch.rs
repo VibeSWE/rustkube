@@ -223,7 +223,8 @@ pub fn teardown_leaf(parent: &Path, id: &ContainerId) -> io::Result<bool> {
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
                 if !killed {
                     killed = true;
-                    let _ = std::fs::write(leaf.join("cgroup.kill"), "1");
+                    // Best-effort cgroup.kill; rmdir retry loop observes whether leaf empties.
+                    drop(std::fs::write(leaf.join("cgroup.kill"), "1"));
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -345,8 +346,9 @@ pub fn run<S: AsFd>(sock: S, args: &LaunchArgs) -> io::Result<()> {
 #[cold]
 #[inline(never)]
 fn rollback(child: &mut Child, err: io::Error) -> io::Error {
-    let _ = child.kill();
-    let _ = child.wait();
+    // Best-effort rollback kill + reap while returning original launch error.
+    drop(child.kill());
+    drop(child.wait());
     err
 }
 

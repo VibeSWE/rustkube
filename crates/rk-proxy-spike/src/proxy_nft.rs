@@ -495,8 +495,8 @@ impl ProxyNftController {
                 )?;
                 let mut elems = Vec::with_capacity(many.len());
                 for (i, ep) in many.iter().enumerate() {
-                    let idx = u32::try_from(i).map_err(|_| {
-                        SpikeError::new("upsert_service", "backend index exceeds u32")
+                    let idx = u32::try_from(i).map_err(|e| {
+                        SpikeError::new("upsert_service", format!("backend index exceeds u32: {e}"))
                     })?;
                     elems.push(SetElem {
                         key: idx.to_ne_bytes().to_vec(),
@@ -505,8 +505,9 @@ impl ProxyNftController {
                 }
                 batch.add_set_elems(NFPROTO_INET, t, &map, &elems)?;
                 batch.add_regular_chain(NFPROTO_INET, t, &chain)?;
-                let modulus = u32::try_from(many.len())
-                    .map_err(|_| SpikeError::new("upsert_service", "backend count exceeds u32"))?;
+                let modulus = u32::try_from(many.len()).map_err(|e| {
+                    SpikeError::new("upsert_service", format!("backend count exceeds u32: {e}"))
+                })?;
                 batch.add_rule(
                     NFPROTO_INET,
                     t,

@@ -26,7 +26,7 @@ impl Temp {
             "rustkube-apigen-test-{label}-{}-{seq}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&root);
+        drop(fs::remove_dir_all(&root));
         fs::create_dir_all(&root).expect("create temp dir");
         Self { root }
     }
@@ -34,7 +34,7 @@ impl Temp {
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        drop(fs::remove_dir_all(&self.root));
     }
 }
 

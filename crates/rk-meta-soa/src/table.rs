@@ -183,7 +183,7 @@ struct LabelSetEntry {
 fn hash_label_pairs(pairs: &[(SymId, SymId)]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &(k, v) in pairs {
-        let word = ((k.0 as u64) << 32) | (v.0 as u64);
+        let word = (u64::from(k.0) << 32) | u64::from(v.0);
         h ^= word;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }

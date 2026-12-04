@@ -96,7 +96,7 @@ fn every_descriptor_matches_its_accessor() {
                 ));
             }
             if fd.tag != 0 {
-                assert_eq!(schema.field_for_tag(fd.tag as u32), Some(i));
+                assert_eq!(schema.field_for_tag(u32::from(fd.tag)), Some(i));
             }
         }
         assert!(matches!(m.field(schema.fields.len()), FieldRef::Absent));

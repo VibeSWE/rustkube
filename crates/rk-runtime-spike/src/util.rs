@@ -11,9 +11,12 @@ pub fn emit(args: fmt::Arguments<'_>) {
     let mut buf = [0u8; 1024];
     let cap = buf.len() - 1;
     let mut cur: &mut [u8] = &mut buf[..cap];
-    let _ = cur.write_fmt(args); // truncates silently on overflow
+    // Truncates intentionally on 1 KiB stack buffer overflow.
+    drop(cur.write_fmt(args));
     let n = cap - cur.len();
     buf[n] = b'\n';
+    // Best-effort atomic diagnostic line emit to stdout.
+    #[allow(clippy::let_underscore_must_use)]
     let _ = rustix::io::write(std::io::stdout(), &buf[..=n]);
 }
 
@@ -29,14 +32,15 @@ pub fn push_rfc3339_nanos(out: &mut Vec<u8>, t: SystemTime) {
     let secs = d.as_secs();
     let (y, m, day) = civil_from_days(secs / 86_400);
     let sod = secs % 86_400;
-    let _ = write!(
+    // `io::Write` on `Vec<u8>` is infallible.
+    drop(write!(
         out,
         "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
         sod / 3600,
         (sod / 60) % 60,
         sod % 60,
         d.subsec_nanos()
-    );
+    ));
 }
 
 /// Howard Hinnant's `civil_from_days` for non-negative day counts.

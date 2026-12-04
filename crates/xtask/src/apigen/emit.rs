@@ -42,6 +42,8 @@ impl Out {
     }
 
     fn fmt(&mut self, args: std::fmt::Arguments<'_>) {
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = self.s.write_fmt(args);
         self.s.push('\n');
     }
@@ -782,14 +784,18 @@ fn defaults_table(out: &mut Out, model: &Model, g: &GroupModel, uses_no_msg: &mu
     for d in &g.defaults {
         let target = msg_name(model, d.msg);
         let mut label = format!("{target}.{}", d.ir.field);
-        if !d.ir.value.is_empty() {
-            let _ = write!(label, " = {}", d.ir.value);
-        }
-        if !d.ir.rule.is_empty() {
-            let _ = write!(label, " [{}]", d.ir.rule);
-        }
-        if !d.ir.gate.is_empty() {
-            let _ = write!(label, " if {}", d.ir.gate);
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
+        {
+            if !d.ir.value.is_empty() {
+                let _ = write!(label, " = {}", d.ir.value);
+            }
+            if !d.ir.rule.is_empty() {
+                let _ = write!(label, " [{}]", d.ir.rule);
+            }
+            if !d.ir.gate.is_empty() {
+                let _ = write!(label, " if {}", d.ir.gate);
+            }
         }
         o!(out, "    // {} ({})", cm(&label), cm(&d.ir.func));
         out.line("    DefaultEntry {");

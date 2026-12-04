@@ -531,6 +531,8 @@ mod tests {
             None,
         )
         .unwrap();
+        // Best-effort small SO_SNDBUF so the non-blocking fill test completes quickly.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = rustix::net::sockopt::set_socket_send_buffer_size(&a, 4096);
         let mut sent = 0;
         let err = loop {

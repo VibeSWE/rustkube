@@ -136,23 +136,23 @@ proptest! {
     #[test]
     fn protobuf_decode_all_request_types_never_panics(raw in prop::collection::vec(any::<u8>(), 0..256)) {
         let slice = raw.as_slice();
-        let _ = RangeRequest::decode(slice);
-        let _ = PutRequest::decode(slice);
-        let _ = DeleteRangeRequest::decode(slice);
-        let _ = TxnRequest::decode(slice);
-        let _ = CompactionRequest::decode(slice);
-        let _ = WatchRequest::decode(slice);
-        let _ = LeaseGrantRequest::decode(slice);
-        let _ = LeaseRevokeRequest::decode(slice);
-        let _ = LeaseKeepAliveRequest::decode(slice);
-        let _ = LeaseTimeToLiveRequest::decode(slice);
-        let _ = LeaseLeasesRequest::decode(slice);
-        let _ = AlarmRequest::decode(slice);
-        let _ = StatusRequest::decode(slice);
-        let _ = DefragmentRequest::decode(slice);
-        let _ = HashRequest::decode(slice);
-        let _ = HashKvRequest::decode(slice);
-        let _ = MemberListRequest::decode(slice);
+        drop(RangeRequest::decode(slice));
+        drop(PutRequest::decode(slice));
+        drop(DeleteRangeRequest::decode(slice));
+        drop(TxnRequest::decode(slice));
+        drop(CompactionRequest::decode(slice));
+        drop(WatchRequest::decode(slice));
+        drop(LeaseGrantRequest::decode(slice));
+        drop(LeaseRevokeRequest::decode(slice));
+        drop(LeaseKeepAliveRequest::decode(slice));
+        drop(LeaseTimeToLiveRequest::decode(slice));
+        drop(LeaseLeasesRequest::decode(slice));
+        drop(AlarmRequest::decode(slice));
+        drop(StatusRequest::decode(slice));
+        drop(DefragmentRequest::decode(slice));
+        drop(HashRequest::decode(slice));
+        drop(HashKvRequest::decode(slice));
+        drop(MemberListRequest::decode(slice));
     }
 }
 

@@ -25,7 +25,7 @@ fn main() -> ExitCode {
     match parse_args(args, generation).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "rustkube-rt: {e}");
+            drop(writeln!(std::io::stderr(), "rustkube-rt: {e}"));
             ExitCode::FAILURE
         }
     }

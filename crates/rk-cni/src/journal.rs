@@ -452,7 +452,8 @@ impl ResultJournal {
             .state_dir
             .join(format!("{file_name}.corrupt.{}.{seq}", std::process::id()));
         if fs::rename(path, &dest).is_ok() {
-            let _ = self.sync_dir();
+            // Best-effort directory fsync after moving a corrupt entry aside.
+            drop(self.sync_dir());
             dest
         } else {
             path.to_path_buf()
@@ -495,7 +496,8 @@ impl ResultJournal {
         })();
 
         if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+            // Best-effort temp file cleanup while propagating the original write error.
+            drop(fs::remove_file(&tmp_path));
         }
         write_result
     }
@@ -671,7 +673,7 @@ mod tests {
             .unwrap();
         assert!(journal.list_deleting().unwrap().is_empty());
 
-        let _ = fs::remove_dir_all(&dir);
+        drop(fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -717,7 +719,7 @@ mod tests {
             "quarantined copy must exist"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        drop(fs::remove_dir_all(&dir));
     }
 
     #[test]

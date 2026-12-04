@@ -51,5 +51,7 @@ fn main() {
     let mut out = Vec::with_capacity(data.len() * 2);
     json::encode_object(obj.as_ref(), &mut out).unwrap_or_else(|e| fail(e));
     envelope::encode(obj.as_ref(), &mut out);
-    let _ = std::io::stdout().write_all(&out);
+    if let Err(e) = std::io::stdout().write_all(&out) {
+        fail(e);
+    }
 }

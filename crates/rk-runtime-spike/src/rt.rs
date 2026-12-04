@@ -471,7 +471,11 @@ impl Rt {
     fn prepare_cgroup_parent(&self) {
         if let Some(p) = &self.cfg.cgroup_parent {
             if std::fs::create_dir_all(p).is_ok() {
-                let _ = std::fs::write(p.join("cgroup.subtree_control"), "+memory +pids");
+                // Best-effort controller delegation; unprivileged cgroups may already delegate or disallow it.
+                drop(std::fs::write(
+                    p.join("cgroup.subtree_control"),
+                    "+memory +pids",
+                ));
             }
         }
     }
@@ -641,6 +645,8 @@ impl Rt {
     fn rollback(&self, id: ContainerId, pidfd: Option<&OwnedFd>, why: &str) {
         let mut exited = None;
         if let Some(fd) = pidfd {
+            // Best-effort SIGKILL on uncommitted payload (ESRCH expected if already exited).
+            #[allow(clippy::let_underscore_must_use)]
             let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::KILL);
             exited = Some(wait_exited(fd, ROLLBACK_WAIT));
         }
@@ -722,6 +728,8 @@ impl Rt {
         if c.state != State::Running {
             return;
         }
+        // Best-effort epoll deregistration once pidfd signals exit.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = epoll::delete(&self.epoll, &c.pidfd);
         c.state = State::ExitPending(Instant::now());
         self.try_resolve(i, "live");
@@ -809,6 +817,8 @@ impl Rt {
                 s.partial.clear();
             }
             if let Some(fd) = s.fd.take() {
+                // Best-effort epoll deregistration before closing EOF pipe fd.
+                #[allow(clippy::let_underscore_must_use)]
                 let _ = epoll::delete(&self.epoll, &fd);
             }
         } else {
@@ -864,7 +874,8 @@ impl Rt {
             return;
         };
         let msg = Msg::for_id(Op::Remove, c.id, c.pid);
-        let _ = wire::send(&self.anchor, &msg, &[]);
+        // Best-effort slot release; if anchor connection closed, event loop exits.
+        drop(wire::send(&self.anchor, &msg, &[]));
         let logs = log_verdict(c.log_write_errors, c.prior_log_error, c.recovered);
         let (id, pid, code) = (c.id, c.pid, c.exit_code.unwrap_or(-1));
         drop(c); // closes pidfd + pipe read ends + log file
@@ -974,7 +985,11 @@ pub fn parse_args(
         match key.as_str() {
             "--anchor" => cfg.anchor = s,
             "--launch" => cfg.launch_bin = PathBuf::from(val),
-            "--count" => cfg.count = s.parse().map_err(|_| bad("bad --count"))?,
+            "--count" => {
+                cfg.count = s
+                    .parse()
+                    .map_err(|e| bad(&format!("bad --count `{s}`: {e}")))?;
+            }
             "--log-dir" => cfg.log_dir = PathBuf::from(val),
             "--ctl-dir" => cfg.ctl_dir = PathBuf::from(val),
             "--interval" => cfg.interval = s,
@@ -1070,7 +1085,7 @@ mod tests {
     #[test]
     fn log_open_mode_and_nofollow() {
         let dir = std::env::temp_dir().join(format!("rk-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("c00.log");
         let mut f = open_log(&p).unwrap();
@@ -1122,7 +1137,7 @@ mod tests {
     #[test]
     fn reopen_tightens_existing_log_dir_and_file_modes() {
         let dir = std::env::temp_dir().join(format!("rk-logperm-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let p = dir.join("c00.log");

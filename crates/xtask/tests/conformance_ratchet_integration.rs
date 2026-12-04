@@ -35,7 +35,7 @@ impl TempDir {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let root = std::env::temp_dir().join(format!("rustkube-ratchet-test-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&root);
+        drop(fs::remove_dir_all(&root));
         fs::create_dir_all(&root).expect("create temp test dir");
         Self { root }
     }
@@ -67,7 +67,7 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         #[cfg(unix)]
         make_tree_writable(&self.root);
-        let _ = fs::remove_dir_all(&self.root);
+        drop(fs::remove_dir_all(&self.root));
     }
 }
 
@@ -75,14 +75,14 @@ impl Drop for TempDir {
 fn make_tree_writable(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.is_dir() {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            drop(fs::set_permissions(path, fs::Permissions::from_mode(0o755)));
             if let Ok(entries) = fs::read_dir(path) {
                 for entry in entries.flatten() {
                     make_tree_writable(&entry.path());
                 }
             }
         } else {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+            drop(fs::set_permissions(path, fs::Permissions::from_mode(0o644)));
         }
     }
 }
@@ -1547,6 +1547,7 @@ kubernetes_version = \"v1.37.3\"\n\
 wire_content_type = \"application/vnd.kubernetes.protobuf\"\n",
     );
     for idx in 0..20usize {
+        #[allow(clippy::let_underscore_must_use)]
         let _ = write!(
             ledger_toml,
             "\n[[tests]]\n\

@@ -215,6 +215,8 @@ pub fn crate_lib_rs(model_crate: &super::manifest::CrateSpec, generated_mod: &Pa
         }
         s.push_str("}\n\n");
     }
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
     let _ = writeln!(s, "#[path = {:?}]", generated_mod.display().to_string());
     s.push_str("#[rustfmt::skip]\npub mod generated;\n");
     s
@@ -402,6 +404,8 @@ fn probe_main(model: &Model) -> String {
             .filter_map(|&g| model.groups.get(g))
             .map(|g| g.messages.len())
             .sum();
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         let _ = writeln!(
             s,
             "    for id in {}..{} {{\n        if let Some(sc) = {ci}::generated::schema_of(black_box(id as u16)) {{\n            \
@@ -413,6 +417,8 @@ fn probe_main(model: &Model) -> String {
     }
     s.push_str("    let (mut smp, mut defaults, mut kinds, mut lists, mut names) = (0usize, 0usize, 0usize, 0usize, 0usize);\n");
     s.push_str("    let (mut visited, mut visited_mut) = (0usize, 0usize);\n");
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
     for g in &model.groups {
         let Some(c) = model.crates.get(g.crate_idx) else {
             continue;
@@ -501,6 +507,8 @@ pub fn write_probe(root: &Path, dir: &Path, model: &Model) -> Result<PathBuf, St
     for c in &model.crates {
         members.push(format!("\"{}\"", c.spec.name));
         let mut deps = String::new();
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
         for d in &c.spec.deps {
             let _ = writeln!(deps, "{d} = {{ path = \"../{d}\" }}");
         }
@@ -521,6 +529,8 @@ pub fn write_probe(root: &Path, dir: &Path, model: &Model) -> Result<PathBuf, St
         )?;
     }
     let mut all_deps = String::new();
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
     for c in &model.crates {
         let _ = writeln!(all_deps, "{0} = {{ path = \"../{0}\" }}", c.spec.name);
     }
@@ -790,7 +800,10 @@ pub fn run(
     let dir = write_probe(root, dir, model)?;
     match measure_in(&dir, cargo, model) {
         Ok(mut r) => {
-            let _ = fs::remove_dir_all(&dir);
+            // Best-effort cleanup of temporary measurement workspace.
+            drop(fs::remove_dir_all(&dir));
+            // `fmt::Write` on `String` is infallible.
+            #[allow(clippy::let_underscore_must_use)]
             let _ = writeln!(r, "probe workspace: `{}` (removed)", dir.display());
             Ok(r)
         }
@@ -798,6 +811,8 @@ pub fn run(
     }
 }
 
+// `fmt::Write` on `String` is infallible.
+#[allow(clippy::let_underscore_must_use)]
 fn measure_in(dir: &Path, cargo: &Path, model: &Model) -> Result<String, String> {
     let mut r = String::new();
     let fields: usize = model.groups.iter().map(GroupModel::field_count).sum();
@@ -895,7 +910,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        let _ = fs::remove_dir_all(&d);
+        drop(fs::remove_dir_all(&d));
         fs::create_dir_all(&d).expect("mkdir");
         d
     }
@@ -926,7 +941,7 @@ mod tests {
         let b = super::fresh_probe_dir(&base.join("m")).expect("fresh b");
         assert_ne!(a, b);
         assert!(a.starts_with(base.join("m")) && a.is_dir() && b.is_dir());
-        let _ = fs::remove_dir_all(&base);
+        drop(fs::remove_dir_all(&base));
     }
 
     #[cfg(unix)]
@@ -964,8 +979,8 @@ mod tests {
         symlink(&victim, &dir_link).expect("symlink");
         assert!(super::create_fresh_dir(&dir_link).is_err());
 
-        let _ = fs::remove_dir_all(&base);
-        let _ = fs::remove_dir_all(&victim);
+        drop(fs::remove_dir_all(&base));
+        drop(fs::remove_dir_all(&victim));
     }
 
     #[test]

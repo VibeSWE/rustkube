@@ -287,11 +287,15 @@ pub fn go_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\u{0b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
+            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
+                // `fmt::Write` on `String` is infallible.
+                #[allow(clippy::let_underscore_must_use)]
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
             }
             c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                // `fmt::Write` on `String` is infallible.
+                #[allow(clippy::let_underscore_must_use)]
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
             }
             c => out.push(c),
         }

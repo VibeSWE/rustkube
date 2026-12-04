@@ -127,11 +127,14 @@ proptest! {
             bytes[4] = 1;
             bytes[6..8].copy_from_slice(&48u16.to_le_bytes());
         }
-        let _ = decode_frame(&bytes, Expect { epoch, seq, index });
-        let _ = Records::new(&bytes).count();
-        let _ = classify_segment_header(&bytes);
-        let _ = split_frame_payload(&bytes, cap);
-        let _ = recover_images(&[&bytes]);
+        #[allow(clippy::let_underscore_must_use)]
+        {
+            let _ = decode_frame(&bytes, Expect { epoch, seq, index });
+            let _ = Records::new(&bytes).count();
+            let _ = classify_segment_header(&bytes);
+            let _ = split_frame_payload(&bytes, cap);
+            let _ = recover_images(&[&bytes]);
+        }
     }
 
     #[test]

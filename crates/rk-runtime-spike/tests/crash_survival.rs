@@ -135,21 +135,23 @@ impl Drop for Harness {
     fn drop(&mut self) {
         // rt first (stops it from launching/relaunching), then every container.
         for fd in self.pidfds.values() {
+            #[allow(clippy::let_underscore_must_use)]
             let _ = rustix::process::pidfd_send_signal(fd, Signal::CONT);
+            #[allow(clippy::let_underscore_must_use)]
             let _ = rustix::process::pidfd_send_signal(fd, Signal::KILL);
         }
         if let Some(cg) = &self.cgroup {
-            let _ = fs::write(cg.join("cgroup.kill"), "1");
+            drop(fs::write(cg.join("cgroup.kill"), "1"));
         }
         // Our own unreaped child: its pid cannot be recycled before wait().
-        let _ = self.anchor.kill();
-        let _ = self.anchor.wait();
+        drop(self.anchor.kill());
+        drop(self.anchor.wait());
         if let Some(cg) = &self.cgroup {
             for _ in 0..50 {
                 if let Ok(rd) = fs::read_dir(cg) {
                     for e in rd.flatten() {
                         if e.path().is_dir() {
-                            let _ = fs::remove_dir(e.path());
+                            drop(fs::remove_dir(e.path()));
                         }
                     }
                 }
@@ -159,7 +161,7 @@ impl Drop for Harness {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        let _ = fs::remove_dir_all(&self.dir);
+        drop(fs::remove_dir_all(&self.dir));
     }
 }
 
@@ -273,7 +275,7 @@ fn impostor_is_refused(socket: &str) -> String {
         &SocketAddrUnix::new_abstract_name(socket.as_bytes()).unwrap(),
     )
     .unwrap();
-    let _ = wire::send(&s, &Msg::bare(Op::Hello), &[]);
+    drop(wire::send(&s, &Msg::bare(Op::Hello), &[]));
     let mut p = [rustix::event::PollFd::new(&s, rustix::event::PollFlags::IN)];
     let ts = rustix::event::Timespec {
         tv_sec: 5,

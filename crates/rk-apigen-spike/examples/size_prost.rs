@@ -39,5 +39,7 @@ fn main() {
     let mut out = Vec::with_capacity(data.len() * 2);
     prost_engine::encode_json(&obj, &mut out).unwrap_or_else(|e| fail(e));
     prost_engine::encode_pb(&mut obj, &mut out);
-    let _ = std::io::stdout().write_all(&out);
+    if let Err(e) = std::io::stdout().write_all(&out) {
+        fail(e);
+    }
 }

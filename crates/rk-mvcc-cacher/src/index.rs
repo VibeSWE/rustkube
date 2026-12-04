@@ -108,7 +108,7 @@ impl SecondaryIndex {
             }
         }
         assert!(
-            unique.len() <= usize::from(u16::MAX),
+            u16::try_from(unique.len()).is_ok(),
             "too many indexed resources"
         );
         let syms = SymbolTable::new();

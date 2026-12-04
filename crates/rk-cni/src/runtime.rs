@@ -212,11 +212,11 @@ impl CniRuntime {
             &attachment.ifname,
         )? {
             // Remove any leftover stale `.pending` file for this committed attachment.
-            let _ = self.journal.remove_pending(
+            self.journal.remove_pending(
                 &config.name,
                 &attachment.container_id,
                 &attachment.ifname,
-            );
+            )?;
             return committed.result.ok_or_else(|| {
                 CniError::journal(
                     "ADD",
@@ -300,11 +300,13 @@ impl CniRuntime {
                 FailPoint::None,
             );
             if rollback_res.is_ok() {
-                let _ = self.journal.remove_pending(
+                // Best-effort cleanup while returning `clamp_err`; any surviving `.pending`
+                // record is cleaned up idempotently by `recover_pending()`.
+                drop(self.journal.remove_pending(
                     &effective_config.name,
                     &attachment.container_id,
                     &attachment.ifname,
-                );
+                ));
             }
             return Err(clamp_err);
         }
@@ -374,7 +376,7 @@ impl CniRuntime {
 
                     if failpoint == FailPoint::AfterPluginAdd(idx) {
                         // Persist partial progress and abort WITHOUT cleanup to simulate SIGKILL!
-                        let _ = self.journal.write_pending(journal_entry);
+                        self.journal.write_pending(journal_entry)?;
                         return Err(CniError::new(CniErrorKind::SimulatedCrash {
                             point: "AfterPluginAdd",
                         }));
@@ -393,11 +395,13 @@ impl CniRuntime {
                         FailPoint::None,
                     );
                     if rollback_res.is_ok() {
-                        let _ = self.journal.remove_pending(
+                        // Best-effort cleanup while returning `add_err`; any surviving `.pending`
+                        // record is cleaned up idempotently by `recover_pending()`.
+                        drop(self.journal.remove_pending(
                             &effective_config.name,
                             &attachment.container_id,
                             &attachment.ifname,
-                        );
+                        ));
                     }
                     // If rollback failed, keep `.pending` on disk so `recover_pending()` retries!
                     return Err(add_err);
@@ -672,11 +676,13 @@ impl CniRuntime {
                         errors.push(err);
                         continue;
                     }
-                    let _ = self.journal.remove_pending(
+                    if let Err(err) = self.journal.remove_pending(
                         &entry.network_name,
                         &entry.container_id,
                         &entry.ifname,
-                    );
+                    ) {
+                        errors.push(err);
+                    }
                     if let Err(err) = self.journal.remove_deleting(
                         &entry.network_name,
                         &entry.container_id,

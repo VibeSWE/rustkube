@@ -157,8 +157,12 @@ fn push_nlmsghdr(buf: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32) {
 }
 
 fn finalize_nlmsg(buf: &mut [u8]) -> Result<(), SpikeError> {
-    let len = u32::try_from(buf.len())
-        .map_err(|_| SpikeError::new("finalize_nlmsg", "message length exceeds u32::MAX"))?;
+    let len = u32::try_from(buf.len()).map_err(|e| {
+        SpikeError::new(
+            "finalize_nlmsg",
+            format!("message length {} exceeds u32::MAX: {e}", buf.len()),
+        )
+    })?;
     let Some(dst) = buf.get_mut(0..4) else {
         return Err(SpikeError::new("finalize_nlmsg", "buffer shorter than 4B"));
     };
@@ -171,8 +175,12 @@ fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Result<(), Spik
         .len()
         .checked_add(4)
         .ok_or_else(|| SpikeError::new("push_nla", "attribute length overflow"))?;
-    let nla_len = u16::try_from(total)
-        .map_err(|_| SpikeError::new("push_nla", "attribute exceeds u16::MAX"))?;
+    let nla_len = u16::try_from(total).map_err(|e| {
+        SpikeError::new(
+            "push_nla",
+            format!("attribute length {total} exceeds u16::MAX: {e}"),
+        )
+    })?;
     buf.extend_from_slice(&nla_len.to_ne_bytes());
     buf.extend_from_slice(&nla_type.to_ne_bytes());
     buf.extend_from_slice(payload);

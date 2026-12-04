@@ -115,9 +115,9 @@ impl NetnsPool {
 impl Drop for NetnsPool {
     fn drop(&mut self) {
         for ns in self.handles.iter().rev() {
-            let _ = self.mgr.delete(&ns.path);
+            drop(self.mgr.delete(&ns.path));
         }
-        let _ = fs::remove_dir_all(&self.run_dir);
+        drop(fs::remove_dir_all(&self.run_dir));
     }
 }
 
@@ -278,22 +278,22 @@ impl BackendServers {
         let ready_bg = Arc::clone(&ready);
 
         let handle = thread::spawn(move || {
-            let _ = run_in_netns(&ns, move || {
+            drop(run_in_netns(&ns, move || {
                 let listener = TcpListener::bind(bind).expect("bind TCP backend");
                 listener.set_nonblocking(true).expect("set_nonblocking");
                 ready_bg.store(true, Ordering::Release);
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            drop(stream.set_read_timeout(Some(Duration::from_secs(2))));
                             let mut buf = [0u8; 1024];
-                            let _ = stream.read(&mut buf);
+                            drop(stream.read(&mut buf));
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
                                 reply.len()
                             );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.flush();
+                            drop(stream.write_all(resp.as_bytes()));
+                            drop(stream.flush());
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
@@ -302,7 +302,7 @@ impl BackendServers {
                     }
                 }
                 Ok(())
-            });
+            }));
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -325,15 +325,16 @@ impl BackendServers {
         let ready_bg = Arc::clone(&ready);
 
         let handle = thread::spawn(move || {
-            let _ = run_in_netns(&ns, move || {
+            drop(run_in_netns(&ns, move || {
                 let listener = TcpListener::bind(bind).expect("bind TCP echo");
                 listener.set_nonblocking(true).expect("set_nonblocking");
                 ready_bg.store(true, Ordering::Release);
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
+                            drop(stream.set_write_timeout(Some(Duration::from_secs(5))));
+                            #[allow(clippy::let_underscore_must_use)]
                             let _ = sockopt::set_ip_mtu_discover(
                                 &stream,
                                 sockopt::Ipv4PathMtuDiscovery::DO,
@@ -357,7 +358,7 @@ impl BackendServers {
                     }
                 }
                 Ok(())
-            });
+            }));
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -380,7 +381,7 @@ impl BackendServers {
         let ready_bg = Arc::clone(&ready);
 
         let handle = thread::spawn(move || {
-            let _ = run_in_netns(&ns, move || {
+            drop(run_in_netns(&ns, move || {
                 let sock = UdpSocket::bind(bind).expect("bind UDP backend");
                 sock.set_read_timeout(Some(Duration::from_millis(25)))
                     .expect("set_read_timeout");
@@ -388,11 +389,11 @@ impl BackendServers {
                 let mut buf = [0u8; 1024];
                 while !stop_bg.load(Ordering::Acquire) {
                     if let Ok((_n, peer)) = sock.recv_from(&mut buf) {
-                        let _ = sock.send_to(reply.as_bytes(), peer);
+                        drop(sock.send_to(reply.as_bytes(), peer));
                     }
                 }
                 Ok(())
-            });
+            }));
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -412,7 +413,7 @@ impl Drop for BackendServers {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         for h in self.handles.drain(..) {
-            let _ = h.join();
+            drop(h.join());
         }
     }
 }
@@ -1282,7 +1283,7 @@ fn e2e_tailscale_1280_mtu_and_rtax_mtu_large_transfer() {
         let mut writer = stream.try_clone().expect("clone TcpStream");
         let write_handle = thread::spawn(move || {
             writer.write_all(&payload).expect("write 64KiB payload");
-            let _ = writer.shutdown(std::net::Shutdown::Write);
+            drop(writer.shutdown(std::net::Shutdown::Write));
         });
 
         let mut received = Vec::with_capacity(PAYLOAD_LEN);
@@ -1314,7 +1315,7 @@ fn e2e_tailscale_1280_mtu_and_rtax_mtu_large_transfer() {
         let mut writer = stream.try_clone().expect("clone TcpStream");
         let write_handle = thread::spawn(move || {
             writer.write_all(&payload2).expect("write 64KiB payload");
-            let _ = writer.shutdown(std::net::Shutdown::Write);
+            drop(writer.shutdown(std::net::Shutdown::Write));
         });
         let mut received = Vec::with_capacity(PAYLOAD_LEN);
         stream.read_to_end(&mut received).expect("read 64KiB echo");
@@ -1370,7 +1371,10 @@ impl CgroupRestoreGuard {
 
 impl Drop for CgroupRestoreGuard {
     fn drop(&mut self) {
-        let _ = fs::write(&self.original_procs_path, format!("{}\n", self.pid));
+        drop(fs::write(
+            &self.original_procs_path,
+            format!("{}\n", self.pid),
+        ));
     }
 }
 
@@ -1461,7 +1465,7 @@ fn e2e_bpf_sk_storage_budget_and_hybrid_coexistence() {
     let tcp_srv = thread::spawn(move || {
         for _ in 0..2 {
             if let Ok((mut s, _)) = tcp_listener.accept() {
-                let _ = s.write_all(b"bpf-fast-path-ok");
+                drop(s.write_all(b"bpf-fast-path-ok"));
             }
         }
     });
@@ -1471,7 +1475,7 @@ fn e2e_bpf_sk_storage_budget_and_hybrid_coexistence() {
     let udp_srv = thread::spawn(move || {
         let mut buf = [0u8; 64];
         if let Ok((n, peer)) = udp_listener.recv_from(&mut buf) {
-            let _ = udp_listener.send_to(&buf[..n], peer);
+            drop(udp_listener.send_to(&buf[..n], peer));
         }
     });
 

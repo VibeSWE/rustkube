@@ -116,6 +116,8 @@ pub struct SweepReport {
 
 impl SweepReport {
     /// Render the `DST_COVERAGE` summary + property table.
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
     pub fn render(&self) -> String {
         let mut out = String::new();
         let _ = write!(
@@ -217,19 +219,23 @@ impl Sweep {
             };
             if let Some(error) = error {
                 let mut dump = String::new();
-                let _ = writeln!(
-                    dump,
-                    "\n==================== DST FAILURE ===================="
-                );
-                let _ = writeln!(dump, "scenario : {}", self.scenario);
-                let _ = writeln!(
-                    dump,
-                    "seed     : {seed} (sweep first_seed={} iters={}, failing iteration {i})",
-                    cfg.first_seed, cfg.iters
-                );
-                let _ = writeln!(dump, "error    : {error}");
-                let _ = writeln!(dump, "replay   : {}", self.replay_cmd(seed));
-                let _ = writeln!(dump, "counters : {:?}", ctx.trace.counts());
+                // `fmt::Write` on `String` is infallible.
+                #[allow(clippy::let_underscore_must_use)]
+                {
+                    let _ = writeln!(
+                        dump,
+                        "\n==================== DST FAILURE ===================="
+                    );
+                    let _ = writeln!(dump, "scenario : {}", self.scenario);
+                    let _ = writeln!(
+                        dump,
+                        "seed     : {seed} (sweep first_seed={} iters={}, failing iteration {i})",
+                        cfg.first_seed, cfg.iters
+                    );
+                    let _ = writeln!(dump, "error    : {error}");
+                    let _ = writeln!(dump, "replay   : {}", self.replay_cmd(seed));
+                    let _ = writeln!(dump, "counters : {:?}", ctx.trace.counts());
+                }
                 dump.push_str(&ctx.trace.render_tail());
                 dump.push_str("=====================================================");
                 eprintln!("{dump}");

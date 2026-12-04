@@ -8,7 +8,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let mp = (m + 9) % 12;
-    let doy = (153 * mp as i64 + 2) / 5 + d as i64 - 1;
+    let doy = (153 * i64::from(mp) + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
@@ -86,7 +86,7 @@ fn digits(s: &mut &[u8], n: usize) -> Option<u32> {
         if !c.is_ascii_digit() {
             return None;
         }
-        v = v * 10 + (c - b'0') as u32;
+        v = v * 10 + u32::from(c - b'0');
     }
     *s = rest;
     Some(v)
@@ -120,17 +120,17 @@ fn literal(s: &mut &[u8], c: u8) -> Option<()> {
 /// * `Z`, or `±hh:mm` with offset hour 0-24 and minute 0-60 (Go's range test uses `>`).
 pub fn parse_rfc3339(s: &[u8]) -> Option<Time> {
     let mut p = s;
-    let year = digits(&mut p, 4)? as i64;
+    let year = i64::from(digits(&mut p, 4)?);
     literal(&mut p, b'-')?;
     let month = digits(&mut p, 2)?;
     literal(&mut p, b'-')?;
     let day = digits(&mut p, 2)?;
     literal(&mut p, b'T')?;
-    let hour = one_or_two_digits(&mut p)? as i64;
+    let hour = i64::from(one_or_two_digits(&mut p)?);
     literal(&mut p, b':')?;
-    let min = digits(&mut p, 2)? as i64;
+    let min = i64::from(digits(&mut p, 2)?);
     literal(&mut p, b':')?;
-    let sec = digits(&mut p, 2)? as i64;
+    let sec = i64::from(digits(&mut p, 2)?);
     if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
         return None;
     }
@@ -142,7 +142,7 @@ pub fn parse_rfc3339(s: &[u8]) -> Option<Time> {
         let n = 1 + p[1..].iter().take_while(|c| c.is_ascii_digit()).count();
         let mut scale = 100_000_000i32;
         for &c in p[1..n].iter().take(9) {
-            nanos += (c - b'0') as i32 * scale;
+            nanos += i32::from(c - b'0') * scale;
             scale /= 10;
         }
         p = &p[n..];
@@ -152,8 +152,8 @@ pub fn parse_rfc3339(s: &[u8]) -> Option<Time> {
         let [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] = *p else {
             return None;
         };
-        let oh = digits(&mut &[h1, h2][..], 2)? as i64;
-        let om = digits(&mut &[m1, m2][..], 2)? as i64;
+        let oh = i64::from(digits(&mut &[h1, h2][..], 2)?);
+        let om = i64::from(digits(&mut &[m1, m2][..], 2)?);
         if oh > 24 || om > 60 {
             return None;
         }
