@@ -365,3 +365,47 @@ fn forced_restore_over_a_regular_file_moves_it_aside() {
     assert_eq!(dump(&s).2, es);
     s.shutdown();
 }
+
+// ------------------------------------------------------------------- R3 P1-1
+
+/// Astra 6.2 R3 P1-1: a first open stopped right after `rk-wal` allocated its first
+/// segment file — before the term-start `Noop` committed anything. The retry must not
+/// skip the checkpoint preflight because a segment exists: an oversized (for this
+/// `max_checkpoint_bytes`) or corrupt checkpoint is still refused before
+/// `RaftStore::open` could discard it and start empty, and both the checkpoint and the
+/// allocated segment are left exactly as they were.
+#[test]
+fn an_allocated_empty_wal_segment_never_skips_the_checkpoint_preflight() {
+    let root = test_dir("r3-empty-seg");
+    let (head, es) = synthetic(6);
+    let snap = root.join("s.rksnap");
+    write_snap(&snap, head, &es);
+    let voters = parse_initial_cluster("n1=http://h:1").unwrap();
+    let d = root.join("d");
+    restore(&snap, &voters, &one("n1", &d), &RestoreOptions::default()).unwrap();
+    let before = fs::read(ckpt(&d)).unwrap();
+    let seg = d.join(WAL_SUBDIR).join("seg-0000.wal");
+    let allocated = vec![0u8; 256 * 1024];
+    fs::write(&seg, &allocated).unwrap();
+
+    let e = open_restored_single_voter(&d, wal_cfg(), raft(52)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    assert!(e.detail().contains("checkpoint limit"), "{e}");
+    assert_eq!(fs::read(ckpt(&d)).unwrap(), before, "checkpoint untouched");
+    assert_eq!(fs::read(&seg).unwrap(), allocated, "segment untouched");
+    assert_eq!(wal_entries(&d), 1);
+
+    let mut bad = before.clone();
+    let at = bad.len() - 10;
+    bad[at] ^= 0x01;
+    fs::write(ckpt(&d), &bad).unwrap();
+    let e = open_restored_single_voter(&d, wal_cfg(), RaftConfig::default()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+    assert_eq!(fs::read(ckpt(&d)).unwrap(), bad);
+    assert_eq!(fs::read(&seg).unwrap(), allocated);
+
+    fs::remove_file(ckpt(&d)).unwrap();
+    let e = open_restored_single_voter(&d, wal_cfg(), RaftConfig::default()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+    assert_eq!(fs::read(&seg).unwrap(), allocated);
+}

@@ -20,12 +20,16 @@
 //! single-voter (sources, tests).
 //!
 //! [`open_restored_single_voter`] is fail-closed and race-free against
-//! `restore --force`: it pins the data dir as one fd and holds its exclusive `flock`
-//! (which a forced restore also takes) across the whole check → open sequence, verifies
-//! the manifest and — while the WAL is still empty — the restore checkpoint (present,
-//! within `RaftConfig::max_checkpoint_bytes`, decoding cleanly against the manifest)
-//! through that fd **before** `RaftStore` could skip it and start empty, and re-verifies
-//! the directory identity and manifest once the store holds its `rk-wal` lock.
+//! `restore --force`: it pins the data dir as one fd, takes its **parent's** and its own
+//! exclusive `flock`s (a forced restore holds the parent lock across every swap), then
+//! re-verifies `stat(path) == fstat(fd)` under them — so the path-based `RaftStore::open`
+//! can never run on a directory exchanged in meanwhile. It verifies the manifest and, on
+//! **every** open, the newest checkpoint (present, within
+//! `RaftConfig::max_checkpoint_bytes`, decoding cleanly) through that fd **before**
+//! `RaftStore` could skip it and start empty, and after the open requires the store to
+//! have loaded exactly that checkpoint and to stand at or above the restored head
+//! revision — a store that skipped the checkpoint anyway (e.g. a transient read error) is
+//! shut down and refused, never returned empty.
 //!
 //! | piece | where |
 //! | :--- | :--- |
@@ -212,21 +216,28 @@ fn single_voter_manifest_at(
 
 /// Opens a **1-voter** restored data dir as a single-voter `RaftStore`, fail-closed:
 ///
-/// 1. pins `data_dir` as one fd and takes its exclusive `flock` — the same lock
-///    `restore --force` takes, so the two are mutually exclusive across this whole
-///    sequence ([`ErrorKind::Refused`] while a restore holds it);
+/// 1. pins `data_dir` as one fd, then takes — in the global lock order — the exclusive
+///    `flock` of its parent (`..` of the fd) and of the data dir itself, and only then
+///    re-verifies that `data_dir` still names the pinned directory (Astra 6.2 R3 P1-3).
+///    `restore --force` holds the parent lock across every exchange, so from here on the
+///    path cannot be swapped ([`ErrorKind::Refused`] while a restore holds a lock, or
+///    when the path was exchanged before the locks were taken);
 /// 2. [`verify_single_voter_manifest`] through that fd (a multi-voter bootstrap
 ///    directory is refused before anything is touched);
 /// 3. makes sure `rk-wal/` exists;
-/// 4. while the WAL has no segment yet, verifies the restore checkpoint through the fd:
-///    present, the manifest's `(term, index, head, compaction floor)`, at most
-///    `raft.max_checkpoint_bytes`, and decoding cleanly — a missing, oversized or corrupt
-///    one fails closed **before** `RaftStore::open` could skip it and initialize an empty
-///    store (the checkpoint is left untouched);
-/// 5. opens the store (which takes `rk-wal`'s exclusive `flock`);
-/// 6. re-verifies that `data_dir` and its `rk-wal` are still the pinned directories and
-///    that the manifest is unchanged — otherwise the store is shut down and the open is
-///    [`ErrorKind::Refused`].
+/// 4. verifies — on **every** open, also when `rk-wal` already holds an allocated (even
+///    empty) segment (Astra 6.2 R3 P1-1) — the newest checkpoint through the fd:
+///    present, at most `raft.max_checkpoint_bytes`, decoding cleanly, and the manifest's
+///    `(term, index, head, compaction floor)` while it is the restore checkpoint — a
+///    missing, oversized or corrupt one fails closed **before** `RaftStore::open` could
+///    skip it and initialize an empty store (the checkpoint is left untouched);
+/// 5. re-verifies, under the held locks, that `data_dir` and `data_dir/rk-wal` are the
+///    pinned directories, then opens the store (which takes `rk-wal`'s `flock`);
+/// 6. re-verifies that `data_dir` and its `rk-wal` are still the pinned directories, that
+///    the manifest is unchanged, that the store loaded exactly the checkpoint step 4
+///    verified and that it stands at or above the restored head revision (Astra 6.2 R3
+///    P1-2) — otherwise the store is shut down and the open fails, never returning an
+///    empty store for a non-empty restored snapshot.
 pub fn open_restored_single_voter(
     data_dir: &std::path::Path,
     wal: rk_wal::LinuxStoreConfig,
@@ -240,10 +251,20 @@ pub fn open_restored_single_voter(
     let lock = fsx::DataDirLock::acquire(data_dir)?;
     let m = single_voter_manifest_at(lock.fd.as_fd(), data_dir)?;
     lock.ensure_wal_dir(data_dir)?;
-    restore::verify_bootstrap_checkpoint(lock.fd.as_fd(), data_dir, &m, raft.max_checkpoint_bytes)?;
+    let verified = restore::verify_bootstrap_checkpoint(
+        lock.fd.as_fd(),
+        data_dir,
+        &m,
+        raft.max_checkpoint_bytes,
+    )?;
+    // Under the held parent + data-dir locks: the path the store opens is the pinned one.
+    lock.verify_pinned(data_dir)?;
+    fsx::fault::hit("open:before-store", data_dir)?;
     let (store, report) = open_data_dir(data_dir, wal, raft)
         .map_err(|e| error::store_err("open restored store", &e))?;
-    if let Err(e) = recheck_after_open(&lock, data_dir, &m) {
+    let checked = recheck_after_open(&lock, data_dir, &m)
+        .and_then(|()| check_loaded(&store, &report, &m, verified, data_dir));
+    if let Err(e) = checked {
         store.shutdown();
         drop(store);
         return Err(e);
@@ -251,6 +272,34 @@ pub fn open_restored_single_voter(
     // The store now holds `rk-wal`'s lock, which a forced restore also needs.
     drop(lock);
     Ok((m, store, report))
+}
+
+/// [`ErrorKind::Store`] unless the opened store loaded exactly the checkpoint the
+/// pre-open check verified and stands at or above the restored head revision: a store
+/// that skipped (or lost) that checkpoint during its own read — e.g. on a transient I/O
+/// error — and started empty is never handed out (Astra 6.2 R3 P1-2).
+fn check_loaded(
+    store: &rk_raft_store::RaftStore,
+    report: &rk_raft_store::OpenReport,
+    m: &ClusterManifest,
+    verified: u64,
+    data_dir: &std::path::Path,
+) -> Result<()> {
+    let head = store.mvcc().current_revision();
+    if report.checkpoint_index == Some(verified) && head >= m.restored_head_rev {
+        return Ok(());
+    }
+    Err(error::err(
+        ErrorKind::Store,
+        format!(
+            "the store opened `{}` from checkpoint {:?} (skipped {:?}) at revision {}, but the verified checkpoint is {verified} and the restored head is {}: it did not load the restored state — refusing to run a non-empty restored snapshot empty (retry the open; the checkpoint was verified intact before the open)",
+            data_dir.display(),
+            report.checkpoint_index,
+            report.skipped_checkpoints,
+            head.get(),
+            m.restored_head_rev.get()
+        ),
+    ))
 }
 
 fn recheck_after_open(

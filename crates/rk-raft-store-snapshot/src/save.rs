@@ -13,9 +13,11 @@
 //! atomically (a no-replace `linkat(2)`), so two concurrent saves to one path never
 //! clobber each other and re-pointing a parent symlink mid-save never redirects the
 //! publication. The data-dir modes pin the source data dir as one fd too (manifest and
-//! checkpoints are read relative to it) and refuse an output whose pinned parent is the
-//! data dir or below it (by `(dev, ino)` up the `..` chain), or that is a hard link to
-//! any of its files at any depth, even with `overwrite`. Values are copied as raw bytes:
+//! checkpoints are read relative to it) and refuse an output whose pinned parent — or any
+//! directory on its `..` chain — is the data dir or any directory inside it (by
+//! `(dev, ino)` against a scan of the whole data-dir tree, so a bind mount of
+//! `data/rk-checkpoints` is caught too), or that is any of its files at any depth (hard
+//! link or bind mount), even with `overwrite`. Values are copied as raw bytes:
 //! `k8s:enc:` envelopes stay encrypted and no KMS / AEAD key is ever consulted.
 
 use std::collections::BTreeSet;
@@ -37,7 +39,9 @@ use crate::format::{
     FORMAT_VERSION, Finished, InventoryBuilder, SnapshotHeader, SnapshotWriter, SourceIdentity,
     SourceKind, TOOL,
 };
-use crate::fsx::{OutputFile, SourceDir, list_names, open_file_at, read_bounded, unix_now};
+use crate::fsx::{
+    DataDirLock, OutputFile, SourceDir, list_names, open_file_at, read_bounded, unix_now,
+};
 use crate::manifest::{ClusterManifest, MANIFEST_FILE};
 
 /// WAL directory below a data dir (the `rk-etcd-shim` / `rustkube` layout).
@@ -375,10 +379,12 @@ pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
         .map_err(|e| err(ErrorKind::Refused, format!("WAL geometry: {e}")))
 }
 
-/// Cold save: opens `data_dir` exclusively (`rk-wal`'s `flock`; a running store makes
-/// this [`ErrorKind::Refused`] before anything is touched), recovers checkpoint + WAL
-/// exactly like a restart, captures the recovered state, shuts the store down, then
-/// writes the archive.
+/// Cold save: pins `data_dir`, takes its parent's and its own exclusive `flock`s (a
+/// concurrent `restore --force` or manifest-aware open makes this
+/// [`ErrorKind::Refused`]) and re-verifies the path under them, then opens it
+/// exclusively (`rk-wal`'s `flock`; a running store makes this [`ErrorKind::Refused`]
+/// before anything is touched), recovers checkpoint + WAL exactly like a restart,
+/// captures the recovered state, shuts the store down, then writes the archive.
 ///
 /// The recorded `(source_term, source_applied_index)` is the open's term-start `Noop`
 /// entry — `(OpenReport::term, OpenReport::last_replayed_index + 1)` — the exact log
@@ -397,6 +403,15 @@ pub fn save_data_dir(
     drop(src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?);
     out.refuse_inside(&src)?;
     let identity = identity_for(&src, opts)?;
+    // Astra 6.2 R3 P1-3: lock the parent, then the pinned data dir (global lock order),
+    // and re-verify under both locks that the path still names the pinned directory and
+    // its `rk-wal` before anything opens them by path. A forced restore holds the parent
+    // lock across its exchange, so the path cannot be swapped until this lock drops.
+    let fd = src
+        .fd
+        .try_clone()
+        .map_err(|e| io_err("duplicate data dir fd", data_dir, e))?;
+    let lock = DataDirLock::lock_pinned(fd, data_dir)?;
     let geometry = infer_wal_geometry(&wal_dir)?;
     let wal = LinuxStoreConfig {
         geometry,
@@ -408,6 +423,7 @@ pub fn save_data_dir(
         checkpoint_every_entries: 0,
         ..dopts.raft
     };
+    lock.verify_pinned(data_dir)?;
     let (store, report) = RaftStore::open_linux(wal, &ckpt_dir, raft)
         .map_err(|e| store_err("open source store", &e))?;
     // The store opened `data_dir` by path: make sure it is still the pinned directory the
@@ -419,6 +435,7 @@ pub fn save_data_dir(
     let captured = consistent_capture(&store);
     store.shutdown();
     drop(store);
+    drop(lock);
     let (snap, compacted) = captured?;
     // Provenance of one log entry: the open appended exactly one term-start `Noop` at
     // `(report.term, last_replayed_index + 1)` and nothing else ran, so the captured
