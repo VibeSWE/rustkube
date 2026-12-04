@@ -521,6 +521,7 @@ fn requests_snapshot_json(requests: &RequestLog) -> String {
                 "if_none_match": r.if_none_match,
                 "accept_encoding": r.accept_encoding,
                 "request_content_type": r.request_content_type,
+                "dry_run": r.dry_run,
                 "status": r.status,
                 "content_type": r.content_type,
                 "etag": r.etag,

@@ -463,6 +463,41 @@ fn delete_options(req: &RestRequest<'_>, q: &QueryOptions<'_>) -> ApiResult<Dele
     Ok(o)
 }
 
+/// Returns whether a request asked for server dry-run (`dryRun=All` in the
+/// query string, or `DeleteOptions.dryRun` containing `"All"` in a `DELETE`
+/// body). Used only when [`crate::server::ApiServer::with_request_observer`]
+/// is installed.
+pub(crate) fn observed_dry_run(
+    method: Method,
+    target: &str,
+    content_type: &str,
+    body: &[u8],
+) -> bool {
+    let mut scratch = UrlScratch::new();
+    let Ok(info) = rk_wire::parse_request(method, target, &mut scratch) else {
+        return false;
+    };
+    if method == Method::Delete && !body.is_empty() {
+        let Ok(format) = rk_wire::negotiate_input(content_type, SERVED) else {
+            return false;
+        };
+        let mut warnings = Vec::new();
+        let Ok(mut opts) = rk_wire::decode::<DeleteOptions>(
+            body,
+            format,
+            &DecodeOptions::default(),
+            &mut warnings,
+        ) else {
+            return false;
+        };
+        if info.query.dry_run() && opts.dry_run.is_empty() {
+            opts.dry_run.push("All".to_owned());
+        }
+        return !opts.dry_run.is_empty() && opts.dry_run.iter().all(|d| d == "All");
+    }
+    info.query.dry_run()
+}
+
 fn deleted_status<K: ApiKind>(obj: &K) -> Status {
     let m = obj.meta();
     Status {
