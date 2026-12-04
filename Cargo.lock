@@ -1717,6 +1717,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-scheduler"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-apps",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-client-api",
+ "rk-informer",
+ "rk-scheduler-core",
+ "rk-wire",
+ "tokio",
+]
+
+[[package]]
+name = "rk-scheduler-core"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "rk-schema"
 version = "0.0.1"
 dependencies = [

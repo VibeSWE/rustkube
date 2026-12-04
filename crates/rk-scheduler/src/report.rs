@@ -1,0 +1,231 @@
+//! API payloads the scheduler writes: the `pods/binding` body, `core/v1`
+//! `Event`s (`Scheduled` / `FailedScheduling`), the strategic-merge
+//! `pods/status` patch setting `PodScheduled=False` (`Unschedulable` /
+//! `SchedulerError`) guarded by `metadata.uid` + `metadata.resourceVersion`
+//! preconditions, and the pure decision helpers for ambiguous-bind
+//! reconciliation and obsolete-report detection.
+
+use std::time::SystemTime;
+
+use rk_api_core::core_v1::{Binding, Event, EventSource, ObjectReference, Pod};
+use rk_api_meta::{ObjectMeta, Time, write_json_string};
+use rk_client_api::{ClientError, ClientErrorKind, ResourceObject};
+
+use crate::objects::{BindingObject, EventObject};
+
+/// `PodScheduled` condition type.
+pub const CONDITION_POD_SCHEDULED: &str = "PodScheduled";
+/// `PodReasonUnschedulable`.
+pub const REASON_UNSCHEDULABLE: &str = "Unschedulable";
+/// `FailedScheduling` event reason.
+pub const REASON_FAILED_SCHEDULING: &str = "FailedScheduling";
+/// `Scheduled` event reason.
+pub const REASON_SCHEDULED: &str = "Scheduled";
+/// `SchedulerError` condition reason (bind / internal failure).
+pub const REASON_SCHEDULER_ERROR: &str = "SchedulerError";
+
+/// `v1.Binding{ObjectMeta{ns, name, uid}, Target{Kind: "Node", Name: node}}`.
+#[must_use]
+pub fn binding_for(pod: &Pod, node: &str) -> BindingObject {
+    BindingObject(Binding {
+        type_meta: BindingObject::type_meta(),
+        metadata: ObjectMeta {
+            namespace: pod.metadata.namespace.clone(),
+            name: pod.metadata.name.clone(),
+            uid: pod.metadata.uid.clone(),
+            ..ObjectMeta::default()
+        },
+        target: ObjectReference {
+            kind: "Node".to_owned(),
+            name: node.to_owned(),
+            ..ObjectReference::default()
+        },
+    })
+}
+
+/// Event type (`Normal` / `Warning`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EventType {
+    /// `Normal`.
+    Normal,
+    /// `Warning`.
+    Warning,
+}
+
+impl EventType {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Warning => "Warning",
+        }
+    }
+}
+
+/// A `core/v1` `Event` about `pod` (`involvedObject` = the pod), named
+/// `<pod>.<unique hex>` like `record.EventRecorder`.
+#[must_use]
+pub fn pod_event(
+    pod: &Pod,
+    component: &str,
+    event_type: EventType,
+    reason: &str,
+    action: &str,
+    message: &str,
+    unique: u64,
+) -> EventObject {
+    let now = Time::from_system_time(SystemTime::now());
+    EventObject(Event {
+        type_meta: EventObject::type_meta(),
+        metadata: ObjectMeta {
+            namespace: pod.metadata.namespace.clone(),
+            name: format!("{}.{unique:x}", pod.metadata.name),
+            ..ObjectMeta::default()
+        },
+        involved_object: ObjectReference {
+            kind: "Pod".to_owned(),
+            namespace: pod.metadata.namespace.clone(),
+            name: pod.metadata.name.clone(),
+            uid: pod.metadata.uid.clone(),
+            api_version: "v1".to_owned(),
+            resource_version: pod.metadata.resource_version.clone(),
+            ..ObjectReference::default()
+        },
+        reason: reason.to_owned(),
+        message: message.to_owned(),
+        source: EventSource {
+            component: component.to_owned(),
+            host: String::new(),
+        },
+        first_timestamp: now,
+        last_timestamp: now,
+        count: 1,
+        type_: event_type.as_str().to_owned(),
+        action: action.to_owned(),
+        reporting_component: component.to_owned(),
+        ..Event::default()
+    })
+}
+
+/// `true` when `pod` already carries `PodScheduled=False/Unschedulable` with
+/// `message` (upstream skips the redundant status patch).
+#[must_use]
+pub fn has_unschedulable_condition(pod: &Pod, message: &str) -> bool {
+    has_pod_scheduled_false(pod, REASON_UNSCHEDULABLE, message)
+}
+
+/// `true` when `pod` already carries `PodScheduled=False` with `reason` and
+/// `message`.
+#[must_use]
+pub fn has_pod_scheduled_false(pod: &Pod, reason: &str, message: &str) -> bool {
+    pod.status.conditions.iter().any(|c| {
+        c.type_ == CONDITION_POD_SCHEDULED
+            && c.status == "False"
+            && c.reason == reason
+            && c.message == message
+    })
+}
+
+/// Strategic-merge patch body for `pods/status` (conditions merge on
+/// `type`): `PodScheduled=False`, `reason`, `message`, with
+/// `metadata.uid` + `metadata.resourceVersion` preconditions so the
+/// apiserver rejects (`409 Conflict`) a patch computed from a stale or
+/// recreated pod.
+#[must_use]
+pub fn pod_scheduled_false_patch(
+    uid: &str,
+    resource_version: &str,
+    reason: &str,
+    message: &str,
+    now: SystemTime,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(224 + message.len() + uid.len() + resource_version.len());
+    out.extend_from_slice(br#"{"metadata":{"uid":"#);
+    write_json_string(uid, &mut out);
+    out.extend_from_slice(br#","resourceVersion":"#);
+    write_json_string(resource_version, &mut out);
+    out.extend_from_slice(
+        br#"},"status":{"conditions":[{"type":"PodScheduled","status":"False","reason":"#,
+    );
+    write_json_string(reason, &mut out);
+    out.extend_from_slice(br#","message":"#);
+    write_json_string(message, &mut out);
+    out.extend_from_slice(br#","lastProbeTime":null,"lastTransitionTime":""#);
+    Time::from_system_time(now).write_rfc3339(&mut out);
+    out.extend_from_slice(br#""}]}}"#);
+    out
+}
+
+/// [`pod_scheduled_false_patch`] with reason `Unschedulable`.
+#[must_use]
+pub fn unschedulable_status_patch(pod: &Pod, message: &str, now: SystemTime) -> Vec<u8> {
+    pod_scheduled_false_patch(
+        &pod.metadata.uid,
+        &pod.metadata.resource_version,
+        REASON_UNSCHEDULABLE,
+        message,
+        now,
+    )
+}
+
+/// `true` while a status report computed from `reported` still applies to
+/// the cached `current` pod: same UID, same `resourceVersion`, still
+/// unassigned. Otherwise the report is obsolete and must be dropped.
+#[must_use]
+pub fn report_is_current(current: Option<&Pod>, reported: &Pod) -> bool {
+    current.is_some_and(|c| {
+        c.metadata.uid == reported.metadata.uid
+            && c.metadata.resource_version == reported.metadata.resource_version
+            && c.spec.node_name.is_empty()
+    })
+}
+
+/// `true` when a failed `pods/binding` call may still have been persisted,
+/// so its outcome must be reconciled with a `GET` of the pod instead of
+/// releasing the assumption immediately:
+///
+/// * transport, timeout, cancellation and stream-closure errors (the request
+///   may have reached the apiserver);
+/// * **response decode** errors ([`ClientErrorKind::Codec`]: the binding
+///   was sent, only its `Status` reply could not be decoded);
+/// * `429` and **every** `5xx` status (`500..=599`), including codes with an
+///   unrecognized reason such as a proxy's `502 Bad Gateway`.
+///
+/// Only request-side argument errors and definite `4xx` rejections (e.g.
+/// `409 Conflict`, `404`) are unambiguous failures.
+#[must_use]
+pub fn bind_error_is_ambiguous(e: &ClientError) -> bool {
+    match e.kind() {
+        ClientErrorKind::InvalidArgument => false,
+        ClientErrorKind::Transport
+        | ClientErrorKind::Codec
+        | ClientErrorKind::Timeout
+        | ClientErrorKind::Cancelled
+        | ClientErrorKind::StreamClosed => true,
+        ClientErrorKind::ApiStatus => {
+            e.is_retryable() || e.status_code().is_some_and(|c| (500..=599).contains(&c))
+        }
+    }
+}
+
+/// Result of reconciling an ambiguous `pods/binding` error
+/// ([`bind_error_is_ambiguous`]: the bind may or may not have been
+/// persisted).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BindVerdict {
+    /// The pod (same UID) is bound to the chosen node: the bind landed.
+    Bound,
+    /// Definitely not bound to the chosen node (unassigned, gone,
+    /// recreated, or bound elsewhere): forget the assumption.
+    NotBound,
+    /// Could not observe the pod: keep the assumption until the TTL.
+    Unknown,
+}
+
+/// Decides an ambiguous bind from a fresh `GET` of the pod (`None` = `404`).
+#[must_use]
+pub fn bind_verdict(observed: Option<&Pod>, uid: &str, node: &str) -> BindVerdict {
+    match observed {
+        Some(p) if p.metadata.uid == uid && p.spec.node_name == node => BindVerdict::Bound,
+        _ => BindVerdict::NotBound,
+    }
+}

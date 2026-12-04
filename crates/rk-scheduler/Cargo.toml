@@ -1,0 +1,27 @@
+[package]
+name = "rk-scheduler"
+description = "Tier 2 async scheduler (Track 05): event-driven activeQ/backoffQ/unschedulableQ, informer-fed rk-scheduler-core ClusterSnapshot, optimistic assume + async pods/binding over RkClient, PodScheduled conditions and FailedScheduling events."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 2: zero `rk-store-*` (talks to the apiserver only through `RkClient`).
+[dependencies]
+rk-api-apps.workspace = true
+rk-api-core.workspace = true
+rk-api-meta.workspace = true
+rk-client-api.workspace = true
+rk-informer.workspace = true
+rk-scheduler-core.workspace = true
+rk-wire.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+proptest.workspace = true
+rk-client-api = { workspace = true, features = ["testutil"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
+
+[lints]
+workspace = true

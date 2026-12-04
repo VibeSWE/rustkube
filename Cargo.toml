@@ -32,6 +32,12 @@
 #     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
 #   Tier 1 (wire protocols, runtime-agnostic I/O traits only):
 #     crates/rk-stream      SPDY/3.1 + WebSocket v1–v5.channel.k8s.io + portforward framing → ChannelSet
+#   Tier 2 (scheduler, hot kernel + async framework):
+#     crates/rk-scheduler-core hot opt-level=3 kernel: interned incremental ClusterSnapshot,
+#                           assume/forget, full-scan oracle, static-dispatch Filter/Score plugins,
+#                           zero-alloc schedule_pod via reusable ScheduleScratch (Track 05)
+#     crates/rk-scheduler   event-driven activeQ/backoffQ/unschedulableQ, informer-fed snapshot,
+#                           optimistic async pods/binding over RkClient (Track 05)
 #   Tier 3 (binaries & tooling):
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #   Test tooling (dev-only, never linked into shipped binaries):
@@ -80,6 +86,8 @@ members = [
     "crates/rk-workqueue",
     "crates/rk-controller-runtime",
     "crates/rk-client-remote",
+    "crates/rk-scheduler-core",
+    "crates/rk-scheduler",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-apigen-spike",
@@ -134,6 +142,8 @@ default-members = [
     "crates/rk-workqueue",
     "crates/rk-controller-runtime",
     "crates/rk-client-remote",
+    "crates/rk-scheduler-core",
+    "crates/rk-scheduler",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-spike",
@@ -186,6 +196,8 @@ rk-stream = { path = "crates/rk-stream" }
 rk-informer = { path = "crates/rk-informer" }
 rk-workqueue = { path = "crates/rk-workqueue" }
 rk-controller-runtime = { path = "crates/rk-controller-runtime" }
+rk-scheduler-core = { path = "crates/rk-scheduler-core" }
+rk-scheduler = { path = "crates/rk-scheduler" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
@@ -316,6 +328,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rk-authz-eval]
+opt-level = 3
+
+[profile.release.package.rk-scheduler-core]
 opt-level = 3
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).

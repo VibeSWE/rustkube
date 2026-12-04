@@ -1,0 +1,3472 @@
+//! `rk-scheduler` integration suite: `core/v1` translation, every plugin's
+//! edge cases through [`SchedulerCore`] (sidecar init containers, `Gt`/`Lt`,
+//! `NoExecute`, anti-affinity self-exclusion, topology-spread skew), queue
+//! ordering/backoff/event-driven requeue with zero timer polls, an
+//! informer-event oracle proptest, and end-to-end async runs over per-resource
+//! `MockClient`s (pods/binding, bind-failure `forget_pod` rollback, status
+//! patch + Events, priority order).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use proptest::prelude::*;
+use rk_api_apps::apps_v1::ReplicaSet;
+use rk_api_core::Node;
+use rk_api_core::core_v1::{
+    Affinity, Container, ContainerPort, ContainerStatus, Namespace, NodeAffinity, NodeSelector,
+    NodeSelectorRequirement, NodeSelectorTerm, Pod, PodAffinity, PodAffinityTerm, PodAntiAffinity,
+    PodCondition, PodSchedulingGate, PreferredSchedulingTerm, ResourceRequirements, Service, Taint,
+    Toleration, TopologySpreadConstraint,
+};
+use rk_api_meta::{
+    LabelSelector, LabelSelectorRequirement, OwnerReference, Quantity, Status, Time,
+};
+use rk_client_api::mock::{MockClient, MockVerb, MockWatchHandle, MockWatchStream};
+use rk_client_api::{
+    ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
+    DeleteCollectionOptions, DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody,
+    GetOptions, GroupVersionResource, Identity, ListOptions, ListResult, MappedWatchStream,
+    NamespaceScope, ObjectRef, PatchBody, PatchOptions, PatchType, RawObject, RequestContext,
+    ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions, watch_typed_mapped,
+};
+use rk_informer::{InformerEvent, ShutdownController};
+use rk_scheduler::{
+    BackoffPolicy, BindCompletion, BindOutcome, BindVerdict, BindingObject, ClusterEvent,
+    CycleOutcome, EventObject, FakeClock, MAX_ASSUME_TTL, NamespaceObject, NodeObject, PodObject,
+    QueueLocation, ReplicaSetObject, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
+    SchedulerOptions, SchedulingQueue, ServiceObject, SpreadSourceEvent, SpreadSourceKind,
+    bind_error_is_ambiguous, bind_verdict, pod_to_input, quantity_milli, report_is_current,
+};
+use rk_scheduler_core::{
+    ClusterSnapshot, Plugin, PluginSet, ResourceScoringStrategy, SchedulerConfig,
+};
+use tokio::sync::{Semaphore, mpsc};
+
+// ============================================================================
+// Object builders
+// ============================================================================
+
+fn q(s: &str) -> Quantity {
+    Quantity::parse(s).unwrap()
+}
+
+fn qmap(pairs: &[(&str, &str)]) -> BTreeMap<String, Quantity> {
+    pairs.iter().map(|(k, v)| ((*k).to_owned(), q(v))).collect()
+}
+
+fn smap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// Monotonic `resourceVersion` for every built object (above any mock list
+/// RV), so later-built objects are always newer for the scheduler's
+/// per-key `resourceVersion` admission.
+fn next_rv() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RV: AtomicU64 = AtomicU64::new(1000);
+    RV.fetch_add(1, Ordering::Relaxed).to_string()
+}
+
+/// Same object, fresh (newer) `resourceVersion`.
+fn bump(mut p: Pod) -> Pod {
+    p.metadata.resource_version = next_rv();
+    p
+}
+
+fn node(name: &str, cpu: &str, mem: &str) -> Node {
+    let mut n = Node::default();
+    n.metadata.name = name.to_owned();
+    n.metadata.uid = format!("uid-{name}");
+    n.metadata.resource_version = next_rv();
+    n.metadata.labels = Some(smap(&[("kubernetes.io/hostname", name)]));
+    n.status.allocatable = Some(qmap(&[("cpu", cpu), ("memory", mem), ("pods", "110")]));
+    n
+}
+
+fn label_node(mut n: Node, k: &str, v: &str) -> Node {
+    n.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert(k.to_owned(), v.to_owned());
+    n
+}
+
+fn taint_node(mut n: Node, key: &str, effect: &str) -> Node {
+    n.spec.taints.push(Taint {
+        key: key.to_owned(),
+        value: String::new(),
+        effect: effect.to_owned(),
+        time_added: None,
+    });
+    n
+}
+
+fn container(name: &str, cpu: &str, mem: &str) -> Container {
+    Container {
+        name: name.to_owned(),
+        image: "img".to_owned(),
+        resources: ResourceRequirements {
+            requests: Some(qmap(&[("cpu", cpu), ("memory", mem)])),
+            ..ResourceRequirements::default()
+        },
+        ..Container::default()
+    }
+}
+
+fn pod(ns: &str, name: &str, cpu: &str, mem: &str) -> Pod {
+    let mut p = Pod::default();
+    p.metadata.namespace = ns.to_owned();
+    p.metadata.name = name.to_owned();
+    p.metadata.uid = format!("uid-{ns}-{name}");
+    p.metadata.resource_version = next_rv();
+    p.spec.containers = Some(vec![container("app", cpu, mem)]);
+    p.status.phase = "Pending".to_owned();
+    p
+}
+
+fn labeled(mut p: Pod, k: &str, v: &str) -> Pod {
+    p.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert(k.to_owned(), v.to_owned());
+    p
+}
+
+fn on_node(mut p: Pod, n: &str) -> Pod {
+    p.metadata.resource_version = next_rv();
+    p.spec.node_name = n.to_owned();
+    p.status.phase = "Running".to_owned();
+    p
+}
+
+fn with_priority(mut p: Pod, prio: i32) -> Pod {
+    p.spec.priority = Some(prio);
+    p
+}
+
+fn with_host_port(mut p: Pod, port: i32) -> Pod {
+    if let Some(c) = p.spec.containers.as_mut().and_then(|c| c.first_mut()) {
+        c.ports.push(ContainerPort {
+            container_port: port,
+            host_port: port,
+            protocol: "TCP".to_owned(),
+            ..ContainerPort::default()
+        });
+    }
+    p
+}
+
+fn selector(k: &str, v: &str) -> Option<Box<LabelSelector>> {
+    Some(Box::new(LabelSelector {
+        match_labels: Some(smap(&[(k, v)])),
+        match_expressions: Vec::new(),
+    }))
+}
+
+fn required_node_expr(mut p: Pod, key: &str, op: &str, values: &[&str]) -> Pod {
+    p.spec.affinity = Some(Box::new(Affinity {
+        node_affinity: Some(Box::new(NodeAffinity {
+            required_during_scheduling_ignored_during_execution: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: key.to_owned(),
+                        operator: op.to_owned(),
+                        values: values.iter().map(|v| (*v).to_owned()).collect(),
+                    }],
+                    match_fields: Vec::new(),
+                }]),
+            })),
+            preferred_during_scheduling_ignored_during_execution: Vec::new(),
+        })),
+        ..Affinity::default()
+    }));
+    p
+}
+
+fn added<T>(obj: T) -> InformerEvent<T> {
+    InformerEvent::Added(Arc::new(obj))
+}
+
+fn deleted<T>(obj: T) -> InformerEvent<T> {
+    InformerEvent::Deleted(Arc::new(obj))
+}
+
+// ============================================================================
+// SchedulerCore helpers
+// ============================================================================
+
+type Core = SchedulerCore<Arc<FakeClock>>;
+
+fn core() -> (Core, Arc<FakeClock>) {
+    let clock = FakeClock::new();
+    (
+        SchedulerCore::new(&SchedulerOptions::default(), Arc::clone(&clock)),
+        clock,
+    )
+}
+
+fn add_node(c: &mut Core, n: Node) {
+    c.on_node_event(&added(NodeObject(n)));
+}
+
+fn add_pod(c: &mut Core, p: Pod) {
+    c.on_pod_event(&added(PodObject(p)));
+}
+
+/// Runs one cycle; `Some(node)` when assumed (bind reported successful).
+fn cycle(c: &mut Core) -> Option<String> {
+    match c.schedule_one().expect("a pod to schedule") {
+        CycleOutcome::Bind(req) => {
+            assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Bound));
+            Some(req.node)
+        }
+        CycleOutcome::Unschedulable(_) | CycleOutcome::Error(_) | CycleOutcome::Skipped(_) => None,
+    }
+}
+
+fn unschedulable_message(c: &mut Core) -> String {
+    match c.schedule_one().expect("a pod to schedule") {
+        CycleOutcome::Unschedulable(r) => r.message,
+        other => panic!("expected unschedulable, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// Translation
+// ============================================================================
+
+#[test]
+fn translation_maps_resources_sidecars_ports_affinity_and_spread() {
+    let mut p = pod("ns", "web", "250m", "64Mi");
+    p.spec.init_containers = vec![
+        Container {
+            restart_policy: Some("Always".to_owned()),
+            ..container("sidecar", "100m", "32Mi")
+        },
+        container("init", "1", "16Mi"),
+    ];
+    p.spec.overhead = Some(qmap(&[("cpu", "50m")]));
+    p.spec.priority = Some(7);
+    p.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1_700_000_000));
+    p = with_host_port(p, 8080);
+    p = required_node_expr(p, "gen", "Gt", &["3"]);
+    p.spec.topology_spread_constraints = vec![TopologySpreadConstraint {
+        max_skew: 1,
+        topology_key: "zone".to_owned(),
+        when_unsatisfiable: "DoNotSchedule".to_owned(),
+        label_selector: selector("app", "web"),
+        min_domains: Some(2),
+        ..TopologySpreadConstraint::default()
+    }];
+    let input = pod_to_input(&p);
+    assert_eq!(input.key(), "ns/web");
+    assert_eq!(input.priority, 7);
+    assert!(input.terminating);
+    assert_eq!(input.containers.len(), 1);
+    assert_eq!(
+        input.containers[0].requests,
+        vec![
+            ("cpu".to_owned(), 250),
+            ("memory".to_owned(), 64 * 1024 * 1024 * 1000)
+        ]
+    );
+    assert_eq!(input.containers[0].host_ports.len(), 1);
+    assert!(input.init_containers[0].sidecar);
+    assert!(!input.init_containers[1].sidecar);
+    assert_eq!(input.overhead, vec![("cpu".to_owned(), 50)]);
+    let terms = input.required_node_affinity.as_ref().unwrap();
+    assert_eq!(terms[0].match_expressions[0].operator, "Gt");
+    assert_eq!(input.topology_spread[0].min_domains, Some(2));
+
+    let mut snap = ClusterSnapshot::new();
+    let info = snap.compile_pod(&input).unwrap();
+    // max(app 250 + sidecar 100, init 1000 + sidecar 100) + overhead 50.
+    assert_eq!(info.requests.milli_cpu, 1150);
+
+    let n = taint_node(
+        label_node(node("n1", "4", "8Gi"), "zone", "a"),
+        "k",
+        "NoExecute",
+    );
+    let ni = rk_scheduler::node_to_input(&n);
+    assert_eq!(ni.name, "n1");
+    assert!(ni.labels.contains(&("zone".to_owned(), "a".to_owned())));
+    assert_eq!(ni.taints[0].effect, "NoExecute");
+    assert!(ni.allocatable.contains(&("cpu".to_owned(), 4000)));
+}
+
+#[test]
+fn resource_objects_roundtrip_protobuf_and_json() {
+    let p = PodObject(labeled(pod("ns", "a", "1", "1Gi"), "app", "x"));
+    for fmt in [ContentFormat::Protobuf, ContentFormat::Json] {
+        let body = p.encode(fmt).unwrap();
+        let back = PodObject::decode(&body).unwrap();
+        assert_eq!(back.0.metadata, p.0.metadata);
+        assert_eq!(back.0.spec.containers, p.0.spec.containers);
+    }
+    let b = rk_scheduler::report::binding_for(&p.0, "node-1");
+    let back = BindingObject::decode(&b.encode(ContentFormat::Protobuf).unwrap()).unwrap();
+    assert_eq!(back.0.target.kind, "Node");
+    assert_eq!(back.0.target.name, "node-1");
+    assert_eq!(back.0.metadata.uid, "uid-ns-a");
+    assert!(PodObject::decode(&EncodedBody::cbor(Vec::new())).is_err());
+}
+
+#[test]
+fn status_patch_is_strategic_merge_json_with_escaped_message() {
+    let mut p = pod("ns", "a", "1", "1Gi");
+    p.metadata.resource_version = "42".to_owned();
+    let body = rk_scheduler::report::unschedulable_status_patch(
+        &p,
+        "0/1 nodes are available: 1 \"quoted\".",
+        std::time::UNIX_EPOCH + Duration::from_secs(86_400),
+    );
+    let s = String::from_utf8(body).unwrap();
+    assert_eq!(
+        s,
+        "{\"metadata\":{\"uid\":\"uid-ns-a\",\"resourceVersion\":\"42\"},\"status\":{\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"False\",\
+         \"reason\":\"Unschedulable\",\"message\":\"0/1 nodes are available: 1 \\\"quoted\\\".\",\
+         \"lastProbeTime\":null,\"lastTransitionTime\":\"1970-01-02T00:00:00Z\"}]}}"
+    );
+}
+
+// ============================================================================
+// Plugins through SchedulerCore (real core/v1 objects)
+// ============================================================================
+
+#[test]
+fn plugin_node_resources_fit_with_sidecar_init_containers() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("small", "1", "4Gi"));
+    // app 600m + sidecar 500m = 1100m > 1000m.
+    let mut p = pod("ns", "sc", "600m", "64Mi");
+    p.spec.init_containers = vec![Container {
+        restart_policy: Some("Always".to_owned()),
+        ..container("proxy", "500m", "64Mi")
+    }];
+    add_pod(&mut c, p.clone());
+    assert_eq!(
+        unschedulable_message(&mut c),
+        "0/1 nodes are available: 1 Insufficient cpu."
+    );
+    // The same container as a regular init container only needs max(600, 500).
+    c.on_pod_event(&deleted(PodObject(p.clone())));
+    if let Some(ic) = p.spec.init_containers.first_mut() {
+        ic.restart_policy = None;
+    }
+    p.metadata.name = "regular".to_owned();
+    add_pod(&mut c, p);
+    assert_eq!(cycle(&mut c).as_deref(), Some("small"));
+}
+
+#[test]
+fn plugin_node_affinity_gt_lt_and_node_name() {
+    let (mut c, _) = core();
+    add_node(&mut c, label_node(node("old", "4", "8Gi"), "gen", "3"));
+    add_node(&mut c, label_node(node("new", "4", "8Gi"), "gen", "7"));
+    add_pod(
+        &mut c,
+        required_node_expr(pod("ns", "gt", "1", "1Gi"), "gen", "Gt", &["5"]),
+    );
+    assert_eq!(cycle(&mut c).as_deref(), Some("new"));
+    add_pod(
+        &mut c,
+        required_node_expr(pod("ns", "lt", "1", "1Gi"), "gen", "Lt", &["5"]),
+    );
+    assert_eq!(cycle(&mut c).as_deref(), Some("old"));
+    add_pod(
+        &mut c,
+        required_node_expr(pod("ns", "none", "1", "1Gi"), "gen", "Gt", &["9"]),
+    );
+    assert_eq!(
+        unschedulable_message(&mut c),
+        "0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector."
+    );
+}
+
+#[test]
+fn plugin_taint_toleration_no_execute_and_unschedulable() {
+    let (mut c, _) = core();
+    add_node(
+        &mut c,
+        taint_node(node("evicting", "4", "8Gi"), "maintenance", "NoExecute"),
+    );
+    let mut cordoned = node("cordoned", "4", "8Gi");
+    cordoned.spec.unschedulable = true;
+    add_node(&mut c, cordoned);
+    add_pod(&mut c, pod("ns", "plain", "1", "1Gi"));
+    assert_eq!(
+        unschedulable_message(&mut c),
+        "0/2 nodes are available: 1 node(s) had untolerated taint(s), 1 node(s) were unschedulable."
+    );
+    let mut tolerant = pod("ns", "tolerant", "1", "1Gi");
+    tolerant.spec.tolerations = vec![Toleration {
+        key: "maintenance".to_owned(),
+        operator: "Exists".to_owned(),
+        effect: "NoExecute".to_owned(),
+        toleration_seconds: Some(30),
+        ..Toleration::default()
+    }];
+    add_pod(&mut c, tolerant);
+    assert_eq!(cycle(&mut c).as_deref(), Some("evicting"));
+}
+
+#[test]
+fn plugin_node_ports_conflict_and_inter_pod_anti_affinity_self_exclusion() {
+    let (mut c, _) = core();
+    for n in ["n1", "n2"] {
+        add_node(&mut c, node(n, "4", "8Gi"));
+    }
+    let replica = |i: u32| {
+        let mut p = labeled(pod("ns", &format!("db-{i}"), "100m", "64Mi"), "app", "db");
+        p.spec.affinity = Some(Box::new(Affinity {
+            pod_anti_affinity: Some(Box::new(PodAntiAffinity {
+                required_during_scheduling_ignored_during_execution: vec![PodAffinityTerm {
+                    label_selector: selector("app", "db"),
+                    topology_key: "kubernetes.io/hostname".to_owned(),
+                    ..PodAffinityTerm::default()
+                }],
+                preferred_during_scheduling_ignored_during_execution: Vec::new(),
+            })),
+            ..Affinity::default()
+        }));
+        p
+    };
+    add_pod(&mut c, replica(0));
+    add_pod(&mut c, replica(1));
+    add_pod(&mut c, replica(2));
+    let mut placed = vec![cycle(&mut c).unwrap(), cycle(&mut c).unwrap()];
+    placed.sort();
+    assert_eq!(placed, vec!["n1", "n2"]);
+    assert_eq!(
+        unschedulable_message(&mut c),
+        "0/2 nodes are available: 2 node(s) didn't match pod anti-affinity rules."
+    );
+    // hostPort conflict on both nodes.
+    add_pod(
+        &mut c,
+        on_node(with_host_port(pod("ns", "p1", "1m", "1Mi"), 80), "n1"),
+    );
+    add_pod(
+        &mut c,
+        on_node(with_host_port(pod("ns", "p2", "1m", "1Mi"), 80), "n2"),
+    );
+    add_pod(&mut c, with_host_port(pod("ns", "p3", "1m", "1Mi"), 80));
+    assert_eq!(
+        unschedulable_message(&mut c),
+        "0/2 nodes are available: 2 node(s) didn't have free ports for the requested pod ports."
+    );
+}
+
+#[test]
+fn plugin_topology_spread_skew() {
+    let (mut c, _) = core();
+    for (n, z) in [("a1", "a"), ("a2", "a"), ("b1", "b")] {
+        add_node(&mut c, label_node(node(n, "8", "16Gi"), "zone", z));
+    }
+    let spread = |name: &str| {
+        let mut p = labeled(pod("ns", name, "100m", "64Mi"), "app", "web");
+        p.spec.topology_spread_constraints = vec![TopologySpreadConstraint {
+            max_skew: 1,
+            topology_key: "zone".to_owned(),
+            when_unsatisfiable: "DoNotSchedule".to_owned(),
+            label_selector: selector("app", "web"),
+            ..TopologySpreadConstraint::default()
+        }];
+        p
+    };
+    let zone = |n: &str| if n.starts_with('a') { "a" } else { "b" };
+    let mut per_zone = BTreeMap::new();
+    for i in 0..6 {
+        add_pod(&mut c, spread(&format!("w{i}")));
+        let n = cycle(&mut c).unwrap();
+        *per_zone.entry(zone(&n)).or_insert(0) += 1;
+        let (a, b) = (
+            per_zone.get("a").copied().unwrap_or(0),
+            per_zone.get("b").copied().unwrap_or(0),
+        );
+        assert!(i32::abs(a - b) <= 1, "skew violated after {i}: a={a} b={b}");
+    }
+    assert_eq!(per_zone.get("a"), Some(&3));
+    assert_eq!(per_zone.get("b"), Some(&3));
+    c.snapshot().verify_indexes().unwrap();
+}
+
+// ============================================================================
+// Queue: ordering, backoff, event-driven unschedulableQ
+// ============================================================================
+
+#[test]
+fn active_queue_orders_by_priority_then_timestamp() {
+    let clock = FakeClock::new();
+    let mut q = SchedulingQueue::new(Arc::clone(&clock), BackoffPolicy::default());
+    for (name, prio) in [("low", 1), ("high-old", 100), ("mid", 50)] {
+        q.add_or_update(name, prio);
+        clock.advance(Duration::from_millis(1));
+    }
+    q.add_or_update("high-new", 100);
+    let order: Vec<String> = std::iter::from_fn(|| q.pop().map(|p| p.key.to_string())).collect();
+    assert_eq!(order, vec!["high-old", "high-new", "mid", "low"]);
+    // Priority bump while queued re-orders without losing the timestamp.
+    let mut q = SchedulingQueue::new(Arc::clone(&clock), BackoffPolicy::default());
+    q.add_or_update("a", 1);
+    q.add_or_update("b", 2);
+    q.add_or_update("a", 3);
+    assert_eq!(q.pop().unwrap().key.as_ref(), "a");
+    assert_eq!(q.pop().unwrap().key.as_ref(), "b");
+    assert!(q.pop().is_none());
+}
+
+#[test]
+fn backoff_is_exponential_from_1s_capped_at_10s() {
+    let p = BackoffPolicy::default();
+    let secs: Vec<u64> = (1..=6).map(|a| p.duration(a).as_secs()).collect();
+    assert_eq!(secs, vec![1, 2, 4, 8, 10, 10]);
+    let clock = FakeClock::new();
+    let mut q = SchedulingQueue::new(Arc::clone(&clock), p);
+    q.add_or_update("p", 0);
+    for attempt in 1..=3u32 {
+        assert_eq!(q.pop().unwrap().attempts, attempt);
+        assert!(q.requeue_backoff("p"));
+        assert_eq!(q.location("p"), Some(QueueLocation::Backoff));
+        let expiry = q.next_backoff_expiry().unwrap();
+        assert_eq!(expiry, clock.now() + p.duration(attempt));
+        clock.advance(p.duration(attempt) - Duration::from_millis(1));
+        assert_eq!(q.flush_backoff_completed(), 0);
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(q.flush_backoff_completed(), 1);
+        assert_eq!(q.location("p"), Some(QueueLocation::Active));
+    }
+}
+
+use rk_scheduler::Clock as _;
+
+#[test]
+fn unschedulable_queue_moves_only_on_matching_events_never_on_time() {
+    let clock = FakeClock::new();
+    let mut q = SchedulingQueue::new(Arc::clone(&clock), BackoffPolicy::default());
+    q.add_or_update("fit", 0);
+    q.add_or_update("ports", 0);
+    q.add_or_update("nothing", 0);
+    for (key, plugins) in [
+        ("fit", PluginSet::of(&[Plugin::NodeResourcesFit])),
+        ("ports", PluginSet::of(&[Plugin::NodePorts])),
+        ("nothing", PluginSet::default()),
+    ] {
+        assert_eq!(q.pop().unwrap().key.as_ref(), key);
+        q.done_unschedulable(key, plugins);
+    }
+    assert_eq!(q.len_unschedulable(), 3);
+    // An hour passes: no timer is armed and nothing moves.
+    clock.advance(Duration::from_secs(3600));
+    assert_eq!(q.next_backoff_expiry(), None, "no timer for unschedulableQ");
+    assert_eq!(q.flush_backoff_completed(), 0);
+    assert_eq!(q.len_unschedulable(), 3);
+    // Label updates interest neither Fit nor NodePorts (only the plugin-less pod).
+    assert_eq!(q.on_event(ClusterEvent::NODE_LABEL), 1);
+    assert_eq!(q.location("nothing"), Some(QueueLocation::Active));
+    assert_eq!(q.location("fit"), Some(QueueLocation::Unschedulable));
+    // Allocatable growth helps Fit only.
+    assert_eq!(q.on_event(ClusterEvent::NODE_ALLOCATABLE), 1);
+    assert_eq!(q.location("fit"), Some(QueueLocation::Active));
+    assert_eq!(q.location("ports"), Some(QueueLocation::Unschedulable));
+    // An assigned-pod delete frees ports.
+    assert_eq!(q.on_event(ClusterEvent::POD_DELETE), 1);
+    assert_eq!(q.location("ports"), Some(QueueLocation::Active));
+    assert_eq!(q.stats().moved_by_events, 3);
+    assert_eq!(q.stats().backoff_completed, 0);
+}
+
+#[test]
+fn event_during_backoff_window_goes_to_backoff_and_in_flight_events_are_not_lost() {
+    let clock = FakeClock::new();
+    let mut q = SchedulingQueue::new(Arc::clone(&clock), BackoffPolicy::default());
+    q.add_or_update("p", 0);
+    q.pop().unwrap();
+    q.done_unschedulable("p", PluginSet::of(&[Plugin::NodeResourcesFit]));
+    clock.advance(Duration::from_millis(200));
+    q.on_event(ClusterEvent::NODE_ADD);
+    assert_eq!(q.location("p"), Some(QueueLocation::Backoff));
+    assert_eq!(q.next_backoff_expiry(), Some(Duration::from_secs(1)));
+    clock.advance(Duration::from_millis(800));
+    assert_eq!(q.flush_backoff_completed(), 1);
+    // In flight: a relevant event arrives before the failure is reported.
+    q.pop().unwrap();
+    q.on_event(ClusterEvent::NODE_ADD);
+    q.done_unschedulable("p", PluginSet::of(&[Plugin::NodeResourcesFit]));
+    assert_eq!(q.location("p"), Some(QueueLocation::Backoff));
+    // Explicit flush moves everything.
+    q.flush_backoff_completed();
+    clock.advance(Duration::from_secs(10));
+    q.flush_backoff_completed();
+    q.pop().unwrap();
+    q.done_unschedulable("p", PluginSet::of(&[Plugin::NodeName]));
+    assert_eq!(q.location("p"), Some(QueueLocation::Unschedulable));
+    // Flushed while still inside its 4s (3rd attempt) window: backoffQ.
+    assert_eq!(q.flush_unschedulable(), 1);
+    assert_eq!(q.location("p"), Some(QueueLocation::Backoff));
+    clock.advance(Duration::from_secs(4));
+    assert_eq!(q.flush_backoff_completed(), 1);
+    assert_eq!(q.location("p"), Some(QueueLocation::Active));
+}
+
+// ============================================================================
+// SchedulerCore: requeue on events, bind rollback, confirmation, gating
+// ============================================================================
+
+#[test]
+fn core_requeues_immediately_on_node_add_and_blocking_pod_delete() {
+    let (mut c, clock) = core();
+    add_node(&mut c, node("tiny", "500m", "1Gi"));
+    add_pod(&mut c, pod("ns", "big", "2", "1Gi"));
+    unschedulable_message(&mut c);
+    clock.advance(Duration::from_secs(5));
+    // Node label update: irrelevant to Fit, stays parked.
+    add_node(&mut c, label_node(node("tiny", "500m", "1Gi"), "x", "y"));
+    assert_eq!(
+        c.queue().location("ns/big"),
+        Some(QueueLocation::Unschedulable)
+    );
+    assert!(c.schedule_one().is_none());
+    // Node add: straight to activeQ (backoff already expired) and scheduled.
+    add_node(&mut c, node("large", "8", "16Gi"));
+    assert_eq!(c.queue().location("ns/big"), Some(QueueLocation::Active));
+    assert_eq!(cycle(&mut c).as_deref(), Some("large"));
+
+    // Blocking pod (hostPort) delete.
+    let blocker = on_node(
+        with_host_port(pod("ns", "blocker", "1m", "1Mi"), 443),
+        "tiny",
+    );
+    add_pod(&mut c, blocker.clone());
+    c.on_node_event(&deleted(NodeObject(node("large", "8", "16Gi"))));
+    add_pod(
+        &mut c,
+        with_host_port(pod("ns", "wants-443", "1m", "1Mi"), 443),
+    );
+    assert!(unschedulable_message(&mut c).contains("free ports"));
+    clock.advance(Duration::from_secs(5));
+    c.on_pod_event(&deleted(PodObject(blocker)));
+    assert_eq!(
+        c.queue().location("ns/wants-443"),
+        Some(QueueLocation::Active)
+    );
+    assert_eq!(cycle(&mut c).as_deref(), Some("tiny"));
+    assert_eq!(c.queue().stats().backoff_completed, 0);
+    c.snapshot().verify_indexes().unwrap();
+}
+
+#[test]
+fn core_bind_failure_forgets_pod_and_requeues_with_backoff() {
+    let (mut c, clock) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    add_pod(&mut c, pod("ns", "a", "800m", "1Gi"));
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("expected bind")
+    };
+    assert!(c.snapshot().is_assumed("ns/a"));
+    let n1 = c.snapshot().node_id("n1").unwrap();
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 800);
+    assert_eq!(c.queue().location("ns/a"), Some(QueueLocation::Binding));
+    assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Failed));
+    assert!(!c.snapshot().is_assumed("ns/a"));
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 0);
+    assert_eq!(c.queue().location("ns/a"), Some(QueueLocation::Backoff));
+    assert!(c.schedule_one().is_none(), "still backing off");
+    clock.advance(Duration::from_secs(1));
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("retry binds")
+    };
+    assert_eq!(c.queue().attempts("ns/a"), Some(2));
+    assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Bound));
+    // Informer confirmation clears the assumed state.
+    add_pod(&mut c, on_node(pod("ns", "a", "800m", "1Gi"), "n1"));
+    assert!(!c.snapshot().is_assumed("ns/a"));
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 800);
+    assert!(c.queue().is_empty());
+    assert_eq!(c.pending_len(), 0);
+    c.snapshot().verify_indexes().unwrap();
+}
+
+#[test]
+fn core_priority_order_and_responsibility_filters() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "4Gi"));
+    add_pod(&mut c, with_priority(pod("ns", "low", "600m", "64Mi"), 1));
+    add_pod(
+        &mut c,
+        with_priority(pod("ns", "high", "600m", "64Mi"), 1000),
+    );
+    add_pod(&mut c, with_priority(pod("ns", "mid", "600m", "64Mi"), 10));
+    let mut other = pod("ns", "other", "1m", "1Mi");
+    other.spec.scheduler_name = "custom".to_owned();
+    add_pod(&mut c, other);
+    let mut gated = pod("ns", "gated", "1m", "1Mi");
+    gated.spec.scheduling_gates = vec![PodSchedulingGate {
+        name: "wait".to_owned(),
+    }];
+    add_pod(&mut c, gated.clone());
+    let mut done = pod("ns", "done", "1m", "1Mi");
+    done.status.phase = "Succeeded".to_owned();
+    add_pod(&mut c, done);
+    assert_eq!(c.queue().len(), 3);
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+    assert!(c.snapshot().is_assumed("ns/high"));
+    assert!(unschedulable_message(&mut c).contains("Insufficient cpu"));
+    assert!(unschedulable_message(&mut c).contains("Insufficient cpu"));
+    // Removing the gate enqueues the pod.
+    gated.spec.scheduling_gates.clear();
+    add_pod(&mut c, bump(gated));
+    assert_eq!(c.queue().location("ns/gated"), Some(QueueLocation::Active));
+}
+
+#[test]
+fn namespace_labels_feed_affinity_namespace_selectors() {
+    let (mut c, _) = core();
+    add_node(&mut c, label_node(node("a1", "4", "8Gi"), "zone", "a"));
+    add_node(&mut c, label_node(node("b1", "4", "8Gi"), "zone", "b"));
+    add_pod(
+        &mut c,
+        on_node(labeled(pod("team-b", "db", "1m", "1Mi"), "app", "db"), "b1"),
+    );
+    let mut web = pod("ns", "web", "1m", "1Mi");
+    web.spec.affinity = Some(Box::new(Affinity {
+        pod_affinity: Some(Box::new(rk_api_core::core_v1::PodAffinity {
+            required_during_scheduling_ignored_during_execution: vec![PodAffinityTerm {
+                label_selector: selector("app", "db"),
+                namespace_selector: selector("team", "b"),
+                topology_key: "zone".to_owned(),
+                ..PodAffinityTerm::default()
+            }],
+            preferred_during_scheduling_ignored_during_execution: Vec::new(),
+        })),
+        ..Affinity::default()
+    }));
+    add_pod(&mut c, web);
+    unschedulable_message(&mut c);
+    // Labelling the namespace is a Namespace event InterPodAffinity listens to.
+    let mut ns = Namespace::default();
+    ns.metadata.name = "team-b".to_owned();
+    ns.metadata.labels = Some(smap(&[("team", "b")]));
+    c.on_namespace_event(&added(NamespaceObject(ns)));
+    assert_eq!(c.queue().location("ns/web"), Some(QueueLocation::Backoff));
+    c.queue_mut().flush_unschedulable();
+}
+
+// ============================================================================
+// Informer-event oracle proptest
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum Op {
+    NodeUpsert { n: u8, zone: u8, cpu: u8 },
+    NodeDelete { n: u8 },
+    PodPending { p: u8, cpu: u8, prio: u8 },
+    PodAssigned { p: u8, n: u8, cpu: u8 },
+    PodDelete { p: u8 },
+    Cycle { ok: bool },
+    Flush,
+}
+
+fn op_strategy() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        (0u8..5, 0u8..2, 1u8..4).prop_map(|(n, zone, cpu)| Op::NodeUpsert { n, zone, cpu }),
+        (0u8..5).prop_map(|n| Op::NodeDelete { n }),
+        (0u8..12, 0u8..4, 0u8..3).prop_map(|(p, cpu, prio)| Op::PodPending { p, cpu, prio }),
+        (0u8..12, 0u8..5, 0u8..4).prop_map(|(p, n, cpu)| Op::PodAssigned { p, n, cpu }),
+        (0u8..12).prop_map(|p| Op::PodDelete { p }),
+        any::<bool>().prop_map(|ok| Op::Cycle { ok }),
+        Just(Op::Flush),
+    ]
+}
+
+#[derive(Clone, Debug)]
+struct ModelPod {
+    pod: Pod,
+    /// Bound node (informer) or assumed node.
+    node: Option<String>,
+    assumed: bool,
+}
+
+#[derive(Default)]
+struct Model {
+    nodes: BTreeMap<String, Node>,
+    pods: BTreeMap<String, ModelPod>,
+}
+
+impl Model {
+    fn rebuild(&self) -> ClusterSnapshot {
+        let mut s = ClusterSnapshot::new();
+        for n in self.nodes.values() {
+            s.upsert_node(&rk_scheduler::node_to_input(n)).unwrap();
+        }
+        for mp in self.pods.values() {
+            if let Some(n) = &mp.node {
+                s.upsert_pod(&pod_to_input(&on_node(mp.pod.clone(), n)))
+                    .unwrap();
+            }
+        }
+        s
+    }
+}
+
+fn cpu_str(cpu: u8) -> String {
+    format!("{}m", u32::from(cpu) * 300)
+}
+
+fn apply(c: &mut Core, clock: &FakeClock, m: &mut Model, op: &Op) {
+    match *op {
+        Op::NodeUpsert { n, zone, cpu } => {
+            let nd = label_node(
+                node(&format!("n{n}"), &cpu.to_string(), "8Gi"),
+                "zone",
+                &format!("z{zone}"),
+            );
+            m.nodes.insert(nd.metadata.name.clone(), nd.clone());
+            add_node(c, nd);
+        }
+        Op::NodeDelete { n } => {
+            if let Some(nd) = m.nodes.remove(&format!("n{n}")) {
+                c.on_node_event(&deleted(NodeObject(nd)));
+            }
+        }
+        Op::PodPending { p, cpu, prio } => {
+            let key = format!("ns/p{p}");
+            if m.pods
+                .get(&key)
+                .is_some_and(|mp| mp.node.is_some() && !mp.assumed)
+            {
+                return; // nodeName can't be unset
+            }
+            let pd = with_priority(
+                pod("ns", &format!("p{p}"), &cpu_str(cpu), "64Mi"),
+                i32::from(prio),
+            );
+            // An assumed pod keeps its assumed spec in the cache until the
+            // informer confirms the binding (upstream cache semantics).
+            if !m.pods.get(&key).is_some_and(|mp| mp.assumed) {
+                m.pods.insert(
+                    key,
+                    ModelPod {
+                        pod: pd.clone(),
+                        node: None,
+                        assumed: false,
+                    },
+                );
+            }
+            add_pod(c, pd);
+        }
+        Op::PodAssigned { p, n, cpu } => {
+            let key = format!("ns/p{p}");
+            let node_name = format!("n{n}");
+            let pd = pod("ns", &format!("p{p}"), &cpu_str(cpu), "64Mi");
+            m.pods.insert(
+                key,
+                ModelPod {
+                    pod: pd.clone(),
+                    node: Some(node_name.clone()),
+                    assumed: false,
+                },
+            );
+            add_pod(c, on_node(pd, &node_name));
+        }
+        Op::PodDelete { p } => {
+            if let Some(mp) = m.pods.remove(&format!("ns/p{p}")) {
+                let obj = match (&mp.node, mp.assumed) {
+                    (Some(n), false) => on_node(mp.pod, n),
+                    _ => mp.pod,
+                };
+                c.on_pod_event(&deleted(PodObject(obj)));
+            }
+        }
+        Op::Cycle { ok } => {
+            if let Some(CycleOutcome::Bind(req)) = c.schedule_one() {
+                let outcome = if ok {
+                    BindOutcome::Bound
+                } else {
+                    BindOutcome::Failed
+                };
+                assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, outcome));
+                if ok {
+                    let mp = m.pods.get_mut(req.key.as_ref()).unwrap();
+                    mp.node = Some(req.node);
+                    mp.assumed = true;
+                }
+            }
+        }
+        Op::Flush => {
+            clock.advance(Duration::from_secs(11));
+            c.queue_mut().flush_unschedulable();
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    /// 48 cases x 24..40 informer events / cycles (>= 1,150 ops): the
+    /// incrementally maintained snapshot equals one rebuilt from the model
+    /// after every op, assumed pods match, and every pending pod that isn't
+    /// assumed is tracked by exactly one queue.
+    #[test]
+    fn informer_driven_snapshot_matches_rebuilt_oracle(ops in prop::collection::vec(op_strategy(), 24..40)) {
+        let (mut c, clock) = core();
+        let mut m = Model::default();
+        for op in &ops {
+            apply(&mut c, &clock, &mut m, op);
+            c.snapshot().verify_indexes().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let mut inc = c.snapshot().digest();
+            let mut full = m.rebuild().digest();
+            let expected_assumed: Vec<String> =
+                m.pods.iter().filter(|(_, mp)| mp.assumed).map(|(k, _)| k.clone()).collect();
+            prop_assert_eq!(&inc.assumed, &expected_assumed);
+            inc.assumed.clear();
+            full.assumed.clear();
+            prop_assert_eq!(inc, full);
+            let waiting = m.pods.values().filter(|mp| mp.node.is_none()).count();
+            prop_assert_eq!(c.queue().len(), waiting);
+        }
+    }
+}
+
+// ============================================================================
+// End-to-end async runs over per-resource MockClients
+// ============================================================================
+
+/// Routes each resource to its own [`MockClient`] (mock watch streams are a
+/// FIFO shared by all resources, so informers need separate mocks).
+#[derive(Clone, Default)]
+struct Router {
+    pods: MockClient,
+    nodes: MockClient,
+    namespaces: MockClient,
+    services: MockClient,
+    rcs: MockClient,
+    rss: MockClient,
+    sss: MockClient,
+    rest: MockClient,
+    /// Blocks Event creation until permits are added.
+    event_gate: Option<Arc<Semaphore>>,
+    /// Blocks `pods/binding` until permits are added.
+    bind_gate: Option<Arc<Semaphore>>,
+    /// Blocks pod `GET`s (bind reconciliation) until permits are added.
+    get_gate: Option<Arc<Semaphore>>,
+    /// Event creations currently in flight / their high-water mark.
+    event_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    event_peak: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Router {
+    fn route(&self, gvr: &GroupVersionResource) -> &MockClient {
+        match gvr.resource.as_str() {
+            "pods" => &self.pods,
+            "nodes" => &self.nodes,
+            "namespaces" => &self.namespaces,
+            "services" => &self.services,
+            "replicationcontrollers" => &self.rcs,
+            "replicasets" => &self.rss,
+            "statefulsets" => &self.sss,
+            _ => &self.rest,
+        }
+    }
+
+    fn informer_mocks(&self) -> [&MockClient; 7] {
+        [
+            &self.pods,
+            &self.nodes,
+            &self.namespaces,
+            &self.services,
+            &self.rcs,
+            &self.rss,
+            &self.sss,
+        ]
+    }
+}
+
+async fn pass(gate: Option<Arc<Semaphore>>) {
+    if let Some(g) = gate {
+        drop(g.acquire().await);
+    }
+}
+
+impl RkClient for Router {
+    type Watch = MockWatchStream;
+    type TypedWatch<T: ResourceObject> = MappedWatchStream<MockWatchStream, T>;
+
+    fn get(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let gate = if target.gvr.resource == "pods" {
+            self.get_gate.clone()
+        } else {
+            None
+        };
+        let mock = self.route(&target.gvr).clone();
+        let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
+        async move {
+            pass(gate).await;
+            mock.get(&ctx, &target, &opts).await
+        }
+    }
+
+    fn list(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        self.route(&collection.gvr).list(ctx, collection, opts)
+    }
+
+    fn create(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        use std::sync::atomic::Ordering;
+        let is_event = collection.gvr.resource == "events";
+        let gate = if is_event {
+            self.event_gate.clone()
+        } else {
+            None
+        };
+        let (inflight, peak) = (
+            Arc::clone(&self.event_inflight),
+            Arc::clone(&self.event_peak),
+        );
+        let mock = self.route(&collection.gvr).clone();
+        let (ctx, collection, opts) = (ctx.clone(), collection.clone(), opts.clone());
+        async move {
+            if is_event {
+                let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+            }
+            pass(gate).await;
+            let res = mock.create(&ctx, &collection, body, &opts).await;
+            if is_event {
+                inflight.fetch_sub(1, Ordering::SeqCst);
+            }
+            res
+        }
+    }
+
+    fn update(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.route(&target.gvr).update(ctx, target, body, opts)
+    }
+
+    fn patch(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.route(&target.gvr).patch(ctx, target, patch, opts)
+    }
+
+    fn delete(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+    ) -> impl Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send {
+        self.route(&target.gvr).delete(ctx, target, opts)
+    }
+
+    fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send {
+        self.route(&collection.gvr)
+            .delete_collection(ctx, collection, opts)
+    }
+
+    fn watch(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.route(&collection.gvr).watch(ctx, collection, opts)
+    }
+
+    fn watch_typed<T: ResourceObject>(
+        &self,
+        ctx: &RequestContext,
+        namespace: NamespaceScope,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+        watch_typed_mapped(self, ctx, namespace, opts)
+    }
+
+    fn get_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.route(&target.gvr)
+            .get_subresource(ctx, target, subresource, opts)
+    }
+
+    fn update_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.route(&target.gvr)
+            .update_subresource(ctx, target, subresource, body, opts)
+    }
+
+    fn patch_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.route(&target.gvr)
+            .patch_subresource(ctx, target, subresource, patch, opts)
+    }
+
+    fn create_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let gate = if subresource.as_str() == "binding" {
+            self.bind_gate.clone()
+        } else {
+            None
+        };
+        let mock = self.route(&target.gvr).clone();
+        let (ctx, target, subresource, opts) = (
+            ctx.clone(),
+            target.clone(),
+            subresource.clone(),
+            opts.clone(),
+        );
+        async move {
+            pass(gate).await;
+            mock.create_subresource(&ctx, &target, &subresource, body, &opts)
+                .await
+        }
+    }
+}
+
+fn raw<T: ResourceObject>(obj: &T) -> RawObject {
+    RawObject::from_body(obj.encode(ContentFormat::Protobuf).unwrap())
+        .with_resource_version(obj.metadata().resource_version.clone())
+}
+
+struct Cluster {
+    router: Router,
+    pod_watch: MockWatchHandle,
+    node_watch: MockWatchHandle,
+    _other_watches: Vec<MockWatchHandle>,
+}
+
+impl Cluster {
+    fn new(nodes: &[Node], pods: &[Pod]) -> Self {
+        let router = Router::default();
+        for n in nodes {
+            let obj = NodeObject(n.clone());
+            router
+                .nodes
+                .seed_object(
+                    &ObjectRef::cluster(NodeObject::gvr(), &n.metadata.name),
+                    raw(&obj),
+                )
+                .unwrap();
+        }
+        for p in pods {
+            let obj = PodObject(p.clone());
+            router
+                .pods
+                .seed_object(
+                    &ObjectRef::namespaced(
+                        PodObject::gvr(),
+                        &p.metadata.namespace,
+                        &p.metadata.name,
+                    ),
+                    raw(&obj),
+                )
+                .unwrap();
+        }
+        let mut handles: Vec<MockWatchHandle> = router
+            .informer_mocks()
+            .into_iter()
+            .map(|mock| {
+                let (h, s) = MockWatchStream::pair();
+                mock.enqueue_watch(s);
+                h
+            })
+            .collect();
+        let pod_watch = handles.remove(0);
+        let node_watch = handles.remove(0);
+        Self {
+            router,
+            pod_watch,
+            node_watch,
+            _other_watches: handles,
+        }
+    }
+
+    fn start(
+        &self,
+    ) -> (
+        tokio::task::JoinHandle<RunStats>,
+        ShutdownController,
+        mpsc::Receiver<SchedulerEvent>,
+    ) {
+        self.start_with(SchedulerOptions::default(), None)
+    }
+
+    fn start_with(
+        &self,
+        options: SchedulerOptions,
+        ctx: Option<RequestContext>,
+    ) -> (
+        tokio::task::JoinHandle<RunStats>,
+        ShutdownController,
+        mpsc::Receiver<SchedulerEvent>,
+    ) {
+        let (tx, rx) = mpsc::channel(64);
+        let ctl = ShutdownController::new();
+        let mut sched = Scheduler::new(self.router.clone(), options)
+            .unwrap()
+            .with_observer(tx);
+        if let Some(ctx) = ctx {
+            sched = sched.with_context(ctx);
+        }
+        let signal = ctl.signal();
+        let jh = tokio::spawn(async move { sched.run(signal).await.unwrap() });
+        (jh, ctl, rx)
+    }
+
+    fn calls(mock: &MockClient, verb: MockVerb, suffix: &str) -> usize {
+        mock.recorded_calls()
+            .iter()
+            .filter(|c| c.verb == verb && c.path.ends_with(suffix))
+            .count()
+    }
+
+    async fn events(&self) -> Vec<(String, String, String)> {
+        let ctx = RequestContext::new(Identity::anonymous());
+        let list = self
+            .router
+            .rest
+            .list_typed::<EventObject>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                &ListOptions::default(),
+            )
+            .await
+            .unwrap();
+        list.items
+            .into_iter()
+            .map(|e| (e.0.type_, e.0.reason, e.0.message))
+            .collect()
+    }
+}
+
+async fn next(rx: &mut mpsc::Receiver<SchedulerEvent>) -> SchedulerEvent {
+    tokio::time::timeout(Duration::from_secs(300), rx.recv())
+        .await
+        .expect("scheduler event within timeout")
+        .expect("observer open")
+}
+
+/// Lets every ready task (report / Event writes) run to completion under
+/// paused time.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+async fn stop(jh: tokio::task::JoinHandle<RunStats>, ctl: &ShutdownController) -> RunStats {
+    ctl.shutdown();
+    jh.await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn e2e_binds_via_pods_binding_and_emits_scheduled_event() {
+    let cluster = Cluster::new(
+        &[node("n1", "4", "8Gi")],
+        &[pod("default", "web", "1", "1Gi")],
+    );
+    let (jh, ctl, mut rx) = cluster.start();
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/web".into(),
+            node: "n1".into()
+        }
+    );
+    let path = "/api/v1/namespaces/default/pods/web/binding";
+    assert_eq!(
+        Cluster::calls(&cluster.router.pods, MockVerb::CreateSubresource, path),
+        1
+    );
+    let ctx = RequestContext::new(Identity::anonymous());
+    let stored = cluster
+        .router
+        .pods
+        .get_subresource(
+            &ctx,
+            &ObjectRef::namespaced(PodObject::gvr(), "default", "web"),
+            &Subresource::Binding,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let binding = BindingObject::decode(&stored.body).unwrap();
+    assert_eq!(binding.0.target.kind, "Node");
+    assert_eq!(binding.0.target.name, "n1");
+    assert_eq!(binding.0.metadata.uid, "uid-default-web");
+    settle().await;
+    let events = cluster.events().await;
+    assert_eq!(
+        events,
+        vec![(
+            "Normal".to_owned(),
+            "Scheduled".to_owned(),
+            "Successfully assigned default/web to n1".to_owned()
+        )]
+    );
+    let stats = stop(jh, &ctl).await;
+    assert_eq!((stats.bound, stats.bind_failures, stats.cycles), (1, 0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn e2e_bind_failure_rolls_back_and_retries_after_backoff() {
+    let cluster = Cluster::new(
+        &[node("n1", "1", "2Gi")],
+        &[pod("default", "web", "800m", "1Gi")],
+    );
+    let path = "/api/v1/namespaces/default/pods/web/binding";
+    cluster
+        .router
+        .pods
+        .inject_error(path, ClientError::transport("connection reset"));
+    let (jh, ctl, mut rx) = cluster.start();
+    match next(&mut rx).await {
+        SchedulerEvent::BindFailed { pod, message } => {
+            assert_eq!(pod, "default/web");
+            assert!(message.contains("connection reset"), "{message}");
+        }
+        other => panic!("expected BindFailed, got {other:?}"),
+    }
+    // Retried after the 1s backoff (forget_pod freed the 800m on n1).
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/web".into(),
+            node: "n1".into()
+        }
+    );
+    assert_eq!(
+        Cluster::calls(&cluster.router.pods, MockVerb::CreateSubresource, path),
+        2
+    );
+    settle().await;
+    let mut reasons: Vec<String> = cluster.events().await.into_iter().map(|e| e.1).collect();
+    reasons.sort();
+    assert_eq!(reasons, vec!["FailedScheduling", "Scheduled"]);
+    let stats = stop(jh, &ctl).await;
+    assert_eq!((stats.bound, stats.bind_failures), (1, 1));
+    assert_eq!(stats.backoff_timer_fires, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn e2e_unschedulable_patches_condition_then_schedules_on_node_add_without_timers() {
+    let cluster = Cluster::new(
+        &[node("tiny", "500m", "1Gi")],
+        &[pod("default", "big", "2", "1Gi")],
+    );
+    let (jh, ctl, mut rx) = cluster.start();
+    let msg = "0/1 nodes are available: 1 Insufficient cpu.";
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Unschedulable {
+            pod: "default/big".into(),
+            message: msg.into()
+        }
+    );
+    let patches: Vec<_> = cluster
+        .router
+        .pods
+        .recorded_calls()
+        .into_iter()
+        .filter(|c| c.verb == MockVerb::PatchSubresource)
+        .collect();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        patches[0].path,
+        "/api/v1/namespaces/default/pods/big/status"
+    );
+    assert_eq!(patches[0].patch_type, Some(PatchType::StrategicMergePatch));
+    let body = status_body(&cluster, "big").await;
+    assert!(
+        body.starts_with("{\"metadata\":{\"uid\":\"uid-default-big\",\"resourceVersion\":\""),
+        "uid + resourceVersion preconditions: {body}"
+    );
+    assert!(body.contains("\"reason\":\"Unschedulable\""), "{body}");
+    assert_eq!(
+        cluster.events().await,
+        vec![(
+            "Warning".to_owned(),
+            "FailedScheduling".to_owned(),
+            msg.to_owned()
+        )]
+    );
+    // The pod waits in unschedulableQ with no timer armed while time passes.
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let big = node("big-node", "8", "16Gi");
+    assert!(
+        cluster
+            .node_watch
+            .push_event(ClientWatchEvent::Added(raw(&NodeObject(big))))
+    );
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/big".into(),
+            node: "big-node".into()
+        }
+    );
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(stats.backoff_timer_fires, 0, "zero timer polls");
+    assert_eq!((stats.cycles, stats.unschedulable, stats.bound), (2, 1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn e2e_blocking_pod_delete_requeues_immediately() {
+    let blocker = on_node(
+        with_host_port(pod("default", "blocker", "1m", "1Mi"), 80),
+        "n1",
+    );
+    let waiting = with_host_port(pod("default", "waiting", "1m", "1Mi"), 80);
+    let cluster = Cluster::new(&[node("n1", "4", "8Gi")], &[blocker.clone(), waiting]);
+    let (jh, ctl, mut rx) = cluster.start();
+    assert!(matches!(
+        next(&mut rx).await,
+        SchedulerEvent::Unschedulable { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let mut gone = blocker;
+    gone.metadata.resource_version = "50".to_owned();
+    assert!(
+        cluster
+            .pod_watch
+            .push_event(ClientWatchEvent::Deleted(raw(&PodObject(gone))))
+    );
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/waiting".into(),
+            node: "n1".into()
+        }
+    );
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(stats.backoff_timer_fires, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn e2e_priority_order_binds_highest_priority_first() {
+    let pods = [
+        with_priority(pod("default", "low", "600m", "64Mi"), 1),
+        with_priority(pod("default", "high", "600m", "64Mi"), 1000),
+        with_priority(pod("default", "mid", "600m", "64Mi"), 50),
+    ];
+    let cluster = Cluster::new(&[node("n1", "1", "4Gi")], &pods);
+    let (jh, ctl, mut rx) = cluster.start();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.push(next(&mut rx).await);
+    }
+    assert!(seen.contains(&SchedulerEvent::Bound {
+        pod: "default/high".into(),
+        node: "n1".into()
+    }));
+    let unschedulable = seen
+        .iter()
+        .filter(|e| matches!(e, SchedulerEvent::Unschedulable { .. }))
+        .count();
+    assert_eq!(unschedulable, 2);
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(stats.bound, 1);
+}
+
+/// Stored `pods/<name>/status` patch body (the mock keeps the last patch).
+async fn status_body(cluster: &Cluster, name: &str) -> String {
+    let ctx = RequestContext::new(Identity::anonymous());
+    let raw = cluster
+        .router
+        .pods
+        .get_subresource(
+            &ctx,
+            &ObjectRef::namespaced(PodObject::gvr(), "default", name),
+            &Subresource::Status,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    String::from_utf8(raw.body.as_slice().to_vec()).unwrap()
+}
+
+fn binding_calls(cluster: &Cluster) -> usize {
+    Cluster::calls(
+        &cluster.router.pods,
+        MockVerb::CreateSubresource,
+        "/binding",
+    )
+}
+
+// ============================================================================
+// Review regressions (P1 merge blockers / P2 findings)
+// ============================================================================
+
+/// P1-1: the first cycle runs only after the full listed state is applied
+/// (lister seeding), even with a capacity-1 subscription and the pending pod
+/// listed before the bound pod that holds the last CPU and the hostPort.
+#[tokio::test(start_paused = true)]
+async fn e2e_first_cycle_waits_for_full_seed_even_with_capacity_one() {
+    let pending = with_host_port(pod("default", "a-pending", "1", "64Mi"), 80);
+    let bound = on_node(
+        with_host_port(pod("default", "z-bound", "1", "64Mi"), 80),
+        "n1",
+    );
+    let cluster = Cluster::new(&[node("n1", "1", "4Gi")], &[pending, bound]);
+    let options = SchedulerOptions {
+        subscription_capacity: 1,
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+    match next(&mut rx).await {
+        SchedulerEvent::Unschedulable { pod, message } => {
+            assert_eq!(pod, "default/a-pending");
+            // NodePorts runs before NodeResourcesFit and short-circuits.
+            assert_eq!(
+                message,
+                "0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports."
+            );
+        }
+        other => panic!("expected Unschedulable, got {other:?}"),
+    }
+    assert_eq!(binding_calls(&cluster), 0, "the pending pod never binds");
+    let stats = stop(jh, &ctl).await;
+    assert_eq!((stats.bound, stats.unschedulable), (0, 1));
+}
+
+/// P1-1 (core): seeding + per-key `resourceVersion` / UID admission.
+#[test]
+fn core_seed_snapshot_then_idempotent_deltas_by_rv_and_uid() {
+    let (mut c, clock) = core();
+    let n1 = node("n1", "1", "4Gi");
+    let ghost = pod("default", "ghost", "1", "1Mi");
+    let pending = with_host_port(pod("default", "a-pending", "1", "64Mi"), 80);
+    let bound = on_node(
+        with_host_port(pod("default", "z-bound", "1", "64Mi"), 80),
+        "n1",
+    );
+    let list_rv = next_rv();
+    c.seed_nodes(&[Arc::new(NodeObject(n1.clone()))], &list_rv);
+    c.seed_pods(
+        &[
+            Arc::new(PodObject(pending)),
+            Arc::new(PodObject(bound.clone())),
+        ],
+        &list_rv,
+    );
+    assert!(unschedulable_message(&mut c).contains("free ports"));
+    // Stale replays are dropped.
+    assert!(
+        !c.on_pod_event(&added(PodObject(ghost))),
+        "older than the list and absent from it: deleted since"
+    );
+    assert!(!c.on_pod_event(&added(PodObject(bound.clone()))), "same RV");
+    assert!(!c.on_node_event(&added(NodeObject(n1))), "same RV");
+    let mut previous = bound.clone();
+    previous.metadata.uid = "uid-previous".to_owned();
+    assert!(
+        !c.on_pod_event(&deleted(PodObject(previous))),
+        "delete of another incarnation"
+    );
+    assert!(c.snapshot().pod_info("default/z-bound").is_some());
+    // A real delete applies and frees the node.
+    clock.advance(Duration::from_secs(20));
+    assert!(c.on_pod_event(&deleted(PodObject(bump(bound)))));
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+    c.snapshot().verify_indexes().unwrap();
+}
+
+/// P1-2: bind completions carry `(uid, attempt)`; late results for a
+/// deleted-and-recreated pod (or a superseded attempt) change nothing.
+#[test]
+fn core_late_bind_results_never_touch_a_recreated_pod() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    let a = pod("ns", "web", "800m", "1Gi");
+    add_pod(&mut c, a.clone());
+    let CycleOutcome::Bind(req_a) = c.schedule_one().unwrap() else {
+        panic!("A binds")
+    };
+    // A is deleted and recreated as B (same key, new UID) mid-bind.
+    assert!(c.on_pod_event(&deleted(PodObject(bump(a)))));
+    let mut b = pod("ns", "web", "800m", "1Gi");
+    b.metadata.uid = "uid-ns-web-2".to_owned();
+    add_pod(&mut c, b);
+    let CycleOutcome::Bind(req_b) = c.schedule_one().unwrap() else {
+        panic!("B binds")
+    };
+    assert_ne!(req_a.attempt, req_b.attempt);
+    assert!(!c.on_bind_result(&req_a.key, &req_a.uid, req_a.attempt, BindOutcome::Failed));
+    assert!(!c.on_bind_result(&req_a.key, &req_a.uid, req_a.attempt, BindOutcome::Bound));
+    assert!(!c.on_bind_result(&req_b.key, &req_b.uid, req_a.attempt, BindOutcome::Failed));
+    assert!(c.snapshot().is_assumed("ns/web"));
+    assert_eq!(
+        &*c.snapshot().pod_info("ns/web").unwrap().uid,
+        "uid-ns-web-2"
+    );
+    let n1 = c.snapshot().node_id("n1").unwrap();
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 800);
+    assert_eq!(
+        c.bind_ticket("ns/web"),
+        Some(("uid-ns-web-2", req_b.attempt))
+    );
+    assert_eq!(c.queue().location("ns/web"), Some(QueueLocation::Binding));
+    // B's own failure applies.
+    assert!(c.on_bind_result(&req_b.key, &req_b.uid, req_b.attempt, BindOutcome::Failed));
+    assert!(!c.snapshot().is_assumed("ns/web"));
+    assert_eq!(c.queue().location("ns/web"), Some(QueueLocation::Backoff));
+    c.snapshot().verify_indexes().unwrap();
+}
+
+/// P1-3: terminating unassigned pods release their assumption at once;
+/// ambiguous binds hold the assumption until the TTL (or confirmation).
+#[test]
+fn core_terminating_pods_release_assumptions_and_unknown_binds_expire() {
+    let (mut c, clock) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    let n1 = c.snapshot().node_id("n1").unwrap();
+    let a = pod("ns", "a", "800m", "1Gi");
+    add_pod(&mut c, a.clone());
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("binds")
+    };
+    let mut dying = bump(a);
+    dying.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1_700_000_000));
+    add_pod(&mut c, dying);
+    assert!(!c.snapshot().is_assumed("ns/a"));
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 0);
+    assert_eq!((c.pending_len(), c.queue().len()), (0, 0));
+    assert_eq!(c.bind_ticket("ns/a"), None);
+    assert!(!c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Bound));
+    // A never-assumed terminating pod leaves the queue too.
+    let b = pod("ns", "b", "1m", "1Mi");
+    add_pod(&mut c, b.clone());
+    assert_eq!(c.queue().location("ns/b"), Some(QueueLocation::Active));
+    let mut dying_b = bump(b);
+    dying_b.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1_700_000_000));
+    add_pod(&mut c, dying_b);
+    assert_eq!(c.queue().location("ns/b"), None);
+
+    // Unknown bind outcome: assumption held for `assume_ttl` (30s).
+    add_pod(&mut c, pod("ns", "u", "800m", "1Gi"));
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("binds")
+    };
+    assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Unknown));
+    assert!(c.snapshot().is_assumed("ns/u"));
+    assert_eq!(c.next_assume_deadline(), Some(Duration::from_secs(30)));
+    clock.advance(Duration::from_secs(29));
+    assert_eq!(c.expire_assumed(), 0);
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(c.expire_assumed(), 1);
+    assert!(!c.snapshot().is_assumed("ns/u"));
+    assert_eq!(c.queue().location("ns/u"), Some(QueueLocation::Backoff));
+    // Informer confirmation before the TTL cancels the expiry.
+    clock.advance(Duration::from_secs(5));
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("retry binds")
+    };
+    assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Unknown));
+    add_pod(&mut c, on_node(pod("ns", "u", "800m", "1Gi"), "n1"));
+    assert_eq!(c.next_assume_deadline(), None);
+    clock.advance(Duration::from_secs(60));
+    assert_eq!(c.expire_assumed(), 0);
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 800);
+    c.snapshot().verify_indexes().unwrap();
+}
+
+/// P1-3: BindDone is handled before (and independently of) the Event.
+#[tokio::test(start_paused = true)]
+async fn e2e_bind_done_is_not_delayed_by_event_writes() {
+    let mut cluster = Cluster::new(
+        &[node("n1", "4", "8Gi")],
+        &[pod("default", "web", "1", "1Gi")],
+    );
+    let gate = Arc::new(Semaphore::new(0));
+    cluster.router.event_gate = Some(Arc::clone(&gate));
+    let (jh, ctl, mut rx) = cluster.start();
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/web".into(),
+            node: "n1".into()
+        }
+    );
+    assert!(cluster.events().await.is_empty(), "Event still blocked");
+    gate.add_permits(16);
+    settle().await;
+    let reasons: Vec<String> = cluster.events().await.into_iter().map(|e| e.1).collect();
+    assert_eq!(reasons, vec!["Scheduled"]);
+    stop(jh, &ctl).await;
+}
+
+/// P1-3: an ambiguous bind error with an unobservable pod keeps the
+/// assumption until the TTL, then the pod is retried.
+#[tokio::test(start_paused = true)]
+async fn e2e_ambiguous_bind_keeps_assumption_until_ttl_then_retries() {
+    let cluster = Cluster::new(
+        &[node("n1", "1", "2Gi")],
+        &[pod("default", "web", "800m", "1Gi")],
+    );
+    let pods = &cluster.router.pods;
+    pods.inject_error(
+        "/api/v1/namespaces/default/pods/web/binding",
+        ClientError::timeout("deadline exceeded"),
+    );
+    pods.inject_error(
+        "/api/v1/namespaces/default/pods/web",
+        ClientError::transport("apiserver unreachable"),
+    );
+    let (jh, ctl, mut rx) = cluster.start();
+    match next(&mut rx).await {
+        SchedulerEvent::BindUnknown { pod, message } => {
+            assert_eq!(pod, "default/web");
+            assert!(message.contains("deadline exceeded"), "{message}");
+        }
+        other => panic!("expected BindUnknown, got {other:?}"),
+    }
+    tokio::time::advance(Duration::from_secs(20)).await;
+    settle().await;
+    assert_eq!(binding_calls(&cluster), 1, "assumption held: no retry yet");
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/web".into(),
+            node: "n1".into()
+        }
+    );
+    assert_eq!(binding_calls(&cluster), 2);
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(
+        (
+            stats.bind_unknown,
+            stats.assume_expirations,
+            stats.bound,
+            stats.bind_failures
+        ),
+        (1, 1, 1, 0)
+    );
+}
+
+#[test]
+fn bind_verdict_and_report_currency_rules() {
+    let bound = on_node(pod("ns", "a", "1", "1Gi"), "n1");
+    assert_eq!(
+        bind_verdict(Some(&bound), "uid-ns-a", "n1"),
+        BindVerdict::Bound
+    );
+    assert_eq!(
+        bind_verdict(Some(&bound), "uid-ns-a", "n2"),
+        BindVerdict::NotBound
+    );
+    assert_eq!(
+        bind_verdict(Some(&bound), "uid-other", "n1"),
+        BindVerdict::NotBound
+    );
+    assert_eq!(bind_verdict(None, "uid-ns-a", "n1"), BindVerdict::NotBound);
+    let pending = pod("ns", "a", "1", "1Gi");
+    assert!(report_is_current(Some(&pending), &pending));
+    assert!(!report_is_current(Some(&bump(pending.clone())), &pending));
+    assert!(!report_is_current(Some(&bound), &pending));
+    let mut recreated = pending.clone();
+    recreated.metadata.uid = "uid-new".to_owned();
+    assert!(!report_is_current(Some(&recreated), &pending));
+    assert!(!report_is_current(None, &pending));
+}
+
+/// P1-4: informers List / Watch with the scheduler's request context
+/// (default `system:kube-scheduler`, or the `with_context` override).
+#[tokio::test(start_paused = true)]
+async fn e2e_informers_list_and_watch_with_scheduler_identity() {
+    for custom in [false, true] {
+        let cluster = Cluster::new(
+            &[node("n1", "4", "8Gi")],
+            &[pod("default", "web", "1", "1Gi")],
+        );
+        let expect = if custom {
+            Identity::new("system:custom-scheduler")
+        } else {
+            Identity::kube_scheduler()
+        };
+        let ctx = custom.then(|| RequestContext::new(expect.clone()));
+        let (jh, ctl, mut rx) = cluster.start_with(SchedulerOptions::default(), ctx);
+        assert!(matches!(next(&mut rx).await, SchedulerEvent::Bound { .. }));
+        settle().await;
+        for mock in cluster.router.informer_mocks() {
+            let calls = mock.recorded_calls();
+            assert!(calls.iter().any(|c| c.verb == MockVerb::List));
+            assert!(calls.iter().any(|c| c.verb == MockVerb::Watch));
+            for c in calls
+                .iter()
+                .filter(|c| matches!(c.verb, MockVerb::List | MockVerb::Watch))
+            {
+                assert_eq!(c.identity, expect, "{:?} {}", c.verb, c.path);
+            }
+        }
+        let bind = cluster
+            .router
+            .pods
+            .recorded_calls()
+            .into_iter()
+            .find(|c| c.verb == MockVerb::CreateSubresource)
+            .unwrap();
+        assert_eq!(bind.identity, expect);
+        stop(jh, &ctl).await;
+    }
+}
+
+/// P1-5: in-place resize — charge max(spec, allocated, actual) per
+/// resource, container- and pod-level.
+#[test]
+fn core_in_place_resize_charges_max_of_spec_allocated_and_actual() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "2", "8Gi"));
+    // Spec shrunk to 500m, kubelet still has 1500m allocated.
+    let mut running = on_node(pod("ns", "resized", "500m", "64Mi"), "n1");
+    running.status.container_statuses = vec![ContainerStatus {
+        name: "app".to_owned(),
+        allocated_resources: Some(qmap(&[("cpu", "1500m")])),
+        ..ContainerStatus::default()
+    }];
+    add_pod(&mut c, running);
+    let n1 = c.snapshot().node_id("n1").unwrap();
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 1500);
+    add_pod(&mut c, pod("ns", "new", "1", "64Mi"));
+    assert!(unschedulable_message(&mut c).contains("Insufficient cpu"));
+
+    let mut p = pod("ns", "p", "1", "1Gi");
+    p.status.container_statuses = vec![ContainerStatus {
+        name: "app".to_owned(),
+        resources: Some(Box::new(ResourceRequirements {
+            requests: Some(qmap(&[("memory", "2Gi")])),
+            ..ResourceRequirements::default()
+        })),
+        ..ContainerStatus::default()
+    }];
+    p.status.allocated_resources = Some(qmap(&[("cpu", "3")]));
+    let input = pod_to_input(&p);
+    assert_eq!(
+        input.containers[0].status_requests,
+        vec![("memory".to_owned(), (2i128 << 30) * 1000)]
+    );
+    assert_eq!(input.status_pod_requests, vec![("cpu".to_owned(), 3000)]);
+}
+
+/// P1-6: exact i128 quantities (`9Pi != 10Pi`), negatives rejected at the
+/// kernel boundary.
+#[test]
+fn core_exact_quantities_and_negative_amounts() {
+    assert_eq!(quantity_milli(&q("9Pi")), 9 * (1i128 << 50) * 1000);
+    assert!(quantity_milli(&q("9Pi")) < quantity_milli(&q("10Pi")));
+    assert_eq!(quantity_milli(&q("1n")), 1, "MilliValue rounds up");
+    assert_eq!(quantity_milli(&q("-1n")), -1, "away from zero, sign kept");
+    let (mut c, _) = core();
+    add_node(&mut c, node("huge", "64", "9Pi"));
+    add_pod(&mut c, pod("ns", "too-big", "1", "10Pi"));
+    assert!(unschedulable_message(&mut c).contains("Insufficient memory"));
+    add_pod(&mut c, pod("ns", "fits", "1", "8Pi"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("huge"));
+    add_pod(&mut c, pod("ns", "neg", "-1", "1Mi"));
+    match c.schedule_one().unwrap() {
+        CycleOutcome::Error(e) => assert!(e.message.contains("negative"), "{}", e.message),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    assert_eq!(c.queue().location("ns/neg"), Some(QueueLocation::Backoff));
+    add_node(&mut c, node("bad", "-4", "8Gi"));
+    assert!(c.snapshot().node_id("bad").is_none());
+    assert_eq!(c.invalid_objects(), 2);
+}
+
+/// P1-7: nominated pods (by UID) reserve their node for pods of lower or
+/// equal priority (two-pass Filter); clearing the nomination frees it.
+#[test]
+fn core_nominated_pods_reserve_their_node() {
+    let (mut c, clock) = core();
+    add_node(&mut c, node("n1", "1", "4Gi"));
+    let mut nominee = with_priority(pod("ns", "nominee", "1", "64Mi"), 10);
+    nominee.spec.node_selector = Some(smap(&[("never", "true")]));
+    nominee.status.nominated_node_name = "n1".to_owned();
+    add_pod(&mut c, nominee.clone());
+    assert_eq!(c.snapshot().nominated_node("uid-ns-nominee"), Some("n1"));
+    assert!(unschedulable_message(&mut c).contains("node affinity"));
+    add_pod(&mut c, pod("ns", "low", "1", "64Mi"));
+    assert!(unschedulable_message(&mut c).contains("Insufficient cpu"));
+    let mut cleared = bump(nominee.clone());
+    cleared.status.nominated_node_name.clear();
+    add_pod(&mut c, cleared);
+    assert_eq!(c.snapshot().num_nominated(), 0);
+    clock.advance(Duration::from_secs(20));
+    c.queue_mut().flush_unschedulable();
+    assert!(unschedulable_message(&mut c).contains("node affinity"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+
+    // A higher-priority pod is not blocked by a lower-priority nominee.
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "4Gi"));
+    add_pod(&mut c, nominee);
+    assert!(unschedulable_message(&mut c).contains("node affinity"));
+    add_pod(&mut c, with_priority(pod("ns", "vip", "1", "64Mi"), 100));
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+}
+
+/// Anti-affinity term as the apiserver stores it after creation: the
+/// `labelSelector` already carries the merged `matchLabelKeys`
+/// requirements (`admitted_rev In (rev)`), and `matchLabelKeys` is kept.
+fn admitted_anti_affinity(mut p: Pod, app: &str, admitted_rev: &str) -> Pod {
+    p.spec.affinity = Some(Box::new(Affinity {
+        pod_anti_affinity: Some(Box::new(PodAntiAffinity {
+            required_during_scheduling_ignored_during_execution: vec![PodAffinityTerm {
+                label_selector: Some(Box::new(LabelSelector {
+                    match_labels: Some(smap(&[("app", app)])),
+                    match_expressions: vec![LabelSelectorRequirement {
+                        key: "rev".to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec![admitted_rev.to_owned()],
+                    }],
+                })),
+                topology_key: "kubernetes.io/hostname".to_owned(),
+                match_label_keys: vec!["rev".to_owned()],
+                ..PodAffinityTerm::default()
+            }],
+            preferred_during_scheduling_ignored_during_execution: Vec::new(),
+        })),
+        ..Affinity::default()
+    }));
+    p
+}
+
+/// R3 P1.8: the admitted `labelSelector` is consumed verbatim — the
+/// scheduler never re-merges `matchLabelKeys` from mutable current labels,
+/// neither for a seeded (restarted) bound pod nor on a pending pod's first
+/// enqueue. Seeded pod: admitted `rev In (v1)`, `matchLabelKeys: [rev]`,
+/// current label `rev=v2` -> still excludes `rev=v1` peers (no contradictory
+/// `rev In (v2)` appended, which would match nothing).
+#[test]
+fn core_admitted_label_selector_consumed_verbatim_on_restart_and_relabel() {
+    let (mut c, _) = core();
+    for n in ["n1", "n2"] {
+        add_node(&mut c, node(n, "4", "8Gi"));
+    }
+    // Restart: the bound pod is seeded with its *current* label rev=v2.
+    let db = admitted_anti_affinity(
+        labeled(
+            labeled(
+                on_node(pod("ns", "db-0", "100m", "64Mi"), "n1"),
+                "app",
+                "db",
+            ),
+            "rev",
+            "v2",
+        ),
+        "db",
+        "v1",
+    );
+    c.seed_pods(&[Arc::new(PodObject(db))], "1");
+    let pinned = |name: &str, rev: &str| {
+        let mut p = labeled(
+            labeled(pod("ns", name, "100m", "64Mi"), "app", "db"),
+            "rev",
+            rev,
+        );
+        p.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "n1")]));
+        p
+    };
+    add_pod(&mut c, pinned("p1", "v1"));
+    assert!(
+        unschedulable_message(&mut c).contains("anti-affinity"),
+        "admitted rev In (v1) still excludes rev=v1 peers"
+    );
+    add_pod(&mut c, pinned("p2", "v2"));
+    assert_eq!(
+        cycle(&mut c).as_deref(),
+        Some("n1"),
+        "rev=v2 is not selected by the admitted selector"
+    );
+
+    // First enqueue of a pending pod: its own admitted selector (rev In v1)
+    // is used verbatim even though its current label is rev=v2.
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "4", "8Gi"));
+    add_pod(
+        &mut c,
+        labeled(
+            labeled(on_node(pod("ns", "old", "1m", "1Mi"), "n1"), "app", "db"),
+            "rev",
+            "v1",
+        ),
+    );
+    let mut q = admitted_anti_affinity(
+        labeled(
+            labeled(pod("ns", "q", "1m", "1Mi"), "app", "db"),
+            "rev",
+            "v2",
+        ),
+        "db",
+        "v1",
+    );
+    q.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "n1")]));
+    add_pod(&mut c, q);
+    assert!(unschedulable_message(&mut c).contains("anti-affinity"));
+}
+
+/// P1-9: a report whose pod changed while it was in flight is dropped
+/// without a status patch.
+#[tokio::test(start_paused = true)]
+async fn e2e_obsolete_unschedulable_report_is_dropped_without_patch() {
+    let big = pod("default", "big", "2", "1Gi");
+    let mut cluster = Cluster::new(&[node("tiny", "500m", "1Gi")], std::slice::from_ref(&big));
+    let gate = Arc::new(Semaphore::new(0));
+    cluster.router.event_gate = Some(Arc::clone(&gate));
+    let (jh, ctl, mut rx) = cluster.start();
+    settle().await;
+    let mut held = bump(big);
+    held.spec.scheduling_gates = vec![PodSchedulingGate {
+        name: "hold".to_owned(),
+    }];
+    assert!(
+        cluster
+            .pod_watch
+            .push_event(ClientWatchEvent::Modified(raw(&PodObject(held))))
+    );
+    settle().await;
+    gate.add_permits(16);
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::ReportObsolete {
+            pod: "default/big".into()
+        }
+    );
+    assert_eq!(
+        Cluster::calls(&cluster.router.pods, MockVerb::PatchSubresource, "/status"),
+        0
+    );
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(
+        (
+            stats.unschedulable,
+            stats.obsolete_reports,
+            stats.status_patches
+        ),
+        (1, 1, 0)
+    );
+}
+
+/// P2-1: `MostAllocated` strategy via options; system-default spread from
+/// a matching Service and from the controlling ReplicaSet.
+#[test]
+fn core_scoring_strategy_and_system_default_spread() {
+    let options = SchedulerOptions {
+        kernel: SchedulerConfig {
+            scoring_strategy: ResourceScoringStrategy::MostAllocated,
+            ..SchedulerConfig::default()
+        },
+        ..SchedulerOptions::default()
+    };
+    let mut c = SchedulerCore::new(&options, FakeClock::new());
+    add_node(&mut c, node("busy", "4", "8Gi"));
+    add_node(&mut c, node("idle", "4", "8Gi"));
+    add_pod(&mut c, on_node(pod("ns", "x", "2", "4Gi"), "busy"));
+    add_pod(&mut c, pod("ns", "p", "1", "1Gi"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("busy"));
+
+    let (mut c, _) = core();
+    for n in ["n1", "n2"] {
+        add_node(&mut c, node(n, "64", "256Gi"));
+    }
+    for i in 0..2 {
+        let p = labeled(
+            pod("default", &format!("web-{i}"), "1m", "1Mi"),
+            "app",
+            "web",
+        );
+        add_pod(&mut c, on_node(p, "n1"));
+    }
+    let mut svc = Service::default();
+    svc.metadata.namespace = "default".to_owned();
+    svc.metadata.name = "web".to_owned();
+    svc.spec.selector = Some(smap(&[("app", "web")]));
+    assert!(c.on_spread_source_event(&SpreadSourceEvent::Service(added(ServiceObject(svc)))));
+    add_pod(
+        &mut c,
+        labeled(pod("default", "web-new", "1m", "1Mi"), "app", "web"),
+    );
+    assert_eq!(cycle(&mut c).as_deref(), Some("n2"));
+
+    let mut rs = ReplicaSet::default();
+    rs.metadata.namespace = "default".to_owned();
+    rs.metadata.name = "api-rs".to_owned();
+    rs.spec.selector = selector("app", "api");
+    assert!(c.on_spread_source_event(&SpreadSourceEvent::ReplicaSet(added(ReplicaSetObject(rs)))));
+    let owned = |name: &str| {
+        let mut p = labeled(pod("default", name, "1m", "1Mi"), "app", "api");
+        p.metadata.owner_references = vec![OwnerReference {
+            api_version: "apps/v1".to_owned(),
+            kind: "ReplicaSet".to_owned(),
+            name: "api-rs".to_owned(),
+            uid: "uid-rs".to_owned(),
+            controller: Some(true),
+            block_owner_deletion: None,
+        }];
+        p
+    };
+    for i in 0..2 {
+        add_pod(&mut c, on_node(owned(&format!("api-{i}")), "n2"));
+    }
+    add_pod(&mut c, owned("api-new"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+}
+
+/// P2-2: Namespace and Node deletions wake affinity waiters; status-only
+/// updates (e.g. the scheduler's own condition patch) do not requeue.
+#[test]
+fn core_deletes_wake_waiters_and_status_updates_do_not_requeue() {
+    let (mut c, clock) = core();
+    add_node(&mut c, node("n1", "4", "8Gi"));
+    add_node(&mut c, node("n2", "4", "8Gi"));
+    let mut ns = Namespace::default();
+    ns.metadata.name = "other".to_owned();
+    ns.metadata.uid = "uid-ns-other".to_owned();
+    ns.metadata.resource_version = next_rv();
+    c.on_namespace_event(&added(NamespaceObject(ns.clone())));
+    let mut w = pod("ns", "w", "1m", "1Mi");
+    w.spec.affinity = Some(Box::new(Affinity {
+        pod_affinity: Some(Box::new(PodAffinity {
+            required_during_scheduling_ignored_during_execution: vec![PodAffinityTerm {
+                label_selector: selector("app", "cache"),
+                topology_key: "kubernetes.io/hostname".to_owned(),
+                ..PodAffinityTerm::default()
+            }],
+            preferred_during_scheduling_ignored_during_execution: Vec::new(),
+        })),
+        ..Affinity::default()
+    }));
+    add_pod(&mut c, w.clone());
+    assert!(unschedulable_message(&mut c).contains("affinity"));
+    assert_eq!(
+        c.queue().location("ns/w"),
+        Some(QueueLocation::Unschedulable)
+    );
+    let mut status_only = bump(w);
+    status_only.status.conditions.push(PodCondition {
+        type_: "PodScheduled".to_owned(),
+        status: "False".to_owned(),
+        reason: "Unschedulable".to_owned(),
+        ..PodCondition::default()
+    });
+    add_pod(&mut c, status_only);
+    assert_eq!(
+        c.queue().location("ns/w"),
+        Some(QueueLocation::Unschedulable)
+    );
+    clock.advance(Duration::from_secs(20));
+    assert!(c.on_namespace_event(&deleted(NamespaceObject(ns))));
+    assert_eq!(c.queue().location("ns/w"), Some(QueueLocation::Active));
+    assert!(unschedulable_message(&mut c).contains("affinity"));
+    clock.advance(Duration::from_secs(20));
+    c.on_node_event(&deleted(NodeObject(node("n2", "4", "8Gi"))));
+    assert_eq!(c.queue().location("ns/w"), Some(QueueLocation::Active));
+}
+
+/// P2-3: in-flight binds are bounded (cycles pause at the limit) and
+/// shutdown cancels + joins a blocked bind task.
+#[tokio::test(start_paused = true)]
+async fn e2e_in_flight_binds_are_bounded_and_shutdown_joins_tasks() {
+    let pods: Vec<Pod> = (0..3)
+        .map(|i| pod("default", &format!("p{i}"), "10m", "8Mi"))
+        .collect();
+    let options = SchedulerOptions {
+        max_in_flight_binds: 1,
+        ..SchedulerOptions::default()
+    };
+    let mut cluster = Cluster::new(&[node("n1", "4", "8Gi")], &pods);
+    let gate = Arc::new(Semaphore::new(0));
+    cluster.router.bind_gate = Some(Arc::clone(&gate));
+    let (jh, ctl, _rx) = cluster.start_with(options.clone(), None);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    settle().await;
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(stats.cycles, 1, "one bind slot: cycles paused");
+    assert_eq!(stats.bound, 0);
+
+    let cluster = Cluster::new(&[node("n1", "4", "8Gi")], &pods);
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+    for _ in 0..3 {
+        assert!(matches!(next(&mut rx).await, SchedulerEvent::Bound { .. }));
+    }
+    let stats = stop(jh, &ctl).await;
+    assert_eq!((stats.cycles, stats.bound), (3, 3));
+}
+
+/// P2-4: a bind failure patches `PodScheduled=False/SchedulerError`;
+/// transient patch errors are retried; Event failures are counted.
+#[tokio::test(start_paused = true)]
+async fn e2e_bind_failure_reports_scheduler_error_and_counts_write_failures() {
+    let cluster = Cluster::new(
+        &[node("n1", "1", "2Gi")],
+        &[pod("default", "web", "800m", "1Gi")],
+    );
+    let pods = &cluster.router.pods;
+    pods.inject_error(
+        "/api/v1/namespaces/default/pods/web/binding",
+        ClientError::codec("binding body rejected"),
+    );
+    pods.inject_error(
+        "/api/v1/namespaces/default/pods/web/status",
+        ClientError::transport("connection reset"),
+    );
+    cluster.router.rest.inject_error(
+        "/api/v1/namespaces/default/events",
+        ClientError::transport("events down"),
+    );
+    let (jh, ctl, mut rx) = cluster.start();
+    assert!(matches!(
+        next(&mut rx).await,
+        SchedulerEvent::BindFailed { .. }
+    ));
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/web".into(),
+            node: "n1".into()
+        }
+    );
+    settle().await;
+    let body = status_body(&cluster, "web").await;
+    assert!(body.contains("\"reason\":\"SchedulerError\""), "{body}");
+    assert!(body.contains("binding rejected: "), "{body}");
+    assert!(body.contains("\"uid\":\"uid-default-web\""), "{body}");
+    assert_eq!(
+        Cluster::calls(&cluster.router.pods, MockVerb::PatchSubresource, "/status"),
+        2,
+        "transient patch error retried"
+    );
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(
+        (
+            stats.bind_failures,
+            stats.status_patches,
+            stats.status_patch_failures,
+            stats.event_failures
+        ),
+        (1, 1, 0, 1)
+    );
+}
+
+/// P2-4: a permanently failing status patch is counted and reported.
+#[tokio::test(start_paused = true)]
+async fn e2e_failed_status_patch_is_counted_and_reported() {
+    let cluster = Cluster::new(
+        &[node("tiny", "500m", "1Gi")],
+        &[pod("default", "big", "2", "1Gi")],
+    );
+    cluster.router.pods.inject_error(
+        "/api/v1/namespaces/default/pods/big/status",
+        ClientError::codec("unsupported patch"),
+    );
+    let (jh, ctl, mut rx) = cluster.start();
+    match next(&mut rx).await {
+        SchedulerEvent::ReportFailed { pod, message } => {
+            assert_eq!(pod, "default/big");
+            assert!(message.contains("unsupported patch"), "{message}");
+        }
+        other => panic!("expected ReportFailed, got {other:?}"),
+    }
+    let stats = stop(jh, &ctl).await;
+    assert_eq!((stats.status_patch_failures, stats.status_patches), (1, 0));
+}
+
+fn with_node_affinity(
+    mut p: Pod,
+    required: Option<NodeSelectorTerm>,
+    preferred: Vec<PreferredSchedulingTerm>,
+) -> Pod {
+    p.spec.affinity = Some(Box::new(Affinity {
+        node_affinity: Some(Box::new(NodeAffinity {
+            required_during_scheduling_ignored_during_execution: required.map(|t| {
+                Box::new(NodeSelector {
+                    node_selector_terms: Some(vec![t]),
+                })
+            }),
+            preferred_during_scheduling_ignored_during_execution: preferred,
+        })),
+        ..Affinity::default()
+    }));
+    p
+}
+
+fn req(key: &str, op: &str, values: &[&str]) -> NodeSelectorRequirement {
+    NodeSelectorRequirement {
+        key: key.to_owned(),
+        operator: op.to_owned(),
+        values: values.iter().map(|v| (*v).to_owned()).collect(),
+    }
+}
+
+/// P2-5: NodeAffinity PreFilter conflict and PreScore error propagation.
+#[test]
+fn core_node_affinity_conflict_and_prescore_error() {
+    let (mut c, _) = core();
+    add_node(&mut c, label_node(node("n1", "4", "8Gi"), "gen", "3"));
+    add_node(&mut c, label_node(node("n2", "4", "8Gi"), "gen", "5"));
+    let conflict = with_node_affinity(
+        pod("ns", "conflict", "1m", "1Mi"),
+        Some(NodeSelectorTerm {
+            match_expressions: Vec::new(),
+            match_fields: vec![
+                req("metadata.name", "In", &["n1"]),
+                req("metadata.name", "In", &["n2"]),
+            ],
+        }),
+        Vec::new(),
+    );
+    add_pod(&mut c, conflict);
+    assert_eq!(
+        unschedulable_message(&mut c),
+        "0/2 nodes are available: pod affinity terms conflict."
+    );
+    let bad = with_node_affinity(
+        pod("ns", "bad-pref", "1m", "1Mi"),
+        None,
+        vec![PreferredSchedulingTerm {
+            weight: 10,
+            preference: NodeSelectorTerm {
+                match_expressions: vec![req("gen", "Gt", &["abc"])],
+                match_fields: Vec::new(),
+            },
+        }],
+    );
+    add_pod(&mut c, bad);
+    match c.schedule_one().unwrap() {
+        CycleOutcome::Error(e) => assert!(e.message.contains("PreScore"), "{}", e.message),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    assert_eq!(
+        c.queue().location("ns/bad-pref"),
+        Some(QueueLocation::Backoff)
+    );
+}
+
+/// P2-6: the compiled pod is cached per `(uid, resourceVersion, selector
+/// generation)`.
+#[test]
+fn core_reuses_compiled_pod_until_rv_or_selector_sources_change() {
+    let (mut c, clock) = core();
+    add_node(&mut c, node("tiny", "100m", "1Gi"));
+    let p = pod("default", "big", "1", "64Mi");
+    add_pod(&mut c, p.clone());
+    unschedulable_message(&mut c);
+    let first = Arc::clone(c.cached_pod_info("default/big").unwrap());
+    let retry = |c: &mut Core, clock: &FakeClock| {
+        clock.advance(Duration::from_secs(20));
+        c.queue_mut().flush_unschedulable();
+        unschedulable_message(c);
+        Arc::clone(c.cached_pod_info("default/big").unwrap())
+    };
+    assert!(Arc::ptr_eq(&first, &retry(&mut c, &clock)), "reused");
+    clock.advance(Duration::from_secs(20));
+    add_pod(&mut c, labeled(bump(p), "tier", "web"));
+    unschedulable_message(&mut c);
+    let second = Arc::clone(c.cached_pod_info("default/big").unwrap());
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "new resourceVersion recompiles"
+    );
+    let mut svc = Service::default();
+    svc.metadata.namespace = "default".to_owned();
+    svc.metadata.name = "web".to_owned();
+    svc.spec.selector = Some(smap(&[("tier", "web")]));
+    c.on_spread_source_event(&SpreadSourceEvent::Service(added(ServiceObject(svc))));
+    let third = retry(&mut c, &clock);
+    assert!(
+        !Arc::ptr_eq(&second, &third),
+        "selector generation recompiles"
+    );
+    assert!(third.spread_system_defaulted);
+}
+
+// ============================================================================
+// R3 review regressions
+// ============================================================================
+
+fn replica_set(name: &str, app: &str, uid: &str, rv: &str) -> ReplicaSet {
+    let mut rs = ReplicaSet::default();
+    rs.metadata.namespace = "default".to_owned();
+    rs.metadata.name = name.to_owned();
+    rs.metadata.uid = uid.to_owned();
+    rs.metadata.resource_version = rv.to_owned();
+    rs.spec.selector = selector("app", app);
+    rs
+}
+
+fn service(name: &str, app: &str, uid: &str, rv: &str) -> Service {
+    let mut svc = Service::default();
+    svc.metadata.namespace = "default".to_owned();
+    svc.metadata.name = name.to_owned();
+    svc.metadata.uid = uid.to_owned();
+    svc.metadata.resource_version = rv.to_owned();
+    svc.spec.selector = Some(smap(&[("app", app)]));
+    svc
+}
+
+fn rs_event(e: InformerEvent<ReplicaSetObject>) -> SpreadSourceEvent {
+    SpreadSourceEvent::ReplicaSet(e)
+}
+
+/// R3 P1.1: default-spread sources are admitted by `(uid, resourceVersion)`
+/// with the seed list RV as floor: a buffered stale `Added` never overwrites
+/// a newer seeded selector, a stale `Added` of an unknown key below the
+/// floor is dropped, and a late delete of another UID is ignored.
+#[test]
+fn r3_stale_spread_source_events_never_overwrite_seeded_selectors() {
+    let (mut c, _) = core();
+    for n in ["n1", "n2"] {
+        add_node(&mut c, node(n, "64", "256Gi"));
+    }
+    c.seed_spread_sources(
+        SpreadSourceKind::ReplicaSet,
+        [rs_event(added(ReplicaSetObject(replica_set(
+            "api-rs", "api", "uid-rs", "5000",
+        ))))],
+        "5000",
+    );
+    c.seed_spread_sources(
+        SpreadSourceKind::Service,
+        [SpreadSourceEvent::Service(added(ServiceObject(service(
+            "web", "web", "uid-svc", "5000",
+        ))))],
+        "5000",
+    );
+    // Buffered stale Added (older RV) with another selector: dropped.
+    let stale = replica_set("api-rs", "other", "uid-rs", "4000");
+    assert!(!c.on_spread_source_event(&rs_event(added(ReplicaSetObject(stale)))));
+    let stale_svc = service("web", "other", "uid-svc", "4000");
+    assert!(
+        !c.on_spread_source_event(&SpreadSourceEvent::Service(added(ServiceObject(stale_svc))))
+    );
+    // Unknown key, older than the seed list: deleted since -> dropped.
+    let gone = replica_set("gone-rs", "api", "uid-gone", "4500");
+    assert!(!c.on_spread_source_event(&rs_event(added(ReplicaSetObject(gone)))));
+    // Late delete of a previous incarnation: ignored.
+    let old = replica_set("api-rs", "api", "uid-rs-old", "4000");
+    assert!(!c.on_spread_source_event(&rs_event(deleted(ReplicaSetObject(old)))));
+
+    // The seeded selector (app=api) still drives the default spread.
+    let owned = |name: &str| {
+        let mut p = labeled(pod("default", name, "1m", "1Mi"), "app", "api");
+        p.metadata.owner_references = vec![OwnerReference {
+            api_version: "apps/v1".to_owned(),
+            kind: "ReplicaSet".to_owned(),
+            name: "api-rs".to_owned(),
+            uid: "uid-rs".to_owned(),
+            controller: Some(true),
+            block_owner_deletion: None,
+        }];
+        p
+    };
+    for i in 0..2 {
+        add_pod(&mut c, on_node(owned(&format!("api-{i}")), "n2"));
+    }
+    add_pod(&mut c, owned("api-new"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+    // A genuinely newer update still applies.
+    let newer = replica_set("api-rs", "other", "uid-rs", "6000");
+    assert!(c.on_spread_source_event(&rs_event(added(ReplicaSetObject(newer)))));
+}
+
+/// R3 P1.2: UID B upserted at the same `ns/name` while UID A is `Binding`
+/// (no separate Delete) releases A's queue entry, ticket and reservation and
+/// enters `activeQ` immediately.
+#[test]
+fn r3_uid_replacement_while_binding_requeues_new_incarnation_immediately() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    let n1 = c.snapshot().node_id("n1").unwrap();
+    add_pod(&mut c, pod("ns", "web", "800m", "1Gi"));
+    let CycleOutcome::Bind(req_a) = c.schedule_one().unwrap() else {
+        panic!("A binds")
+    };
+    assert_eq!(c.queue().location("ns/web"), Some(QueueLocation::Binding));
+    let mut b = pod("ns", "web", "800m", "1Gi");
+    b.metadata.uid = "uid-ns-web-b".to_owned();
+    add_pod(&mut c, b);
+    assert_eq!(c.queue().location("ns/web"), Some(QueueLocation::Active));
+    assert_eq!(c.bind_ticket("ns/web"), None);
+    assert!(!c.snapshot().is_assumed("ns/web"));
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 0);
+    let CycleOutcome::Bind(req_b) = c.schedule_one().unwrap() else {
+        panic!("B binds immediately (not stranded behind A's Binding state)")
+    };
+    assert_eq!(&*req_b.uid, "uid-ns-web-b");
+    assert_eq!(req_b.node, "n1");
+    // A's late completion is stale and never touches B.
+    assert!(!c.on_bind_result(&req_a.key, &req_a.uid, req_a.attempt, BindOutcome::Failed));
+    assert!(c.snapshot().is_assumed("ns/web"));
+    assert_eq!(c.snapshot().node_requested(n1).unwrap().0.milli_cpu, 800);
+    c.snapshot().verify_indexes().unwrap();
+}
+
+/// R3 P1.3: decode errors, every 5xx (incl. an unrecognized `502`), 429,
+/// transport / timeout / cancellation are ambiguous; argument errors and
+/// definite 4xx rejections are not.
+#[test]
+fn r3_bind_error_ambiguity_classification() {
+    let status = |code: i32, reason: &str| {
+        ClientError::from_status(Status {
+            status: "Failure".to_owned(),
+            code,
+            reason: reason.to_owned(),
+            message: format!("{code} {reason}"),
+            ..Status::default()
+        })
+    };
+    for e in [
+        ClientError::codec("decode Status: unexpected EOF"),
+        ClientError::transport("connection reset"),
+        ClientError::timeout("deadline exceeded"),
+        ClientError::cancelled("cancelled"),
+        status(502, "BadGateway"),
+        status(502, ""),
+        status(500, "InternalError"),
+        status(503, "ServiceUnavailable"),
+        status(504, "Timeout"),
+        status(599, "Whatever"),
+        status(429, "TooManyRequests"),
+    ] {
+        assert!(bind_error_is_ambiguous(&e), "{e:?}");
+    }
+    for e in [
+        ClientError::invalid_argument("bad name"),
+        status(409, "Conflict"),
+        status(404, "NotFound"),
+        status(403, "Forbidden"),
+        status(422, "Invalid"),
+    ] {
+        assert!(!bind_error_is_ambiguous(&e), "{e:?}");
+    }
+}
+
+/// Binding persisted server-side but the reply failed with `err`: the
+/// reconciliation `GET` observes the assignment and the bind counts as
+/// successful (capacity never released).
+async fn persisted_bind_with_error(err: ClientError) {
+    let p = pod("default", "web", "800m", "1Gi");
+    let mut cluster = Cluster::new(&[node("n1", "1", "2Gi")], std::slice::from_ref(&p));
+    let gate = Arc::new(Semaphore::new(0));
+    cluster.router.bind_gate = Some(Arc::clone(&gate));
+    cluster
+        .router
+        .pods
+        .inject_error("/api/v1/namespaces/default/pods/web/binding", err);
+    let (jh, ctl, mut rx) = cluster.start();
+    settle().await;
+    // The apiserver persisted the binding (the GET will observe it).
+    let bound = on_node(p, "n1");
+    cluster
+        .router
+        .pods
+        .seed_object(
+            &ObjectRef::namespaced(PodObject::gvr(), "default", "web"),
+            raw(&PodObject(bound)),
+        )
+        .unwrap();
+    gate.add_permits(16);
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/web".into(),
+            node: "n1".into()
+        }
+    );
+    assert_eq!(
+        Cluster::calls(&cluster.router.pods, MockVerb::Get, "/pods/web"),
+        1,
+        "reconciled with a GET"
+    );
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(
+        (stats.bound, stats.bind_failures, stats.bind_unknown),
+        (1, 0, 0)
+    );
+    assert_eq!(binding_calls(&cluster), 1, "never released / retried");
+}
+
+/// R3 P1.3: a response-decode error after a persisted bind is reconciled.
+#[tokio::test(start_paused = true)]
+async fn e2e_r3_decode_error_bind_is_reconciled_not_released() {
+    persisted_bind_with_error(ClientError::codec("decode Status: invalid protobuf")).await;
+}
+
+/// R3 P1.3: a `502` (unrecognized reason) after a persisted bind is
+/// reconciled.
+#[tokio::test(start_paused = true)]
+async fn e2e_r3_502_bind_is_reconciled_not_released() {
+    persisted_bind_with_error(ClientError::from_status(Status {
+        status: "Failure".to_owned(),
+        code: 502,
+        reason: "BadGateway".to_owned(),
+        message: "upstream connect error".to_owned(),
+        ..Status::default()
+    }))
+    .await;
+}
+
+/// R3 P1.3: a stalled reconciliation `GET` is bounded by `assume_ttl`, and
+/// the assumption deadline counts from the start of the reconciliation, so
+/// the 30s TTL fires (the pod is retried) even though the GET never returns.
+#[tokio::test(start_paused = true)]
+async fn e2e_r3_stalled_reconciliation_get_cannot_pin_the_assumption() {
+    let mut cluster = Cluster::new(
+        &[node("n1", "1", "2Gi")],
+        &[pod("default", "web", "800m", "1Gi")],
+    );
+    cluster.router.get_gate = Some(Arc::new(Semaphore::new(0)));
+    cluster.router.pods.inject_error(
+        "/api/v1/namespaces/default/pods/web/binding",
+        ClientError::timeout("deadline exceeded"),
+    );
+    let t0 = tokio::time::Instant::now();
+    let (jh, ctl, mut rx) = cluster.start();
+    match next(&mut rx).await {
+        SchedulerEvent::BindUnknown { pod, .. } => assert_eq!(pod, "default/web"),
+        other => panic!("expected BindUnknown, got {other:?}"),
+    }
+    let unknown_at = t0.elapsed();
+    assert!(
+        unknown_at >= Duration::from_secs(30) && unknown_at < Duration::from_secs(31),
+        "GET bounded by assume_ttl: {unknown_at:?}"
+    );
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/web".into(),
+            node: "n1".into()
+        }
+    );
+    // TTL counted from the start of the reconciliation: expiry at ~30s,
+    // then the 1s backoff, then the retry binds.
+    assert!(
+        t0.elapsed() < Duration::from_secs(33),
+        "assumption released at the 30s deadline: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(binding_calls(&cluster), 2);
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(
+        (stats.bind_unknown, stats.assume_expirations, stats.bound),
+        (1, 1, 1)
+    );
+}
+
+/// R3 P1.5: pod-level CPU + 3 GiB container memory + 1 GiB old pod-status
+/// memory is charged 3 GiB (per-resource max, no overwrite).
+#[test]
+fn r3_pod_level_cpu_does_not_undercharge_container_memory() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "8", "16Gi"));
+    let mut p = on_node(pod("ns", "p", "500m", "3Gi"), "n1");
+    p.spec.resources = Some(Box::new(ResourceRequirements {
+        requests: Some(qmap(&[("cpu", "2")])),
+        ..ResourceRequirements::default()
+    }));
+    p.status.allocated_resources = Some(qmap(&[("cpu", "1"), ("memory", "1Gi")]));
+    add_pod(&mut c, p);
+    let n1 = c.snapshot().node_id("n1").unwrap();
+    let (req, _) = c.snapshot().node_requested(n1).unwrap();
+    assert_eq!(req.memory, 3i128 << 30);
+    assert_eq!(req.milli_cpu, 2000);
+}
+
+/// R3 P1.6: a `10Pi` CPU request never passes Filter on a `9Pi` CPU node.
+#[test]
+fn r3_ten_pi_cpu_request_never_fits_nine_pi_cpu_node() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("huge", "9Pi", "8Gi"));
+    add_pod(&mut c, pod("ns", "ten", "10Pi", "1Mi"));
+    assert!(unschedulable_message(&mut c).contains("Insufficient cpu"));
+    add_pod(&mut c, pod("ns", "nine", "9Pi", "1Mi"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("huge"));
+}
+
+fn nominee(name: &str, node_name: &str, prio: i32, schedulable: bool) -> Pod {
+    let mut p = with_priority(pod("ns", name, "1", "64Mi"), prio);
+    if !schedulable {
+        p.spec.node_selector = Some(smap(&[("never", "true")]));
+    }
+    p.status.nominated_node_name = node_name.to_owned();
+    p
+}
+
+/// R3 P1.7: clearing, moving or deleting a nomination wakes the pods it
+/// blocked (no manual `flush_unschedulable`).
+#[test]
+fn r3_nomination_removal_wakes_blocked_pods_without_flush() {
+    for change in ["clear", "move", "delete"] {
+        let (mut c, clock) = core();
+        add_node(&mut c, node("n1", "1", "4Gi"));
+        add_node(&mut c, label_node(node("n2", "4", "4Gi"), "tier", "other"));
+        let nom = nominee("nominee", "n1", 10, false);
+        add_pod(&mut c, nom.clone());
+        assert!(unschedulable_message(&mut c).contains("node affinity"));
+        let mut low = pod("ns", "low", "1", "64Mi");
+        low.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "n1")]));
+        add_pod(&mut c, low);
+        assert!(unschedulable_message(&mut c).contains("Insufficient cpu"));
+        assert_eq!(
+            c.queue().location("ns/low"),
+            Some(QueueLocation::Unschedulable)
+        );
+        clock.advance(Duration::from_secs(20));
+        match change {
+            "clear" => {
+                let mut cleared = bump(nom);
+                cleared.status.nominated_node_name.clear();
+                add_pod(&mut c, cleared);
+            }
+            "move" => {
+                let mut moved = bump(nom);
+                moved.status.nominated_node_name = "n2".to_owned();
+                add_pod(&mut c, moved);
+            }
+            _ => assert!(c.on_pod_event(&deleted(PodObject(bump(nom))))),
+        }
+        assert_eq!(
+            c.queue().location("ns/low"),
+            Some(QueueLocation::Active),
+            "{change}: woken without flush_unschedulable"
+        );
+        assert_eq!(cycle(&mut c).as_deref(), Some("n1"), "{change}");
+    }
+}
+
+/// R3 P2.2: a failed bind of a nominated pod restores its nomination, so a
+/// lower-priority pod cannot steal the nominated capacity during backoff.
+#[test]
+fn r3_failed_bind_restores_nomination() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "4Gi"));
+    add_pod(&mut c, nominee("vip", "n1", 10, true));
+    assert_eq!(c.snapshot().nominated_node("uid-ns-vip"), Some("n1"));
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("nominee binds")
+    };
+    assert_eq!(req.node, "n1");
+    assert_eq!(
+        c.snapshot().num_nominated(),
+        0,
+        "assume drops the nomination"
+    );
+    assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Failed));
+    assert_eq!(c.snapshot().nominated_node("uid-ns-vip"), Some("n1"));
+    assert_eq!(c.queue().location("ns/vip"), Some(QueueLocation::Backoff));
+    add_pod(&mut c, pod("ns", "thief", "1", "64Mi"));
+    assert!(
+        unschedulable_message(&mut c).contains("Insufficient cpu"),
+        "nominated capacity stays reserved during backoff"
+    );
+    // Same after an ambiguous bind expires at its TTL.
+    let (mut c, clock) = core();
+    add_node(&mut c, node("n1", "1", "4Gi"));
+    add_pod(&mut c, nominee("vip", "n1", 10, true));
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("nominee binds")
+    };
+    assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Unknown));
+    clock.advance(Duration::from_secs(31));
+    assert_eq!(c.expire_assumed(), 1);
+    assert_eq!(c.snapshot().nominated_node("uid-ns-vip"), Some("n1"));
+}
+
+/// R3 P2.4: the Pod watch delivering `spec.nodeName == ticket node` before
+/// `BindDone` is the successful bind (reported once); the later completion
+/// is deduplicated, never counted stale.
+#[test]
+fn r3_watch_confirmed_bind_is_reported_once_and_completion_deduplicated() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    let p = pod("ns", "web", "800m", "1Gi");
+    add_pod(&mut c, p.clone());
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("binds")
+    };
+    add_pod(&mut c, on_node(p.clone(), "n1"));
+    let confirmed = c.take_watch_confirmed();
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(
+        (&*confirmed[0].key, confirmed[0].node.as_str()),
+        ("ns/web", "n1")
+    );
+    // A further watch update of the bound pod does not re-confirm.
+    add_pod(&mut c, on_node(p.clone(), "n1"));
+    assert!(c.take_watch_confirmed().is_empty());
+    assert_eq!(
+        c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+        BindCompletion::AlreadyConfirmed
+    );
+    assert_eq!(c.bind_ticket("ns/web"), None);
+    assert_eq!(
+        c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+        BindCompletion::Stale
+    );
+    // Assignment to another node is not a confirmation of this ticket.
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    add_node(&mut c, node("n2", "1", "2Gi"));
+    let q = pod("ns", "q", "800m", "1Gi");
+    add_pod(&mut c, q.clone());
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("binds")
+    };
+    let other = if req.node == "n1" { "n2" } else { "n1" };
+    add_pod(&mut c, on_node(q, other));
+    assert!(c.take_watch_confirmed().is_empty());
+    assert_eq!(
+        c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+        BindCompletion::Stale
+    );
+}
+
+/// R3 P2.4 (end to end): one `Bound` notification, one `Scheduled` Event,
+/// `bound == 1`, `stale_bind_results == 0`.
+#[tokio::test(start_paused = true)]
+async fn e2e_r3_watch_assignment_before_bind_done_counts_as_bound_once() {
+    let p = pod("default", "web", "800m", "1Gi");
+    let mut cluster = Cluster::new(&[node("n1", "1", "2Gi")], std::slice::from_ref(&p));
+    let gate = Arc::new(Semaphore::new(0));
+    cluster.router.bind_gate = Some(Arc::clone(&gate));
+    let (jh, ctl, mut rx) = cluster.start();
+    settle().await;
+    assert!(
+        cluster
+            .pod_watch
+            .push_event(ClientWatchEvent::Modified(raw(&PodObject(on_node(
+                p, "n1"
+            )))))
+    );
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/web".into(),
+            node: "n1".into()
+        }
+    );
+    gate.add_permits(16);
+    settle().await;
+    settle().await;
+    let stats = stop(jh, &ctl).await;
+    let mut extra_bound = 0;
+    while let Ok(e) = rx.try_recv() {
+        if matches!(e, SchedulerEvent::Bound { .. }) {
+            extra_bound += 1;
+        }
+    }
+    assert_eq!(extra_bound, 0, "Bound notified exactly once");
+    assert_eq!((stats.bound, stats.stale_bind_results), (1, 0));
+    let scheduled = cluster
+        .events()
+        .await
+        .into_iter()
+        .filter(|e| e.1 == "Scheduled")
+        .count();
+    assert_eq!(scheduled, 1);
+}
+
+/// R3 P2.3: `max_in_flight_reports` is a strict ceiling even when several
+/// bind completions arrive together: excess reports wait for a free slot.
+#[tokio::test(start_paused = true)]
+async fn e2e_r3_report_tasks_never_exceed_max_in_flight_reports() {
+    let pods: Vec<Pod> = (0..3)
+        .map(|i| pod("default", &format!("p{i}"), "10m", "8Mi"))
+        .collect();
+    let mut cluster = Cluster::new(&[node("n1", "4", "8Gi")], &pods);
+    let binds = Arc::new(Semaphore::new(0));
+    let events = Arc::new(Semaphore::new(0));
+    cluster.router.bind_gate = Some(Arc::clone(&binds));
+    cluster.router.event_gate = Some(Arc::clone(&events));
+    let options = SchedulerOptions {
+        max_in_flight_binds: 3,
+        max_in_flight_reports: 1,
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+    settle().await;
+    // Three binds in flight; release them together.
+    binds.add_permits(3);
+    for _ in 0..3 {
+        assert!(matches!(next(&mut rx).await, SchedulerEvent::Bound { .. }));
+    }
+    settle().await;
+    let peak = || {
+        cluster
+            .router
+            .event_peak
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert_eq!(peak(), 1, "one report task while Events are blocked");
+    events.add_permits(16);
+    for _ in 0..4 {
+        settle().await;
+    }
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(peak(), 1);
+    assert_eq!(stats.peak_in_flight_reports, 1);
+    assert_eq!((stats.cycles, stats.bound), (3, 3));
+    let scheduled = cluster
+        .events()
+        .await
+        .into_iter()
+        .filter(|e| e.1 == "Scheduled")
+        .count();
+    assert_eq!(scheduled, 3, "queued reports all ran");
+}
+
+// ============================================================================
+// R4 review regressions
+// ============================================================================
+
+/// R4 P1.7: assuming a nominated pod (nominated on `n1`, assumed on `n2`)
+/// releases its nomination and emits `NOMINATED_POD_REMOVED`, so an
+/// equal / lower-priority pod parked on `n1` by that nomination wakes
+/// immediately (no manual `flush_unschedulable`).
+#[test]
+fn r4_assuming_a_nominee_wakes_pods_its_nomination_blocked() {
+    let (mut c, clock) = core();
+    add_node(&mut c, node("n1", "1", "4Gi"));
+    add_node(&mut c, label_node(node("n2", "4", "4Gi"), "tier", "other"));
+    // Nominated on n1 but (for now) feasible nowhere: parked.
+    let vip = with_host_port(nominee("vip", "n1", 10, false), 8080);
+    add_pod(&mut c, vip.clone());
+    assert!(unschedulable_message(&mut c).contains("node affinity"));
+    // Equal-priority pod pinned to n1, blocked by the nominee's host port
+    // and CPU reservation there.
+    let mut low = with_host_port(with_priority(pod("ns", "low", "1", "64Mi"), 10), 8080);
+    low.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "n1")]));
+    add_pod(&mut c, low);
+    let msg = unschedulable_message(&mut c);
+    assert!(
+        msg.contains("Insufficient cpu") || msg.contains("free ports"),
+        "{msg}"
+    );
+    assert_eq!(
+        c.queue().location("ns/low"),
+        Some(QueueLocation::Unschedulable)
+    );
+    clock.advance(Duration::from_secs(20));
+    // The nominee becomes feasible on n2 only (still nominated on n1).
+    let mut moved = bump(vip);
+    moved.spec.node_selector = Some(smap(&[("tier", "other")]));
+    add_pod(&mut c, moved);
+    assert_eq!(c.snapshot().nominated_node("uid-ns-vip"), Some("n1"));
+    assert_eq!(
+        c.queue().location("ns/low"),
+        Some(QueueLocation::Unschedulable),
+        "nothing released yet"
+    );
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("nominee binds")
+    };
+    assert_eq!(req.node, "n2");
+    assert_eq!(c.snapshot().num_nominated(), 0, "assume released it");
+    assert_eq!(
+        c.queue().location("ns/low"),
+        Some(QueueLocation::Active),
+        "woken by NOMINATED_POD_REMOVED"
+    );
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+}
+
+/// R4 P1.1: a delete keeps the key's deletion watermark, so with seed RV 100
+/// -> `Added(110)` -> `Deleted(120)` -> replayed `Added(110)` the replay is
+/// rejected instead of resurrecting the deleted selector.
+#[test]
+fn r4_deleted_spread_source_is_never_resurrected_by_stale_replay() {
+    let (mut c, _) = core();
+    c.seed_spread_sources(SpreadSourceKind::ReplicaSet, std::iter::empty(), "100");
+    let rs = |rv: &str| replica_set("api-rs", "api", "uid-rs", rv);
+    assert!(c.on_spread_source_event(&rs_event(added(ReplicaSetObject(rs("110"))))));
+    assert!(c.on_spread_source_event(&rs_event(deleted(ReplicaSetObject(rs("120"))))));
+    assert!(
+        !c.on_spread_source_event(&rs_event(added(ReplicaSetObject(rs("110"))))),
+        "stale replay resurrected the deleted selector"
+    );
+    // A pod owned by the deleted ReplicaSet gets no default spread selector.
+    let mut p = labeled(pod("default", "api-0", "1m", "1Mi"), "app", "api");
+    p.metadata.owner_references = vec![OwnerReference {
+        api_version: "apps/v1".to_owned(),
+        kind: "ReplicaSet".to_owned(),
+        name: "api-rs".to_owned(),
+        uid: "uid-rs".to_owned(),
+        controller: Some(true),
+        block_owner_deletion: None,
+    }];
+    let mut sources = rk_scheduler::DefaultSpreadSources::default();
+    sources.seal(SpreadSourceKind::ReplicaSet, "100");
+    assert!(sources.apply(&rs_event(added(ReplicaSetObject(rs("110"))))));
+    assert!(sources.selector_for(&p).is_some());
+    assert!(sources.apply(&rs_event(deleted(ReplicaSetObject(rs("120"))))));
+    assert!(!sources.apply(&rs_event(added(ReplicaSetObject(rs("110"))))));
+    assert!(sources.selector_for(&p).is_none(), "not resurrected");
+    // Same for Pods: a replayed pre-delete Added never re-enters the queue.
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "1Gi"));
+    let mut p = pod("ns", "p", "1m", "1Mi");
+    p.metadata.resource_version = "110".to_owned();
+    c.seed_pods(&[], "100");
+    assert!(c.on_pod_event(&added(PodObject(p.clone()))));
+    let mut gone = p.clone();
+    gone.metadata.resource_version = "120".to_owned();
+    assert!(c.on_pod_event(&deleted(PodObject(gone))));
+    assert!(!c.on_pod_event(&added(PodObject(p))));
+    assert_eq!(c.pending_len(), 0);
+    // A genuinely newer re-create applies.
+    let mut again = pod("ns", "p", "1m", "1Mi");
+    again.metadata.uid = "uid-ns-p-2".to_owned();
+    again.metadata.resource_version = "130".to_owned();
+    assert!(c.on_pod_event(&added(PodObject(again))));
+    assert_eq!(c.pending_len(), 1);
+}
+
+/// R4 P1.3: the assumption deadline is the absolute `get_started_at +
+/// assume_ttl` carried through `BindDone`; delivering the completion late
+/// (25s after the GET began) cannot extend it past 30s.
+#[test]
+fn r4_delayed_bind_done_cannot_extend_assumption_past_get_start_plus_ttl() {
+    let (mut c, clock) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    add_pod(&mut c, pod("ns", "web", "800m", "1Gi"));
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("binds")
+    };
+    // Reconciliation GET starts at t=0: deadline fixed at 30s.
+    let deadline = clock.now() + Duration::from_secs(30);
+    clock.advance(Duration::from_secs(25));
+    assert_eq!(
+        c.on_bind_completion(
+            &req.key,
+            &req.uid,
+            req.attempt,
+            BindOutcome::Unknown,
+            Some(deadline)
+        ),
+        BindCompletion::Applied
+    );
+    assert_eq!(c.next_assume_deadline(), Some(Duration::from_secs(30)));
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(c.expire_assumed(), 1, "expired at get_started_at + ttl");
+    assert_eq!(c.queue().location("ns/web"), Some(QueueLocation::Backoff));
+    // A deadline beyond `now + assume_ttl` is clamped.
+    let (mut c, clock) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    add_pod(&mut c, pod("ns", "web", "800m", "1Gi"));
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("binds")
+    };
+    clock.advance(Duration::from_secs(1));
+    c.on_bind_completion(
+        &req.key,
+        &req.uid,
+        req.attempt,
+        BindOutcome::Unknown,
+        Some(Duration::from_secs(3600)),
+    );
+    assert_eq!(c.next_assume_deadline(), Some(Duration::from_secs(31)));
+    // The run loop's clock maps the GET-start instant back exactly.
+    let tc = rk_scheduler::TokioClock::new();
+    let at = Duration::from_millis(1234);
+    assert_eq!(tc.reading_at(tc.instant_at(at)), at);
+}
+
+/// R4 P1.6b: an update of an already-bound pod that fails compilation keeps
+/// the previously accounted incarnation (CPU, memory, pod slot, host port)
+/// until a valid update or delete arrives, and records the error.
+#[test]
+fn r4_invalid_update_of_bound_pod_keeps_its_accounting() {
+    for bad in ["-1", "2000000000000000E"] {
+        let (mut c, _) = core();
+        add_node(&mut c, node("n1", "4", "8Gi"));
+        let holder = on_node(with_host_port(pod("ns", "holder", "1", "1Gi"), 8080), "n1");
+        add_pod(&mut c, holder.clone());
+        let n1 = c.snapshot().node_id("n1").unwrap();
+        let before = c.snapshot().node_requested(n1).unwrap().0.clone();
+        let mut invalid = bump(holder.clone());
+        invalid.spec.containers = Some(vec![container("app", bad, "1Gi")]);
+        if bad.ends_with('E') {
+            assert!(quantity_milli(&q(bad)) > rk_scheduler_core::MAX_AMOUNT);
+        }
+        add_pod(&mut c, invalid);
+        assert_eq!(c.invalid_objects(), 1, "{bad}");
+        let (key, err) = c.last_invalid_pod().unwrap();
+        assert_eq!(key, "ns/holder");
+        assert!(!err.is_empty());
+        assert!(c.snapshot().pod_info("ns/holder").is_some(), "{bad}: kept");
+        assert_eq!(c.snapshot().node_requested(n1).unwrap().0, &before);
+        // A second pod requesting hostPort 8080 still fails Filter.
+        add_pod(
+            &mut c,
+            with_host_port(pod("ns", "rival", "10m", "1Mi"), 8080),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("free ports"), "{bad}: {msg}");
+        // A valid update or the delete then releases it.
+        add_pod(&mut c, bump(holder.clone()));
+        assert!(c.snapshot().pod_info("ns/holder").is_some());
+        assert!(c.on_pod_event(&deleted(PodObject(bump(holder)))));
+        assert!(c.snapshot().pod_info("ns/holder").is_none());
+    }
+}
+
+/// R4 P2.3: `max_in_flight_reports == 0` is rejected at configuration time
+/// (so `peak_in_flight_reports <= max_in_flight_reports` always holds).
+#[test]
+fn r4_zero_max_in_flight_reports_is_rejected() {
+    let options = SchedulerOptions {
+        max_in_flight_reports: 0,
+        ..SchedulerOptions::default()
+    };
+    let err = options.validate().unwrap_err();
+    assert_eq!(err.field, "max_in_flight_reports");
+    assert!(err.to_string().contains("max_in_flight_reports"));
+    let client = Router::default();
+    assert_eq!(
+        Scheduler::new(client.clone(), options).err(),
+        Some(err),
+        "Scheduler::new validates"
+    );
+    let ok = SchedulerOptions {
+        max_in_flight_reports: 1,
+        ..SchedulerOptions::default()
+    };
+    assert!(ok.validate().is_ok());
+    assert!(Scheduler::new(client, ok).is_ok());
+    assert!(SchedulerOptions::default().validate().is_ok());
+}
+
+/// R4 P2.4: a watch-confirmed bind stays confirmed when the Pod is deleted
+/// before `BindDone`: the completion is `AlreadyConfirmed`, never stale.
+#[test]
+fn r4_watch_confirmed_bind_survives_delete_before_bind_done() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    let p = pod("ns", "web", "800m", "1Gi");
+    add_pod(&mut c, p.clone());
+    let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+        panic!("binds")
+    };
+    add_pod(&mut c, on_node(p.clone(), "n1"));
+    assert_eq!(c.take_watch_confirmed().len(), 1);
+    assert!(c.on_pod_event(&deleted(PodObject(on_node(p, "n1")))));
+    assert_eq!(c.bind_ticket("ns/web"), None);
+    assert_eq!(
+        c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+        BindCompletion::AlreadyConfirmed
+    );
+    // Consumed exactly once.
+    assert_eq!(
+        c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+        BindCompletion::Stale
+    );
+}
+
+/// R4 P2.4: a Pod first observed already terminal (`Succeeded`) on its
+/// ticket's node is confirmed (reported once) before terminal cleanup, and
+/// the later `BindDone` is `AlreadyConfirmed`.
+#[test]
+fn r4_terminal_first_observation_confirms_bind_before_cleanup() {
+    for phase in ["Succeeded", "Failed"] {
+        let (mut c, _) = core();
+        add_node(&mut c, node("n1", "1", "2Gi"));
+        let p = pod("ns", "job", "800m", "1Gi");
+        add_pod(&mut c, p.clone());
+        let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+            panic!("binds")
+        };
+        let mut done = on_node(p.clone(), "n1");
+        done.status.phase = phase.to_owned();
+        add_pod(&mut c, done);
+        let confirmed = c.take_watch_confirmed();
+        assert_eq!(confirmed.len(), 1, "{phase}");
+        assert_eq!(
+            (&*confirmed[0].key, confirmed[0].node.as_str()),
+            ("ns/job", "n1")
+        );
+        assert!(c.snapshot().pod_info("ns/job").is_none(), "cleaned up");
+        assert_eq!(c.pending_len(), 0);
+        assert_eq!(
+            c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+            BindCompletion::AlreadyConfirmed,
+            "{phase}"
+        );
+        // Terminal on another node: not a confirmation.
+        let (mut c, _) = core();
+        add_node(&mut c, node("n1", "1", "2Gi"));
+        add_pod(&mut c, p.clone());
+        let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+            panic!("binds")
+        };
+        let mut elsewhere = on_node(p, "other");
+        elsewhere.status.phase = phase.to_owned();
+        add_pod(&mut c, elsewhere);
+        assert!(c.take_watch_confirmed().is_empty());
+        assert_eq!(
+            c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+            BindCompletion::Stale
+        );
+    }
+}
+
+/// R4 P2.4 (end to end): watch-confirm, then Pod delete, then `BindDone`:
+/// `bound == 1`, `stale_bind_results == 0`, one `Scheduled` Event; and a
+/// terminal first observation is counted as bound once.
+#[tokio::test(start_paused = true)]
+async fn e2e_r4_confirmed_bind_then_delete_then_bind_done_is_not_stale() {
+    for terminal in [false, true] {
+        let p = pod("default", "web", "800m", "1Gi");
+        let mut cluster = Cluster::new(&[node("n1", "1", "2Gi")], std::slice::from_ref(&p));
+        let gate = Arc::new(Semaphore::new(0));
+        cluster.router.bind_gate = Some(Arc::clone(&gate));
+        let (jh, ctl, mut rx) = cluster.start();
+        settle().await;
+        let mut bound = on_node(p.clone(), "n1");
+        if terminal {
+            bound.status.phase = "Succeeded".to_owned();
+        }
+        assert!(
+            cluster
+                .pod_watch
+                .push_event(ClientWatchEvent::Modified(raw(&PodObject(bound.clone()))))
+        );
+        assert_eq!(
+            next(&mut rx).await,
+            SchedulerEvent::Bound {
+                pod: "default/web".into(),
+                node: "n1".into()
+            }
+        );
+        assert!(
+            cluster
+                .pod_watch
+                .push_event(ClientWatchEvent::Deleted(raw(&PodObject(bump(bound)))))
+        );
+        settle().await;
+        gate.add_permits(16);
+        settle().await;
+        settle().await;
+        let stats = stop(jh, &ctl).await;
+        assert_eq!(
+            (stats.bound, stats.stale_bind_results),
+            (1, 0),
+            "terminal={terminal}"
+        );
+        let scheduled = cluster
+            .events()
+            .await
+            .into_iter()
+            .filter(|e| e.1 == "Scheduled")
+            .count();
+        assert_eq!(scheduled, 1, "terminal={terminal}");
+    }
+}
+
+// ============================================================================
+// R5 regressions
+// ============================================================================
+
+/// R5 P1.1: after seeding an **empty** pod / spread-source list at RV 100, a
+/// replayed `Deleted(80)` must not leave a tombstone below the floor that
+/// lets a replayed `Added(90)` resurrect the object.
+#[test]
+fn r5_stale_delete_then_add_below_empty_seed_floor_is_rejected() {
+    let (mut c, _) = core();
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    c.seed_pods(&[], "100");
+    let at = |rv: &str| {
+        let mut p = pod("ns", "ghost", "100m", "1Mi");
+        p.metadata.resource_version = rv.to_owned();
+        PodObject(p)
+    };
+    assert!(!c.on_pod_event(&deleted(at("80"))), "stale delete applied");
+    assert!(!c.on_pod_event(&added(at("90"))), "Added(90) resurrected");
+    assert_eq!(c.pending_len(), 0);
+    assert!(c.schedule_one().is_none(), "nothing queued");
+    assert!(c.on_pod_event(&added(at("101"))), "newer create applies");
+    assert_eq!(c.pending_len(), 1);
+
+    c.seed_spread_sources(SpreadSourceKind::ReplicaSet, [], "100");
+    let rs = |rv: &str| ReplicaSetObject(replica_set("ghost-rs", "api", "uid-ghost", rv));
+    assert!(!c.on_spread_source_event(&rs_event(deleted(rs("80")))));
+    assert!(!c.on_spread_source_event(&rs_event(added(rs("90")))));
+    assert!(c.on_spread_source_event(&rs_event(added(rs("101")))));
+}
+
+/// R5 P2.4: a Pod `Deleted` event carrying the ticket's UID and node
+/// (terminal `Succeeded` / `Failed`, or still running) before `BindDone`
+/// confirms the bind before cleanup; a delete on another node does not.
+#[test]
+fn r5_assigned_delete_before_bind_done_confirms_bind() {
+    for phase in ["Succeeded", "Failed", "Running"] {
+        let (mut c, _) = core();
+        add_node(&mut c, node("n1", "1", "2Gi"));
+        let p = pod("ns", "job", "800m", "1Gi");
+        add_pod(&mut c, p.clone());
+        let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+            panic!("binds")
+        };
+        let mut gone = bump(on_node(p.clone(), "n1"));
+        gone.status.phase = phase.to_owned();
+        assert!(c.on_pod_event(&deleted(PodObject(gone))));
+        let confirmed = c.take_watch_confirmed();
+        assert_eq!(confirmed.len(), 1, "{phase}");
+        assert_eq!(
+            (&*confirmed[0].key, confirmed[0].node.as_str()),
+            ("ns/job", "n1")
+        );
+        assert!(c.snapshot().pod_info("ns/job").is_none(), "cleaned up");
+        assert_eq!(c.bind_ticket("ns/job"), None, "ticket dropped");
+        assert_eq!(
+            c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+            BindCompletion::AlreadyConfirmed,
+            "{phase}"
+        );
+
+        // Deleted on another node (or unassigned): not a confirmation.
+        let (mut c, _) = core();
+        add_node(&mut c, node("n1", "1", "2Gi"));
+        add_pod(&mut c, p.clone());
+        let CycleOutcome::Bind(req) = c.schedule_one().unwrap() else {
+            panic!("binds")
+        };
+        let mut elsewhere = bump(on_node(p, "other"));
+        elsewhere.status.phase = phase.to_owned();
+        assert!(c.on_pod_event(&deleted(PodObject(elsewhere))));
+        assert!(c.take_watch_confirmed().is_empty());
+        assert_eq!(
+            c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
+            BindCompletion::Stale
+        );
+    }
+}
+
+/// R5 P2.4 (end to end): the first watch event after the bind is a
+/// `Deleted` carrying the ticket's UID + node + terminal phase, before
+/// `BindDone`: `bound == 1`, `stale_bind_results == 0`, one `Scheduled`.
+#[tokio::test(start_paused = true)]
+async fn e2e_r5_terminal_delete_before_bind_done_counts_bound_once() {
+    for phase in ["Succeeded", "Failed"] {
+        let p = pod("default", "web", "800m", "1Gi");
+        let mut cluster = Cluster::new(&[node("n1", "1", "2Gi")], std::slice::from_ref(&p));
+        let gate = Arc::new(Semaphore::new(0));
+        cluster.router.bind_gate = Some(Arc::clone(&gate));
+        let (jh, ctl, mut rx) = cluster.start();
+        settle().await;
+        let mut gone = bump(on_node(p.clone(), "n1"));
+        gone.status.phase = phase.to_owned();
+        assert!(
+            cluster
+                .pod_watch
+                .push_event(ClientWatchEvent::Deleted(raw(&PodObject(gone))))
+        );
+        assert_eq!(
+            next(&mut rx).await,
+            SchedulerEvent::Bound {
+                pod: "default/web".into(),
+                node: "n1".into()
+            }
+        );
+        gate.add_permits(16);
+        settle().await;
+        settle().await;
+        let stats = stop(jh, &ctl).await;
+        assert_eq!((stats.bound, stats.stale_bind_results), (1, 0), "{phase}");
+        let scheduled = cluster
+            .events()
+            .await
+            .into_iter()
+            .filter(|e| e.1 == "Scheduled")
+            .count();
+        assert_eq!(scheduled, 1, "{phase}");
+    }
+}
+
+/// R5 P1.3: an unrepresentable `assume_ttl` (`Duration::MAX`, anything
+/// above [`MAX_ASSUME_TTL`]) is rejected by `validate()` / `Scheduler::new`
+/// instead of panicking the bind task at `now + assume_ttl`.
+#[test]
+fn r5_unrepresentable_assume_ttl_is_rejected() {
+    let client = Router::default();
+    for ttl in [Duration::MAX, MAX_ASSUME_TTL + Duration::from_nanos(1)] {
+        let options = SchedulerOptions {
+            assume_ttl: ttl,
+            ..SchedulerOptions::default()
+        };
+        let err = options.validate().unwrap_err();
+        assert_eq!(err.field, "assume_ttl");
+        assert!(err.to_string().contains("assume_ttl"));
+        assert_eq!(
+            Scheduler::new(client.clone(), options).err(),
+            Some(err),
+            "Scheduler::new validates"
+        );
+    }
+    let ok = SchedulerOptions {
+        assume_ttl: MAX_ASSUME_TTL,
+        ..SchedulerOptions::default()
+    };
+    assert!(ok.validate().is_ok());
+    assert!(Scheduler::new(client, ok).is_ok());
+}

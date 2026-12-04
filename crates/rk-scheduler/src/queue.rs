@@ -1,0 +1,688 @@
+//! Upstream `PriorityQueue` (`pkg/scheduler/backend/queue`): `activeQ`
+//! (priority DESC, enqueue timestamp ASC), `backoffQ` (exponential
+//! `1s..10s` per attempt, ordered by expiry) and `unschedulableQ`.
+//!
+//! Unschedulable pods are **never** resynced on a timer: they move back to
+//! `activeQ` / `backoffQ` only when a [`ClusterEvent`] one of their failing
+//! plugins registered interest in is observed (or on an explicit
+//! [`SchedulingQueue::flush_unschedulable`]). The only timer the run loop
+//! arms is [`SchedulingQueue::next_backoff_expiry`], which is `None` while
+//! `backoffQ` is empty.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::Duration;
+
+use rk_scheduler_core::{Plugin, PluginSet};
+
+/// Monotonic time source injected into the queue (and the run loop).
+pub trait Clock: Send + Sync + 'static {
+    /// Elapsed monotonic time since an arbitrary fixed origin.
+    fn now(&self) -> Duration;
+}
+
+impl<C: Clock + ?Sized> Clock for Arc<C> {
+    fn now(&self) -> Duration {
+        (**self).now()
+    }
+}
+
+/// [`Clock`] over `tokio::time::Instant` (follows paused test time).
+#[derive(Clone, Debug)]
+pub struct TokioClock {
+    origin: tokio::time::Instant,
+}
+
+impl TokioClock {
+    /// Clock whose origin is "now".
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+        }
+    }
+
+    /// `tokio` instant corresponding to clock reading `at`.
+    #[must_use]
+    pub fn instant_at(&self, at: Duration) -> tokio::time::Instant {
+        self.origin + at
+    }
+
+    /// Clock reading corresponding to the `tokio` instant `at` (inverse of
+    /// [`Self::instant_at`]; instants before the origin map to zero).
+    #[must_use]
+    pub fn reading_at(&self, at: tokio::time::Instant) -> Duration {
+        at.saturating_duration_since(self.origin)
+    }
+}
+
+impl Default for TokioClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for TokioClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
+/// Manually advanced [`Clock`] for deterministic tests.
+#[derive(Debug, Default)]
+pub struct FakeClock {
+    nanos: AtomicU64,
+}
+
+impl FakeClock {
+    /// Shared clock at time zero.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Advances the clock by `d`.
+    pub fn advance(&self, d: Duration) {
+        let add = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        self.nanos.fetch_add(add, AtomicOrdering::SeqCst);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Duration {
+        Duration::from_nanos(self.nanos.load(AtomicOrdering::SeqCst))
+    }
+}
+
+/// Bitset of cluster events (upstream `fwk.ClusterEvent` resource/action
+/// pairs) that can make an unschedulable pod schedulable.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct ClusterEvent(u32);
+
+impl ClusterEvent {
+    /// No event.
+    pub const NONE: Self = Self(0);
+    /// `Node/Add`.
+    pub const NODE_ADD: Self = Self(1);
+    /// `Node/Delete`.
+    pub const NODE_DELETE: Self = Self(1 << 1);
+    /// `Node/UpdateNodeLabel`.
+    pub const NODE_LABEL: Self = Self(1 << 2);
+    /// `Node/UpdateNodeTaint` (including `spec.unschedulable`).
+    pub const NODE_TAINT: Self = Self(1 << 3);
+    /// `Node/UpdateNodeAllocatable`.
+    pub const NODE_ALLOCATABLE: Self = Self(1 << 4);
+    /// `AssignedPod/Add`.
+    pub const POD_ADD: Self = Self(1 << 5);
+    /// `AssignedPod/Update` (labels or resources).
+    pub const POD_UPDATE: Self = Self(1 << 6);
+    /// `AssignedPod/Delete`.
+    pub const POD_DELETE: Self = Self(1 << 7);
+    /// `Namespace/Add|Update`.
+    pub const NAMESPACE: Self = Self(1 << 8);
+    /// A pending pod's nomination (`status.nominatedNodeName`) was cleared,
+    /// moved to another node, or the nominated pod was deleted / replaced:
+    /// the capacity it reserved in the two-pass nominated Filter is free.
+    pub const NOMINATED_POD_REMOVED: Self = Self(1 << 9);
+    /// Every event (`UnschedulableTimeout` / explicit flush).
+    pub const ALL: Self = Self((1 << 10) - 1);
+
+    /// Union.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// `true` when the sets intersect.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// `true` for the empty set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Raw bits.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+/// Events each Filter plugin registers in `EventsToRegister` (which events
+/// can turn its rejection into acceptance).
+#[must_use]
+pub const fn plugin_interest(plugin: Plugin) -> ClusterEvent {
+    let e = match plugin {
+        Plugin::NodeName => ClusterEvent::NODE_ADD.0,
+        Plugin::NodeUnschedulable | Plugin::TaintToleration => {
+            ClusterEvent::NODE_ADD.0 | ClusterEvent::NODE_TAINT.0
+        }
+        Plugin::NodeAffinity => ClusterEvent::NODE_ADD.0 | ClusterEvent::NODE_LABEL.0,
+        // Nominated pods take part in the two-pass Filter of every
+        // pod-dependent plugin: a removed nomination can unblock them.
+        Plugin::NodePorts => {
+            ClusterEvent::NODE_ADD.0
+                | ClusterEvent::POD_DELETE.0
+                | ClusterEvent::NOMINATED_POD_REMOVED.0
+        }
+        Plugin::NodeResourcesFit => {
+            ClusterEvent::NODE_ADD.0
+                | ClusterEvent::NODE_ALLOCATABLE.0
+                | ClusterEvent::POD_UPDATE.0
+                | ClusterEvent::POD_DELETE.0
+                | ClusterEvent::NOMINATED_POD_REMOVED.0
+        }
+        Plugin::PodTopologySpread => {
+            ClusterEvent::NODE_ADD.0
+                | ClusterEvent::NODE_DELETE.0
+                | ClusterEvent::NODE_LABEL.0
+                | ClusterEvent::NODE_TAINT.0
+                | ClusterEvent::POD_ADD.0
+                | ClusterEvent::POD_UPDATE.0
+                | ClusterEvent::POD_DELETE.0
+                | ClusterEvent::NOMINATED_POD_REMOVED.0
+        }
+        // Node deletion can drop the last pod an affinity term was blocked on
+        // (or the node carrying an anti-affinity holder): upstream registers
+        // `Node/Delete` for InterPodAffinity.
+        Plugin::InterPodAffinity => {
+            ClusterEvent::NODE_ADD.0
+                | ClusterEvent::NODE_DELETE.0
+                | ClusterEvent::NODE_LABEL.0
+                | ClusterEvent::POD_ADD.0
+                | ClusterEvent::POD_UPDATE.0
+                | ClusterEvent::POD_DELETE.0
+                | ClusterEvent::NAMESPACE.0
+                | ClusterEvent::NOMINATED_POD_REMOVED.0
+        }
+    };
+    ClusterEvent(e)
+}
+
+/// Union of [`plugin_interest`] over `plugins`; [`ClusterEvent::ALL`] when
+/// empty (no plugin to blame, e.g. no nodes: any event may help).
+#[must_use]
+pub fn interest_of(plugins: PluginSet) -> ClusterEvent {
+    if plugins.is_empty() {
+        return ClusterEvent::ALL;
+    }
+    plugins
+        .iter()
+        .fold(ClusterEvent::NONE, |acc, p| acc.union(plugin_interest(p)))
+}
+
+/// Where a pending pod currently lives.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum QueueLocation {
+    /// `activeQ` (ready to pop).
+    Active,
+    /// `backoffQ` (waiting for its backoff to expire).
+    Backoff,
+    /// `unschedulableQ` (waiting for a matching cluster event).
+    Unschedulable,
+    /// Popped; a scheduling cycle is running.
+    InFlight,
+    /// Assumed on a node; the async bind is in flight.
+    Binding,
+}
+
+/// Backoff configuration (`podInitialBackoffSeconds` / `podMaxBackoffSeconds`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BackoffPolicy {
+    /// First retry delay (default 1s).
+    pub initial: Duration,
+    /// Cap (default 10s).
+    pub max: Duration,
+}
+
+impl Default for BackoffPolicy {
+    fn default() -> Self {
+        Self {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(10),
+        }
+    }
+}
+
+impl BackoffPolicy {
+    /// Upstream `calculateBackoffDuration`: `initial * 2^(attempts-1)`,
+    /// capped at `max`.
+    #[must_use]
+    pub fn duration(&self, attempts: u32) -> Duration {
+        let mut d = self.initial;
+        for _ in 1..attempts {
+            if d > self.max.saturating_sub(d) {
+                return self.max;
+            }
+            d += d;
+        }
+        d.min(self.max)
+    }
+}
+
+#[derive(Debug)]
+struct QueuedPod {
+    priority: i32,
+    /// Time last (re-)added to a queue (`PodInfo.Timestamp`).
+    timestamp: Duration,
+    attempts: u32,
+    location: QueueLocation,
+    unschedulable_plugins: PluginSet,
+    /// Scheduling cycle in which the pod was last popped.
+    cycle: u64,
+    /// Updated while in flight (retry promptly instead of parking).
+    dirty: bool,
+    /// Heap generation (lazy deletion of superseded heap entries).
+    seq: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct ActiveEntry {
+    priority: i32,
+    timestamp: Duration,
+    seq: u64,
+    key: Arc<str>,
+}
+
+impl Ord for ActiveEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.timestamp.cmp(&self.timestamp))
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for ActiveEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A popped pod handed to a scheduling cycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoppedPod {
+    /// `namespace/name`.
+    pub key: Arc<str>,
+    /// Attempts including this one.
+    pub attempts: u32,
+}
+
+/// Queue statistics.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct QueueStats {
+    /// Pods moved out of `unschedulableQ` by cluster events.
+    pub moved_by_events: u64,
+    /// Pods moved from `backoffQ` to `activeQ` after expiry.
+    pub backoff_completed: u64,
+}
+
+/// Upstream-semantics scheduling queue.
+#[derive(Debug)]
+pub struct SchedulingQueue<K: Clock> {
+    clock: K,
+    backoff: BackoffPolicy,
+    pods: HashMap<Arc<str>, QueuedPod>,
+    active: BinaryHeap<ActiveEntry>,
+    backoff_heap: BinaryHeap<Reverse<(Duration, u64, Arc<str>)>>,
+    unschedulable: HashSet<Arc<str>>,
+    scheduling_cycle: u64,
+    move_request_cycle: u64,
+    seq: u64,
+    stats: QueueStats,
+}
+
+impl<K: Clock> SchedulingQueue<K> {
+    /// Empty queue.
+    pub fn new(clock: K, backoff: BackoffPolicy) -> Self {
+        Self {
+            clock,
+            backoff,
+            pods: HashMap::new(),
+            active: BinaryHeap::new(),
+            backoff_heap: BinaryHeap::new(),
+            unschedulable: HashSet::new(),
+            scheduling_cycle: 0,
+            move_request_cycle: 0,
+            seq: 0,
+            stats: QueueStats::default(),
+        }
+    }
+
+    /// The injected clock.
+    pub fn clock(&self) -> &K {
+        &self.clock
+    }
+
+    /// Backoff policy.
+    pub fn backoff_policy(&self) -> BackoffPolicy {
+        self.backoff
+    }
+
+    /// Statistics.
+    pub fn stats(&self) -> QueueStats {
+        self.stats
+    }
+
+    /// Current location of `key`.
+    pub fn location(&self, key: &str) -> Option<QueueLocation> {
+        self.pods.get(key).map(|p| p.location)
+    }
+
+    /// Attempts made for `key`.
+    pub fn attempts(&self, key: &str) -> Option<u32> {
+        self.pods.get(key).map(|p| p.attempts)
+    }
+
+    /// Pods in `activeQ`.
+    pub fn len_active(&self) -> usize {
+        self.count(QueueLocation::Active)
+    }
+
+    /// Pods in `backoffQ`.
+    pub fn len_backoff(&self) -> usize {
+        self.count(QueueLocation::Backoff)
+    }
+
+    /// Pods in `unschedulableQ`.
+    pub fn len_unschedulable(&self) -> usize {
+        self.unschedulable.len()
+    }
+
+    /// All tracked pending pods (any location).
+    pub fn len(&self) -> usize {
+        self.pods.len()
+    }
+
+    /// `true` when no pending pods are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.pods.is_empty()
+    }
+
+    fn count(&self, loc: QueueLocation) -> usize {
+        self.pods.values().filter(|p| p.location == loc).count()
+    }
+
+    /// `true` when `activeQ` holds at least one live pod (prunes superseded
+    /// heap entries; amortised `O(log n)`).
+    pub fn has_active(&mut self) -> bool {
+        while let Some(top) = self.active.peek() {
+            let live = self
+                .pods
+                .get(&top.key)
+                .is_some_and(|p| p.seq == top.seq && p.location == QueueLocation::Active);
+            if live {
+                return true;
+            }
+            self.active.pop();
+        }
+        false
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn push_active(&mut self, key: &Arc<str>) {
+        let seq = self.next_seq();
+        let now = self.clock.now();
+        if let Some(p) = self.pods.get_mut(key) {
+            p.location = QueueLocation::Active;
+            p.seq = seq;
+            p.timestamp = now;
+            self.unschedulable.remove(key);
+            self.active.push(ActiveEntry {
+                priority: p.priority,
+                timestamp: now,
+                seq,
+                key: Arc::clone(key),
+            });
+        }
+    }
+
+    fn push_backoff(&mut self, key: &Arc<str>) {
+        let seq = self.next_seq();
+        let now = self.clock.now();
+        let policy = self.backoff;
+        if let Some(p) = self.pods.get_mut(key) {
+            p.location = QueueLocation::Backoff;
+            p.seq = seq;
+            p.timestamp = now;
+            self.unschedulable.remove(key);
+            let expiry = now + policy.duration(p.attempts.max(1));
+            self.backoff_heap
+                .push(Reverse((expiry, seq, Arc::clone(key))));
+        }
+    }
+
+    /// Backoff expiry of a pod last failed at `timestamp` (`getBackoffTime`).
+    fn backoff_expiry(&self, p: &QueuedPod) -> Duration {
+        p.timestamp + self.backoff.duration(p.attempts.max(1))
+    }
+
+    /// Moves `key` (out of `unschedulableQ`) to `backoffQ` while it is still
+    /// backing off, otherwise to `activeQ`.
+    fn requeue_after_event(&mut self, key: &Arc<str>) {
+        let backing_off = self
+            .pods
+            .get(key)
+            .is_some_and(|p| p.attempts > 0 && self.backoff_expiry(p) > self.clock.now());
+        if backing_off {
+            // Keep the original failure timestamp so the expiry is unchanged.
+            let seq = self.next_seq();
+            let policy = self.backoff;
+            if let Some(p) = self.pods.get_mut(key) {
+                p.location = QueueLocation::Backoff;
+                p.seq = seq;
+                self.unschedulable.remove(key);
+                let expiry = p.timestamp + policy.duration(p.attempts.max(1));
+                self.backoff_heap
+                    .push(Reverse((expiry, seq, Arc::clone(key))));
+            }
+        } else {
+            self.push_active(key);
+        }
+    }
+
+    /// Adds a new pending pod to `activeQ`, or applies an update to a known
+    /// one (`Update`: a parked pod whose spec changed is retried).
+    pub fn add_or_update(&mut self, key: &str, priority: i32) {
+        let key: Arc<str> = match self.pods.get_key_value(key) {
+            Some((k, _)) => Arc::clone(k),
+            None => Arc::from(key),
+        };
+        match self.pods.entry(Arc::clone(&key)) {
+            Entry::Vacant(v) => {
+                v.insert(QueuedPod {
+                    priority,
+                    timestamp: Duration::ZERO,
+                    attempts: 0,
+                    location: QueueLocation::Active,
+                    unschedulable_plugins: PluginSet::default(),
+                    cycle: 0,
+                    dirty: false,
+                    seq: 0,
+                });
+                self.push_active(&key);
+            }
+            Entry::Occupied(mut o) => {
+                let p = o.get_mut();
+                let priority_changed = p.priority != priority;
+                p.priority = priority;
+                let location = p.location;
+                if location == QueueLocation::InFlight {
+                    p.dirty = true;
+                }
+                match location {
+                    QueueLocation::Active if priority_changed => {
+                        // Re-push with the new priority, keeping the timestamp.
+                        let ts = p.timestamp;
+                        let seq = self.next_seq();
+                        if let Some(p) = self.pods.get_mut(&key) {
+                            p.seq = seq;
+                        }
+                        self.active.push(ActiveEntry {
+                            priority,
+                            timestamp: ts,
+                            seq,
+                            key,
+                        });
+                    }
+                    QueueLocation::Unschedulable => self.requeue_after_event(&key),
+                    QueueLocation::Active
+                    | QueueLocation::InFlight
+                    | QueueLocation::Backoff
+                    | QueueLocation::Binding => {}
+                }
+            }
+        }
+    }
+
+    /// Forgets `key` entirely (deleted, bound, or no longer ours).
+    pub fn delete(&mut self, key: &str) -> bool {
+        self.unschedulable.remove(key);
+        self.pods.remove(key).is_some()
+    }
+
+    /// Moves expired `backoffQ` pods to `activeQ`; returns how many moved.
+    pub fn flush_backoff_completed(&mut self) -> usize {
+        let now = self.clock.now();
+        let mut moved = 0;
+        while let Some(Reverse((expiry, seq, key))) = self.backoff_heap.peek() {
+            if *expiry > now {
+                break;
+            }
+            let (seq, key) = (*seq, Arc::clone(key));
+            self.backoff_heap.pop();
+            let live = self
+                .pods
+                .get(&key)
+                .is_some_and(|p| p.seq == seq && p.location == QueueLocation::Backoff);
+            if live {
+                self.push_active(&key);
+                moved += 1;
+            }
+        }
+        self.stats.backoff_completed += moved as u64;
+        moved
+    }
+
+    /// Earliest live `backoffQ` expiry (`None` when `backoffQ` is empty: no
+    /// timer needs to be armed).
+    pub fn next_backoff_expiry(&mut self) -> Option<Duration> {
+        while let Some(Reverse((expiry, seq, key))) = self.backoff_heap.peek() {
+            let live = self
+                .pods
+                .get(key)
+                .is_some_and(|p| p.seq == *seq && p.location == QueueLocation::Backoff);
+            if live {
+                return Some(*expiry);
+            }
+            self.backoff_heap.pop();
+        }
+        None
+    }
+
+    /// Pops the highest-priority (then oldest) `activeQ` pod and starts a
+    /// scheduling cycle for it.
+    pub fn pop(&mut self) -> Option<PoppedPod> {
+        while let Some(entry) = self.active.pop() {
+            let Some(p) = self.pods.get_mut(&entry.key) else {
+                continue;
+            };
+            if p.seq != entry.seq || p.location != QueueLocation::Active {
+                continue;
+            }
+            self.scheduling_cycle += 1;
+            p.location = QueueLocation::InFlight;
+            p.attempts = p.attempts.saturating_add(1);
+            p.cycle = self.scheduling_cycle;
+            p.dirty = false;
+            return Some(PoppedPod {
+                key: entry.key,
+                attempts: p.attempts,
+            });
+        }
+        None
+    }
+
+    /// The cycle for `key` found no feasible node: park it in
+    /// `unschedulableQ` keyed by its failing plugins — unless a relevant
+    /// event arrived while it was in flight (`moveRequestCycle`) or it was
+    /// updated, in which case it goes straight to `backoffQ`.
+    pub fn done_unschedulable(&mut self, key: &str, plugins: PluginSet) {
+        let Some((k, p)) = self.pods.get_key_value(key) else {
+            return;
+        };
+        let key = Arc::clone(k);
+        let retry = p.dirty || self.move_request_cycle >= p.cycle;
+        if retry {
+            self.push_backoff(&key);
+            return;
+        }
+        let now = self.clock.now();
+        if let Some(p) = self.pods.get_mut(&key) {
+            p.location = QueueLocation::Unschedulable;
+            p.unschedulable_plugins = plugins;
+            p.timestamp = now;
+        }
+        self.unschedulable.insert(key);
+    }
+
+    /// The pod was assumed and its async bind started.
+    pub fn binding(&mut self, key: &str) {
+        if let Some(p) = self.pods.get_mut(key) {
+            p.location = QueueLocation::Binding;
+        }
+    }
+
+    /// Error or bind failure: retry with exponential backoff.
+    pub fn requeue_backoff(&mut self, key: &str) -> bool {
+        let Some((k, _)) = self.pods.get_key_value(key) else {
+            return false;
+        };
+        let key = Arc::clone(k);
+        self.push_backoff(&key);
+        true
+    }
+
+    /// `MoveAllToActiveOrBackoffQueue(event)`: every unschedulable pod whose
+    /// failing plugins registered interest in `event` is moved. Also bumps
+    /// `moveRequestCycle` so in-flight pods that fail retry promptly.
+    /// Returns the number of pods moved.
+    pub fn on_event(&mut self, event: ClusterEvent) -> usize {
+        if event.is_empty() {
+            return 0;
+        }
+        self.move_request_cycle = self.scheduling_cycle;
+        let matching: Vec<Arc<str>> = self
+            .unschedulable
+            .iter()
+            .filter(|k| {
+                self.pods
+                    .get(*k)
+                    .is_some_and(|p| interest_of(p.unschedulable_plugins).intersects(event))
+            })
+            .cloned()
+            .collect();
+        for key in &matching {
+            self.requeue_after_event(key);
+        }
+        self.stats.moved_by_events += matching.len() as u64;
+        matching.len()
+    }
+
+    /// Explicit `flushUnschedulablePodsLeftover` equivalent: moves every
+    /// unschedulable pod regardless of plugins.
+    pub fn flush_unschedulable(&mut self) -> usize {
+        self.on_event(ClusterEvent::ALL)
+    }
+}
