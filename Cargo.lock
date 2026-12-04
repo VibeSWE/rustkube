@@ -1980,6 +1980,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-raft-store-snapshot"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "proptest",
+ "ring",
+ "rk-crypto-kms",
+ "rk-mvcc-cacher",
+ "rk-raft-store",
+ "rk-store-api",
+ "rk-wal",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "rk-runtime-spike"
 version = "0.0.1"
 dependencies = [
@@ -2149,6 +2164,16 @@ dependencies = [
  "libc",
  "linux-raw-sys 0.12.1",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rustkube"
+version = "0.0.1"
+dependencies = [
+ "rk-raft-store",
+ "rk-raft-store-snapshot",
+ "rk-store-api",
+ "rk-wal",
 ]
 
 [[package]]

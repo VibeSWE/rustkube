@@ -13,7 +13,8 @@ publish.workspace = true
 # blocking, deadline-bound gRPC-over-HTTP/2 client (hand-rolled HPACK + framing) on a
 # Unix socket carrying the upstream `v2` protobuf messages (hand-rolled codec).
 # `socket2` (already in the lock via tokio) arms SO_SNDTIMEO *before* connect(2) so
-# the connect itself is bounded by the call deadline.
+# the connect itself is bounded by the call deadline. Its `all` feature gates the
+# `Socket` <-> `UnixStream` conversions grpc.rs uses (otherwise only unified in via tokio).
 [dependencies]
 bytes.workspace = true
 ring = "0.17"

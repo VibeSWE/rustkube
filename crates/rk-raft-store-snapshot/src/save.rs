@@ -1,0 +1,592 @@
+//! Saving a snapshot: cold ([`save_data_dir`]), read-only ([`save_checkpoint_only`]) and
+//! live ([`save_live`] / [`save_mvcc_snapshot`]).
+//!
+//! | mode | how | sees | touches the data dir |
+//! | :--- | :--- | :--- | :--- |
+//! | cold | `RaftStore::open_linux` (exclusive `flock`, checkpoint + WAL replay) | every acknowledged write | like a restart: one term-start `Noop` (never while another process holds the lock: refused) |
+//! | checkpoint-only | reads the newest valid `checkpoint-*.chk` | state at that checkpoint's index (not the WAL tail after it) | never (safe next to a running store) |
+//! | live | `RaftStore::mvcc().snapshot()` in-process | the applied head, point-in-time | never (zero-stall `Arc` snapshot) |
+//!
+//! Every mode pins the output's parent directory as one fd when it starts and writes the
+//! archive relative to it with [`crate::fsx`]'s temp → `fsync` → publish → `fsync(dir)`
+//! protocol, `0600`, refusing an existing output unless [`SaveOptions::overwrite`] —
+//! atomically (a no-replace `linkat(2)`), so two concurrent saves to one path never
+//! clobber each other and re-pointing a parent symlink mid-save never redirects the
+//! publication. The data-dir modes pin the source data dir as one fd too (manifest and
+//! checkpoints are read relative to it) and refuse an output whose pinned parent — or any
+//! directory on its `..` chain — is the data dir or any directory inside it (by
+//! `(dev, ino)` against a scan of the whole data-dir tree, so a bind mount of
+//! `data/rk-checkpoints` is caught too), or that is any of its files at any depth (hard
+//! link or bind mount), even with `overwrite`. Values are copied as raw bytes:
+//! `k8s:enc:` envelopes stay encrypted and no KMS / AEAD key is ever consulted.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use rk_mvcc_cacher::Snapshot;
+use rk_raft_store::checkpoint::{decode_checkpoint, parse_checkpoint_file_name};
+use rk_raft_store::{RaftConfig, RaftStore};
+use rk_store_api::{KvEntry, Revision};
+use rk_wal::device::{SegmentName, parse_segment_name};
+use rk_wal::{Geometry, LinuxStoreConfig, ProbeConfig, SyncChoice};
+
+use crate::error::{ErrorKind, Result, err, io_err, store_err};
+use crate::format::{
+    FORMAT_VERSION, Finished, InventoryBuilder, SnapshotHeader, SnapshotWriter, SourceIdentity,
+    SourceKind, TOOL,
+};
+use crate::fsx::{
+    DataDirLock, OutputFile, SourceDir, list_names, open_file_at, read_bounded, unix_now,
+};
+use crate::manifest::{ClusterManifest, MANIFEST_FILE};
+
+/// WAL directory below a data dir (the `rk-etcd-shim` / `rustkube` layout).
+pub const WAL_SUBDIR: &str = "rk-wal";
+/// Checkpoint directory below a data dir.
+pub const CHECKPOINT_SUBDIR: &str = "rk-checkpoints";
+
+/// Output options shared by every save mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveOptions {
+    /// Fixed creation time (deterministic archives); `None` = now.
+    pub created_unix_secs: Option<u64>,
+    /// Source identity overrides. Data-dir modes start from
+    /// `<data-dir>/rk-cluster.manifest` (when present) and replace only the fields given
+    /// here non-empty, so `--node-id n1` alone keeps the manifest's `cluster_id` and
+    /// voters; the live modes record exactly this (default: unknown).
+    pub identity: Option<SourceIdentity>,
+    /// Replace an existing output file.
+    pub overwrite: bool,
+}
+
+/// How a cold save opens the source store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataDirOptions {
+    /// WAL durability mode selection (default: the start-up probe, like the server).
+    pub sync: SyncChoice,
+    /// Permit a volatile filesystem (tests only).
+    pub allow_volatile: bool,
+    /// Store configuration (periodic checkpoints are disabled during the save).
+    pub raft: RaftConfig,
+}
+
+impl Default for DataDirOptions {
+    fn default() -> Self {
+        DataDirOptions {
+            sync: SyncChoice::Probe(ProbeConfig::default()),
+            allow_volatile: false,
+            raft: RaftConfig::default(),
+        }
+    }
+}
+
+/// What a save produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveReport {
+    /// The archive path.
+    pub path: PathBuf,
+    /// Its header.
+    pub header: SnapshotHeader,
+    /// Its SHA-256.
+    pub sha256: [u8; 32],
+    /// Its length in bytes.
+    pub file_len: u64,
+}
+
+/// The captured state's revisions and provenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureMeta {
+    /// Head revision.
+    pub head_rev: Revision,
+    /// Replicated compaction floor (`0` = never compacted).
+    pub compacted_rev: Revision,
+    /// Raft term (`0` = unknown).
+    pub term: u64,
+    /// Raft log index (`0` = unknown).
+    pub applied_index: u64,
+    /// How it was captured.
+    pub source: SourceKind,
+}
+
+/// Borrowed live keyspace in ascending key order.
+enum Entries<'a> {
+    Snap(&'a Snapshot),
+    Slice(&'a [KvEntry]),
+}
+
+impl Entries<'_> {
+    fn iter(&self) -> Box<dyn Iterator<Item = &KvEntry> + '_> {
+        match self {
+            Entries::Snap(s) => Box::new(s.iter_prefix(b"").map(|e| &**e)),
+            Entries::Slice(v) => Box::new(v.iter()),
+        }
+    }
+}
+
+fn write_entries(
+    out: &mut dyn Write,
+    entries: &Entries<'_>,
+    meta: &CaptureMeta,
+    identity: &SourceIdentity,
+    created_unix_secs: u64,
+) -> Result<(SnapshotHeader, Finished)> {
+    let mut inv = InventoryBuilder::default();
+    let (mut keys, mut value_bytes) = (0u64, 0u64);
+    for e in entries.iter() {
+        inv.observe(&e.key, &e.value);
+        keys += 1;
+        value_bytes = value_bytes.saturating_add(u64::try_from(e.value.len()).unwrap_or(u64::MAX));
+    }
+    let header = SnapshotHeader {
+        format_version: FORMAT_VERSION,
+        created_unix_secs,
+        head_rev: meta.head_rev,
+        compacted_rev: meta.compacted_rev,
+        source_term: meta.term,
+        source_applied_index: meta.applied_index,
+        key_count: keys,
+        value_bytes,
+        source: meta.source,
+        identity: identity.clone(),
+        tool: TOOL.to_owned(),
+        inventory: inv.finish(),
+    };
+    let mut w = SnapshotWriter::begin(out, &header)?;
+    for e in entries.iter() {
+        w.push(e, None)?;
+    }
+    let fin = w.finish()?;
+    Ok((header, fin))
+}
+
+/// Streams an archive of `entries` (ascending keys) to `out` (no file handling).
+pub fn write_archive(
+    out: &mut dyn Write,
+    entries: &[KvEntry],
+    meta: &CaptureMeta,
+    identity: &SourceIdentity,
+    created_unix_secs: u64,
+) -> Result<(SnapshotHeader, Finished)> {
+    write_entries(
+        out,
+        &Entries::Slice(entries),
+        meta,
+        identity,
+        created_unix_secs,
+    )
+}
+
+fn save_to(
+    out: &OutputFile,
+    path: &Path,
+    entries: &Entries<'_>,
+    meta: &CaptureMeta,
+    identity: &SourceIdentity,
+    opts: &SaveOptions,
+) -> Result<SaveReport> {
+    let created = opts.created_unix_secs.unwrap_or_else(unix_now);
+    let (header, fin) = out.write(&mut |w| write_entries(w, entries, meta, identity, created))?;
+    Ok(SaveReport {
+        path: path.to_path_buf(),
+        header,
+        sha256: fin.sha256,
+        file_len: fin.len,
+    })
+}
+
+/// Saves an in-process `rk-mvcc-cacher` snapshot (any `MvccCacher`, e.g. a test store or
+/// the API server's cache) with replicated compaction floor `compacted_rev`.
+pub fn save_mvcc_snapshot(
+    snapshot: &Snapshot,
+    compacted_rev: Revision,
+    path: &Path,
+    opts: &SaveOptions,
+) -> Result<SaveReport> {
+    let out = OutputFile::open(path, opts.overwrite)?;
+    save_snapshot_to(&out, snapshot, compacted_rev, path, opts)
+}
+
+fn save_snapshot_to(
+    out: &OutputFile,
+    snapshot: &Snapshot,
+    compacted_rev: Revision,
+    path: &Path,
+    opts: &SaveOptions,
+) -> Result<SaveReport> {
+    let meta = CaptureMeta {
+        head_rev: snapshot.revision(),
+        compacted_rev: compacted_rev.min(snapshot.revision()),
+        term: 0,
+        applied_index: 0,
+        source: SourceKind::Live,
+    };
+    let identity = opts.identity.clone().unwrap_or_default();
+    save_to(out, path, &Entries::Snap(snapshot), &meta, &identity, opts)
+}
+
+/// Live save from a running in-process [`RaftStore`]: a point-in-time snapshot of the
+/// applied head (the writer keeps going; nothing is paused or written to the store).
+pub fn save_live(store: &RaftStore, path: &Path, opts: &SaveOptions) -> Result<SaveReport> {
+    let out = OutputFile::open(path, opts.overwrite)?;
+    if store.is_fenced() {
+        return Err(err(
+            ErrorKind::Store,
+            "source store is shut down or poisoned (reopen it, or save its data dir cold)",
+        ));
+    }
+    let (snap, compacted) = consistent_capture(store)?;
+    save_snapshot_to(&out, &snap, compacted, path, opts)
+}
+
+/// Bound on [`consistent_capture`] retries (each one lost a race with a compaction).
+const CAPTURE_RETRIES: u32 = 64;
+
+/// Pins a snapshot together with **the** replicated compaction floor it was taken at.
+///
+/// The writer publishes a `Compact` entry's floor right after applying it and before
+/// applying any later entry, so reading the floor, pinning the snapshot and reading the
+/// floor again yields an exact pair whenever both reads agree; a compaction racing the
+/// pin makes them differ and the capture is retried (bounded).
+fn consistent_capture(store: &RaftStore) -> Result<(std::sync::Arc<Snapshot>, Revision)> {
+    for _ in 0..CAPTURE_RETRIES {
+        let before = store.compacted_rev();
+        let snap = store.mvcc().snapshot();
+        let after = store.compacted_rev();
+        if before == after {
+            return Ok((snap, after));
+        }
+    }
+    Err(err(
+        ErrorKind::Store,
+        "compactions kept racing the snapshot: could not pair a head revision with its compaction floor",
+    ))
+}
+
+/// The data dir's recorded identity (`rk-cluster.manifest`, read relative to the pinned
+/// `src`, when present) with every non-empty field of `opts.identity` applied on top.
+fn identity_for(src: &SourceDir, opts: &SaveOptions) -> Result<SourceIdentity> {
+    let present =
+        crate::fsx::stat_at(src.fd.as_fd(), MANIFEST_FILE, &src.path.join(MANIFEST_FILE))?
+            .is_some();
+    let mut id = if present {
+        let m = ClusterManifest::load_at(src.fd.as_fd(), &src.path)?;
+        SourceIdentity {
+            voters: m.voters.iter().map(ToString::to_string).collect(),
+            cluster_id: m.cluster_id,
+            node_id: m.node_id,
+        }
+    } else {
+        SourceIdentity::default()
+    };
+    if let Some(o) = &opts.identity {
+        if !o.cluster_id.is_empty() {
+            id.cluster_id.clone_from(&o.cluster_id);
+        }
+        if !o.node_id.is_empty() {
+            id.node_id.clone_from(&o.node_id);
+        }
+        if !o.voters.is_empty() {
+            id.voters.clone_from(&o.voters);
+        }
+    }
+    Ok(id)
+}
+
+/// [`ErrorKind::Refused`] unless `src.path` and its `rk-wal` still name the pinned
+/// source directory (checked once the opened store holds the `rk-wal` lock).
+fn same_dir_after_open(src: &SourceDir, wal_dir: &Path) -> Result<()> {
+    let pinned_wal = src.subdir(WAL_SUBDIR, "WAL directory")?;
+    let same = crate::fsx::path_id(&src.path)? == Some(src.id)
+        && crate::fsx::path_id(wal_dir)? == Some(crate::fsx::fd_id(pinned_wal.as_fd(), wal_dir)?);
+    if same {
+        Ok(())
+    } else {
+        Err(err(
+            ErrorKind::Refused,
+            format!(
+                "data dir `{}` was replaced while the save opened it",
+                src.path.display()
+            ),
+        ))
+    }
+}
+
+/// The ring geometry of an existing WAL directory (read-only): `slots` = highest
+/// `seg-NNNN.wal` + 1 (every slot below it must be present: [`ErrorKind::Corrupt`]
+/// otherwise), `segment_len` = their common length. Opening with anything else
+/// would grow (write) or be refused, so the cold save never guesses.
+pub fn infer_wal_geometry(wal_dir: &Path) -> Result<Geometry> {
+    let mut slots_seen: BTreeSet<u32> = BTreeSet::new();
+    let mut seg_len: Option<u64> = None;
+    let rd = fs::read_dir(wal_dir).map_err(|e| io_err("read WAL directory", wal_dir, e))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| io_err("read WAL directory", wal_dir, e))?;
+        let name = entry.file_name();
+        let slot = match parse_segment_name(name.as_bytes()) {
+            None => continue,
+            Some(SegmentName::NonCanonical) => {
+                return Err(err(
+                    ErrorKind::Refused,
+                    "non-canonical seg-*.wal name in the WAL directory",
+                ));
+            }
+            Some(SegmentName::Slot(s)) => s,
+        };
+        let path = entry.path();
+        let m = fs::symlink_metadata(&path).map_err(|e| io_err("stat", &path, e))?;
+        if !m.is_file() {
+            return Err(err(
+                ErrorKind::Refused,
+                format!("WAL segment `{}` is not a regular file", path.display()),
+            ));
+        }
+        if seg_len.is_some_and(|l| l != m.len()) {
+            return Err(err(
+                ErrorKind::Refused,
+                "WAL segments have different lengths",
+            ));
+        }
+        seg_len = Some(m.len());
+        slots_seen.insert(slot);
+    }
+    let (Some(&slot), Some(segment_len)) = (slots_seen.last(), seg_len) else {
+        return Err(err(
+            ErrorKind::Refused,
+            format!("no WAL segments in `{}`", wal_dir.display()),
+        ));
+    };
+    let slots = slot
+        .checked_add(1)
+        .ok_or_else(|| err(ErrorKind::Refused, "WAL slot index overflow"))?;
+    // The ring is `seg-0000 .. seg-(N-1)` with no hole: a gap (or a stray huge slot
+    // number) means a lost segment, never a geometry to open with.
+    if usize::try_from(slots).ok() != Some(slots_seen.len()) {
+        return Err(err(
+            ErrorKind::Corrupt,
+            format!(
+                "WAL segments in `{}` are not a contiguous ring 0..{slots} ({} present)",
+                wal_dir.display(),
+                slots_seen.len()
+            ),
+        ));
+    }
+    Geometry { segment_len, slots }
+        .validate()
+        .map_err(|e| err(ErrorKind::Refused, format!("WAL geometry: {e}")))
+}
+
+/// Cold save: pins `data_dir`, takes its parent's and its own exclusive `flock`s (a
+/// concurrent `restore --force` or manifest-aware open makes this
+/// [`ErrorKind::Refused`]) and re-verifies the path under them, then opens it
+/// exclusively (`rk-wal`'s `flock`; a running store makes this [`ErrorKind::Refused`]
+/// before anything is touched), recovers checkpoint + WAL exactly like a restart,
+/// captures the recovered state, shuts the store down, then writes the archive.
+///
+/// The recorded `(source_term, source_applied_index)` is the open's term-start `Noop`
+/// entry — `(OpenReport::term, OpenReport::last_replayed_index + 1)` — the exact log
+/// position of the captured state.
+pub fn save_data_dir(
+    data_dir: &Path,
+    path: &Path,
+    dopts: &DataDirOptions,
+    opts: &SaveOptions,
+) -> Result<SaveReport> {
+    let out = OutputFile::open(path, opts.overwrite)?;
+    let src = SourceDir::open(data_dir)?;
+    let wal_dir = data_dir.join(WAL_SUBDIR);
+    let ckpt_dir = data_dir.join(CHECKPOINT_SUBDIR);
+    drop(src.subdir(WAL_SUBDIR, "WAL directory")?);
+    drop(src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?);
+    out.refuse_inside(&src)?;
+    let identity = identity_for(&src, opts)?;
+    // Astra 6.2 R3 P1-3: lock the parent, then the pinned data dir (global lock order),
+    // and re-verify under both locks that the path still names the pinned directory and
+    // its `rk-wal` before anything opens them by path. A forced restore holds the parent
+    // lock across its exchange, so the path cannot be swapped until this lock drops.
+    let fd = src
+        .fd
+        .try_clone()
+        .map_err(|e| io_err("duplicate data dir fd", data_dir, e))?;
+    let lock = DataDirLock::lock_pinned(fd, data_dir)?;
+    let geometry = infer_wal_geometry(&wal_dir)?;
+    let wal = LinuxStoreConfig {
+        geometry,
+        sync: dopts.sync,
+        allow_volatile: dopts.allow_volatile,
+        ..LinuxStoreConfig::new(&wal_dir)
+    };
+    let raft = RaftConfig {
+        checkpoint_every_entries: 0,
+        ..dopts.raft
+    };
+    lock.verify_pinned(data_dir)?;
+    let (store, report) = RaftStore::open_linux(wal, &ckpt_dir, raft)
+        .map_err(|e| store_err("open source store", &e))?;
+    // The store opened `data_dir` by path: make sure it is still the pinned directory the
+    // identity came from (a forced restore may have exchanged it in between).
+    if let Err(e) = same_dir_after_open(&src, &wal_dir) {
+        store.shutdown();
+        return Err(e);
+    }
+    let captured = consistent_capture(&store);
+    store.shutdown();
+    drop(store);
+    drop(lock);
+    let (snap, compacted) = captured?;
+    // Provenance of one log entry: the open appended exactly one term-start `Noop` at
+    // `(report.term, last_replayed_index + 1)` and nothing else ran, so the captured
+    // keyspace is the state *at that entry* (a `Noop` leaves it unchanged). Never pair
+    // the new term with the pre-open index.
+    let meta = CaptureMeta {
+        head_rev: snap.revision(),
+        compacted_rev: compacted,
+        term: report.term,
+        applied_index: report.last_replayed_index.saturating_add(1),
+        source: SourceKind::DataDir,
+    };
+    save_to(&out, path, &Entries::Snap(&snap), &meta, &identity, opts)
+}
+
+/// Read-only save from the newest checkpoint of `data_dir` that reads and verifies
+/// (bounded by `max_checkpoint_bytes`). Never writes into the data dir, so it is safe
+/// next to a running store; it captures the state **at that checkpoint** (trigger one
+/// first, e.g. `RaftStore::checkpoint`, to bound how much of the WAL tail is left out).
+pub fn save_checkpoint_only(
+    data_dir: &Path,
+    path: &Path,
+    max_checkpoint_bytes: u64,
+    opts: &SaveOptions,
+) -> Result<SaveReport> {
+    let out = OutputFile::open(path, opts.overwrite)?;
+    // One pinned source: the manifest and every checkpoint come from this directory even
+    // if `--data-dir` is exchanged (`restore --force`) while the save runs.
+    let src = SourceDir::open(data_dir)?;
+    let ckpt_dir = data_dir.join(CHECKPOINT_SUBDIR);
+    let ckpt_fd = src.subdir(CHECKPOINT_SUBDIR, "checkpoint directory")?;
+    out.refuse_inside(&src)?;
+    let identity = identity_for(&src, opts)?;
+    crate::fsx::fault::hit("save:after-identity", data_dir)?;
+    let mut indexes: Vec<(u64, String)> = list_names(ckpt_fd.as_fd(), &ckpt_dir)?
+        .into_iter()
+        .filter_map(|n| match parse_checkpoint_file_name(&n) {
+            Some((index, false)) => Some((index, n)),
+            _ => None,
+        })
+        .collect();
+    indexes.sort_unstable_by_key(|&(index, _)| core::cmp::Reverse(index));
+    for (index, name) in indexes {
+        // `O_NOFOLLOW | O_NONBLOCK`: a symlink is skipped and a FIFO named like a
+        // checkpoint can never block; anything but a regular file within the bound is
+        // skipped, and so is a checkpoint pruned by a running store meanwhile.
+        let Some(raw) = open_file_at(ckpt_fd.as_fd(), name.as_str())
+            .ok()
+            .and_then(|f| read_bounded(f, max_checkpoint_bytes))
+        else {
+            continue;
+        };
+        let Ok(c) = decode_checkpoint(&raw) else {
+            continue;
+        };
+        if c.meta.applied_index != index {
+            continue;
+        }
+        drop(raw);
+        let meta = CaptureMeta {
+            head_rev: c.meta.current_rev,
+            compacted_rev: c.meta.compacted_rev,
+            term: c.meta.term,
+            applied_index: c.meta.applied_index,
+            source: SourceKind::CheckpointOnly,
+        };
+        return save_to(
+            &out,
+            path,
+            &Entries::Slice(&c.entries),
+            &meta,
+            &identity,
+            opts,
+        );
+    }
+    Err(err(
+        ErrorKind::Refused,
+        format!("no valid checkpoint in `{}`", ckpt_dir.display()),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use bytes::Bytes;
+    use rk_raft_store::CheckpointMeta;
+    use rk_raft_store::checkpoint::{checkpoint_file_name, encode_checkpoint};
+
+    use super::*;
+    use crate::fsx::{fault, unique_suffix};
+    use crate::manifest::parse_initial_cluster;
+    use crate::restore::load_verified;
+
+    fn data_dir(at: &Path, cluster: &str, value: &'static [u8]) {
+        let ck = at.join(CHECKPOINT_SUBDIR);
+        fs::create_dir_all(&ck).unwrap();
+        let head = Revision(rk_store_api::INITIAL_REVISION + 5);
+        let entries = [KvEntry {
+            key: Bytes::from_static(b"/registry/things/ns/k"),
+            value: Bytes::from_static(value),
+            create_rev: head,
+            mod_rev: head,
+            version: 1,
+        }];
+        let meta = CheckpointMeta {
+            term: 3,
+            applied_index: 7,
+            current_rev: head,
+            compacted_rev: Revision(0),
+        };
+        let mut raw = Vec::new();
+        encode_checkpoint(&meta, &mut entries.iter(), &mut raw).unwrap();
+        fs::write(ck.join(checkpoint_file_name(7, false)), raw).unwrap();
+        let m = ClusterManifest {
+            cluster_id: cluster.into(),
+            node_id: "n1".into(),
+            voters: parse_initial_cluster("n1=http://h:1").unwrap(),
+            restored_from_sha256: "00".into(),
+            restored_head_rev: head,
+            restored_compacted_rev: Revision(0),
+            restore_term: 1,
+            restore_index: 1,
+        };
+        fs::write(at.join(MANIFEST_FILE), m.encode().unwrap()).unwrap();
+    }
+
+    /// Astra 6.2 R2 P2-9: `--data-dir` is exchanged with another cluster's data dir
+    /// right after the manifest was read; the save still reads the checkpoint of the
+    /// pinned (original) directory — never cluster A's identity with cluster B's data.
+    #[test]
+    fn checkpoint_only_save_never_mixes_two_data_dirs() {
+        let dir = std::env::temp_dir().join(format!("rk-save-pin-{}", unique_suffix()));
+        let (a, b) = (dir.join("data"), dir.join("other"));
+        data_dir(&a, "cluster-a", b"from-a");
+        data_dir(&b, "cluster-b", b"from-b");
+        let (a2, b2) = (a.clone(), b.clone());
+        fault::set_hook(move |point| {
+            if point == "save:after-identity" {
+                crate::fsx::exchange(&a2, &b2).unwrap();
+            }
+        });
+        let out = dir.join("out.rksnap");
+        let rep = save_checkpoint_only(&a, &out, 1 << 20, &SaveOptions::default());
+        fault::clear_hook();
+        let rep = rep.unwrap();
+        assert_eq!(rep.header.identity.cluster_id, "cluster-a");
+        let loaded = load_verified(&out).unwrap();
+        assert_eq!(&loaded.entries[0].value[..], b"from-a");
+        // The path now names cluster B's directory, which a fresh save does read.
+        assert_eq!(ClusterManifest::load(&a).unwrap().cluster_id, "cluster-b");
+        drop(fs::remove_dir_all(&dir));
+    }
+}
