@@ -504,7 +504,8 @@ async fn counting_relay(target: u16) -> (u16, Arc<AtomicUsize>) {
 /// container `mutate-to-b` → `b`, proxy path `admission/rewrite` →
 /// `admission/rewritten`, port-forwards of objects named `narrow*` keep only
 /// their first port, and any proxy path `allowed/climb` becomes
-/// `allowed/../secret`. Proxies of objects whose name contains `pathguard`
+/// `allowed/../secret`, `allowed/query` becomes `allowed/x?y=1` and
+/// `allowed/fragment` becomes `allowed/x#frag`. Proxies of objects whose name contains `pathguard`
 /// are only admitted under `allowed/` (a naive prefix check: it trusts the
 /// path it is handed to be canonical).
 struct ConnectAdmission {
@@ -574,6 +575,19 @@ impl AdmissionPlugin for ConnectAdmission {
                 // A mutator re-introducing dot segments after the API
                 // server's normalization.
                 *path = "allowed/../secret".to_owned();
+            }
+            Some(
+                ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
+                | ConnectOptions::ServiceProxy(rk_api_core::ServiceProxyOptions { path, .. })
+                | ConnectOptions::NodeProxy(rk_api_core::NodeProxyOptions { path, .. }),
+            ) if path == "allowed/query" || path == "allowed/fragment" => {
+                // A mutator smuggling a query / fragment into the path.
+                *path = if path == "allowed/query" {
+                    "allowed/x?y=1"
+                } else {
+                    "allowed/x#frag"
+                }
+                .to_owned();
             }
             _ => {}
         }
@@ -3456,6 +3470,72 @@ async fn proxy_paths_are_canonical_for_connect_admission() {
     }
 }
 
+/// P1-1a: a mutating plugin that rewrites the proxied path to one carrying
+/// a literal `?` or `#` (`allowed/x?y=1`, `allowed/x#frag`) is refused with
+/// `400` before validating admission ever sees it (the backend request would
+/// parse it as a query / fragment), on pod and node proxies; the backend is
+/// never contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mutated_proxy_paths_with_a_query_or_fragment_are_refused() {
+    let rig = Rig::start().await;
+    let (port, hits) = counting_relay_any(http_backend().await).await;
+    let pod_ip = routable_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+    rig.add_pod_at(
+        "pathguard-qpod",
+        Some(NODE),
+        &[("app", &[("http", port)])],
+        pod_ip,
+    )
+    .await;
+    rig.add_node("pathguard-qnode", rig.kubelet_port).await;
+    for prefix in [
+        "/api/v1/namespaces/default/pods/pathguard-qpod/proxy".to_owned(),
+        format!("/api/v1/nodes/pathguard-qnode:{port}/proxy"),
+    ] {
+        // Control: an admitted path reaches the backend.
+        let (code, _, body) = rig
+            .call(
+                Some("admin"),
+                "GET",
+                &format!("{prefix}/allowed/ok"),
+                &[],
+                b"",
+            )
+            .await;
+        assert_eq!(
+            code,
+            StatusCode::OK,
+            "{prefix}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let before = hits.load(Ordering::SeqCst);
+        for rest in ["/allowed/query", "/allowed/fragment"] {
+            let (code, _, body) = rig
+                .call(Some("admin"), "GET", &format!("{prefix}{rest}"), &[], b"")
+                .await;
+            assert_eq!(
+                code,
+                StatusCode::BAD_REQUEST,
+                "{prefix}{rest}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before,
+            "{prefix}: a refused proxy request reached the backend"
+        );
+    }
+    // Validators never saw a path carrying `?` / `#`.
+    let seen = rig.connects.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .filter(|l| l.starts_with("validate-path:"))
+            .all(|l| !l.contains('?') && !l.contains('#')),
+        "{seen:?}"
+    );
+}
+
 /// Opens a SPDY port-forward session for `path` (`websocket`: the
 /// `SPDY/3.1+portforward.k8s.io` tunnel, else raw SPDY/3.1).
 async fn spdy_port_forward_session(
@@ -4133,6 +4213,103 @@ async fn upstream_upgrades_are_validated_strictly() {
         );
     }
     assert_eq!(rig.proxy.active_tunnels(), 0);
+}
+
+/// `Sec-WebSocket-Protocol` offers the P1-1b scripted kubelets received.
+static PF_OFFERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn ws_protocol_offer(head: &str) -> String {
+    head.lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("sec-websocket-protocol")
+                .then(|| v.trim().to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn ws_101(head: &str, protocol: &str) -> String {
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n",
+        rk_stream::ws::handshake::accept_key(&ws_key_of(head))
+    )
+}
+
+/// P1-1b: a WebSocket port-forward with admitted `ports` whose client offers
+/// both channel framing and the `SPDY/3.1+portforward.k8s.io` tunnel (the
+/// API server selects `v5.channel.k8s.io`) against a WebSocket-capable
+/// kubelet: the upstream offer is pinned to exactly the selected channel
+/// protocol, so a kubelet preferring the tunnel cannot pick it (the tunnel
+/// names ports in-band, past the admitted list); a kubelet that answers with
+/// the tunnel anyway is a `502`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricted_websocket_port_forward_pins_the_upstream_subprotocol() {
+    const TUNNEL: &str = "SPDY/3.1+portforward.k8s.io";
+    let rig = Rig::start().await;
+    let prefers_tunnel: Script = |h| {
+        let offer = ws_protocol_offer(h);
+        PF_OFFERS.lock().unwrap().push(offer.clone());
+        let offered: Vec<&str> = offer.split(',').map(str::trim).collect();
+        let chosen = if offered.contains(&TUNNEL) {
+            TUNNEL
+        } else {
+            offered.first().copied().unwrap_or("")
+        };
+        ws_101(h, chosen)
+    };
+    let always_tunnel: Script = |h| ws_101(h, TUNNEL);
+    let offer = format!("v5.channel.k8s.io, {TUNNEL}");
+    for (node, script, want) in [
+        ("pf-pin", prefers_tunnel, StatusCode::SWITCHING_PROTOCOLS),
+        ("pf-rogue", always_tunnel, StatusCode::BAD_GATEWAY),
+    ] {
+        let port = scripted_kubelet(&rig, script).await;
+        rig.add_node_with(node, port, &[KUBELET_WEBSOCKETS_FEATURE])
+            .await;
+        let pod = format!("{node}-pod");
+        rig.add_pod(&pod, Some(node), &[("app", &[])]).await;
+        let key = generate_key();
+        let resp = rig
+            .send(
+                Some("streamer"),
+                "GET",
+                &format!("/api/v1/namespaces/default/pods/{pod}/portforward?ports=80"),
+                &ws_headers(&key, &offer),
+                b"",
+            )
+            .await;
+        let (parts, body) = resp.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        assert_eq!(
+            parts.status,
+            want,
+            "{node}: {:?} {}",
+            parts.headers,
+            String::from_utf8_lossy(&body)
+        );
+        if want == StatusCode::SWITCHING_PROTOCOLS {
+            assert_eq!(
+                parts.headers["sec-websocket-protocol"], "v5.channel.k8s.io",
+                "{node}"
+            );
+        } else {
+            let st = Rig::status_of(&body);
+            assert!(
+                st["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("subprotocol the client did not offer"),
+                "{node}: {st}"
+            );
+        }
+    }
+    assert_eq!(
+        *PF_OFFERS.lock().unwrap(),
+        ["v5.channel.k8s.io"],
+        "the upstream offer was not pinned to the selected channel protocol"
+    );
+    rig.wait_tunnels_closed().await;
 }
 
 // ---------------------------------------------------------------------------

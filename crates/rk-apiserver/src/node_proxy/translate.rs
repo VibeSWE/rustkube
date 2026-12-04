@@ -568,8 +568,8 @@ async fn pf_writer<W: AsyncWrite + Unpin>(
 /// The kubelet's `error` stream is read **concurrently** with both data
 /// directions:
 ///
-/// * error text (a refused dial, a failed copy) or a reset / failed `data`
-///   stream is a failure: the error is delivered on the port's error channel
+/// * error text (a refused dial, a failed copy), a reset `error` stream or a
+///   reset / failed `data` stream is a failure: the error is delivered on the port's error channel
 ///   at once (a reset without text gets a synthesized message) and the
 ///   upload is cancelled — a quiet client never waits for its own upload to
 ///   end before learning that the port is gone;
@@ -641,7 +641,13 @@ async fn forward_port(
             () = &mut up, if !up_done => up_done = true,
             chunk = error.recv(), if !error_done => match chunk {
                 Ok(Some(chunk)) => push_error(&mut text, &chunk),
-                Ok(None) | Err(_) => error_done = true,
+                Ok(None) => error_done = true,
+                // A reset error stream is a failure, never a clean EOF: the
+                // client learns it at once and the upload is cancelled.
+                Err(e) => {
+                    error_done = true;
+                    failure = Some(format!("the error stream was reset: {e}"));
+                }
             },
         }
     }
@@ -799,19 +805,38 @@ async fn bridge_pf_pair(kubelet: Session, pair: PortForwardStreams) {
     };
     {
         let splice = tokio::io::copy_bidirectional(&mut client_data, &mut kubelet_data);
+        // `true`: the kubelet ended its error stream cleanly without any
+        // error text; `false`: it carried an error, was reset, or the
+        // client's error stream is gone.
         let relay = async {
-            while let Ok(Some(chunk)) = kubelet_error.recv().await {
-                if client_error.send(&chunk).await.is_err() {
-                    break;
+            let mut carried = false;
+            loop {
+                match kubelet_error.recv().await {
+                    Ok(Some(chunk)) => {
+                        carried = true;
+                        if client_error.send(&chunk).await.is_err() {
+                            return false;
+                        }
+                    }
+                    Ok(None) => return !carried,
+                    Err(_) => return false,
                 }
             }
         };
         tokio::pin!(splice, relay);
-        // The kubelet closes its error stream once its copy ended (or right
-        // after reporting a failure): the data then finishes within the grace.
+        // A clean, empty error-stream EOF is no failure: the data splice runs
+        // to completion (bounded by the tunnel's inactivity deadline only),
+        // so a slowly draining client never loses tail bytes. After error
+        // text or a reset, the data only gets the grace to finish.
         tokio::select! {
             _ = &mut splice => drop(tokio::time::timeout(GRACE, relay).await),
-            () = &mut relay => drop(tokio::time::timeout(GRACE, splice).await),
+            clean = &mut relay => {
+                if clean {
+                    drop(splice.await);
+                } else {
+                    drop(tokio::time::timeout(GRACE, splice).await);
+                }
+            }
         }
     }
     drop(client_error.close());
@@ -1171,6 +1196,204 @@ mod tests {
                 .code(),
             400
         );
+    }
+
+    /// A fake SPDY kubelet session (server role) over `io`: accepts one
+    /// port-forward stream pair and hands it to `then`.
+    async fn kubelet_pair<F, Fut>(io: DuplexStream, then: F)
+    where
+        F: FnOnce(PortForwardStreams) -> Fut,
+        Fut: core::future::Future<Output = ()>,
+    {
+        let (session, conn) = Session::new(io, Role::Server, SessionConfig::default());
+        let driver = AbortOnDrop(tokio::spawn(async move {
+            drop(conn.await);
+        }));
+        let mut pairer = PortForwardPairer::new(4);
+        let pair = loop {
+            let stream = session.accept().await.expect("kubelet session ended");
+            if let Ok(Some(pair)) = pairer.push(stream) {
+                break pair;
+            }
+        };
+        then(pair).await;
+        drop(driver);
+    }
+
+    /// P1-2: the kubelet resets a port's **error** stream (no text) while its
+    /// data stream stays open and the client stays quiet: the reset is a
+    /// failure, not a clean EOF — the WebSocket client promptly gets an error
+    /// on the port's error channel, and the port (then the forward) ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn port_forward_reports_a_reset_error_stream_to_a_quiet_client() {
+        const PORT: u16 = 8080;
+        let (client_io, mut client_peer) = duplex(64 * 1024);
+        let (up_io, kubelet_io) = duplex(64 * 1024);
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let kubelet = tokio::spawn(kubelet_pair(kubelet_io, |pair| async move {
+            pair.error
+                .reset(rk_stream::spdy::frame::rst::INTERNAL_ERROR);
+            // The data stream stays open until the test is done.
+            drop(release_rx.await);
+            drop(pair);
+        }));
+        let (_stop_tx, stop) = no_stop();
+        let bridge = tokio::spawn(port_forward(
+            client_io,
+            up_io,
+            vec![PORT],
+            true,
+            stop,
+            Duration::from_secs(30),
+        ));
+        let started = Instant::now();
+        let mut ws = WsCodec::new(Role::Client, MAX_WS_MESSAGE);
+        let mut codec = PortForwardCodec::new(Role::Client, vec![PORT]).unwrap();
+        let mut buf = BytesMut::new();
+        let (mut error, mut closed) = (None, false);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !closed {
+                while let Some(msg) = ws.decode(&mut buf).unwrap() {
+                    match msg {
+                        Message::Binary(p) if p.first() == Some(&CLOSE_CHANNEL) => {}
+                        Message::Binary(p) => {
+                            if let Some(PortForwardMsg::Error { index: 0, payload }) =
+                                codec.decode(p).unwrap()
+                            {
+                                if !payload.is_empty() && error.is_none() {
+                                    error = Some((payload, started.elapsed()));
+                                }
+                            }
+                        }
+                        Message::Close(_) => closed = true,
+                        _ => {}
+                    }
+                }
+                if !closed {
+                    let n = client_peer.read_buf(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "EOF before Close");
+                }
+            }
+        })
+        .await
+        .expect("a reset error stream left a quiet client hanging");
+        let (payload, elapsed) = error.expect("no error for a reset error stream");
+        let text = String::from_utf8_lossy(&payload);
+        assert!(
+            text.contains(&PORT.to_string()) && text.contains("reset"),
+            "{text:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        tokio::time::timeout(Duration::from_secs(5), bridge)
+            .await
+            .expect("the forward did not end")
+            .unwrap();
+        let _sent = release_tx.send(());
+        drop(kubelet.await);
+    }
+
+    /// P1-4: the kubelet ends its error stream cleanly (empty EOF) right away,
+    /// then streams a download that a slow but steady client drains for well
+    /// past [`GRACE`]: the restricted bridge delivers every byte (no 1 s kill
+    /// timer on the data splice after a clean error-stream EOF).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restricted_pf_pair_drains_past_the_grace_after_a_clean_error_eof() {
+        const PORT: u16 = 8080;
+        const TOTAL: usize = 1 << 20;
+        let (kubelet_side, kubelet_io) = duplex(16 * 1024);
+        let (server_io, client_io) = duplex(16 * 1024);
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let kubelet = tokio::spawn(kubelet_pair(kubelet_io, |pair| async move {
+            pair.error.close().unwrap();
+            let body: Vec<u8> = (0..TOTAL).map(|i| u8::try_from(i % 251).unwrap()).collect();
+            pair.data.send(&body).await.unwrap();
+            pair.data.close().unwrap();
+            let mut data = pair.data;
+            while let Ok(Some(_)) = data.recv().await {}
+            // Keep the session (and its queued tail) up until the test is done.
+            drop(release_rx.await);
+        }));
+        // The API server's two sessions: kubelet (client role) and the
+        // terminated client session (server role).
+        let (kubelet_session, kubelet_conn) =
+            Session::new(kubelet_side, Role::Client, SessionConfig::default());
+        let _kubelet_conn = AbortOnDrop(tokio::spawn(async move {
+            drop(kubelet_conn.await);
+        }));
+        let bridge = tokio::spawn(async move {
+            let (session, conn) = Session::new(server_io, Role::Server, SessionConfig::default());
+            let _conn = AbortOnDrop(tokio::spawn(async move {
+                drop(conn.await);
+            }));
+            let mut pairer = PortForwardPairer::new(4);
+            let pair = loop {
+                let stream = session.accept().await.expect("client session ended");
+                if let Ok(Some(pair)) = pairer.push(stream) {
+                    break pair;
+                }
+            };
+            bridge_pf_pair(kubelet_session, pair).await;
+            // Like `spdy_port_forward`, the client session outlives the pair
+            // (its queued tail + FIN still flush): kept until joined.
+            (session, _conn)
+        });
+        let (client, client_conn) = Session::new(client_io, Role::Client, SessionConfig::default());
+        let _client_conn = AbortOnDrop(tokio::spawn(async move {
+            drop(client_conn.await);
+        }));
+        let mut s = spdy_pf::open(&client, PORT, "1").await.unwrap();
+        s.data.close().unwrap();
+        let started = Instant::now();
+        let mut got = Vec::with_capacity(TOTAL);
+        let end = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match s.data.recv().await {
+                    Ok(Some(chunk)) => {
+                        got.extend_from_slice(&chunk);
+                        // ~650 KB/s: the whole download takes > 1.5 s.
+                        let pause = u64::try_from(chunk.len()).unwrap() * 3 / 2;
+                        tokio::time::sleep(Duration::from_micros(pause)).await;
+                    }
+                    Ok(None) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+        .await
+        .expect("download hung");
+        let elapsed = started.elapsed();
+        assert!(
+            end.is_ok() && got.len() == TOTAL,
+            "tail truncated after {elapsed:?}: {} of {TOTAL} bytes ({end:?})",
+            got.len()
+        );
+        assert!(
+            got.iter()
+                .enumerate()
+                .all(|(i, &b)| b == u8::try_from(i % 251).unwrap()),
+            "download corrupted"
+        );
+        assert!(elapsed > GRACE + GRACE / 5, "drain took only {elapsed:?}");
+        let mut err = Vec::new();
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(Some(c)) = s.error.recv().await {
+                    err.extend_from_slice(&c);
+                }
+            })
+            .await,
+        );
+        assert!(err.is_empty(), "unexpected error text {err:?}");
+        let (session, _conn) = tokio::time::timeout(Duration::from_secs(5), bridge)
+            .await
+            .expect("the bridge did not end")
+            .unwrap();
+        session.close();
+        let _sent = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), kubelet)
+            .await
+            .expect("the kubelet did not end")
+            .unwrap();
     }
 
     #[test]

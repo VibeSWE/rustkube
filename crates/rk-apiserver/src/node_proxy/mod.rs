@@ -228,7 +228,20 @@ impl Decoded {
 /// without its leading `/` (like upstream's joined request parts).
 /// Idempotent, so admission, the backend request and every re-check agree
 /// on one path.
+///
+/// A literal `?` / `#` (or any ASCII control character) is a `400`: a
+/// request path never carries one (they arrive percent-encoded), so only a
+/// mutating plugin can introduce it — and the backend request would parse
+/// it as a query / fragment that validators never saw as such.
 fn proxy_path(raw: &str) -> ApiResult<String> {
+    if raw
+        .bytes()
+        .any(|b| b == b'?' || b == b'#' || b.is_ascii_control())
+    {
+        return Err(ApiError::bad_request(
+            "invalid characters in proxy path (literal '?', '#' or a control character)",
+        ));
+    }
     let clean = headers::clean_path(&format!("/{raw}"))?;
     Ok(clean.strip_prefix('/').unwrap_or(&clean).to_owned())
 }
@@ -413,6 +426,21 @@ impl NodeProxy {
                 let framing = PortForwardFraming::negotiate(&protocols, &o.ports)?;
                 Box::pin(self.translate_port_forward(&route, &loc, &key, framing, o, req, stop))
                     .await
+            }
+            // Restricted channel framing against a WebSocket-capable
+            // kubelet: the upstream offer is pinned to the selected channel
+            // protocol (an offered `SPDY/3.1+portforward.k8s.io` tunnel would
+            // let the kubelet pick framing that names ports in-band, past the
+            // admitted list), and `verify_switch` accepts only that protocol.
+            (Some(Upgrade::WebSocket { key, protocols }), Decoded::PortForward(o))
+                if !o.ports.is_empty() =>
+            {
+                let framing = PortForwardFraming::negotiate(&protocols, &o.ports)?;
+                let pinned = Upgrade::WebSocket {
+                    key,
+                    protocols: vec![framing.name().to_owned()],
+                };
+                Box::pin(self.forward(&route, &method, &loc, Some(pinned), req, stop)).await
             }
             // `pods/log` ignores a SPDY upgrade (a plain `GET`).
             (_, Decoded::Log(_)) => {
@@ -1002,7 +1030,6 @@ fn build_request(
             for name in [
                 "sec-websocket-key",
                 "sec-websocket-version",
-                "sec-websocket-protocol",
                 STREAM_PROTOCOL,
             ] {
                 for v in parts.headers.get_all(name) {
@@ -1015,9 +1042,16 @@ fn build_request(
     h.remove(header::HOST);
     set(&mut h, "host", &up.authority())?;
     match upgrade {
-        Some(Upgrade::WebSocket { .. }) => {
+        Some(Upgrade::WebSocket { protocols, .. }) => {
             set(&mut h, "connection", "Upgrade")?;
             set(&mut h, "upgrade", "websocket")?;
+            // Exactly the offer `verify_switch` checks the answer against
+            // (possibly pinned to one locally selected protocol), never the
+            // client's raw header lines.
+            h.remove("sec-websocket-protocol");
+            if !protocols.is_empty() {
+                set(&mut h, "sec-websocket-protocol", &protocols.join(", "))?;
+            }
         }
         Some(Upgrade::Spdy { .. }) => {
             set(&mut h, "connection", "Upgrade")?;
