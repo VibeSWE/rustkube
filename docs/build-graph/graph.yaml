@@ -595,7 +595,8 @@
   title: RkClient::Remote (HTTP/2 mTLS, kubeconfig, protobuf)
   phase: 1
   track: '10'
-  status: in-progress
+  status: done
+  evidence: "t3/wave4-batch 2e969d1 (Astra 6.2 R7 APPROVED; zero-alloc stack JSON key scan, exact-fit list budget w/ Vec slack reclamation, async mTLS rotation, KEP-3157 initial-events-end bookmark recovery, 79/79 crate tests, 1514/1514 workspace tests in 40s)"
   owner: neon-4 (wave-5)
   depends_on:
   - rk-client-api
