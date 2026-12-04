@@ -10,6 +10,9 @@
 //! * `safety`: Astra 6.2 R1 regressions (size bound, running target, atomic exchange and
 //!   publication, source-dir protection, consistent capture, identity merge, WAL ring,
 //!   inventory, canonical targets, durable root, bounded reads, TTL ordering).
+//! * `durability`: Astra 6.2 R2 regressions (fail-closed restored open, restore/open
+//!   mutual exclusion, lock-created `rk-wal`, 1,024 providers, FIFO-safe reads,
+//!   bind-mounted aliases, regular-file targets).
 
 #![allow(
     clippy::unwrap_used,
@@ -23,6 +26,7 @@
 mod cluster;
 mod common;
 mod corruption;
+mod durability;
 mod kms;
 mod props;
 mod roundtrip;

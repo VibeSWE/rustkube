@@ -196,7 +196,8 @@ fn forced_restore_is_refused_while_the_target_store_runs() {
     );
     assert!(backup.join(WAL_SUBDIR).is_dir());
     assert!(live.join(MANIFEST_FILE).is_file());
-    assert!(!live.join(WAL_SUBDIR).exists());
+    // The restored dir ships an empty, private `rk-wal/` (Astra 6.2 R2 P1-3).
+    assert_eq!(fs::read_dir(live.join(WAL_SUBDIR)).unwrap().count(), 0);
     let (old, _) = open(&backup);
     assert_eq!(dump(&old), expected_old, "previous contents intact");
     old.shutdown();

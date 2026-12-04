@@ -24,7 +24,7 @@
 //! divergent single-node cluster, and the fresh `cluster_id` keeps them from ever
 //! talking to the source cluster's members.
 
-use std::fs;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
 use rk_store_api::Revision;
@@ -308,19 +308,38 @@ impl ClusterManifest {
         Ok(m)
     }
 
-    /// Loads `<data_dir>/rk-cluster.manifest` (bounded read).
+    /// Loads `<data_dir>/rk-cluster.manifest` (bounded read, `O_NOFOLLOW | O_NONBLOCK`).
     pub fn load(data_dir: &Path) -> Result<Self> {
+        let dir = crate::fsx::open_dir_path(data_dir, false)
+            .map_err(|e| io_err("open data dir", data_dir, e.into()))?;
+        Self::load_at(dir.as_fd(), data_dir)
+    }
+
+    /// Loads the manifest relative to the already open data dir `dir` (`data_dir` only
+    /// names it in errors): one `openat(O_NOFOLLOW | O_NONBLOCK)` and a bounded read from
+    /// that descriptor, so a symlink, FIFO or oversized file is refused and a concurrent
+    /// swap of the data dir path cannot substitute another cluster's manifest.
+    pub(crate) fn load_at(dir: BorrowedFd<'_>, data_dir: &Path) -> Result<Self> {
         let path = data_dir.join(MANIFEST_FILE);
-        let meta = fs::symlink_metadata(&path).map_err(|e| io_err("stat", &path, e))?;
-        if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-            return Err(err(
-                ErrorKind::Corrupt,
-                format!("`{}` is not a regular file of sane size", path.display()),
-            ));
-        }
-        let text = fs::read_to_string(&path).map_err(|e| io_err("read", &path, e))?;
+        let f = crate::fsx::open_file_at(dir, MANIFEST_FILE).map_err(|e| match e {
+            rustix::io::Errno::LOOP => not_regular(&path),
+            e => io_err("open", &path, e.into()),
+        })?;
+        let raw =
+            crate::fsx::read_bounded(f, MAX_MANIFEST_BYTES).ok_or_else(|| not_regular(&path))?;
+        let text = String::from_utf8(raw)
+            .map_err(|_utf8| err(ErrorKind::Corrupt, "cluster manifest: not UTF-8"))?;
         Self::parse(&text)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn not_regular(path: &Path) -> crate::Error {
+    err(
+        ErrorKind::Corrupt,
+        format!("`{}` is not a regular file of sane size", path.display()),
+    )
 }
 
 #[cfg(test)]

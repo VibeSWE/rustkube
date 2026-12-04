@@ -11,15 +11,22 @@
 //! **Startup boundary.** A **1-voter** restore opens immediately as a single-voter
 //! `RaftStore` ([`crate::open_restored_single_voter`]). A **multi-voter** restore only
 //! *prepares offline bootstrap directories* — byte-identical checkpoint, CRC-sealed
-//! `rk-cluster.manifest`, one deterministic fresh cluster ID — for the HA Raft server
-//! (`rk-raft-store-ha`, which reads [`ClusterManifest::load`]); such a directory must
-//! never be opened as an independent writable single-voter store, and the manifest-aware
-//! opener refuses to.
+//! `rk-cluster.manifest`, one deterministic fresh cluster ID — ready for a multi-voter
+//! HA Raft server that reads [`ClusterManifest::load`] (`rk-raft-store-ha`, not part of
+//! this revision); such a directory must never be opened as an independent writable
+//! single-voter store, and the manifest-aware opener refuses to.
 //!
 //! **Protocol** (every voter, all before any swap):
-//! 1. validate voters, targets (canonical paths: no duplicate, no target inside another)
-//!    and refusals (symlink, `..`, non-empty target without `force`, a target whose
-//!    store is running) — before reading a byte of the archive;
+//! 1. validate voters, targets and refusals (symlink, `..`, non-empty target without
+//!    `force`) — before reading a byte of the archive. Targets are compared by
+//!    descriptor-resolved identity — `(parent dev, parent ino, name)`, the existing
+//!    target's `(dev, ino)` and its parent's whole `..` chain — so no alias (symlinked
+//!    parent, `.` components, bind mount) can name one directory twice or one inside
+//!    another. With `force`, every existing directory target is **locked** here, in
+//!    `(dev, ino)` order: its own `flock` plus its `rk-wal` `flock` (created first when
+//!    missing, so no store can create-and-lock it in a window); a running store makes
+//!    this [`ErrorKind::Refused`]. The locks are held until the **last** swap finished,
+//!    so no voter can start on its old data while another voter was already swapped;
 //! 2. verify the header and refuse an archive whose checkpoint provably exceeds
 //!    [`RestoreOptions::max_checkpoint_bytes`] — before creating anything;
 //! 3. **stream** every record (CRC-checked, ordered) straight into one private staged
@@ -31,31 +38,37 @@
 //! 4. re-read the staged checkpoint in one bounded streaming pass that checks exactly
 //!    what the store's decoder checks (CRC, header, order, revision sanity, count, EOF);
 //!    copy it (kernel copy, re-verified) into every other voter's staging dir with its
-//!    manifest, `fsync`ing every file and directory;
+//!    manifest and an empty private `rk-wal/`, `fsync`ing every file and directory;
 //! 5. swap, per target: `rename(staging, target)` for an absent or empty target; with
-//!    `force` and a non-empty target, take the target's `rk-wal` `flock` (a running store
-//!    makes this [`ErrorKind::Refused`]), **hold it**, `renameat2(RENAME_EXCHANGE)` the
-//!    staging dir with the target (the target path never goes missing), then move the
-//!    swapped-out previous contents to `<name>.pre-restore-<nonce>` (never deleted) and
-//!    `fsync(parent)`.
+//!    `force` and a non-empty target (directory **or** regular file),
+//!    `renameat2(RENAME_EXCHANGE)` the staging dir with the target under the held locks
+//!    (the target path never goes missing), then move the swapped-out previous contents
+//!    to `<name>.pre-restore-<nonce>` (never deleted) and `fsync(parent)`. A failure
+//!    after a target was swapped names it as restored and says exactly where its
+//!    previous contents are (staging path or backup).
 
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use ring::digest;
 use rk_mvcc_cacher::MAX_KEY_VERSION;
 use rk_raft_store::CheckpointMeta;
-use rk_raft_store::checkpoint::{CHECKPOINT_MAGIC, CHECKPOINT_VERSION, checkpoint_file_name};
+use rk_raft_store::checkpoint::{
+    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, checkpoint_file_name, parse_checkpoint_file_name,
+};
 use rk_store_api::{INITIAL_REVISION, KvEntry};
 use rk_wal::crc32c_append;
 
 use crate::error::{ErrorKind, Result, err, io_err};
 use crate::format::{SnapshotHeader, SnapshotReader, hex};
 use crate::fsx::{
-    canonical_target, check_target, copy_new_file, create_dir_all_durable, create_new_file,
-    create_private_dir, exchange, is_absent_or_empty_dir, leaf_name, lock_wal_dir, parent_of,
-    rename_noreplace, sync_dir, unique_suffix, write_new_file,
+    FileId, TargetLock, ancestor_ids, check_target, copy_new_file, create_dir_all_durable,
+    create_new_file, create_private_dir, create_wal_dir, exchange, fault, file_id,
+    is_absent_or_empty_dir, leaf_name, list_names, open_dir_path, open_file_at, open_subdir_at,
+    parent_of, rename_noreplace, stat_at, sync_dir, unique_suffix, write_new_file,
 };
 use crate::manifest::{
     ClusterManifest, MANIFEST_FILE, Voter, is_valid_cluster_id, validate_voters,
@@ -281,12 +294,49 @@ fn precheck_header(header: &SnapshotHeader, opts: &RestoreOptions) -> Result<()>
     Ok(())
 }
 
-fn preflight(voters: &[Voter], targets: &[RestoreTarget], force: bool) -> Result<()> {
+/// A restore target's descriptor-resolved identity.
+struct TargetIdent {
+    /// `(dev, ino)` of the parent directory + the final name.
+    slot: (FileId, String),
+    /// `(dev, ino)` of the existing target (not followed).
+    existing: Option<FileId>,
+    /// The parent and every ancestor up to `/` (by `..` descriptor walk).
+    chain: Vec<FileId>,
+}
+
+fn identify(t: &RestoreTarget) -> Result<TargetIdent> {
+    check_target(&t.data_dir)?;
+    let name = leaf_name(&t.data_dir)?;
+    let parent = parent_of(&t.data_dir);
+    let pfd = open_dir_path(&parent, false).map_err(|e| match e {
+        rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR => err(
+            ErrorKind::InvalidArgument,
+            format!(
+                "parent `{}` of the data dir does not exist",
+                parent.display()
+            ),
+        ),
+        e => io_err("open directory", &parent, e.into()),
+    })?;
+    let chain = ancestor_ids(pfd.as_fd(), &parent)?;
+    let parent_id = chain.first().copied().unwrap_or_default();
+    let existing = stat_at(pfd.as_fd(), &name, &t.data_dir)?.map(|st| file_id(&st));
+    Ok(TargetIdent {
+        slot: (parent_id, name),
+        existing,
+        chain,
+    })
+}
+
+/// Validates every target and, with `force`, locks every existing directory target
+/// (sorted by `(dev, ino)`: two concurrent restores can never deadlock); the returned
+/// locks must be held until every swap finished.
+fn preflight(voters: &[Voter], targets: &[RestoreTarget], force: bool) -> Result<Vec<TargetLock>> {
     validate_voters(voters)?;
     if targets.is_empty() {
         return Err(err(ErrorKind::InvalidArgument, "no restore target"));
     }
-    let mut canon: Vec<PathBuf> = Vec::with_capacity(targets.len());
+    let mut idents: Vec<TargetIdent> = Vec::with_capacity(targets.len());
     for t in targets {
         if !voters.iter().any(|v| v.name == t.node) {
             return Err(err(
@@ -294,60 +344,62 @@ fn preflight(voters: &[Voter], targets: &[RestoreTarget], force: bool) -> Result
                 format!("node `{}` is not in the initial cluster", t.node),
             ));
         }
-        check_target(&t.data_dir)?;
-        leaf_name(&t.data_dir)?;
-        let parent = parent_of(&t.data_dir);
-        if !parent.is_dir() {
-            return Err(err(
-                ErrorKind::InvalidArgument,
-                format!(
-                    "parent `{}` of the data dir does not exist",
-                    parent.display()
-                ),
-            ));
-        }
-        canon.push(canonical_target(&t.data_dir)?);
+        idents.push(identify(t)?);
     }
-    for (i, (t, c)) in targets.iter().zip(&canon).enumerate() {
-        for (o, oc) in targets.iter().zip(&canon).skip(i + 1) {
-            if o.node == t.node || oc == c {
+    for (i, (t, a)) in targets.iter().zip(&idents).enumerate() {
+        for (o, b) in targets.iter().zip(&idents).skip(i + 1) {
+            let same_dir = a.existing.is_some() && a.existing == b.existing;
+            if o.node == t.node || a.slot == b.slot || same_dir {
                 return Err(err(
                     ErrorKind::InvalidArgument,
                     format!(
-                        "duplicate restore target node or data dir `{}` (`{}`)",
-                        t.node,
-                        c.display()
+                        "duplicate restore target node or data dir `{}` / `{}` (same directory)",
+                        t.data_dir.display(),
+                        o.data_dir.display()
                     ),
                 ));
             }
-            if oc.starts_with(c) || c.starts_with(oc) {
+            let inside = |x: &TargetIdent, y: &TargetIdent| {
+                x.existing.is_some_and(|id| y.chain.contains(&id))
+            };
+            if inside(a, b) || inside(b, a) {
                 return Err(err(
                     ErrorKind::InvalidArgument,
                     format!(
                         "restore targets `{}` and `{}` overlap (one inside the other)",
-                        c.display(),
-                        oc.display()
+                        t.data_dir.display(),
+                        o.data_dir.display()
                     ),
                 ));
             }
         }
     }
+    let mut to_lock: Vec<(FileId, &Path)> = Vec::new();
     for t in targets {
-        if !is_absent_or_empty_dir(&t.data_dir)? {
-            if !force {
-                return Err(err(
-                    ErrorKind::Refused,
-                    format!(
-                        "data dir `{}` exists and is not empty (pass --force to move it aside)",
-                        t.data_dir.display()
-                    ),
-                ));
-            }
-            // Fail fast while nothing is written; the swap re-takes and holds the lock.
-            drop(lock_wal_dir(&t.data_dir.join(WAL_SUBDIR))?);
+        if is_absent_or_empty_dir(&t.data_dir)? {
+            continue;
+        }
+        if !force {
+            return Err(err(
+                ErrorKind::Refused,
+                format!(
+                    "data dir `{}` exists and is not empty (pass --force to move it aside)",
+                    t.data_dir.display()
+                ),
+            ));
+        }
+        let m = fs::symlink_metadata(&t.data_dir).map_err(|e| io_err("stat", &t.data_dir, e))?;
+        // A regular file (or other non-directory) target hosts no store: no lock to take.
+        if m.is_dir() {
+            to_lock.push(((m.dev(), m.ino()), &t.data_dir));
         }
     }
-    Ok(())
+    to_lock.sort_unstable_by_key(|&(id, _)| id);
+    let mut locks = Vec::with_capacity(to_lock.len());
+    for (id, dir) in to_lock {
+        locks.push(TargetLock::acquire(dir, Some(id))?);
+    }
+    Ok(locks)
 }
 
 // ------------------------------------------------------------ streaming checkpoint
@@ -543,9 +595,26 @@ fn verify_staged_checkpoint(
     max: u64,
 ) -> Result<u64> {
     let f = crate::fsx::open_nofollow(path)?;
-    let len = f.metadata().map_err(|e| io_err("stat", path, e))?.len();
+    verify_checkpoint_file(f, path, meta, Some(count), max, "the staged checkpoint")
+}
+
+/// [`verify_staged_checkpoint`] over an already open file; `count: None` accepts the
+/// header's entry count.
+fn verify_checkpoint_file(
+    f: fs::File,
+    path: &Path,
+    meta: &CheckpointMeta,
+    count: Option<u64>,
+    max: u64,
+    what: &str,
+) -> Result<u64> {
+    let m = f.metadata().map_err(|e| io_err("stat", path, e))?;
+    if !m.is_file() {
+        return Err(self_check("not a regular file"));
+    }
+    let len = m.len();
     if len > max {
-        return Err(too_large("the staged checkpoint", max));
+        return Err(too_large(what, max));
     }
     let body = len
         .checked_sub(4)
@@ -571,6 +640,7 @@ fn verify_staged_checkpoint(
         return Err(self_check("magic, version or flags"));
     }
     let got = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+    let count = count.unwrap_or(got.4);
     let want = (
         meta.term,
         meta.applied_index,
@@ -620,6 +690,87 @@ fn verify_staged_checkpoint(
     Ok(len)
 }
 
+/// The pre-open check of [`crate::open_restored_single_voter`], relative to the pinned
+/// (and locked) data dir `dir`.
+///
+/// While `rk-wal` holds no segment yet (a fresh bootstrap directory), the store would
+/// silently **skip** a missing, oversized or corrupt checkpoint and initialize an empty
+/// store over the restored data: so the newest checkpoint must exist, be the manifest's
+/// restore checkpoint, fit `max` (the store's `RaftConfig::max_checkpoint_bytes`) and
+/// pass the full streaming decode check against the manifest's `(term, index, head,
+/// compaction floor)` — otherwise this fails closed before the store touches anything.
+/// Once the WAL has segments the store has run, and its own recovery applies.
+pub(crate) fn verify_bootstrap_checkpoint(
+    dir: BorrowedFd<'_>,
+    data_dir: &Path,
+    m: &ClusterManifest,
+    max: u64,
+) -> Result<()> {
+    let wal_path = data_dir.join(WAL_SUBDIR);
+    match open_subdir_at(dir, WAL_SUBDIR) {
+        Ok(wal) => {
+            let names = list_names(wal.as_fd(), &wal_path)?;
+            if names
+                .iter()
+                .any(|n| rk_wal::device::parse_segment_name(n.as_bytes()).is_some())
+            {
+                return Ok(());
+            }
+        }
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(io_err("open WAL directory", &wal_path, e.into())),
+    }
+    let ck_path = data_dir.join(CHECKPOINT_SUBDIR);
+    let missing = || {
+        err(
+            ErrorKind::Corrupt,
+            format!(
+                "restored data dir `{}` has no restore checkpoint (the store would start empty)",
+                data_dir.display()
+            ),
+        )
+    };
+    let ck = match open_subdir_at(dir, CHECKPOINT_SUBDIR) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+            return Err(missing());
+        }
+        Err(e) => return Err(io_err("open checkpoint directory", &ck_path, e.into())),
+    };
+    let newest = list_names(ck.as_fd(), &ck_path)?
+        .into_iter()
+        .filter_map(|n| match parse_checkpoint_file_name(&n) {
+            Some((index, false)) => Some((index, n)),
+            _ => None,
+        })
+        .max();
+    let Some((index, name)) = newest else {
+        return Err(missing());
+    };
+    let path = ck_path.join(&name);
+    if index != m.restore_index {
+        return Err(err(
+            ErrorKind::Corrupt,
+            format!(
+                "`{}` is not the manifest's restore checkpoint (index {})",
+                path.display(),
+                m.restore_index
+            ),
+        ));
+    }
+    let f = open_file_at(ck.as_fd(), name.as_str()).map_err(|e| match e {
+        rustix::io::Errno::LOOP => self_check("restore checkpoint is a symlink"),
+        e => io_err("open", &path, e.into()),
+    })?;
+    let meta = CheckpointMeta {
+        term: m.restore_term,
+        applied_index: m.restore_index,
+        current_rev: m.restored_head_rev,
+        compacted_rev: m.restored_compacted_rev,
+    };
+    verify_checkpoint_file(f, &path, &meta, None, max, "the restored checkpoint").map(drop)
+}
+
 // ------------------------------------------------------------ staging and swap
 
 struct Staged {
@@ -641,34 +792,58 @@ fn ckpt_path_in(staging: &Path) -> PathBuf {
         .join(checkpoint_file_name(RESTORE_INDEX, false))
 }
 
+/// Seals a staging dir: checkpoint dir `fsync`ed, manifest written, an empty private
+/// `rk-wal/` created (so the restored dir never has a window without the directory a
+/// store locks), the staging dir and its parent `fsync`ed.
 fn finish_staging(staging: &Path, parent: &Path, manifest: &str) -> Result<()> {
     sync_dir(&staging.join(CHECKPOINT_SUBDIR))?;
     write_new_file(&staging.join(MANIFEST_FILE), manifest.as_bytes())?;
-    sync_dir(staging)?;
+    create_wal_dir(staging)?;
     sync_dir(parent)
 }
 
-/// A failed [`swap`]: the error, and whether `staging` must be **kept** (it holds the
-/// target's previous contents after a completed exchange).
-type SwapError = (crate::Error, bool);
+/// A failed [`swap`], by how far it got.
+enum SwapFail {
+    /// Nothing moved: the staged dir is still at its staging path (clean it up).
+    Untouched(crate::Error),
+    /// The target already holds the restored dir; the error names exactly where the
+    /// previous contents are (the staging path is never cleaned up).
+    Restored(crate::Error),
+}
 
-/// Swaps one staged dir into place; returns where the previous contents went.
-fn swap(s: &Staged, force: bool) -> core::result::Result<Option<PathBuf>, SwapError> {
+/// Swaps one staged dir into place; returns where the previous contents went. `locks`
+/// holds every target lock taken so far (a newly needed one is added, never released).
+fn swap(
+    s: &Staged,
+    force: bool,
+    locks: &mut Vec<TargetLock>,
+) -> core::result::Result<Option<PathBuf>, SwapFail> {
     let target = &s.target.data_dir;
     let parent = parent_of(target);
-    let staged_only = |e: crate::Error| (e, false);
-    check_target(target).map_err(staged_only)?;
-    if is_absent_or_empty_dir(target).map_err(staged_only)? {
+    let untouched = SwapFail::Untouched;
+    check_target(target).map_err(untouched)?;
+    if is_absent_or_empty_dir(target).map_err(untouched)? {
         // `rename(2)` atomically replaces an absent or *empty* directory (and fails on
         // one that became non-empty meanwhile).
         fs::rename(&s.staging, target)
-            .map_err(|e| (io_err("rename into place", target, e), false))?;
-        // The rename happened: nothing is left at `staging` either way.
-        sync_dir(&parent).map_err(|e| (e, true))?;
+            .map_err(|e| untouched(io_err("rename into place", target, e)))?;
+        // The rename happened: the target is restored, nothing is left at `staging`.
+        fault::hit("swap:sync-after-rename", &parent)
+            .and_then(|()| sync_dir(&parent))
+            .map_err(|e| {
+                SwapFail::Restored(err(
+                    e.kind(),
+                    format!(
+                        "`{}` was restored, but `fsync` of `{}` failed (the rename may not be durable yet): {e}",
+                        target.display(),
+                        parent.display()
+                    ),
+                ))
+            })?;
         return Ok(None);
     }
     if !force {
-        return Err(staged_only(err(
+        return Err(untouched(err(
             ErrorKind::Refused,
             format!(
                 "data dir `{}` became non-empty during the restore",
@@ -678,33 +853,50 @@ fn swap(s: &Staged, force: bool) -> core::result::Result<Option<PathBuf>, SwapEr
     }
     let backup = parent.join(format!(
         "{}.pre-restore-{}",
-        leaf_name(target).map_err(staged_only)?,
+        leaf_name(target).map_err(untouched)?,
         unique_suffix()
     ));
-    // Held until this function returns: no store can start on the old WAL while it is
-    // being exchanged out, and a running one makes this a refusal before any move.
-    let lock = lock_wal_dir(&target.join(WAL_SUBDIR)).map_err(staged_only)?;
-    exchange(&s.staging, target).map_err(staged_only)?;
-    // From here on `s.staging` holds the previous data dir: never clean it up.
-    let moved = sync_dir(&parent)
-        .and_then(|()| rename_noreplace(&s.staging, &backup))
-        .and_then(|()| sync_dir(&parent));
-    drop(lock);
-    match moved {
-        Ok(()) => Ok(Some(backup)),
-        Err(e) => Err((
-            err(
+    let m = fs::symlink_metadata(target).map_err(|e| untouched(io_err("stat", target, e)))?;
+    if m.is_dir() {
+        // Normally locked since preflight; a target that only became non-empty
+        // meanwhile is locked now (and held to the end, like every other).
+        let id = (m.dev(), m.ino());
+        if !locks.iter().any(|l| l.id == id) {
+            locks.push(TargetLock::acquire(target, Some(id)).map_err(untouched)?);
+        }
+    }
+    exchange(&s.staging, target).map_err(untouched)?;
+    // From here on the target is restored and `s.staging` holds its previous contents.
+    let at_staging = |e: crate::Error| {
+        SwapFail::Restored(err(
+            e.kind(),
+            format!(
+                "`{}` was restored, but its previous contents are still at `{}` (move them to `{}` by hand): {e}",
+                target.display(),
+                s.staging.display(),
+                backup.display()
+            ),
+        ))
+    };
+    fault::hit("swap:sync-after-exchange", &parent)
+        .and_then(|()| sync_dir(&parent))
+        .map_err(at_staging)?;
+    rename_noreplace(&s.staging, &backup).map_err(at_staging)?;
+    // The backup rename happened: the previous contents are at `backup` now.
+    fault::hit("swap:sync-after-backup", &parent)
+        .and_then(|()| sync_dir(&parent))
+        .map_err(|e| {
+            SwapFail::Restored(err(
                 e.kind(),
                 format!(
-                    "`{}` was restored, but its previous contents are still at `{}` (move them to `{}` by hand): {e}",
+                    "`{}` was restored and its previous contents moved to `{}`, but `fsync` of `{}` failed (the renames may not be durable yet): {e}",
                     target.display(),
-                    s.staging.display(),
-                    backup.display()
+                    backup.display(),
+                    parent.display()
                 ),
-            ),
-            true,
-        )),
-    }
+            ))
+        })?;
+    Ok(Some(backup))
 }
 
 fn cleanup(staged: &[Staged]) {
@@ -740,10 +932,11 @@ fn restore_inner(
     expect_sha: Option<&[u8; 32]>,
 ) -> Result<RestoreReport> {
     check_explicit_cluster_id(opts)?;
-    preflight(voters, targets, opts.force)?;
+    // Held from here until the last swap finished (dropped on every return path).
+    let locks = preflight(voters, targets, opts.force)?;
     let mut staged: Vec<Staged> = Vec::with_capacity(targets.len());
     match stage_all(snapshot, voters, targets, opts, expect_sha, &mut staged) {
-        Ok((streamed, cluster_id)) => swap_all(streamed, cluster_id, voters, &staged, opts),
+        Ok((streamed, cluster_id)) => swap_all(streamed, cluster_id, voters, &staged, opts, locks),
         Err(e) => {
             cleanup(&staged);
             Err(e)
@@ -840,19 +1033,28 @@ fn swap_all(
     voters: &[Voter],
     staged: &[Staged],
     opts: &RestoreOptions,
+    mut locks: Vec<TargetLock>,
 ) -> Result<RestoreReport> {
     let mut restored = Vec::with_capacity(staged.len());
     for (i, s) in staged.iter().enumerate() {
-        match swap(s, opts.force) {
-            Ok(replaced) => restored.push(RestoredVoter {
-                node_id: s.target.node.clone(),
-                data_dir: s.target.data_dir.clone(),
-                replaced,
-            }),
-            Err((e, keep)) => {
-                // After an exchange `s.staging` holds the previous contents (named in
-                // `e`) and is kept; otherwise it is still just staged and goes too.
-                let from = if keep { i + 1 } else { i };
+        let voter = |replaced| RestoredVoter {
+            node_id: s.target.node.clone(),
+            data_dir: s.target.data_dir.clone(),
+            replaced,
+        };
+        match swap(s, opts.force, &mut locks) {
+            Ok(replaced) => restored.push(voter(replaced)),
+            Err(fail) => {
+                // Once a target is swapped it counts as restored and `s.staging` (which
+                // may hold its previous contents, named in `e`) is kept; otherwise the
+                // staged dir goes too.
+                let (e, from) = match fail {
+                    SwapFail::Untouched(e) => (e, i),
+                    SwapFail::Restored(e) => {
+                        restored.push(voter(None));
+                        (e, i + 1)
+                    }
+                };
                 cleanup(staged.get(from..).unwrap_or_default());
                 let done: Vec<String> = restored
                     .iter()
@@ -865,6 +1067,8 @@ fn swap_all(
             }
         }
     }
+    // Every swap is done: only now may any target's (old or new) store start.
+    drop(locks);
     Ok(RestoreReport {
         header: streamed.header,
         sha256: streamed.sha256,
@@ -916,7 +1120,8 @@ fn verify_for_restore(snapshot: &Path, opts: &RestoreOptions) -> Result<[u8; 32]
 ///
 /// When `root` is missing, the archive is verified completely **first** (a corrupt,
 /// unsupported or oversized archive leaves no directory behind), then every missing
-/// component of `root` is created and `fsync`ed together with its parent.
+/// component of `root` is created and `fsync`ed together with its parent. An existing
+/// `root` (e.g. left by an interrupted attempt) is `fsync`ed with its parent too.
 pub fn restore_all_voters(
     snapshot: &Path,
     voters: &[Voter],
@@ -927,6 +1132,8 @@ pub fn restore_all_voters(
     check_explicit_cluster_id(opts)?;
     check_target(root)?;
     let expect = if root.is_dir() {
+        // A crash after an earlier attempt's `mkdir` may have left the entry unsynced.
+        create_dir_all_durable(root)?;
         None
     } else {
         let sha = verify_for_restore(snapshot, opts)?;
@@ -941,4 +1148,243 @@ pub fn restore_all_voters(
         })
         .collect();
     restore_inner(snapshot, voters, &targets, opts, expect.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use bytes::Bytes;
+    use rk_store_api::Revision;
+
+    use super::*;
+    use crate::format::{SourceIdentity, SourceKind};
+    use crate::fsx::DataDirLock;
+    use crate::manifest::parse_initial_cluster;
+    use crate::save::{CaptureMeta, write_archive};
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rk-restore-{name}-{}", unique_suffix()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn snap(dir: &Path) -> PathBuf {
+        let base = INITIAL_REVISION;
+        let entries: Vec<KvEntry> = (0..3u64)
+            .map(|i| KvEntry {
+                key: Bytes::from(format!("/registry/things/ns/k{i}")),
+                value: Bytes::from(format!("v{i}")),
+                create_rev: Revision(base + 1 + i),
+                mod_rev: Revision(base + 1 + i),
+                version: 1,
+            })
+            .collect();
+        let meta = CaptureMeta {
+            head_rev: Revision(base + 10),
+            compacted_rev: Revision(0),
+            term: 0,
+            applied_index: 0,
+            source: SourceKind::Other,
+        };
+        let mut buf = Vec::new();
+        write_archive(&mut buf, &entries, &meta, &SourceIdentity::default(), 1).unwrap();
+        let p = dir.join("s.rksnap");
+        fs::write(&p, buf).unwrap();
+        p
+    }
+
+    fn target(node: &str, dir: &Path) -> RestoreTarget {
+        RestoreTarget {
+            node: node.into(),
+            data_dir: dir.to_path_buf(),
+        }
+    }
+
+    fn old_dir(dir: &Path) {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("keep"), b"old").unwrap();
+    }
+
+    fn force() -> RestoreOptions {
+        RestoreOptions {
+            force: true,
+            ..RestoreOptions::default()
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Astra 6.2 R2 P2-5: every forced target stays locked (its own `flock` and its
+    /// `rk-wal` `flock`) until the **last** swap finished, so no voter can start on its
+    /// old data after another voter was already swapped; all locks are released after.
+    #[test]
+    fn every_forced_target_stays_locked_until_the_last_swap() {
+        let dir = scratch("hold");
+        let s = snap(&dir);
+        let voters = parse_initial_cluster("a=http://a:1,b=http://b:1,c=http://c:1").unwrap();
+        let dirs: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| dir.join(n)).collect();
+        for d in &dirs {
+            old_dir(d);
+        }
+        let targets: Vec<RestoreTarget> = ["a", "b", "c"]
+            .iter()
+            .zip(&dirs)
+            .map(|(n, d)| target(n, d))
+            .collect();
+        let seen = Rc::new(RefCell::new(0usize));
+        let (seen2, pending) = (Rc::clone(&seen), dirs.clone());
+        fault::set_hook(move |point| {
+            if point != "swap:sync-after-backup" {
+                return;
+            }
+            let mut k = seen2.borrow_mut();
+            *k += 1;
+            // After swap k, the targets not yet swapped are still locked: their old data
+            // dir (and its rk-wal) can be neither opened by a store nor by
+            // `open_restored_single_voter`.
+            for d in pending.iter().skip(*k) {
+                assert_eq!(
+                    DataDirLock::acquire(d).unwrap_err().kind(),
+                    ErrorKind::Refused,
+                    "{} unlocked after swap {k}",
+                    d.display()
+                );
+                let wal = crate::fsx::open_dir_path(&d.join(WAL_SUBDIR), true).unwrap();
+                assert_eq!(
+                    rustix::fs::flock(&wal, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+                    Err(rustix::io::Errno::WOULDBLOCK)
+                );
+            }
+        });
+        let rep = restore(&s, &voters, &targets, &force());
+        fault::clear_hook();
+        let rep = rep.unwrap();
+        assert_eq!(*seen.borrow(), 3);
+        for r in &rep.restored {
+            let backup = r.replaced.clone().unwrap();
+            // The rk-wal the lock created is gone again: the backup is what was there.
+            assert_eq!(names(&backup), ["keep"]);
+            drop(DataDirLock::acquire(&backup).unwrap());
+            drop(DataDirLock::acquire(&r.data_dir).unwrap());
+        }
+    }
+
+    /// Astra 6.2 R2 P2-6: a failed `fsync` after a target's rename into place reports
+    /// that target as already restored (nothing is left at the staging path).
+    #[test]
+    fn fsync_failure_after_rename_reports_the_target_as_restored() {
+        let dir = scratch("diag-rename");
+        let s = snap(&dir);
+        let voters = parse_initial_cluster("a=http://a:1").unwrap();
+        let t = dir.join("t");
+        fault::arm("swap:sync-after-rename");
+        let e = restore(&s, &voters, &[target("a", &t)], &RestoreOptions::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Io, "{e}");
+        let msg = e.to_string();
+        assert!(msg.contains("was restored"), "{msg}");
+        assert!(
+            msg.contains(&format!("already restored: [{}]", t.display())),
+            "{msg}"
+        );
+        assert!(t.join(MANIFEST_FILE).is_file());
+        assert!(names(&dir).iter().all(|n| !n.contains(".rk-restore-")));
+    }
+
+    /// Astra 6.2 R2 P2-6: once the backup rename succeeded, a failed parent `fsync`
+    /// names the backup (never the now-absent staging path) and the target as restored.
+    #[test]
+    fn fsync_failure_after_backup_rename_names_the_backup() {
+        let dir = scratch("diag-backup");
+        let s = snap(&dir);
+        let voters = parse_initial_cluster("a=http://a:1").unwrap();
+        let t = dir.join("t");
+        old_dir(&t);
+        fault::arm("swap:sync-after-backup");
+        let e = restore(&s, &voters, &[target("a", &t)], &force()).unwrap_err();
+        let msg = e.to_string();
+        let backup = names(&dir)
+            .into_iter()
+            .find(|n| n.starts_with("t.pre-restore-"))
+            .unwrap();
+        assert!(msg.contains(&backup), "{msg}");
+        assert!(msg.contains("moved to"), "{msg}");
+        assert!(!msg.contains(".rk-restore-"), "{msg}");
+        assert!(
+            msg.contains(&format!("already restored: [{}]", t.display())),
+            "{msg}"
+        );
+        assert_eq!(names(&dir.join(&backup)), ["keep"]);
+        assert!(t.join(MANIFEST_FILE).is_file());
+    }
+
+    /// Astra 6.2 R2 P2-6: between the exchange and the backup rename, the previous
+    /// contents are named at the staging path (kept, never cleaned up).
+    #[test]
+    fn fsync_failure_after_exchange_names_the_staging_path() {
+        let dir = scratch("diag-exchange");
+        let s = snap(&dir);
+        let voters = parse_initial_cluster("a=http://a:1").unwrap();
+        let t = dir.join("t");
+        old_dir(&t);
+        fault::arm("swap:sync-after-exchange");
+        let e = restore(&s, &voters, &[target("a", &t)], &force()).unwrap_err();
+        let msg = e.to_string();
+        let staging = names(&dir)
+            .into_iter()
+            .find(|n| n.contains(".rk-restore-"))
+            .unwrap();
+        assert!(msg.contains(&staging), "{msg}");
+        assert!(msg.contains("still at"), "{msg}");
+        assert!(
+            msg.contains(&format!("already restored: [{}]", t.display())),
+            "{msg}"
+        );
+        assert_eq!(names(&dir.join(&staging)), ["keep"]);
+    }
+
+    /// Astra 6.2 R2 P2-7: an already existing `--data-dir-root` (left by an interrupted
+    /// attempt) is still `fsync`ed together with its parent.
+    #[test]
+    fn existing_data_dir_root_is_synced_with_its_parent() {
+        let dir = scratch("root-sync");
+        let s = snap(&dir);
+        let root = dir.join("root");
+        fs::create_dir(&root).unwrap();
+        let voters = parse_initial_cluster("a=http://a:1,b=http://b:1").unwrap();
+        drop(fault::take_synced());
+        restore_all_voters(&s, &voters, &root, &RestoreOptions::default()).unwrap();
+        let synced = fault::take_synced();
+        assert!(synced.contains(&root), "{synced:?}");
+        assert!(synced.contains(&dir), "{synced:?}");
+    }
+
+    /// Astra 6.2 R2 P1-3: every restored dir already holds an empty, private `rk-wal/`.
+    #[test]
+    fn restored_dirs_ship_an_empty_private_wal_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("wal-dir");
+        let s = snap(&dir);
+        let voters = parse_initial_cluster("a=http://a:1,b=http://b:1").unwrap();
+        let rep =
+            restore_all_voters(&s, &voters, &dir.join("r"), &RestoreOptions::default()).unwrap();
+        for r in &rep.restored {
+            let wal = r.data_dir.join(WAL_SUBDIR);
+            assert_eq!(fs::read_dir(&wal).unwrap().count(), 0);
+            assert_eq!(
+                fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
 }

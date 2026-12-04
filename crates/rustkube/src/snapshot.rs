@@ -51,8 +51,9 @@ usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
       --force                      atomically exchange a non-empty data dir (kept as
                                    DIR.pre-restore-*); refused while a store runs on it
         1 voter: DIR opens immediately as a single-voter store.
-        N > 1 voters: every DIR is an offline bootstrap directory for the HA Raft server
-        (rk-raft-store-ha) and must never be started as a standalone single-voter store.
+        N > 1 voters: every DIR is an offline bootstrap directory (RKCK v2 checkpoint +
+        CRC-sealed rk-cluster.manifest) ready for a multi-voter HA Raft server, which is
+        not part of this build; never start one as a standalone single-voter store.
 
   verify <FILE>     full integrity check (CRC32C per header/record, SHA-256, order, EOF)
   status <FILE>     verify + header, encryption inventory and per-resource key counts
@@ -504,15 +505,20 @@ fn print_done(out: &mut dyn Write, file: &Path, done: &Done, as_json: bool) -> i
                     r.header.head_rev.get().saturating_add(1)
                 )
             } else {
-                writeln!(
-                    out,
-                    "next      these are OFFLINE BOOTSTRAP DIRECTORIES for the {}-voter HA Raft server (rk-raft-store-ha): start every voter with it; never open one as a standalone single-voter store (it would fork the cluster). The cluster resumes at revision {}",
-                    r.voters.len(),
-                    r.header.head_rev.get().saturating_add(1)
-                )
+                writeln!(out, "next      {}", ha_notice(r))
             }
         }
     }
+}
+
+/// The N-voter startup notice: what the directories are and what they are ready for —
+/// never a claim that a multi-voter server ships in this build.
+fn ha_notice(r: &RestoreReport) -> String {
+    format!(
+        "these are OFFLINE BOOTSTRAP DIRECTORIES (RKCK v2 checkpoint + CRC-sealed rk-cluster.manifest) for a {}-voter cluster, ready for multi-voter HA Raft startup; this rustkube build does not include a multi-voter server, so start every voter only with one that reads rk-cluster.manifest (rk-raft-store-ha) once deployed. Never open one as a standalone single-voter store (it would fork the cluster). The cluster resumes at revision {}",
+        r.voters.len(),
+        r.header.head_rev.get().saturating_add(1)
+    )
 }
 
 fn restore_json(path: &str, r: &RestoreReport) -> Obj {
@@ -533,7 +539,7 @@ fn restore_json(path: &str, r: &RestoreReport) -> Obj {
             .raw("replaced", &replaced)
             .finish()
     }));
-    Obj::new()
+    let o = Obj::new()
         .bool("ok", true)
         .str("command", "restore")
         .str("path", path)
@@ -544,15 +550,20 @@ fn restore_json(path: &str, r: &RestoreReport) -> Obj {
         .num("head_rev", r.header.head_rev.get())
         .num("compacted_rev", r.header.compacted_rev.get())
         .num("key_count", r.header.key_count)
-        .num("checkpoint_bytes", r.checkpoint_bytes)
-        .str(
-            "startup",
-            if r.opens_as_single_voter() {
-                "single-voter-store"
-            } else {
-                "ha-bootstrap-only"
-            },
-        )
+        .num("checkpoint_bytes", r.checkpoint_bytes);
+    let o = o.str(
+        "startup",
+        if r.opens_as_single_voter() {
+            "single-voter-store"
+        } else {
+            "ha-bootstrap-only"
+        },
+    );
+    if r.opens_as_single_voter() {
+        o
+    } else {
+        o.str("startup_notice", &ha_notice(r))
+    }
 }
 
 fn print_header(out: &mut dyn Write, h: &SnapshotHeader) -> io::Result<()> {
@@ -605,8 +616,14 @@ fn print_error(
     as_json: bool,
 ) -> io::Result<()> {
     if as_json {
+        // Every exit-2 failure is a usage error, whichever layer found it.
+        let kind = if e.kind() == ErrorKind::InvalidArgument {
+            "usage"
+        } else {
+            e.kind().as_str()
+        };
         let body = Obj::new()
-            .str("kind", e.kind().as_str())
+            .str("kind", kind)
             .num("exit_code", u64::from(e.kind().exit_code()))
             .str("message", &e.to_string())
             .finish();

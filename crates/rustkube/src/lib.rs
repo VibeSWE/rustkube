@@ -18,8 +18,10 @@
 //!
 //! **Output:** human text by default; `-o json` / `--output json` prints exactly one JSON
 //! object on stdout — `{"ok":true,…}` or `{"ok":false,"error":{"kind","exit_code",
-//! "message"}}` — and nothing on stderr, **including for usage errors** (exit `2`,
-//! `kind` `"usage"`). A flag that takes a value never swallows the next option
+//! "message"}}` — and nothing on stderr, **including for every usage error** (exit `2`,
+//! always `kind` `"usage"`: bad flags, a malformed `--initial-cluster`, an invalid
+//! cluster ID or node name, and a non-UTF-8 argument — the JSON request is detected on
+//! the raw `OsString` argv before any decoding). A flag that takes a value never swallows the next option
 //! (`--data-dir --force` is a usage error); write `--flag=-value` to pass a value that
 //! starts with `-`.
 //!
@@ -58,6 +60,8 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("rustkube");
+    // Scanned on the raw arguments, before UTF-8 decoding can fail.
+    let as_json = wants_json_os(args.get(1..).unwrap_or_default());
     let mut argv: Vec<String> = Vec::with_capacity(args.len() + 1);
     if prog == "rustkube-ctl" {
         argv.push("ctl".to_owned());
@@ -66,12 +70,17 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         match a.to_str() {
             Some(s) => argv.push(s.to_owned()),
             None => {
-                drop(writeln!(err, "rustkube: argument {a:?} is not valid UTF-8"));
-                return EXIT_USAGE;
+                return usage_or_json(
+                    out,
+                    err,
+                    as_json,
+                    "rustkube",
+                    &format!("argument {a:?} is not valid UTF-8"),
+                    USAGE,
+                );
             }
         }
     }
-    let as_json = wants_json(&argv);
     match argv.split_first() {
         Some((cmd, rest)) if cmd == "ctl" => match rest.split_first() {
             Some((sub, rest)) if sub == "snapshot" => snapshot::run(rest, out, err),
@@ -115,6 +124,22 @@ pub fn wants_json(args: &[String]) -> bool {
             }
             "-o=json" | "--output=json" => return true,
             _ => {}
+        }
+    }
+    false
+}
+
+/// [`wants_json`] over raw (possibly non-UTF-8) arguments.
+#[must_use]
+pub fn wants_json_os(args: &[OsString]) -> bool {
+    let mut it = args.iter().peekable();
+    while let Some(a) = it.next() {
+        if a == "-o" || a == "--output" {
+            if it.peek().is_some_and(|v| *v == "json") {
+                return true;
+            }
+        } else if a == "-o=json" || a == "--output=json" {
+            return true;
         }
     }
     false

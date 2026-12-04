@@ -165,15 +165,20 @@ pub struct Inventory {
 
 /// Builds an [`Inventory`] incrementally.
 ///
-/// At most `MAX_PROVIDERS - 1` (1023) distinct explicit provider prefixes are kept; every
-/// further one is counted in the reserved `<other>` bucket, so the finished table never
-/// exceeds `MAX_PROVIDERS` (1024) entries — exactly what the header accepts.
+/// Up to `MAX_PROVIDERS` (1,024) distinct provider prefixes are kept **explicitly** (no
+/// `<other>` row), so every valid v1 table of 1..=1,024 explicit names is reproduced
+/// exactly. Only when a 1,025th distinct prefix arrives is the table folded: the
+/// 1,024th admitted prefix and every later new one are counted in the reserved
+/// `<other>` bucket (1,023 explicit rows + `<other>` = 1,024 entries, exactly what the
+/// header accepts). Records stream in key order, so writer and reader fold identically.
 #[derive(Debug, Default)]
 pub struct InventoryBuilder {
     encrypted: u64,
     plaintext_secrets: u64,
     providers: BTreeMap<String, u64>,
-    explicit: usize,
+    /// The most recently admitted explicit prefix (folded into `<other>` on overflow).
+    last_admitted: Option<String>,
+    folded: bool,
 }
 
 impl InventoryBuilder {
@@ -184,10 +189,21 @@ impl InventoryBuilder {
             let label = provider_label(value);
             let slot = if self.providers.contains_key(&label) {
                 label
-            } else if self.explicit < MAX_PROVIDERS - 1 {
-                self.explicit += 1;
+            } else if self.folded {
+                OTHER_BUCKET.to_owned()
+            } else if self.providers.len() < MAX_PROVIDERS {
+                self.last_admitted = Some(label.clone());
                 label
             } else {
+                // The 1,025th distinct prefix: fold the 1,024th into `<other>` with it.
+                self.folded = true;
+                let moved = self
+                    .last_admitted
+                    .take()
+                    .and_then(|l| self.providers.remove(&l))
+                    .unwrap_or(0);
+                let n = self.providers.entry(OTHER_BUCKET.to_owned()).or_insert(0);
+                *n = n.saturating_add(moved);
                 OTHER_BUCKET.to_owned()
             };
             let n = self.providers.entry(slot).or_insert(0);
@@ -195,6 +211,30 @@ impl InventoryBuilder {
         } else if key.starts_with(SECRETS_PREFIX) {
             self.plaintext_secrets = self.plaintext_secrets.saturating_add(1);
         }
+    }
+
+    /// `true` when `claimed` is what these records produce: the canonical
+    /// [`Self::finish`] table or — for archives written before 1,024 explicit names were
+    /// kept — the same table with its last admitted prefix pre-folded into `<other>`
+    /// (exactly 1,024 distinct prefixes, written as 1,023 explicit + `<other>`).
+    pub(crate) fn matches(self, claimed: &Inventory) -> bool {
+        let legacy = (!self.folded && self.providers.len() == MAX_PROVIDERS)
+            .then(|| self.last_admitted.clone())
+            .flatten();
+        let mut inv = self.finish();
+        if inv == *claimed {
+            return true;
+        }
+        let Some(last) = legacy else {
+            return false;
+        };
+        let Some(i) = inv.providers.iter().position(|(p, _)| *p == last) else {
+            return false;
+        };
+        let (_, n) = inv.providers.remove(i);
+        inv.providers.push((OTHER_BUCKET.to_owned(), n));
+        inv.providers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        inv == *claimed
     }
 
     /// The finished inventory.
@@ -885,7 +925,7 @@ impl<'r> SnapshotReader<'r> {
         // The header's encryption inventory is a claim about the records: recompute it
         // from what was actually streamed (an archive whose header under-reports
         // encrypted or plaintext Secret values is not trustworthy).
-        if core::mem::take(&mut self.inventory).finish() != self.header.inventory {
+        if !core::mem::take(&mut self.inventory).matches(&self.header.inventory) {
             return Err(corrupt(
                 start,
                 "encryption inventory in the header does not match the records",
@@ -1042,15 +1082,19 @@ mod tests {
         assert_eq!(resource_of(b"plain"), b"plain");
     }
 
-    #[test]
-    fn provider_table_never_exceeds_the_header_limit() {
-        let mut b = InventoryBuilder::default();
-        for i in 0..(MAX_PROVIDERS + 100) {
+    fn observe_n(b: &mut InventoryBuilder, n: usize) {
+        for i in 0..n {
             b.observe(
                 b"/registry/x",
                 format!("k8s:enc:kms:v2:p{i:05}:x").as_bytes(),
             );
         }
+    }
+
+    #[test]
+    fn provider_table_never_exceeds_the_header_limit() {
+        let mut b = InventoryBuilder::default();
+        observe_n(&mut b, MAX_PROVIDERS + 100);
         // An already-known provider keeps counting in its own row.
         b.observe(b"/registry/x", b"k8s:enc:kms:v2:p00000:y");
         let inv = b.finish();
@@ -1060,6 +1104,7 @@ mod tests {
             .iter()
             .find(|(p, _)| p == OTHER_BUCKET)
             .map(|(_, n)| *n);
+        // The 1,024th admitted prefix plus the 100 that followed.
         assert_eq!(other, Some(101));
         assert_eq!(inv.encrypted_values, u64_of(MAX_PROVIDERS + 101));
         assert_eq!(
@@ -1068,6 +1113,41 @@ mod tests {
                 .find(|(p, _)| p == "k8s:enc:kms:v2:p00000:"),
             Some(&("k8s:enc:kms:v2:p00000:".to_owned(), 2))
         );
+    }
+
+    /// Astra 6.2 R2 P2-8: exactly 1,024 distinct providers stay 1,024 explicit rows (no
+    /// `<other>`); the 1,025th folds; both forms (and the pre-fold legacy form) match.
+    #[test]
+    fn exactly_1024_providers_stay_explicit_and_both_forms_verify() {
+        let mut b = InventoryBuilder::default();
+        observe_n(&mut b, MAX_PROVIDERS);
+        let inv = b.finish();
+        assert_eq!(inv.providers.len(), MAX_PROVIDERS);
+        assert!(inv.providers.iter().all(|(p, _)| p != OTHER_BUCKET));
+        let mut b = InventoryBuilder::default();
+        observe_n(&mut b, MAX_PROVIDERS);
+        assert!(b.matches(&inv));
+        // Legacy writer: 1,023 explicit + `<other>` holding the 1,024th.
+        let mut legacy = inv.clone();
+        legacy
+            .providers
+            .retain(|(p, _)| p != "k8s:enc:kms:v2:p01023:");
+        legacy.providers.insert(0, (OTHER_BUCKET.to_owned(), 1));
+        let mut b = InventoryBuilder::default();
+        observe_n(&mut b, MAX_PROVIDERS);
+        assert!(b.matches(&legacy));
+        // A lie is still a lie.
+        let mut lie = inv;
+        lie.providers.pop();
+        let mut b = InventoryBuilder::default();
+        observe_n(&mut b, MAX_PROVIDERS);
+        assert!(!b.matches(&lie));
+        // 1,025: 1,023 explicit + `<other>` (2).
+        let mut b = InventoryBuilder::default();
+        observe_n(&mut b, MAX_PROVIDERS + 1);
+        let inv = b.finish();
+        assert_eq!(inv.providers.len(), MAX_PROVIDERS);
+        assert_eq!(inv.providers[0], (OTHER_BUCKET.to_owned(), 2));
     }
 
     #[test]

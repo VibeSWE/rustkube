@@ -10,7 +10,7 @@
 //! | restore | what the data dir is | how it starts |
 //! | :--- | :--- | :--- |
 //! | **1 voter** | a complete single-voter store | immediately: [`open_restored_single_voter`] (single-voter `RaftStore`) |
-//! | **N > 1 voters** | an **offline bootstrap directory**: byte-identical RKCK v2 checkpoint + CRC-sealed `rk-cluster.manifest` + one deterministic fresh cluster ID | only by the multi-voter HA Raft server (`rk-raft-store-ha`, which reads [`ClusterManifest::load`]) |
+//! | **N > 1 voters** | an **offline bootstrap directory**: byte-identical RKCK v2 checkpoint + CRC-sealed `rk-cluster.manifest` + one deterministic fresh cluster ID | only by a multi-voter HA Raft server that reads [`ClusterManifest::load`] (`rk-raft-store-ha`, not yet part of this revision): the directories are ready for it, nothing in this build starts them |
 //!
 //! A single-voter `RaftStore` never claims to run a multi-voter quorum: opening one of
 //! the N voter directories as an independent, writable single-voter store would fork the
@@ -18,6 +18,14 @@
 //! refuse ([`ErrorKind::Refused`]) any manifest with more than one voter. The raw
 //! [`open_data_dir`] does not read the manifest; use it only for data dirs you know are
 //! single-voter (sources, tests).
+//!
+//! [`open_restored_single_voter`] is fail-closed and race-free against
+//! `restore --force`: it pins the data dir as one fd and holds its exclusive `flock`
+//! (which a forced restore also takes) across the whole check → open sequence, verifies
+//! the manifest and — while the WAL is still empty — the restore checkpoint (present,
+//! within `RaftConfig::max_checkpoint_bytes`, decoding cleanly against the manifest)
+//! through that fd **before** `RaftStore` could skip it and start empty, and re-verifies
+//! the directory identity and manifest once the store holds its `rk-wal` lock.
 //!
 //! | piece | where |
 //! | :--- | :--- |
@@ -70,10 +78,11 @@
 //!    every node derives the same fresh `cluster_id` ([`derive_cluster_id`]) and writes
 //!    byte-identical checkpoints. Or restore all three on one host with
 //!    `--data-dir-root /srv/restore` (→ `/srv/restore/n1`, `…/n2`, `…/n3`) and ship them.
-//!    These are bootstrap directories for the HA Raft server only (see the startup
-//!    contract above): never start a single-voter store on one of them.
+//!    These are offline bootstrap directories for a multi-voter HA Raft server only
+//!    (see the startup contract above): never start a single-voter store on one of them.
 //! 5. **Start** the node(s) on the restored data dir(s) — a 1-voter dir with
-//!    [`open_restored_single_voter`], voter dirs with the HA Raft server. Check
+//!    [`open_restored_single_voter`], voter dirs with the multi-voter HA Raft server once
+//!    it is deployed (not part of this revision). Check
 //!    `<data-dir>/rk-cluster.manifest` (`cluster_id`, `node_id`, `voter=` lines, the
 //!    archive SHA-256), then that the API server lists the expected objects at the
 //!    snapshot's `head_rev` and that Secrets decrypt with the **same** encryption
@@ -87,7 +96,7 @@
 //! ```text
 //! <data-dir>/rk-checkpoints/checkpoint-00000000000000000001.chk   RKCK v2, term 1, index 1
 //! <data-dir>/rk-cluster.manifest                                  ClusterManifest (CRC32C)
-//! <data-dir>/rk-wal/                                              created by the first open
+//! <data-dir>/rk-wal/                                              empty, 0700 (the store's lock dir)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -159,25 +168,38 @@ pub fn open_data_dir(
 /// that only the multi-voter Raft server may start) and for a data dir without a
 /// manifest (not a restored data dir); [`ErrorKind::Corrupt`] for a damaged manifest.
 pub fn verify_single_voter_manifest(data_dir: &std::path::Path) -> Result<ClusterManifest> {
-    match std::fs::symlink_metadata(data_dir.join(MANIFEST_FILE)) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(error::err(
-                ErrorKind::Refused,
-                format!(
-                    "`{}` has no {MANIFEST_FILE}: not a restored data dir",
-                    data_dir.display()
-                ),
-            ));
-        }
-        Err(e) => return Err(error::io_err("stat", &data_dir.join(MANIFEST_FILE), e)),
+    let dir = fsx::open_dir_path(data_dir, false).map_err(|e| match e {
+        rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR => no_manifest(data_dir),
+        e => error::io_err("open data dir", data_dir, e.into()),
+    })?;
+    single_voter_manifest_at(std::os::fd::AsFd::as_fd(&dir), data_dir)
+}
+
+#[cold]
+#[inline(never)]
+fn no_manifest(data_dir: &std::path::Path) -> Error {
+    error::err(
+        ErrorKind::Refused,
+        format!(
+            "`{}` has no {MANIFEST_FILE}: not a restored data dir",
+            data_dir.display()
+        ),
+    )
+}
+
+fn single_voter_manifest_at(
+    dir: std::os::fd::BorrowedFd<'_>,
+    data_dir: &std::path::Path,
+) -> Result<ClusterManifest> {
+    if fsx::stat_at(dir, MANIFEST_FILE, &data_dir.join(MANIFEST_FILE))?.is_none() {
+        return Err(no_manifest(data_dir));
     }
-    let m = ClusterManifest::load(data_dir)?;
+    let m = ClusterManifest::load_at(dir, data_dir)?;
     if !m.is_single_voter() {
         return Err(error::err(
             ErrorKind::Refused,
             format!(
-                "`{}` is voter `{}` of a {}-voter restored cluster `{}`: an offline bootstrap directory for the HA Raft server (rk-raft-store-ha), never a standalone single-voter store",
+                "`{}` is voter `{}` of a {}-voter restored cluster `{}`: an offline bootstrap directory for a multi-voter HA Raft server, never a standalone single-voter store",
                 data_dir.display(),
                 m.node_id,
                 m.voters.len(),
@@ -188,9 +210,23 @@ pub fn verify_single_voter_manifest(data_dir: &std::path::Path) -> Result<Cluste
     Ok(m)
 }
 
-/// Opens a **1-voter** restored data dir as a single-voter `RaftStore` after
-/// [`verify_single_voter_manifest`]; refuses (before touching the store) a voter
-/// directory of a multi-voter restore.
+/// Opens a **1-voter** restored data dir as a single-voter `RaftStore`, fail-closed:
+///
+/// 1. pins `data_dir` as one fd and takes its exclusive `flock` — the same lock
+///    `restore --force` takes, so the two are mutually exclusive across this whole
+///    sequence ([`ErrorKind::Refused`] while a restore holds it);
+/// 2. [`verify_single_voter_manifest`] through that fd (a multi-voter bootstrap
+///    directory is refused before anything is touched);
+/// 3. makes sure `rk-wal/` exists;
+/// 4. while the WAL has no segment yet, verifies the restore checkpoint through the fd:
+///    present, the manifest's `(term, index, head, compaction floor)`, at most
+///    `raft.max_checkpoint_bytes`, and decoding cleanly — a missing, oversized or corrupt
+///    one fails closed **before** `RaftStore::open` could skip it and initialize an empty
+///    store (the checkpoint is left untouched);
+/// 5. opens the store (which takes `rk-wal`'s exclusive `flock`);
+/// 6. re-verifies that `data_dir` and its `rk-wal` are still the pinned directories and
+///    that the manifest is unchanged — otherwise the store is shut down and the open is
+///    [`ErrorKind::Refused`].
 pub fn open_restored_single_voter(
     data_dir: &std::path::Path,
     wal: rk_wal::LinuxStoreConfig,
@@ -200,8 +236,49 @@ pub fn open_restored_single_voter(
     rk_raft_store::RaftStore,
     rk_raft_store::OpenReport,
 )> {
-    let m = verify_single_voter_manifest(data_dir)?;
+    use std::os::fd::AsFd;
+    let lock = fsx::DataDirLock::acquire(data_dir)?;
+    let m = single_voter_manifest_at(lock.fd.as_fd(), data_dir)?;
+    lock.ensure_wal_dir(data_dir)?;
+    restore::verify_bootstrap_checkpoint(lock.fd.as_fd(), data_dir, &m, raft.max_checkpoint_bytes)?;
     let (store, report) = open_data_dir(data_dir, wal, raft)
         .map_err(|e| error::store_err("open restored store", &e))?;
+    if let Err(e) = recheck_after_open(&lock, data_dir, &m) {
+        store.shutdown();
+        drop(store);
+        return Err(e);
+    }
+    // The store now holds `rk-wal`'s lock, which a forced restore also needs.
+    drop(lock);
     Ok((m, store, report))
+}
+
+fn recheck_after_open(
+    lock: &fsx::DataDirLock,
+    data_dir: &std::path::Path,
+    m: &ClusterManifest,
+) -> Result<()> {
+    use std::os::fd::AsFd;
+    let swapped = || {
+        error::err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` was replaced while the restored store was opening: refusing to run on it",
+                data_dir.display()
+            ),
+        )
+    };
+    if fsx::path_id(data_dir)? != Some(lock.id) {
+        return Err(swapped());
+    }
+    let wal_path = data_dir.join(WAL_SUBDIR);
+    let pinned_wal = fsx::open_subdir_at(lock.fd.as_fd(), WAL_SUBDIR)
+        .map_err(|e| error::io_err("open WAL directory", &wal_path, e.into()))?;
+    if fsx::path_id(&wal_path)? != Some(fsx::fd_id(pinned_wal.as_fd(), &wal_path)?) {
+        return Err(swapped());
+    }
+    if single_voter_manifest_at(lock.fd.as_fd(), data_dir)? != *m {
+        return Err(swapped());
+    }
+    Ok(())
 }

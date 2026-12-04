@@ -211,7 +211,9 @@ fn drill_save_verify_restore_one_and_three_voters() {
     ]);
     assert_eq!(o.code, 0, "{}", o.stdout);
     assert!(
-        o.stdout.contains(r#""startup":"ha-bootstrap-only""#),
+        o.stdout.contains(r#""startup":"ha-bootstrap-only""#)
+            && o.stdout
+                .contains(r#""startup_notice":"these are OFFLINE BOOTSTRAP DIRECTORIES"#),
         "{}",
         o.stdout
     );
@@ -257,6 +259,14 @@ fn drill_save_verify_restore_one_and_three_voters() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(
         o.stdout.contains("OFFLINE BOOTSTRAP DIRECTORIES"),
+        "{}",
+        o.stdout
+    );
+    // Astra 6.2 R2 P2-15: accurate — ready for multi-voter HA startup, never a claim
+    // that this build ships the multi-voter server.
+    assert!(
+        o.stdout.contains("ready for multi-voter HA Raft startup")
+            && o.stdout.contains("does not include a multi-voter server"),
         "{}",
         o.stdout
     );
@@ -422,6 +432,72 @@ fn usage_errors_honor_json_and_never_swallow_options() {
             "{args:?}: {}",
             o.stdout
         );
+    }
+    // Astra 6.2 R2 P2-14: library-detected usage errors (bad --initial-cluster, bad
+    // cluster ID) are `"kind":"usage"` with exit 2 too.
+    for args in [
+        &[
+            "ctl",
+            "snapshot",
+            "restore",
+            "f",
+            "--data-dir",
+            "d",
+            "--initial-cluster",
+            "no-equals-sign",
+            "-o",
+            "json",
+        ][..],
+        &[
+            "ctl",
+            "snapshot",
+            "restore",
+            "f",
+            "--data-dir",
+            "d",
+            "--cluster-id",
+            "bad id!",
+            "--output=json",
+        ],
+    ] {
+        let o = cli(args);
+        assert_eq!(o.code, 2, "{args:?}");
+        assert!(o.stderr.is_empty(), "{args:?}: {}", o.stderr);
+        assert!(
+            o.stdout
+                .contains(r#""error":{"kind":"usage","exit_code":2,"#),
+            "{args:?}: {}",
+            o.stdout
+        );
+    }
+    // A non-UTF-8 argument with `-o json`: still exactly one valid JSON object.
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let argv: Vec<OsString> = vec![
+            "rustkube".into(),
+            "ctl".into(),
+            "snapshot".into(),
+            "verify".into(),
+            OsString::from_vec(b"bad-\xff-name.rksnap".to_vec()),
+            "-o".into(),
+            "json".into(),
+        ];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(rustkube::run(&argv, &mut out, &mut err), 2);
+        let out = String::from_utf8(out).unwrap();
+        assert!(err.is_empty());
+        assert!(
+            out.starts_with(r#"{"ok":false,"#)
+                && out.contains(r#""error":{"kind":"usage","exit_code":2,"#)
+                && out.contains("not valid UTF-8")
+                && out.lines().count() == 1,
+            "{out}"
+        );
+        // Without JSON: text on stderr, nothing on stdout.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(rustkube::run(&argv[..5], &mut out, &mut err), 2);
+        assert!(out.is_empty());
+        assert!(String::from_utf8_lossy(&err).contains("not valid UTF-8"));
     }
     // `--flag=-value` passes a dash-leading value deliberately.
     let o = cli(&["ctl", "snapshot", "verify", "f", "--output=-x"]);
