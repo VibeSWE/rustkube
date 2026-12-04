@@ -551,7 +551,7 @@
   title: URL parser, content negotiation, JSON + protobuf codecs, watch framing, Table
   phase: 1
   track: '02'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-meta
   - rk-api-core
@@ -567,6 +567,7 @@
   - fable
   - neon
   - astra
+  owner: opus-5.5 (wave-4)
   notes: Build decode AND encode from day one; the Remote client exercises it against K3s months before our own server does.
 - id: test-k3s-corpus-roundtrip
   kind: test-gate
