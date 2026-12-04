@@ -1260,7 +1260,7 @@
   title: Discovery (legacy + aggregated v2) and OpenAPI v2/v3 serving
   phase: 1
   track: '03'
-  status: todo
+  status: done
   depends_on:
   - rk-apiserver-core
   soft_after: []
