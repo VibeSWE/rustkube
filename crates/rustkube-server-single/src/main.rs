@@ -16,6 +16,8 @@ use std::process::ExitCode;
 
 use rk_informer::ShutdownController;
 use rustkube_server_single::cli::{Command, USAGE, parse_args};
+#[cfg(unix)]
+use rustkube_server_single::managed_rt::{ManagedRuntime, READY_TIMEOUT};
 use rustkube_server_single::{ErrorKind, SingleNodeServer};
 
 fn write_stdout(msg: &str) {
@@ -45,6 +47,43 @@ async fn wait_for_signal(mut sigterm: Option<tokio::signal::unix::Signal>) {
 #[cfg(not(unix))]
 async fn wait_for_signal() {
     let _ignored = tokio::signal::ctrl_c().await;
+}
+
+/// `--spawn-runtime`: spawns the server-owned `rustkube-anchor` + `rustkube-rt`
+/// and waits for `rt.sock` (cancellable by SIGINT/SIGTERM). `Ok(None)` when the
+/// runtime is supervised externally.
+#[cfg(unix)]
+async fn start_managed_runtime(
+    cfg: &rustkube_server_single::ServerConfig,
+    shutdown_ctl: &ShutdownController,
+) -> Result<Option<ManagedRuntime>, ExitCode> {
+    let Some(m) = cfg.managed_runtime.as_ref() else {
+        return Ok(None);
+    };
+    let mut rt = ManagedRuntime::spawn(cfg, m).map_err(|e| {
+        write_stderr(&format!("error: start managed runtime: {e}\n"));
+        ExitCode::FAILURE
+    })?;
+    let mut sig = shutdown_ctl.signal();
+    let ready = tokio::select! {
+        () = sig.cancelled() => Err(None),
+        r = rt.wait_ready(READY_TIMEOUT) => r.map_err(Some),
+    };
+    if let Err(e) = ready {
+        let status = rt.shutdown().await;
+        match e {
+            Some(e) => write_stderr(&format!(
+                "error: managed runtime not ready: {e} (anchor: {status})\n"
+            )),
+            None => write_stderr("startup cancelled while starting runtime\n"),
+        }
+        return Err(ExitCode::FAILURE);
+    }
+    write_stdout(&format!(
+        "rustkube-server-single runtime ready: rustkube-anchor pid={}\n",
+        rt.anchor_pid()
+    ));
+    Ok(Some(rt))
 }
 
 fn main() -> ExitCode {
@@ -102,6 +141,16 @@ fn main() -> ExitCode {
                     signal_ctl.shutdown();
                 });
 
+                // `--spawn-runtime`: bring up the server-owned anchor + rt first.
+                #[cfg(unix)]
+                let mut managed_rt = match start_managed_runtime(&cfg, &shutdown_ctl).await {
+                    Ok(rt) => rt,
+                    Err(code) => {
+                        signal_task.abort();
+                        return code;
+                    }
+                };
+
                 let handle = match SingleNodeServer::start_with_shutdown(
                     *cfg,
                     shutdown_ctl.signal(),
@@ -111,6 +160,10 @@ fn main() -> ExitCode {
                     Ok(h) => h,
                     Err(e) => {
                         signal_task.abort();
+                        #[cfg(unix)]
+                        if let Some(rt) = managed_rt.take() {
+                            let _status = rt.shutdown().await;
+                        }
                         if e.kind() == ErrorKind::Cancelled {
                             write_stderr(&format!("startup cancelled: {e}\n"));
                         } else {
@@ -134,10 +187,20 @@ fn main() -> ExitCode {
                 let mut run_sig = shutdown_ctl.signal();
                 run_sig.cancelled().await;
                 signal_task.abort();
-                if let Err(e) = handle.shutdown().await {
+                let res = handle.shutdown().await;
+                // The kubelet has drained: stop the runtime it was talking to.
+                #[cfg(unix)]
+                if let Some(rt) = managed_rt.take() {
+                    let status = rt.shutdown().await;
+                    write_stdout(&format!(
+                        "rustkube-server-single runtime stopped: rustkube-anchor {status}\n"
+                    ));
+                }
+                if let Err(e) = res {
                     write_stderr(&format!("error: shutdown failed: {e}\n"));
                     return ExitCode::FAILURE;
                 }
+                write_stdout("rustkube-server-single stopped\n");
                 ExitCode::SUCCESS
             })
         }

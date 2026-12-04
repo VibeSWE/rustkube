@@ -7,7 +7,10 @@
 //! rustkube ctl snapshot restore <FILE> --data-dir-root ROOT --initial-cluster n1=URL,n2=URL,n3=URL
 //! rustkube ctl snapshot verify  <FILE> [-o json]
 //! rustkube ctl snapshot status  <FILE> [-o json]
+//! rustkube server --single-node [OPTIONS]     (also: rustkube --single-node [OPTIONS])
 //! ```
+//!
+//! `server` `execve`s `rustkube-server-single` from the same directory (see [`server`]).
 //!
 //! Invoked as `rustkube-ctl` (symlink / hard link), the leading `ctl` is implied.
 //!
@@ -37,6 +40,7 @@ use std::io::Write;
 use std::path::Path;
 
 pub mod json;
+pub mod server;
 pub mod snapshot;
 
 /// Exit code of a usage error.
@@ -48,6 +52,7 @@ usage: rustkube <command> …
 
 commands:
   ctl snapshot save|restore|verify|status   portable, checksummed store snapshots
+  server --single-node [OPTIONS]            run the single-node server (rustkube-server-single)
 
 run `rustkube ctl snapshot --help` for details.
 ";
@@ -60,6 +65,11 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("rustkube");
+    // `server` forwards raw (possibly non-UTF-8) arguments untouched.
+    let rest = args.get(1..).unwrap_or_default();
+    if prog != "rustkube-ctl" && server::is_server_invocation(rest) {
+        return server::exec_server(rest, err);
+    }
     // Scanned on the raw arguments, before UTF-8 decoding can fail.
     let as_json = wants_json_os(args.get(1..).unwrap_or_default());
     let mut argv: Vec<String> = Vec::with_capacity(args.len() + 1);

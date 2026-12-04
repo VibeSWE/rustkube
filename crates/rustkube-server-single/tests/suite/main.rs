@@ -280,6 +280,20 @@ async fn raw_https_request(
     client_cert_pem: Option<(&str, &str)>,
     extra_headers: &[(&str, &str)],
 ) -> Result<(u16, String), String> {
+    let (status, _headers, body) =
+        raw_https_exchange(addr, method, path, ca_pem, client_cert_pem, extra_headers).await?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// Like [`raw_https_request`], returning the response headers and raw body bytes.
+async fn raw_https_exchange(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: Option<(&str, &str)>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, hyper::HeaderMap, Bytes), String> {
     let ca_ders = rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").map_err(|e| e.to_string())?;
     let mut roots = rustls::RootCertStore::empty();
     for der in ca_ders {
@@ -338,13 +352,14 @@ async fn raw_https_request(
         .map_err(|e| e.to_string())?;
     let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
     let body = resp
         .into_body()
         .collect()
         .await
         .map_err(|e| e.to_string())?
         .to_bytes();
-    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    Ok((status, headers, body))
 }
 
 async fn raw_https_get(
@@ -6082,4 +6097,106 @@ async fn r7_p1_4_shutdown_readiness_is_terminal_against_concurrent_bringup() {
         .await
         .expect("shutdown must not hang")
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// first-pod-single-node: the HTTPS layer forwards the pipeline's response
+// headers (`Content-Encoding`, `ETag`, ...) with rk-apiserver's 304 / HEAD
+// semantics, so real `kubectl` can download and decode gzip-coded OpenAPI
+// documents (`kubectl apply` client-side validation).
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_pod_https_forwards_content_encoding_etag_304_and_head() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "openapi-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = handle.local_addr();
+    let proto = "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
+
+    let (code, headers, gz) = raw_https_exchange(
+        addr,
+        "GET",
+        "/openapi/v2",
+        &kc.ca_cert_pem,
+        creds,
+        &[("accept", proto), ("accept-encoding", "gzip")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(
+        headers.get("content-encoding").map(|v| v.to_str().unwrap()),
+        Some("gzip"),
+        "gzip-coded body must carry Content-Encoding: gzip ({headers:?})"
+    );
+    assert_eq!(gz.get(..2), Some(&[0x1f_u8, 0x8b][..]), "body must be gzip");
+    let etag_of = |h: &hyper::HeaderMap| {
+        h.get("etag")
+            .expect("OpenAPI document must carry an ETag")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let gzip_etag = etag_of(&headers);
+
+    // Identity coding without Accept-Encoding: the raw protobuf document,
+    // with its own strong ETag (RFC 9110 §8.8.3).
+    let (code, headers, plain) = raw_https_exchange(
+        addr,
+        "GET",
+        "/openapi/v2",
+        &kc.ca_cert_pem,
+        creds,
+        &[("accept", proto)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200);
+    assert!(headers.get("content-encoding").is_none());
+    assert!(plain.len() > gz.len());
+    let etag = etag_of(&headers);
+    assert_ne!(etag, gzip_etag);
+
+    // Conditional GET: 304, no body, no Content-Type.
+    let (code, headers, body) = raw_https_exchange(
+        addr,
+        "GET",
+        "/openapi/v2",
+        &kc.ca_cert_pem,
+        creds,
+        &[("accept", proto), ("if-none-match", etag.as_str())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 304);
+    assert!(body.is_empty());
+    assert!(headers.get("content-type").is_none());
+
+    // HEAD: GET's Content-Length, no body.
+    let (code, headers, body) = raw_https_exchange(
+        addr,
+        "HEAD",
+        "/openapi/v2",
+        &kc.ca_cert_pem,
+        creds,
+        &[("accept", proto)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200);
+    assert!(body.is_empty());
+    assert_eq!(
+        headers
+            .get("content-length")
+            .map(|v| v.to_str().unwrap().parse::<usize>().unwrap()),
+        Some(plain.len())
+    );
+
+    handle.shutdown().await.unwrap();
 }

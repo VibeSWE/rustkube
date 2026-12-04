@@ -1024,9 +1024,20 @@ pub struct IdentityPlan {
     uid: rustix::process::Uid,
     gid: rustix::process::Gid,
     groups: Vec<rustix::process::Gid>,
+    /// Running as root of a user namespace whose `/proc/self/setgroups` is `deny`
+    /// (rootless, single-id mapping): `setgroups(2)` always fails with `EPERM`, so
+    /// it is skipped — allowed only when no supplementary groups were requested
+    /// (same rule as rootless runc).
+    skip_setgroups: bool,
     keep: Option<CapabilitySet>,
     last_cap: u32,
     no_new_privs: bool,
+}
+
+/// `true` when `/proc/self/setgroups` says `deny` (unprivileged user namespace).
+#[must_use]
+pub fn setgroups_denied() -> bool {
+    std::fs::read_to_string("/proc/self/setgroups").is_ok_and(|s| s.trim() == "deny")
 }
 
 impl IdentityPlan {
@@ -1043,6 +1054,12 @@ impl IdentityPlan {
         if !privileged && (uid != euid || gid != egid) {
             return Err(bad("uid/gid change requires root"));
         }
+        let skip_setgroups = privileged && setgroups_denied();
+        if skip_setgroups && !spec.groups.is_empty() {
+            return Err(bad(
+                "supplementary groups need setgroups(2), which this user namespace denies",
+            ));
+        }
         Ok(Self {
             privileged,
             switching: privileged && uid != 0,
@@ -1053,6 +1070,7 @@ impl IdentityPlan {
                 .iter()
                 .map(|&g| rustix::process::Gid::from_raw(g))
                 .collect(),
+            skip_setgroups,
             keep: spec.caps.map(CapabilitySet::from_bits_retain),
             last_cap: if privileged && spec.caps.is_some() {
                 last_cap()
@@ -1089,10 +1107,12 @@ impl IdentityPlan {
                     rustix::thread::set_keep_capabilities(true),
                 )?;
             }
-            ck(
-                ChildStage::Setgroups,
-                rustix::thread::set_thread_groups(&self.groups),
-            )?;
+            if !self.skip_setgroups {
+                ck(
+                    ChildStage::Setgroups,
+                    rustix::thread::set_thread_groups(&self.groups),
+                )?;
+            }
             ck(ChildStage::Setgid, rustix::thread::set_thread_gid(self.gid))?;
             if nondumpable {
                 reassert_nondumpable(ChildStage::AfterSetgid)?;

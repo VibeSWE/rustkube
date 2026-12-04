@@ -1290,13 +1290,19 @@ fn build_kubelet(
                 event_buffer: 1024,
             };
             let runtime = Arc::new(RtPodRuntime::new(rt_cfg));
+            let registry = RegistryConfig {
+                insecure_registries: config.insecure_registries.clone(),
+                ..RegistryConfig::default()
+            };
             let images = Arc::new(
-                OciImageService::new(config.data_dir.join("images"), RegistryConfig::default())
+                OciImageService::new(config.data_dir.join("images"), registry)
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
             // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
             let volumes = Arc::new(build_rt_volume_manager(config));
             let cni_cfg = CniRuntimeConfig {
+                conf_dir: config.cni.conf_dir.clone(),
+                bin_dirs: config.cni.bin_dirs.clone(),
                 state_dir: config.data_dir.join("cni"),
                 ..CniRuntimeConfig::default()
             };

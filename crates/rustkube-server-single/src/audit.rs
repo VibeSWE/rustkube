@@ -689,7 +689,10 @@ impl AuditingLoopback {
             content_type,
             body,
             identity,
+            user_agent: &ctx.user_agent,
             raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
         };
         pipeline.handle(&req).await
     }

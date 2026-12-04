@@ -161,6 +161,57 @@ pub enum RuntimeMode {
     Fake,
 }
 
+/// Default `--cni-conf-dir` (upstream kubelet `--cni-conf-dir`).
+pub const DEFAULT_CNI_CONF_DIR: &str = rk_cni::DEFAULT_CONF_DIR;
+/// Default `--cni-bin-dir` (upstream kubelet `--cni-bin-dir`).
+pub const DEFAULT_CNI_BIN_DIR: &str = "/opt/cni/bin";
+/// Default `--rt-cgroup-parent` for a [`ManagedRuntime`] (`rustkube-rt`'s own default).
+pub const DEFAULT_RT_CGROUP_PARENT: &str = "/sys/fs/cgroup/rustkube";
+
+/// Where `rk-cni` finds network configs and plugin binaries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CniSettings {
+    /// Directory of `*.conflist` / `*.conf` / `*.json` network configs.
+    pub conf_dir: PathBuf,
+    /// Ordered plugin binary search path.
+    pub bin_dirs: Vec<PathBuf>,
+}
+
+impl Default for CniSettings {
+    fn default() -> Self {
+        Self {
+            conf_dir: PathBuf::from(DEFAULT_CNI_CONF_DIR),
+            bin_dirs: vec![PathBuf::from(DEFAULT_CNI_BIN_DIR)],
+        }
+    }
+}
+
+/// `--spawn-runtime`: the server launches (and on shutdown stops) its own
+/// `rustkube-anchor -- rustkube-rt` pair instead of connecting to an
+/// externally supervised one, so one command brings up the whole node.
+///
+/// The anchor is started with `--socket <name>` (abstract `AF_UNIX`) and
+/// `rustkube-rt --anchor <name> --run-dir <socket dir> --launch
+/// <bin_dir>/rustkube-launch --log-root <data-dir>/logs --cgroup-parent
+/// <cgroup_parent>`; `rustkube-rt` serves `<socket dir>/rt.sock`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedRuntime {
+    /// Directory holding `rustkube-anchor`, `rustkube-rt` and
+    /// `rustkube-launch` (default: the directory of the running executable).
+    pub bin_dir: Option<PathBuf>,
+    /// cgroup v2 parent under which `rustkube-rt` creates pod leaves.
+    pub cgroup_parent: PathBuf,
+}
+
+impl Default for ManagedRuntime {
+    fn default() -> Self {
+        Self {
+            bin_dir: None,
+            cgroup_parent: PathBuf::from(DEFAULT_RT_CGROUP_PARENT),
+        }
+    }
+}
+
 /// Complete single-node server configuration.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -202,6 +253,14 @@ pub struct ServerConfig {
     /// Maximum time startup waits for kubelet health and Node `Ready=True`
     /// (with `not-ready` taint cleared) before failing with a timeout error.
     pub startup_timeout: Duration,
+    /// `rk-cni` config and plugin directories ([`RuntimeMode::Rt`] only).
+    pub cni: CniSettings,
+    /// Registry `host[:port]` entries pulled over plaintext HTTP
+    /// (`--insecure-registry`, e.g. an air-gapped `127.0.0.1:5000`).
+    pub insecure_registries: Vec<String>,
+    /// `Some` when the server supervises its own `rustkube-anchor` +
+    /// `rustkube-rt` (`--spawn-runtime`; [`RuntimeMode::Rt`] only).
+    pub managed_runtime: Option<ManagedRuntime>,
 }
 
 impl ServerConfig {
@@ -233,6 +292,9 @@ impl ServerConfig {
             audit_capacity: 16_384,
             automount_default_sa_token: false,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            cni: CniSettings::default(),
+            insecure_registries: Vec::new(),
+            managed_runtime: None,
         }
     }
 
@@ -328,6 +390,23 @@ impl ServerConfig {
         }
         if self.audit_capacity == 0 {
             return Err(err_config("--audit-capacity must be >= 1"));
+        }
+        if self.managed_runtime.is_some() && self.runtime == RuntimeMode::Fake {
+            return Err(err_config(
+                "--spawn-runtime cannot be combined with --fake-runtime",
+            ));
+        }
+        if self.cni.bin_dirs.is_empty() {
+            return Err(err_config("at least one --cni-bin-dir is required"));
+        }
+        if let Some(bad) = self
+            .insecure_registries
+            .iter()
+            .find(|r| r.is_empty() || r.contains(['/', ' ', '@']))
+        {
+            return Err(err_config(format!(
+                "--insecure-registry {bad:?} must be a bare host[:port]"
+            )));
         }
         if self.wal.slots < 2 || self.wal.segment_bytes < (1 << 20) {
             return Err(err_config(
