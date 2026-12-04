@@ -1,0 +1,1222 @@
+//! In-process structured audit sink recording ONE complete request-outcome
+//! event per API request (HTTPS and `Loopback`), including caller identity,
+//! verb, resource, authorization decision, real HTTP status code, and elapsed
+//! duration, plus `rk-metrics` apiserver counters and file-write failure tracking.
+
+use core::future::Future;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rk_api_meta::Status;
+use rk_apiserver::rest::error_response;
+use rk_apiserver::{
+    Authorizer, AuthzAttributes, Decision, ImpersonationRequest, LoopbackClient, LoopbackWatch,
+    RestReply, RestRequest, RestResponse,
+};
+use rk_client_api::{
+    ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
+    DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, Identity,
+    ListOptions, ListResult, MappedWatchStream, NamespaceScope, ObjectRef, PatchBody, PatchOptions,
+    RawObject, RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions,
+    watch_typed_mapped,
+};
+use rk_metrics::{ApiRequestLabels, ApiVerb, HttpCode, RequestScope};
+use rk_raft_store::RaftStore;
+use rk_wire::{Method, WireFormat};
+
+use crate::error::{ServerError, err_io};
+use crate::pki::create_dir_all_durable;
+
+/// Authorization decision captured in an [`AuditRecord`], kept distinct from
+/// the final HTTP outcome (`status_code`, e.g. admission `403`/`422` after
+/// authz `Allow`, or pre-authz `401`/`405`/`413` with `NotEvaluated`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum AuditDecision {
+    /// Authorization allowed the request.
+    Allow = 0,
+    /// Authorization denied the request (`403 Forbidden`).
+    Deny = 1,
+    /// Request terminated before authorization ran (e.g. `401`, `405`, `413`, `400`).
+    NotEvaluated = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<AuditDecision>() == 1);
+
+impl AuditDecision {
+    /// Lowercase label used in JSON-lines audit output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::NotEvaluated => "not_evaluated",
+        }
+    }
+}
+
+/// One structured audit record captured on completion of an API or non-resource
+/// request (HTTPS or `Loopback`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuditRecord {
+    /// Monotonic sequence number (`1..`).
+    pub seq: u64,
+    /// Unix timestamp in milliseconds when the request completed.
+    pub timestamp_unix_ms: u64,
+    /// Authenticated caller username (or `"system:anonymous"` on `401`).
+    pub username: String,
+    /// Authenticated caller groups.
+    pub groups: Vec<String>,
+    /// Kubernetes verb (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, …).
+    pub verb: String,
+    /// `true` for Kubernetes resource requests, `false` for non-resource paths.
+    pub resource_request: bool,
+    /// API group (`""` for core v1).
+    pub api_group: String,
+    /// Plural resource name (`pods`, `nodes`, `leases`, …).
+    pub resource: String,
+    /// Optional subresource (`status`, `binding`, …).
+    pub subresource: String,
+    /// Namespace (`""` for cluster-scoped or all-namespace requests).
+    pub namespace: String,
+    /// Object name (`""` for collections).
+    pub name: String,
+    /// Request URL path.
+    pub path: String,
+    /// Authorization decision (distinct from `status_code`).
+    pub decision: AuditDecision,
+    /// Final HTTP response status code (`200`, `201`, `400`, `401`, `403`, `405`, `413`, `422`, `503`, …).
+    pub status_code: u16,
+    /// Request handling latency in microseconds.
+    pub duration_us: u64,
+    /// Optional denial or failure reason.
+    pub reason: String,
+}
+
+impl AuditRecord {
+    /// Encodes this record as one compact JSON line (no trailing newline).
+    #[must_use]
+    pub fn to_json_line(&self) -> String {
+        let v = serde_json::json!({
+            "seq": self.seq,
+            "timestampUnixMs": self.timestamp_unix_ms,
+            "user": {
+                "username": self.username,
+                "groups": self.groups,
+            },
+            "verb": self.verb,
+            "resourceRequest": self.resource_request,
+            "apiGroup": self.api_group,
+            "resource": self.resource,
+            "subresource": self.subresource,
+            "namespace": self.namespace,
+            "name": self.name,
+            "path": self.path,
+            "decision": self.decision.as_str(),
+            "statusCode": self.status_code,
+            "durationUs": self.duration_us,
+            "reason": self.reason,
+        });
+        v.to_string()
+    }
+}
+
+/// Completed request metadata handed to [`AuditSink::record_completion`].
+#[derive(Clone, Debug)]
+pub struct AuditCompletion {
+    /// Caller username.
+    pub username: String,
+    /// Caller groups.
+    pub groups: Vec<String>,
+    /// Kubernetes or HTTP verb.
+    pub verb: String,
+    /// `true` for resource requests.
+    pub resource_request: bool,
+    /// API group.
+    pub api_group: String,
+    /// Plural resource.
+    pub resource: String,
+    /// Optional subresource.
+    pub subresource: String,
+    /// Namespace.
+    pub namespace: String,
+    /// Object name.
+    pub name: String,
+    /// Request path.
+    pub path: String,
+    /// Authorization decision.
+    pub decision: AuditDecision,
+    /// Real final HTTP status code.
+    pub status_code: u16,
+    /// Real request duration.
+    pub duration: Duration,
+    /// Denial / error detail.
+    pub reason: String,
+}
+
+/// Captured authorization step within a tracked HTTPS or Loopback request.
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedAuthz {
+    pub(crate) username: String,
+    pub(crate) groups: Vec<String>,
+    pub(crate) verb: String,
+    pub(crate) resource_request: bool,
+    pub(crate) api_group: String,
+    pub(crate) resource: String,
+    pub(crate) subresource: String,
+    pub(crate) namespace: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) decision: AuditDecision,
+    pub(crate) reason: String,
+}
+
+tokio::task_local! {
+    static REQUEST_AUTHZ_CAPTURE: Arc<Mutex<Option<CapturedAuthz>>>;
+}
+
+/// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
+/// attaches its authorization decision to the caller's single completion record
+/// instead of emitting a duplicate pre-outcome event.
+pub(crate) async fn scope_audit_capture<F: Future>(fut: F) -> (F::Output, Option<CapturedAuthz>) {
+    let slot = Arc::new(Mutex::new(None));
+    let out = REQUEST_AUTHZ_CAPTURE.scope(Arc::clone(&slot), fut).await;
+    let captured = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    (out, captured)
+}
+
+fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> bool {
+    let (dec, reason) = match decision {
+        Decision::Allow => (AuditDecision::Allow, String::new()),
+        Decision::Deny(why) => (AuditDecision::Deny, why.clone()),
+    };
+    REQUEST_AUTHZ_CAPTURE
+        .try_with(|slot| {
+            let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.as_mut() {
+                None => {
+                    *guard = Some(CapturedAuthz {
+                        username: attrs.identity.username.clone(),
+                        groups: attrs.identity.groups.clone(),
+                        verb: attrs.verb.to_owned(),
+                        resource_request: attrs.resource_request,
+                        api_group: attrs.api_group.to_owned(),
+                        resource: attrs.resource.to_owned(),
+                        subresource: attrs.subresource.to_owned(),
+                        namespace: attrs.namespace.to_owned(),
+                        name: attrs.name.to_owned(),
+                        path: attrs.path.to_owned(),
+                        decision: dec,
+                        reason,
+                    });
+                }
+                Some(existing)
+                    if existing.verb == "impersonate"
+                        && existing.decision == AuditDecision::Allow =>
+                {
+                    // Impersonation succeeded: record the actual impersonated request.
+                    *existing = CapturedAuthz {
+                        username: attrs.identity.username.clone(),
+                        groups: attrs.identity.groups.clone(),
+                        verb: attrs.verb.to_owned(),
+                        resource_request: attrs.resource_request,
+                        api_group: attrs.api_group.to_owned(),
+                        resource: attrs.resource.to_owned(),
+                        subresource: attrs.subresource.to_owned(),
+                        namespace: attrs.namespace.to_owned(),
+                        name: attrs.name.to_owned(),
+                        path: attrs.path.to_owned(),
+                        decision: dec,
+                        reason,
+                    };
+                }
+                Some(existing) => {
+                    // Optional RBAC escalation shortcut probes (`escalate` / `bind`) run
+                    // AFTER top-level authorization already returned `Allow`. A `Deny` on
+                    // those optional probes is NOT a top-level denial — RBAC may still
+                    // authorize the write via held-permission coverage (`200`/`201`).
+                    // Never let an optional `escalate`/`bind` probe overwrite an outer
+                    // `Allow` decision; other mandatory nested checks (such as
+                    // create-on-update `create`) still propagate `Deny`.
+                    let is_optional_rbac_probe = attrs.resource_request
+                        && attrs.api_group == "rbac.authorization.k8s.io"
+                        && matches!(attrs.verb, "escalate" | "bind")
+                        && existing.decision == AuditDecision::Allow;
+                    if !is_optional_rbac_probe && dec == AuditDecision::Deny {
+                        existing.decision = AuditDecision::Deny;
+                        existing.reason = reason;
+                    }
+                }
+            }
+        })
+        .is_ok()
+}
+
+struct SinkInner {
+    ring: VecDeque<AuditRecord>,
+    capacity: usize,
+    file: Option<File>,
+    last_write_error: Option<String>,
+}
+
+/// Thread-safe bounded in-memory audit ring with optional JSON-lines file sink
+/// and tracked file-write error reporting.
+pub struct AuditSink {
+    seq: AtomicU64,
+    write_errors: AtomicU64,
+    inner: Mutex<SinkInner>,
+}
+
+impl core::fmt::Debug for AuditSink {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuditSink")
+            .field("total_events", &self.total_events())
+            .field("write_errors", &self.write_errors())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuditSink {
+    /// Creates an in-memory audit sink retaining the most recent `capacity`
+    /// events, optionally also appending JSON lines to `log_path` (`0600`).
+    ///
+    /// # Errors
+    /// [`ServerError`] if `log_path` cannot be opened for append.
+    pub fn new(capacity: usize, log_path: Option<&Path>) -> Result<Self, ServerError> {
+        let cap = capacity.max(1);
+        let file = match log_path {
+            Some(path) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        create_dir_all_durable(parent, 0o700)?;
+                    }
+                }
+                let mut opts = OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.mode(0o600);
+                }
+                let f = opts
+                    .open(path)
+                    .map_err(|e| err_io(format!("open audit log {}: {e}", path.display())))?;
+                Some(f)
+            }
+            None => None,
+        };
+        Ok(Self {
+            seq: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+            inner: Mutex::new(SinkInner {
+                ring: VecDeque::with_capacity(cap.min(1024)),
+                capacity: cap,
+                file,
+                last_write_error: None,
+            }),
+        })
+    }
+
+    /// Creates an [`AuditSink`] backed by an already-opened [`File`] handle
+    /// (useful for deterministic write-error testing).
+    #[must_use]
+    pub fn with_file(capacity: usize, file: File) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            seq: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+            inner: Mutex::new(SinkInner {
+                ring: VecDeque::with_capacity(cap.min(1024)),
+                capacity: cap,
+                file: Some(file),
+                last_write_error: None,
+            }),
+        }
+    }
+
+    /// Total audit events recorded since server start.
+    #[must_use]
+    pub fn total_events(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// Total audit-log file write failures observed (never silently discarded).
+    #[must_use]
+    pub fn write_errors(&self) -> u64 {
+        self.write_errors.load(Ordering::Acquire)
+    }
+
+    /// Most recent audit-log file write error, if any.
+    #[must_use]
+    pub fn last_write_error(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.last_write_error.clone()
+    }
+
+    /// Records one completed API / non-resource request and updates `rk-metrics`
+    /// with the real HTTP status code and real request latency.
+    pub fn record_completion(&self, item: AuditCompletion) {
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let timestamp_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let duration_us = u64::try_from(item.duration.as_micros()).unwrap_or(u64::MAX);
+
+        let scope = if !item.resource_request {
+            RequestScope::Cluster
+        } else if !item.name.is_empty() {
+            RequestScope::Resource
+        } else if !item.namespace.is_empty() {
+            RequestScope::Namespace
+        } else {
+            RequestScope::Cluster
+        };
+        let labels = ApiRequestLabels::new(
+            map_verb(&item.verb),
+            &item.api_group,
+            if item.resource_request { "v1" } else { "" },
+            &item.resource,
+            scope,
+        )
+        .with_subresource(&item.subresource);
+        rk_metrics::global().apiserver().record_request(
+            labels,
+            HttpCode::from_u16(item.status_code),
+            item.duration,
+        );
+
+        let rec = AuditRecord {
+            seq,
+            timestamp_unix_ms,
+            username: item.username,
+            groups: item.groups,
+            verb: item.verb,
+            resource_request: item.resource_request,
+            api_group: item.api_group,
+            resource: item.resource,
+            subresource: item.subresource,
+            namespace: item.namespace,
+            name: item.name,
+            path: item.path,
+            decision: item.decision,
+            status_code: item.status_code,
+            duration_us,
+            reason: item.reason,
+        };
+
+        let mut write_err_msg: Option<String> = None;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(f) = guard.file.as_mut() {
+                let line = rec.to_json_line();
+                if let Err(e) = writeln!(f, "{line}").and_then(|()| f.flush()) {
+                    let count = self.write_errors.fetch_add(1, Ordering::AcqRel) + 1;
+                    let msg = format!("audit log write failed (#{count}): {e}");
+                    guard.last_write_error = Some(msg.clone());
+                    if count == 1 || count.is_power_of_two() {
+                        write_err_msg = Some(msg);
+                    }
+                }
+            }
+            if guard.ring.len() >= guard.capacity {
+                guard.ring.pop_front();
+            }
+            guard.ring.push_back(rec);
+        }
+        if let Some(msg) = write_err_msg {
+            let mut stderr = io::stderr().lock();
+            let _ignored = writeln!(stderr, "warning: {msg}");
+        }
+    }
+
+    /// Records a standalone authorization evaluation (used when
+    /// [`AuditingAuthorizer`] is invoked outside a tracked HTTPS/Loopback scope).
+    pub fn record_authz(&self, attrs: &AuthzAttributes<'_>, decision: &Decision) {
+        let (dec, status_code, reason) = match decision {
+            Decision::Allow => (AuditDecision::Allow, 200, String::new()),
+            Decision::Deny(why) => (AuditDecision::Deny, 403, why.clone()),
+        };
+        self.record_completion(AuditCompletion {
+            username: attrs.identity.username.clone(),
+            groups: attrs.identity.groups.clone(),
+            verb: attrs.verb.to_owned(),
+            resource_request: attrs.resource_request,
+            api_group: attrs.api_group.to_owned(),
+            resource: attrs.resource.to_owned(),
+            subresource: attrs.subresource.to_owned(),
+            namespace: attrs.namespace.to_owned(),
+            name: attrs.name.to_owned(),
+            path: attrs.path.to_owned(),
+            decision: dec,
+            status_code,
+            duration: Duration::ZERO,
+            reason,
+        });
+    }
+
+    /// Returns a cloned snapshot of all records currently in the ring buffer.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<AuditRecord> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.ring.iter().cloned().collect()
+    }
+
+    /// Returns `true` if any recorded event matches `pred`.
+    #[must_use]
+    pub fn any(&self, pred: impl Fn(&AuditRecord) -> bool) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.ring.iter().any(pred)
+    }
+}
+
+/// [`Authorizer`] decorator that captures authorization decisions into the
+/// active HTTPS / `Loopback` request audit scope (or records directly into
+/// [`AuditSink`] when called outside a tracked scope).
+pub struct AuditingAuthorizer<A> {
+    inner: A,
+    sink: Arc<AuditSink>,
+}
+
+impl<A> core::fmt::Debug for AuditingAuthorizer<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuditingAuthorizer")
+            .field("sink", &self.sink)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<A> AuditingAuthorizer<A> {
+    /// Wraps `inner` with structured auditing into `sink`.
+    #[must_use]
+    pub fn new(inner: A, sink: Arc<AuditSink>) -> Self {
+        Self { inner, sink }
+    }
+}
+
+fn map_verb(verb: &str) -> ApiVerb {
+    match verb {
+        "list" => ApiVerb::List,
+        "watch" => ApiVerb::Watch,
+        "create" => ApiVerb::Create,
+        "update" => ApiVerb::Update,
+        "patch" => ApiVerb::Patch,
+        "delete" => ApiVerb::Delete,
+        "deletecollection" => ApiVerb::DeleteCollection,
+        _ => ApiVerb::Get,
+    }
+}
+
+impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
+        let decision = self.inner.authorize(attrs);
+        if !capture_authz_if_scoped(attrs, &decision) {
+            self.sink.record_authz(attrs, &decision);
+        }
+        decision
+    }
+}
+
+/// Audited in-process `Loopback` [`RkClient`] wrapping `LoopbackClient<RaftStore>`.
+///
+/// Records ONE complete [`AuditRecord`] and `rk-metrics` observation per
+/// Loopback call with the real HTTP status code (including admission `400`/`403`/
+/// `404`/`422`), actual latency, and separate authorization decision vs outcome.
+#[derive(Clone)]
+pub struct AuditingLoopback {
+    inner: LoopbackClient<RaftStore>,
+    sink: Arc<AuditSink>,
+}
+
+impl core::fmt::Debug for AuditingLoopback {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuditingLoopback")
+            .field("inner", &self.inner)
+            .field("sink", &self.sink)
+            .finish()
+    }
+}
+
+impl AuditingLoopback {
+    /// Creates an audited loopback client wrapping `inner` and reporting to `sink`.
+    #[must_use]
+    pub fn new(inner: LoopbackClient<RaftStore>, sink: Arc<AuditSink>) -> Self {
+        Self { inner, sink }
+    }
+
+    /// Underlying unwrapped [`LoopbackClient`].
+    #[must_use]
+    pub fn inner(&self) -> &LoopbackClient<RaftStore> {
+        &self.inner
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_audited<T, F>(
+        &self,
+        ctx: &RequestContext,
+        verb: &str,
+        api_group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: &str,
+        name: &str,
+        ok_code: u16,
+        fut: F,
+    ) -> Result<T, ClientError>
+    where
+        F: Future<Output = Result<T, ClientError>>,
+    {
+        let started = Instant::now();
+        let (res, captured) = Box::pin(scope_audit_capture(Box::pin(fut))).await;
+        let duration = started.elapsed();
+
+        let (status_code, err_reason) = match &res {
+            Ok(_) => (ok_code, String::new()),
+            Err(e) => (
+                e.status_code()
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(500),
+                e.to_string(),
+            ),
+        };
+
+        let completion = match captured {
+            Some(c) => {
+                let reason = if !c.reason.is_empty() {
+                    c.reason
+                } else {
+                    err_reason
+                };
+                AuditCompletion {
+                    username: c.username,
+                    groups: c.groups,
+                    verb: c.verb,
+                    resource_request: c.resource_request,
+                    api_group: c.api_group,
+                    resource: c.resource,
+                    subresource: c.subresource,
+                    namespace: c.namespace,
+                    name: c.name,
+                    path: c.path,
+                    decision: c.decision,
+                    status_code,
+                    duration,
+                    reason,
+                }
+            }
+            None => {
+                let id = ctx.impersonate.as_ref().unwrap_or(&ctx.identity);
+                AuditCompletion {
+                    username: id.username.clone(),
+                    groups: id.groups.clone(),
+                    verb: verb.to_owned(),
+                    resource_request: true,
+                    api_group: api_group.to_owned(),
+                    resource: resource.to_owned(),
+                    subresource: subresource.to_owned(),
+                    namespace: namespace.to_owned(),
+                    name: name.to_owned(),
+                    path: String::new(),
+                    decision: AuditDecision::NotEvaluated,
+                    status_code,
+                    duration,
+                    reason: err_reason,
+                }
+            }
+        };
+        self.sink.record_completion(completion);
+        res
+    }
+
+    fn wire_format(&self) -> WireFormat {
+        if self.inner.preferred_format() == ContentFormat::Json {
+            WireFormat::Json
+        } else {
+            WireFormat::Protobuf
+        }
+    }
+
+    fn status_error(&self, r: &RestResponse) -> ClientError {
+        let fmt = if r.content_type.starts_with("application/json") {
+            WireFormat::Json
+        } else {
+            self.wire_format()
+        };
+        let mut warnings = Vec::new();
+        match rk_wire::decode::<Status>(
+            &r.body,
+            fmt,
+            &rk_wire::DecodeOptions::default(),
+            &mut warnings,
+        ) {
+            Ok(s) => ClientError::from_status(s),
+            Err(e) => ClientError::codec(format!("undecodable error status ({}): {e}", r.code)),
+        }
+    }
+
+    async fn call_pipeline(
+        &self,
+        ctx: &RequestContext,
+        method: Method,
+        target: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> RestReply {
+        let accept = self.inner.preferred_format().content_type();
+        let pipeline = self.inner.pipeline();
+        let impersonated: Identity;
+        let identity = match ctx.impersonate.as_ref() {
+            None => &ctx.identity,
+            Some(target_id) => {
+                let req = ImpersonationRequest::from_identity(target_id);
+                match pipeline.impersonate(&ctx.identity, &req) {
+                    Ok(i) => {
+                        impersonated = i;
+                        &impersonated
+                    }
+                    Err(e) => return RestReply::Response(error_response(accept, &e)),
+                }
+            }
+        };
+        let req = RestRequest {
+            method,
+            target,
+            accept,
+            content_type,
+            body,
+            identity,
+            raw_items: false,
+        };
+        pipeline.handle(&req).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rest_completion(
+        &self,
+        ctx: &RequestContext,
+        verb: &str,
+        api_group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: &str,
+        name: &str,
+        status_code: u16,
+        err_reason: String,
+        duration: Duration,
+        captured: Option<CapturedAuthz>,
+    ) {
+        let completion = match captured {
+            Some(c) => {
+                let reason = if !c.reason.is_empty() {
+                    c.reason
+                } else {
+                    err_reason
+                };
+                AuditCompletion {
+                    username: c.username,
+                    groups: c.groups,
+                    verb: c.verb,
+                    resource_request: c.resource_request,
+                    api_group: c.api_group,
+                    resource: c.resource,
+                    subresource: c.subresource,
+                    namespace: c.namespace,
+                    name: c.name,
+                    path: c.path,
+                    decision: c.decision,
+                    status_code,
+                    duration,
+                    reason,
+                }
+            }
+            None => {
+                let id = ctx.impersonate.as_ref().unwrap_or(&ctx.identity);
+                AuditCompletion {
+                    username: id.username.clone(),
+                    groups: id.groups.clone(),
+                    verb: verb.to_owned(),
+                    resource_request: true,
+                    api_group: api_group.to_owned(),
+                    resource: resource.to_owned(),
+                    subresource: subresource.to_owned(),
+                    namespace: namespace.to_owned(),
+                    name: name.to_owned(),
+                    path: String::new(),
+                    decision: AuditDecision::NotEvaluated,
+                    status_code,
+                    duration,
+                    reason: err_reason,
+                }
+            }
+        };
+        self.sink.record_completion(completion);
+    }
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn escape_query(out: &mut String, v: &str) {
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(
+                HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0'),
+            ));
+            out.push(char::from(
+                HEX.get(usize::from(b & 0xf)).copied().unwrap_or(b'0'),
+            ));
+        }
+    }
+}
+
+fn append_query_param(q: &mut String, key: &str, value: &str) {
+    if !value.is_empty() {
+        q.push(if q.is_empty() { '?' } else { '&' });
+        q.push_str(key);
+        q.push('=');
+        escape_query(q, value);
+    }
+}
+
+fn build_write_target(
+    base: String,
+    dry_run: &[String],
+    field_manager: &str,
+    field_validation: &str,
+) -> String {
+    let mut q = String::new();
+    for v in dry_run {
+        append_query_param(&mut q, "dryRun", v);
+    }
+    append_query_param(&mut q, "fieldManager", field_manager);
+    append_query_param(&mut q, "fieldValidation", field_validation);
+    let mut out = base;
+    out.push_str(&q);
+    out
+}
+
+fn scope_ns(scope: &NamespaceScope) -> &str {
+    match scope {
+        NamespaceScope::Cluster => "",
+        NamespaceScope::Namespaced(ns) => ns.as_str(),
+    }
+}
+
+impl RkClient for AuditingLoopback {
+    type Watch = LoopbackWatch;
+    type TypedWatch<T: ResourceObject> = MappedWatchStream<LoopbackWatch, T>;
+
+    fn preferred_format(&self) -> ContentFormat {
+        self.inner.preferred_format()
+    }
+
+    async fn get(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &GetOptions,
+    ) -> Result<RawObject, ClientError> {
+        self.run_audited(
+            ctx,
+            "get",
+            &target.gvr.group,
+            &target.gvr.resource,
+            "",
+            scope_ns(&target.namespace),
+            &target.name,
+            200,
+            self.inner.get(ctx, target, opts),
+        )
+        .await
+    }
+
+    async fn list(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> Result<ListResult<RawObject>, ClientError> {
+        self.run_audited(
+            ctx,
+            "list",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            200,
+            self.inner.list(ctx, collection, opts),
+        )
+        .await
+    }
+
+    async fn create(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(self.run_audited(
+            ctx,
+            "create",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            201,
+            self.inner.create(ctx, collection, body, opts),
+        ))
+        .await
+    }
+
+    async fn update(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> Result<RawObject, ClientError> {
+        let started = Instant::now();
+        let target_path = match target.api_path() {
+            Ok(p) => build_write_target(
+                p,
+                &opts.dry_run,
+                &opts.field_manager,
+                &opts.field_validation,
+            ),
+            Err(e) => {
+                let code = e
+                    .status_code()
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(400);
+                self.record_rest_completion(
+                    ctx,
+                    "update",
+                    &target.gvr.group,
+                    &target.gvr.resource,
+                    "",
+                    scope_ns(&target.namespace),
+                    &target.name,
+                    code,
+                    e.to_string(),
+                    started.elapsed(),
+                    None,
+                );
+                return Err(e);
+            }
+        };
+
+        let (reply, captured) = Box::pin(scope_audit_capture(Box::pin(self.call_pipeline(
+            ctx,
+            Method::Put,
+            &target_path,
+            &body.bytes,
+            body.format.content_type(),
+        ))))
+        .await;
+        let duration = started.elapsed();
+
+        let (status_code, err_reason, res) = match reply {
+            RestReply::Response(r) if r.code < 300 => (
+                r.code,
+                String::new(),
+                Ok(RawObject {
+                    body: EncodedBody::new(self.inner.preferred_format(), r.body),
+                    resource_version: r.resource_version,
+                }),
+            ),
+            RestReply::Response(r) => {
+                let code = r.code;
+                let err = self.status_error(&r);
+                let reason = err.to_string();
+                (code, reason, Err(err))
+            }
+            RestReply::List(_) | RestReply::Watch(_) => {
+                let err = ClientError::codec("unexpected stream reply");
+                let reason = err.to_string();
+                (500, reason, Err(err))
+            }
+        };
+
+        self.record_rest_completion(
+            ctx,
+            "update",
+            &target.gvr.group,
+            &target.gvr.resource,
+            "",
+            scope_ns(&target.namespace),
+            &target.name,
+            status_code,
+            err_reason,
+            duration,
+            captured,
+        );
+        res
+    }
+
+    async fn patch(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(self.run_audited(
+            ctx,
+            "patch",
+            &target.gvr.group,
+            &target.gvr.resource,
+            "",
+            scope_ns(&target.namespace),
+            &target.name,
+            200,
+            self.inner.patch(ctx, target, patch, opts),
+        ))
+        .await
+    }
+
+    async fn delete(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+    ) -> Result<DeleteResult<RawObject>, ClientError> {
+        let started = Instant::now();
+        let target_path = match target.api_path() {
+            Ok(p) => p,
+            Err(e) => {
+                let code = e
+                    .status_code()
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(400);
+                self.record_rest_completion(
+                    ctx,
+                    "delete",
+                    &target.gvr.group,
+                    &target.gvr.resource,
+                    "",
+                    scope_ns(&target.namespace),
+                    &target.name,
+                    code,
+                    e.to_string(),
+                    started.elapsed(),
+                    None,
+                );
+                return Err(e);
+            }
+        };
+        let mut del_body = Vec::new();
+        let _encoded = rk_wire::encode_json(opts, &mut del_body);
+
+        let (reply, captured) = Box::pin(scope_audit_capture(Box::pin(self.call_pipeline(
+            ctx,
+            Method::Delete,
+            &target_path,
+            &del_body,
+            "application/json",
+        ))))
+        .await;
+        let duration = started.elapsed();
+
+        let (status_code, err_reason, res) = match reply {
+            RestReply::Response(r) if r.code < 300 && r.is_status => {
+                let code = r.code;
+                let b = EncodedBody::new(self.inner.preferred_format(), r.body);
+                match b.decode_status() {
+                    Ok(s) => (code, String::new(), Ok(DeleteResult::Status(Box::new(s)))),
+                    Err(e) => {
+                        let reason = e.to_string();
+                        (code, reason, Err(e))
+                    }
+                }
+            }
+            RestReply::Response(r) if r.code < 300 => (
+                r.code,
+                String::new(),
+                Ok(DeleteResult::Object(RawObject {
+                    body: EncodedBody::new(self.inner.preferred_format(), r.body),
+                    resource_version: r.resource_version,
+                })),
+            ),
+            RestReply::Response(r) => {
+                let code = r.code;
+                let err = self.status_error(&r);
+                let reason = err.to_string();
+                (code, reason, Err(err))
+            }
+            RestReply::List(_) | RestReply::Watch(_) => {
+                let err = ClientError::codec("unexpected stream reply");
+                let reason = err.to_string();
+                (500, reason, Err(err))
+            }
+        };
+
+        self.record_rest_completion(
+            ctx,
+            "delete",
+            &target.gvr.group,
+            &target.gvr.resource,
+            "",
+            scope_ns(&target.namespace),
+            &target.name,
+            status_code,
+            err_reason,
+            duration,
+            captured,
+        );
+        res
+    }
+
+    async fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> Result<DeleteCollectionResult, ClientError> {
+        self.run_audited(
+            ctx,
+            "deletecollection",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            200,
+            self.inner.delete_collection(ctx, collection, opts),
+        )
+        .await
+    }
+
+    async fn watch(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> Result<Self::Watch, ClientError> {
+        self.run_audited(
+            ctx,
+            "watch",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            200,
+            self.inner.watch(ctx, collection, opts),
+        )
+        .await
+    }
+
+    fn watch_typed<T: ResourceObject>(
+        &self,
+        ctx: &RequestContext,
+        namespace: NamespaceScope,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+        watch_typed_mapped(self, ctx, namespace, opts)
+    }
+
+    async fn get_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        opts: &GetOptions,
+    ) -> Result<RawObject, ClientError> {
+        self.run_audited(
+            ctx,
+            "get",
+            &target.gvr.group,
+            &target.gvr.resource,
+            subresource.as_str(),
+            scope_ns(&target.namespace),
+            &target.name,
+            200,
+            self.inner.get_subresource(ctx, target, subresource, opts),
+        )
+        .await
+    }
+
+    async fn update_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(
+            self.run_audited(
+                ctx,
+                "update",
+                &target.gvr.group,
+                &target.gvr.resource,
+                subresource.as_str(),
+                scope_ns(&target.namespace),
+                &target.name,
+                200,
+                self.inner
+                    .update_subresource(ctx, target, subresource, body, opts),
+            ),
+        )
+        .await
+    }
+
+    async fn patch_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(
+            self.run_audited(
+                ctx,
+                "patch",
+                &target.gvr.group,
+                &target.gvr.resource,
+                subresource.as_str(),
+                scope_ns(&target.namespace),
+                &target.name,
+                200,
+                self.inner
+                    .patch_subresource(ctx, target, subresource, patch, opts),
+            ),
+        )
+        .await
+    }
+
+    async fn create_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> Result<RawObject, ClientError> {
+        Box::pin(
+            self.run_audited(
+                ctx,
+                "create",
+                &target.gvr.group,
+                &target.gvr.resource,
+                subresource.as_str(),
+                scope_ns(&target.namespace),
+                &target.name,
+                201,
+                self.inner
+                    .create_subresource(ctx, target, subresource, body, opts),
+            ),
+        )
+        .await
+    }
+}

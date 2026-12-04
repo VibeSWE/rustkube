@@ -62,6 +62,9 @@ pub struct Kubelet<E: KubeletEnv> {
     /// An orphan teardown (or the orphan inventory itself) failed: the
     /// background sweep keeps retrying with back-off until it is clean.
     orphans_pending: Arc<AtomicBool>,
+    /// `true` once this kubelet process has successfully published a `nodes/status`
+    /// update with `runtime_ready && network_ready`.
+    published_ready: Arc<AtomicBool>,
 }
 
 impl<E: KubeletEnv> core::fmt::Debug for Kubelet<E> {
@@ -179,6 +182,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             tasks: Mutex::new(Vec::new()),
             stats: Arc::new(Mutex::new(KubeletStats::default())),
             orphans_pending: Arc::new(AtomicBool::new(false)),
+            published_ready: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -228,6 +232,13 @@ impl<E: KubeletEnv> Kubelet<E> {
     #[must_use]
     pub fn stats(&self) -> KubeletStats {
         *lock(&self.stats)
+    }
+
+    /// `true` when this kubelet instance's most recently committed `nodes/status`
+    /// update reported both runtime and network ready.
+    #[must_use]
+    pub fn last_published_ready(&self) -> bool {
+        self.published_ready.load(Ordering::Acquire)
     }
 
     /// `true` while orphaned pod state could not be fully released (a failed
@@ -295,6 +306,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             Arc::clone(&self.health),
             Arc::clone(&self.lease),
             Arc::clone(&self.stats),
+            Arc::clone(&self.published_ready),
         ));
 
         if let Some(events) = sh.deps.runtime.take_events() {
@@ -784,22 +796,27 @@ async fn node_status_loop<E: KubeletEnv>(
     health: Arc<NodeHealth>,
     lease: Arc<LeaseController>,
     stats: Arc<Mutex<KubeletStats>>,
+    published_ready: Arc<AtomicBool>,
 ) {
     let mut stop = sh.shutdown.clone();
     let mut reporter = NodeStatusReporter::default();
     loop {
         check_health(&sh, &health).await;
+        let snap = health.snapshot();
         let out = reporter
             .sync(
                 &*sh.deps.client,
                 &sh.ctx,
                 &sh.config,
-                health.snapshot(),
+                snap,
                 sh.deps.clock.now(),
             )
             .await;
         match out {
-            Ok(NodeStatusOutcome::Updated) => lock(&stats).node_status_updates += 1,
+            Ok(NodeStatusOutcome::Updated) => {
+                lock(&stats).node_status_updates += 1;
+                published_ready.store(snap.runtime_ready && snap.network_ready, Ordering::Release);
+            }
             Err(e) if e.is_not_found() => {
                 // The Node object was deleted under us: register again.
                 if let Ok(node) = register_node(

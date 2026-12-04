@@ -482,9 +482,36 @@ pub enum NodeStatusOutcome {
     Skipped,
 }
 
+/// Returns a heartbeat timestamp guaranteed strictly newer (at 1-second
+/// Kubernetes `metav1.Time` precision) than the existing `Ready` condition's
+/// `lastHeartbeatTime`, preventing same-second restarts from producing a
+/// byte-identical `nodes/status` payload that an apiserver with no-op elision
+/// would silently elide without advancing `resourceVersion`.
+fn monotonic_heartbeat_time(existing: &[v1::NodeCondition], now: SystemTime) -> SystemTime {
+    let now_sec = to_time(now).unix_seconds();
+    let existing_ready_sec = existing
+        .iter()
+        .find(|c| c.type_ == "Ready" && !c.last_heartbeat_time.is_zero())
+        .map(|c| c.last_heartbeat_time.unix_seconds());
+    if let Some(existing_sec) = existing_ready_sec {
+        if existing_sec >= now_sec {
+            if let Ok(next_sec) = u64::try_from(existing_sec.saturating_add(1)) {
+                return SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(next_sec);
+            }
+        }
+    }
+    now
+}
+
 impl NodeStatusReporter {
     /// Recomputes and (if needed) writes `nodes/<name>/status`, retrying
     /// conflicts with a fresh GET (5 attempts, `nodeStatusUpdateRetry`).
+    ///
+    /// Advances `lastHeartbeatTime` monotonically by `+1s` when the existing
+    /// `Ready` condition's heartbeat is already `>= now` (same-second restart)
+    /// so the payload forces a real storage commit, and returns
+    /// [`NodeStatusOutcome::Updated`] ONLY when the server returns a strictly
+    /// changed `resourceVersion` (or when `prior_rv` was empty).
     ///
     /// # Errors
     /// API failures.
@@ -507,6 +534,7 @@ impl NodeStatusReporter {
                 )
                 .await
                 .map_err(|e| Error::api("get node", e))?;
+            let prior_rv = node.0.metadata.resource_version.clone();
             let (cap, alloc) = node_resources(cfg);
             let mut status = node.0.status.clone();
             status.capacity = Some(merge_resources(status.capacity.take(), cap));
@@ -514,7 +542,8 @@ impl NodeStatusReporter {
             status.addresses = addresses(cfg);
             status.node_info = node_info(cfg);
             status.daemon_endpoints.kubelet_endpoint.port = cfg.kubelet_port;
-            status.conditions = merge_conditions(&node.0.status.conditions, health, now);
+            let effective_now = monotonic_heartbeat_time(&node.0.status.conditions, now);
+            status.conditions = merge_conditions(&node.0.status.conditions, health, effective_now);
             let due = self.last.as_ref().is_none_or(|(at, prev)| {
                 status_changed(prev, &status) || at.elapsed() >= cfg.node_status_report_frequency
             });
@@ -527,8 +556,14 @@ impl NodeStatusReporter {
                 .await
             {
                 Ok(written) => {
-                    self.last = Some((tokio::time::Instant::now(), written.0.status));
-                    return Ok(NodeStatusOutcome::Updated);
+                    let returned_rv = written.0.metadata.resource_version.as_str();
+                    let committed =
+                        prior_rv.is_empty() || (!returned_rv.is_empty() && returned_rv != prior_rv);
+                    if committed {
+                        self.last = Some((tokio::time::Instant::now(), written.0.status));
+                        return Ok(NodeStatusOutcome::Updated);
+                    }
+                    return Ok(NodeStatusOutcome::Skipped);
                 }
                 Err(e) if e.is_conflict() => last_err = Some(e),
                 Err(e) => return Err(Error::api("update node status", e)),
@@ -624,6 +659,39 @@ mod tests {
         assert!(
             !NodeHealth::default().snapshot().runtime_ready,
             "unverified = not ready"
+        );
+    }
+
+    #[test]
+    fn monotonic_heartbeat_advances_on_same_second_restart() {
+        let t10 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        let t10_mid = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(10_750);
+        let t11 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(11);
+        let ready = HealthSnapshot {
+            runtime_ready: true,
+            network_ready: true,
+            ..HealthSnapshot::default()
+        };
+        let conds = node_conditions(&[], ready, t10);
+        // Same second -> advances by +1s to 11.
+        assert_eq!(
+            to_time(monotonic_heartbeat_time(&conds, t10_mid)).unix_seconds(),
+            11
+        );
+        // Strictly later second -> keeps now (11).
+        assert_eq!(
+            to_time(monotonic_heartbeat_time(&conds, t11)).unix_seconds(),
+            11
+        );
+        // Existing heartbeat already ahead (12 vs now=10) -> advances to 13.
+        let conds_ahead = node_conditions(
+            &[],
+            ready,
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(12),
+        );
+        assert_eq!(
+            to_time(monotonic_heartbeat_time(&conds_ahead, t10)).unix_seconds(),
+            13
         );
     }
 }

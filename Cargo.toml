@@ -51,6 +51,8 @@
 #   Tier 3 (binaries & tooling):
 #     crates/rustkube       multicall CLI: `rustkube ctl snapshot save|restore|verify|status`
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
+#     crates/rustkube-server-single `server --single-node`: apiserver + RaftStore + scheduler +
+#                           kubelet over the authenticated Loopback transport (authz/admission/audit)
 #   Test tooling (dev-only, never linked into shipped binaries):
 #     crates/rk-dst         deterministic simulation + Kubernetes compatibility property harness
 #   Phase-0 spikes (throwaway evidence crates, never linked into shipped binaries):
@@ -135,6 +137,7 @@ members = [
     "crates/rk-kubelet",
     "crates/rustkube-kubelet-rt",
     "crates/rk-kubelet-streaming",
+    "crates/rustkube-server-single",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
@@ -211,6 +214,7 @@ default-members = [
     "crates/rustkube-kubelet-rt",
     "crates/rk-kubelet-streaming",
     "crates/rustkube",
+    "crates/rustkube-server-single",
 ]
 
 [workspace.package]
@@ -286,6 +290,7 @@ rustkube-oci = { path = "crates/rustkube-oci" }
 rustkube-rt = { path = "crates/rustkube-rt" }
 rk-kubelet = { path = "crates/rk-kubelet" }
 rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
+rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)

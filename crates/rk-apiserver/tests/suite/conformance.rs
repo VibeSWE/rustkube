@@ -931,7 +931,7 @@ fn watch_honours_table_and_partial_metadata_negotiation() {
 #[test]
 fn readyz_fails_while_livez_stays_ok_during_drain() {
     let a = api();
-    a.set_ready(false);
+    a.begin_shutdown();
     let get = |p: &str| match call(&a, Method::Get, p, &Value::Null) {
         RestReply::Response(r) => (r.code, String::from_utf8(r.body).unwrap()),
         _ => panic!(),
@@ -943,6 +943,39 @@ fn readyz_fails_while_livez_stays_ok_during_drain() {
     assert_eq!(get("/readyz/shutdown").0, 500);
     assert_eq!(get("/livez"), (200, "ok".to_owned()));
     assert_eq!(get("/healthz"), (200, "ok".to_owned()));
+}
+
+/// `SHUTTING_DOWN` is absorbing: neither `mark_ready` nor `mark_not_ready`
+/// can leave it, so a late startup task can never re-open `/readyz`.
+#[test]
+fn readiness_shutdown_is_terminal() {
+    use rk_apiserver::Readiness;
+    let r = Readiness::new_not_ready();
+    assert!(!r.is_ready() && r.state() == Readiness::NOT_READY);
+    assert!(
+        !r.mark_not_ready(),
+        "NOT_READY -> NOT_READY is no transition"
+    );
+    assert!(r.mark_ready() && r.is_ready());
+    assert!(!r.mark_ready(), "READY -> READY is no transition");
+    assert!(r.mark_not_ready() && !r.is_ready());
+    r.begin_shutdown();
+    assert!(r.is_shutting_down() && !r.is_ready());
+    assert!(!r.mark_ready(), "mark_ready must never leave SHUTTING_DOWN");
+    assert!(
+        !r.mark_not_ready(),
+        "mark_not_ready must never leave SHUTTING_DOWN"
+    );
+    assert_eq!(r.state(), Readiness::SHUTTING_DOWN);
+
+    let a = api();
+    assert!(a.is_ready());
+    a.begin_shutdown();
+    assert!(!a.mark_ready());
+    match call(&a, Method::Get, "/readyz", &Value::Null) {
+        RestReply::Response(resp) => assert_eq!(resp.code, 500),
+        other => panic!("{other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,4 +1344,58 @@ fn priority_classes_are_served_and_used_by_admission() {
         Value::Null,
     );
     assert_eq!(c, 403, "{o}");
+}
+
+// ---------------------------------------------------------------------------
+// Break-glass DELETE of an undecodable stored object
+// (`ignoreStoreReadErrorWithClusterBreakingPotential`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unsafe_delete_of_corrupt_object_requires_extra_verb() {
+    use rk_store_api::{KvStore as _, TxnRequest};
+
+    let a = api().with_authorizer(Rules(vec![
+        ("admin", "*", "*", "*"),
+        ("bob", "delete", "configmaps", "*"),
+        ("bob", "get", "configmaps", "*"),
+    ]));
+    block_on(a.store().txn(TxnRequest::put(
+        b"/registry/configmaps/ns/bad".as_slice(),
+        b"\xff\xff\xff\xff\x00corrupt".as_slice(),
+    )))
+    .unwrap();
+    let path = format!("{CMS}/bad");
+    let unsafe_opts = json!({"apiVersion": "v1", "kind": "DeleteOptions",
+        "ignoreStoreReadErrorWithClusterBreakingPotential": true});
+    let admin = Identity::new("admin");
+    let bob = Identity::new("bob");
+
+    // A plain DELETE cannot decode the object.
+    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &Value::Null, JSON);
+    assert_eq!(c, 500, "{body}");
+    // `delete` alone is not enough: the extra `unsafe-delete-ignore-read-errors` verb is required.
+    let (c, body) = req_as(&a, &bob, Method::Delete, &path, &unsafe_opts, JSON);
+    assert_eq!(c, 403, "{body}");
+    assert!(
+        msg(&body).contains("unsafe-delete-ignore-read-errors"),
+        "{body}"
+    );
+    // A caller holding every verb removes it; afterwards it is gone.
+    let (c, body) = req_as(&a, &admin, Method::Delete, &path, &unsafe_opts, JSON);
+    assert_eq!(c, 200, "{body}");
+    let (c, _) = req_as(&a, &admin, Method::Get, &path, &Value::Null, JSON);
+    assert_eq!(c, 404);
+    // On a decodable object the flag is a normal DELETE.
+    let (c, body) = req_as(&a, &admin, Method::Post, CMS, &cm("ok"), JSON);
+    assert_eq!(c, 201, "{body}");
+    let (c, body) = req_as(
+        &a,
+        &admin,
+        Method::Delete,
+        &format!("{CMS}/ok"),
+        &unsafe_opts,
+        JSON,
+    );
+    assert_eq!(c, 200, "{body}");
 }
