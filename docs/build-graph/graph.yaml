@@ -869,7 +869,7 @@
   title: Kubelet HTTPS API (logs, exec, attach, port-forward, stats)
   phase: 1
   track: '07'
-  status: todo
+  status: done
   depends_on:
   - rk-kubelet-core
   - rk-stream
