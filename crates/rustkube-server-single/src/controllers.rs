@@ -1,26 +1,34 @@
-//! Lightweight in-process single-node controllers, every one running over
+//! Lightweight in-process single-node controllers, every write running over
 //! authenticated `Loopback` with its own least-privilege component identity
 //! (never `system:masters`):
 //!
-//! * **RBAC Snapshot Syncer** (`system:rk-rbac-syncer`): watches `ClusterRole`,
-//!   `ClusterRoleBinding`, `Role`, and `RoleBinding` and atomically recompiles
-//!   the live [`rk_authz::SnapshotStore`] from an empty cache at ONE consistent
-//!   `resourceVersion` on initial sync and on every mutation.
+//! * **RBAC Snapshot Syncer**: watches the four `rbac.authorization.k8s.io`
+//!   prefixes directly on the local in-process [`RaftStore`] (just like
+//!   `kube-apiserver`'s own RBAC authorizer reads its local storage directly so
+//!   policy refresh can never self-deadlock on stale grants), atomically
+//!   recompiling [`rk_authz::SnapshotStore`] from an empty cache at ONE
+//!   consistent revision, retrying failed refreshes with bounded exponential
+//!   backoff (`50ms..2s`) via a `dirty` flag, and degrading `/readyz` while
+//!   refresh fails.
 //! * **Node Lifecycle / Taint Reconciler** (`system:controller:node-controller`):
 //!   bidirectionally reconciles `node.kubernetes.io/not-ready:NoSchedule`
-//!   (removing when `Ready=True`, adding when `Ready=False` or `Unknown`) and
-//!   assigns `spec.podCIDR` from `--pod-cidr`.
+//!   (removing ONLY on `local_node_name` when `Ready=True`, applying on
+//!   `local_node_name` when not Ready and ALWAYS applying on abandoned former
+//!   Nodes whose name `!= local_node_name`) and assigns `spec.podCIDR` from
+//!   `--pod-cidr`.
 //! * **Default ServiceAccount Controller** (`system:controller:serviceaccount-controller`):
 //!   watches BOTH `Namespaces` and `ServiceAccounts` (recreating `default` if
 //!   deleted in an active namespace) and retries failed creates with bounded
 //!   exponential backoff.
 
+use core::future::Future;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rk_api_core::{Node, Taint};
-use rk_authz::SnapshotStore;
+use rk_authz::{RbacObjectCache, SnapshotStore};
 use rk_client_api::{
     CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
 };
@@ -29,127 +37,267 @@ use rk_informer::{
     SubscriptionConfig,
 };
 use rk_kubelet::api::{NodeObj, Typed};
+use rk_raft_store::RaftStore;
+use rk_store_api::{KvStore, Revision, StoreError, WatchCursor};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use crate::authz::{
+    PREFIX_CLUSTERROLEBINDINGS, PREFIX_CLUSTERROLES, PREFIX_ROLEBINDINGS, PREFIX_ROLES,
+    load_rbac_snapshot_from_store,
+};
 pub use crate::authz::{
     node_controller_identity, rbac_syncer_identity, serviceaccount_controller_identity,
 };
-use crate::bootstrap::{
-    ClusterRoleBindingObj, ClusterRoleObj, NamespaceObj, RoleBindingObj, RoleObj,
-    ServiceAccountObj, default_service_account, refresh_rbac_snapshot_with_ctx,
-};
+use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account};
 use crate::config::Ipv4Cidr;
+use crate::error::ServerError;
 
 const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 const EFFECT_NO_SCHEDULE: &str = "NoSchedule";
 
+const RBAC_RETRY_INITIAL: Duration = Duration::from_millis(50);
+const RBAC_RETRY_MAX: Duration = Duration::from_secs(2);
+const RBAC_INITIAL_SUBSCRIBE_RETRIES: usize = 8;
+
 const SA_RETRY_INITIAL: Duration = Duration::from_millis(50);
 const SA_RETRY_MAX: Duration = Duration::from_secs(2);
 
-/// Runs the live RBAC snapshot syncer (`system:rk-rbac-syncer`, read-only on
-/// `rbac.authorization.k8s.io`) until `shutdown`.
+/// Authoritative single-revision RBAC snapshot reader used by the live RBAC
+/// policy syncer (implemented for in-process [`RaftStore`], and injectable in
+/// tests for deterministic transient refresh failure verification).
+pub trait RbacSnapshotSource: Send + Sync + 'static {
+    /// Loads all four RBAC collections at one consistent MVCC revision.
+    fn load_snapshot(
+        &self,
+    ) -> impl Future<Output = Result<(RbacObjectCache, Revision), ServerError>> + Send;
+}
+
+impl RbacSnapshotSource for RaftStore {
+    fn load_snapshot(
+        &self,
+    ) -> impl Future<Output = Result<(RbacObjectCache, Revision), ServerError>> + Send {
+        load_rbac_snapshot_from_store(self)
+    }
+}
+
+type RbacWatchQuad = (
+    <RaftStore as KvStore>::Watch,
+    <RaftStore as KvStore>::Watch,
+    <RaftStore as KvStore>::Watch,
+    <RaftStore as KvStore>::Watch,
+);
+
+fn subscribe_rbac_watches(
+    store: &RaftStore,
+    from_rev: Revision,
+) -> Result<RbacWatchQuad, StoreError> {
+    Ok((
+        store.subscribe(PREFIX_CLUSTERROLES, from_rev)?,
+        store.subscribe(PREFIX_CLUSTERROLEBINDINGS, from_rev)?,
+        store.subscribe(PREFIX_ROLES, from_rev)?,
+        store.subscribe(PREFIX_ROLEBINDINGS, from_rev)?,
+    ))
+}
+
+/// Runs the live storage-backed RBAC snapshot syncer until `shutdown`.
 ///
-/// Builds every snapshot from an **empty** cache pinned at ONE single
-/// consistent `resourceVersion` across all four RBAC collections, ensuring
-/// deleted bootstrap bindings never survive and updates never combine an older
-/// Role with a newer Binding across inconsistent revisions.
-#[allow(clippy::cognitive_complexity)]
-pub async fn run_rbac_syncer<C>(
-    client: C,
-    store: Arc<SnapshotStore>,
+/// Reads authoritative single-revision snapshots directly from `store` (so
+/// deleting or modifying `system:rk-rbac-syncer` grants in storage can never
+/// wedge policy refresh), retries any failed refresh with bounded exponential
+/// backoff (`50ms..2s`) without requiring another RBAC write, and sets
+/// `healthy` to `false` (degrading `/readyz` to `503`) whenever refresh fails.
+pub async fn run_rbac_syncer(
+    store: RaftStore,
+    snapshot_store: Arc<SnapshotStore>,
+    healthy: Arc<AtomicBool>,
+    ready_tx: Option<oneshot::Sender<bool>>,
+    shutdown: ShutdownSignal,
+) {
+    let source = store.clone();
+    Box::pin(run_rbac_syncer_with_source(
+        store,
+        source,
+        snapshot_store,
+        healthy,
+        ready_tx,
+        shutdown,
+    ))
+    .await;
+}
+
+/// Same as [`run_rbac_syncer`] with an explicit [`RbacSnapshotSource`]
+/// (allowing tests to inject transient refresh failures deterministically).
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+pub async fn run_rbac_syncer_with_source<S>(
+    store: RaftStore,
+    source: S,
+    snapshot_store: Arc<SnapshotStore>,
+    healthy: Arc<AtomicBool>,
     ready_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
 ) where
-    C: RkClient + Clone + Send + Sync + 'static,
+    S: RbacSnapshotSource,
 {
     let mut ready_tx = ready_tx;
-    let ctx = RequestContext::new(rbac_syncer_identity());
-    let factory = SharedInformerFactory::with_default_config(
-        client.clone(),
-        InformerConfig::new().with_request_context(ctx.clone()),
-    );
-    let sub = SubscriptionConfig::new(512)
-        .with_overflow_policy(OverflowPolicy::Wait)
-        .with_initial_snapshot(false);
 
-    let (Ok(cr_inf), Ok(crb_inf), Ok(r_inf), Ok(rb_inf)) = (
-        factory.informer::<ClusterRoleObj>(),
-        factory.informer::<ClusterRoleBindingObj>(),
-        factory.informer::<RoleObj>(),
-        factory.informer::<RoleBindingObj>(),
-    ) else {
-        if let Some(tx) = ready_tx.take() {
-            let _sent = tx.send(false);
+    // Initial authoritative snapshot + storage watch subscription at the same revision.
+    let mut initial_watches: Option<RbacWatchQuad> = None;
+    for _ in 0..RBAC_INITIAL_SUBSCRIBE_RETRIES {
+        let loaded = tokio::select! {
+            () = shutdown.cancelled() => {
+                healthy.store(false, Ordering::Release);
+                if let Some(tx) = ready_tx.take() {
+                    let _sent = tx.send(false);
+                }
+                return;
+            }
+            res = source.load_snapshot() => res,
+        };
+        let Ok((cache, rev)) = loaded else {
+            healthy.store(false, Ordering::Release);
+            if let Some(tx) = ready_tx.take() {
+                let _sent = tx.send(false);
+            }
+            return;
+        };
+        snapshot_store.store(cache.compile());
+        match subscribe_rbac_watches(&store, rev) {
+            Ok(quad) => {
+                initial_watches = Some(quad);
+                break;
+            }
+            Err(StoreError::Compacted { .. }) => {}
+            Err(_) => {
+                healthy.store(false, Ordering::Release);
+                if let Some(tx) = ready_tx.take() {
+                    let _sent = tx.send(false);
+                }
+                return;
+            }
         }
-        return;
-    };
-    let (Ok(mut cr_sub), Ok(mut crb_sub), Ok(mut r_sub), Ok(mut rb_sub)) = (
-        cr_inf.subscribe(sub),
-        crb_inf.subscribe(sub),
-        r_inf.subscribe(sub),
-        rb_inf.subscribe(sub),
-    ) else {
-        if let Some(tx) = ready_tx.take() {
-            let _sent = tx.send(false);
-        }
-        return;
-    };
-    let Ok(handle) = factory.start() else {
-        if let Some(tx) = ready_tx.take() {
-            let _sent = tx.send(false);
-        }
-        return;
-    };
-    let synced = tokio::select! {
-        () = shutdown.cancelled() => false,
-        res = handle.wait_for_cache_sync() => res.is_ok(),
-    };
-    if !synced {
-        if let Some(tx) = ready_tx.take() {
-            let _sent = tx.send(false);
-        }
-        handle.shutdown_and_join().await;
-        return;
     }
 
-    // Publish initial authoritative snapshot from an EMPTY cache at ONE consistent revision.
-    let initial_ok = tokio::select! {
-        () = shutdown.cancelled() => false,
-        res = refresh_rbac_snapshot_with_ctx(&client, &ctx, &store) => res.is_ok(),
+    let Some((mut cr_w, mut crb_w, mut r_w, mut rb_w)) = initial_watches else {
+        healthy.store(false, Ordering::Release);
+        if let Some(tx) = ready_tx.take() {
+            let _sent = tx.send(false);
+        }
+        return;
     };
+
+    healthy.store(true, Ordering::Release);
     if let Some(tx) = ready_tx.take() {
-        let _sent = tx.send(initial_ok);
+        let _sent = tx.send(true);
     }
-    if !initial_ok {
-        handle.shutdown_and_join().await;
-        return;
-    }
+
+    let mut dirty = false;
+    let mut needs_resubscribe = false;
+    let mut backoff = RBAC_RETRY_INITIAL;
+    let mut next_retry: Option<Instant> = None;
 
     loop {
-        let triggered = tokio::select! {
-            () = shutdown.cancelled() => break,
-            ev = cr_sub.recv() => ev.is_some(),
-            ev = crb_sub.recv() => ev.is_some(),
-            ev = r_sub.recv() => ev.is_some(),
-            ev = rb_sub.recv() => ev.is_some(),
-        };
-        if !triggered {
-            break;
+        if !dirty {
+            let ev = tokio::select! {
+                () = shutdown.cancelled() => break,
+                r = cr_w.next_event() => r,
+                r = crb_w.next_event() => r,
+                r = r_w.next_event() => r,
+                r = rb_w.next_event() => r,
+            };
+            dirty = true;
+            if ev.is_err() {
+                needs_resubscribe = true;
+            }
+        } else if let Some(deadline) = next_retry {
+            // Keep `dirty = true` across backoff waits so a transient failure on
+            // the final revocation still converges without another RBAC write.
+            let mut retry_due = false;
+            while !retry_due {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep_until(deadline) => {
+                        retry_due = true;
+                    }
+                    r = cr_w.next_event(), if !needs_resubscribe => {
+                        if r.is_err() {
+                            needs_resubscribe = true;
+                        }
+                    }
+                    r = crb_w.next_event(), if !needs_resubscribe => {
+                        if r.is_err() {
+                            needs_resubscribe = true;
+                        }
+                    }
+                    r = r_w.next_event(), if !needs_resubscribe => {
+                        if r.is_err() {
+                            needs_resubscribe = true;
+                        }
+                    }
+                    r = rb_w.next_event(), if !needs_resubscribe => {
+                        if r.is_err() {
+                            needs_resubscribe = true;
+                        }
+                    }
+                }
+            }
         }
-        // Coalesce any burst events already queued before taking one atomic snapshot.
-        while cr_sub.try_recv().is_ok() {}
-        while crb_sub.try_recv().is_ok() {}
-        while r_sub.try_recv().is_ok() {}
-        while rb_sub.try_recv().is_ok() {}
 
-        let _refreshed = tokio::select! {
+        // Coalesce burst events already queued before taking one atomic snapshot.
+        // Any mutation committed *after* this drain stays queued for the next pass.
+        if !needs_resubscribe {
+            for w in [&mut cr_w, &mut crb_w, &mut r_w, &mut rb_w] {
+                loop {
+                    match w.try_next() {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => {
+                            needs_resubscribe = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let refreshed = tokio::select! {
             () = shutdown.cancelled() => break,
-            res = refresh_rbac_snapshot_with_ctx(&client, &ctx, &store) => res.is_ok(),
+            res = source.load_snapshot() => res,
         };
+        match refreshed {
+            Ok((cache, rev)) => {
+                snapshot_store.store(cache.compile());
+                if needs_resubscribe {
+                    match subscribe_rbac_watches(&store, rev) {
+                        Ok((w1, w2, w3, w4)) => {
+                            cr_w = w1;
+                            crb_w = w2;
+                            r_w = w3;
+                            rb_w = w4;
+                            needs_resubscribe = false;
+                        }
+                        Err(_) => {
+                            healthy.store(false, Ordering::Release);
+                            next_retry = Some(Instant::now() + backoff);
+                            backoff = (backoff * 2).min(RBAC_RETRY_MAX);
+                            continue;
+                        }
+                    }
+                }
+                dirty = false;
+                next_retry = None;
+                backoff = RBAC_RETRY_INITIAL;
+                healthy.store(true, Ordering::Release);
+            }
+            Err(_) => {
+                // Do NOT clear `dirty`; degrade `/readyz` and retry with bounded exponential backoff.
+                healthy.store(false, Ordering::Release);
+                next_retry = Some(Instant::now() + backoff);
+                backoff = (backoff * 2).min(RBAC_RETRY_MAX);
+            }
+        }
     }
-    handle.shutdown_and_join().await;
 }
 
 /// Returns `true` when `node` reports condition `Ready=True`.
@@ -191,13 +339,14 @@ async fn reconcile_node<C: RkClient>(
             return;
         };
 
+        let is_local = node_name == local_node_name;
         let mut changed = false;
-        if node_name == local_node_name && node.0.spec.pod_cidr.is_empty() {
+        if is_local && node.0.spec.pod_cidr.is_empty() {
             node.0.spec.pod_cidr = cidr_str.clone();
             node.0.spec.pod_cidrs = vec![cidr_str.clone()];
             changed = true;
         }
-        if node_is_ready(&node.0) {
+        if is_local && node_is_ready(&node.0) {
             let before = node.0.spec.taints.len();
             node.0.spec.taints.retain(|t| {
                 !((t.key == TAINT_NOT_READY || t.key == TAINT_UNREACHABLE)
@@ -207,8 +356,10 @@ async fn reconcile_node<C: RkClient>(
                 changed = true;
             }
         } else if !node_has_not_ready_taint(&node.0) {
-            // Bidirectional reconciliation: re-add `not-ready:NoSchedule` when
-            // Ready is False, Unknown, or absent so `rk-scheduler` stops binding pods.
+            // Bidirectional reconciliation: apply `not-ready:NoSchedule` when
+            // the local node is not Ready OR when the node is an abandoned
+            // former node (`node_name != local_node_name`) so `rk-scheduler`
+            // cannot bind pods to an abandoned node after a rename.
             node.0.spec.taints.push(Taint {
                 key: TAINT_NOT_READY.to_owned(),
                 value: String::new(),

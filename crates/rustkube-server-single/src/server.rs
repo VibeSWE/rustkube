@@ -42,7 +42,7 @@ use crate::error::{
     ServerError, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
 };
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
-use crate::pki::{ClusterPki, acquire_init_lock, ensure_private_dir};
+use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
 
 /// In-process `RkClient` Loopback transport type used by all single-node
 /// components (`bootstrap`, controllers, `rk-scheduler`, `rk-kubelet`),
@@ -117,6 +117,29 @@ impl KubeletInstance {
             Self::Fake(_, h) => Some(h),
         }
     }
+
+    /// Returns `true` only when THIS kubelet process currently observes healthy
+    /// runtime & network AND has committed at least one fresh `nodes/status`
+    /// update reporting Ready=True (preventing stale persisted `Ready=True` from
+    /// an earlier run from falsely satisfying readiness).
+    fn is_healthy_and_published(&self) -> bool {
+        match self {
+            Self::Rt(k) => {
+                let h = k.health().snapshot();
+                h.runtime_ready
+                    && h.network_ready
+                    && k.stats().node_status_updates > 0
+                    && k.last_published_ready()
+            }
+            Self::Fake(k, _) => {
+                let h = k.health().snapshot();
+                h.runtime_ready
+                    && h.network_ready
+                    && k.stats().node_status_updates > 0
+                    && k.last_published_ready()
+            }
+        }
+    }
 }
 
 /// Builds the production [`HostVolumeManager`] for [`RuntimeMode::Rt`] with
@@ -144,6 +167,7 @@ pub struct ServerHandle {
     pipeline: Arc<ApiPipeline<RaftStore>>,
     loopback: SingleNodeLoopback,
     audit: Arc<AuditSink>,
+    rbac_syncer_healthy: Arc<AtomicBool>,
     api_https: HttpsHandle,
     metrics_https: Option<HttpsHandle>,
     kubelet: KubeletInstance,
@@ -208,13 +232,14 @@ impl SingleNodeServer {
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
 
         // 3. Build empty SnapshotStore + authorizer chain + audit sink + not-yet-ready pipeline.
-        let (snapshot_store, bootstrap_active, rbac_authz) = match build_authorizer(store.clone()) {
-            Ok(v) => v,
-            Err(e) => {
-                shutdown_store(store).await;
-                return Err(e);
-            }
-        };
+        let (snapshot_store, bootstrap_active, rbac_authz) =
+            match build_authorizer(store.clone(), config.node_name.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    shutdown_store(store).await;
+                    return Err(e);
+                }
+            };
         let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
             Ok(a) => Arc::new(a),
             Err(e) => {
@@ -242,8 +267,8 @@ impl SingleNodeServer {
             Arc::clone(&audit),
         );
 
-        // 4. Load persisted RBAC from storage at ONE consistent revision BEFORE any HTTPS accept.
-        let (persisted_rbac, already_bootstrapped) =
+        // 4. Load persisted RBAC + durable bootstrap version from storage at ONE consistent revision BEFORE any HTTPS accept.
+        let (persisted_rbac, bootstrap_version) =
             match load_rbac_from_store_consistent(&store).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -279,7 +304,7 @@ impl SingleNodeServer {
                 &loopback,
                 &config,
                 actual_addr.port(),
-                already_bootstrapped,
+                bootstrap_version,
             )) => res,
         };
         // Permanently deactivate startup-only bootstrap authorizer BEFORE external HTTPS opens.
@@ -300,6 +325,7 @@ impl SingleNodeServer {
         };
         snapshot_store.store(authoritative_rbac.compile());
         let rbac_authoritative = Arc::new(AtomicBool::new(true));
+        let rbac_syncer_healthy = Arc::new(AtomicBool::new(true));
 
         // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
         let server_url = format!("https://{}:{}", config.advertise_host(), actual_addr.port());
@@ -330,6 +356,7 @@ impl SingleNodeServer {
             Arc::clone(&metrics_authz),
             Arc::clone(&audit),
             Arc::clone(&rbac_authoritative),
+            Arc::clone(&rbac_syncer_healthy),
             false,
         ) {
             Ok(h) => h,
@@ -349,6 +376,7 @@ impl SingleNodeServer {
                 Arc::clone(&metrics_authz),
                 Arc::clone(&audit),
                 Arc::clone(&rbac_authoritative),
+                Arc::clone(&rbac_syncer_healthy),
                 true,
             ) {
                 Ok(h) => Some(h),
@@ -360,16 +388,23 @@ impl SingleNodeServer {
             None => None,
         };
 
-        // 8. Start in-process controllers and rk-scheduler over authenticated Loopback.
+        // 8. Start in-process controllers and rk-scheduler over authenticated Loopback
+        //    (RBAC syncer watches RaftStore directly and updates `rbac_syncer_healthy`).
         let (rbac_ready_tx, rbac_ready_rx) = oneshot::channel();
-        let (bg_shutdown, bg_tasks) =
-            match spawn_control_loops(&config, &loopback, &snapshot_store, rbac_ready_tx) {
-                Ok(v) => v,
-                Err(e) => {
-                    cleanup_listeners(api_https, metrics_https, store).await;
-                    return Err(e);
-                }
-            };
+        let (bg_shutdown, bg_tasks) = match spawn_control_loops(
+            &config,
+            &store,
+            &loopback,
+            &snapshot_store,
+            &rbac_syncer_healthy,
+            rbac_ready_tx,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup_listeners(api_https, metrics_https, store).await;
+                return Err(e);
+            }
+        };
 
         // Wait for live RBAC syncer's initial consistent informer sync (cancellable).
         let syncer_res = tokio::select! {
@@ -403,10 +438,12 @@ impl SingleNodeServer {
             return Err(e);
         }
 
-        // 10. Wait for kubelet health + Node Ready=True + `not-ready` taint cleared.
+        // 10. Wait for current-process kubelet health + fresh node-status publication
+        //     + Node Ready=True + `not-ready` taint cleared.
         // Timeout or cancellation propagates as Err with full coordinated cleanup.
         if let Err(e) = Box::pin(wait_node_schedulable(
             &loopback,
+            &kubelet,
             &config.node_name,
             config.startup_timeout,
             &mut shutdown,
@@ -433,6 +470,7 @@ impl SingleNodeServer {
             pipeline,
             loopback,
             audit,
+            rbac_syncer_healthy,
             api_https,
             metrics_https,
             kubelet,
@@ -515,6 +553,12 @@ impl ServerHandle {
         &self.store
     }
 
+    /// Health flag controlled by the live RBAC snapshot syncer (`false` degrades `/readyz` to `503`).
+    #[must_use]
+    pub fn rbac_syncer_healthy(&self) -> &Arc<AtomicBool> {
+        &self.rbac_syncer_healthy
+    }
+
     /// Fake kubelet backend handles when running in [`RuntimeMode::Fake`].
     #[must_use]
     pub fn fake_kubelet(&self) -> Option<&FakeKubeletHandles> {
@@ -555,10 +599,14 @@ async fn prepare_pki_and_storage(
     config: &ServerConfig,
     shutdown: &mut ShutdownSignal,
 ) -> Result<(ClusterPki, RaftStore), ServerError> {
+    // Acquire `<data-dir>/.init.lock` non-blockingly so SIGINT/SIGTERM cancels
+    // immediately even when another process holds `.init.lock`.
+    let init_lock = acquire_init_lock_cancellable(&config.data_dir, shutdown).await?;
+
     let cfg = config.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
-        // Serialize PKI init + storage open under `<data-dir>/.init.lock` (`0700` dirs).
-        let _init_lock = acquire_init_lock(&cfg.data_dir)?;
+        // Hold `_init_lock` across PKI init + storage open (`0700` dirs).
+        let _init_lock = init_lock;
         ensure_private_dir(&cfg.pki_dir())?;
         ensure_private_dir(&cfg.store_dir())?;
         if cfg.storage == StorageMode::Durable {
@@ -650,8 +698,10 @@ async fn cleanup_bg_and_listeners(
 
 fn spawn_control_loops(
     config: &ServerConfig,
+    store: &RaftStore,
     loopback: &SingleNodeLoopback,
     snapshot_store: &Arc<rk_authz::SnapshotStore>,
+    rbac_syncer_healthy: &Arc<AtomicBool>,
     rbac_ready_tx: oneshot::Sender<bool>,
 ) -> Result<(ShutdownController, Vec<JoinHandle<()>>), ServerError> {
     let bg_shutdown = ShutdownController::new();
@@ -660,8 +710,9 @@ fn spawn_control_loops(
     let sched_sig = bg_shutdown.signal();
     let bg_tasks = vec![
         tokio::spawn(run_rbac_syncer(
-            loopback.clone(),
+            store.clone(),
             Arc::clone(snapshot_store),
+            Arc::clone(rbac_syncer_healthy),
             Some(rbac_ready_tx),
             bg_shutdown.signal(),
         )),
@@ -770,6 +821,7 @@ fn build_kubelet(
 
 async fn wait_node_schedulable(
     client: &SingleNodeLoopback,
+    kubelet: &KubeletInstance,
     node_name: &str,
     timeout: Duration,
     shutdown: &mut ShutdownSignal,
@@ -782,16 +834,18 @@ async fn wait_node_schedulable(
                 "startup cancelled while waiting for node readiness",
             ));
         }
-        if let Ok(node) = Box::pin(client.get_typed::<NodeObj>(
-            &ctx,
-            NamespaceScope::Cluster,
-            node_name,
-            &GetOptions::default(),
-        ))
-        .await
-        {
-            if node_is_ready(&node.0) && !node_has_not_ready_taint(&node.0) {
-                return Ok(());
+        if kubelet.is_healthy_and_published() {
+            if let Ok(node) = Box::pin(client.get_typed::<NodeObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                node_name,
+                &GetOptions::default(),
+            ))
+            .await
+            {
+                if node_is_ready(&node.0) && !node_has_not_ready_taint(&node.0) {
+                    return Ok(());
+                }
             }
         }
         let now = Instant::now();

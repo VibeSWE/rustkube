@@ -12,16 +12,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rk_apiserver::{Authorizer, AuthzAttributes, Decision, LoopbackClient, LoopbackWatch};
+use rk_api_meta::Status;
+use rk_apiserver::rest::error_response;
+use rk_apiserver::{
+    Authorizer, AuthzAttributes, Decision, ImpersonationRequest, LoopbackClient, LoopbackWatch,
+    RestReply, RestRequest, RestResponse,
+};
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
-    DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, ListOptions,
-    ListResult, MappedWatchStream, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RawObject,
-    RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions,
+    DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, Identity,
+    ListOptions, ListResult, MappedWatchStream, NamespaceScope, ObjectRef, PatchBody, PatchOptions,
+    RawObject, RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions,
     watch_typed_mapped,
 };
 use rk_metrics::{ApiRequestLabels, ApiVerb, HttpCode, RequestScope};
 use rk_raft_store::RaftStore;
+use rk_wire::{Method, WireFormat};
 
 use crate::error::{ServerError, err_io};
 use crate::pki::create_dir_all_durable;
@@ -192,20 +198,53 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
     REQUEST_AUTHZ_CAPTURE
         .try_with(|slot| {
             let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            *guard = Some(CapturedAuthz {
-                username: attrs.identity.username.clone(),
-                groups: attrs.identity.groups.clone(),
-                verb: attrs.verb.to_owned(),
-                resource_request: attrs.resource_request,
-                api_group: attrs.api_group.to_owned(),
-                resource: attrs.resource.to_owned(),
-                subresource: attrs.subresource.to_owned(),
-                namespace: attrs.namespace.to_owned(),
-                name: attrs.name.to_owned(),
-                path: attrs.path.to_owned(),
-                decision: dec,
-                reason,
-            });
+            match guard.as_mut() {
+                None => {
+                    *guard = Some(CapturedAuthz {
+                        username: attrs.identity.username.clone(),
+                        groups: attrs.identity.groups.clone(),
+                        verb: attrs.verb.to_owned(),
+                        resource_request: attrs.resource_request,
+                        api_group: attrs.api_group.to_owned(),
+                        resource: attrs.resource.to_owned(),
+                        subresource: attrs.subresource.to_owned(),
+                        namespace: attrs.namespace.to_owned(),
+                        name: attrs.name.to_owned(),
+                        path: attrs.path.to_owned(),
+                        decision: dec,
+                        reason,
+                    });
+                }
+                Some(existing)
+                    if existing.verb == "impersonate"
+                        && existing.decision == AuditDecision::Allow =>
+                {
+                    // Impersonation succeeded: record the actual impersonated request.
+                    *existing = CapturedAuthz {
+                        username: attrs.identity.username.clone(),
+                        groups: attrs.identity.groups.clone(),
+                        verb: attrs.verb.to_owned(),
+                        resource_request: attrs.resource_request,
+                        api_group: attrs.api_group.to_owned(),
+                        resource: attrs.resource.to_owned(),
+                        subresource: attrs.subresource.to_owned(),
+                        namespace: attrs.namespace.to_owned(),
+                        name: attrs.name.to_owned(),
+                        path: attrs.path.to_owned(),
+                        decision: dec,
+                        reason,
+                    };
+                }
+                Some(existing) => {
+                    // Nested internal authorization check (e.g. create-on-update `create`
+                    // or RBAC `escalate`/`bind`): keep the top-level request's verb and
+                    // target intact, only propagating a Deny decision and reason.
+                    if dec == AuditDecision::Deny {
+                        existing.decision = AuditDecision::Deny;
+                        existing.reason = reason;
+                    }
+                }
+            }
         })
         .is_ok()
 }
@@ -584,6 +623,174 @@ impl AuditingLoopback {
         self.sink.record_completion(completion);
         res
     }
+
+    fn wire_format(&self) -> WireFormat {
+        if self.inner.preferred_format() == ContentFormat::Json {
+            WireFormat::Json
+        } else {
+            WireFormat::Protobuf
+        }
+    }
+
+    fn status_error(&self, r: &RestResponse) -> ClientError {
+        let fmt = if r.content_type.starts_with("application/json") {
+            WireFormat::Json
+        } else {
+            self.wire_format()
+        };
+        let mut warnings = Vec::new();
+        match rk_wire::decode::<Status>(
+            &r.body,
+            fmt,
+            &rk_wire::DecodeOptions::default(),
+            &mut warnings,
+        ) {
+            Ok(s) => ClientError::from_status(s),
+            Err(e) => ClientError::codec(format!("undecodable error status ({}): {e}", r.code)),
+        }
+    }
+
+    async fn call_pipeline(
+        &self,
+        ctx: &RequestContext,
+        method: Method,
+        target: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> RestReply {
+        let accept = self.inner.preferred_format().content_type();
+        let pipeline = self.inner.pipeline();
+        let impersonated: Identity;
+        let identity = match ctx.impersonate.as_ref() {
+            None => &ctx.identity,
+            Some(target_id) => {
+                let req = ImpersonationRequest::from_identity(target_id);
+                match pipeline.impersonate(&ctx.identity, &req) {
+                    Ok(i) => {
+                        impersonated = i;
+                        &impersonated
+                    }
+                    Err(e) => return RestReply::Response(error_response(accept, &e)),
+                }
+            }
+        };
+        let req = RestRequest {
+            method,
+            target,
+            accept,
+            content_type,
+            body,
+            identity,
+            raw_items: false,
+        };
+        pipeline.handle(&req).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rest_completion(
+        &self,
+        ctx: &RequestContext,
+        verb: &str,
+        api_group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: &str,
+        name: &str,
+        status_code: u16,
+        err_reason: String,
+        duration: Duration,
+        captured: Option<CapturedAuthz>,
+    ) {
+        let completion = match captured {
+            Some(c) => {
+                let reason = if !c.reason.is_empty() {
+                    c.reason
+                } else {
+                    err_reason
+                };
+                AuditCompletion {
+                    username: c.username,
+                    groups: c.groups,
+                    verb: c.verb,
+                    resource_request: c.resource_request,
+                    api_group: c.api_group,
+                    resource: c.resource,
+                    subresource: c.subresource,
+                    namespace: c.namespace,
+                    name: c.name,
+                    path: c.path,
+                    decision: c.decision,
+                    status_code,
+                    duration,
+                    reason,
+                }
+            }
+            None => {
+                let id = ctx.impersonate.as_ref().unwrap_or(&ctx.identity);
+                AuditCompletion {
+                    username: id.username.clone(),
+                    groups: id.groups.clone(),
+                    verb: verb.to_owned(),
+                    resource_request: true,
+                    api_group: api_group.to_owned(),
+                    resource: resource.to_owned(),
+                    subresource: subresource.to_owned(),
+                    namespace: namespace.to_owned(),
+                    name: name.to_owned(),
+                    path: String::new(),
+                    decision: AuditDecision::NotEvaluated,
+                    status_code,
+                    duration,
+                    reason: err_reason,
+                }
+            }
+        };
+        self.sink.record_completion(completion);
+    }
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn escape_query(out: &mut String, v: &str) {
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(
+                HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0'),
+            ));
+            out.push(char::from(
+                HEX.get(usize::from(b & 0xf)).copied().unwrap_or(b'0'),
+            ));
+        }
+    }
+}
+
+fn append_query_param(q: &mut String, key: &str, value: &str) {
+    if !value.is_empty() {
+        q.push(if q.is_empty() { '?' } else { '&' });
+        q.push_str(key);
+        q.push('=');
+        escape_query(q, value);
+    }
+}
+
+fn build_write_target(
+    base: String,
+    dry_run: &[String],
+    field_manager: &str,
+    field_validation: &str,
+) -> String {
+    let mut q = String::new();
+    for v in dry_run {
+        append_query_param(&mut q, "dryRun", v);
+    }
+    append_query_param(&mut q, "fieldManager", field_manager);
+    append_query_param(&mut q, "fieldValidation", field_validation);
+    let mut out = base;
+    out.push_str(&q);
+    out
 }
 
 fn scope_ns(scope: &NamespaceScope) -> &str {
@@ -669,7 +876,69 @@ impl RkClient for AuditingLoopback {
         body: EncodedBody,
         opts: &UpdateOptions,
     ) -> Result<RawObject, ClientError> {
-        Box::pin(self.run_audited(
+        let started = Instant::now();
+        let target_path = match target.api_path() {
+            Ok(p) => build_write_target(
+                p,
+                &opts.dry_run,
+                &opts.field_manager,
+                &opts.field_validation,
+            ),
+            Err(e) => {
+                let code = e
+                    .status_code()
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(400);
+                self.record_rest_completion(
+                    ctx,
+                    "update",
+                    &target.gvr.group,
+                    &target.gvr.resource,
+                    "",
+                    scope_ns(&target.namespace),
+                    &target.name,
+                    code,
+                    e.to_string(),
+                    started.elapsed(),
+                    None,
+                );
+                return Err(e);
+            }
+        };
+
+        let (reply, captured) = Box::pin(scope_audit_capture(Box::pin(self.call_pipeline(
+            ctx,
+            Method::Put,
+            &target_path,
+            &body.bytes,
+            body.format.content_type(),
+        ))))
+        .await;
+        let duration = started.elapsed();
+
+        let (status_code, err_reason, res) = match reply {
+            RestReply::Response(r) if r.code < 300 => (
+                r.code,
+                String::new(),
+                Ok(RawObject {
+                    body: EncodedBody::new(self.inner.preferred_format(), r.body),
+                    resource_version: r.resource_version,
+                }),
+            ),
+            RestReply::Response(r) => {
+                let code = r.code;
+                let err = self.status_error(&r);
+                let reason = err.to_string();
+                (code, reason, Err(err))
+            }
+            RestReply::List(_) | RestReply::Watch(_) => {
+                let err = ClientError::codec("unexpected stream reply");
+                let reason = err.to_string();
+                (500, reason, Err(err))
+            }
+        };
+
+        self.record_rest_completion(
             ctx,
             "update",
             &target.gvr.group,
@@ -677,10 +946,12 @@ impl RkClient for AuditingLoopback {
             "",
             scope_ns(&target.namespace),
             &target.name,
-            200,
-            self.inner.update(ctx, target, body, opts),
-        ))
-        .await
+            status_code,
+            err_reason,
+            duration,
+            captured,
+        );
+        res
     }
 
     async fn patch(
@@ -710,7 +981,77 @@ impl RkClient for AuditingLoopback {
         target: &ObjectRef,
         opts: &DeleteOptions,
     ) -> Result<DeleteResult<RawObject>, ClientError> {
-        self.run_audited(
+        let started = Instant::now();
+        let target_path = match target.api_path() {
+            Ok(p) => p,
+            Err(e) => {
+                let code = e
+                    .status_code()
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(400);
+                self.record_rest_completion(
+                    ctx,
+                    "delete",
+                    &target.gvr.group,
+                    &target.gvr.resource,
+                    "",
+                    scope_ns(&target.namespace),
+                    &target.name,
+                    code,
+                    e.to_string(),
+                    started.elapsed(),
+                    None,
+                );
+                return Err(e);
+            }
+        };
+        let mut del_body = Vec::new();
+        let _encoded = rk_wire::encode_json(opts, &mut del_body);
+
+        let (reply, captured) = Box::pin(scope_audit_capture(Box::pin(self.call_pipeline(
+            ctx,
+            Method::Delete,
+            &target_path,
+            &del_body,
+            "application/json",
+        ))))
+        .await;
+        let duration = started.elapsed();
+
+        let (status_code, err_reason, res) = match reply {
+            RestReply::Response(r) if r.code < 300 && r.is_status => {
+                let code = r.code;
+                let b = EncodedBody::new(self.inner.preferred_format(), r.body);
+                match b.decode_status() {
+                    Ok(s) => (code, String::new(), Ok(DeleteResult::Status(Box::new(s)))),
+                    Err(e) => {
+                        let reason = e.to_string();
+                        (code, reason, Err(e))
+                    }
+                }
+            }
+            RestReply::Response(r) if r.code < 300 => (
+                r.code,
+                String::new(),
+                Ok(DeleteResult::Object(RawObject {
+                    body: EncodedBody::new(self.inner.preferred_format(), r.body),
+                    resource_version: r.resource_version,
+                })),
+            ),
+            RestReply::Response(r) => {
+                let code = r.code;
+                let err = self.status_error(&r);
+                let reason = err.to_string();
+                (code, reason, Err(err))
+            }
+            RestReply::List(_) | RestReply::Watch(_) => {
+                let err = ClientError::codec("unexpected stream reply");
+                let reason = err.to_string();
+                (500, reason, Err(err))
+            }
+        };
+
+        self.record_rest_completion(
             ctx,
             "delete",
             &target.gvr.group,
@@ -718,10 +1059,12 @@ impl RkClient for AuditingLoopback {
             "",
             scope_ns(&target.namespace),
             &target.name,
-            200,
-            self.inner.delete(ctx, target, opts),
-        )
-        .await
+            status_code,
+            err_reason,
+            duration,
+            captured,
+        );
+        res
     }
 
     async fn delete_collection(

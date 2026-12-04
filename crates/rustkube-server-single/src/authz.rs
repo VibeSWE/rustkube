@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rk_api_core::{PersistentVolumeClaim, Pod};
+use rk_api_core::{ConfigMap, PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{
     ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject,
@@ -34,11 +34,21 @@ use rk_authz::{
     Decision as RbacDecision, RbacAuthorizer, RbacObjectCache, ResourceAttrs, SnapshotStore,
     Target, UserInfo, bootstrap as rbac_bootstrap,
 };
-use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, NODE_USER_PREFIX};
+use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_NODES, Identity, NODE_USER_PREFIX};
 use rk_raft_store::RaftStore;
 use rk_store_api::{KvStore, Revision, StoreError};
 
 use crate::error::{ServerError, err_auth, err_storage};
+
+/// Namespace of the durable versioned bootstrap completion marker ConfigMap.
+pub const BOOTSTRAP_MARKER_NAMESPACE: &str = "kube-system";
+/// Name of the durable versioned bootstrap completion marker ConfigMap.
+pub const BOOTSTRAP_MARKER_NAME: &str = "rustkube-single-bootstrap";
+/// Key inside the marker ConfigMap storing the completed bootstrap schema version.
+pub const BOOTSTRAP_VERSION_KEY: &str = "bootstrap-version";
+/// Current durable bootstrap version (v2 adds versioned marker + narrowed `system:node`
+/// stripping `persistentvolumeclaims/status` and dedicated internal component roles).
+pub const CURRENT_BOOTSTRAP_VERSION: u32 = 2;
 
 /// Username of the in-process single-node lifecycle/taint controller.
 pub const USER_NODE_CONTROLLER: &str = "system:controller:node-controller";
@@ -60,13 +70,13 @@ pub const USER_BOOTSTRAP: &str = "system:rk-bootstrap";
 /// ClusterRole / ClusterRoleBinding name for the cluster bootstrapper.
 pub const ROLE_BOOTSTRAP: &str = "system:rk-bootstrap";
 
-const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
-const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
-const PREFIX_ROLES: &[u8] = b"/registry/roles/";
-const PREFIX_ROLEBINDINGS: &[u8] = b"/registry/rolebindings/";
+pub(crate) const PREFIX_CLUSTERROLES: &[u8] = b"/registry/clusterroles/";
+pub(crate) const PREFIX_CLUSTERROLEBINDINGS: &[u8] = b"/registry/clusterrolebindings/";
+pub(crate) const PREFIX_ROLES: &[u8] = b"/registry/roles/";
+pub(crate) const PREFIX_ROLEBINDINGS: &[u8] = b"/registry/rolebindings/";
 const PREFIX_PODS: &str = "/registry/pods/";
 const PREFIX_PVCS: &str = "/registry/persistentvolumeclaims/";
-const KEY_KUBE_SYSTEM_NS: &[u8] = b"/registry/namespaces/kube-system";
+const KEY_BOOTSTRAP_MARKER: &[u8] = b"/registry/configmaps/kube-system/rustkube-single-bootstrap";
 
 const SNAPSHOT_MAX_RETRIES: usize = 8;
 
@@ -281,9 +291,18 @@ pub fn bootstrap_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_BOOTSTRAP, USER_BOOTSTRAP)
 }
 
+fn is_node_graph_scoped_resource(resource: &str) -> bool {
+    let base = resource.split_once('/').map_or(resource, |(b, _)| b);
+    matches!(
+        base,
+        "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+    )
+}
+
 /// Returns the bootstrap `ClusterRole`s with:
 /// * unrestricted `secrets`, `configmaps`, `persistentvolumeclaims`, and
-///   `persistentvolumes` read rules stripped from `system:node` (enforced
+///   `persistentvolumes` rules (including all `<resource>/*` subresources such
+///   as `persistentvolumeclaims/status`) stripped from `system:node` (enforced
 ///   instead by [`NodeScopedAuthorizer`] per Pod binding);
 /// * dedicated least-privilege roles for `system:controller:node-controller`,
 ///   `system:controller:serviceaccount-controller`, `system:rk-rbac-syncer`,
@@ -296,15 +315,8 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
             if let Some(rules) = &mut cr.rules {
                 for rule in rules.iter_mut() {
                     if rule.api_groups.iter().any(String::is_empty) {
-                        rule.resources.retain(|r| {
-                            !matches!(
-                                r.as_str(),
-                                "secrets"
-                                    | "configmaps"
-                                    | "persistentvolumeclaims"
-                                    | "persistentvolumes"
-                            )
-                        });
+                        rule.resources
+                            .retain(|r| !is_node_graph_scoped_resource(r.as_str()));
                     }
                 }
                 rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
@@ -370,6 +382,10 @@ impl BootstrapPhaseAuthorizer {
                 attrs.request.namespace == "default"
                     && (res.name.is_empty() || res.name == "kubernetes")
             }
+            ("", "configmaps", "create" | "get" | "update") => {
+                attrs.request.namespace == BOOTSTRAP_MARKER_NAMESPACE
+                    && (res.name.is_empty() || res.name == BOOTSTRAP_MARKER_NAME)
+            }
             ("", "namespaces" | "serviceaccounts", "create" | "get")
             | (
                 "rbac.authorization.k8s.io",
@@ -405,14 +421,20 @@ impl RbacTraitAuthorizer for BootstrapPhaseAuthorizer {
 }
 
 /// Node-scoped authorizer (upstream `Node` authorizer graph semantics):
-/// allows `system:node:<node-name>` to `get` a named `Secret`, `ConfigMap`,
-/// `PersistentVolumeClaim`, or bound `PersistentVolume` ONLY when a live `Pod`
-/// scheduled on `<node-name>` (`spec.nodeName == <node-name>`) references it.
+/// allows ONLY the active configured node (`system:node:<local_node_name>`
+/// carrying group `system:nodes`) to:
+/// * `get` a named `Secret`, `ConfigMap`, `PersistentVolumeClaim`, or bound
+///   `PersistentVolume` ONLY when a live `Pod` scheduled on `<local_node_name>`
+///   (`spec.nodeName == <local_node_name>`) references it;
+/// * `get` / `update` / `patch` `persistentvolumeclaims/status` ONLY for a PVC
+///   referenced by a live `Pod` scheduled on `<local_node_name>`.
 ///
-/// Never allows `list` or `watch` on Secrets/ConfigMaps/PVCs/PVs, and never
-/// allows reading objects unreferenced by Pods on `<node-name>`.
+/// Never allows `list` or `watch` on Secrets/ConfigMaps/PVCs/PVs, never allows
+/// stale/renamed node identities or callers missing group `system:nodes`, and
+/// never allows reading objects unreferenced by Pods on `<local_node_name>`.
 struct NodeScopedAuthorizer {
     store: RaftStore,
+    local_node_name: String,
 }
 
 fn poll_ready_sync<F: Future>(fut: F) -> Option<F::Output> {
@@ -589,24 +611,33 @@ impl NodeScopedAuthorizer {
         let Some(node_name) = attrs.request.user.name.strip_prefix(NODE_USER_PREFIX) else {
             return false;
         };
-        if node_name.is_empty() || attrs.request.verb != "get" {
+        if node_name.is_empty()
+            || node_name != self.local_node_name
+            || !attrs
+                .request
+                .user
+                .groups
+                .iter()
+                .any(|g| g == GROUP_SYSTEM_NODES)
+        {
             return false;
         }
         let Target::Resource(res) = attrs.request.target else {
             return false;
         };
-        if !res.group.is_empty() || !res.subresource.is_empty() || res.name.is_empty() {
+        if !res.group.is_empty() || res.name.is_empty() {
             return false;
         }
-        match res.resource {
-            "secrets" | "configmaps" | "persistentvolumeclaims" => {
+        match (res.resource, res.subresource, attrs.request.verb) {
+            ("secrets" | "configmaps" | "persistentvolumeclaims", "", "get")
+            | ("persistentvolumeclaims", "status", "get" | "update" | "patch") => {
                 if attrs.request.namespace.is_empty() {
                     return false;
                 }
                 let prefix = format!("{PREFIX_PODS}{}/", attrs.request.namespace);
                 let pods: Vec<Pod> = list_all_sync(&self.store, prefix.as_bytes());
                 pods.iter().any(|pod| {
-                    pod.spec.node_name == node_name
+                    pod.spec.node_name == self.local_node_name
                         && match res.resource {
                             "secrets" => pod_references_secret(pod, res.name),
                             "configmaps" => pod_references_configmap(pod, res.name),
@@ -615,11 +646,11 @@ impl NodeScopedAuthorizer {
                         }
                 })
             }
-            "persistentvolumes" => {
+            ("persistentvolumes", "", "get") => {
                 let pods: Vec<Pod> = list_all_sync(&self.store, PREFIX_PODS.as_bytes());
                 let mut claims: BTreeSet<(String, String)> = BTreeSet::new();
                 for pod in &pods {
-                    if pod.spec.node_name != node_name {
+                    if pod.spec.node_name != self.local_node_name {
                         continue;
                     }
                     for v in &pod.spec.volumes {
@@ -703,37 +734,31 @@ where
 /// Loads all four RBAC collections directly from `RaftStore` at **one single
 /// consistent MVCC revision** starting from an **empty** [`RbacObjectCache`].
 ///
-/// Returns `(cache, already_bootstrapped)` where `already_bootstrapped` is
-/// `true` if the cluster has already persisted `Namespace/kube-system` or any
-/// RBAC object (so restart preserves admin RBAC deletions/restrictions instead
-/// of resurrecting deleted bootstrap bindings).
+/// Returns `(cache, revision)` for the live RBAC policy syncer.
 ///
 /// # Errors
 /// [`ServerError`] on storage failure.
-pub async fn load_rbac_from_store_consistent(
+pub async fn load_rbac_snapshot_from_store(
     store: &RaftStore,
-) -> Result<(RbacObjectCache, bool), ServerError> {
+) -> Result<(RbacObjectCache, Revision), ServerError> {
     let mut last_err: Option<StoreError> = None;
     for _ in 0..SNAPSHOT_MAX_RETRIES {
         let rev = store
             .read_index()
             .await
-            .map_err(|e| err_storage(format!("RBAC initial read_index: {e}")))?;
+            .map_err(|e| err_storage(format!("RBAC read_index: {e}")))?;
         let pass = async {
-            let (kube_sys, _) = store.get(KEY_KUBE_SYSTEM_NS, Some(rev)).await?;
             let crs = list_prefix_at::<ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
             let crbs = list_prefix_at::<ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
                 .await?;
             let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
             let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
-            Ok::<_, StoreError>((kube_sys.is_some(), crs, crbs, roles, rbs))
+            Ok::<_, StoreError>((crs, crbs, roles, rbs))
         }
         .await;
 
         match pass {
-            Ok((has_kube_sys, crs, crbs, roles, rbs)) => {
-                let has_any_rbac =
-                    !crs.is_empty() || !crbs.is_empty() || !roles.is_empty() || !rbs.is_empty();
+            Ok((crs, crbs, roles, rbs)) => {
                 let mut cache = RbacObjectCache::new();
                 for cr in crs {
                     cache.upsert_cluster_role(cr);
@@ -747,7 +772,81 @@ pub async fn load_rbac_from_store_consistent(
                 for rb in rbs {
                     cache.upsert_role_binding(rb);
                 }
-                return Ok((cache, has_kube_sys || has_any_rbac));
+                return Ok((cache, rev));
+            }
+            Err(e @ StoreError::Compacted { .. }) => {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                return Err(err_storage(format!(
+                    "load persisted RBAC at rev {rev}: {e}"
+                )));
+            }
+        }
+    }
+    Err(err_storage(format!(
+        "load persisted RBAC: compaction retries exhausted: {:?}",
+        last_err
+    )))
+}
+
+/// Loads all four RBAC collections and the durable versioned bootstrap marker
+/// (`ConfigMap/kube-system/rustkube-single-bootstrap`) directly from `RaftStore`
+/// at **one single consistent MVCC revision** starting from an **empty**
+/// [`RbacObjectCache`].
+///
+/// Returns `(cache, bootstrap_version)` where `bootstrap_version` is `Some(v)`
+/// only if the durable completion marker ConfigMap was written after all
+/// bootstrap waves succeeded (supporting clean recovery from interrupted runs
+/// and version upgrades, while preserving admin RBAC deletions once
+/// `v >= CURRENT_BOOTSTRAP_VERSION`).
+///
+/// # Errors
+/// [`ServerError`] on storage failure.
+pub async fn load_rbac_from_store_consistent(
+    store: &RaftStore,
+) -> Result<(RbacObjectCache, Option<u32>), ServerError> {
+    let mut last_err: Option<StoreError> = None;
+    let opts = rk_wire::DecodeOptions::default();
+    for _ in 0..SNAPSHOT_MAX_RETRIES {
+        let rev = store
+            .read_index()
+            .await
+            .map_err(|e| err_storage(format!("RBAC initial read_index: {e}")))?;
+        let pass = async {
+            let (marker_entry, _) = store.get(KEY_BOOTSTRAP_MARKER, Some(rev)).await?;
+            let crs = list_prefix_at::<ClusterRole>(store, PREFIX_CLUSTERROLES, rev).await?;
+            let crbs = list_prefix_at::<ClusterRoleBinding>(store, PREFIX_CLUSTERROLEBINDINGS, rev)
+                .await?;
+            let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
+            let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
+            Ok::<_, StoreError>((marker_entry, crs, crbs, roles, rbs))
+        }
+        .await;
+
+        match pass {
+            Ok((marker_entry, crs, crbs, roles, rbs)) => {
+                let marker_version = marker_entry.and_then(|entry| {
+                    rk_wire::decode_protobuf::<ConfigMap>(&entry.value, &opts)
+                        .ok()
+                        .and_then(|cm| cm.data)
+                        .and_then(|d| d.get(BOOTSTRAP_VERSION_KEY).cloned())
+                        .and_then(|s| s.parse::<u32>().ok())
+                });
+                let mut cache = RbacObjectCache::new();
+                for cr in crs {
+                    cache.upsert_cluster_role(cr);
+                }
+                for crb in crbs {
+                    cache.upsert_cluster_role_binding(crb);
+                }
+                for r in roles {
+                    cache.upsert_role(r);
+                }
+                for rb in rbs {
+                    cache.upsert_role_binding(rb);
+                }
+                return Ok((cache, marker_version));
             }
             Err(e @ StoreError::Compacted { .. }) => {
                 last_err = Some(e);
@@ -774,6 +873,7 @@ pub async fn load_rbac_from_store_consistent(
 /// [`ServerError`] if authorizer chain construction fails.
 pub fn build_authorizer(
     store: RaftStore,
+    local_node_name: String,
 ) -> Result<(Arc<SnapshotStore>, Arc<AtomicBool>, ChainAuthorizerAdapter), ServerError> {
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
@@ -782,7 +882,10 @@ pub fn build_authorizer(
     let bootstrap_authz = Arc::new(BootstrapPhaseAuthorizer {
         active: Arc::clone(&bootstrap_active),
     });
-    let node_authz = Arc::new(NodeScopedAuthorizer { store });
+    let node_authz = Arc::new(NodeScopedAuthorizer {
+        store,
+        local_node_name,
+    });
     let rbac_authz = Arc::new(RbacAuthorizer::new(Arc::clone(&snapshot_store)));
 
     let chain = AuthorizerChain::with_privileged_group(vec![

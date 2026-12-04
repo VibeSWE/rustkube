@@ -43,6 +43,14 @@ pub struct ServerError(Box<ErrorInner>);
 const _: () = assert!(core::mem::size_of::<ServerError>() <= 24);
 
 impl ServerError {
+    /// Constructs a new [`ServerError`] with the given category and message.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+        make_err(kind, detail.into())
+    }
+
     /// Error category.
     #[inline]
     #[must_use]

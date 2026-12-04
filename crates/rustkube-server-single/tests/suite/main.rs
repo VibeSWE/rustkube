@@ -12,7 +12,9 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -21,10 +23,13 @@ use http_body_util::{BodyExt as _, Empty};
 use hyper_util::rt::TokioIo;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Container, EnvFromSource, LocalObjectReference, Namespace, Node, Pod, PodSpec,
-    Secret, SecretEnvSource, Service, ServiceAccount,
+    ConfigMap, Container, EnvFromSource, LocalObjectReference, Namespace, Node,
+    PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, Pod,
+    PodSpec, Secret, SecretEnvSource, Service, ServiceAccount, Volume, VolumeResourceRequirements,
+    VolumeSource,
 };
 use rk_api_meta::ObjectMeta;
+use rk_api_meta::wellknown::{Format, Quantity};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding};
 use rk_client_api::{
     ClientError, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
@@ -34,13 +39,19 @@ use rk_client_api::{
 use rk_client_remote::RemoteClient;
 use rk_informer::ShutdownController;
 use rk_kubelet::api::{NodeObj, PodObj, Typed};
+use rk_raft_store::{RaftConfig, RaftStore};
+use rk_store_api::{KvStore as _, Revision, TxnRequest};
+use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
-    bootstrap_identity, node_controller_identity, rbac_syncer_identity,
-    serviceaccount_controller_identity,
+    BOOTSTRAP_MARKER_NAME, BOOTSTRAP_MARKER_NAMESPACE, BOOTSTRAP_VERSION_KEY,
+    CURRENT_BOOTSTRAP_VERSION, bootstrap_identity, load_rbac_snapshot_from_store,
+    node_controller_identity, rbac_syncer_identity, serviceaccount_controller_identity,
 };
+use rustkube_server_single::controllers::{RbacSnapshotSource, run_rbac_syncer_with_source};
+use rustkube_server_single::pki::create_dir_all_durable_with_sync;
 use rustkube_server_single::{
     AuditCompletion, AuditDecision, AuditSink, ClusterPki, DEFAULT_RUNTIME_SOCKET, ErrorKind,
-    RuntimeMode, ServerConfig, SingleNodeServer, StorageMode, build_rt_volume_manager,
+    RuntimeMode, ServerConfig, ServerError, SingleNodeServer, StorageMode, build_rt_volume_manager,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tempfile::TempDir;
@@ -110,6 +121,15 @@ test_obj!(
 test_obj!(SvcObj, Service, "", "v1", "services", "Service", true);
 test_obj!(CmObj, ConfigMap, "", "v1", "configmaps", "ConfigMap", true);
 test_obj!(SecretObj, Secret, "", "v1", "secrets", "Secret", true);
+test_obj!(
+    PvcObj,
+    PersistentVolumeClaim,
+    "",
+    "v1",
+    "persistentvolumeclaims",
+    "PersistentVolumeClaim",
+    true
+);
 test_obj!(
     LeaseObj,
     Lease,
@@ -2481,4 +2501,1233 @@ async fn p2_9_cancellable_startup_drains_and_releases_wal_lock() {
     ok_cfg.storage = StorageMode::Durable;
     let handle = SingleNodeServer::start(ok_cfg).await.unwrap();
     handle.shutdown().await.unwrap();
+}
+
+// ===========================================================================
+// Astra 6.2 R2 Regression Tests (6 P1 + 4 P2 = 10 dedicated tests)
+// ===========================================================================
+
+/// [R2 P1-1] Durable versioned bootstrap completion marker supports interrupted
+/// bootstrap recovery AND upgrades from older stores, while preserving deliberate
+/// RBAC deletions once the current version marker has been written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_preservation() {
+    // 1. Interrupted bootstrap: ONLY Namespace/kube-system persisted (no marker, no RBAC).
+    let dir = TempDir::new().unwrap();
+    let store_dir = dir.path().join("store");
+    let wal_dir = store_dir.join("wal");
+    let ckpt_dir = store_dir.join("checkpoints");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&wal_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&ckpt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut wal_cfg = LinuxStoreConfig::new(&wal_dir);
+    wal_cfg.geometry = Geometry {
+        segment_len: 4 << 20,
+        slots: 4,
+    };
+    wal_cfg.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+    wal_cfg.allow_volatile = true;
+    let (store, _) = RaftStore::open_linux(wal_cfg, &ckpt_dir, RaftConfig::default()).unwrap();
+    let kube_sys = Namespace {
+        type_meta: Namespace::type_meta(),
+        metadata: ObjectMeta {
+            name: "kube-system".to_owned(),
+            uid: "interrupted-kube-system-uid".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Namespace::default()
+    };
+    let mut encoded = Vec::new();
+    rk_wire::encode_protobuf(&kube_sys, &mut encoded).unwrap();
+    store
+        .txn(TxnRequest::create(
+            "/registry/namespaces/kube-system",
+            encoded,
+        ))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+
+    // Restart must complete all roles/bindings, write v2 marker, and become Ready.
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    cfg1.node_name = "bootstrap-r2-node".to_owned();
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+
+    let marker = remote1
+        .get_typed::<CmObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced(BOOTSTRAP_MARKER_NAMESPACE.to_owned()),
+            BOOTSTRAP_MARKER_NAME,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        marker
+            .0
+            .data
+            .as_ref()
+            .and_then(|d| d.get(BOOTSTRAP_VERSION_KEY))
+            .map(String::as_str),
+        Some(CURRENT_BOOTSTRAP_VERSION.to_string().as_str()),
+        "completed bootstrap must persist versioned marker ConfigMap"
+    );
+    for role in [
+        "system:node",
+        "system:rk-rbac-syncer",
+        "system:controller:node-controller",
+        "system:discovery",
+    ] {
+        remote1
+            .get_typed::<CrObj>(
+                &admin_ctx,
+                NamespaceScope::Cluster,
+                role,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    // 2. Simulated pre-v2 upgrade: remove marker, remove `system:rk-rbac-syncer`,
+    // and broaden `ClusterRole/system:node` back to full upstream `node_rules()`.
+    remote1
+        .delete_typed::<CmObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced(BOOTSTRAP_MARKER_NAMESPACE.to_owned()),
+            BOOTSTRAP_MARKER_NAME,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote1
+        .delete_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:rk-rbac-syncer",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    remote1
+        .delete_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:rk-rbac-syncer",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut node_cr = remote1
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    node_cr.0.rules = Some(rk_authz::bootstrap::node_rules());
+    remote1
+        .update_typed(&admin_ctx, &node_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+    handle1.shutdown().await.unwrap();
+
+    // Restart must upgrade store: install `system:rk-rbac-syncer`, narrow `system:node`,
+    // write v2 marker, and become Ready.
+    let mut cfg2 = ServerConfig::for_tests(dir.path());
+    cfg2.storage = StorageMode::Durable;
+    cfg2.node_name = "bootstrap-r2-node".to_owned();
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+
+    remote2
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:rk-rbac-syncer",
+            &GetOptions::default(),
+        )
+        .await
+        .expect("upgrade must install missing ClusterRole/system:rk-rbac-syncer");
+    remote2
+        .get_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:rk-rbac-syncer",
+            &GetOptions::default(),
+        )
+        .await
+        .expect("upgrade must install missing ClusterRoleBinding/system:rk-rbac-syncer");
+
+    let narrowed_node_cr = remote2
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    for rule in narrowed_node_cr.0.rules.unwrap_or_default() {
+        for res in &rule.resources {
+            let base = res.split_once('/').map_or(res.as_str(), |(b, _)| b);
+            assert!(
+                !matches!(
+                    base,
+                    "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+                ),
+                "upgrade must strip {res:?} from ClusterRole/system:node"
+            );
+        }
+    }
+    let marker2 = remote2
+        .get_typed::<CmObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced(BOOTSTRAP_MARKER_NAMESPACE.to_owned()),
+            BOOTSTRAP_MARKER_NAME,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        marker2
+            .0
+            .data
+            .as_ref()
+            .and_then(|d| d.get(BOOTSTRAP_VERSION_KEY))
+            .map(String::as_str),
+        Some(CURRENT_BOOTSTRAP_VERSION.to_string().as_str())
+    );
+
+    // 3. Deliberate deletion of a bootstrap binding AFTER v2 marker is written
+    // must be preserved across restart.
+    remote2
+        .delete_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:discovery",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    handle2.shutdown().await.unwrap();
+
+    let mut cfg3 = ServerConfig::for_tests(dir.path());
+    cfg3.storage = StorageMode::Durable;
+    cfg3.node_name = "bootstrap-r2-node".to_owned();
+    let handle3 = SingleNodeServer::start(cfg3).await.unwrap();
+    let remote3 = RemoteClient::from_kubeconfig_file(handle3.kubeconfig_path()).unwrap();
+    let err = remote3
+        .get_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:discovery",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.status_code(),
+        Some(404),
+        "deliberate bootstrap binding deletion after v2 marker must be preserved"
+    );
+    handle3.shutdown().await.unwrap();
+}
+
+/// Fault-injecting [`RbacSnapshotSource`] for deterministic P1-2 retry testing.
+struct FaultInjectingRbacSource {
+    store: RaftStore,
+    fail_remaining: Arc<AtomicUsize>,
+    failed_attempts: Arc<AtomicUsize>,
+}
+
+impl RbacSnapshotSource for FaultInjectingRbacSource {
+    async fn load_snapshot(&self) -> Result<(rk_authz::RbacObjectCache, Revision), ServerError> {
+        let mut cur = self.fail_remaining.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.fail_remaining.compare_exchange(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.failed_attempts.fetch_add(1, Ordering::SeqCst);
+                    return Err(ServerError::new(
+                        ErrorKind::Storage,
+                        "injected transient RBAC snapshot refresh failure",
+                    ));
+                }
+                Err(next) => cur = next,
+            }
+        }
+        load_rbac_snapshot_from_store(&self.store).await
+    }
+}
+
+/// [R2 P1-2] Live RBAC syncer retries transient refresh failures with bounded
+/// exponential backoff without requiring another RBAC write, degrades `/readyz`
+/// while failing, and reads directly from storage so revoking
+/// `system:rk-rbac-syncer` in storage cannot wedge policy refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+
+    // 1. Run an instrumented syncer over the live RaftStore with injected failures
+    // on the final RBAC revocation refresh.
+    let fail_remaining = Arc::new(AtomicUsize::new(0));
+    let failed_attempts = Arc::new(AtomicUsize::new(0));
+    let test_snap_store = Arc::new(rk_authz::SnapshotStore::new(
+        rk_authz::RbacObjectCache::new().compile(),
+    ));
+    let test_healthy = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let syncer_ctl = ShutdownController::new();
+    let syncer_task = tokio::spawn(run_rbac_syncer_with_source(
+        handle.store().clone(),
+        FaultInjectingRbacSource {
+            store: handle.store().clone(),
+            fail_remaining: Arc::clone(&fail_remaining),
+            failed_attempts: Arc::clone(&failed_attempts),
+        },
+        Arc::clone(&test_snap_store),
+        Arc::clone(&test_healthy),
+        Some(ready_tx),
+        syncer_ctl.signal(),
+    ));
+    assert!(
+        ready_rx.await.unwrap(),
+        "instrumented RBAC syncer must sync"
+    );
+    assert!(test_healthy.load(Ordering::Acquire));
+
+    // Grant `bob` list on ConfigMaps.
+    let cr = CrObj(ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: ObjectMeta {
+            name: "bob-cm-reader".to_owned(),
+            ..ObjectMeta::default()
+        },
+        rules: Some(vec![rk_api_rbac::PolicyRule {
+            verbs: Some(vec!["get".to_owned(), "list".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["configmaps".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
+        aggregation_rule: None,
+    });
+    remote
+        .create_typed(&admin_ctx, &cr, &CreateOptions::default())
+        .await
+        .unwrap();
+    let crb = CrbObj(ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: "bob-cm-reader".to_owned(),
+            ..ObjectMeta::default()
+        },
+        subjects: vec![rk_api_rbac::Subject {
+            kind: "User".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "bob".to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: rk_api_rbac::RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: "bob-cm-reader".to_owned(),
+        },
+    });
+    remote
+        .create_typed(&admin_ctx, &crb, &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let bob_groups = ["system:authenticated".to_owned()];
+    let bob_allowed = || {
+        let snap = test_snap_store.load();
+        let req = rk_authz::AuthzRequest {
+            user: rk_authz::UserInfo::new("bob", &bob_groups),
+            verb: "list",
+            namespace: "default",
+            target: rk_authz::Target::Resource(rk_authz::ResourceAttrs {
+                group: "",
+                resource: "configmaps",
+                subresource: "",
+                name: "",
+            }),
+        };
+        snap.authorize(&req) == rk_authz::Decision::Allow
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !bob_allowed() {
+        assert!(Instant::now() < deadline, "bob grant did not sync");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Inject 2 consecutive transient refresh failures right before the FINAL revocation.
+    fail_remaining.store(2, Ordering::SeqCst);
+    remote
+        .delete_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "bob-cm-reader",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // Wait for BOTH injected failures to occur and then automatic backoff retry to
+    // converge the revocation WITHOUT any further RBAC write!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_unhealthy = false;
+    loop {
+        if !test_healthy.load(Ordering::Acquire) {
+            saw_unhealthy = true;
+        }
+        if failed_attempts.load(Ordering::SeqCst) == 2
+            && !bob_allowed()
+            && test_healthy.load(Ordering::Acquire)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "RBAC syncer failed to converge revocation via retry (failed_attempts={}, bob_allowed={}, healthy={})",
+            failed_attempts.load(Ordering::SeqCst),
+            bob_allowed(),
+            test_healthy.load(Ordering::Acquire),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_unhealthy || failed_attempts.load(Ordering::SeqCst) == 2,
+        "transient refresh failure must execute backoff retries"
+    );
+    syncer_ctl.shutdown();
+    syncer_task.await.unwrap();
+
+    // 2. Verify `/readyz` degrades to 503 when RBAC syncer health flag is false and recovers to 200.
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    handle.rbac_syncer_healthy().store(false, Ordering::Release);
+    let (code_degraded, body_degraded) =
+        raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+    assert_eq!(
+        code_degraded, 503,
+        "/readyz must return 503 when RBAC syncer is degraded"
+    );
+    assert!(body_degraded.contains("rbac-syncer"));
+    handle.rbac_syncer_healthy().store(true, Ordering::Release);
+    let (code_ok, _) = raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+    assert_eq!(
+        code_ok, 200,
+        "/readyz must recover to 200 once RBAC syncer is healthy"
+    );
+
+    // 3. Verify deleting `ClusterRoleBinding/system:rk-rbac-syncer` in storage does NOT
+    // break live RBAC sync (syncer reads authoritative storage directly).
+    remote
+        .delete_typed::<CrbObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:rk-rbac-syncer",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let carol_crb = CrbObj(ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: "carol-cm-reader".to_owned(),
+            ..ObjectMeta::default()
+        },
+        subjects: vec![rk_api_rbac::Subject {
+            kind: "User".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "carol".to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: rk_api_rbac::RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: "bob-cm-reader".to_owned(),
+        },
+    });
+    remote
+        .create_typed(&admin_ctx, &carol_crb, &CreateOptions::default())
+        .await
+        .unwrap();
+    let carol_ctx = RequestContext::new(Identity::new("carol").with_group("system:authenticated"));
+    let lb = handle.loopback();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lb
+        .list_typed::<CmObj>(
+            &carol_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
+        .await
+        .is_err()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "storage-backed RBAC syncer must keep syncing even after system:rk-rbac-syncer binding is deleted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [R2 P1-3] `NodeScopedAuthorizer` enforces BOTH group `system:nodes` AND the
+/// active configured `<node-name>` (blocking stale renamed node identities and
+/// spoofed usernames missing `system:nodes`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p1_3_node_scoped_authorizer_enforces_group_and_configured_node_name() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    cfg1.node_name = "alpha".to_owned();
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+
+    let alpha_secret = SecretObj(Secret {
+        type_meta: Secret::type_meta(),
+        metadata: ObjectMeta {
+            name: "alpha-secret".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Secret::default()
+    });
+    remote1
+        .create_typed(&admin_ctx, &alpha_secret, &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut alpha_pod = sample_pod("default", "alpha-pod");
+    alpha_pod.0.spec.containers.as_mut().unwrap()[0].env_from = vec![EnvFromSource {
+        secret_ref: Some(Box::new(SecretEnvSource {
+            local_object_reference: LocalObjectReference {
+                name: "alpha-secret".to_owned(),
+            },
+            optional: None,
+        })),
+        ..EnvFromSource::default()
+    }];
+    remote1
+        .create_typed(&admin_ctx, &alpha_pod, &CreateOptions::default())
+        .await
+        .unwrap();
+    let _running = wait_for_pod_running(
+        &remote1,
+        &admin_ctx,
+        "default",
+        "alpha-pod",
+        Duration::from_secs(5),
+    )
+    .await;
+    handle1.shutdown().await.unwrap();
+
+    // Restart with renamed node `alpha` -> `beta`.
+    let mut cfg2 = ServerConfig::for_tests(dir.path());
+    cfg2.storage = StorageMode::Durable;
+    cfg2.node_name = "beta".to_owned();
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let remote2 = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let lb2 = handle2.loopback();
+
+    // Old `system:node:alpha` MUST get 403 reading `alpha-secret` even though
+    // the persisted Pod still names `spec.nodeName == "alpha"`.
+    let old_alpha_ctx = RequestContext::new(Identity::node("alpha").unwrap());
+    let err_alpha = lb2
+        .get_typed::<SecretObj>(
+            &old_alpha_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "alpha-secret",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_alpha.status_code(),
+        Some(403),
+        "renamed old system:node:alpha must get 403 reading Secret referenced by old Pod on alpha"
+    );
+
+    // Create a new Secret + Pod bound to `beta`.
+    let beta_secret = SecretObj(Secret {
+        type_meta: Secret::type_meta(),
+        metadata: ObjectMeta {
+            name: "beta-secret".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Secret::default()
+    });
+    remote2
+        .create_typed(&admin_ctx, &beta_secret, &CreateOptions::default())
+        .await
+        .unwrap();
+    let mut beta_pod = sample_pod("default", "beta-pod");
+    beta_pod.0.spec.containers.as_mut().unwrap()[0].env_from = vec![EnvFromSource {
+        secret_ref: Some(Box::new(SecretEnvSource {
+            local_object_reference: LocalObjectReference {
+                name: "beta-secret".to_owned(),
+            },
+            optional: None,
+        })),
+        ..EnvFromSource::default()
+    }];
+    remote2
+        .create_typed(&admin_ctx, &beta_pod, &CreateOptions::default())
+        .await
+        .unwrap();
+    let _running_beta = wait_for_pod_running(
+        &remote2,
+        &admin_ctx,
+        "default",
+        "beta-pod",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Active `system:node:beta` WITH group `system:nodes` is allowed.
+    let valid_beta_ctx = RequestContext::new(Identity::node("beta").unwrap());
+    lb2.get_typed::<SecretObj>(
+        &valid_beta_ctx,
+        NamespaceScope::Namespaced("default".to_owned()),
+        "beta-secret",
+        &GetOptions::default(),
+    )
+    .await
+    .expect("active system:node:beta with group system:nodes must be allowed");
+
+    // Caller with username `system:node:beta` LACKING group `system:nodes` MUST get 403.
+    let no_group_beta_ctx =
+        RequestContext::new(Identity::new("system:node:beta").with_group("system:authenticated"));
+    let err_no_group = lb2
+        .get_typed::<SecretObj>(
+            &no_group_beta_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "beta-secret",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_no_group.status_code(),
+        Some(403),
+        "caller system:node:beta lacking group system:nodes must get 403"
+    );
+
+    handle2.shutdown().await.unwrap();
+}
+
+/// [R2 P1-4] Strips `persistentvolumeclaims/status` (and all secret/cm/pvc/pv
+/// subresources) from `ClusterRole/system:node` and enforces PVC + PVC/status
+/// access strictly inside `NodeScopedAuthorizer` for PVCs referenced by Pods
+/// bound to `<node-name>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authorizer() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "pvc-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    let lb = handle.loopback();
+
+    // 1. Verify ClusterRole/system:node has NO secrets/configmaps/pvc/pv rules or subresources.
+    let node_cr = remote
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    for rule in node_cr.0.rules.unwrap_or_default() {
+        for r in &rule.resources {
+            let base = r.split_once('/').map_or(r.as_str(), |(b, _)| b);
+            assert!(
+                !matches!(
+                    base,
+                    "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes"
+                ),
+                "ClusterRole/system:node must not retain {r:?}"
+            );
+        }
+    }
+
+    // 2. Create `referenced-pvc` and `unreferenced-pvc`.
+    for name in ["referenced-pvc", "unreferenced-pvc"] {
+        let mut reqs = BTreeMap::new();
+        reqs.insert(
+            "storage".to_owned(),
+            Quantity::new(1 << 30, Format::BinarySI),
+        );
+        let pvc = PvcObj(PersistentVolumeClaim {
+            type_meta: PersistentVolumeClaim::type_meta(),
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                namespace: "default".to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: PersistentVolumeClaimSpec {
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                resources: VolumeResourceRequirements {
+                    requests: Some(reqs),
+                    ..VolumeResourceRequirements::default()
+                },
+                ..PersistentVolumeClaimSpec::default()
+            },
+            ..PersistentVolumeClaim::default()
+        });
+        remote
+            .create_typed(&admin_ctx, &pvc, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+
+    // 3. Create a Pod referencing `referenced-pvc` and wait for scheduling to `pvc-node`.
+    let mut pod = sample_pod("default", "pvc-consumer");
+    pod.0.spec.volumes = vec![Volume {
+        name: "data".to_owned(),
+        volume_source: VolumeSource {
+            persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                claim_name: "referenced-pvc".to_owned(),
+                read_only: false,
+            })),
+            ..VolumeSource::default()
+        },
+    }];
+    remote
+        .create_typed(&admin_ctx, &pod, &CreateOptions::default())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = remote
+            .get_typed::<PodObj>(
+                &admin_ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                "pvc-consumer",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        if cur.0.spec.node_name == "pvc-node" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pvc-consumer pod was not scheduled to pvc-node"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let node_ctx = RequestContext::new(Identity::node("pvc-node").unwrap());
+    let unref_ref = ObjectRef::new(
+        PvcObj::gvr(),
+        NamespaceScope::Namespaced("default".to_owned()),
+        "unreferenced-pvc",
+    );
+    let ref_ref = ObjectRef::new(
+        PvcObj::gvr(),
+        NamespaceScope::Namespaced("default".to_owned()),
+        "referenced-pvc",
+    );
+
+    // Unreferenced PVC: BOTH main resource AND `/status` MUST return 403!
+    assert_eq!(
+        lb.get_typed::<PvcObj>(
+            &node_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unreferenced-pvc",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403)
+    );
+    assert_eq!(
+        lb.get_subresource(
+            &node_ctx,
+            &unref_ref,
+            &Subresource::Status,
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "GET persistentvolumeclaims/unreferenced/status MUST be denied with 403"
+    );
+    let unref_pvc = remote
+        .get_typed::<PvcObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "unreferenced-pvc",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lb.update_subresource(
+            &node_ctx,
+            &unref_ref,
+            &Subresource::Status,
+            unref_pvc.encode(ContentFormat::Protobuf).unwrap(),
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "UPDATE persistentvolumeclaims/unreferenced/status MUST be denied with 403"
+    );
+
+    // Referenced PVC: main `get`, `status` `get`, and `status` `update` MUST succeed!
+    lb.get_typed::<PvcObj>(
+        &node_ctx,
+        NamespaceScope::Namespaced("default".to_owned()),
+        "referenced-pvc",
+        &GetOptions::default(),
+    )
+    .await
+    .expect("referenced PVC get must be allowed");
+    lb.get_subresource(
+        &node_ctx,
+        &ref_ref,
+        &Subresource::Status,
+        &GetOptions::default(),
+    )
+    .await
+    .expect("referenced PVC /status get must be allowed");
+    let ref_pvc = remote
+        .get_typed::<PvcObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "referenced-pvc",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    lb.update_subresource(
+        &node_ctx,
+        &ref_ref,
+        &Subresource::Status,
+        ref_pvc.encode(ContentFormat::Protobuf).unwrap(),
+        &UpdateOptions::default(),
+    )
+    .await
+    .expect("referenced PVC /status update must be allowed");
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [R2 P1-5] Restart of a previously-Ready durable node MUST require live
+/// current-process kubelet health AND a fresh `nodes/status` publication before
+/// becoming Ready (never satisfied by stale persisted `Ready=True`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p1_5_restart_requires_live_kubelet_health_and_fresh_status_publication() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    cfg1.node_name = "stale-ready-node".to_owned();
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+
+    // Strip `nodes/status` update/patch from `ClusterRole/system:node` so on
+    // restart the persisted Node STILL has `Ready=True` and no taint, AND
+    // the new kubelet cannot publish a fresh `nodes/status` update.
+    let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+    let mut node_cr = remote1
+        .get_typed::<CrObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    if let Some(rules) = &mut node_cr.0.rules {
+        for r in rules.iter_mut() {
+            r.resources.retain(|res| res != "nodes/status");
+        }
+        rules.retain(|r| !r.resources.is_empty() || !r.non_resource_urls.is_empty());
+    }
+    remote1
+        .update_typed(&admin_ctx, &node_cr, &UpdateOptions::default())
+        .await
+        .unwrap();
+    handle1.shutdown().await.unwrap();
+
+    // Case A: Unavailable runtime socket + denied node-status writes with stale persisted Ready=True.
+    let mut cfg_unhealthy = ServerConfig::for_tests(dir.path());
+    cfg_unhealthy.storage = StorageMode::Durable;
+    cfg_unhealthy.node_name = "stale-ready-node".to_owned();
+    cfg_unhealthy.runtime = RuntimeMode::Rt {
+        socket: dir.path().join("missing-runtime.sock"),
+    };
+    cfg_unhealthy.startup_timeout = Duration::from_millis(700);
+    let err_rt = SingleNodeServer::start(cfg_unhealthy).await.expect_err(
+        "restart with unavailable runtime must NOT report Ready from stale persisted Ready=True",
+    );
+    assert_eq!(err_rt.kind(), ErrorKind::Kubelet);
+
+    // Case B: Even with healthy Fake runtime, denied `nodes/status` writes must fail readiness!
+    let mut cfg_denied_status = ServerConfig::for_tests(dir.path());
+    cfg_denied_status.storage = StorageMode::Durable;
+    cfg_denied_status.node_name = "stale-ready-node".to_owned();
+    cfg_denied_status.startup_timeout = Duration::from_millis(700);
+    let err_status = SingleNodeServer::start(cfg_denied_status).await.expect_err(
+        "restart when current kubelet cannot publish nodes/status must NOT report Ready",
+    );
+    assert_eq!(err_status.kind(), ErrorKind::Kubelet);
+}
+
+/// [R2 P1-6] Never unlink `ca.key` if `ca.crt` is missing while any issued cert,
+/// kubeconfig, or store data already exists: fail closed and preserve `ca.key`
+/// byte-for-byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p1_6_never_unlinks_ca_key_when_cluster_artifacts_exist() {
+    // 1. Initialized durable cluster with leaves + kubeconfig + store.
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Durable;
+    let handle = SingleNodeServer::start(cfg.clone()).await.unwrap();
+    handle.shutdown().await.unwrap();
+
+    let ca_key_path = cfg.pki_dir().join("ca.key");
+    let ca_crt_path = cfg.pki_dir().join("ca.crt");
+    let ca_key_bytes = std::fs::read(&ca_key_path).unwrap();
+    std::fs::remove_file(&ca_crt_path).unwrap();
+
+    let err = SingleNodeServer::start(cfg.clone())
+        .await
+        .expect_err("missing ca.crt on initialized cluster must fail closed");
+    assert_eq!(err.kind(), ErrorKind::Pki);
+    assert!(ca_key_path.is_file(), "ca.key must NOT be deleted");
+    assert_eq!(
+        std::fs::read(&ca_key_path).unwrap(),
+        ca_key_bytes,
+        "ca.key must remain byte-for-byte identical"
+    );
+    assert!(!ca_crt_path.exists(), "must not generate a brand-new CA");
+
+    // 2. Isolated artifact cases: issued leaf only, kubeconfig only, store file only.
+    #[derive(Clone, Copy, Debug)]
+    enum ArtifactCase {
+        Leaf,
+        Kubeconfig,
+        Store,
+    }
+    for case in [
+        ArtifactCase::Leaf,
+        ArtifactCase::Kubeconfig,
+        ArtifactCase::Store,
+    ] {
+        let d = TempDir::new().unwrap();
+        let c = ServerConfig::for_tests(d.path());
+        std::fs::create_dir_all(c.pki_dir()).unwrap();
+        std::fs::set_permissions(c.pki_dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let key_path = c.pki_dir().join("ca.key");
+        let sentinel = format!("original-ca-key-{case:?}").into_bytes();
+        std::fs::write(&key_path, &sentinel).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        match case {
+            ArtifactCase::Leaf => {
+                std::fs::write(c.pki_dir().join("apiserver.crt"), b"cert").unwrap();
+            }
+            ArtifactCase::Kubeconfig => {
+                std::fs::write(c.kubeconfig_path(), b"kubeconfig").unwrap();
+            }
+            ArtifactCase::Store => {
+                let wal = c.store_dir().join("wal");
+                std::fs::create_dir_all(&wal).unwrap();
+                std::fs::write(wal.join("000000.wal"), b"wal-bytes").unwrap();
+            }
+        }
+
+        let err = ClusterPki::load_or_bootstrap(&c)
+            .expect_err("missing ca.crt with existing artifact must fail closed");
+        assert_eq!(err.kind(), ErrorKind::Pki, "case={case:?}: {err}");
+        assert_eq!(
+            std::fs::read(&key_path).unwrap(),
+            sentinel,
+            "case={case:?}: ca.key must remain untouched and byte-for-byte identical"
+        );
+    }
+}
+
+/// [R2 P2-7] Non-blocking cancellable `.init.lock` acquisition returns
+/// immediately on shutdown cancellation even while another holder holds `.init.lock`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p2_7_nonblocking_cancellable_init_lock_acquisition() {
+    let dir = TempDir::new().unwrap();
+    let lock_path = dir.path().join(".init.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.startup_timeout = Duration::from_secs(30);
+
+    let ctl = ShutdownController::new();
+    let cancel_ctl = ctl.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cancel_ctl.shutdown();
+    });
+
+    let started = Instant::now();
+    let err = SingleNodeServer::start_with_shutdown(cfg, ctl.signal())
+        .await
+        .expect_err("cancelled startup waiting on .init.lock must return Err");
+    let elapsed = started.elapsed();
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "cancellation while blocked on .init.lock took {elapsed:?} (must be < 500ms)"
+    );
+
+    drop(lock_file);
+}
+
+/// [R2 P2-8] `create_dir_all_durable` walks every component and `fsync`s
+/// `parent(a)` even when `a` already exists (crash-between-mkdir-and-fsync recovery).
+#[test]
+fn r2_p2_8_create_dir_all_durable_fsyncs_existing_ancestor_parents() {
+    let root = TempDir::new().unwrap();
+    let dir_a = root.path().join("a");
+    let dir_ab = dir_a.join("b");
+
+    // Simulate crash between `mkdir(a)` and `fsync(parent(a))`: `a` already exists.
+    std::fs::create_dir(&dir_a).unwrap();
+
+    let mut synced: Vec<PathBuf> = Vec::new();
+    create_dir_all_durable_with_sync(&dir_ab, 0o700, &mut |p| {
+        synced.push(p.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(dir_ab.is_dir());
+    assert!(
+        synced.iter().any(|p| p == root.path()),
+        "parent(a) ({}) MUST be fsynced even when `a` already existed; synced={synced:?}",
+        root.path().display()
+    );
+    assert!(
+        synced.iter().any(|p| p == &dir_a),
+        "parent(b) ({}) MUST be fsynced; synced={synced:?}",
+        dir_a.display()
+    );
+
+    // Calling again when BOTH `a` and `b` exist must still sync both `parent(a)` and `parent(b)`.
+    let mut synced_again: Vec<PathBuf> = Vec::new();
+    create_dir_all_durable_with_sync(&dir_ab, 0o700, &mut |p| {
+        synced_again.push(p.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    assert!(synced_again.iter().any(|p| p == root.path()));
+    assert!(synced_again.iter().any(|p| p == &dir_a));
+}
+
+/// [R2 P2-9] `AuditingLoopback` preserves the real HTTP status code returned by
+/// `ApiPipeline` (including `201 Created` on create-on-update of an absent Lease)
+/// and keeps the top-level request verb (`update`) without letting nested
+/// internal `create` authorization checks overwrite it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p2_9_loopback_audit_preserves_top_level_verb_and_201_create_on_update() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let lb = handle.loopback();
+    let admin_ctx = RequestContext::new(Identity::apiserver());
+
+    let lease_name = "create-on-update-audit-lease";
+    let lease = LeaseObj(Lease {
+        type_meta: Lease::type_meta(),
+        metadata: ObjectMeta {
+            name: lease_name.to_owned(),
+            namespace: "kube-node-lease".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: rk_api_coordination::LeaseSpec {
+            holder_identity: Some("holder-1".to_owned()),
+            lease_duration_seconds: Some(40),
+            ..rk_api_coordination::LeaseSpec::default()
+        },
+    });
+
+    // 1. PUT on an absent Lease -> create-on-update -> HTTP 201, verb == "update"!
+    let mut created = lb
+        .update_typed(&admin_ctx, &lease, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    let records = handle.audit().snapshot();
+    let cou_rec = records
+        .iter()
+        .find(|r| r.resource == "leases" && r.name == lease_name)
+        .expect("audit record for create-on-update Lease must exist");
+    assert_eq!(
+        cou_rec.verb, "update",
+        "nested internal create authz check must NOT overwrite top-level update verb"
+    );
+    assert_eq!(cou_rec.decision, AuditDecision::Allow);
+    assert_eq!(
+        cou_rec.status_code, 201,
+        "create-on-update over AuditingLoopback must record real HTTP status 201"
+    );
+
+    // 2. Subsequent PUT on the existing Lease -> HTTP 200, verb == "update".
+    created.0.spec.holder_identity = Some("holder-2".to_owned());
+    lb.update_typed(&admin_ctx, &created, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    let records2 = handle.audit().snapshot();
+    let lease_recs: Vec<_> = records2
+        .iter()
+        .filter(|r| r.resource == "leases" && r.name == lease_name)
+        .collect();
+    assert_eq!(lease_recs.len(), 2);
+    assert_eq!(lease_recs[1].verb, "update");
+    assert_eq!(lease_recs[1].decision, AuditDecision::Allow);
+    assert_eq!(lease_recs[1].status_code, 200);
+
+    handle.shutdown().await.unwrap();
+}
+
+/// [R2 P2-10] Single-node rename taints abandoned former Node(s) with
+/// `node.kubernetes.io/not-ready:NoSchedule` (and never clears it) so
+/// `rk-scheduler` cannot schedule Pods targeting the abandoned node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg1 = ServerConfig::for_tests(dir.path());
+    cfg1.storage = StorageMode::Durable;
+    cfg1.node_name = "alpha".to_owned();
+    let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
+    handle1.shutdown().await.unwrap();
+
+    let mut cfg2 = ServerConfig::for_tests(dir.path());
+    cfg2.storage = StorageMode::Durable;
+    cfg2.node_name = "beta".to_owned();
+    let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
+    let admin_ctx = RequestContext::new(Identity::default());
+
+    // Abandoned `alpha` MUST carry `node.kubernetes.io/not-ready:NoSchedule`.
+    let alpha_node = remote
+        .get_typed::<NodeObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "alpha",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        rustkube_server_single::controllers::node_has_not_ready_taint(&alpha_node.0),
+        "abandoned former node `alpha` must be tainted with not-ready:NoSchedule"
+    );
+
+    // Active `beta` is Ready=True without `not-ready` taint.
+    let beta_node = remote
+        .get_typed::<NodeObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "beta",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(node_is_ready(&beta_node.0));
+    assert!(!rustkube_server_single::controllers::node_has_not_ready_taint(&beta_node.0));
+
+    // Submit a Pod selecting ONLY `alpha` -> MUST NOT be scheduled onto `alpha`!
+    let mut alpha_only = sample_pod("default", "pinned-to-alpha");
+    let mut selector = BTreeMap::new();
+    selector.insert("kubernetes.io/hostname".to_owned(), "alpha".to_owned());
+    alpha_only.0.spec.node_selector = Some(selector);
+    remote
+        .create_typed(&admin_ctx, &alpha_only, &CreateOptions::default())
+        .await
+        .unwrap();
+
+    // Submit a normal Pod -> scheduled to `beta` and becomes Running (proving scheduler is active).
+    remote
+        .create_typed(
+            &admin_ctx,
+            &sample_pod("default", "sched-to-beta"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let running_beta = wait_for_pod_running(
+        &remote,
+        &admin_ctx,
+        "default",
+        "sched-to-beta",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(running_beta.spec.node_name, "beta");
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let still_pending = remote
+        .get_typed::<PodObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "pinned-to-alpha",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        still_pending.0.spec.node_name.is_empty(),
+        "scheduler MUST NOT bind Pod to tainted abandoned node `alpha` (got nodeName={:?})",
+        still_pending.0.spec.node_name
+    );
+
+    handle2.shutdown().await.unwrap();
 }

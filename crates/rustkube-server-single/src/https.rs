@@ -86,6 +86,7 @@ struct Shared<S: KvStore> {
     authz: Arc<dyn Authorizer>,
     audit: Arc<AuditSink>,
     rbac_authoritative: Arc<AtomicBool>,
+    rbac_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
     stop: watch::Receiver<Option<Instant>>,
 }
@@ -147,6 +148,7 @@ pub(crate) fn serve_https<S>(
     authz: Arc<dyn Authorizer>,
     audit: Arc<AuditSink>,
     rbac_authoritative: Arc<AtomicBool>,
+    rbac_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
 ) -> Result<HttpsHandle, ServerError>
 where
@@ -164,6 +166,7 @@ where
         authz,
         audit,
         rbac_authoritative,
+        rbac_syncer_healthy,
         metrics_only,
         stop: stop_rx,
     });
@@ -456,6 +459,7 @@ fn handle_readyz_not_ready(
     method: Method,
     path: &str,
     accept: &str,
+    reason_detail: &str,
 ) -> (Response<ResBody>, u16, String) {
     let attrs = AuthzAttributes {
         identity,
@@ -486,14 +490,14 @@ fn handle_readyz_not_ready(
         ));
         return (resp, 403, msg);
     }
-    let body = "[-]startup failed: server not ready\nreadyz check failed\n";
+    let body = format!("[-]{reason_detail}\nreadyz check failed\n");
     let resp = full(RestResponse {
         code: 503,
         content_type: "text/plain; charset=utf-8",
-        body: body.as_bytes().to_vec(),
+        body: body.into_bytes(),
         ..RestResponse::default()
     });
-    (resp, 503, "server not ready".to_owned())
+    (resp, 503, reason_detail.to_owned())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -608,15 +612,39 @@ where
             reason,
         };
     }
-    if is_readyz_path(path) && !shared.pipeline.is_ready() {
-        let (response, status_code, reason) =
-            handle_readyz_not_ready(&*shared.authz, &identity, method, path, &accept);
-        return HandleOutcome {
-            response,
-            identity: Some(identity),
-            status_code,
-            reason,
-        };
+    if is_readyz_path(path) {
+        if !shared.pipeline.is_ready() {
+            let (response, status_code, reason) = handle_readyz_not_ready(
+                &*shared.authz,
+                &identity,
+                method,
+                path,
+                &accept,
+                "startup failed: server not ready",
+            );
+            return HandleOutcome {
+                response,
+                identity: Some(identity),
+                status_code,
+                reason,
+            };
+        }
+        if !shared.rbac_syncer_healthy.load(Ordering::Acquire) {
+            let (response, status_code, reason) = handle_readyz_not_ready(
+                &*shared.authz,
+                &identity,
+                method,
+                path,
+                &accept,
+                "rbac-syncer failed: RBAC snapshot refresh degraded",
+            );
+            return HandleOutcome {
+                response,
+                identity: Some(identity),
+                status_code,
+                reason,
+            };
+        }
     }
 
     let body = match read_body(req).await {

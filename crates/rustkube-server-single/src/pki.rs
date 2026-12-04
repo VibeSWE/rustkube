@@ -19,7 +19,7 @@ use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,11 +33,12 @@ use rk_authn::{
     parse_certificate, write_public_file_atomic, write_secret_file_atomic,
 };
 use rk_client_api::GROUP_SYSTEM_MASTERS;
+use rk_informer::ShutdownSignal;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use zeroize::Zeroizing;
 
 use crate::config::ServerConfig;
-use crate::error::{ServerError, err_io, err_pki};
+use crate::error::{ServerError, err_cancelled, err_io, err_pki};
 
 /// Admin client certificate Common Name (`CN=kubernetes-admin`).
 pub const ADMIN_COMMON_NAME: &str = "kubernetes-admin";
@@ -53,9 +54,7 @@ pub(crate) struct InitLockGuard {
     _file: File,
 }
 
-/// Acquires an exclusive `flock` on `<data-dir>/.init.lock` (`0600`, no symlink
-/// traversal) after creating `<data-dir>` durably with mode `0700`.
-pub(crate) fn acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, ServerError> {
+fn open_init_lock_file(data_dir: &Path) -> Result<(File, PathBuf), ServerError> {
     ensure_private_dir(data_dir)?;
     let lock_path = data_dir.join(".init.lock");
     match fs::symlink_metadata(&lock_path) {
@@ -70,7 +69,7 @@ pub(crate) fn acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, Server
 
     #[cfg(unix)]
     {
-        use rustix::fs::{FlockOperation, Mode, OFlags};
+        use rustix::fs::{Mode, OFlags};
 
         let fd = rustix::fs::open(
             &lock_path,
@@ -78,7 +77,31 @@ pub(crate) fn acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, Server
             Mode::RUSR | Mode::WUSR,
         )
         .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
-        let file = File::from(fd);
+        Ok((File::from(fd), lock_path))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+        Ok((file, lock_path))
+    }
+}
+
+/// Acquires an exclusive `flock` on `<data-dir>/.init.lock` (`0600`, no symlink
+/// traversal) after creating `<data-dir>` durably with mode `0700`.
+pub(crate) fn acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, ServerError> {
+    let (file, lock_path) = open_init_lock_file(data_dir)?;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::FlockOperation;
+
         loop {
             match rustix::fs::flock(&file, FlockOperation::LockExclusive) {
                 Ok(()) => return Ok(InitLockGuard { _file: file }),
@@ -95,28 +118,114 @@ pub(crate) fn acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, Server
 
     #[cfg(not(unix))]
     {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+        let _ = lock_path;
         Ok(InitLockGuard { _file: file })
     }
 }
 
-/// Creates `path` and every missing ancestor top-down with `mode`, `fsync`ing
-/// each parent directory after creating its child. Rejects symlink components
-/// along the created suffix and the target itself.
+/// Acquires `<data-dir>/.init.lock` using non-blocking `flock(LOCK_EX | LOCK_NB)`
+/// inside a cancellable async retry loop (`25ms` backoff) so `SIGINT`/`SIGTERM`
+/// cancels startup immediately even while another process holds `.init.lock`.
+pub(crate) async fn acquire_init_lock_cancellable(
+    data_dir: &Path,
+    shutdown: &mut ShutdownSignal,
+) -> Result<InitLockGuard, ServerError> {
+    if shutdown.is_triggered() {
+        return Err(err_cancelled(
+            "startup cancelled before acquiring .init.lock",
+        ));
+    }
+    let dir = data_dir.to_path_buf();
+    let (file, lock_path) = tokio::task::spawn_blocking(move || open_init_lock_file(&dir))
+        .await
+        .map_err(|e| err_io(format!("open init lock task failed: {e}")))??;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::FlockOperation;
+
+        loop {
+            if shutdown.is_triggered() {
+                return Err(err_cancelled(
+                    "startup cancelled while waiting for .init.lock",
+                ));
+            }
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(InitLockGuard { _file: file }),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    tokio::select! {
+                        () = shutdown.cancelled() => {
+                            return Err(err_cancelled(
+                                "startup cancelled while waiting for .init.lock",
+                            ));
+                        }
+                        // PERF-ALLOW(fast-polling-timer): cancellable non-blocking .init.lock retry
+                        () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+                Err(e) => {
+                    return Err(err_io(format!(
+                        "acquire non-blocking exclusive flock on {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = lock_path;
+        Ok(InitLockGuard { _file: file })
+    }
+}
+
+fn parent_dir_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            if path.is_absolute() {
+                Path::new("/")
+            } else {
+                Path::new(".")
+            }
+        })
+}
+
+/// Creates `path` and every missing ancestor top-down with `mode`, walking ALL
+/// components of `path` and `fsync`ing every component's parent directory (even
+/// for already-existing ancestors, so a retry after a crash between `mkdir(a)`
+/// and `fsync(parent(a))` still durably syncs `parent(a)`). Rejects symlink
+/// components along the path.
 pub(crate) fn create_dir_all_durable(path: &Path, mode: u32) -> Result<(), ServerError> {
+    create_dir_all_durable_with_sync(path, mode, &mut sync_dir_path)
+}
+
+/// Same as [`create_dir_all_durable`] with an injectable `sync_dir` callback
+/// (for deterministic unit testing of ancestor parent `fsync` coverage).
+///
+/// # Errors
+/// [`ServerError`] if any path component is a symlink/non-directory, cannot be
+/// created or chmodded, or `sync_dir` fails.
+pub fn create_dir_all_durable_with_sync(
+    path: &Path,
+    mode: u32,
+    sync_dir: &mut impl FnMut(&Path) -> Result<(), ServerError>,
+) -> Result<(), ServerError> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
 
-    let mut missing: Vec<PathBuf> = Vec::new();
-    let mut cur = path.to_path_buf();
-    loop {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir
+        ) {
+            continue;
+        }
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if !meta.file_type().is_dir() {
@@ -125,16 +234,45 @@ pub(crate) fn create_dir_all_durable(path: &Path, mode: u32) -> Result<(), Serve
                         cur.display()
                     )));
                 }
-                break;
+                // Always fsync this component's parent even if `cur` already existed:
+                // an earlier run may have crashed between `mkdir(cur)` and `fsync(parent(cur))`.
+                sync_dir(parent_dir_of(&cur))?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                missing.push(cur.clone());
-                match cur.parent() {
-                    Some(p) if !p.as_os_str().is_empty() && p != cur => {
-                        cur = p.to_path_buf();
-                    }
-                    _ => break,
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    builder.mode(mode);
                 }
+                #[cfg(not(unix))]
+                let _ = mode;
+
+                match builder.create(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cur).map_err(|se| {
+                            err_io(format!("stat directory {}: {se}", cur.display()))
+                        })?;
+                        if !meta.file_type().is_dir() {
+                            return Err(err_io(format!(
+                                "directory path {} is not a real directory",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(ce) => {
+                        return Err(err_io(format!("create directory {}: {ce}", cur.display())));
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(&cur, fs::Permissions::from_mode(mode)).map_err(|pe| {
+                        err_io(format!("chmod {:04o} {}: {pe}", mode, cur.display()))
+                    })?;
+                }
+                sync_dir(parent_dir_of(&cur))?;
             }
             Err(e) => {
                 return Err(err_io(format!("stat directory {}: {e}", cur.display())));
@@ -142,44 +280,6 @@ pub(crate) fn create_dir_all_durable(path: &Path, mode: u32) -> Result<(), Serve
         }
     }
 
-    for dir in missing.into_iter().rev() {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(mode);
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-
-        match builder.create(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let meta = fs::symlink_metadata(&dir)
-                    .map_err(|se| err_io(format!("stat directory {}: {se}", dir.display())))?;
-                if !meta.file_type().is_dir() {
-                    return Err(err_io(format!(
-                        "directory path {} is not a real directory",
-                        dir.display()
-                    )));
-                }
-            }
-            Err(e) => {
-                return Err(err_io(format!("create directory {}: {e}", dir.display())));
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
-                .map_err(|e| err_io(format!("chmod {:04o} {}: {e}", mode, dir.display())))?;
-        }
-        sync_parent_dir(&dir)?;
-    }
-
-    // Re-fsync the target's immediate parent even if the directory already existed
-    // (an earlier run may have crashed between mkdir and parent fsync).
-    sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -216,20 +316,6 @@ fn sync_dir_path(dir: &Path) -> Result<(), ServerError> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
-}
-
-fn sync_parent_dir(path: &Path) -> Result<(), ServerError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            if path.is_absolute() {
-                Path::new("/")
-            } else {
-                Path::new(".")
-            }
-        });
-    sync_dir_path(parent)
 }
 
 /// Verifies `path` is a regular file (NOT a symlink) with no group/world
@@ -309,7 +395,7 @@ impl ClusterPki {
         ensure_private_dir(&dir)?;
         let clock = SystemClock;
 
-        let ca = load_or_bootstrap_ca(&dir, clock)?;
+        let ca = load_or_bootstrap_ca(config, clock)?;
 
         let (dns_sans, ip_sans) = apiserver_sans(config);
         let (apiserver_cert_der, apiserver_key_pkcs8_der) =
@@ -498,12 +584,82 @@ fn path_entry_exists(path: &Path) -> Result<bool, ServerError> {
     }
 }
 
+fn has_any_non_dir_entry(root: &Path) -> Result<bool, ServerError> {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(err_io(format!("stat {}: {e}", root.display()))),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(true);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries =
+            fs::read_dir(&dir).map_err(|e| err_io(format!("read_dir {}: {e}", dir.display())))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| err_io(format!("read_dir entry in {}: {e}", dir.display())))?;
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| err_io(format!("file_type {}: {e}", path.display())))?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `true` if ANY issued PKI artifact (beyond `ca.key`), kubeconfig, or
+/// persisted store file already exists for this cluster.
+fn has_existing_cluster_artifacts(config: &ServerConfig) -> Result<bool, ServerError> {
+    let pki_dir = config.pki_dir();
+    let known_pki = [
+        "apiserver.crt",
+        "apiserver.key",
+        "admin.crt",
+        "admin.key",
+        "sa.key",
+    ];
+    for name in known_pki {
+        if path_entry_exists(&pki_dir.join(name))? {
+            return Ok(true);
+        }
+    }
+    if path_entry_exists(&pki_dir)? {
+        let entries = fs::read_dir(&pki_dir)
+            .map_err(|e| err_io(format!("read_dir {}: {e}", pki_dir.display())))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| err_io(format!("read_dir entry in {}: {e}", pki_dir.display())))?;
+            if entry.file_name() != "ca.key" {
+                return Ok(true);
+            }
+        }
+    }
+    if path_entry_exists(&config.kubeconfig_path())?
+        || path_entry_exists(&config.data_dir.join("admin.kubeconfig"))?
+    {
+        return Ok(true);
+    }
+    has_any_non_dir_entry(&config.store_dir())
+}
+
 /// Loads an existing CA (validating regular files & `0600` key perms) or
 /// bootstraps a fresh one. Recovers cleanly from an interrupted first CA
 /// bootstrap where `ca.key` was written before a crash prevented `ca.crt` from
-/// being published, while failing closed if `ca.crt` exists without `ca.key` or
-/// if an existing valid pair is malformed/insecure.
-fn load_or_bootstrap_ca(dir: &Path, clock: SystemClock) -> Result<ClusterCa, ServerError> {
+/// being published ONLY when NO issued certs, kubeconfig, or store data exist.
+/// If any cluster artifact exists while `ca.crt` is missing, FAILS CLOSED
+/// without touching or unlinking `ca.key`.
+fn load_or_bootstrap_ca(
+    config: &ServerConfig,
+    clock: SystemClock,
+) -> Result<ClusterCa, ServerError> {
+    let dir = config.pki_dir();
     let cert_path = dir.join("ca.crt");
     let key_path = dir.join("ca.key");
     let cert_exists = path_entry_exists(&cert_path)?;
@@ -513,25 +669,32 @@ fn load_or_bootstrap_ca(dir: &Path, clock: SystemClock) -> Result<ClusterCa, Ser
         (true, true) => {
             validate_public_file(&cert_path)?;
             validate_secret_file(&key_path)?;
-            ClusterCa::load_or_bootstrap(dir, &CaBootstrapConfig::default(), &clock)
+            ClusterCa::load_or_bootstrap(&dir, &CaBootstrapConfig::default(), &clock)
                 .map_err(|e| err_pki(format!("load cluster CA: {e}")))
         }
         (false, true) => {
-            // Interrupted first CA initialization (`ca.key` is always written before
-            // `ca.crt`): verify `ca.key` is not a symlink, clean up the orphan, and
-            // bootstrap a fresh CA pair.
+            if has_existing_cluster_artifacts(config)? {
+                return Err(err_pki(format!(
+                    "refusing to replace CA: {} is missing while {} and existing cluster artifacts (issued certs, kubeconfig, or store data) are present",
+                    cert_path.display(),
+                    key_path.display()
+                )));
+            }
+            // True interrupted first CA initialization (`ca.key` is always written before
+            // `ca.crt` and no cluster artifacts exist yet): verify `ca.key` is not a symlink,
+            // clean up the orphan, and bootstrap a fresh CA pair.
             validate_secret_file(&key_path)?;
             fs::remove_file(&key_path)
                 .map_err(|e| err_io(format!("remove orphan {}: {e}", key_path.display())))?;
-            sync_dir_path(dir)?;
-            ClusterCa::load_or_bootstrap(dir, &CaBootstrapConfig::default(), &clock)
+            sync_dir_path(&dir)?;
+            ClusterCa::load_or_bootstrap(&dir, &CaBootstrapConfig::default(), &clock)
                 .map_err(|e| err_pki(format!("bootstrap cluster CA after recovery: {e}")))
         }
         (true, false) => Err(err_pki(format!(
             "incomplete CA state in {}: ca.crt exists without ca.key",
             dir.display()
         ))),
-        (false, false) => ClusterCa::load_or_bootstrap(dir, &CaBootstrapConfig::default(), &clock)
+        (false, false) => ClusterCa::load_or_bootstrap(&dir, &CaBootstrapConfig::default(), &clock)
             .map_err(|e| err_pki(format!("bootstrap cluster CA: {e}"))),
     }
 }
