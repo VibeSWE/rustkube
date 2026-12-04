@@ -1230,7 +1230,7 @@
   title: API server request pipeline and built-in resource registry
   phase: 1
   track: '02'
-  status: in-progress
+  status: done
   owner: opus-5.5-fast (wave-5)
   depends_on:
   - rk-wire
@@ -1254,7 +1254,7 @@
   - fable
   - neon
   - astra
-  notes: Develop against rk-mvcc-cacher in memory; replays fixtures produced by tool-golden-recorder (dst doc §7.4).
+  notes: "Landed in d04242e (rk-apiserver + rk-api-scheduling + atomic conditional BatchOp.expect across rk-store-api/rk-mvcc-cacher/rk-raft-store/rk-dst/rk-etcd-shim; single atomic batch_txn Service ClusterIP/IPv6/NodePort/healthCheckNodePort allocation + race-free legacy orphan recovery + eviction UID pinning & PDB checks + percent-decoded watch + UTF-8 impersonation + hyper HTTP/2 TLS ingress + Loopback client; Astra 6.2 R8 approved, 184/184 crate tests, MSRV 1.85.0, 1,834/1,834 ci-tier1.sh green)."
 - id: rk-apiserver-discovery-openapi
   kind: crate
   title: Discovery (legacy + aggregated v2) and OpenAPI v2/v3 serving
