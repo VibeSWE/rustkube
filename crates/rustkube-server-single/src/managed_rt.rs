@@ -678,10 +678,17 @@ enum GroupStep {
 ///    still exists (one the scan could not see): reported as an error and
 ///    NEVER signalled again — the reaped anchor no longer pins the id.
 ///
-/// Not drained within `within`: an error; the anchor is reaped only when
-/// it has itself exited (no signal ever follows), else left unreaped.
-/// Returns the anchor's exit status when it was reaped, and `Ok` ONLY for
-/// a confirmed-empty group.
+/// The FIRST `kill(-pgid, SIGKILL)` is sent before any `/proc` scan or
+/// deadline check (right after a `WNOWAIT` peek proved the anchor still
+/// unreaped), so even a zero / already-exhausted `within` or a slow first
+/// scan never leaves a live member — possibly outside the owned cgroup —
+/// unsignalled.
+///
+/// Not drained within `within`: an error, and the anchor is NEVER reaped
+/// (even when it has itself exited): it stays a zombie that keeps `pgid`
+/// pinned, and the caller keeps the recovery record. Returns the anchor's
+/// exit status when it was reaped (only after a drained group), and `Ok`
+/// ONLY for a confirmed-empty group.
 fn stop_group_then_reap(
     anchor: &mut Child,
     pgid: i32,
@@ -700,11 +707,30 @@ fn stop_group_then_reap(
             )),
         );
     };
+    // The anchor must still be unreaped (else its pid — the pgid — may have
+    // been recycled): a `WNOWAIT` peek, never a reap and never a `/proc` scan.
+    if let Err(e) = child_exited_unreaped(pgid) {
+        return (
+            None,
+            Err(format!(
+                "waitid(anchor {pgid}, WNOWAIT): {e}; process group never signalled"
+            )),
+        );
+    }
     let deadline = Instant::now() + within;
     let mut last = String::new();
-    let mut exited = false;
+    // Safe: the anchor is unreaped, so `pgid` still names OUR group.
+    let kill_group = |last: &mut String, on_step: &mut dyn FnMut(GroupStep)| {
+        on_step(GroupStep::KillGroup);
+        match rustix::process::kill_process_group(group, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(e) => *last = format!("{last}; SIGKILL process group {pgid}: {e}"),
+        }
+    };
+    // P1-7b: unconditionally BEFORE the first scan / deadline check.
+    kill_group(&mut last, &mut *on_step);
     let drained = loop {
-        exited = match child_exited_unreaped(pgid) {
+        let exited = match child_exited_unreaped(pgid) {
             Ok(x) => x,
             Err(e) => {
                 last = format!("waitid(anchor {pgid}, WNOWAIT): {e}");
@@ -725,40 +751,31 @@ fn stop_group_then_reap(
         if Instant::now() >= deadline {
             break false;
         }
-        // Safe: the anchor is unreaped, so `pgid` still names OUR group.
-        on_step(GroupStep::KillGroup);
-        match rustix::process::kill_process_group(group, Signal::KILL) {
-            Ok(()) | Err(Errno::SRCH) => {}
-            Err(e) => last = format!("{last}; SIGKILL process group {pgid}: {e}"),
-        }
         std::thread::sleep(Duration::from_millis(10));
-    };
-    let reap = |anchor: &mut Child, on_step: &mut dyn FnMut(GroupStep)| {
-        on_step(GroupStep::ReapAnchor);
-        match anchor.try_wait() {
-            Ok(Some(s)) => Ok(s),
-            Ok(None) => Err(format!(
-                "rustkube-anchor pid {pgid} exited but was not reapable"
-            )),
-            Err(e) => Err(format!("reap rustkube-anchor: {e}")),
-        }
+        // Still safe: only a drained group (above) ever leads to the reap.
+        kill_group(&mut last, &mut *on_step);
     };
     if !drained {
-        let status = if exited {
-            reap(anchor, on_step).ok()
-        } else {
-            None
-        };
+        // P1-7a: NEVER reap here — the unreaped (possibly exited) anchor keeps
+        // `pgid` pinned while a member may still exist.
         return (
-            status,
+            None,
             Err(format!(
                 "process group {pgid} not drained within {}ms ({last}); exits unconfirmed \
-                 (kill(-{pgid}, 0) never reached ESRCH)",
+                 (kill(-{pgid}, 0) never reached ESRCH); anchor left unreaped",
                 within.as_millis()
             )),
         );
     }
-    let status = match reap(anchor, on_step) {
+    on_step(GroupStep::ReapAnchor);
+    let reaped = match anchor.try_wait() {
+        Ok(Some(s)) => Ok(s),
+        Ok(None) => Err(format!(
+            "rustkube-anchor pid {pgid} exited but was not reapable"
+        )),
+        Err(e) => Err(format!("reap rustkube-anchor: {e}")),
+    };
+    let status = match reaped {
         Ok(s) => s,
         Err(e) => return (None, Err(e)),
     };
@@ -3109,12 +3126,17 @@ mod tests {
         let stopped = stop_unpinned_anchor(&mut anchor, pgid, Duration::from_millis(300));
         let why = stopped.clone().unwrap_err();
         assert!(why.contains("ESRCH"), "{why}");
-        assert!(anchor.try_wait().unwrap().is_some(), "anchor reaped");
+        // R6 P1-7a: the timed-out stop leaves the (exited) anchor UNREAPED.
+        assert!(
+            child_exited_unreaped(pgid).unwrap(),
+            "anchor exited but left unreaped"
+        );
         let e = rollback_spawn(&cg, &run, stopped, err_server("pidfd_open: injected"));
         assert!(e.message().contains("recovery record kept"), "{e}");
         assert!(state.exists(), "exits unconfirmed: record kept");
 
         member.wait().unwrap();
+        assert!(anchor.try_wait().unwrap().is_some(), "reaped by the test");
         assert_eq!(
             rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
             Err(Errno::SRCH),
@@ -3233,6 +3255,97 @@ mod tests {
         );
     }
 
+    /// R6 P1-7b: even with an already-exhausted deadline (`Duration::ZERO`)
+    /// the stop sends `kill(-pgid, SIGKILL)` BEFORE its first `/proc` scan /
+    /// deadline check: a live member is never left unsignalled.
+    #[test]
+    fn a_zero_deadline_still_signals_the_group_before_timing_out() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut anchor = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(anchor.id()).unwrap();
+        let mut member = Command::new("sleep")
+            .arg("30")
+            .process_group(pgid)
+            .spawn()
+            .unwrap();
+        let mut steps = Vec::new();
+        let (status, r) = stop_group_then_reap(
+            &mut anchor,
+            pgid,
+            Duration::ZERO,
+            Path::new("/proc"),
+            &mut |s| steps.push(s),
+        );
+        let why = r.unwrap_err();
+        assert!(why.contains("not drained"), "{why}");
+        assert!(status.is_none(), "never reaped on timeout");
+        assert_eq!(steps.first(), Some(&GroupStep::KillGroup), "{steps:?}");
+        assert!(!steps.contains(&GroupStep::ReapAnchor), "{steps:?}");
+        assert_eq!(
+            member.wait().unwrap().signal(),
+            Some(9),
+            "the live member was SIGKILLed"
+        );
+        assert_eq!(anchor.wait().unwrap().signal(), Some(9));
+    }
+
+    /// R6 P1-7a: a stop that times out with the anchor already EXITED while
+    /// another member (our unreaped zombie) is still in the group returns an
+    /// error and leaves the anchor UNREAPED — a `WNOWAIT` peek still sees it
+    /// and the test can still reap it — so `pgid` stays kernel-pinned.
+    #[test]
+    fn a_timed_out_stop_never_reaps_the_exited_anchor() {
+        let mut anchor = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(anchor.id()).unwrap();
+        let mut member = Command::new("sleep")
+            .arg("30")
+            .process_group(pgid)
+            .spawn()
+            .unwrap();
+        let mut steps = Vec::new();
+        let (status, r) = stop_group_then_reap(
+            &mut anchor,
+            pgid,
+            Duration::from_millis(300),
+            Path::new("/proc"),
+            &mut |s| steps.push(s),
+        );
+        let why = r.unwrap_err();
+        assert!(why.contains("not drained"), "{why}");
+        assert!(why.contains("anchor exited: true"), "{why}");
+        assert!(status.is_none(), "no exit status: never reaped");
+        assert!(
+            steps.iter().all(|&s| s == GroupStep::KillGroup),
+            "neither reap nor probe on timeout: {steps:?}"
+        );
+        assert!(
+            child_exited_unreaped(pgid).unwrap(),
+            "the exited anchor is still unreaped (pgid pinned)"
+        );
+        assert_eq!(
+            rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
+            Ok(()),
+            "the group id is still held"
+        );
+        member.wait().unwrap();
+        assert!(
+            anchor.try_wait().unwrap().is_some(),
+            "the anchor is reapable after the stop returned"
+        );
+        assert_eq!(
+            rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
+            Err(Errno::SRCH)
+        );
+    }
+
     /// R5 P1-7a (probe): a group member the `/proc` scan cannot see (here a
     /// substituted, empty procfs hides our unreaped member) still makes the
     /// post-reap `kill(-pgid, 0)` succeed: the stop is NOT confirmed, and
@@ -3320,6 +3433,11 @@ mod tests {
             "the unreaped member is still in the group"
         );
         member.wait().unwrap();
+        // R6 P1-7a: the timed-out shutdown never reaped the anchor — it is
+        // still OUR zombie (pinning the pgid) until the test reaps it.
+        assert!(child_exited_unreaped(pgid).unwrap(), "anchor left unreaped");
+        rustix::process::waitpid(Pid::from_raw(pgid), rustix::process::WaitOptions::empty())
+            .unwrap();
         assert_eq!(
             rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
             Err(Errno::SRCH)

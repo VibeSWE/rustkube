@@ -273,6 +273,8 @@ pub struct Rt {
 pub const SOCKET_NAME: &str = "rt.sock";
 /// Name of the journal directory inside the run dir.
 pub const JOURNAL_DIR: &str = "journal";
+/// Sandbox ns-pin parent directory inside the run dir (see [`crate::ids::sandbox_dir`]).
+pub const SANDBOXES_DIR: &str = "sandboxes";
 
 /// Pins the run dir ([`crate::journal::prepare_private_dir`]: created `0700`
 /// when missing, else it must already be OUR private `0700` directory — an
@@ -344,7 +346,7 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
             rt.cfg.cgroup_parent.display()
         );
     }
-    rt.recover()?;
+    rt.recover(run_dir_fd.as_fd())?;
     rt.bind_api(&run_dir_fd)?;
     emit!(
         "RK rt ready gen={} pid={pid} containers={} head_seq={} socket={} took_ms={}",
@@ -524,8 +526,12 @@ impl Rt {
         }
     }
 
+    /// Startup recovery. Every run-dir entry it touches (`sandboxes/`) is
+    /// reached through the PINNED `run_dir_fd` (see [`open_run_dir`]), never
+    /// by re-walking `cfg.run_dir`: a replacement put at that path after the
+    /// pin is never swept.
     #[allow(clippy::too_many_lines)]
-    fn recover(&mut self) -> io::Result<()> {
+    fn recover(&mut self, run_dir_fd: BorrowedFd<'_>) -> io::Result<()> {
         let t0 = Instant::now();
         self.anchor_send_sync(&Msg::bare(Op::Hello), &[], ANCHOR_TIMEOUT)?;
         let mut entries = Vec::new();
@@ -630,7 +636,7 @@ impl Rt {
             );
             self.append(EventKind::ContainerExited { id: *id, exit })?;
         }
-        let orphan_sandboxes = self.sweep_orphan_sandboxes();
+        let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
         let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
         // Crash-window exits resolve now (bounded by the pending deadline).
         let pending: Vec<usize> = (0..self.slots.len()).collect();
@@ -662,21 +668,40 @@ impl Rt {
     /// Removes `<run_dir>/sandboxes/<pod>` directories (unpinning their namespaces)
     /// and pod cgroups that the journal does not know: leftovers of a crash inside
     /// `CreateSandbox` between pinning and journaling. Returns how many were swept.
-    fn sweep_orphan_sandboxes(&mut self) -> u32 {
-        let dir = self.cfg.run_dir.join("sandboxes");
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+    ///
+    /// Strictly fd-relative to the PINNED run dir: `sandboxes/` is opened with
+    /// `openat(run_dir_fd, O_DIRECTORY | O_NOFOLLOW)` (`ENOENT`: nothing to
+    /// sweep), each orphan with `openat(sandboxes_fd, <pod>, ..)`, its pins are
+    /// detached through that pod fd ([`crate::launch::unpin_sandbox_at`]) and
+    /// it is removed with `unlinkat(sandboxes_fd, <pod>, AT_REMOVEDIR)` —
+    /// `cfg.run_dir` is never walked again.
+    fn sweep_orphan_sandboxes(&mut self, run_dir_fd: BorrowedFd<'_>) -> u32 {
+        use rustix::fs::{AtFlags, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sandboxes = match rustix::fs::openat(run_dir_fd, SANDBOXES_DIR, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return 0,
+            Err(e) => {
+                emit!("RK rt orphan_sandbox_sweep_skipped error=\"{e}\"");
+                return 0;
+            }
+        };
+        let Ok(rd) = rustix::fs::Dir::read_from(&sandboxes) else {
             return 0;
         };
+        let orphans: Vec<PodUid> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().ok().and_then(PodUid::new))
+            .filter(|pod| !self.journal.state().sandboxes.contains_key(pod))
+            .collect();
         let mut n = 0;
-        for e in rd.flatten() {
-            let Some(pod) = e.file_name().to_str().and_then(PodUid::new) else {
-                continue;
+        for pod in orphans {
+            let unpinned = match rustix::fs::openat(&sandboxes, pod.as_str(), flags, Mode::empty())
+            {
+                Ok(pod_fd) => crate::launch::unpin_sandbox_at(pod_fd.as_fd()),
+                Err(_) => continue,
             };
-            if self.journal.state().sandboxes.contains_key(&pod) {
-                continue;
-            }
-            let unpinned = crate::launch::unpin_sandbox(&e.path());
-            let _ = std::fs::remove_dir(e.path());
+            let _ = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
             if self.cfg.isolation == Isolation::Full {
                 if let Ok(cg) = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, &pod) {
                     self.remove_pod_cgroup(pod.clone(), cg);
@@ -1460,6 +1485,73 @@ mod tests {
                 "{bad:?}"
             );
         }
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&tdir);
+    }
+
+    /// R6 P1-5/P1-6: startup `recover()` sweeps orphan sandboxes strictly
+    /// through the PINNED run-dir fd. The run dir is pinned, then renamed
+    /// aside and a replacement — holding a live-looking sandbox pin entry
+    /// under the SAME pod name as the original's orphan, plus another one —
+    /// is put at `cfg.run_dir`: recovery removes ONLY the original's orphan
+    /// and never touches (or deletes) anything in the replacement.
+    #[test]
+    fn recover_sweeps_orphan_sandboxes_only_inside_the_pinned_run_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!(
+            "rk-rt-pinned-recover-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let run = base.join("run");
+        let original = base.join("run-original");
+        let pin_entry = |root: &Path, pod: &str| {
+            let d = root.join(SANDBOXES_DIR).join(pod);
+            std::fs::create_dir_all(&d).unwrap();
+            for (ns, _) in crate::launch::SANDBOX_NAMESPACES {
+                std::fs::write(d.join(ns), b"").unwrap();
+            }
+            d
+        };
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        pin_entry(&run, "orphan-pod");
+        let run_fd = crate::journal::prepare_private_dir(&run).unwrap();
+        // Replaced after the pin.
+        std::fs::rename(&run, &original).unwrap();
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let decoy_same = pin_entry(&run, "orphan-pod");
+        let decoy_live = pin_entry(&run, "live-pod");
+
+        let (mut rt, peer, tdir) = testkit::rt("pinned-recover");
+        rt.cfg.run_dir = run.clone();
+        // The anchor replays nothing: just `End`.
+        wire::send(&peer, &Msg::bare(Op::End), &[]).unwrap();
+        rt.recover(run_fd.as_fd()).unwrap();
+
+        let orphan_in_original = original.join(SANDBOXES_DIR).join("orphan-pod");
+        assert!(
+            !orphan_in_original.exists(),
+            "the pinned run dir's orphan was swept"
+        );
+        assert!(
+            original.join(SANDBOXES_DIR).is_dir(),
+            "only the orphan goes"
+        );
+        for d in [&decoy_same, &decoy_live] {
+            assert!(d.is_dir(), "replacement entry {} kept", d.display());
+            for (ns, _) in crate::launch::SANDBOX_NAMESPACES {
+                assert!(d.join(ns).is_file(), "replacement pin {ns} untouched");
+            }
+        }
+
+        // No `sandboxes/` at all in the pinned dir: nothing to sweep.
+        std::fs::remove_dir(original.join(SANDBOXES_DIR)).unwrap();
+        assert_eq!(rt.sweep_orphan_sandboxes(run_fd.as_fd()), 0);
+        assert!(decoy_same.is_dir() && decoy_live.is_dir());
         drop(rt);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&tdir);

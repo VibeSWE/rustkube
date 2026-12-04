@@ -1655,6 +1655,25 @@ pub fn unpin_sandbox(dir: &Path) -> usize {
     n
 }
 
+/// [`unpin_sandbox`] strictly through the PINNED sandbox directory `dir`
+/// (never a pathname walk from the run dir): each nsfs bind mount is
+/// detached through `/proc/self/fd/<dir>/<ns>` — the magic link resolves to
+/// the pinned directory itself — and its pin file removed with
+/// `unlinkat(dir, <ns>)`. Returns how many namespaces were unmounted.
+pub fn unpin_sandbox_at(dir: BorrowedFd<'_>) -> usize {
+    use std::os::fd::AsRawFd as _;
+    let mut n = 0;
+    for (name, _) in SANDBOX_NAMESPACES {
+        let p = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+        if rustix::mount::unmount(p.as_str(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok()
+        {
+            n += 1;
+        }
+        let _ = rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty());
+    }
+    n
+}
+
 /// Binary entry point: dispatches on the mode word; returns the process exit code.
 #[must_use]
 pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
