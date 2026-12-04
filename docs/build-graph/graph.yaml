@@ -686,7 +686,7 @@
   title: rustkube-anchor + rustkube-rt + rustkube-launch
   phase: 1
   track: '07'
-  status: in-progress
+  status: done
   depends_on:
   - spike-runtime-3proc
   soft_after: []
@@ -701,7 +701,7 @@
   - fable
   - neon
   - astra
-  notes: rustkube-anchor and rustkube-rt are separate crates collapsed into one node (same phase, no independent consumer).
+  notes: "Landed in 4015a31 (Astra R4 APPROVE): rustkube-anchor + rustkube-rt + rustkube-launch, continuous PR_SET_DUMPABLE=0 across setgid/setuid/execve (verified w/ fs.suid_dumpable=1), alloc-free post-fork exec child (tests/alloc.rs), 129/129 nextest + 8/8 privileged Linux 7.0.0 E2E (27/27 crash-adopted, 5.05 MiB combined RSS, PIDFD_INFO_EXIT OOMKilled); rk-runtime-spike retired from default-members & Tier-1 CI."
   owner: opus-5.5 (wave-3)
 - id: rustkube-oci
   kind: crate
