@@ -14,13 +14,17 @@
 //!    `Status` (unauthenticated callers were already rejected with `401` by
 //!    the server's authenticator).
 //! 2. **Validate** the method (`405`), `dryRun` (refused with `400` on every
-//!    connect route, upstream `ConnectResource`), the HTTP/1.1 upgrade
+//!    connect route, upstream `ConnectResource`, before even the target name
+//!    is validated), the HTTP/1.1 upgrade
 //!    (`Upgrade: websocket` with `Sec-WebSocket-Version: 13`, a 16-byte key
 //!    and a subprotocol offer, or `Upgrade: SPDY/3.1`; a non-upgrade stream
 //!    request is a `400`) and decode the options query ([`options`]).
 //! 3. **Admit** (every connect route, not `pods/log`): mutating then
 //!    validating `CONNECT` admission through the pipeline's configured chain
-//!    and plugins, with the decoded options kind (`PodExecOptions`, …).
+//!    and plugins, with the decoded options object (`PodExecOptions` with
+//!    its `command` / `container` / stream flags, `PodPortForwardOptions`,
+//!    `*ProxyOptions` with the `path`, …); whatever a mutating plugin left in
+//!    it is what every later step uses.
 //! 4. **Resolve** the target from storage ([`target`]): the Pod (`404`),
 //!    its container (sole container by default, `400` when ambiguous), its
 //!    node (`400` when unscheduled; `pods/log` answers `204`), the Node's
@@ -80,6 +84,8 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
+use rk_admission::ConnectOptions;
+use rk_api_core::{NodeProxyOptions, PodProxyOptions, ServiceProxyOptions};
 use rk_api_meta::Status;
 use rk_client_api::Identity;
 use rk_store_api::KvStore;
@@ -130,18 +136,71 @@ enum Decoded {
     Log(LogOptions),
     Stream(StreamOptions),
     PortForward(PortForwardOptions),
-    /// `*ProxyOptions` (the path travels in the URL).
-    Proxy,
+    /// `*ProxyOptions`: the backend path (the URL rest after `…/proxy/`,
+    /// without its leading `/`, like upstream's joined request parts).
+    Proxy {
+        path: String,
+    },
 }
 
 impl Decoded {
-    fn parse(kind: ProxyKind, q: &Query, name: &str) -> ApiResult<Self> {
+    fn parse(kind: ProxyKind, q: &Query, route: &ProxyRoute) -> ApiResult<Self> {
         Ok(match kind {
-            ProxyKind::PodLog => Self::Log(LogOptions::parse(q, name)?),
+            ProxyKind::PodLog => Self::Log(LogOptions::parse(q, route.target()?.name)?),
             ProxyKind::PodExec => Self::Stream(StreamOptions::parse(q, true)?),
             ProxyKind::PodAttach => Self::Stream(StreamOptions::parse(q, false)?),
             ProxyKind::PodPortForward => Self::PortForward(PortForwardOptions::parse(q)?),
-            ProxyKind::PodProxy | ProxyKind::ServiceProxy | ProxyKind::NodeProxy => Self::Proxy,
+            ProxyKind::PodProxy | ProxyKind::ServiceProxy | ProxyKind::NodeProxy => Self::Proxy {
+                path: route
+                    .rest
+                    .strip_prefix('/')
+                    .unwrap_or(&route.rest)
+                    .to_owned(),
+            },
+        })
+    }
+
+    /// The `CONNECT` admission object of a connect route (`None` for
+    /// `pods/log`, which is not admitted).
+    fn to_connect(&self, kind: ProxyKind) -> Option<ConnectOptions> {
+        Some(match (kind, self) {
+            (ProxyKind::PodExec, Self::Stream(o)) => o.to_connect(true),
+            (ProxyKind::PodAttach, Self::Stream(o)) => o.to_connect(false),
+            (ProxyKind::PodPortForward, Self::PortForward(o)) => o.to_connect(),
+            (ProxyKind::PodProxy, Self::Proxy { path: p }) => {
+                ConnectOptions::PodProxy(PodProxyOptions {
+                    type_meta: options::type_meta("PodProxyOptions"),
+                    path: p.clone(),
+                })
+            }
+            (ProxyKind::ServiceProxy, Self::Proxy { path: p }) => {
+                ConnectOptions::ServiceProxy(ServiceProxyOptions {
+                    type_meta: options::type_meta("ServiceProxyOptions"),
+                    path: p.clone(),
+                })
+            }
+            (ProxyKind::NodeProxy, Self::Proxy { path: p }) => {
+                ConnectOptions::NodeProxy(NodeProxyOptions {
+                    type_meta: options::type_meta("NodeProxyOptions"),
+                    path: p.clone(),
+                })
+            }
+            _ => return None,
+        })
+    }
+
+    /// The admitted (possibly mutated) options, re-validated.
+    fn from_connect(o: ConnectOptions) -> ApiResult<Self> {
+        Ok(match o {
+            o @ (ConnectOptions::PodExec(_) | ConnectOptions::PodAttach(_)) => {
+                Self::Stream(StreamOptions::from_connect(o)?)
+            }
+            o @ ConnectOptions::PodPortForward(_) => {
+                Self::PortForward(PortForwardOptions::from_connect(o)?)
+            }
+            ConnectOptions::PodProxy(PodProxyOptions { path, .. })
+            | ConnectOptions::ServiceProxy(ServiceProxyOptions { path, .. })
+            | ConnectOptions::NodeProxy(NodeProxyOptions { path, .. }) => Self::Proxy { path },
         })
     }
 }
@@ -164,6 +223,7 @@ pub struct NodeProxy {
     preferred_address_types: Vec<String>,
     default_kubelet_port: u16,
     tunnel_idle: Duration,
+    close_grace: Duration,
     tunnels: Arc<TunnelCount>,
 }
 
@@ -203,6 +263,7 @@ impl NodeProxy {
             preferred_address_types,
             default_kubelet_port,
             tunnel_idle: cfg.tunnel_idle_timeout,
+            close_grace: cfg.stream_close_grace,
             tunnels: Arc::new(TunnelCount::default()),
         })
     }
@@ -231,18 +292,19 @@ impl NodeProxy {
                 verb_for(&method),
             ));
         }
-        validate_names(&route)?;
         let raw_query = req.uri().query().unwrap_or("").to_owned();
         let query = Query::parse(&raw_query)?;
+        // Before any name validation: `…/BadName/exec?dryRun=All` is a `400`.
         if route.kind.is_connect() && query.has("dryRun") {
             return Err(ApiError::bad_request("dryRun is not supported"));
         }
+        validate_names(&route)?;
         let upgrade = upgrade_of(&req, route.kind)?;
         if route.kind.is_streaming() && upgrade.is_none() {
             return Err(ApiError::bad_request("Upgrade request required"));
         }
-        let opts = Decoded::parse(route.kind, &query, route.target()?.name)?;
-        if route.kind.is_connect() {
+        let mut opts = Decoded::parse(route.kind, &query, &route)?;
+        if let Some(connect) = opts.to_connect(route.kind) {
             let def = match route.kind {
                 ProxyKind::ServiceProxy => &registry::SERVICES,
                 ProxyKind::NodeProxy => &registry::NODES,
@@ -253,7 +315,11 @@ impl NodeProxy {
                 route.id.as_str(),
                 route.kind.subresource(),
             );
-            Box::pin(p.admit_connect(def, target, route.kind.options_kind(), identity)).await?;
+            // The admitted (possibly mutated) options drive everything that
+            // follows: container selection, the kubelet path / query, the
+            // channel set, the forwarded ports and the proxied path.
+            let admitted = Box::pin(p.admit_connect(def, target, connect, identity)).await?;
+            opts = Decoded::from_connect(admitted)?;
         }
         let Some(loc) = Box::pin(self.locate(p, &route, &opts, &raw_query)).await? else {
             // `pods/log` of a pod without `spec.nodeName`: no content.
@@ -446,15 +512,16 @@ impl NodeProxy {
             .filter(|p| p.supports_spdy())
             .ok_or_else(|| bad_gateway("backend chose an unknown stream protocol"))?;
         let channels = opts.channels();
+        let close_grace = self.close_grace;
         self.spawn_tunnel(client_upgrade, stop, move |client, stop, idle| {
             translate::exec(
                 client,
                 TokioIo::new(upstream),
-                ws,
-                spdy,
+                (ws, spdy),
                 channels,
                 stop,
                 idle,
+                close_grace,
             )
         });
         Ok(ws_accept(key, Some(ws.name())))
@@ -593,7 +660,7 @@ impl NodeProxy {
                 let path = format!("/portForward/{ns}/{}", snp.name);
                 kubelet(k, with_query(path, &o.kubelet_query()))
             }
-            (ProxyKind::PodProxy, Decoded::Proxy) => {
+            (ProxyKind::PodProxy, Decoded::Proxy { path }) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
                 target::guard_host_network(&pod, allow)?;
                 let (ip, port) = target::pod_proxy_target(&pod, snp.scheme, snp.port)?;
@@ -605,11 +672,11 @@ impl NodeProxy {
                     port,
                     proxyable_only: true,
                 };
-                let path = headers::clean_path(&route.rest)?;
+                let path = headers::clean_path(&format!("/{path}"))?;
                 let prefix = format!("/api/v1/namespaces/{ns}/pods/{}/proxy", route.id);
                 backend(up, with_query(path, raw_query), prefix)
             }
-            (ProxyKind::ServiceProxy, Decoded::Proxy) => {
+            (ProxyKind::ServiceProxy, Decoded::Proxy { path }) => {
                 let (ip, port) = target::service_target(p, ns, snp.name, snp.port, allow).await?;
                 let up = Upstream {
                     via: Via::Backend {
@@ -619,14 +686,14 @@ impl NodeProxy {
                     port,
                     proxyable_only: true,
                 };
-                let path = headers::clean_path(&route.rest)?;
+                let path = headers::clean_path(&format!("/{path}"))?;
                 let prefix = format!("/api/v1/namespaces/{ns}/services/{}/proxy", route.id);
                 backend(up, with_query(path, raw_query), prefix)
             }
-            (ProxyKind::NodeProxy, Decoded::Proxy) => {
+            (ProxyKind::NodeProxy, Decoded::Proxy { path }) => {
                 let k = self.kubelet_of(p, snp.name).await?;
                 let up = target::node_proxy_target((k.host, k.port), snp.scheme, snp.port)?;
-                let path = headers::clean_path(&route.rest)?;
+                let path = headers::clean_path(&format!("/{path}"))?;
                 let prefix = format!("/api/v1/nodes/{}/proxy", route.id);
                 backend(up, with_query(path, raw_query), prefix)
             }
@@ -700,6 +767,20 @@ fn validate_names(route: &ProxyRoute) -> ApiResult<()> {
 
 fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
+}
+
+/// A response field that must appear at most once (`Sec-WebSocket-Accept`,
+/// `Sec-WebSocket-Protocol`, `X-Stream-Protocol-Version` in a `101`):
+/// repeated lines are a `502`, never "first one wins".
+fn single_header<'a>(h: &'a HeaderMap, name: &str) -> ApiResult<Option<&'a str>> {
+    let mut all = h.get_all(name).iter();
+    let first = all.next();
+    if all.next().is_some() {
+        return Err(bad_gateway(format_args!(
+            "backend 101 Switching Protocols repeats {name}"
+        )));
+    }
+    Ok(first.and_then(|v| v.to_str().ok()).map(str::trim))
 }
 
 /// Step 2: the HTTP/1.1 upgrade the client asked for (`None` for a plain
@@ -901,10 +982,10 @@ fn verify_switch(offered: &Upgrade, h: &HeaderMap, streaming: bool) -> ApiResult
                 return Err(bad_gateway("backend switched to an unexpected protocol"));
             }
             let want = rk_stream::ws::handshake::accept_key(key);
-            if header_str(h, "sec-websocket-accept") != Some(want.as_str()) {
+            if single_header(h, "sec-websocket-accept")? != Some(want.as_str()) {
                 return Err(bad_gateway("backend sent an invalid Sec-WebSocket-Accept"));
             }
-            match header_str(h, "sec-websocket-protocol") {
+            match single_header(h, "sec-websocket-protocol")? {
                 Some(chosen) if protocols.iter().any(|p| p == chosen) => {}
                 Some(_) => {
                     return Err(bad_gateway(
@@ -921,7 +1002,7 @@ fn verify_switch(offered: &Upgrade, h: &HeaderMap, streaming: bool) -> ApiResult
             if !proto.eq_ignore_ascii_case(rk_stream::spdy::UPGRADE_PROTOCOL) {
                 return Err(bad_gateway("backend switched to an unexpected protocol"));
             }
-            match header_str(h, STREAM_PROTOCOL) {
+            match single_header(h, STREAM_PROTOCOL)? {
                 Some(chosen) if protocols.is_empty() || protocols.iter().any(|p| p == chosen) => {}
                 Some(_) => {
                     return Err(bad_gateway(
@@ -1115,6 +1196,27 @@ mod tests {
             "sec-websocket-protocol",
             HeaderValue::from_static("v4.channel.k8s.io"),
         );
+        // Repeated accept / subprotocol lines are refused, even when the
+        // first one is valid.
+        h.insert(
+            "sec-websocket-accept",
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        assert!(verify_switch(&ws, &h, true).is_ok());
+        h.append(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("v5.channel.k8s.io"),
+        );
+        assert_eq!(verify_switch(&ws, &h, true).unwrap_err().code(), 502);
+        h.insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        h.append(
+            "sec-websocket-accept",
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        assert_eq!(verify_switch(&ws, &h, true).unwrap_err().code(), 502);
         h.insert("sec-websocket-accept", HeaderValue::from_static("bm9wZQ=="));
         assert_eq!(verify_switch(&ws, &h, true).unwrap_err().code(), 502);
         let spdy = Upgrade::Spdy {
@@ -1128,6 +1230,11 @@ mod tests {
             HeaderValue::from_static("v4.channel.k8s.io"),
         );
         assert!(verify_switch(&spdy, &h, true).is_ok());
+        h.append(
+            STREAM_PROTOCOL,
+            HeaderValue::from_static("v4.channel.k8s.io"),
+        );
+        assert_eq!(verify_switch(&spdy, &h, true).unwrap_err().code(), 502);
         h.remove(STREAM_PROTOCOL);
         assert_eq!(verify_switch(&spdy, &h, true).unwrap_err().code(), 502);
         assert!(verify_switch(&spdy, &h, false).is_ok());

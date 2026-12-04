@@ -2,7 +2,9 @@
 //! `PodPortForwardOptions` query decoding and validation, and their kubelet
 //! query encodings (upstream `pod.LogLocation` / `streamParams`).
 
-use rk_api_meta::{Status, Time};
+use rk_admission::ConnectOptions;
+use rk_api_core::{PodAttachOptions, PodExecOptions, PodPortForwardOptions};
+use rk_api_meta::{Status, Time, TypeMeta};
 
 use super::route::hex;
 use crate::error::{ApiError, ApiResult};
@@ -15,6 +17,20 @@ pub const MAX_QUERY_PAIRS: usize = 256;
 pub const MAX_COMMAND_ARGS: usize = 128;
 /// Most ports accepted for one `portforward` (kubelet WebSocket channel cap).
 pub const MAX_PORTS: usize = 127;
+
+/// `apiVersion: v1`, `kind: <kind>`.
+pub(crate) fn type_meta(kind: &str) -> TypeMeta {
+    TypeMeta {
+        api_version: "v1".to_owned(),
+        kind: kind.to_owned(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn admitted_kind_mismatch() -> ApiError {
+    ApiError::internal("node proxy: admitted options do not match the route")
+}
 
 /// A decoded `application/x-www-form-urlencoded` query.
 #[derive(Debug, Default)]
@@ -287,11 +303,6 @@ impl StreamOptions {
             stderr: q.bool("stderr"),
             tty: q.bool("tty"),
         };
-        if !(o.stdin || o.stdout || o.stderr) {
-            return Err(ApiError::bad_request(
-                "you must specify at least 1 of stdin, stdout, stderr",
-            ));
-        }
         if exec {
             for arg in q.get_all("command") {
                 if o.command.len() == MAX_COMMAND_ARGS {
@@ -299,13 +310,83 @@ impl StreamOptions {
                 }
                 o.command.push(arg.to_owned());
             }
-            if o.command.is_empty() {
-                return Err(ApiError::bad_request(
-                    "you must specify at least one command for the container",
-                ));
-            }
         }
+        o.validate(exec)?;
         Ok(o)
+    }
+
+    fn validate(&self, exec: bool) -> ApiResult<()> {
+        if !(self.stdin || self.stdout || self.stderr) {
+            return Err(ApiError::bad_request(
+                "you must specify at least 1 of stdin, stdout, stderr",
+            ));
+        }
+        if exec && self.command.is_empty() {
+            return Err(ApiError::bad_request(
+                "you must specify at least one command for the container",
+            ));
+        }
+        if self.command.len() > MAX_COMMAND_ARGS {
+            return Err(ApiError::bad_request("too many command arguments"));
+        }
+        Ok(())
+    }
+
+    /// The `CONNECT` admission object: `PodExecOptions` (`exec`) or
+    /// `PodAttachOptions`, with every decoded field.
+    pub(crate) fn to_connect(&self, exec: bool) -> ConnectOptions {
+        let container = self.container.clone().unwrap_or_default();
+        if exec {
+            ConnectOptions::PodExec(PodExecOptions {
+                type_meta: type_meta("PodExecOptions"),
+                stdin: self.stdin,
+                stdout: self.stdout,
+                stderr: self.stderr,
+                tty: self.tty,
+                container,
+                command: Some(self.command.clone()),
+            })
+        } else {
+            ConnectOptions::PodAttach(PodAttachOptions {
+                type_meta: type_meta("PodAttachOptions"),
+                stdin: self.stdin,
+                stdout: self.stdout,
+                stderr: self.stderr,
+                tty: self.tty,
+                container,
+            })
+        }
+    }
+
+    /// The admitted (possibly mutated) options, re-validated like the query.
+    pub(crate) fn from_connect(o: ConnectOptions) -> ApiResult<Self> {
+        let (exec, out) = match o {
+            ConnectOptions::PodExec(e) => (
+                true,
+                Self {
+                    container: Some(e.container).filter(|c| !c.is_empty()),
+                    command: e.command.unwrap_or_default(),
+                    stdin: e.stdin,
+                    stdout: e.stdout,
+                    stderr: e.stderr,
+                    tty: e.tty,
+                },
+            ),
+            ConnectOptions::PodAttach(a) => (
+                false,
+                Self {
+                    container: Some(a.container).filter(|c| !c.is_empty()),
+                    command: Vec::new(),
+                    stdin: a.stdin,
+                    stdout: a.stdout,
+                    stderr: a.stderr,
+                    tty: a.tty,
+                },
+            ),
+            _ => return Err(admitted_kind_mismatch()),
+        };
+        out.validate(exec)?;
+        Ok(out)
     }
 
     /// The channel set of this exchange (stream translation).
@@ -367,6 +448,36 @@ impl PortForwardOptions {
                 ports.push(port);
             }
         }
+        Ok(Self { ports })
+    }
+
+    /// The `CONNECT` admission object (`PodPortForwardOptions`).
+    pub(crate) fn to_connect(&self) -> ConnectOptions {
+        ConnectOptions::PodPortForward(PodPortForwardOptions {
+            type_meta: type_meta("PodPortForwardOptions"),
+            ports: self.ports.iter().map(|&p| i32::from(p)).collect(),
+        })
+    }
+
+    /// The admitted (possibly mutated) ports, re-validated like the query.
+    pub(crate) fn from_connect(o: ConnectOptions) -> ApiResult<Self> {
+        let ConnectOptions::PodPortForward(o) = o else {
+            return Err(admitted_kind_mismatch());
+        };
+        if o.ports.len() > MAX_PORTS {
+            return Err(ApiError::bad_request("too many ports"));
+        }
+        let ports = o
+            .ports
+            .iter()
+            .map(|&p| {
+                u16::try_from(p).ok().filter(|&p| p != 0).ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "invalid port {p}: must be between 1 and 65535, inclusive"
+                    ))
+                })
+            })
+            .collect::<ApiResult<Vec<u16>>>()?;
         Ok(Self { ports })
     }
 
@@ -483,6 +594,55 @@ mod tests {
         let a = StreamOptions::parse(&q("stdout=1&container=x&command=ignored"), false).unwrap();
         assert_eq!(a.kubelet_query(), "output=1");
         assert_eq!(a.container.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn connect_options_round_trip_and_revalidate() {
+        let o =
+            StreamOptions::parse(&q("command=ls&command=-l&stdout=1&container=c"), true).unwrap();
+        let mut c = o.to_connect(true);
+        let ConnectOptions::PodExec(e) = &c else {
+            panic!("{c:?}")
+        };
+        assert_eq!(e.type_meta.kind, "PodExecOptions");
+        assert_eq!(e.type_meta.api_version, "v1");
+        assert_eq!(
+            e.command.as_deref(),
+            Some(&["ls".to_owned(), "-l".to_owned()][..])
+        );
+        assert_eq!(e.container, "c");
+        assert!(e.stdout && !e.stdin);
+        assert_eq!(StreamOptions::from_connect(c.clone()).unwrap(), o);
+        if let ConnectOptions::PodExec(e) = &mut c {
+            e.command = Some(Vec::new());
+        }
+        assert_eq!(StreamOptions::from_connect(c).unwrap_err().code(), 400);
+        let a = StreamOptions::parse(&q("stdin=1"), false).unwrap();
+        let ConnectOptions::PodAttach(mut pa) = a.to_connect(false) else {
+            panic!("attach")
+        };
+        assert!(pa.container.is_empty());
+        pa.container = "b".to_owned();
+        let back = StreamOptions::from_connect(ConnectOptions::PodAttach(pa.clone())).unwrap();
+        assert_eq!(back.container.as_deref(), Some("b"));
+        pa.stdin = false;
+        assert!(StreamOptions::from_connect(ConnectOptions::PodAttach(pa)).is_err());
+
+        let p = PortForwardOptions::parse(&q("ports=80,443")).unwrap();
+        let ConnectOptions::PodPortForward(mut pf) = p.to_connect() else {
+            panic!("pf")
+        };
+        assert_eq!(pf.ports, [80, 443]);
+        pf.ports.push(8080);
+        let back = PortForwardOptions::from_connect(ConnectOptions::PodPortForward(pf.clone()));
+        assert_eq!(back.unwrap().ports, [80, 443, 8080]);
+        for bad in [0, -1, 65536] {
+            let mut pf = pf.clone();
+            pf.ports = vec![bad];
+            assert!(PortForwardOptions::from_connect(ConnectOptions::PodPortForward(pf)).is_err());
+        }
+        assert!(PortForwardOptions::from_connect(p.to_connect()).is_ok());
+        assert!(StreamOptions::from_connect(p.to_connect()).is_err());
     }
 
     #[test]

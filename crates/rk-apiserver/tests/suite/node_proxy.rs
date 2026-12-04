@@ -13,8 +13,12 @@
 //! upstream request), strict upstream `101` validation (`502`),
 //! `pods|services|nodes/proxy` (credential / `X-Remote-*` / hop-by-hop
 //! stripping, CORS policy dropped, `Location` rewrite, bare-root `301`,
-//! `hostNetwork` refusal), `dryRun` refusal and `CONNECT` admission before
-//! any lookup or dial, discovery / OpenAPI advertising the connect
+//! `hostNetwork` refusal, a backend that stops reading an upload → prompt
+//! `504`), `dryRun` refusal (even ahead of name validation) and `CONNECT`
+//! admission over the decoded options before any lookup or dial (validators
+//! inspect `command`; mutated `command` / `container` / `path` reach the
+//! kubelet and backend), translated port-forward uploads after the backend
+//! half-closed first, discovery / OpenAPI advertising the connect
 //! subresources only with the node proxy, kubelet serving-certificate
 //! verification (untrusted CA, mismatched SAN → `502`, nothing leaked), the
 //! apiserver's kubelet client certificate being required by the kubelet,
@@ -36,7 +40,9 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1 as client_http1;
 use hyper_util::rt::TokioIo;
-use rk_admission::{AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation};
+use rk_admission::{
+    AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, ConnectOptions,
+};
 use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule, RoleRef, Subject};
 use rk_apiserver::{
@@ -491,10 +497,26 @@ async fn counting_relay(target: u16) -> (u16, Arc<AtomicUsize>) {
     (port, accepts)
 }
 
-/// Records every `CONNECT` admission (`resource/subresource:OptionsKind`)
-/// and denies any connect to an object named `guarded`.
+/// Records every `CONNECT` admission (`resource/subresource:OptionsKind`),
+/// denies any connect to an object named `guarded` or any exec of
+/// `["forbidden-cmd"]` (inspecting the decoded `PodExecOptions`), and
+/// rewrites options: exec `["rewrite-me"]` → `["upper", "42"]`, attach
+/// container `mutate-to-b` → `b`, proxy path `admission/rewrite` →
+/// `admission/rewritten`.
 struct ConnectAdmission {
     seen: Arc<Mutex<Vec<String>>>,
+}
+
+fn deny(attrs: &AdmissionAttributes, reason: &'static str, msg: &str) -> AdmissionError {
+    AdmissionError::forbidden(
+        reason,
+        rk_api_meta::GroupResource {
+            group: "",
+            resource: &attrs.gvr.resource,
+        },
+        &attrs.name,
+        msg,
+    )
 }
 
 impl AdmissionPlugin for ConnectAdmission {
@@ -504,15 +526,27 @@ impl AdmissionPlugin for ConnectAdmission {
         obj: &mut AdmissionObject,
         _old: Option<&AdmissionObject>,
     ) -> Result<(), AdmissionError> {
-        if attrs.operation == AdmissionOperation::Connect {
-            let kind = match obj {
-                AdmissionObject::Other(m) => m.type_meta.kind.clone(),
-                _ => "?".to_owned(),
-            };
-            self.seen.lock().unwrap().push(format!(
-                "mutate:{}:{}:{kind}",
-                attrs.gvr.resource, attrs.name
-            ));
+        if attrs.operation != AdmissionOperation::Connect {
+            return Ok(());
+        }
+        let kind = obj.as_connect().map_or("?", ConnectOptions::kind);
+        self.seen.lock().unwrap().push(format!(
+            "mutate:{}:{}:{kind}",
+            attrs.gvr.resource, attrs.name
+        ));
+        match obj.as_connect_mut() {
+            Some(ConnectOptions::PodExec(e))
+                if e.command.as_deref() == Some(&["rewrite-me".to_owned()][..]) =>
+            {
+                e.command = Some(vec!["upper".to_owned(), "42".to_owned()]);
+            }
+            Some(ConnectOptions::PodAttach(a)) if a.container == "mutate-to-b" => {
+                a.container = "b".to_owned();
+            }
+            Some(ConnectOptions::PodProxy(p)) if p.path == "admission/rewrite" => {
+                p.path = "admission/rewritten".to_owned();
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -520,7 +554,7 @@ impl AdmissionPlugin for ConnectAdmission {
     fn validate(
         &self,
         attrs: &AdmissionAttributes,
-        _obj: &AdmissionObject,
+        obj: &AdmissionObject,
         _old: Option<&AdmissionObject>,
     ) -> Result<(), AdmissionError> {
         if attrs.operation != AdmissionOperation::Connect {
@@ -531,15 +565,22 @@ impl AdmissionPlugin for ConnectAdmission {
             .unwrap()
             .push(format!("validate:{}:{}", attrs.gvr.resource, attrs.name));
         if attrs.name == "guarded" {
-            return Err(AdmissionError::forbidden(
+            return Err(deny(
+                attrs,
                 "DenyGuardedConnect",
-                rk_api_meta::GroupResource {
-                    group: "",
-                    resource: &attrs.gvr.resource,
-                },
-                &attrs.name,
                 "connections to guarded objects are not admitted",
             ));
+        }
+        if let Some(ConnectOptions::PodExec(e)) = obj.as_connect() {
+            assert_eq!(e.type_meta.api_version, "v1");
+            assert_eq!(e.type_meta.kind, "PodExecOptions");
+            if e.command.as_deref() == Some(&["forbidden-cmd".to_owned()][..]) {
+                return Err(deny(
+                    attrs,
+                    "DenyCommand",
+                    "command forbidden-cmd is not admitted",
+                ));
+            }
         }
         Ok(())
     }
@@ -575,11 +616,20 @@ struct Rig {
 struct KubeletOpts {
     /// The apiserver presents its kubelet client certificate.
     client_cert: bool,
+    /// Adjusts the node-proxy configuration (timeouts).
+    tune: fn(&mut NodeProxyConfig),
+}
+
+impl KubeletOpts {
+    const DEFAULT: Self = Self {
+        client_cert: true,
+        tune: |_| {},
+    };
 }
 
 impl Rig {
     async fn start() -> Self {
-        Self::start_with(KubeletOpts { client_cert: true }).await
+        Self::start_with(KubeletOpts::DEFAULT).await
     }
 
     /// `(store reads, kubelet TCP accepts, kubelet runtime calls)`.
@@ -662,26 +712,25 @@ impl Rig {
             pipeline.clone(),
         );
         let kubelet_client = client_cert(&ca, "kube-apiserver-kubelet-client", &["system:masters"]);
-        let proxy = Arc::new(
-            NodeProxy::new(NodeProxyConfig {
-                kubelet: KubeletClientConfig {
-                    ca: vec![CertificateDer::from(ca.cert_der().to_vec())],
-                    client_cert_chain: if opts.client_cert {
-                        vec![cert_of(&kubelet_client)]
-                    } else {
-                        Vec::new()
-                    },
-                    client_key: opts.client_cert.then(|| key_of(&kubelet_client)),
-                    preferred_address_types: vec!["InternalIP".to_owned()],
-                    ..KubeletClientConfig::default()
+        let mut proxy_cfg = NodeProxyConfig {
+            kubelet: KubeletClientConfig {
+                ca: vec![CertificateDer::from(ca.cert_der().to_vec())],
+                client_cert_chain: if opts.client_cert {
+                    vec![cert_of(&kubelet_client)]
+                } else {
+                    Vec::new()
                 },
-                // Every backend in this suite listens on 127.0.0.1.
-                allow_non_global_unicast: true,
-                dial_timeout: Duration::from_secs(5),
-                ..NodeProxyConfig::default()
-            })
-            .unwrap(),
-        );
+                client_key: opts.client_cert.then(|| key_of(&kubelet_client)),
+                preferred_address_types: vec!["InternalIP".to_owned()],
+                ..KubeletClientConfig::default()
+            },
+            // Every backend in this suite listens on 127.0.0.1.
+            allow_non_global_unicast: true,
+            dial_timeout: Duration::from_secs(5),
+            ..NodeProxyConfig::default()
+        };
+        (opts.tune)(&mut proxy_cfg);
+        let proxy = Arc::new(NodeProxy::new(proxy_cfg).unwrap());
         let serving = server_cert(&ca, &["localhost"], &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         let api = ApiServer::new(Arc::clone(&pipeline))
             .with_authenticator(authn)
@@ -1306,6 +1355,8 @@ async fn pod_logs_stream_follow_and_select_containers() {
         matches!(&close[0], Message::Close(Some((1000, _)))),
         "{msgs:?}"
     );
+    // Upstream `wsstream` readiness: one empty message first.
+    assert_eq!(data[0], Message::Binary(Bytes::new()));
     let bin: Vec<u8> = data
         .iter()
         .flat_map(|m| match m {
@@ -1323,6 +1374,7 @@ async fn pod_logs_stream_follow_and_select_containers() {
     )
     .await;
     use base64::Engine as _;
+    assert_eq!(msgs[0], Message::Text(Bytes::new()));
     let mut decoded = Vec::new();
     for m in &msgs {
         match m {
@@ -1345,7 +1397,47 @@ async fn pod_logs_stream_follow_and_select_containers() {
         None,
     )
     .await;
-    assert_eq!(msgs[0], Message::Binary(Bytes::from_static(b"live-2\n")));
+    assert_eq!(msgs[0], Message::Binary(Bytes::new()));
+    assert_eq!(msgs[1], Message::Binary(Bytes::from_static(b"live-2\n")));
+    // `follow=true` on a quiet log: the readiness message arrives before any
+    // line, a client Ping is answered with its Pong, and a later line still
+    // streams.
+    {
+        let key = generate_key();
+        let resp = rig
+            .send(
+                Some("log-reader"),
+                "GET",
+                "/api/v1/namespaces/default/pods/web/log?follow=true&tailLines=0",
+                &ws_headers(&key, "binary.k8s.io"),
+                b"",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        let mut ws = WsCodec::new(Role::Client, 1 << 20);
+        let mut r = BytesMut::new();
+        assert_eq!(
+            next_ws_message(&mut io, &mut ws, &mut r).await,
+            Message::Binary(Bytes::new())
+        );
+        let mut w = BytesMut::new();
+        ws.encode(&Message::Ping(Bytes::from_static(b"hb")), &mut w);
+        io.write_all(&w).await.unwrap();
+        io.flush().await.unwrap();
+        assert_eq!(
+            next_ws_message(&mut io, &mut ws, &mut r).await,
+            Message::Pong(Bytes::from_static(b"hb"))
+        );
+        rig.write_log("web", "app", &["after-ping"]);
+        assert_eq!(
+            next_ws_message(&mut io, &mut ws, &mut r).await,
+            Message::Binary(Bytes::from_static(b"after-ping\n"))
+        );
+        w.clear();
+        ws.encode(&Message::Close(None), &mut w);
+        io.write_all(&w).await.unwrap();
+    }
     // … and an unsupported subprotocol is a 400.
     let key = generate_key();
     let (code, _, _) = rig
@@ -1359,6 +1451,24 @@ async fn pod_logs_stream_follow_and_select_containers() {
         .await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     rig.wait_tunnels_closed().await;
+}
+
+/// The next WebSocket message on `io` (10 s bound; EOF is a failure).
+async fn next_ws_message<T: tokio::io::AsyncRead + Unpin>(
+    io: &mut T,
+    ws: &mut WsCodec,
+    r: &mut BytesMut,
+) -> Message {
+    loop {
+        if let Some(m) = ws.decode(r).unwrap() {
+            return m;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(10), io.read_buf(r))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(n, 0, "stream ended early");
+    }
 }
 
 /// Opens a WebSocket to `path` offering `protocol` and returns every message
@@ -2382,7 +2492,11 @@ async fn kubelet_serving_cert_is_verified_and_client_cert_presented() {
     }
 
     // The real kubelet rejects an apiserver that presents no client cert.
-    let anon = Rig::start_with(KubeletOpts { client_cert: false }).await;
+    let anon = Rig::start_with(KubeletOpts {
+        client_cert: false,
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
     anon.write_log("web", "app", &["secret"]);
     let key = generate_key();
     let (code, _, body) = anon
@@ -2758,6 +2872,25 @@ async fn connect_routes_refuse_dry_run_and_run_connect_admission() {
             assert_eq!(st["reason"], "BadRequest");
         }
     }
+    // … even ahead of name validation: a name that cannot exist (404
+    // without dryRun) is still a 400 with it.
+    for (target, hdrs) in [
+        (
+            "/api/v1/namespaces/default/pods/BadName/exec?command=ls&stdout=true",
+            &ws[..],
+        ),
+        (
+            "/api/v1/namespaces/Bad_NS/pods/web/attach?stdout=true",
+            &spdy[..],
+        ),
+    ] {
+        let (code, _, _) = rig.call(Some("admin"), "GET", target, hdrs, b"").await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{target}");
+        let dry = format!("{target}&dryRun=All");
+        let (code, _, body) = rig.call(Some("admin"), "GET", &dry, hdrs, b"").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{dry}");
+        assert_eq!(Rig::status_of(&body)["message"], "dryRun is not supported");
+    }
     assert_eq!(rig.backend_counters(), before);
     assert!(rig.connects.lock().unwrap().is_empty());
 
@@ -2826,6 +2959,305 @@ async fn connect_routes_refuse_dry_run_and_run_connect_admission() {
     assert_eq!(code, StatusCode::OK);
     assert_eq!(rig.connects.lock().unwrap().len(), admitted);
     rig.wait_tunnels_closed().await;
+}
+
+/// `CONNECT` admission sees the real decoded options and its mutations are
+/// what the kubelet / backend receives: a validating plugin inspects
+/// `PodExecOptions.command` (`["forbidden-cmd"]` denied, `["echo", "ok"]`
+/// allowed), and a mutating plugin's rewritten `command` (exit code 42),
+/// `container` (`mutate-to-b` → `b`, used for container selection) and
+/// proxy `path` reach the kubelet and the backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_admission_inspects_and_mutates_decoded_options() {
+    let rig = Rig::start().await;
+    let exec = "/api/v1/namespaces/default/pods/web/exec";
+    let calls = || rig.kubelet_calls.load(Ordering::SeqCst);
+
+    // (a) Validating admission inspects the decoded command …
+    let before = rig.backend_counters();
+    let key = generate_key();
+    let spdy = [
+        ("connection", "Upgrade"),
+        ("upgrade", "SPDY/3.1"),
+        ("x-stream-protocol-version", "v4.channel.k8s.io"),
+    ];
+    for (method, hdrs) in [
+        ("GET", &ws_headers(&key, "v5.channel.k8s.io")[..]),
+        ("POST", &spdy[..]),
+    ] {
+        let (code, _, body) = rig
+            .call(
+                Some("admin"),
+                method,
+                &format!("{exec}?command=forbidden-cmd&stdout=true"),
+                hdrs,
+                b"",
+            )
+            .await;
+        assert_eq!(
+            code,
+            StatusCode::FORBIDDEN,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let st = Rig::status_of(&body);
+        assert!(
+            st["message"]
+                .as_str()
+                .unwrap()
+                .contains("command forbidden-cmd is not admitted"),
+            "{st}"
+        );
+    }
+    // … before any lookup, dial or kubelet call.
+    assert_eq!(rig.backend_counters(), before);
+    // … and admits other commands.
+    let o = ws_exec(
+        &rig,
+        "admin",
+        &format!("{exec}?command=echo&command=ok&stdin=true&stdout=true"),
+        &stdin_then_close(b"fine"),
+    )
+    .await;
+    assert_eq!(o.stdout, b"OUT:FINE");
+    assert_eq!(o.status, status::Outcome::Success);
+
+    // (b) The mutated command is what the kubelet runs (exit code 42), over
+    // WebSocket and SPDY, exactly once each.
+    let c0 = calls();
+    let o = ws_exec(
+        &rig,
+        "admin",
+        &format!("{exec}?command=rewrite-me&stdin=true&stdout=true"),
+        &stdin_then_close(b"mutated"),
+    )
+    .await;
+    assert_eq!(o.stdout, b"OUT:MUTATED");
+    assert_eq!(o.status, status::Outcome::ExitCode(42));
+    let o = spdy_exec(
+        &rig,
+        "admin",
+        &format!("{exec}?command=rewrite-me&stdin=true&stdout=true"),
+        StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        },
+        &stdin_then_close(b"spdy"),
+    )
+    .await;
+    assert_eq!(o.stdout, b"OUT:SPDY");
+    assert_eq!(o.status, status::Outcome::ExitCode(42));
+    assert_eq!(calls(), c0 + 2);
+
+    // The mutated container drives container selection: `multi` has `a`
+    // and `b`, `mutate-to-b` does not exist.
+    let o = ws_exec(
+        &rig,
+        "admin",
+        "/api/v1/namespaces/default/pods/multi/attach?container=mutate-to-b&stdout=true",
+        &[],
+    )
+    .await;
+    assert_eq!(o.stdout, b"attached-banner:b\n");
+
+    // The mutated proxy path is what the backend sees (query kept).
+    let port = http_backend().await;
+    rig.add_pod("pathpod", Some(NODE), &[("app", &[("http", port)])])
+        .await;
+    let (code, _, body) = rig
+        .call(
+            Some("admin"),
+            "GET",
+            "/api/v1/namespaces/default/pods/pathpod/proxy/admission/rewrite?x=1",
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let echoed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(echoed["target"], "/admission/rewritten?x=1");
+    assert!(rig.connects.lock().unwrap().ends_with(&[
+        "mutate:pods:pathpod:PodProxyOptions".to_owned(),
+        "validate:pods:pathpod".to_owned()
+    ]));
+    rig.wait_tunnels_closed().await;
+}
+
+/// A TCP service that sends a greeting, half-closes its write side at once
+/// and then reports everything the client uploads afterwards.
+async fn greet_then_drain_server() -> (u16, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                s.write_all(b"greeting").await.unwrap();
+                s.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                let _n = s.read_to_end(&mut got).await;
+                let _sent = tx.send(got).await;
+            });
+        }
+    });
+    (port, rx)
+}
+
+/// Translated WebSocket v5 port-forward to a SPDY-only kubelet: a backend
+/// that half-closes first (greeting, then `shutdown(Write)`) still receives
+/// every byte the client uploads after it saw the port's v5 EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn translated_port_forward_uploads_after_the_backend_half_closes() {
+    let rig = Rig::start().await;
+    let (kport, ws_attempts, _relayed) = spdy_only_kubelet(&rig).await;
+    rig.add_node("spdy-node", kport).await;
+    rig.add_pod("legacy", Some("spdy-node"), &[("app", &[])])
+        .await;
+    let (port, mut uploads) = greet_then_drain_server().await;
+    let key = generate_key();
+    let resp = rig
+        .send(
+            Some("streamer"),
+            "GET",
+            &format!("/api/v1/namespaces/default/pods/legacy/portforward?ports={port}"),
+            &ws_headers(&key, "v5.channel.k8s.io"),
+            b"",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        resp.headers()["sec-websocket-protocol"],
+        "v5.channel.k8s.io"
+    );
+    let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+    let mut ws = WsCodec::new(Role::Client, 1 << 20);
+    let mut codec = PortForwardCodec::new(Role::Client, vec![port]).unwrap();
+    let mut r = BytesMut::new();
+    // 1. The greeting, then the backend's half-close as v5 `[255, 0]`.
+    let mut got = Vec::new();
+    loop {
+        if let Some(msg) = ws.decode(&mut r).unwrap() {
+            match msg {
+                Message::Binary(p) if p.as_ref() == [CLOSE_CHANNEL, 0] => break,
+                Message::Binary(p) => {
+                    if let Some(PortForwardMsg::Data { index: 0, payload }) =
+                        codec.decode(p).unwrap()
+                    {
+                        got.extend_from_slice(&payload);
+                    }
+                }
+                Message::Close(c) => panic!("forward closed early: {c:?}"),
+                _ => {}
+            }
+            continue;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(10), io.read_buf(&mut r))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(n, 0, "connection closed before the port's EOF");
+    }
+    assert_eq!(got, b"greeting");
+    // 2. Only now upload (1 MiB in 64 KiB messages), then half-close.
+    let payload: Vec<u8> = (0..1_usize << 20)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let mut w = BytesMut::new();
+    for chunk in payload.chunks(64 * 1024) {
+        codec.encode_data(0, chunk, &mut ws, &mut w).unwrap();
+        io.write_all(&w).await.unwrap();
+        w.clear();
+    }
+    ws.encode_frame(opcode::BINARY, &[&[CLOSE_CHANNEL, 0]], &mut w);
+    io.write_all(&w).await.unwrap();
+    io.flush().await.unwrap();
+    // 3. Every uploaded byte reached the backend.
+    let received = tokio::time::timeout(Duration::from_secs(10), uploads.recv())
+        .await
+        .expect("the backend never saw the end of the upload")
+        .unwrap();
+    assert_eq!(received.len(), payload.len());
+    assert!(received == payload, "upload corrupted");
+    // 4. Both directions ended: the forward closes normally.
+    let close = loop {
+        if let Some(msg) = ws.decode(&mut r).unwrap() {
+            if let Message::Close(c) = msg {
+                break c;
+            }
+            continue;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(10), io.read_buf(&mut r))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(n, 0, "no Close");
+    };
+    assert_eq!(close.map(|(code, _)| code), Some(1000));
+    drop(io);
+    assert_eq!(ws_attempts.load(Ordering::SeqCst), 0);
+    rig.wait_tunnels_closed().await;
+}
+
+/// A plain-HTTP backend that reads one request head and then never reads
+/// again (tiny receive buffer), holding the connection open. Counts heads.
+async fn non_reading_backend() -> (u16, Arc<AtomicUsize>) {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    sock.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .unwrap();
+    let l = sock.listen(16).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let heads = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&heads);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                if read_head(&mut s).await.is_some() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(s);
+            });
+        }
+    });
+    (port, heads)
+}
+
+/// A backend that stops reading a large proxied upload: hyper stalls on TCP
+/// backpressure and stops polling the body, yet the upload-progress
+/// watchdog answers `504` within `upload_idle_timeout` instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_backend_upload_is_a_prompt_gateway_timeout() {
+    let rig = Rig::start_with(KubeletOpts {
+        tune: |c| c.upload_idle_timeout = Duration::from_millis(200),
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
+    let (port, heads) = non_reading_backend().await;
+    rig.add_pod("sink", Some(NODE), &[("app", &[("http", port)])])
+        .await;
+    let body = vec![b'x'; 16 << 20];
+    let started = tokio::time::Instant::now();
+    let resp = tokio::time::timeout(
+        Duration::from_secs(20),
+        rig.send(
+            Some("admin"),
+            "PUT",
+            "/api/v1/namespaces/default/pods/sink/proxy/upload",
+            &[],
+            &body,
+        ),
+    )
+    .await
+    .expect("the proxy hung on a backend that stopped reading the upload");
+    let elapsed = started.elapsed();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    assert_eq!(heads.load(Ordering::SeqCst), 1);
 }
 
 // ---------------------------------------------------------------------------

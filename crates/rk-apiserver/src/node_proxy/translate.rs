@@ -19,6 +19,7 @@
 //! connections.
 
 use std::future::poll_fn;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -29,12 +30,15 @@ use rk_stream::channel::status;
 use rk_stream::spdy::exec::ExecStreams;
 use rk_stream::spdy::portforward::{self as spdy_pf, PortForwardStreams};
 use rk_stream::spdy::session::{Session, SessionConfig};
-use rk_stream::ws::channel::{ExecCodec, PortForwardCodec, PortForwardMsg, serve_exec};
+use rk_stream::ws::channel::{
+    ExecCodec, ExecWsConfig, ExecWsOptions, PortForwardCodec, PortForwardMsg,
+    serve_exec_with_options,
+};
 use rk_stream::ws::frame::{CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, Message, WsCodec, opcode};
 use rk_stream::ws::handshake::PortForwardProtocol;
 use rk_stream::{Channel, ChannelMsg, ChannelSet, Role, StreamOptions, StreamProtocol};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
@@ -50,6 +54,12 @@ const QUEUE: usize = 16;
 const MAX_PORT_ERROR: usize = 4096;
 /// Grace for the close handshake / trailing error text once a bridge ended.
 const GRACE: Duration = Duration::from_secs(1);
+/// Client → kubelet bytes queued across **all** ports of one port-forward
+/// (a backpressured connection forwarding 127 ports cannot pin more).
+pub(crate) const PF_UPLOAD_BUDGET: usize = 8 << 20;
+// A single (maximal) client message always fits the budget: acquiring it
+// can wait for other ports' uploads to drain, never deadlock.
+const _: () = assert!(MAX_WS_MESSAGE <= PF_UPLOAD_BUDGET);
 /// Largest log chunk per WebSocket message (base64 grows it by 4/3).
 const LOG_CHUNK: usize = MAX_WS_MESSAGE / 2;
 
@@ -187,16 +197,23 @@ fn status_json(spdy: StreamProtocol, payload: Bytes) -> Bytes {
 }
 
 /// WebSocket exec / attach ⇄ SPDY: `client` is the upgraded WebSocket
-/// connection (protocol `ws`), `upstream` the upgraded kubelet connection
-/// (protocol `spdy`), `opts` the request's channels.
+/// connection, `upstream` the upgraded kubelet connection, `(ws, spdy)`
+/// their protocols, `opts` the request's channels.
+///
+/// Once the kubelet finished (every output channel ended, exit status
+/// queued), the queued stdout / stderr / status frames keep draining to the
+/// client for as long as it makes progress: only the inactivity deadline
+/// (`idle`, reset by every byte written) bounds that drain. The short
+/// `close_grace` for the client's Close reply starts only after every
+/// queued frame and our Close have been flushed.
 pub(crate) async fn exec<C, U>(
     client: C,
     upstream: U,
-    ws: StreamProtocol,
-    spdy: StreamProtocol,
+    (ws, spdy): (StreamProtocol, StreamProtocol),
     opts: StreamOptions,
     mut stop: watch::Receiver<Option<Instant>>,
     idle: Duration,
+    close_grace: Duration,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -204,13 +221,23 @@ pub(crate) async fn exec<C, U>(
     let activity = Activity::new();
     let (session, _driver) = spdy_session(Tracked::new(upstream, activity.clone()));
     let (ws_side, bridge_side) = ChannelSet::pair(QUEUE);
-    let ws_task = serve_exec(
+    let (flushed_tx, flushed_rx) = oneshot::channel::<()>();
+    let ws_task = serve_exec_with_options(
         Tracked::new(client, activity.clone()),
         Role::Server,
         ExecCodec::new(ws, Role::Server),
         ws_side,
         Some(opts),
         MAX_WS_MESSAGE,
+        ExecWsOptions {
+            // No liveness timers: the bridge's inactivity deadline governs.
+            config: ExecWsConfig {
+                pong_timeout: None,
+                ..ExecWsConfig::default()
+            },
+            local_close_flushed: Some(flushed_tx),
+            ..ExecWsOptions::default()
+        },
     );
     let bridge = bridge_exec(&session, bridge_side, spdy, opts);
     let mut ws_task = core::pin::pin!(ws_task);
@@ -221,11 +248,22 @@ pub(crate) async fn exec<C, U>(
         // The client went away: nothing left to deliver.
         _ = &mut ws_task => {}
         () = &mut bridge => {
-            // The kubelet finished: let the close handshake complete.
+            // The kubelet finished: drain every queued frame (bounded by
+            // inactivity only), then give the close handshake its grace.
             tokio::select! {
                 _ = &mut ws_task => {}
-                () = tokio::time::sleep(GRACE * 5) => {}
+                flushed = flushed_rx => {
+                    if flushed.is_ok() {
+                        tokio::select! {
+                            _ = &mut ws_task => {}
+                            () = tokio::time::sleep(close_grace) => {}
+                            () = stopped(&mut stop) => {}
+                            () = &mut watchdog => {}
+                        }
+                    }
+                }
                 () = stopped(&mut stop) => {}
+                () = &mut watchdog => {}
             }
         }
         () = stopped(&mut stop) => {}
@@ -339,8 +377,9 @@ pub(crate) async fn port_forward<C, U>(
     let (out_tx, out_rx) = mpsc::channel::<Out>(QUEUE);
     let mut inputs = Vec::with_capacity(ports.len());
     let mut tasks = JoinSet::new();
+    let budget = Arc::new(Semaphore::new(PF_UPLOAD_BUDGET));
     for (index, &port) in ports.iter().enumerate() {
-        let (tx, rx) = mpsc::channel::<Bytes>(QUEUE);
+        let (tx, rx) = mpsc::channel::<Upload>(QUEUE);
         inputs.push(tx);
         tasks.spawn(forward_port(
             session.clone(),
@@ -360,7 +399,7 @@ pub(crate) async fn port_forward<C, U>(
         }
     };
     let reader = async move {
-        pf_reader(rd, codec.clone(), inputs, out_tx, v5).await;
+        pf_reader(rd, codec.clone(), (inputs, budget), out_tx, v5).await;
         core::future::pending::<()>().await;
     };
     let writer = pf_writer(wr, PortForwardCodec::new(Role::Server, ports).ok(), out_rx);
@@ -375,17 +414,22 @@ pub(crate) async fn port_forward<C, U>(
     session.close();
 }
 
+/// One client upload chunk queued for a port, holding its share of the
+/// connection's [`PF_UPLOAD_BUDGET`] until the kubelet stream took it.
+type Upload = (Bytes, Option<OwnedSemaphorePermit>);
+
 /// Decodes client messages: data to its port's SPDY stream (a v5
 /// `[255, data channel]` half-closes it), pings answered, Close (or EOF / a
-/// protocol error) ends the forward.
+/// protocol error) ends the forward. Queued upload bytes across all ports
+/// are bounded by the shared `budget` ([`PF_UPLOAD_BUDGET`]).
 async fn pf_reader<R: AsyncRead + Unpin>(
     mut rd: R,
     mut codec: PortForwardCodec,
-    inputs: Vec<mpsc::Sender<Bytes>>,
+    (inputs, budget): (Vec<mpsc::Sender<Upload>>, Arc<Semaphore>),
     out: mpsc::Sender<Out>,
     v5: bool,
 ) {
-    let mut inputs: Vec<Option<mpsc::Sender<Bytes>>> = inputs.into_iter().map(Some).collect();
+    let mut inputs: Vec<Option<mpsc::Sender<Upload>>> = inputs.into_iter().map(Some).collect();
     let mut ws = WsCodec::new(Role::Server, MAX_WS_MESSAGE);
     let mut buf = BytesMut::with_capacity(8 * 1024);
     loop {
@@ -409,8 +453,18 @@ async fn pf_reader<R: AsyncRead + Unpin>(
                 Ok(Some(Message::Binary(payload))) => match codec.decode(payload) {
                     Ok(Some(PortForwardMsg::Data { index, payload })) => {
                         if let Some(Some(tx)) = inputs.get(index) {
+                            // Every message is at most `MAX_WS_MESSAGE` (<
+                            // the budget), so this always fits eventually.
+                            let permit = match u32::try_from(payload.len()) {
+                                Ok(0) => None,
+                                Ok(n) => Arc::clone(&budget).acquire_many_owned(n).await.ok(),
+                                Err(_) => {
+                                    drop(out.send(Out::Close(CLOSE_PROTOCOL_ERROR)).await);
+                                    return;
+                                }
+                            };
                             // A finished port drops its receiver: discard.
-                            drop(tx.send(payload).await);
+                            drop(tx.send((payload, permit)).await);
                         }
                     }
                     Ok(_) => {}
@@ -497,13 +551,16 @@ async fn pf_writer<W: AsyncWrite + Unpin>(
 
 /// One forwarded port: a SPDY `data` / `error` stream pair (request id = the
 /// port's index); kubelet data and error text flow to the client, client
-/// data to the kubelet (its end FINs the stream). Done when the kubelet ends
-/// the data stream (signalled to a v5 client).
+/// data to the kubelet (its end FINs the stream). The two directions are
+/// independent half-closes: the kubelet ending the data stream (signalled to
+/// a v5 client) does **not** stop the upload, which keeps flowing until the
+/// client ends it (v5 `[255, ch]`, Close or EOF) or the kubelet resets the
+/// stream. Done once both directions ended.
 async fn forward_port(
     session: Session,
     index: usize,
     port: u16,
-    mut input: mpsc::Receiver<Bytes>,
+    mut input: mpsc::Receiver<Upload>,
     out: mpsc::Sender<Out>,
     v5: bool,
 ) {
@@ -528,18 +585,19 @@ async fn forward_port(
         }
     };
     let up = async {
-        while let Some(chunk) = input.recv().await {
-            if data.send(&chunk).await.is_err() {
+        while let Some((chunk, permit)) = input.recv().await {
+            let sent = data.send(&chunk).await;
+            drop(permit);
+            if sent.is_err() {
                 break;
             }
         }
+        // Stop taking client bytes for this port (queued ones are dropped
+        // with their budget), then FIN the kubelet's data stream.
+        input.close();
         drop(data.close());
-        core::future::pending::<()>().await;
     };
-    tokio::select! {
-        () = down => {}
-        () = up => {}
-    }
+    tokio::join!(down, up);
     let mut text = Vec::new();
     let read_error = async {
         while let Ok(Some(chunk)) = error.recv().await {
@@ -566,23 +624,49 @@ pub(crate) async fn logs<C>(
 {
     let activity = Activity::new();
     let (mut rd, mut wr) = tokio::io::split(Tracked::new(client, activity.clone()));
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Bytes>(4);
+    let message = move |chunk: Bytes| match framing {
+        LogFraming::Default | LogFraming::Binary => Message::Binary(chunk),
+        LogFraming::Base64 => Message::Text(Bytes::from(
+            base64::engine::general_purpose::STANDARD.encode(&chunk),
+        )),
+    };
     let writer = async move {
         let mut ws = WsCodec::new(Role::Server, MAX_WS_MESSAGE);
+        // Upstream `wsstream.Reader` (`ping: true`) first sends one empty
+        // message (binary, or empty text for base64): the stream is live
+        // even before the first log byte (`follow=true` on a quiet pod).
         let mut buf = BytesMut::new();
-        while let Some(Ok(frame)) = body.frame().await {
-            let Ok(data) = frame.into_data() else {
-                continue;
+        ws.encode(&message(Bytes::new()), &mut buf);
+        if wr.write_all(&buf).await.is_err() || wr.flush().await.is_err() {
+            return;
+        }
+        buf.clear();
+        let mut pongs_open = true;
+        loop {
+            let frame = tokio::select! {
+                biased;
+                pong = pong_rx.recv(), if pongs_open => {
+                    match pong {
+                        Some(p) => ws.encode(&Message::Pong(p), &mut buf),
+                        None => pongs_open = false,
+                    }
+                    None
+                }
+                frame = body.frame() => match frame {
+                    Some(Ok(frame)) => Some(frame),
+                    _ => break,
+                },
             };
-            let mut rest = data;
-            while !rest.is_empty() {
-                let chunk = rest.split_to(rest.len().min(LOG_CHUNK));
-                let msg = match framing {
-                    LogFraming::Default | LogFraming::Binary => Message::Binary(chunk),
-                    LogFraming::Base64 => Message::Text(Bytes::from(
-                        base64::engine::general_purpose::STANDARD.encode(&chunk),
-                    )),
-                };
-                ws.encode(&msg, &mut buf);
+            if let Some(data) = frame.and_then(|f| f.into_data().ok()) {
+                let mut rest = data;
+                while !rest.is_empty() {
+                    let chunk = rest.split_to(rest.len().min(LOG_CHUNK));
+                    ws.encode(&message(chunk), &mut buf);
+                }
+            }
+            if buf.is_empty() {
+                continue;
             }
             if wr.write_all(&buf).await.is_err() || wr.flush().await.is_err() {
                 return;
@@ -597,7 +681,8 @@ pub(crate) async fn logs<C>(
             drop(tokio::time::timeout(GRACE, wr.shutdown()).await);
         }
     };
-    // Client messages are discarded; its Close (or EOF) ends the stream.
+    // Client data messages are discarded, Pings answered; its Close (or
+    // EOF) ends the stream.
     let reader = async move {
         let mut ws = WsCodec::new(Role::Server, MAX_WS_MESSAGE);
         let mut buf = BytesMut::with_capacity(4096);
@@ -605,6 +690,10 @@ pub(crate) async fn logs<C>(
             loop {
                 match ws.decode(&mut buf) {
                     Ok(Some(Message::Close(_))) | Err(_) => return,
+                    Ok(Some(Message::Ping(p))) => {
+                        // A full queue means pongs are already pending.
+                        drop(pong_tx.try_send(p));
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => break,
                 }
@@ -627,6 +716,200 @@ pub(crate) async fn logs<C>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::pin::Pin;
+    use core::task::{Context, Poll, ready};
+    use tokio::io::{DuplexStream, ReadBuf, duplex};
+
+    /// A slow but steady reader: at most `chunk` bytes per `tick`.
+    struct Slow<T> {
+        inner: T,
+        chunk: usize,
+        tick: Duration,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for Slow<T> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if let Some(s) = this.sleep.as_mut() {
+                ready!(s.as_mut().poll(cx));
+            }
+            let mut tmp = vec![0_u8; this.chunk.min(buf.remaining())];
+            let mut rb = ReadBuf::new(&mut tmp);
+            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+            buf.put_slice(rb.filled());
+            this.sleep = Some(Box::pin(tokio::time::sleep(this.tick)));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for Slow<T> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    const STDOUT_ONLY: StreamOptions = StreamOptions {
+        stdin: false,
+        stdout: true,
+        stderr: false,
+        tty: false,
+    };
+
+    /// A SPDY (`v4.channel.k8s.io`) kubelet that writes `chunks` stdout
+    /// chunks of `chunk` bytes (chunk `i` filled with `b'a' + i % 26`) as
+    /// fast as the session takes them, then a success `Status`.
+    async fn spdy_kubelet(io: DuplexStream, chunks: usize, chunk: usize) {
+        let (session, conn) = Session::new(io, Role::Server, SessionConfig::default());
+        let driver = tokio::spawn(async move {
+            drop(conn.await);
+        });
+        let streams = ExecStreams::accept(&session, STDOUT_ONLY, StreamProtocol::V4)
+            .await
+            .unwrap();
+        let (wire, app) = ChannelSet::pair(QUEUE);
+        let serve = tokio::spawn(streams.serve(wire));
+        for i in 0..chunks {
+            let fill = b'a' + u8::try_from(i % 26).unwrap();
+            app.tx
+                .send(ChannelMsg::Data(
+                    Channel::Stdout,
+                    Bytes::from(vec![fill; chunk]),
+                ))
+                .await
+                .unwrap();
+        }
+        app.tx
+            .send(ChannelMsg::Status(status::success()))
+            .await
+            .unwrap();
+        drop(app);
+        drop(serve.await);
+        drop(driver.await);
+    }
+
+    fn no_stop() -> (
+        watch::Sender<Option<Instant>>,
+        watch::Receiver<Option<Instant>>,
+    ) {
+        watch::channel(None)
+    }
+
+    /// P1: once the kubelet finished, queued tail output and the exit
+    /// status keep draining to a slow but steadily reading client for far
+    /// longer than the close grace (bounded by inactivity only).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_drains_tail_output_to_a_slow_client_past_the_close_grace() {
+        const CHUNKS: usize = 64;
+        const CHUNK: usize = 8 * 1024;
+        let close_grace = Duration::from_millis(100);
+        let (client_io, client_peer) = duplex(4 * 1024);
+        let (up_io, kubelet_io) = duplex(64 * 1024);
+        let kubelet = tokio::spawn(spdy_kubelet(kubelet_io, CHUNKS, CHUNK));
+        let (_stop_tx, stop) = no_stop();
+        let bridge = tokio::spawn(exec(
+            client_io,
+            up_io,
+            (StreamProtocol::V5, StreamProtocol::V4),
+            STDOUT_ONLY,
+            stop,
+            Duration::from_secs(2),
+            close_grace,
+        ));
+        // ~500 KB/s: draining what is still queued once the kubelet is done
+        // takes several close graces.
+        let slow = Slow {
+            inner: client_peer,
+            chunk: 2048,
+            tick: Duration::from_millis(4),
+            sleep: None,
+        };
+        let (wire, mut app) = ChannelSet::pair(QUEUE);
+        let pump = tokio::spawn(serve_exec_with_options(
+            slow,
+            Role::Client,
+            ExecCodec::new(StreamProtocol::V5, Role::Client),
+            wire,
+            None,
+            MAX_WS_MESSAGE,
+            ExecWsOptions::default(),
+        ));
+        let started = Instant::now();
+        let (mut stdout, mut st) = (Vec::new(), None);
+        while let Some(m) = tokio::time::timeout(Duration::from_secs(20), app.rx.recv())
+            .await
+            .unwrap()
+        {
+            match m {
+                ChannelMsg::Data(Channel::Stdout, d) => stdout.extend_from_slice(&d),
+                ChannelMsg::Status(s) => st = Some(s),
+                _ => {}
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(stdout.len(), CHUNKS * CHUNK, "tail output truncated");
+        for (i, c) in stdout.chunks(CHUNK).enumerate() {
+            let fill = b'a' + u8::try_from(i % 26).unwrap();
+            assert!(c.iter().all(|&b| b == fill), "chunk {i} corrupted");
+        }
+        let st = st.expect("exit status lost");
+        assert_eq!(
+            status::parse_for(StreamProtocol::V5, &st).unwrap(),
+            status::Outcome::Success
+        );
+        assert!(elapsed > close_grace * 3, "drain took only {elapsed:?}");
+        drop(app.tx);
+        pump.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), bridge)
+            .await
+            .unwrap()
+            .unwrap();
+        kubelet.await.unwrap();
+    }
+
+    /// A client that stops reading entirely is still torn down at the
+    /// inactivity deadline (the drain is not unbounded).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_to_a_stalled_client_ends_at_the_inactivity_deadline() {
+        let idle = Duration::from_millis(300);
+        let (client_io, _client_peer) = duplex(4 * 1024);
+        let (up_io, kubelet_io) = duplex(64 * 1024);
+        let kubelet = tokio::spawn(spdy_kubelet(kubelet_io, 64, 8 * 1024));
+        let (_stop_tx, stop) = no_stop();
+        let started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(exec(
+                client_io,
+                up_io,
+                (StreamProtocol::V5, StreamProtocol::V4),
+                STDOUT_ONLY,
+                stop,
+                idle,
+                Duration::from_millis(100),
+            )),
+        )
+        .await
+        .expect("a stalled client pinned the bridge");
+        assert!(started.elapsed() >= idle);
+        kubelet.abort();
+    }
 
     fn offer(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()

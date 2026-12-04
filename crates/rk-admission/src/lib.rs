@@ -64,8 +64,8 @@ pub use lookup::{
     SYSTEM_NODE_CRITICAL_CLASS, SYSTEM_NODE_CRITICAL_PRIORITY, ServiceAccountInfo,
 };
 pub use object::{
-    AdmissionAttributes, AdmissionObject, AdmissionOperation, PriorityClass,
-    canonicalize_subresource,
+    AdmissionAttributes, AdmissionObject, AdmissionOperation, ConnectOptions, ConnectRequest,
+    PriorityClass, canonicalize_subresource,
 };
 pub use plugins::MIRROR_POD_ANNOTATION_KEY;
 

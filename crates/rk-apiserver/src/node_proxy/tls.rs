@@ -88,15 +88,25 @@ pub struct NodeProxyConfig {
     /// moment the request body has been fully uploaded (at once for
     /// bodiless requests).
     pub response_header_timeout: Duration,
-    /// Longest gap between two request-body frames while a proxied request
-    /// body is being uploaded (a stalled upload fails with a `502`-class
-    /// error instead of pinning the upstream connection).
+    /// Longest time a proxied request body upload may make no progress —
+    /// neither a body frame read from the client nor a byte written to the
+    /// upstream socket — before the request fails (`504` when the backend
+    /// stopped reading and the upload is stuck on TCP / TLS backpressure,
+    /// `502` when the client stopped sending) instead of pinning the
+    /// upstream connection.
     pub upload_idle_timeout: Duration,
     /// Upgraded tunnels (exec / attach / port-forward / proxied upgrades,
     /// spliced or translated) without a single byte in either direction for
     /// this long are torn down (kubelet `--streaming-connection-idle-timeout`
     /// default: 4h).
     pub tunnel_idle_timeout: Duration,
+    /// Translated exec / attach: once the kubelet finished and every queued
+    /// stdout / stderr / exit-status frame **and** the final WebSocket Close
+    /// have been flushed to the client, how long the client gets to answer
+    /// the Close before the connection is dropped. Draining the queued
+    /// frames themselves is bounded only by `tunnel_idle_timeout` (it resets
+    /// on every byte written), never by this grace.
+    pub stream_close_grace: Duration,
     /// Most response header fields accepted from an upstream.
     pub max_response_headers: usize,
     /// Largest upstream response head (bytes).
@@ -118,6 +128,7 @@ impl Default for NodeProxyConfig {
             response_header_timeout: Duration::from_secs(60),
             upload_idle_timeout: Duration::from_secs(120),
             tunnel_idle_timeout: Duration::from_secs(4 * 60 * 60),
+            stream_close_grace: Duration::from_secs(5),
             max_response_headers: 100,
             max_response_head_bytes: 64 * 1024,
             allow_non_global_unicast: false,

@@ -5,8 +5,13 @@
 //! Deadlines:
 //!
 //! * **dial** — TCP connect + TLS handshake ([`Dialer::dial`]);
-//! * **upload idle** — the longest gap between two request-body frames
-//!   while the body is being sent ([`UploadBody`]);
+//! * **upload idle** — the longest time a request-body upload may make no
+//!   progress: neither a body frame read from the client nor a byte written
+//!   to the upstream socket. Enforced by the body itself ([`UploadBody`]: a
+//!   client that stops sending) **and** by an independent watchdog in
+//!   [`Dialer::send`] over the metered upstream socket — a backend that stops
+//!   reading leaves hyper blocked on TCP / TLS backpressure, no longer
+//!   polling the body, so only the watchdog can fire then (`504`);
 //! * **response header** — starts only once the request body has been fully
 //!   uploaded (a slow, steady upload is not a slow backend), or at once for
 //!   bodiless requests ([`Dialer::send`]);
@@ -264,15 +269,21 @@ impl Dialer {
 
     /// Dials `up` and sends one request (upgrades enabled). The
     /// response-header deadline starts once the request body is fully
-    /// uploaded (at once for bodiless requests); while uploading, every gap
-    /// between body frames is bounded by the upload idle timeout instead.
-    /// The returned guard owns the connection task.
+    /// uploaded (at once for bodiless requests). While uploading, the upload
+    /// idle timeout bounds every stretch without progress — no body frame
+    /// read and no byte written to the upstream socket — independently of
+    /// whether hyper still polls the body (`504` when the backend stopped
+    /// reading). The returned guard owns the connection task.
     pub(crate) async fn send(
         &self,
         up: &Upstream,
         req: Request<ReqBody>,
     ) -> ApiResult<(Response<Incoming>, ConnGuard)> {
-        let io = Box::pin(self.dial(up)).await?;
+        let conn = Box::pin(self.dial(up)).await?;
+        // Every byte written to (or read from) the upstream socket and every
+        // body frame read from the client is upload progress.
+        let progress = Activity::new();
+        let io = Tracked::new(conn, Arc::clone(&progress));
         let mut b = hyper::client::conn::http1::Builder::new();
         b.max_headers(self.max_headers)
             .max_buf_size(self.max_head_bytes.max(MIN_HEAD_BYTES));
@@ -295,16 +306,21 @@ impl Dialer {
             body,
             self.upload_idle_timeout,
             (!uploaded).then_some(done_tx),
-        );
+        )
+        .with_progress(Arc::clone(&progress));
         let fut = sender.send_request(Request::from_parts(parts, BodyExt::boxed(body)));
         tokio::pin!(fut);
         let early = if uploaded {
             None
         } else {
             // A dropped sender (hyper discarded the body) also ends the upload.
+            // The watchdog runs on this task, not hyper's: it fires even while
+            // the connection task is parked on a full socket send buffer.
+            let stalled = idle_watchdog(&progress, self.upload_idle_timeout);
             tokio::select! {
                 r = &mut fut => Some(r),
                 _uploaded = done_rx => None,
+                () = stalled => return Err(gateway_timeout("to accept the request body")),
             }
         };
         let resp = match early {
@@ -326,6 +342,7 @@ pub(crate) struct UploadBody {
     idle: Duration,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
     done: Option<oneshot::Sender<()>>,
+    progress: Option<Arc<Activity>>,
 }
 
 impl UploadBody {
@@ -335,7 +352,14 @@ impl UploadBody {
             idle,
             timer: None,
             done,
+            progress: None,
         }
+    }
+
+    /// Every frame read touches `a` (upload progress).
+    pub(crate) fn with_progress(mut self, a: Arc<Activity>) -> Self {
+        self.progress = Some(a);
+        self
     }
 
     fn finish(&mut self) {
@@ -364,6 +388,9 @@ impl Body for UploadBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(f))) => {
                 this.timer = None;
+                if let Some(a) = &this.progress {
+                    a.touch();
+                }
                 if this.inner.is_end_stream() {
                     this.finish();
                 }

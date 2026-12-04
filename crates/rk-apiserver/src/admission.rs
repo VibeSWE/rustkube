@@ -12,10 +12,10 @@
 
 use rk_admission::{
     AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, ClusterStateLookup,
-    NamespaceState, PriorityClassInfo, ServiceAccountInfo,
+    ConnectOptions, NamespaceState, PriorityClassInfo, ServiceAccountInfo,
 };
 use rk_api_core::{LimitRange, Namespace, ServiceAccount};
-use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
+use rk_api_meta::ObjectMeta;
 use rk_api_scheduling::PriorityClass;
 use rk_client_api::Identity;
 use rk_client_api::{GroupVersionResource, Subresource};
@@ -31,9 +31,9 @@ use crate::registry::{self, ResourceDef};
 /// order, after the built-in chain of the same phase, for every admitted
 /// operation — `CREATE`, `UPDATE`, `DELETE` and `CONNECT` (`pods/exec`,
 /// `pods/attach`, `pods/portforward`, `pods/proxy`, `services/proxy`,
-/// `nodes/proxy`, whose object is the decoded connect options, e.g.
-/// `PodExecOptions`, as a [`PartialObjectMetadata`]). Any error rejects the
-/// request with the error's `Status`.
+/// `nodes/proxy`, whose object is an [`AdmissionObject::Connect`] carrying
+/// the decoded connect options, e.g. `PodExecOptions`; a mutating plugin may
+/// rewrite them). Any error rejects the request with the error's `Status`.
 pub trait AdmissionPlugin: Send + Sync + 'static {
     /// Mutating phase.
     ///
@@ -339,18 +339,25 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// `CONNECT` admission (mutating, then validating) of a connect
-    /// subresource (upstream `ConnectResource`, `rest.go`): `options_kind`
-    /// names the decoded options object (`PodExecOptions`, …), handed to the
-    /// chain as a [`PartialObjectMetadata`] named after the target.
+    /// subresource (upstream `ConnectResource`, `rest.go`): the decoded
+    /// options object (`PodExecOptions` with its `command` / `container` /
+    /// stream flags, `PodPortForwardOptions` with its `ports`, `*ProxyOptions`
+    /// with its `path`, …) of the target `(namespace, name, subresource)` is
+    /// handed to the chain and the plugins; the options a mutating plugin left
+    /// behind are returned, and are what the request then uses.
+    ///
+    /// # Errors
+    /// An admission rejection, or a mutating plugin that replaced the options
+    /// with another kind (`500`).
     pub(crate) async fn admit_connect(
         &self,
         def: &ResourceDef,
         target: (&str, &str, &str),
-        options_kind: &str,
+        options: ConnectOptions,
         identity: &Identity,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<ConnectOptions> {
         if !self.admits() {
-            return Ok(());
+            return Ok(options);
         }
         let (ns, name, sub) = target;
         let a = Admit {
@@ -360,18 +367,20 @@ impl<S: KvStore> ApiPipeline<S> {
             sub,
         };
         let w = WriteOpts::new(identity, false);
-        let mut obj = AdmissionObject::Other(Box::new(PartialObjectMetadata {
-            type_meta: TypeMeta {
-                api_version: "v1".to_owned(),
-                kind: options_kind.to_owned(),
-            },
-            metadata: ObjectMeta {
-                name: name.to_owned(),
-                namespace: ns.to_owned(),
-                ..ObjectMeta::default()
-            },
-        }));
+        let kind = options.kind();
+        let meta = ObjectMeta {
+            name: name.to_owned(),
+            namespace: ns.to_owned(),
+            ..ObjectMeta::default()
+        };
+        let mut obj = AdmissionObject::connect(meta, options);
         self.admit_mutate_raw(def, &a, &mut obj, None, &w).await?;
-        self.admit_validate_raw(def, &a, &obj, None, &w).await
+        self.admit_validate_raw(def, &a, &obj, None, &w).await?;
+        match obj {
+            AdmissionObject::Connect(c) if c.options.kind() == kind => Ok(c.options),
+            _ => Err(ApiError::internal(format!(
+                "CONNECT admission replaced the {kind} object"
+            ))),
+        }
     }
 }

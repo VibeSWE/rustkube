@@ -8,8 +8,9 @@ use rk_api_apps::{DaemonSet, Deployment, ReplicaSet};
 use rk_api_authentication::TokenRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    Binding, ConfigMap, Namespace, Node, PersistentVolumeClaim, Pod, Secret, Service,
-    ServiceAccount,
+    Binding, ConfigMap, Namespace, Node, NodeProxyOptions, PersistentVolumeClaim, Pod,
+    PodAttachOptions, PodExecOptions, PodPortForwardOptions, PodProxyOptions, Secret, Service,
+    ServiceAccount, ServiceProxyOptions,
 };
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata};
 use rk_api_policy::Eviction;
@@ -270,6 +271,53 @@ impl AdmissionAttributes {
     }
 }
 
+/// The decoded options object of a connect subresource request (upstream
+/// `ConnectResource` admits `*api.PodExecOptions`, … as the `CONNECT`
+/// object): every decoded field (`command`, `container`, `stdin` / `stdout`
+/// / `stderr` / `tty`, `ports`, `path`) is visible to validating plugins, and
+/// whatever a mutating plugin changes is what the API server then uses.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectOptions {
+    /// `pods/exec`.
+    PodExec(PodExecOptions),
+    /// `pods/attach`.
+    PodAttach(PodAttachOptions),
+    /// `pods/portforward`.
+    PodPortForward(PodPortForwardOptions),
+    /// `pods/proxy`.
+    PodProxy(PodProxyOptions),
+    /// `services/proxy`.
+    ServiceProxy(ServiceProxyOptions),
+    /// `nodes/proxy`.
+    NodeProxy(NodeProxyOptions),
+}
+
+impl ConnectOptions {
+    /// The options kind (`PodExecOptions`, …).
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::PodExec(_) => "PodExecOptions",
+            Self::PodAttach(_) => "PodAttachOptions",
+            Self::PodPortForward(_) => "PodPortForwardOptions",
+            Self::PodProxy(_) => "PodProxyOptions",
+            Self::ServiceProxy(_) => "ServiceProxyOptions",
+            Self::NodeProxy(_) => "NodeProxyOptions",
+        }
+    }
+}
+
+/// A `CONNECT` admission object: the target's coordinates (`metadata.name`
+/// / `metadata.namespace`) plus its decoded [`ConnectOptions`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectRequest {
+    /// The connected object's name / namespace.
+    pub metadata: ObjectMeta,
+    /// The decoded (and, after mutating admission, possibly rewritten)
+    /// options.
+    pub options: ConnectOptions,
+}
+
 /// Static-dispatch typed Phase-1 admission object enum.
 ///
 /// Every variant boxes its API struct so `size_of::<AdmissionObject>() <= 24 B`,
@@ -308,6 +356,8 @@ pub enum AdmissionObject {
     ReplicaSet(Box<ReplicaSet>),
     /// `apps/v1` `DaemonSet`.
     DaemonSet(Box<DaemonSet>),
+    /// The decoded options of a `CONNECT` (`pods/exec`, …, `nodes/proxy`).
+    Connect(Box<ConnectRequest>),
     /// Any other Phase-1/CRD object carrying [`PartialObjectMetadata`].
     Other(Box<PartialObjectMetadata>),
 }
@@ -411,6 +461,12 @@ impl AdmissionObject {
         Self::DaemonSet(Box::new(ds))
     }
 
+    /// Wraps the decoded options of a `CONNECT` to `metadata`'s object.
+    #[must_use]
+    pub fn connect(metadata: ObjectMeta, options: ConnectOptions) -> Self {
+        Self::Connect(Box::new(ConnectRequest { metadata, options }))
+    }
+
     /// Wraps an arbitrary object represented by its [`ObjectMeta`].
     #[must_use]
     pub fn other(metadata: ObjectMeta) -> Self {
@@ -441,6 +497,7 @@ impl AdmissionObject {
             Self::Deployment(o) => &o.metadata,
             Self::ReplicaSet(o) => &o.metadata,
             Self::DaemonSet(o) => &o.metadata,
+            Self::Connect(o) => &o.metadata,
             Self::Other(o) => &o.metadata,
         }
     }
@@ -466,6 +523,7 @@ impl AdmissionObject {
             Self::Deployment(o) => &mut o.metadata,
             Self::ReplicaSet(o) => &mut o.metadata,
             Self::DaemonSet(o) => &mut o.metadata,
+            Self::Connect(o) => &mut o.metadata,
             Self::Other(o) => &mut o.metadata,
         }
     }
@@ -556,6 +614,26 @@ impl AdmissionObject {
     pub fn as_priority_class(&self) -> Option<&PriorityClass> {
         match self {
             Self::PriorityClass(pc) => Some(pc),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&ConnectOptions)` for a `CONNECT` object.
+    #[inline]
+    #[must_use]
+    pub fn as_connect(&self) -> Option<&ConnectOptions> {
+        match self {
+            Self::Connect(c) => Some(&c.options),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&mut ConnectOptions)` for a `CONNECT` object.
+    #[inline]
+    #[must_use]
+    pub fn as_connect_mut(&mut self) -> Option<&mut ConnectOptions> {
+        match self {
+            Self::Connect(c) => Some(&mut c.options),
             _ => None,
         }
     }
