@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use rk_api_core::{ConfigMap, Namespace, Service, ServiceAccount, ServicePort, ServiceSpec};
+use rk_api_core::{Namespace, Service, ServiceAccount, ServicePort, ServiceSpec};
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding, Subject};
 use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
@@ -18,13 +18,13 @@ use rk_client_api::{
     GroupVersionResource, ListOptions, NODE_USER_PREFIX, NamespaceScope, RequestContext,
     ResourceObject, RkClient, UpdateOptions,
 };
+use rk_raft_store::RaftStore;
 use tokio::task::JoinSet;
 
 use crate::authz::{
-    BOOTSTRAP_MARKER_NAME, BOOTSTRAP_MARKER_NAMESPACE, BOOTSTRAP_VERSION_KEY,
     CURRENT_BOOTSTRAP_VERSION, ROLE_BOOTSTRAP, ROLE_NODE_CONTROLLER, ROLE_RBAC_SYNCER,
     ROLE_SA_CONTROLLER, bootstrap_cluster_role_bindings, bootstrap_cluster_roles,
-    bootstrap_identity, rbac_syncer_identity,
+    bootstrap_identity, rbac_syncer_identity, write_bootstrap_marker,
 };
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_bootstrap};
@@ -111,15 +111,6 @@ wire_object!(
     true
 );
 wire_object!(ServiceObj, Service, "", "v1", "services", "Service", true);
-wire_object!(
-    ConfigMapObj,
-    ConfigMap,
-    "",
-    "v1",
-    "configmaps",
-    "ConfigMap",
-    true
-);
 wire_object!(
     ClusterRoleObj,
     ClusterRole,
@@ -419,74 +410,6 @@ async fn upsert_server_managed_cluster_role<C: RkClient>(
     Ok(())
 }
 
-/// Persists the durable versioned bootstrap completion marker ConfigMap
-/// (`kube-system/rustkube-single-bootstrap`) ONLY AFTER all bootstrap waves
-/// have completed cleanly.
-async fn write_bootstrap_marker<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-    version: u32,
-) -> Result<(), ServerError> {
-    let version_str = version.to_string();
-    let existing = match client
-        .get_typed::<ConfigMapObj>(
-            ctx,
-            NamespaceScope::Namespaced(BOOTSTRAP_MARKER_NAMESPACE.to_owned()),
-            BOOTSTRAP_MARKER_NAME,
-            &GetOptions::default(),
-        )
-        .await
-    {
-        Ok(cm) => Some(cm),
-        Err(e) if e.is_not_found() => None,
-        Err(e) => {
-            return Err(err_bootstrap(format!(
-                "get ConfigMap/{BOOTSTRAP_MARKER_NAMESPACE}/{BOOTSTRAP_MARKER_NAME}: {e}"
-            )));
-        }
-    };
-
-    match existing {
-        None => {
-            let mut data = BTreeMap::new();
-            data.insert(BOOTSTRAP_VERSION_KEY.to_owned(), version_str);
-            let marker = ConfigMapObj(ConfigMap {
-                type_meta: ConfigMap::type_meta(),
-                metadata: ObjectMeta {
-                    name: BOOTSTRAP_MARKER_NAME.to_owned(),
-                    namespace: BOOTSTRAP_MARKER_NAMESPACE.to_owned(),
-                    ..ObjectMeta::default()
-                },
-                data: Some(data),
-                ..ConfigMap::default()
-            });
-            client
-                .create_typed(ctx, &marker, &CreateOptions::default())
-                .await
-                .map_err(|e| {
-                    err_bootstrap(format!(
-                        "create ConfigMap/{BOOTSTRAP_MARKER_NAMESPACE}/{BOOTSTRAP_MARKER_NAME}: {e}"
-                    ))
-                })?;
-        }
-        Some(mut cm) => {
-            let data = cm.0.data.get_or_insert_with(BTreeMap::new);
-            if data.get(BOOTSTRAP_VERSION_KEY).map(String::as_str) != Some(version_str.as_str()) {
-                data.insert(BOOTSTRAP_VERSION_KEY.to_owned(), version_str);
-                client
-                    .update_typed(ctx, &cm, &UpdateOptions::default())
-                    .await
-                    .map_err(|e| {
-                        err_bootstrap(format!(
-                            "update ConfigMap/{BOOTSTRAP_MARKER_NAMESPACE}/{BOOTSTRAP_MARKER_NAME}: {e}"
-                        ))
-                    })?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Bootstraps namespaces, default ServiceAccounts, the `kubernetes` Service,
 /// and RBAC roles/bindings over authenticated `Loopback` using least-privilege
 /// `system:rk-bootstrap` (NEVER `system:masters`).
@@ -498,17 +421,19 @@ async fn write_bootstrap_marker<C: RkClient>(
 /// `system:node:<node-name>` subject in `ClusterRoleBinding/system:node` are
 /// still reconciled idempotently.
 ///
-/// When the marker is absent (fresh start or interrupted earlier bootstrap) or
-/// has version `< CURRENT_BOOTSTRAP_VERSION` (upgrade from an earlier store),
-/// full idempotent bootstrap runs — creating any missing roles/bindings,
-/// reconciling server-managed internal ClusterRoles (such as `system:node`),
-/// and writing the durable versioned marker ConfigMap ONLY AFTER all waves
-/// succeed.
+/// When the server-private internal marker is absent (fresh start or interrupted
+/// earlier bootstrap) or has version `< CURRENT_BOOTSTRAP_VERSION` (upgrade from
+/// an earlier store), full idempotent bootstrap runs — creating any missing
+/// roles/bindings, reconciling server-managed internal ClusterRoles (such as
+/// `system:node`), and writing the durable versioned marker directly to
+/// `RaftStore` under [`crate::authz::KEY_BOOTSTRAP_MARKER`] (outside all
+/// Kubernetes API resource prefixes) ONLY AFTER all waves succeed.
 ///
 /// # Errors
-/// [`ServerError`] if any bootstrap API call or config validation fails.
+/// [`ServerError`] if any bootstrap API call, marker write, or config validation fails.
 pub async fn bootstrap_cluster<C>(
     client: &C,
+    store: &RaftStore,
     config: &ServerConfig,
     apiserver_port: u16,
     persisted_bootstrap_version: Option<u32>,
@@ -623,9 +548,10 @@ where
     }
     drain_wave(wave3).await?;
 
-    // Wave 4: persist the durable completion marker ONLY AFTER all bootstrap waves succeeded.
+    // Wave 4: persist the server-private durable completion marker directly in
+    // RaftStore ONLY AFTER all bootstrap waves succeeded.
     if needs_full_bootstrap {
-        write_bootstrap_marker(client, &ctx, CURRENT_BOOTSTRAP_VERSION).await?;
+        write_bootstrap_marker(store, CURRENT_BOOTSTRAP_VERSION).await?;
     }
 
     Ok(())

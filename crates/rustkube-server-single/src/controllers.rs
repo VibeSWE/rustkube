@@ -59,7 +59,7 @@ const EFFECT_NO_SCHEDULE: &str = "NoSchedule";
 
 const RBAC_RETRY_INITIAL: Duration = Duration::from_millis(50);
 const RBAC_RETRY_MAX: Duration = Duration::from_secs(2);
-const RBAC_INITIAL_SUBSCRIBE_RETRIES: usize = 8;
+const RBAC_COMPACT_FAST_RETRIES: usize = 3;
 
 const SA_RETRY_INITIAL: Duration = Duration::from_millis(50);
 const SA_RETRY_MAX: Duration = Duration::from_secs(2);
@@ -143,8 +143,11 @@ pub async fn run_rbac_syncer_with_source<S>(
     let mut ready_tx = ready_tx;
 
     // Initial authoritative snapshot + storage watch subscription at the same revision.
-    let mut initial_watches: Option<RbacWatchQuad> = None;
-    for _ in 0..RBAC_INITIAL_SUBSCRIBE_RETRIES {
+    // Transient failures keep `healthy = false` (`/readyz` 503) and retry with
+    // cancellable bounded exponential backoff (`50ms..2s`) instead of aborting startup.
+    let mut init_backoff = RBAC_RETRY_INITIAL;
+    let mut compact_fast_retries = 0usize;
+    let (mut cr_w, mut crb_w, mut r_w, mut rb_w) = loop {
         let loaded = tokio::select! {
             () = shutdown.cancelled() => {
                 healthy.store(false, Ordering::Release);
@@ -155,36 +158,37 @@ pub async fn run_rbac_syncer_with_source<S>(
             }
             res = source.load_snapshot() => res,
         };
-        let Ok((cache, rev)) = loaded else {
-            healthy.store(false, Ordering::Release);
-            if let Some(tx) = ready_tx.take() {
-                let _sent = tx.send(false);
-            }
-            return;
-        };
-        snapshot_store.store(cache.compile());
-        match subscribe_rbac_watches(&store, rev) {
-            Ok(quad) => {
-                initial_watches = Some(quad);
-                break;
-            }
-            Err(StoreError::Compacted { .. }) => {}
+        match loaded {
+            Ok((cache, rev)) => match subscribe_rbac_watches(&store, rev) {
+                Ok(quad) => {
+                    snapshot_store.store(cache.compile());
+                    break quad;
+                }
+                Err(StoreError::Compacted { .. })
+                    if compact_fast_retries < RBAC_COMPACT_FAST_RETRIES =>
+                {
+                    compact_fast_retries += 1;
+                    healthy.store(false, Ordering::Release);
+                    continue;
+                }
+                Err(_) => {
+                    healthy.store(false, Ordering::Release);
+                }
+            },
             Err(_) => {
                 healthy.store(false, Ordering::Release);
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => {
                 if let Some(tx) = ready_tx.take() {
                     let _sent = tx.send(false);
                 }
                 return;
             }
+            () = tokio::time::sleep(init_backoff) => {}
         }
-    }
-
-    let Some((mut cr_w, mut crb_w, mut r_w, mut rb_w)) = initial_watches else {
-        healthy.store(false, Ordering::Release);
-        if let Some(tx) = ready_tx.take() {
-            let _sent = tx.send(false);
-        }
-        return;
+        init_backoff = (init_backoff * 2).min(RBAC_RETRY_MAX);
     };
 
     healthy.store(true, Ordering::Release);
@@ -324,7 +328,7 @@ async fn reconcile_node<C: RkClient>(
     node_name: &str,
     local_node_name: &str,
     pod_cidr: Ipv4Cidr,
-) {
+) -> bool {
     let cidr_str = pod_cidr.to_string();
     for _ in 0..5 {
         let Ok(mut node) = client
@@ -336,7 +340,7 @@ async fn reconcile_node<C: RkClient>(
             )
             .await
         else {
-            return;
+            return false;
         };
 
         let is_local = node_name == local_node_name;
@@ -369,16 +373,18 @@ async fn reconcile_node<C: RkClient>(
             changed = true;
         }
         if !changed {
-            return;
+            return true;
         }
         match client
             .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
             .await
         {
             Err(e) if e.is_conflict() => {}
-            Ok(_) | Err(_) => return,
+            Ok(_) => return true,
+            Err(_) => return false,
         }
     }
+    false
 }
 
 /// Runs the in-process node-lifecycle controller (`system:controller:node-controller`)
@@ -387,6 +393,21 @@ pub async fn run_node_controller<C>(
     client: C,
     local_node_name: String,
     pod_cidr: Ipv4Cidr,
+    shutdown: ShutdownSignal,
+) where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    run_node_controller_with_ready(client, local_node_name, pod_cidr, None, shutdown).await;
+}
+
+/// Same as [`run_node_controller`], signaling `initial_reconcile_tx` with `true`
+/// once the initial pass over all persisted Nodes (including tainting every
+/// abandoned Node with `name != local_node_name`) has completed cleanly.
+pub async fn run_node_controller_with_ready<C>(
+    client: C,
+    local_node_name: String,
+    pod_cidr: Ipv4Cidr,
+    mut initial_reconcile_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
@@ -401,12 +422,21 @@ pub async fn run_node_controller<C>(
         .with_initial_snapshot(false);
 
     let Ok(node_inf) = factory.informer::<NodeObj>() else {
+        if let Some(tx) = initial_reconcile_tx.take() {
+            let _sent = tx.send(false);
+        }
         return;
     };
     let Ok(mut node_sub) = node_inf.subscribe(sub) else {
+        if let Some(tx) = initial_reconcile_tx.take() {
+            let _sent = tx.send(false);
+        }
         return;
     };
     let Ok(handle) = factory.start() else {
+        if let Some(tx) = initial_reconcile_tx.take() {
+            let _sent = tx.send(false);
+        }
         return;
     };
     let synced = tokio::select! {
@@ -414,19 +444,33 @@ pub async fn run_node_controller<C>(
         res = handle.wait_for_cache_sync() => res.is_ok(),
     };
     if !synced {
+        if let Some(tx) = initial_reconcile_tx.take() {
+            let _sent = tx.send(false);
+        }
         handle.shutdown_and_join().await;
         return;
     }
 
+    let mut init_ok = true;
     for node in node_inf.lister().snapshot().list_all() {
-        reconcile_node(
+        if !reconcile_node(
             &client,
             &ctx,
             &node.0.metadata.name,
             &local_node_name,
             pod_cidr,
         )
-        .await;
+        .await
+        {
+            init_ok = false;
+        }
+    }
+    if let Some(tx) = initial_reconcile_tx.take() {
+        let _sent = tx.send(init_ok);
+    }
+    if !init_ok {
+        handle.shutdown_and_join().await;
+        return;
     }
 
     loop {
@@ -440,7 +484,7 @@ pub async fn run_node_controller<C>(
             else => break,
         };
         if let Some(name) = name {
-            reconcile_node(&client, &ctx, &name, &local_node_name, pod_cidr).await;
+            let _ok = reconcile_node(&client, &ctx, &name, &local_node_name, pod_cidr).await;
         }
     }
     handle.shutdown_and_join().await;

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rk_api_core::{ConfigMap, PersistentVolumeClaim, Pod};
+use rk_api_core::{PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
 use rk_api_rbac::{
     ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject,
@@ -36,15 +36,16 @@ use rk_authz::{
 };
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_NODES, Identity, NODE_USER_PREFIX};
 use rk_raft_store::RaftStore;
-use rk_store_api::{KvStore, Revision, StoreError};
+use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
 use crate::error::{ServerError, err_auth, err_storage};
 
-/// Namespace of the durable versioned bootstrap completion marker ConfigMap.
-pub const BOOTSTRAP_MARKER_NAMESPACE: &str = "kube-system";
-/// Name of the durable versioned bootstrap completion marker ConfigMap.
-pub const BOOTSTRAP_MARKER_NAME: &str = "rustkube-single-bootstrap";
-/// Key inside the marker ConfigMap storing the completed bootstrap schema version.
+/// Server-private `RaftStore` key storing the durable versioned bootstrap
+/// completion marker outside all Kubernetes API resource prefixes so no API
+/// caller (including `kube-system` ConfigMap writers) can read, modify, or
+/// delete it.
+pub const KEY_BOOTSTRAP_MARKER: &[u8] = b"/registry/rustkube.internal/single-node-bootstrap";
+/// Key name inside the internal bootstrap completion marker payload.
 pub const BOOTSTRAP_VERSION_KEY: &str = "bootstrap-version";
 /// Current durable bootstrap version (v2 adds versioned marker + narrowed `system:node`
 /// stripping `persistentvolumeclaims/status` and dedicated internal component roles).
@@ -76,9 +77,45 @@ pub(crate) const PREFIX_ROLES: &[u8] = b"/registry/roles/";
 pub(crate) const PREFIX_ROLEBINDINGS: &[u8] = b"/registry/rolebindings/";
 const PREFIX_PODS: &str = "/registry/pods/";
 const PREFIX_PVCS: &str = "/registry/persistentvolumeclaims/";
-const KEY_BOOTSTRAP_MARKER: &[u8] = b"/registry/configmaps/kube-system/rustkube-single-bootstrap";
 
 const SNAPSHOT_MAX_RETRIES: usize = 8;
+
+/// Encodes the server-private bootstrap completion marker payload (`bootstrap-version=<v>`).
+#[must_use]
+pub fn encode_bootstrap_marker(version: u32) -> Vec<u8> {
+    format!("{BOOTSTRAP_VERSION_KEY}={version}").into_bytes()
+}
+
+/// Parses the server-private bootstrap completion marker payload (`bootstrap-version=<v>`).
+#[must_use]
+pub fn parse_bootstrap_marker(raw: &[u8]) -> Option<u32> {
+    let text = core::str::from_utf8(raw).ok()?.trim();
+    let val = text
+        .strip_prefix(BOOTSTRAP_VERSION_KEY)?
+        .strip_prefix('=')?;
+    val.parse::<u32>().ok()
+}
+
+/// Persists the server-private bootstrap completion marker directly in `RaftStore`
+/// under [`KEY_BOOTSTRAP_MARKER`] (outside all Kubernetes API resource prefixes).
+///
+/// # Errors
+/// [`ServerError`] on storage write failure.
+pub async fn write_bootstrap_marker(store: &RaftStore, version: u32) -> Result<(), ServerError> {
+    let outcome = store
+        .txn(TxnRequest::put(
+            KEY_BOOTSTRAP_MARKER,
+            encode_bootstrap_marker(version),
+        ))
+        .await
+        .map_err(|e| err_storage(format!("write internal bootstrap marker: {e}")))?;
+    match outcome {
+        TxnOutcome::Committed { .. } => Ok(()),
+        TxnOutcome::Conflict { .. } => Err(err_storage(
+            "unexpected conflict writing internal bootstrap marker",
+        )),
+    }
+}
 
 /// Least-privilege identity for the startup cluster bootstrapper (NOT `system:masters`).
 #[must_use]
@@ -382,10 +419,6 @@ impl BootstrapPhaseAuthorizer {
                 attrs.request.namespace == "default"
                     && (res.name.is_empty() || res.name == "kubernetes")
             }
-            ("", "configmaps", "create" | "get" | "update") => {
-                attrs.request.namespace == BOOTSTRAP_MARKER_NAMESPACE
-                    && (res.name.is_empty() || res.name == BOOTSTRAP_MARKER_NAME)
-            }
             ("", "namespaces" | "serviceaccounts", "create" | "get")
             | (
                 "rbac.authorization.k8s.io",
@@ -580,6 +613,10 @@ fn pod_references_pvc(pod: &Pod, claim_name: &str) -> bool {
     })
 }
 
+fn pod_is_terminal(pod: &Pod) -> bool {
+    matches!(pod.status.phase.as_str(), "Succeeded" | "Failed")
+}
+
 fn list_all_sync<T>(store: &RaftStore, prefix: &[u8]) -> Vec<T>
 where
     T: rk_api_meta::schema::Message + Default,
@@ -634,10 +671,13 @@ impl NodeScopedAuthorizer {
                 if attrs.request.namespace.is_empty() {
                     return false;
                 }
+                let require_non_terminal =
+                    res.resource == "persistentvolumeclaims" && res.subresource == "status";
                 let prefix = format!("{PREFIX_PODS}{}/", attrs.request.namespace);
                 let pods: Vec<Pod> = list_all_sync(&self.store, prefix.as_bytes());
                 pods.iter().any(|pod| {
                     pod.spec.node_name == self.local_node_name
+                        && (!require_non_terminal || !pod_is_terminal(pod))
                         && match res.resource {
                             "secrets" => pod_references_secret(pod, res.name),
                             "configmaps" => pod_references_configmap(pod, res.name),
@@ -703,11 +743,22 @@ impl RbacTraitAuthorizer for NodeScopedAuthorizer {
     }
 }
 
+enum SnapshotLoadError {
+    Store(StoreError),
+    Decode(String),
+}
+
+impl From<StoreError> for SnapshotLoadError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
 async fn list_prefix_at<T>(
     store: &RaftStore,
     prefix: &[u8],
     at: Revision,
-) -> Result<Vec<T>, StoreError>
+) -> Result<Vec<T>, SnapshotLoadError>
 where
     T: rk_api_meta::schema::Message + Default,
 {
@@ -719,9 +770,13 @@ where
             .list_page(prefix, start_after.as_deref(), 256, Some(at))
             .await?;
         for entry in &page.entries {
-            if let Ok(obj) = rk_wire::decode_protobuf::<T>(&entry.value, &opts) {
-                out.push(obj);
-            }
+            let obj = rk_wire::decode_protobuf::<T>(&entry.value, &opts).map_err(|e| {
+                SnapshotLoadError::Decode(format!(
+                    "decode RBAC key {:?} at rev {at}: {e}",
+                    String::from_utf8_lossy(&entry.key)
+                ))
+            })?;
+            out.push(obj);
         }
         let Some(next) = page.continue_after else {
             break;
@@ -737,7 +792,8 @@ where
 /// Returns `(cache, revision)` for the live RBAC policy syncer.
 ///
 /// # Errors
-/// [`ServerError`] on storage failure.
+/// [`ServerError`] on storage or protobuf decode failure (an incomplete snapshot
+/// is never returned).
 pub async fn load_rbac_snapshot_from_store(
     store: &RaftStore,
 ) -> Result<(RbacObjectCache, Revision), ServerError> {
@@ -753,7 +809,7 @@ pub async fn load_rbac_snapshot_from_store(
                 .await?;
             let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
             let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
-            Ok::<_, StoreError>((crs, crbs, roles, rbs))
+            Ok::<_, SnapshotLoadError>((crs, crbs, roles, rbs))
         }
         .await;
 
@@ -774,13 +830,16 @@ pub async fn load_rbac_snapshot_from_store(
                 }
                 return Ok((cache, rev));
             }
-            Err(e @ StoreError::Compacted { .. }) => {
+            Err(SnapshotLoadError::Store(e @ StoreError::Compacted { .. })) => {
                 last_err = Some(e);
             }
-            Err(e) => {
+            Err(SnapshotLoadError::Store(e)) => {
                 return Err(err_storage(format!(
                     "load persisted RBAC at rev {rev}: {e}"
                 )));
+            }
+            Err(SnapshotLoadError::Decode(msg)) => {
+                return Err(err_storage(msg));
             }
         }
     }
@@ -790,24 +849,23 @@ pub async fn load_rbac_snapshot_from_store(
     )))
 }
 
-/// Loads all four RBAC collections and the durable versioned bootstrap marker
-/// (`ConfigMap/kube-system/rustkube-single-bootstrap`) directly from `RaftStore`
-/// at **one single consistent MVCC revision** starting from an **empty**
+/// Loads all four RBAC collections and the server-private durable versioned
+/// bootstrap marker ([`KEY_BOOTSTRAP_MARKER`]) directly from `RaftStore` at
+/// **one single consistent MVCC revision** starting from an **empty**
 /// [`RbacObjectCache`].
 ///
 /// Returns `(cache, bootstrap_version)` where `bootstrap_version` is `Some(v)`
-/// only if the durable completion marker ConfigMap was written after all
-/// bootstrap waves succeeded (supporting clean recovery from interrupted runs
-/// and version upgrades, while preserving admin RBAC deletions once
+/// only if the internal completion marker was written after all bootstrap waves
+/// succeeded (supporting clean recovery from interrupted runs and version
+/// upgrades, while preserving admin RBAC deletions once
 /// `v >= CURRENT_BOOTSTRAP_VERSION`).
 ///
 /// # Errors
-/// [`ServerError`] on storage failure.
+/// [`ServerError`] on storage or protobuf decode failure.
 pub async fn load_rbac_from_store_consistent(
     store: &RaftStore,
 ) -> Result<(RbacObjectCache, Option<u32>), ServerError> {
     let mut last_err: Option<StoreError> = None;
-    let opts = rk_wire::DecodeOptions::default();
     for _ in 0..SNAPSHOT_MAX_RETRIES {
         let rev = store
             .read_index()
@@ -820,19 +878,14 @@ pub async fn load_rbac_from_store_consistent(
                 .await?;
             let roles = list_prefix_at::<Role>(store, PREFIX_ROLES, rev).await?;
             let rbs = list_prefix_at::<RoleBinding>(store, PREFIX_ROLEBINDINGS, rev).await?;
-            Ok::<_, StoreError>((marker_entry, crs, crbs, roles, rbs))
+            Ok::<_, SnapshotLoadError>((marker_entry, crs, crbs, roles, rbs))
         }
         .await;
 
         match pass {
             Ok((marker_entry, crs, crbs, roles, rbs)) => {
-                let marker_version = marker_entry.and_then(|entry| {
-                    rk_wire::decode_protobuf::<ConfigMap>(&entry.value, &opts)
-                        .ok()
-                        .and_then(|cm| cm.data)
-                        .and_then(|d| d.get(BOOTSTRAP_VERSION_KEY).cloned())
-                        .and_then(|s| s.parse::<u32>().ok())
-                });
+                let marker_version =
+                    marker_entry.and_then(|entry| parse_bootstrap_marker(&entry.value));
                 let mut cache = RbacObjectCache::new();
                 for cr in crs {
                     cache.upsert_cluster_role(cr);
@@ -848,13 +901,16 @@ pub async fn load_rbac_from_store_consistent(
                 }
                 return Ok((cache, marker_version));
             }
-            Err(e @ StoreError::Compacted { .. }) => {
+            Err(SnapshotLoadError::Store(e @ StoreError::Compacted { .. })) => {
                 last_err = Some(e);
             }
-            Err(e) => {
+            Err(SnapshotLoadError::Store(e)) => {
                 return Err(err_storage(format!(
                     "load persisted RBAC at rev {rev}: {e}"
                 )));
+            }
+            Err(SnapshotLoadError::Decode(msg)) => {
+                return Err(err_storage(msg));
             }
         }
     }

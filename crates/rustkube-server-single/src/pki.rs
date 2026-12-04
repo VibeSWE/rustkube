@@ -584,7 +584,23 @@ fn path_entry_exists(path: &Path) -> Result<bool, ServerError> {
     }
 }
 
-fn has_any_non_dir_entry(root: &Path) -> Result<bool, ServerError> {
+/// Returns `true` if ANY non-directory entry (file, symlink, socket, etc.) other
+/// than `pki/ca.key` and `.init.lock` exists anywhere under `config.data_dir`
+/// (recursively) or at `config.kubeconfig_path()`.
+///
+/// Orphan `ca.key` recovery is allowed ONLY when `ca.key` itself and `.init.lock`
+/// are the sole files present across the entire data directory and kubeconfig path.
+fn has_existing_cluster_artifacts(config: &ServerConfig) -> Result<bool, ServerError> {
+    let allowed_ca_key = config.pki_dir().join("ca.key");
+    let allowed_init_lock = config.data_dir.join(".init.lock");
+
+    // Check configured kubeconfig_path explicitly in case it lives outside `data_dir`.
+    let kc_path = config.kubeconfig_path();
+    if kc_path != allowed_ca_key && kc_path != allowed_init_lock && path_entry_exists(&kc_path)? {
+        return Ok(true);
+    }
+
+    let root = &config.data_dir;
     let meta = match fs::symlink_metadata(root) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -593,7 +609,8 @@ fn has_any_non_dir_entry(root: &Path) -> Result<bool, ServerError> {
     if !meta.file_type().is_dir() {
         return Ok(true);
     }
-    let mut stack = vec![root.to_path_buf()];
+
+    let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         let entries =
             fs::read_dir(&dir).map_err(|e| err_io(format!("read_dir {}: {e}", dir.display())))?;
@@ -606,47 +623,12 @@ fn has_any_non_dir_entry(root: &Path) -> Result<bool, ServerError> {
                 .map_err(|e| err_io(format!("file_type {}: {e}", path.display())))?;
             if ft.is_dir() {
                 stack.push(path);
-            } else {
+            } else if path != allowed_ca_key && path != allowed_init_lock {
                 return Ok(true);
             }
         }
     }
     Ok(false)
-}
-
-/// Returns `true` if ANY issued PKI artifact (beyond `ca.key`), kubeconfig, or
-/// persisted store file already exists for this cluster.
-fn has_existing_cluster_artifacts(config: &ServerConfig) -> Result<bool, ServerError> {
-    let pki_dir = config.pki_dir();
-    let known_pki = [
-        "apiserver.crt",
-        "apiserver.key",
-        "admin.crt",
-        "admin.key",
-        "sa.key",
-    ];
-    for name in known_pki {
-        if path_entry_exists(&pki_dir.join(name))? {
-            return Ok(true);
-        }
-    }
-    if path_entry_exists(&pki_dir)? {
-        let entries = fs::read_dir(&pki_dir)
-            .map_err(|e| err_io(format!("read_dir {}: {e}", pki_dir.display())))?;
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| err_io(format!("read_dir entry in {}: {e}", pki_dir.display())))?;
-            if entry.file_name() != "ca.key" {
-                return Ok(true);
-            }
-        }
-    }
-    if path_entry_exists(&config.kubeconfig_path())?
-        || path_entry_exists(&config.data_dir.join("admin.kubeconfig"))?
-    {
-        return Ok(true);
-    }
-    has_any_non_dir_entry(&config.store_dir())
 }
 
 /// Loads an existing CA (validating regular files & `0600` key perms) or

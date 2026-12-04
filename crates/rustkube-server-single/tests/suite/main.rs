@@ -30,11 +30,11 @@ use rk_api_core::{
 };
 use rk_api_meta::ObjectMeta;
 use rk_api_meta::wellknown::{Format, Quantity};
-use rk_api_rbac::{ClusterRole, ClusterRoleBinding};
+use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use rk_client_api::{
     ClientError, ContentFormat, CreateOptions, DeleteOptions, EncodedBody, GetOptions,
     GroupVersionKind, GroupVersionResource, Identity, ListOptions, NamespaceScope, ObjectRef,
-    RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions,
+    PatchBody, PatchOptions, RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions,
 };
 use rk_client_remote::RemoteClient;
 use rk_informer::ShutdownController;
@@ -43,11 +43,11 @@ use rk_raft_store::{RaftConfig, RaftStore};
 use rk_store_api::{KvStore as _, Revision, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode};
 use rustkube_server_single::authz::{
-    BOOTSTRAP_MARKER_NAME, BOOTSTRAP_MARKER_NAMESPACE, BOOTSTRAP_VERSION_KEY,
-    CURRENT_BOOTSTRAP_VERSION, bootstrap_identity, load_rbac_snapshot_from_store,
-    node_controller_identity, rbac_syncer_identity, serviceaccount_controller_identity,
+    BOOTSTRAP_VERSION_KEY, CURRENT_BOOTSTRAP_VERSION, KEY_BOOTSTRAP_MARKER, bootstrap_identity,
+    load_rbac_from_store_consistent, load_rbac_snapshot_from_store, node_controller_identity,
+    parse_bootstrap_marker, rbac_syncer_identity, serviceaccount_controller_identity,
 };
-use rustkube_server_single::controllers::{RbacSnapshotSource, run_rbac_syncer_with_source};
+use rustkube_server_single::controllers::RbacSnapshotSource;
 use rustkube_server_single::pki::create_dir_all_durable_with_sync;
 use rustkube_server_single::{
     AuditCompletion, AuditDecision, AuditSink, ClusterPki, DEFAULT_RUNTIME_SOCKET, ErrorKind,
@@ -156,6 +156,24 @@ test_obj!(
     "clusterrolebindings",
     "ClusterRoleBinding",
     false
+);
+test_obj!(
+    RoleObj,
+    Role,
+    "rbac.authorization.k8s.io",
+    "v1",
+    "roles",
+    "Role",
+    true
+);
+test_obj!(
+    RoleBindingObj,
+    RoleBinding,
+    "rbac.authorization.k8s.io",
+    "v1",
+    "rolebindings",
+    "RoleBinding",
+    true
 );
 
 fn node_is_ready(n: &Node) -> bool {
@@ -2554,7 +2572,7 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
         .await
         .unwrap();
 
-    // Restart must complete all roles/bindings, write v2 marker, and become Ready.
+    // Restart must complete all roles/bindings, write server-private v2 marker, and become Ready.
     let mut cfg1 = ServerConfig::for_tests(dir.path());
     cfg1.storage = StorageMode::Durable;
     cfg1.node_name = "bootstrap-r2-node".to_owned();
@@ -2562,24 +2580,31 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
     let remote1 = RemoteClient::from_kubeconfig_file(handle1.kubeconfig_path()).unwrap();
     let admin_ctx = RequestContext::new(Identity::default());
 
-    let marker = remote1
+    let (marker_entry, _) = handle1
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap();
+    let marker_entry = marker_entry.expect("server-private internal bootstrap marker must exist");
+    assert_eq!(
+        parse_bootstrap_marker(&marker_entry.value),
+        Some(CURRENT_BOOTSTRAP_VERSION),
+        "completed bootstrap must persist server-private versioned marker"
+    );
+    // Must NOT store the bootstrap marker as a normal kube-system ConfigMap.
+    let cm_err = remote1
         .get_typed::<CmObj>(
             &admin_ctx,
-            NamespaceScope::Namespaced(BOOTSTRAP_MARKER_NAMESPACE.to_owned()),
-            BOOTSTRAP_MARKER_NAME,
+            NamespaceScope::Namespaced("kube-system".to_owned()),
+            "rustkube-single-bootstrap",
             &GetOptions::default(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
     assert_eq!(
-        marker
-            .0
-            .data
-            .as_ref()
-            .and_then(|d| d.get(BOOTSTRAP_VERSION_KEY))
-            .map(String::as_str),
-        Some(CURRENT_BOOTSTRAP_VERSION.to_string().as_str()),
-        "completed bootstrap must persist versioned marker ConfigMap"
+        cm_err.status_code(),
+        Some(404),
+        "bootstrap marker must not live in kube-system ConfigMaps"
     );
     for role in [
         "system:node",
@@ -2598,15 +2623,11 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
             .unwrap();
     }
 
-    // 2. Simulated pre-v2 upgrade: remove marker, remove `system:rk-rbac-syncer`,
-    // and broaden `ClusterRole/system:node` back to full upstream `node_rules()`.
-    remote1
-        .delete_typed::<CmObj>(
-            &admin_ctx,
-            NamespaceScope::Namespaced(BOOTSTRAP_MARKER_NAMESPACE.to_owned()),
-            BOOTSTRAP_MARKER_NAME,
-            &DeleteOptions::default(),
-        )
+    // 2. Simulated pre-v2 upgrade: remove server-private internal marker, remove
+    // `system:rk-rbac-syncer`, and broaden `ClusterRole/system:node` back to full upstream `node_rules()`.
+    handle1
+        .store()
+        .txn(TxnRequest::delete(KEY_BOOTSTRAP_MARKER, None))
         .await
         .unwrap();
     remote1
@@ -2644,7 +2665,7 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
     handle1.shutdown().await.unwrap();
 
     // Restart must upgrade store: install `system:rk-rbac-syncer`, narrow `system:node`,
-    // write v2 marker, and become Ready.
+    // write server-private v2 marker, and become Ready.
     let mut cfg2 = ServerConfig::for_tests(dir.path());
     cfg2.storage = StorageMode::Durable;
     cfg2.node_name = "bootstrap-r2-node".to_owned();
@@ -2691,27 +2712,19 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
             );
         }
     }
-    let marker2 = remote2
-        .get_typed::<CmObj>(
-            &admin_ctx,
-            NamespaceScope::Namespaced(BOOTSTRAP_MARKER_NAMESPACE.to_owned()),
-            BOOTSTRAP_MARKER_NAME,
-            &GetOptions::default(),
-        )
+    let (marker2_entry, _) = handle2
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
         .await
         .unwrap();
     assert_eq!(
-        marker2
-            .0
-            .data
-            .as_ref()
-            .and_then(|d| d.get(BOOTSTRAP_VERSION_KEY))
-            .map(String::as_str),
-        Some(CURRENT_BOOTSTRAP_VERSION.to_string().as_str())
+        marker2_entry.and_then(|e| parse_bootstrap_marker(&e.value)),
+        Some(CURRENT_BOOTSTRAP_VERSION),
     );
 
     // 3. Deliberate deletion of a bootstrap binding AFTER v2 marker is written
-    // must be preserved across restart.
+    // must be preserved across restart, AND a kube-system ConfigMap writer
+    // creating/modifying/deleting ConfigMaps cannot spoof or reset the bootstrap version.
     remote2
         .delete_typed::<CrbObj>(
             &admin_ctx,
@@ -2719,6 +2732,22 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
             "system:discovery",
             &DeleteOptions::default(),
         )
+        .await
+        .unwrap();
+    let mut spoof_data = BTreeMap::new();
+    spoof_data.insert(BOOTSTRAP_VERSION_KEY.to_owned(), "0".to_owned());
+    let spoof_cm = CmObj(ConfigMap {
+        type_meta: ConfigMap::type_meta(),
+        metadata: ObjectMeta {
+            name: "rustkube-single-bootstrap".to_owned(),
+            namespace: "kube-system".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(spoof_data),
+        ..ConfigMap::default()
+    });
+    remote2
+        .create_typed(&admin_ctx, &spoof_cm, &CreateOptions::default())
         .await
         .unwrap();
     handle2.shutdown().await.unwrap();
@@ -2740,23 +2769,46 @@ async fn r2_p1_1_versioned_bootstrap_marker_interrupted_upgrade_and_deletion_pre
     assert_eq!(
         err.status_code(),
         Some(404),
-        "deliberate bootstrap binding deletion after v2 marker must be preserved"
+        "deliberate bootstrap binding deletion must be preserved even when kube-system ConfigMap spoofs bootstrap-version=0"
+    );
+    // Deleting the spoofed ConfigMap also cannot alter or clear the internal marker.
+    remote3
+        .delete_typed::<CmObj>(
+            &admin_ctx,
+            NamespaceScope::Namespaced("kube-system".to_owned()),
+            "rustkube-single-bootstrap",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (marker3_entry, _) = handle3
+        .store()
+        .get(KEY_BOOTSTRAP_MARKER, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        marker3_entry.and_then(|e| parse_bootstrap_marker(&e.value)),
+        Some(CURRENT_BOOTSTRAP_VERSION),
     );
     handle3.shutdown().await.unwrap();
 }
 
-/// Fault-injecting [`RbacSnapshotSource`] for deterministic P1-2 retry testing.
-struct FaultInjectingRbacSource {
+/// Barrier-gated fault-injecting [`RbacSnapshotSource`] wired directly into a
+/// live [`SingleNodeServer`] for deterministic initial-sync backoff and
+/// live HTTPS `/readyz` `503 -> 200` recovery testing (zero manual health toggles).
+struct GatedRbacSource {
     store: RaftStore,
-    fail_remaining: Arc<AtomicUsize>,
+    initial_failures_remaining: Arc<AtomicUsize>,
+    hold_failure: Arc<AtomicBool>,
     failed_attempts: Arc<AtomicUsize>,
+    on_failure: Arc<tokio::sync::Notify>,
 }
 
-impl RbacSnapshotSource for FaultInjectingRbacSource {
+impl RbacSnapshotSource for GatedRbacSource {
     async fn load_snapshot(&self) -> Result<(rk_authz::RbacObjectCache, Revision), ServerError> {
-        let mut cur = self.fail_remaining.load(Ordering::SeqCst);
+        let mut cur = self.initial_failures_remaining.load(Ordering::SeqCst);
         while cur > 0 {
-            match self.fail_remaining.compare_exchange(
+            match self.initial_failures_remaining.compare_exchange(
                 cur,
                 cur - 1,
                 Ordering::SeqCst,
@@ -2764,60 +2816,82 @@ impl RbacSnapshotSource for FaultInjectingRbacSource {
             ) {
                 Ok(_) => {
                     self.failed_attempts.fetch_add(1, Ordering::SeqCst);
+                    self.on_failure.notify_waiters();
                     return Err(ServerError::new(
                         ErrorKind::Storage,
-                        "injected transient RBAC snapshot refresh failure",
+                        "injected transient initial RBAC snapshot failure",
                     ));
                 }
                 Err(next) => cur = next,
             }
         }
+        if self.hold_failure.load(Ordering::Acquire) {
+            self.failed_attempts.fetch_add(1, Ordering::SeqCst);
+            self.on_failure.notify_waiters();
+            return Err(ServerError::new(
+                ErrorKind::Storage,
+                "injected held RBAC snapshot refresh failure",
+            ));
+        }
         load_rbac_snapshot_from_store(&self.store).await
     }
 }
 
-/// [R2 P1-2] Live RBAC syncer retries transient refresh failures with bounded
-/// exponential backoff without requiring another RBAC write, degrades `/readyz`
-/// while failing, and reads directly from storage so revoking
-/// `system:rk-rbac-syncer` in storage cannot wedge policy refresh.
+/// [R2 P1-2 / R3 F2] Live RBAC syncer:
+/// 1. Retries transient failures during initial startup sync with bounded exponential backoff.
+/// 2. Holds a live refresh failure until HTTPS `GET /readyz` actually observes `503` (zero
+///    manual health flag toggles), then releases the fault and verifies `/readyz` recovers to
+///    `200` and enforces the revoked RBAC policy WITHOUT another RBAC write.
+/// 3. Reads authoritative storage directly so revoking `system:rk-rbac-syncer` cannot wedge sync.
+/// 4. Propagates protobuf decode errors as `Err` (never publishing an incomplete snapshot) and
+///    degrades live `/readyz` to `503` while corrupt data is present.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly() {
     let dir = TempDir::new().unwrap();
     let mut cfg = ServerConfig::for_tests(dir.path());
     cfg.storage = StorageMode::Ephemeral;
-    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    let initial_failures_remaining = Arc::new(AtomicUsize::new(2));
+    let hold_failure = Arc::new(AtomicBool::new(false));
+    let failed_attempts = Arc::new(AtomicUsize::new(0));
+    let on_failure = Arc::new(tokio::sync::Notify::new());
+
+    let init_ctl = ShutdownController::new();
+    let handle = SingleNodeServer::start_with_rbac_source(cfg, init_ctl.signal(), {
+        let initial_failures_remaining = Arc::clone(&initial_failures_remaining);
+        let hold_failure = Arc::clone(&hold_failure);
+        let failed_attempts = Arc::clone(&failed_attempts);
+        let on_failure = Arc::clone(&on_failure);
+        move |store: &RaftStore| GatedRbacSource {
+            store: store.clone(),
+            initial_failures_remaining,
+            hold_failure,
+            failed_attempts,
+            on_failure,
+        }
+    })
+    .await
+    .expect("transient initial RBAC snapshot failures must retry with backoff instead of aborting startup");
+
+    assert!(
+        failed_attempts.load(Ordering::SeqCst) >= 2,
+        "startup must have retried through the 2 injected initial snapshot failures"
+    );
+
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
     let admin_ctx = RequestContext::new(Identity::default());
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
 
-    // 1. Run an instrumented syncer over the live RaftStore with injected failures
-    // on the final RBAC revocation refresh.
-    let fail_remaining = Arc::new(AtomicUsize::new(0));
-    let failed_attempts = Arc::new(AtomicUsize::new(0));
-    let test_snap_store = Arc::new(rk_authz::SnapshotStore::new(
-        rk_authz::RbacObjectCache::new().compile(),
-    ));
-    let test_healthy = Arc::new(AtomicBool::new(false));
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let syncer_ctl = ShutdownController::new();
-    let syncer_task = tokio::spawn(run_rbac_syncer_with_source(
-        handle.store().clone(),
-        FaultInjectingRbacSource {
-            store: handle.store().clone(),
-            fail_remaining: Arc::clone(&fail_remaining),
-            failed_attempts: Arc::clone(&failed_attempts),
-        },
-        Arc::clone(&test_snap_store),
-        Arc::clone(&test_healthy),
-        Some(ready_tx),
-        syncer_ctl.signal(),
-    ));
-    assert!(
-        ready_rx.await.unwrap(),
-        "instrumented RBAC syncer must sync"
+    let (code_init, _) =
+        raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+    assert_eq!(
+        code_init, 200,
+        "/readyz must be 200 after initial backoff recovery"
     );
-    assert!(test_healthy.load(Ordering::Acquire));
 
-    // Grant `bob` list on ConfigMaps.
+    // 1. Grant `bob` get/list on ConfigMaps via live API and confirm enforcement.
     let cr = CrObj(ClusterRole {
         type_meta: ClusterRole::type_meta(),
         metadata: ObjectMeta {
@@ -2860,31 +2934,25 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
         .await
         .unwrap();
 
-    let bob_groups = ["system:authenticated".to_owned()];
-    let bob_allowed = || {
-        let snap = test_snap_store.load();
-        let req = rk_authz::AuthzRequest {
-            user: rk_authz::UserInfo::new("bob", &bob_groups),
-            verb: "list",
-            namespace: "default",
-            target: rk_authz::Target::Resource(rk_authz::ResourceAttrs {
-                group: "",
-                resource: "configmaps",
-                subresource: "",
-                name: "",
-            }),
-        };
-        snap.authorize(&req) == rk_authz::Decision::Allow
-    };
-
+    let bob_ctx = RequestContext::new(Identity::new("bob").with_group("system:authenticated"));
+    let lb = handle.loopback();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !bob_allowed() {
+    while lb
+        .list_typed::<CmObj>(
+            &bob_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
+        .await
+        .is_err()
+    {
         assert!(Instant::now() < deadline, "bob grant did not sync");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // Inject 2 consecutive transient refresh failures right before the FINAL revocation.
-    fail_remaining.store(2, Ordering::SeqCst);
+    // 2. Hold an injected failure barrier BEFORE deleting `bob-cm-reader` (the FINAL RBAC write).
+    let fails_before = failed_attempts.load(Ordering::SeqCst);
+    hold_failure.store(true, Ordering::Release);
     remote
         .delete_typed::<CrbObj>(
             &admin_ctx,
@@ -2895,54 +2963,68 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
         .await
         .unwrap();
 
-    // Wait for BOTH injected failures to occur and then automatic backoff retry to
-    // converge the revocation WITHOUT any further RBAC write!
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut saw_unhealthy = false;
-    loop {
-        if !test_healthy.load(Ordering::Acquire) {
-            saw_unhealthy = true;
+    // Wait via Notify until the live server's syncer hits the injected failure.
+    let fail_deadline = Instant::now() + Duration::from_secs(2);
+    while failed_attempts.load(Ordering::SeqCst) == fails_before {
+        let notified = on_failure.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if failed_attempts.load(Ordering::SeqCst) > fails_before {
+            break;
         }
-        if failed_attempts.load(Ordering::SeqCst) == 2
-            && !bob_allowed()
-            && test_healthy.load(Ordering::Acquire)
+        let remaining = fail_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "live RBAC syncer never hit injected failure"
+        );
+        let _timed_out = tokio::time::timeout(remaining, notified).await.is_err();
+    }
+
+    // Observe a REAL live HTTPS `GET /readyz` returning `503` (zero manual health toggle!).
+    let degraded_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (code, body) =
+            raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+        if code == 503 {
+            assert!(
+                body.contains("rbac-syncer"),
+                "503 /readyz body must identify rbac-syncer: {body:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < degraded_deadline,
+            "live HTTPS /readyz never degraded to 503 while RBAC refresh was failing (got {code})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Release the fault barrier and assert `/readyz` recovers to `200` AND enforces
+    // `bob`'s revocation WITHOUT issuing another RBAC write!
+    hold_failure.store(false, Ordering::Release);
+    let recover_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let (code, _) = raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+        let bob_res = lb
+            .list_typed::<CmObj>(
+                &bob_ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                &ListOptions::default(),
+            )
+            .await;
+        if code == 200
+            && bob_res
+                .as_ref()
+                .is_err_and(|e| e.status_code() == Some(403))
         {
             break;
         }
         assert!(
-            Instant::now() < deadline,
-            "RBAC syncer failed to converge revocation via retry (failed_attempts={}, bob_allowed={}, healthy={})",
-            failed_attempts.load(Ordering::SeqCst),
-            bob_allowed(),
-            test_healthy.load(Ordering::Acquire),
+            Instant::now() < recover_deadline,
+            "live server failed to recover /readyz=200 + enforce revoked policy without another RBAC write (readyz={code}, bob_res={bob_res:?})"
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        saw_unhealthy || failed_attempts.load(Ordering::SeqCst) == 2,
-        "transient refresh failure must execute backoff retries"
-    );
-    syncer_ctl.shutdown();
-    syncer_task.await.unwrap();
-
-    // 2. Verify `/readyz` degrades to 503 when RBAC syncer health flag is false and recovers to 200.
-    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
-    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
-    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
-    handle.rbac_syncer_healthy().store(false, Ordering::Release);
-    let (code_degraded, body_degraded) =
-        raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
-    assert_eq!(
-        code_degraded, 503,
-        "/readyz must return 503 when RBAC syncer is degraded"
-    );
-    assert!(body_degraded.contains("rbac-syncer"));
-    handle.rbac_syncer_healthy().store(true, Ordering::Release);
-    let (code_ok, _) = raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
-    assert_eq!(
-        code_ok, 200,
-        "/readyz must recover to 200 once RBAC syncer is healthy"
-    );
 
     // 3. Verify deleting `ClusterRoleBinding/system:rk-rbac-syncer` in storage does NOT
     // break live RBAC sync (syncer reads authoritative storage directly).
@@ -2978,7 +3060,6 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
         .await
         .unwrap();
     let carol_ctx = RequestContext::new(Identity::new("carol").with_group("system:authenticated"));
-    let lb = handle.loopback();
     let deadline = Instant::now() + Duration::from_secs(2);
     while lb
         .list_typed::<CmObj>(
@@ -2994,6 +3075,59 @@ async fn r2_p1_2_rbac_syncer_retries_transient_failure_and_reads_store_directly(
             "storage-backed RBAC syncer must keep syncing even after system:rk-rbac-syncer binding is deleted"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 4. Corrupt protobuf RBAC entry MUST return Err (never publish an incomplete snapshot)
+    // and degrade live HTTPS `/readyz` to `503` until removed.
+    let corrupt_key = b"/registry/clusterroles/corrupt-rbac-entry";
+    handle
+        .store()
+        .txn(TxnRequest::put(
+            corrupt_key.as_slice(),
+            b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        load_rbac_snapshot_from_store(handle.store()).await.is_err(),
+        "corrupt protobuf RBAC entry must return Err instead of silently skipping"
+    );
+    assert!(
+        load_rbac_from_store_consistent(handle.store())
+            .await
+            .is_err(),
+        "consistent RBAC load must also reject corrupt protobuf RBAC entry"
+    );
+    let corrupt_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (code, body) =
+            raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+        if code == 503 && body.contains("rbac-syncer") {
+            break;
+        }
+        assert!(
+            Instant::now() < corrupt_deadline,
+            "live /readyz must degrade to 503 on corrupt RBAC protobuf entry (got {code})"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    // Remove corrupt entry and confirm `/readyz` recovers to 200.
+    handle
+        .store()
+        .txn(TxnRequest::delete(corrupt_key.as_slice(), None))
+        .await
+        .unwrap();
+    let clean_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let (code, _) = raw_https_get(handle.local_addr(), "/readyz", &kc.ca_cert_pem, creds).await;
+        if code == 200 {
+            break;
+        }
+        assert!(
+            Instant::now() < clean_deadline,
+            "live /readyz did not recover to 200 after removing corrupt RBAC entry (got {code})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     handle.shutdown().await.unwrap();
@@ -3262,7 +3396,7 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
         "referenced-pvc",
     );
 
-    // Unreferenced PVC: BOTH main resource AND `/status` MUST return 403!
+    // Unreferenced PVC: main `get` AND `/status` `get`/`update`/`patch` MUST return 403!
     assert_eq!(
         lb.get_typed::<PvcObj>(
             &node_ctx,
@@ -3311,8 +3445,22 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
         Some(403),
         "UPDATE persistentvolumeclaims/unreferenced/status MUST be denied with 403"
     );
+    assert_eq!(
+        lb.patch_subresource(
+            &node_ctx,
+            &unref_ref,
+            &Subresource::Status,
+            PatchBody::merge_patch(br#"{"status":{"phase":"Pending"}}"#.to_vec()),
+            &PatchOptions::default(),
+        )
+        .await
+        .unwrap_err()
+        .status_code(),
+        Some(403),
+        "PATCH persistentvolumeclaims/unreferenced/status MUST be denied with 403"
+    );
 
-    // Referenced PVC: main `get`, `status` `get`, and `status` `update` MUST succeed!
+    // Referenced PVC with live non-terminal Pod: main `get`, `status` `get`/`update`/`patch` MUST succeed!
     lb.get_typed::<PvcObj>(
         &node_ctx,
         NamespaceScope::Namespaced("default".to_owned()),
@@ -3347,6 +3495,125 @@ async fn r2_p1_4_strips_pvc_status_from_system_node_and_scopes_via_node_authoriz
     )
     .await
     .expect("referenced PVC /status update must be allowed");
+    lb.patch_subresource(
+        &node_ctx,
+        &ref_ref,
+        &Subresource::Status,
+        PatchBody::merge_patch(br#"{"status":{"phase":"Pending"}}"#.to_vec()),
+        &PatchOptions::default(),
+    )
+    .await
+    .expect("referenced PVC /status patch must be allowed for live non-terminal Pod");
+
+    // 4. Terminal Pods (`Succeeded` and `Failed`) bound to `pvc-node` MUST NOT authorize
+    // `get`, `update`, or `patch` on `persistentvolumeclaims/status`!
+    for terminal_phase in ["Succeeded", "Failed"] {
+        let lower = terminal_phase.to_ascii_lowercase();
+        let pvc_name = format!("terminal-{lower}-pvc");
+        let pod_name = format!("terminal-{lower}-pod");
+        let mut reqs = BTreeMap::new();
+        reqs.insert(
+            "storage".to_owned(),
+            Quantity::new(1 << 30, Format::BinarySI),
+        );
+        let term_pvc = PvcObj(PersistentVolumeClaim {
+            type_meta: PersistentVolumeClaim::type_meta(),
+            metadata: ObjectMeta {
+                name: pvc_name.clone(),
+                namespace: "default".to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: PersistentVolumeClaimSpec {
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                resources: VolumeResourceRequirements {
+                    requests: Some(reqs),
+                    ..VolumeResourceRequirements::default()
+                },
+                ..PersistentVolumeClaimSpec::default()
+            },
+            ..PersistentVolumeClaim::default()
+        });
+        let created_pvc = remote
+            .create_typed(&admin_ctx, &term_pvc, &CreateOptions::default())
+            .await
+            .unwrap();
+
+        // Persist the Pod already in its terminal phase (`Succeeded` / `Failed`) bound
+        // to `pvc-node` (matching a completed Job Pod in storage that kubelet never
+        // restarts or mutates).
+        let mut term_pod = sample_pod("default", &pod_name).0;
+        term_pod.metadata.uid = format!("terminal-{lower}-pod-uid");
+        term_pod.spec.node_name = "pvc-node".to_owned();
+        term_pod.spec.restart_policy = "Never".to_owned();
+        term_pod.spec.volumes = vec![Volume {
+            name: "data".to_owned(),
+            volume_source: VolumeSource {
+                persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                    claim_name: pvc_name.clone(),
+                    read_only: false,
+                })),
+                ..VolumeSource::default()
+            },
+        }];
+        term_pod.status.phase = terminal_phase.to_owned();
+        let mut encoded_pod = Vec::new();
+        rk_wire::encode_protobuf(&term_pod, &mut encoded_pod).unwrap();
+        handle
+            .store()
+            .txn(TxnRequest::create(
+                format!("/registry/pods/default/{pod_name}"),
+                encoded_pod,
+            ))
+            .await
+            .unwrap();
+
+        let term_ref = ObjectRef::new(
+            PvcObj::gvr(),
+            NamespaceScope::Namespaced("default".to_owned()),
+            &pvc_name,
+        );
+        assert_eq!(
+            lb.get_subresource(
+                &node_ctx,
+                &term_ref,
+                &Subresource::Status,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+            Some(403),
+            "GET persistentvolumeclaims/status MUST be denied when referencing Pod is {terminal_phase}"
+        );
+        assert_eq!(
+            lb.update_subresource(
+                &node_ctx,
+                &term_ref,
+                &Subresource::Status,
+                created_pvc.encode(ContentFormat::Protobuf).unwrap(),
+                &UpdateOptions::default(),
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+            Some(403),
+            "UPDATE persistentvolumeclaims/status MUST be denied when referencing Pod is {terminal_phase}"
+        );
+        assert_eq!(
+            lb.patch_subresource(
+                &node_ctx,
+                &term_ref,
+                &Subresource::Status,
+                PatchBody::merge_patch(br#"{"status":{"phase":"Pending"}}"#.to_vec()),
+                &PatchOptions::default(),
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+            Some(403),
+            "PATCH persistentvolumeclaims/status MUST be denied when referencing Pod is {terminal_phase}"
+        );
+    }
 
     handle.shutdown().await.unwrap();
 }
@@ -3410,6 +3677,71 @@ async fn r2_p1_5_restart_requires_live_kubelet_health_and_fresh_status_publicati
         "restart when current kubelet cannot publish nodes/status must NOT report Ready",
     );
     assert_eq!(err_status.kind(), ErrorKind::Kubelet);
+
+    // Case C: Rapid same-second restart of a healthy durable node MUST advance the
+    // persisted Node `resource_version` (forcing a real storage commit, never elided
+    // as a byte-identical no-op) before `Ready` succeeds!
+    let dir_fast = TempDir::new().unwrap();
+    let mut cfg_fast1 = ServerConfig::for_tests(dir_fast.path());
+    cfg_fast1.storage = StorageMode::Durable;
+    cfg_fast1.node_name = "same-second-node".to_owned();
+    let h_fast1 = SingleNodeServer::start(cfg_fast1).await.unwrap();
+    let r_fast1 = RemoteClient::from_kubeconfig_file(h_fast1.kubeconfig_path()).unwrap();
+    let node1 = r_fast1
+        .get_typed::<NodeObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "same-second-node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let rv1: u64 = node1.0.metadata.resource_version.parse().unwrap();
+    let hb1 = node1
+        .0
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Ready")
+        .unwrap()
+        .last_heartbeat_time
+        .unix_seconds();
+    h_fast1.shutdown().await.unwrap();
+
+    // Immediately restart in the same wall-clock second.
+    let mut cfg_fast2 = ServerConfig::for_tests(dir_fast.path());
+    cfg_fast2.storage = StorageMode::Durable;
+    cfg_fast2.node_name = "same-second-node".to_owned();
+    let h_fast2 = SingleNodeServer::start(cfg_fast2).await.unwrap();
+    let r_fast2 = RemoteClient::from_kubeconfig_file(h_fast2.kubeconfig_path()).unwrap();
+    let node2 = r_fast2
+        .get_typed::<NodeObj>(
+            &admin_ctx,
+            NamespaceScope::Cluster,
+            "same-second-node",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    let rv2: u64 = node2.0.metadata.resource_version.parse().unwrap();
+    let hb2 = node2
+        .0
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Ready")
+        .unwrap()
+        .last_heartbeat_time
+        .unix_seconds();
+    assert!(
+        rv2 > rv1,
+        "rapid same-second restart MUST advance persisted Node resourceVersion (rv1={rv1}, rv2={rv2})"
+    );
+    assert!(
+        hb2 > hb1,
+        "rapid same-second restart MUST monotonically advance Ready lastHeartbeatTime (hb1={hb1}, hb2={hb2})"
+    );
+    h_fast2.shutdown().await.unwrap();
 }
 
 /// [R2 P1-6] Never unlink `ca.key` if `ca.crt` is missing while any issued cert,
@@ -3441,16 +3773,19 @@ async fn r2_p1_6_never_unlinks_ca_key_when_cluster_artifacts_exist() {
     );
     assert!(!ca_crt_path.exists(), "must not generate a brand-new CA");
 
-    // 2. Isolated artifact cases: issued leaf only, kubeconfig only, store file only.
+    // 2. Isolated artifact cases: issued leaf only, default kubeconfig, custom kubeconfig
+    // under data_dir, and store file only.
     #[derive(Clone, Copy, Debug)]
     enum ArtifactCase {
         Leaf,
         Kubeconfig,
+        CustomKubeconfigUnderDataDir,
         Store,
     }
     for case in [
         ArtifactCase::Leaf,
         ArtifactCase::Kubeconfig,
+        ArtifactCase::CustomKubeconfigUnderDataDir,
         ArtifactCase::Store,
     ] {
         let d = TempDir::new().unwrap();
@@ -3469,6 +3804,10 @@ async fn r2_p1_6_never_unlinks_ca_key_when_cluster_artifacts_exist() {
             ArtifactCase::Kubeconfig => {
                 std::fs::write(c.kubeconfig_path(), b"kubeconfig").unwrap();
             }
+            ArtifactCase::CustomKubeconfigUnderDataDir => {
+                std::fs::write(d.path().join("ops-admin.kubeconfig"), b"custom-kubeconfig")
+                    .unwrap();
+            }
             ArtifactCase::Store => {
                 let wal = c.store_dir().join("wal");
                 std::fs::create_dir_all(&wal).unwrap();
@@ -3485,6 +3824,19 @@ async fn r2_p1_6_never_unlinks_ca_key_when_cluster_artifacts_exist() {
             "case={case:?}: ca.key must remain untouched and byte-for-byte identical"
         );
     }
+
+    // 3. True interrupted first CA init (ONLY ca.key + .init.lock + empty subdirs): recovers cleanly!
+    let clean_dir = TempDir::new().unwrap();
+    let clean_cfg = ServerConfig::for_tests(clean_dir.path());
+    std::fs::create_dir_all(clean_cfg.pki_dir()).unwrap();
+    std::fs::set_permissions(clean_cfg.pki_dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(clean_cfg.store_dir().join("wal")).unwrap();
+    let orphan_key = clean_cfg.pki_dir().join("ca.key");
+    std::fs::write(&orphan_key, b"orphan-ca-key").unwrap();
+    std::fs::set_permissions(&orphan_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    ClusterPki::load_or_bootstrap(&clean_cfg)
+        .expect("true orphan ca.key with no other files must recover cleanly");
+    assert!(clean_cfg.pki_dir().join("ca.crt").is_file());
 }
 
 /// [R2 P2-7] Non-blocking cancellable `.init.lock` acquisition returns
@@ -3634,12 +3986,183 @@ async fn r2_p2_9_loopback_audit_preserves_top_level_verb_and_201_create_on_updat
     assert_eq!(lease_recs[1].decision, AuditDecision::Allow);
     assert_eq!(lease_recs[1].status_code, 200);
 
+    // 3. RBAC Role + RoleBinding creation authorized via held-permission coverage
+    // (where optional `escalate` / `bind` probes return Deny but coverage succeeds
+    // with 201) -> audit records MUST show `Allow` + `201` (NEVER poisoned to `Deny`)!
+    let alice_cr = CrObj(ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: ObjectMeta {
+            name: "alice-rbac-delegate".to_owned(),
+            ..ObjectMeta::default()
+        },
+        rules: Some(vec![
+            rk_api_rbac::PolicyRule {
+                verbs: Some(vec!["create".to_owned(), "get".to_owned()]),
+                api_groups: vec!["rbac.authorization.k8s.io".to_owned()],
+                resources: vec!["roles".to_owned(), "rolebindings".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            rk_api_rbac::PolicyRule {
+                verbs: Some(vec!["get".to_owned(), "list".to_owned()]),
+                api_groups: vec![String::new()],
+                resources: vec!["configmaps".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    });
+    lb.create_typed(&admin_ctx, &alice_cr, &CreateOptions::default())
+        .await
+        .unwrap();
+    let alice_crb = CrbObj(ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: "alice-rbac-delegate".to_owned(),
+            ..ObjectMeta::default()
+        },
+        subjects: vec![rk_api_rbac::Subject {
+            kind: "User".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "alice".to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: rk_api_rbac::RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: "alice-rbac-delegate".to_owned(),
+        },
+    });
+    lb.create_typed(&admin_ctx, &alice_crb, &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let alice_ctx = RequestContext::new(Identity::new("alice").with_group("system:authenticated"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lb
+        .list_typed::<CmObj>(
+            &alice_ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
+        .await
+        .is_err()
+    {
+        assert!(Instant::now() < deadline, "alice RBAC grant did not sync");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let alice_role = RoleObj(Role {
+        type_meta: Role::type_meta(),
+        metadata: ObjectMeta {
+            name: "alice-covered-role".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        rules: Some(vec![rk_api_rbac::PolicyRule {
+            verbs: Some(vec!["get".to_owned()]),
+            api_groups: vec![String::new()],
+            resources: vec!["configmaps".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
+    });
+    lb.create_typed(&alice_ctx, &alice_role, &CreateOptions::default())
+        .await
+        .expect("alice must create Role via permission coverage without escalate");
+
+    let alice_rb = RoleBindingObj(RoleBinding {
+        type_meta: RoleBinding::type_meta(),
+        metadata: ObjectMeta {
+            name: "alice-covered-binding".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        subjects: vec![rk_api_rbac::Subject {
+            kind: "User".to_owned(),
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            name: "bob".to_owned(),
+            namespace: String::new(),
+        }],
+        role_ref: rk_api_rbac::RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "Role".to_owned(),
+            name: "alice-covered-role".to_owned(),
+        },
+    });
+    lb.create_typed(&alice_ctx, &alice_rb, &CreateOptions::default())
+        .await
+        .expect("alice must create RoleBinding via permission coverage without bind");
+
+    let rbac_recs = handle.audit().snapshot();
+    let role_rec = rbac_recs
+        .iter()
+        .find(|r| r.username == "alice" && r.resource == "roles" && r.verb == "create")
+        .expect("audit record for alice Role create must exist");
+    assert_eq!(
+        role_rec.decision,
+        AuditDecision::Allow,
+        "denied optional escalate probe must NOT poison audit decision when Role create succeeds"
+    );
+    assert_eq!(role_rec.status_code, 201);
+
+    let rb_rec = rbac_recs
+        .iter()
+        .find(|r| r.username == "alice" && r.resource == "rolebindings" && r.verb == "create")
+        .expect("audit record for alice RoleBinding create must exist");
+    assert_eq!(
+        rb_rec.decision,
+        AuditDecision::Allow,
+        "denied optional bind probe must NOT poison audit decision when RoleBinding create succeeds"
+    );
+    assert_eq!(rb_rec.status_code, 201);
+
+    // 4. Pending delete on an object carrying a finalizer -> audit record MUST show 202!
+    let fin_cm = CmObj(ConfigMap {
+        type_meta: ConfigMap::type_meta(),
+        metadata: ObjectMeta {
+            name: "finalizer-pending-del".to_owned(),
+            namespace: "default".to_owned(),
+            finalizers: vec!["example.com/hold".to_owned()],
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    });
+    lb.create_typed(&admin_ctx, &fin_cm, &CreateOptions::default())
+        .await
+        .unwrap();
+    lb.delete_typed::<CmObj>(
+        &admin_ctx,
+        NamespaceScope::Namespaced("default".to_owned()),
+        "finalizer-pending-del",
+        &DeleteOptions {
+            orphan_dependents: Some(false),
+            ..DeleteOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let del_recs = handle.audit().snapshot();
+    let del_rec = del_recs
+        .iter()
+        .find(|r| {
+            r.resource == "configmaps" && r.name == "finalizer-pending-del" && r.verb == "delete"
+        })
+        .expect("audit record for pending delete must exist");
+    assert_eq!(del_rec.decision, AuditDecision::Allow);
+    assert_eq!(
+        del_rec.status_code, 202,
+        "pending delete on object with finalizer must record HTTP 202 in audit"
+    );
+
     handle.shutdown().await.unwrap();
 }
 
-/// [R2 P2-10] Single-node rename taints abandoned former Node(s) with
-/// `node.kubernetes.io/not-ready:NoSchedule` (and never clears it) so
-/// `rk-scheduler` cannot schedule Pods targeting the abandoned node.
+/// [R2 P2-10 / R3 F7] Single-node rename taints abandoned former Node(s) with
+/// `node.kubernetes.io/not-ready:NoSchedule` BEFORE starting `rk-scheduler` so
+/// even a pending Pod already persisted in storage before restart is scheduled
+/// ONLY onto the new active Node (never onto the abandoned former Node).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
     let dir = TempDir::new().unwrap();
@@ -3649,12 +4172,61 @@ async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
     let handle1 = SingleNodeServer::start(cfg1).await.unwrap();
     handle1.shutdown().await.unwrap();
 
+    // Persist an unscheduled pending Pod directly into durable storage while
+    // abandoned Node `alpha` is still stored as Ready=True and untainted!
+    {
+        let store_dir = dir.path().join("store");
+        let mut wal_cfg = LinuxStoreConfig::new(store_dir.join("wal"));
+        wal_cfg.geometry = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        wal_cfg.sync = SyncChoice::Fixed(SyncMode::BufferedFdatasync);
+        wal_cfg.allow_volatile = true;
+        let (store, _) = RaftStore::open_linux(
+            wal_cfg,
+            store_dir.join("checkpoints"),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let mut pending_pod = sample_pod("default", "persisted-pending-pod").0;
+        pending_pod.metadata.uid = "persisted-pending-pod-uid".to_owned();
+        pending_pod.spec.node_name.clear();
+        pending_pod.status.phase = "Pending".to_owned();
+        let mut encoded = Vec::new();
+        rk_wire::encode_protobuf(&pending_pod, &mut encoded).unwrap();
+        store
+            .txn(TxnRequest::create(
+                "/registry/pods/default/persisted-pending-pod",
+                encoded,
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    }
+
     let mut cfg2 = ServerConfig::for_tests(dir.path());
     cfg2.storage = StorageMode::Durable;
     cfg2.node_name = "beta".to_owned();
     let handle2 = SingleNodeServer::start(cfg2).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(handle2.kubeconfig_path()).unwrap();
     let admin_ctx = RequestContext::new(Identity::default());
+
+    // Persisted pending Pod MUST be scheduled ONLY onto `beta` (never onto `alpha`)!
+    let scheduled_persisted = wait_for_pod_running(
+        &remote,
+        &admin_ctx,
+        "default",
+        "persisted-pending-pod",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        scheduled_persisted.spec.node_name, "beta",
+        "persisted pending Pod must be scheduled ONLY onto new active node `beta`, never abandoned `alpha`"
+    );
 
     // Abandoned `alpha` MUST carry `node.kubernetes.io/not-ready:NoSchedule`.
     let alpha_node = remote

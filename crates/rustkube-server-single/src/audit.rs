@@ -236,10 +236,18 @@ fn capture_authz_if_scoped(attrs: &AuthzAttributes<'_>, decision: &Decision) -> 
                     };
                 }
                 Some(existing) => {
-                    // Nested internal authorization check (e.g. create-on-update `create`
-                    // or RBAC `escalate`/`bind`): keep the top-level request's verb and
-                    // target intact, only propagating a Deny decision and reason.
-                    if dec == AuditDecision::Deny {
+                    // Optional RBAC escalation shortcut probes (`escalate` / `bind`) run
+                    // AFTER top-level authorization already returned `Allow`. A `Deny` on
+                    // those optional probes is NOT a top-level denial — RBAC may still
+                    // authorize the write via held-permission coverage (`200`/`201`).
+                    // Never let an optional `escalate`/`bind` probe overwrite an outer
+                    // `Allow` decision; other mandatory nested checks (such as
+                    // create-on-update `create`) still propagate `Deny`.
+                    let is_optional_rbac_probe = attrs.resource_request
+                        && attrs.api_group == "rbac.authorization.k8s.io"
+                        && matches!(attrs.verb, "escalate" | "bind")
+                        && existing.decision == AuditDecision::Allow;
+                    if !is_optional_rbac_probe && dec == AuditDecision::Deny {
                         existing.decision = AuditDecision::Deny;
                         existing.reason = reason;
                     }

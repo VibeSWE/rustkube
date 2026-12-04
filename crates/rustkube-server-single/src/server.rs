@@ -35,8 +35,8 @@ use crate::authz::{build_authorizer, load_rbac_from_store_consistent, node_contr
 use crate::bootstrap::bootstrap_cluster;
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
-    node_has_not_ready_taint, node_is_ready, run_default_sa_controller, run_node_controller,
-    run_rbac_syncer,
+    RbacSnapshotSource, node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
+    run_node_controller_with_ready, run_rbac_syncer_with_source,
 };
 use crate::error::{
     ServerError, err_cancelled, err_kubelet, err_scheduler, err_server, err_storage,
@@ -214,14 +214,38 @@ impl SingleNodeServer {
         config: ServerConfig,
         shutdown: ShutdownSignal,
     ) -> Result<ServerHandle, ServerError> {
-        Box::pin(Self::start_inner(config, shutdown)).await
+        Box::pin(Self::start_inner(config, shutdown, RaftStore::clone)).await
+    }
+
+    /// Same as [`Self::start_with_shutdown`], allowing callers/tests to inject a
+    /// custom [`RbacSnapshotSource`] into the live server's RBAC snapshot syncer
+    /// (e.g., for deterministic barrier-controlled `/readyz` `503 -> 200` testing).
+    ///
+    /// # Errors
+    /// [`ServerError`] on failure or [`crate::ErrorKind::Cancelled`] if
+    /// `shutdown` fires before startup completes.
+    pub async fn start_with_rbac_source<S, F>(
+        config: ServerConfig,
+        shutdown: ShutdownSignal,
+        make_rbac_source: F,
+    ) -> Result<ServerHandle, ServerError>
+    where
+        S: RbacSnapshotSource,
+        F: FnOnce(&RaftStore) -> S,
+    {
+        Box::pin(Self::start_inner(config, shutdown, make_rbac_source)).await
     }
 
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-    async fn start_inner(
+    async fn start_inner<S, F>(
         config: ServerConfig,
         mut shutdown: ShutdownSignal,
-    ) -> Result<ServerHandle, ServerError> {
+        make_rbac_source: F,
+    ) -> Result<ServerHandle, ServerError>
+    where
+        S: RbacSnapshotSource,
+        F: FnOnce(&RaftStore) -> S,
+    {
         let boot_started = Instant::now();
         if shutdown.is_triggered() {
             return Err(err_cancelled("startup cancelled before initialization"));
@@ -302,6 +326,7 @@ impl SingleNodeServer {
             () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during bootstrap")),
             res = Box::pin(bootstrap_cluster(
                 &loopback,
+                &store,
                 &config,
                 actual_addr.port(),
                 bootstrap_version,
@@ -325,7 +350,7 @@ impl SingleNodeServer {
         };
         snapshot_store.store(authoritative_rbac.compile());
         let rbac_authoritative = Arc::new(AtomicBool::new(true));
-        let rbac_syncer_healthy = Arc::new(AtomicBool::new(true));
+        let rbac_syncer_healthy = Arc::new(AtomicBool::new(false));
 
         // 7. Write admin.kubeconfig (0600, validated) and ONLY NOW start accepting external HTTPS.
         let server_url = format!("https://{}:{}", config.advertise_host(), actual_addr.port());
@@ -388,36 +413,59 @@ impl SingleNodeServer {
             None => None,
         };
 
-        // 8. Start in-process controllers and rk-scheduler over authenticated Loopback
-        //    (RBAC syncer watches RaftStore directly and updates `rbac_syncer_healthy`).
+        // 8. Start in-process controllers FIRST (RBAC syncer + node reconciler + SA
+        //    controller) and wait for BOTH initial RBAC sync AND initial abandoned-node
+        //    reconciliation to complete BEFORE spawning `rk-scheduler` so the scheduler
+        //    can never observe an untainted abandoned former Node and bind a persisted
+        //    pending Pod onto it.
+        let scheduler = match Scheduler::new(loopback.clone(), SchedulerOptions::default()) {
+            Ok(s) => s,
+            Err(e) => {
+                cleanup_listeners(api_https, metrics_https, store).await;
+                return Err(err_scheduler(format!("configure scheduler: {e}")));
+            }
+        };
+        let rbac_source = make_rbac_source(&store);
         let (rbac_ready_tx, rbac_ready_rx) = oneshot::channel();
-        let (bg_shutdown, bg_tasks) = match spawn_control_loops(
+        let (node_init_tx, node_init_rx) = oneshot::channel();
+        let (bg_shutdown, mut bg_tasks) = spawn_controllers(
             &config,
             &store,
+            rbac_source,
             &loopback,
             &snapshot_store,
             &rbac_syncer_healthy,
             rbac_ready_tx,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                cleanup_listeners(api_https, metrics_https, store).await;
-                return Err(e);
-            }
-        };
+            node_init_tx,
+        );
 
-        // Wait for live RBAC syncer's initial consistent informer sync (cancellable).
-        let syncer_res = tokio::select! {
-            () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during RBAC informer sync")),
-            res = rbac_ready_rx => match res {
-                Ok(true) => Ok(()),
-                _ => Err(err_server("RBAC syncer failed initial informer sync")),
-            },
+        // Wait for live RBAC syncer's initial consistent snapshot + initial abandoned-node
+        // taint reconciliation (both cancellable and bounded by `startup_timeout`).
+        let init_deadline = tokio::time::Instant::now() + config.startup_timeout;
+        let controllers_ready = tokio::select! {
+            () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during controller sync")),
+            () = tokio::time::sleep_until(init_deadline) => Err(err_server("timed out waiting for RBAC syncer and initial node reconciliation")),
+            res = async {
+                let (rbac_res, node_res) = tokio::join!(rbac_ready_rx, node_init_rx);
+                if !matches!(rbac_res, Ok(true)) {
+                    return Err(err_server("RBAC syncer failed initial snapshot sync"));
+                }
+                if !matches!(node_res, Ok(true)) {
+                    return Err(err_server("node controller failed initial abandoned-node reconciliation"));
+                }
+                Ok(())
+            } => res,
         };
-        if let Err(e) = syncer_res {
+        if let Err(e) = controllers_ready {
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
+
+        // Only now that all abandoned former Nodes are durably tainted, start `rk-scheduler`.
+        let sched_sig = bg_shutdown.signal();
+        bg_tasks.push(tokio::spawn(async move {
+            let _stats = scheduler.run(sched_sig).await;
+        }));
 
         // 9. Start in-process kubelet over authenticated Loopback (`system:node:<node-name>`).
         let kubelet = match build_kubelet(&config, loopback.clone()) {
@@ -696,30 +744,32 @@ async fn cleanup_bg_and_listeners(
     cleanup_listeners(api_https, metrics_https, store).await;
 }
 
-fn spawn_control_loops(
+#[allow(clippy::too_many_arguments)]
+fn spawn_controllers<S: RbacSnapshotSource>(
     config: &ServerConfig,
     store: &RaftStore,
+    rbac_source: S,
     loopback: &SingleNodeLoopback,
     snapshot_store: &Arc<rk_authz::SnapshotStore>,
     rbac_syncer_healthy: &Arc<AtomicBool>,
     rbac_ready_tx: oneshot::Sender<bool>,
-) -> Result<(ShutdownController, Vec<JoinHandle<()>>), ServerError> {
+    node_init_tx: oneshot::Sender<bool>,
+) -> (ShutdownController, Vec<JoinHandle<()>>) {
     let bg_shutdown = ShutdownController::new();
-    let scheduler = Scheduler::new(loopback.clone(), SchedulerOptions::default())
-        .map_err(|e| err_scheduler(format!("configure scheduler: {e}")))?;
-    let sched_sig = bg_shutdown.signal();
     let bg_tasks = vec![
-        tokio::spawn(run_rbac_syncer(
+        tokio::spawn(run_rbac_syncer_with_source(
             store.clone(),
+            rbac_source,
             Arc::clone(snapshot_store),
             Arc::clone(rbac_syncer_healthy),
             Some(rbac_ready_tx),
             bg_shutdown.signal(),
         )),
-        tokio::spawn(run_node_controller(
+        tokio::spawn(run_node_controller_with_ready(
             loopback.clone(),
             config.node_name.clone(),
             config.pod_cidr,
+            Some(node_init_tx),
             bg_shutdown.signal(),
         )),
         tokio::spawn(run_default_sa_controller(
@@ -727,11 +777,8 @@ fn spawn_control_loops(
             config.automount_default_sa_token,
             bg_shutdown.signal(),
         )),
-        tokio::spawn(async move {
-            let _stats = scheduler.run(sched_sig).await;
-        }),
     ];
-    Ok((bg_shutdown, bg_tasks))
+    (bg_shutdown, bg_tasks)
 }
 
 async fn shutdown_store(store: RaftStore) {
