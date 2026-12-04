@@ -1204,3 +1204,212 @@ fn scale_ownership_mapping_scales_linearithmically() {
         large as f64 / small as f64
     );
 }
+
+#[test]
+fn last_applied_manager_allows_kubectl_csa_to_ssa_migration_without_force() {
+    let last_applied = r#"{"apiVersion":"v1","data":{"a":"1","b":"2"},"kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"}}"#;
+    let mut live = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:{last_applied:?}}}}},"data":{{"a":"1","b":"2"}}}}"#
+    ));
+    let Tracked::Managed(csa_mf) = track_update(
+        &cm_target("kubectl-client-side-apply"),
+        &UpdateInput {
+            live: &v("{}"),
+            live_managed: &[],
+            live_uid: "",
+            new: &live,
+            new_managed: &[],
+        },
+    ) else {
+        panic!("expected tracked CSA create");
+    };
+    let ssa_cfg = v(
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"},"data":{"a":"2","c":"3"}}"#,
+    );
+    let out = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &live,
+        &csa_mf,
+        &ssa_cfg,
+        false,
+    )
+    .unwrap();
+    assert!(out.changed);
+    assert_eq!(
+        out.object.get("data").unwrap().get("a").unwrap().as_str(),
+        Some("2")
+    );
+    assert_eq!(
+        out.object.get("data").unwrap().get("b").unwrap().as_str(),
+        Some("2")
+    );
+    assert_eq!(
+        out.object.get("data").unwrap().get("c").unwrap().as_str(),
+        Some("3")
+    );
+    // LastAppliedUpdater synced the annotation to the newly applied configuration.
+    let updated_la = out
+        .object
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(LAST_APPLIED_CONFIG_ANNOTATION))
+        .and_then(Value::as_str)
+        .unwrap();
+    assert_eq!(updated_la, String::from_utf8(ssa_cfg.to_json()).unwrap());
+    // Re-applying identical config after annotation sync is a no-op (`changed == false`).
+    live = out.object.clone();
+    let idem = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &live,
+        &out.managed_fields,
+        &ssa_cfg,
+        false,
+    )
+    .unwrap();
+    assert!(!idem.changed);
+}
+
+#[test]
+fn last_applied_manager_protects_out_of_band_edits_and_filters_conflicts() {
+    let last_applied = r#"{"apiVersion":"v1","data":{"a":"1","b":"2"},"kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"}}"#;
+    let csa_live = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:{last_applied:?}}}}},"data":{{"a":"1","b":"2"}}}}"#
+    ));
+    let Tracked::Managed(csa_mf) = track_update(
+        &cm_target("kubectl-client-side-apply"),
+        &UpdateInput {
+            live: &v("{}"),
+            live_managed: &[],
+            live_uid: "",
+            new: &csa_live,
+            new_managed: &[],
+        },
+    ) else {
+        panic!("expected tracked CSA create");
+    };
+    // Out-of-band writer modifies `.data.a` while `.data.b` still matches last-applied.
+    let oob_live = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:{last_applied:?}}}}},"data":{{"a":"oob","b":"2"}}}}"#
+    ));
+    let Tracked::Managed(oob_mf) = track_update(
+        &cm_target("oob-writer"),
+        &UpdateInput {
+            live: &csa_live,
+            live_managed: &csa_mf,
+            live_uid: "u1",
+            new: &oob_live,
+            new_managed: &[],
+        },
+    ) else {
+        panic!("expected tracked OOB update");
+    };
+    let ssa_cfg = v(
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"},"data":{"a":"ssa","b":"ssa-b"}}"#,
+    );
+    let err = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &oob_live,
+        &oob_mf,
+        &ssa_cfg,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), 409);
+    let cs = conflicts_of(&err);
+    assert_eq!(
+        cs.len(),
+        1,
+        "expected only out-of-band conflict, got {cs:?}"
+    );
+    assert_eq!(cs[0].path, ".data.a");
+    assert!(cs[0].manager.contains("oob-writer"), "{cs:?}");
+}
+
+#[test]
+fn last_applied_manager_and_updater_opt_out_for_non_kubectl_manager() {
+    let last_applied = r#"{"apiVersion":"v1","data":{"a":"1"},"kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"}}"#;
+    let live = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:{last_applied:?}}}}},"data":{{"a":"1"}}}}"#
+    ));
+    let Tracked::Managed(csa_mf) = track_update(
+        &cm_target("custom-mgr"),
+        &UpdateInput {
+            live: &v("{}"),
+            live_managed: &[],
+            live_uid: "",
+            new: &live,
+            new_managed: &[],
+        },
+    ) else {
+        panic!("expected tracked CSA create");
+    };
+    let ssa_cfg = v(
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"},"data":{"a":"2"}}"#,
+    );
+    let err = apply(&cm_target("custom-mgr"), &live, &csa_mf, &ssa_cfg, false).unwrap_err();
+    assert_eq!(err.code(), 409);
+    // Forced apply succeeds, but does NOT rewrite `last-applied-configuration` for non-kubectl.
+    let out = apply(&cm_target("custom-mgr"), &live, &csa_mf, &ssa_cfg, true).unwrap();
+    let kept_la = out
+        .object
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(LAST_APPLIED_CONFIG_ANNOTATION))
+        .and_then(Value::as_str)
+        .unwrap();
+    assert_eq!(kept_la, last_applied);
+}
+
+#[test]
+fn last_applied_updater_drops_oversized_annotation_and_manager_fails_closed_on_bad_json() {
+    // Malformed last-applied fails closed (original 409 preserved).
+    let live_bad = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:"not-json"}}}},"data":{{"a":"1"}}}}"#
+    ));
+    let Tracked::Managed(mf_bad) = track_update(
+        &cm_target("kubectl-client-side-apply"),
+        &UpdateInput {
+            live: &v("{}"),
+            live_managed: &[],
+            live_uid: "",
+            new: &live_bad,
+            new_managed: &[],
+        },
+    ) else {
+        panic!("expected tracked update");
+    };
+    let cfg = cm(r#"{"a":"2"}"#);
+    let err = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &live_bad,
+        &mf_bad,
+        &cfg,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), 409);
+
+    // Oversized config causes `SetLastApplied` to drop `last-applied-configuration`.
+    let live_ok = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","uid":"u1","annotations":{{{LAST_APPLIED_CONFIG_ANNOTATION:?}:"{{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{{\"name\":\"cm\",\"namespace\":\"ns\"}},\"data\":{{\"a\":\"1\"}}}}"}}}},"data":{{"a":"1"}}}}"#
+    ));
+    let huge = "x".repeat(rk_api_meta::validation::TOTAL_ANNOTATION_SIZE_LIMIT + 16);
+    let huge_cfg = v(&format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns"}},"data":{{"a":{huge:?}}}}}"#
+    ));
+    let out = apply(
+        &cm_target(KUBECTL_FIELD_MANAGER),
+        &live_ok,
+        &[],
+        &huge_cfg,
+        true,
+    )
+    .unwrap();
+    let anns = out
+        .object
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(Value::as_map)
+        .unwrap();
+    assert!(!anns.contains_key(LAST_APPLIED_CONFIG_ANNOTATION));
+}

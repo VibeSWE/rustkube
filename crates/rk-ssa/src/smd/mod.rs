@@ -18,9 +18,9 @@ pub(crate) mod walk;
 pub use fieldset::{FieldSet, Path, PathElement};
 pub use managed::{
     ANCIENT_CHANGES, Applied, BEFORE_FIRST_APPLY, CAUSE_FIELD_MANAGER_CONFLICT, Conflict,
-    FIELD_MANAGER_MAX_LENGTH, FieldScope, MAX_UPDATE_MANAGERS, OPERATION_APPLY, OPERATION_UPDATE,
-    SCALE_API_VERSION, SsaError, Target, Tracked, UpdateInput, apply, conflicts_of,
-    explicit_empty_managed_fields, field_set, is_reset, reset_marker, scale_from_subresource,
-    scale_to_subresource, strip_managed_fields, track_update,
+    FIELD_MANAGER_MAX_LENGTH, FieldScope, KUBECTL_FIELD_MANAGER, LAST_APPLIED_CONFIG_ANNOTATION,
+    MAX_UPDATE_MANAGERS, OPERATION_APPLY, OPERATION_UPDATE, SCALE_API_VERSION, SsaError, Target,
+    Tracked, UpdateInput, apply, conflicts_of, explicit_empty_managed_fields, field_set, is_reset,
+    reset_marker, scale_from_subresource, scale_to_subresource, strip_managed_fields, track_update,
 };
 pub use value::Value;

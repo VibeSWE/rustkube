@@ -3,11 +3,9 @@
 //! `sigs.k8s.io/structured-merge-diff/v6/merge.Updater`, composed exactly
 //! like `NewDefaultFieldManager`:
 //!
-//! `VersionCheck → ManagedFieldsUpdater → CapManagers(10) →
-//! SkipNonApplied → BuildManagerInfo → StripMeta → StructuredMerge`.
-//!
-//! The client-side-apply `last-applied-configuration` interop managers
-//! (`LastAppliedManager` / `LastAppliedUpdater`) are not modelled.
+//! `VersionCheck → LastAppliedUpdater → LastAppliedManager →
+//! SkipNonApplied → CapManagers(10) → BuildManagerInfo →
+//! ManagedFieldsUpdater → StripMeta → StructuredMerge`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +33,13 @@ pub const ANCIENT_CHANGES: &str = "ancient-changes";
 /// The `Update` manager that takes ownership of every populated field of an
 /// object without managed fields on its first apply (`skipNonApplied`).
 pub const BEFORE_FIRST_APPLY: &str = "before-first-apply";
+/// `corev1.LastAppliedConfigAnnotation`: the client-side apply annotation
+/// bridged during CSA -> SSA migration by `LastAppliedManager` /
+/// `LastAppliedUpdater`.
+pub const LAST_APPLIED_CONFIG_ANNOTATION: &str = "kubectl.kubernetes.io/last-applied-configuration";
+/// Default field manager of `kubectl apply --server-side` for which
+/// `LastAppliedManager` and `LastAppliedUpdater` bridge CSA -> SSA migration.
+pub const KUBECTL_FIELD_MANAGER: &str = "kubectl";
 
 /// Server-side apply / field-tracking failure: an 8-byte pointer to the
 /// exact upstream `metav1.Status`.
@@ -452,7 +457,7 @@ fn update_owners(
     managed: &mut Managed,
     me: &ManagerId,
     force: bool,
-) -> Result<Comparison, SsaError> {
+) -> Result<Comparison, Vec<(ManagerId, Path)>> {
     let mut cmp = compare(t.reg(), t.ty(), live, new);
     cmp.added = t.scope.filter(&cmp.added);
     cmp.modified = t.scope.filter(&cmp.modified);
@@ -473,7 +478,7 @@ fn update_owners(
             .iter()
             .flat_map(|(id, s)| s.paths().into_iter().map(move |p| (id.clone(), p)))
             .collect();
-        return Err(conflict_error(&flat));
+        return Err(flat);
     }
     for (id, c) in &conflicts {
         if let Some(o) = managed.get_mut(id) {
@@ -634,14 +639,11 @@ pub fn apply(
     ) {
         return Err(bad_request("metadata.managedFields must be nil"));
     }
-    let mut managed = decode(live_managed)
+    let initial_managed = decode(live_managed)
         .map_err(|e| internal(format!("failed to decode managed fields: {e}")))?;
     let mut live = live.clone();
     strip_managed_fields(&mut live);
     let (reg, ty) = (t.reg(), t.ty());
-    if managed.is_empty() && has_uid(&live) {
-        before_first_apply(t, &live, &mut managed);
-    }
     let mut walker = ToSet::new(reg);
     walker.walk(ty, config, &mut Vec::new());
     if !walker.errs.is_empty() {
@@ -665,14 +667,68 @@ pub fn apply(
             gvk_string(api_version, kind)
         )));
     }
+    // `LastAppliedManager`: if `kubectl` SSA hits conflicts that are all
+    // accounted for by an unchanged `last-applied-configuration` annotation,
+    // retry with `force = true`; if only some conflicts are accounted for,
+    // surface only the remaining (out-of-band) conflicts.
+    let mut applied = match apply_inner(t, &live, &initial_managed, config, &walker.set, force) {
+        Ok(ok) => ok,
+        Err(conflicts) => {
+            if t.manager == KUBECTL_FIELD_MANAGER {
+                if let Some(allowed) = allowed_conflicts_from_last_applied(t, &live) {
+                    let remaining: Vec<(ManagerId, Path)> = conflicts
+                        .iter()
+                        .filter(|(_, p)| !allowed.has(&p.0))
+                        .cloned()
+                        .collect();
+                    if remaining.is_empty() {
+                        apply_inner(t, &live, &initial_managed, config, &walker.set, true)
+                            .map_err(|c| conflict_error(&c))?
+                    } else {
+                        return Err(conflict_error(&remaining));
+                    }
+                } else {
+                    return Err(conflict_error(&conflicts));
+                }
+            } else {
+                return Err(conflict_error(&conflicts));
+            }
+        }
+    };
+    // `LastAppliedUpdater`: keep `last-applied-configuration` in sync when
+    // `kubectl` SSA writes to an object that already carries the annotation.
+    if t.manager == KUBECTL_FIELD_MANAGER && has_last_applied(&applied.object) {
+        let value = build_last_applied(config);
+        set_last_applied(&mut applied.object, value);
+        applied.changed = !equals(&live, &applied.object);
+    }
+    Ok(applied)
+}
+
+/// Core `SkipNonApplied → StructuredMerge → ManagedFieldsUpdater → StripMeta`
+/// apply step; returns raw `(ManagerId, Path)` conflicts so
+/// `LastAppliedManager` can filter or auto-force CSA-owned fields.
+fn apply_inner(
+    t: &Target<'_>,
+    live: &Value,
+    initial_managed: &Managed,
+    config: &Value,
+    config_set: &FieldSet,
+    force: bool,
+) -> Result<Applied, Vec<(ManagerId, Path)>> {
+    let mut managed = initial_managed.clone();
+    if managed.is_empty() && has_uid(live) {
+        before_first_apply(t, live, &mut managed);
+    }
+    let (reg, ty) = (t.reg(), t.ty());
     let me = ManagerId::new(t.manager, OPERATION_APPLY, t.api_version, t.subresource);
-    let merged = merge(reg, ty, Some(&live), Some(config)).unwrap_or_default();
+    let merged = merge(reg, ty, Some(live), Some(config)).unwrap_or_default();
     let last = managed.get(&me).cloned();
     let time = last.as_ref().and_then(|o| o.time);
     managed.insert(
         me.clone(),
         Owned {
-            set: t.scope.filter(&walker.set),
+            set: t.scope.filter(config_set),
             api_version: t.api_version.to_owned(),
             time,
         },
@@ -681,8 +737,8 @@ pub fn apply(
         Some(l) => prune(t, merged, &managed, &l.set),
         None => merged,
     };
-    update_owners(t, &live, &merged, &mut managed, &me, force)?;
-    let changed = !equals(&live, &merged);
+    update_owners(t, live, &merged, &mut managed, &me, force)?;
+    let changed = !equals(live, &merged);
     if let Some(o) = managed.get_mut(&me) {
         if changed {
             o.time = Some(t.now);
@@ -693,10 +749,104 @@ pub fn apply(
         }
     }
     Ok(Applied {
-        object: if changed { merged } else { live },
+        object: if changed { merged } else { live.clone() },
         changed,
         managed_fields: encode(&managed),
     })
+}
+
+/// `lastAppliedManager.allowedConflictsFromLastApplied`: returns the set of
+/// fields recorded in `live`'s `last-applied-configuration` annotation whose
+/// current values in `live` still match that annotation (unchanged out-of-band).
+fn allowed_conflicts_from_last_applied(t: &Target<'_>, live: &Value) -> Option<FieldSet> {
+    let raw = last_applied_annotation(live)?;
+    let parsed = Value::from_json(raw.as_bytes(), rk_dyndoc::ParseLimits::default()).ok()?;
+    if !matches!(parsed, Value::Map(_)) {
+        return None;
+    }
+    let la_api_version = parsed.get("apiVersion").and_then(Value::as_str)?;
+    if la_api_version != t.api_version {
+        return None;
+    }
+    let (reg, ty) = (t.reg(), t.ty());
+    let mut walker = ToSet::new(reg);
+    walker.walk(ty, &parsed, &mut Vec::new());
+    if !walker.errs.is_empty() {
+        return None;
+    }
+    let cmp = compare(reg, ty, &parsed, live);
+    Some(
+        walker
+            .set
+            .difference(&cmp.modified)
+            .difference(&cmp.added)
+            .difference(&cmp.removed),
+    )
+}
+
+/// Non-empty `metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]`.
+fn last_applied_annotation(obj: &Value) -> Option<&str> {
+    obj.get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(LAST_APPLIED_CONFIG_ANNOTATION))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// `lastAppliedUpdater.hasLastApplied`.
+fn has_last_applied(obj: &Value) -> bool {
+    last_applied_annotation(obj).is_some()
+}
+
+/// `lastAppliedUpdater.buildLastApplied`: encodes `config` as compact JSON
+/// after stripping any nested `last-applied-configuration` annotation.
+fn build_last_applied(config: &Value) -> String {
+    let mut copy = config.clone();
+    if let Some(meta) = copy
+        .as_map_mut()
+        .and_then(|m| m.get_mut("metadata"))
+        .and_then(Value::as_map_mut)
+    {
+        match meta.get_mut("annotations") {
+            Some(Value::Map(anns)) => {
+                anns.remove(LAST_APPLIED_CONFIG_ANNOTATION);
+            }
+            Some(Value::Null) => {
+                meta.remove("annotations");
+            }
+            _ => {}
+        }
+    }
+    String::from_utf8(copy.to_json()).unwrap_or_default()
+}
+
+/// `internal.SetLastApplied`: updates `last-applied-configuration` on `obj`,
+/// dropping it if total annotation size would exceed `256 KiB`
+/// (`ValidateAnnotationsSize`).
+fn set_last_applied(obj: &mut Value, value: String) {
+    let Some(root) = obj.as_map_mut() else {
+        return;
+    };
+    let meta = root
+        .entry("metadata".to_owned())
+        .or_insert_with(|| Value::Map(BTreeMap::new()));
+    let Some(meta_map) = meta.as_map_mut() else {
+        return;
+    };
+    let anns = meta_map
+        .entry("annotations".to_owned())
+        .or_insert_with(|| Value::Map(BTreeMap::new()));
+    let Some(anns_map) = anns.as_map_mut() else {
+        return;
+    };
+    anns_map.insert(LAST_APPLIED_CONFIG_ANNOTATION.to_owned(), Value::Str(value));
+    let total: usize = anns_map
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.as_str().map_or(0, str::len)))
+        .fold(0_usize, usize::saturating_add);
+    if total > rk_api_meta::validation::TOTAL_ANNOTATION_SIZE_LIMIT {
+        anns_map.remove(LAST_APPLIED_CONFIG_ANNOTATION);
+    }
 }
 
 /// `true` when the object exists (`hasUID`).
