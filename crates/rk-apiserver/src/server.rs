@@ -200,6 +200,8 @@ pub struct ObservedRequest {
     pub if_none_match: String,
     /// Combined `Accept-Encoding` request header value.
     pub accept_encoding: String,
+    /// Request `Content-Type` header (`""` when absent).
+    pub request_content_type: String,
     /// HTTP response status code (`200`, `304`, `404`, ...).
     pub status: u16,
     /// Response `Content-Type` header (`""` when absent, e.g. `304`).
@@ -716,6 +718,7 @@ where
             accept,
             if_none_match,
             accept_encoding,
+            request_content_type: content_type,
             status: resp.status().as_u16(),
             content_type: resp_header(&resp, CONTENT_TYPE),
             etag: resp_header(&resp, http::header::ETAG),
