@@ -73,3 +73,7 @@ pub fn apply_batch(op: FilterOp, xs: &[u64], hits: &mut Vec<u32>) {
     }
 }
 ```
+
+## 4. Cloud Sandbox Fast Loop (`gboat`)
+- Provision a warm `large` sandbox from `rustkube-dev-v3-{a,b,c}` (`ID=$(./scripts/gboat-new.sh)`), delta-sync in `< 5s` (`./scripts/gboat-sync.sh "$ID"`), and always delete on exit (`gboat rm "$ID"`).
+- Inside `$ID`, set `PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"` and run `cargo nextest run --locked` / `cargo clippy --locked --all-targets` in `~/rustkube` (warm `target/` preserved).
