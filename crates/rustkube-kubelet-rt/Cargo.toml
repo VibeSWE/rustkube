@@ -1,0 +1,23 @@
+[package]
+name = "rustkube-kubelet-rt"
+description = "Tier 3: adapter wiring the rk-kubelet PodRuntime trait onto the rustkube-rt UDS supervisor API (pooled blocking clients on spawn_blocking, journaled event stream, overlayfs image rootfs)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 3 (`cargo xtask dep-lint`): the only crate allowed to join the Tier-2
+# `rk-kubelet` policy core with the Tier-3 `rustkube-rt` supervisor client.
+[dependencies]
+rk-kubelet.workspace = true
+rustix = { workspace = true, features = ["event", "process"] }
+rustkube-oci.workspace = true
+rustkube-rt.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+
+[lints]
+workspace = true

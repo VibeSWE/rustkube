@@ -1,0 +1,629 @@
+//! `v1/Node` registration (create-or-adopt) and periodic / on-transition
+//! `NodeStatus` updates (capacity, allocatable, `nodeInfo`, addresses,
+//! `daemonEndpoints`, and the `Ready` / `MemoryPressure` / `DiskPressure` /
+//! `PIDPressure` / `NetworkUnavailable` conditions).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::wellknown::{Format, Quantity};
+use rk_client_api::{
+    CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
+};
+use tokio::sync::Notify;
+
+use crate::api::{NodeObj, Typed, to_time};
+use crate::config::KubeletConfig;
+use crate::error::{Error, Result};
+
+/// Label keys set by the kubelet.
+pub mod labels {
+    /// `kubernetes.io/hostname`.
+    pub const HOSTNAME: &str = "kubernetes.io/hostname";
+    /// `kubernetes.io/os`.
+    pub const OS: &str = "kubernetes.io/os";
+    /// `kubernetes.io/arch`.
+    pub const ARCH: &str = "kubernetes.io/arch";
+    /// `beta.kubernetes.io/os`.
+    pub const BETA_OS: &str = "beta.kubernetes.io/os";
+    /// `beta.kubernetes.io/arch`.
+    pub const BETA_ARCH: &str = "beta.kubernetes.io/arch";
+}
+
+/// Node condition types.
+pub const NODE_CONDITIONS: [&str; 5] = [
+    "MemoryPressure",
+    "DiskPressure",
+    "PIDPressure",
+    "NetworkUnavailable",
+    "Ready",
+];
+
+/// Live node health inputs (runtime / network readiness, pressure signals).
+/// Setters wake the status loop immediately on a transition.
+///
+/// Runtime and network readiness start `false`: the node only reports
+/// `Ready=True` after the first *verified* health check.
+#[derive(Debug)]
+pub struct NodeHealth {
+    runtime_ready: AtomicBool,
+    network_ready: AtomicBool,
+    memory_pressure: AtomicBool,
+    disk_pressure: AtomicBool,
+    pid_pressure: AtomicBool,
+    changed: Notify,
+}
+
+impl Default for NodeHealth {
+    fn default() -> Self {
+        Self {
+            runtime_ready: AtomicBool::new(false),
+            network_ready: AtomicBool::new(false),
+            memory_pressure: AtomicBool::new(false),
+            disk_pressure: AtomicBool::new(false),
+            pid_pressure: AtomicBool::new(false),
+            changed: Notify::new(),
+        }
+    }
+}
+
+/// Point-in-time copy of [`NodeHealth`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HealthSnapshot {
+    /// Container runtime reachable.
+    pub runtime_ready: bool,
+    /// Pod network ready.
+    pub network_ready: bool,
+    /// Memory pressure.
+    pub memory_pressure: bool,
+    /// Disk pressure.
+    pub disk_pressure: bool,
+    /// PID pressure.
+    pub pid_pressure: bool,
+}
+
+impl NodeHealth {
+    fn set(&self, flag: &AtomicBool, v: bool) {
+        if flag.swap(v, Ordering::SeqCst) != v {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Runtime readiness.
+    pub fn set_runtime_ready(&self, v: bool) {
+        self.set(&self.runtime_ready, v);
+    }
+    /// Network readiness.
+    pub fn set_network_ready(&self, v: bool) {
+        self.set(&self.network_ready, v);
+    }
+    /// Memory pressure.
+    pub fn set_memory_pressure(&self, v: bool) {
+        self.set(&self.memory_pressure, v);
+    }
+    /// Disk pressure.
+    pub fn set_disk_pressure(&self, v: bool) {
+        self.set(&self.disk_pressure, v);
+    }
+    /// PID pressure.
+    pub fn set_pid_pressure(&self, v: bool) {
+        self.set(&self.pid_pressure, v);
+    }
+
+    /// Snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> HealthSnapshot {
+        HealthSnapshot {
+            runtime_ready: self.runtime_ready.load(Ordering::SeqCst),
+            network_ready: self.network_ready.load(Ordering::SeqCst),
+            memory_pressure: self.memory_pressure.load(Ordering::SeqCst),
+            disk_pressure: self.disk_pressure.load(Ordering::SeqCst),
+            pid_pressure: self.pid_pressure.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Resolves on the next transition.
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+}
+
+fn qty(v: i64) -> Quantity {
+    Quantity::new(v, Format::DecimalSI)
+}
+
+fn qty_bin(v: i64) -> Quantity {
+    Quantity::new(v, Format::BinarySI)
+}
+
+/// Resource names the kubelet owns in `capacity` / `allocatable`; every
+/// other key (extended resources from device plugins or admins) is kept.
+pub const KUBELET_RESOURCES: [&str; 4] = ["cpu", "memory", "ephemeral-storage", "pods"];
+
+/// Overwrites only the kubelet-owned keys of `existing` with `ours`.
+#[must_use]
+pub fn merge_resources(
+    existing: Option<BTreeMap<String, Quantity>>,
+    ours: BTreeMap<String, Quantity>,
+) -> BTreeMap<String, Quantity> {
+    let mut out = existing.unwrap_or_default();
+    out.retain(|k, _| !KUBELET_RESOURCES.contains(&k.as_str()));
+    out.extend(ours);
+    out
+}
+
+/// `status.capacity` and `status.allocatable`.
+#[must_use]
+pub fn node_resources(
+    cfg: &KubeletConfig,
+) -> (BTreeMap<String, Quantity>, BTreeMap<String, Quantity>) {
+    let r = &cfg.resources;
+    let mut cap = BTreeMap::new();
+    cap.insert(
+        "cpu".to_owned(),
+        Quantity::new_milli(r.cpu_millis, Format::DecimalSI),
+    );
+    cap.insert("memory".to_owned(), qty_bin(r.memory_bytes));
+    cap.insert(
+        "ephemeral-storage".to_owned(),
+        qty_bin(r.ephemeral_storage_bytes),
+    );
+    cap.insert("pods".to_owned(), qty(i64::from(r.pods)));
+    let mut alloc = cap.clone();
+    alloc.insert(
+        "cpu".to_owned(),
+        Quantity::new_milli(
+            (r.cpu_millis - r.reserved_cpu_millis).max(0),
+            Format::DecimalSI,
+        ),
+    );
+    alloc.insert(
+        "memory".to_owned(),
+        qty_bin((r.memory_bytes - r.reserved_memory_bytes).max(0)),
+    );
+    (cap, alloc)
+}
+
+/// Labels the kubelet owns.
+#[must_use]
+pub fn node_labels(cfg: &KubeletConfig) -> BTreeMap<String, String> {
+    let mut l = cfg.labels.clone();
+    let arch = cfg.node_info.architecture.clone();
+    l.insert(labels::HOSTNAME.to_owned(), cfg.hostname.clone());
+    l.insert(labels::OS.to_owned(), "linux".to_owned());
+    l.insert(labels::ARCH.to_owned(), arch.clone());
+    l.insert(labels::BETA_OS.to_owned(), "linux".to_owned());
+    l.insert(labels::BETA_ARCH.to_owned(), arch);
+    l
+}
+
+fn addresses(cfg: &KubeletConfig) -> Vec<v1::NodeAddress> {
+    let mut out: Vec<v1::NodeAddress> = cfg
+        .internal_ips
+        .iter()
+        .map(|ip| v1::NodeAddress {
+            type_: "InternalIP".to_owned(),
+            address: ip.clone(),
+        })
+        .collect();
+    out.push(v1::NodeAddress {
+        type_: "Hostname".to_owned(),
+        address: cfg.hostname.clone(),
+    });
+    out
+}
+
+fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
+    let i = &cfg.node_info;
+    v1::NodeSystemInfo {
+        machine_id: i.machine_id.clone(),
+        system_uuid: i.system_uuid.clone(),
+        boot_id: i.boot_id.clone(),
+        kernel_version: i.kernel_version.clone(),
+        os_image: i.os_image.clone(),
+        container_runtime_version: i.container_runtime_version.clone(),
+        kubelet_version: i.kubelet_version.clone(),
+        operating_system: "linux".to_owned(),
+        architecture: i.architecture.clone(),
+        ..v1::NodeSystemInfo::default()
+    }
+}
+
+/// Builds the initial `Node` object for registration.
+#[must_use]
+pub fn build_node(cfg: &KubeletConfig, health: HealthSnapshot, now: SystemTime) -> v1::Node {
+    let (cap, alloc) = node_resources(cfg);
+    let mut node = v1::Node::default();
+    node.metadata.name = cfg.node_name.clone();
+    node.metadata.labels = Some(node_labels(cfg));
+    node.spec.taints = cfg
+        .taints
+        .iter()
+        .map(|t| v1::Taint {
+            key: t.key.clone(),
+            value: t.value.clone(),
+            effect: t.effect.clone(),
+            time_added: None,
+        })
+        .collect();
+    node.status = v1::NodeStatus {
+        capacity: Some(cap),
+        allocatable: Some(alloc),
+        conditions: node_conditions(&[], health, now),
+        addresses: addresses(cfg),
+        daemon_endpoints: v1::NodeDaemonEndpoints {
+            kubelet_endpoint: v1::DaemonEndpoint {
+                port: cfg.kubelet_port,
+            },
+        },
+        node_info: node_info(cfg),
+        ..v1::NodeStatus::default()
+    };
+    node
+}
+
+fn cond(ty: &str, on: bool, reason: &str, message: &str) -> v1::NodeCondition {
+    v1::NodeCondition {
+        type_: ty.to_owned(),
+        status: if on { "True" } else { "False" }.to_owned(),
+        reason: reason.to_owned(),
+        message: message.to_owned(),
+        ..v1::NodeCondition::default()
+    }
+}
+
+/// Computes node conditions, preserving `lastTransitionTime` when a
+/// condition's status is unchanged and stamping `lastHeartbeatTime = now`.
+#[must_use]
+pub fn node_conditions(
+    old: &[v1::NodeCondition],
+    h: HealthSnapshot,
+    now: SystemTime,
+) -> Vec<v1::NodeCondition> {
+    let mem = if h.memory_pressure {
+        cond(
+            "MemoryPressure",
+            true,
+            "KubeletHasInsufficientMemory",
+            "kubelet has insufficient memory available",
+        )
+    } else {
+        cond(
+            "MemoryPressure",
+            false,
+            "KubeletHasSufficientMemory",
+            "kubelet has sufficient memory available",
+        )
+    };
+    let disk = if h.disk_pressure {
+        cond(
+            "DiskPressure",
+            true,
+            "KubeletHasDiskPressure",
+            "kubelet has disk pressure",
+        )
+    } else {
+        cond(
+            "DiskPressure",
+            false,
+            "KubeletHasNoDiskPressure",
+            "kubelet has no disk pressure",
+        )
+    };
+    let pid = if h.pid_pressure {
+        cond(
+            "PIDPressure",
+            true,
+            "KubeletHasInsufficientPID",
+            "kubelet has insufficient PID available",
+        )
+    } else {
+        cond(
+            "PIDPressure",
+            false,
+            "KubeletHasSufficientPID",
+            "kubelet has sufficient PID available",
+        )
+    };
+    let net = if h.network_ready {
+        cond(
+            "NetworkUnavailable",
+            false,
+            "NetworkReady",
+            "pod network is ready",
+        )
+    } else {
+        cond(
+            "NetworkUnavailable",
+            true,
+            "NetworkNotReady",
+            "pod network is not ready",
+        )
+    };
+    let ready = if !h.runtime_ready {
+        cond(
+            "Ready",
+            false,
+            "KubeletNotReady",
+            "container runtime is down",
+        )
+    } else if !h.network_ready {
+        cond(
+            "Ready",
+            false,
+            "KubeletNotReady",
+            "container runtime network not ready: NetworkReady=false",
+        )
+    } else {
+        cond(
+            "Ready",
+            true,
+            "KubeletReady",
+            "kubelet is posting ready status",
+        )
+    };
+    let t = to_time(now);
+    let mut out = vec![mem, disk, pid, net, ready];
+    for c in &mut out {
+        c.last_heartbeat_time = t;
+        c.last_transition_time = old
+            .iter()
+            .find(|o| o.type_ == c.type_ && o.status == c.status)
+            .map_or(t, |o| o.last_transition_time);
+    }
+    out
+}
+
+/// `true` when `a` and `b` differ in anything but heartbeat times.
+#[must_use]
+pub fn status_changed(a: &v1::NodeStatus, b: &v1::NodeStatus) -> bool {
+    let strip = |s: &v1::NodeStatus| {
+        let mut s = s.clone();
+        for c in &mut s.conditions {
+            c.last_heartbeat_time = rk_api_meta::wellknown::Time::ZERO;
+        }
+        s
+    };
+    strip(a) != strip(b)
+}
+
+/// Registers the node: `Create`, or on `AlreadyExists` adopt the existing
+/// object (re-asserting kubelet-owned labels). Returns the stored node.
+/// When the node disappears between `AlreadyExists` and the follow-up
+/// `GET`/`UPDATE` the create is simply retried.
+///
+/// # Errors
+/// API failures.
+pub async fn register_node<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &KubeletConfig,
+    health: HealthSnapshot,
+    now: SystemTime,
+) -> Result<v1::Node> {
+    let node = Typed(build_node(cfg, health, now));
+    for _ in 0..5 {
+        match client
+            .create_typed(ctx, &node, &CreateOptions::default())
+            .await
+        {
+            Ok(created) => return Ok(created.0),
+            Err(e) if e.is_already_exists() => {}
+            Err(e) => return Err(Error::api("create node", e)),
+        }
+        if let Some(n) = adopt_node(client, ctx, cfg).await? {
+            return Ok(n);
+        }
+    }
+    Err(crate::error::err(
+        crate::error::ErrorKind::Api,
+        "node registration: node keeps disappearing",
+    ))
+}
+
+/// `Ok(None)` when the node vanished (caller re-creates it).
+async fn adopt_node<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &KubeletConfig,
+) -> Result<Option<v1::Node>> {
+    for _ in 0..5 {
+        let got = client
+            .get_typed::<NodeObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &cfg.node_name,
+                &GetOptions::default(),
+            )
+            .await;
+        let mut existing = match got {
+            Ok(n) => n,
+            Err(e) if e.is_not_found() => return Ok(None),
+            Err(e) => return Err(Error::api("get node", e)),
+        };
+        let want = node_labels(cfg);
+        let labels = existing.0.metadata.labels.get_or_insert_with(BTreeMap::new);
+        let missing = want.iter().any(|(k, v)| labels.get(k) != Some(v));
+        if !missing {
+            return Ok(Some(existing.0));
+        }
+        labels.extend(want);
+        match client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+        {
+            Ok(n) => return Ok(Some(n.0)),
+            Err(e) if e.is_conflict() => {}
+            Err(e) if e.is_not_found() => return Ok(None),
+            Err(e) => return Err(Error::api("update node labels", e)),
+        }
+    }
+    Err(crate::error::err(
+        crate::error::ErrorKind::Api,
+        "node label reconcile: too many conflicts",
+    ))
+}
+
+/// Tracks what was last posted so unchanged status is only re-posted every
+/// `nodeStatusReportFrequency` (upstream behaviour with node leases).
+#[derive(Debug, Default)]
+pub struct NodeStatusReporter {
+    last: Option<(tokio::time::Instant, v1::NodeStatus)>,
+}
+
+/// Result of [`NodeStatusReporter::sync`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeStatusOutcome {
+    /// Status written.
+    Updated,
+    /// Unchanged and within the report frequency: skipped.
+    Skipped,
+}
+
+impl NodeStatusReporter {
+    /// Recomputes and (if needed) writes `nodes/<name>/status`, retrying
+    /// conflicts with a fresh GET (5 attempts, `nodeStatusUpdateRetry`).
+    ///
+    /// # Errors
+    /// API failures.
+    pub async fn sync<C: RkClient>(
+        &mut self,
+        client: &C,
+        ctx: &RequestContext,
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        now: SystemTime,
+    ) -> Result<NodeStatusOutcome> {
+        let mut last_err = None;
+        for _ in 0..5 {
+            let mut node: NodeObj = client
+                .get_typed(
+                    ctx,
+                    NamespaceScope::Cluster,
+                    &cfg.node_name,
+                    &GetOptions::default(),
+                )
+                .await
+                .map_err(|e| Error::api("get node", e))?;
+            let (cap, alloc) = node_resources(cfg);
+            let mut status = node.0.status.clone();
+            status.capacity = Some(merge_resources(status.capacity.take(), cap));
+            status.allocatable = Some(merge_resources(status.allocatable.take(), alloc));
+            status.addresses = addresses(cfg);
+            status.node_info = node_info(cfg);
+            status.daemon_endpoints.kubelet_endpoint.port = cfg.kubelet_port;
+            status.conditions = merge_conditions(&node.0.status.conditions, health, now);
+            let due = self.last.as_ref().is_none_or(|(at, prev)| {
+                status_changed(prev, &status) || at.elapsed() >= cfg.node_status_report_frequency
+            });
+            if !due {
+                return Ok(NodeStatusOutcome::Skipped);
+            }
+            node.0.status = status;
+            match client
+                .update_status(ctx, &node, &UpdateOptions::default())
+                .await
+            {
+                Ok(written) => {
+                    self.last = Some((tokio::time::Instant::now(), written.0.status));
+                    return Ok(NodeStatusOutcome::Updated);
+                }
+                Err(e) if e.is_conflict() => last_err = Some(e),
+                Err(e) => return Err(Error::api("update node status", e)),
+            }
+        }
+        Err(last_err.map_or_else(
+            || {
+                crate::error::err(
+                    crate::error::ErrorKind::Api,
+                    "node status: retries exhausted",
+                )
+            },
+            |e| Error::api("update node status", e),
+        ))
+    }
+}
+
+/// Reasons the kubelet itself uses for `NetworkUnavailable`.
+const KUBELET_NET_REASONS: [&str; 2] = ["NetworkReady", "NetworkNotReady"];
+
+/// Recomputes kubelet-owned conditions, keeping foreign condition types.
+/// A `NetworkUnavailable` condition written by someone else (e.g. a route /
+/// network controller, recognisable by a non-kubelet reason) is preserved
+/// verbatim rather than clobbered.
+#[must_use]
+pub fn merge_conditions(
+    old: &[v1::NodeCondition],
+    h: HealthSnapshot,
+    now: SystemTime,
+) -> Vec<v1::NodeCondition> {
+    let foreign_net = old.iter().find(|c| {
+        c.type_ == "NetworkUnavailable" && !KUBELET_NET_REASONS.contains(&c.reason.as_str())
+    });
+    let mut out = node_conditions(old, h, now);
+    if let Some(f) = foreign_net {
+        for c in &mut out {
+            if c.type_ == "NetworkUnavailable" {
+                c.clone_from(f);
+            }
+        }
+    }
+    for c in old {
+        if !NODE_CONDITIONS.contains(&c.type_.as_str()) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_kubelet_owned_resources_and_conditions_are_rewritten() {
+        let existing = BTreeMap::from([
+            ("cpu".to_owned(), qty(1)),
+            ("example.com/gpu".to_owned(), qty(4)),
+        ]);
+        let ours = BTreeMap::from([("cpu".to_owned(), qty(8)), ("pods".to_owned(), qty(110))]);
+        let merged = merge_resources(Some(existing), ours);
+        assert_eq!(merged.get("cpu"), Some(&qty(8)));
+        assert_eq!(merged.get("pods"), Some(&qty(110)));
+        assert_eq!(merged.get("example.com/gpu"), Some(&qty(4)));
+
+        let now = SystemTime::UNIX_EPOCH;
+        let ready = HealthSnapshot {
+            runtime_ready: true,
+            network_ready: true,
+            ..HealthSnapshot::default()
+        };
+        let foreign = v1::NodeCondition {
+            type_: "NetworkUnavailable".to_owned(),
+            status: "True".to_owned(),
+            reason: "NoRouteCreated".to_owned(),
+            ..v1::NodeCondition::default()
+        };
+        let out = merge_conditions(std::slice::from_ref(&foreign), ready, now);
+        let net = out.iter().find(|c| c.type_ == "NetworkUnavailable");
+        assert_eq!(net, Some(&foreign), "route controller condition preserved");
+        let own = merge_conditions(&out, HealthSnapshot::default(), now);
+        assert_eq!(own.len(), NODE_CONDITIONS.len());
+        let ours = node_conditions(&[], ready, now);
+        let back = merge_conditions(&ours, HealthSnapshot::default(), now);
+        let net = back
+            .iter()
+            .find(|c| c.type_ == "NetworkUnavailable")
+            .expect("net");
+        assert_eq!(
+            (net.status.as_str(), net.reason.as_str()),
+            ("True", "NetworkNotReady")
+        );
+        assert!(
+            !NodeHealth::default().snapshot().runtime_ready,
+            "unverified = not ready"
+        );
+    }
+}

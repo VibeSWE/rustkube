@@ -19,8 +19,9 @@ use rk_mount::rustix::fs::{self as rfs, Mode, OFlags};
 use rk_mount::{MountAttrs, clone_tree, resolve_subpath_beneath};
 use rk_projected::{
     AtomicWriter, DATA_DIR_NAME, DEFAULT_MODE, Error, FileProjection, MAX_PATH_DEPTH,
-    NEW_DATA_DIR_NAME, Payload, ProjectionSource, ServiceAccountTokenProjection, TokenLifetime,
-    TokenRotator, is_generation_name, projected_payload, token_payload, utc_timestamp,
+    NEW_DATA_DIR_NAME, Payload, ProjectionSource, ServiceAccountTokenProjection, SweepReport,
+    TokenLifetime, TokenRotator, is_generation_name, projected_payload, token_payload,
+    utc_timestamp,
 };
 
 fn at(secs: u64) -> SystemTime {
@@ -312,10 +313,12 @@ fn crash_orphans_are_swept_on_next_write_and_on_demand() {
     assert_eq!(generations(&t), vec![out.generation]);
 }
 
+/// `..data` that is not a symlink at all cannot be swapped by a rename:
+/// the write fails closed and nothing is staged.
 #[test]
-fn corrupt_data_link_fails_closed() {
+fn non_symlink_data_entry_fails_closed() {
     let t = TempDir::new("aw-corrupt");
-    symlink("/etc", t.join(DATA_DIR_NAME)).unwrap();
+    std::fs::create_dir(t.join(DATA_DIR_NAME)).unwrap();
     let mut w = AtomicWriter::new(t.open("")).unwrap();
     let err = w
         .write_at(&payload(&[("x", "1", 0o644)]), at(1))
@@ -325,6 +328,91 @@ fn corrupt_data_link_fails_closed() {
         generations(&t).is_empty(),
         "nothing may be written on a corrupt layout"
     );
+}
+
+/// `..data` symlinked outside the volume (`/etc`) is healed by swapping the
+/// symlink itself: the foreign target is never written into or followed.
+#[test]
+fn data_link_to_a_foreign_absolute_path_is_healed_without_touching_it() {
+    let t = TempDir::new("aw-foreign-abs");
+    symlink("/etc", t.join(DATA_DIR_NAME)).unwrap();
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let out = w
+        .write_at(&payload(&[("rk-projected-heal-x", "1", 0o644)]), at(1))
+        .unwrap();
+    assert!(out.written);
+    assert_eq!(out.previous, None, "a foreign target is never a generation");
+    assert_eq!(
+        w.current_generation().unwrap(),
+        Some(out.generation.clone())
+    );
+    assert_eq!(read(&t.join("rk-projected-heal-x")), "1");
+    assert!(
+        !std::path::Path::new("/etc/rk-projected-heal-x").exists(),
+        "never written through the foreign link"
+    );
+    assert!(std::path::Path::new("/etc").is_dir());
+}
+
+/// R7 P2-7: `..data` retargeted to an ordinary directory name (`oops`)
+/// inside the volume is healed by the next refresh: a fresh generation is
+/// staged and swapped in, every projected file is restored, and the
+/// unrecognised directory is left alone (only generations are pruned).
+#[test]
+fn retargeted_data_link_to_an_ordinary_dir_is_healed() {
+    let t = TempDir::new("aw-retarget");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let first = w
+        .write_at(
+            &payload(&[("token", "v1", 0o600), ("ca.crt", "ca", 0o644)]),
+            at(1),
+        )
+        .unwrap();
+    std::fs::create_dir(t.join("oops")).unwrap();
+    std::fs::write(t.join("oops").join("keep"), "foreign").unwrap();
+    std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+    symlink("oops", t.join(DATA_DIR_NAME)).unwrap();
+    assert!(w.current_generation().is_err(), "corrupt before the heal");
+
+    // Same payload: still rewritten (the foreign target is never trusted).
+    let out = w
+        .write_at(
+            &payload(&[("token", "v1", 0o600), ("ca.crt", "ca", 0o644)]),
+            at(2),
+        )
+        .unwrap();
+    assert!(out.written);
+    assert_eq!(out.previous, None);
+    assert_ne!(out.generation, first.generation);
+    assert_eq!(
+        w.current_generation().unwrap(),
+        Some(out.generation.clone()),
+        "..data healed"
+    );
+    assert_eq!(read(&t.join("token")), "v1");
+    assert_eq!(read(&t.join("ca.crt")), "ca");
+    assert_eq!(
+        generations(&t),
+        vec![out.generation.clone()],
+        "the old generation is pruned"
+    );
+    assert_eq!(
+        read(&t.join("oops").join("keep")),
+        "foreign",
+        "an unrecognised directory is never deleted"
+    );
+    assert!(out.sweep.removed.contains(&first.generation));
+    assert!(!out.sweep.removed.iter().any(|n| n == "oops"));
+
+    // Dangling `..data` (generation removed) heals the same way.
+    std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+    symlink("gone", t.join(DATA_DIR_NAME)).unwrap();
+    let again = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(3))
+        .unwrap();
+    assert!(again.written);
+    assert_eq!(w.current_generation().unwrap(), Some(again.generation));
+    assert_eq!(read(&t.join("token")), "v2");
 }
 
 #[test]
@@ -801,4 +889,385 @@ fn sa_token_0600_and_fs_group_applied_before_swap_on_rotation() {
     assert!(err.is_err());
     assert_eq!(read(&t.join("token")), "jwt-2");
     assert_eq!(generations(&t), vec![second.generation]);
+}
+
+/// R8 P2-12: `..data -> ./<current-generation>` (an alias of the live
+/// generation, not a bare generation name) is healed by swapping first and
+/// pruning after: when staging the new generation fails, nothing was
+/// pruned — the live generation and every user-visible file stay intact.
+/// A successful heal then prunes the old generation (never the new one).
+#[test]
+fn r8_dot_slash_data_link_survives_a_failed_heal_intact() {
+    let t = TempDir::new("aw-r8-dotslash");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    let first = w
+        .write_at(
+            &payload(&[("token", "v1", 0o600), ("ca.crt", "ca", 0o644)]),
+            at(1),
+        )
+        .unwrap();
+    // A crash leftover that is provably not live.
+    let orphan = "..2020_01_01_00_00_00.42";
+    std::fs::create_dir(t.join(orphan)).unwrap();
+    std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+    let alias = format!("./{}", first.generation);
+    symlink(&alias, t.join(DATA_DIR_NAME)).unwrap();
+    assert_eq!(read(&t.join("token")), "v1", "readable through the alias");
+
+    let err = w
+        .write_at_with(&payload(&[("token", "v2", 0o600)]), at(2), |_| {
+            Err(Error::InvalidState("injected staging failure".into()))
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidState(_)), "{err}");
+    assert_eq!(
+        std::fs::read_link(t.join(DATA_DIR_NAME)).unwrap(),
+        std::path::PathBuf::from(&alias),
+        "..data untouched"
+    );
+    assert!(
+        t.join(&first.generation).is_dir(),
+        "the aliased live generation is never pruned before the swap"
+    );
+    assert_eq!(read(&t.join("token")), "v1");
+    assert_eq!(read(&t.join("ca.crt")), "ca");
+    assert!(
+        !generations(&t)
+            .iter()
+            .any(|g| g != &first.generation && g != orphan),
+        "the failed staging generation is discarded: {:?}",
+        generations(&t)
+    );
+
+    // Successful heal: swapped first, then the old generation (and the
+    // orphan) are pruned — the new one survives.
+    let out = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(3))
+        .unwrap();
+    assert!(out.written);
+    assert_eq!(
+        w.current_generation().unwrap(),
+        Some(out.generation.clone())
+    );
+    assert_eq!(generations(&t), vec![out.generation.clone()]);
+    assert!(out.sweep.removed.contains(&first.generation));
+    assert_eq!(read(&t.join("token")), "v2");
+
+    // A `..data` pointing somewhere unrecognised (not an alias): nothing
+    // at all is pruned before the swap, so a failed heal keeps every
+    // generation.
+    std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+    symlink(
+        format!("{}/../{}", out.generation, out.generation),
+        t.join(DATA_DIR_NAME),
+    )
+    .unwrap();
+    std::fs::create_dir(t.join(orphan)).unwrap();
+    w.write_at_with(&payload(&[("token", "v3", 0o600)]), at(4), |_| {
+        Err(Error::InvalidState("injected staging failure".into()))
+    })
+    .unwrap_err();
+    assert!(t.join(&out.generation).is_dir());
+    assert!(t.join(orphan).is_dir(), "never pruned before a swap");
+    assert_eq!(read(&t.join("token")), "v2");
+}
+
+/// R8 P2-13: healing from a retargeted `..data` (old key set unknown)
+/// retires every top-level link into `..data/` whose key left the payload:
+/// a dropped `ca.crt` never lingers as a dangling symlink, while foreign
+/// files and links elsewhere are left alone.
+#[test]
+fn r8_heal_from_retargeted_data_link_retires_dropped_keys() {
+    let t = TempDir::new("aw-r8-retire");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    w.write_at(
+        &payload(&[("token", "v1", 0o600), ("ca.crt", "ca", 0o644)]),
+        at(1),
+    )
+    .unwrap();
+    std::fs::write(t.join("user-file"), "keep").unwrap();
+    symlink("/etc/hostname", t.join("foreign-link")).unwrap();
+    std::fs::create_dir(t.join("oops")).unwrap();
+    std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+    symlink("oops", t.join(DATA_DIR_NAME)).unwrap();
+
+    let out = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(2))
+        .unwrap();
+    assert!(out.written);
+    assert_eq!(out.previous, None);
+    assert_eq!(out.removed_visible, vec!["ca.crt".to_owned()]);
+    assert!(
+        std::fs::symlink_metadata(t.join("ca.crt")).is_err(),
+        "dropped key's link retired, not left dangling"
+    );
+    assert_eq!(read(&t.join("token")), "v2");
+    assert_eq!(read(&t.join("user-file")), "keep");
+    assert!(
+        std::fs::symlink_metadata(t.join("foreign-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "links outside ..data/ are never touched"
+    );
+
+    // Same when `..data` dangles (its generation vanished).
+    w.write_at(
+        &payload(&[("token", "v3", 0o600), ("ca.crt", "ca", 0o644)]),
+        at(3),
+    )
+    .unwrap();
+    std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+    symlink("gone", t.join(DATA_DIR_NAME)).unwrap();
+    let again = w
+        .write_at(&payload(&[("ca.crt", "ca2", 0o644)]), at(4))
+        .unwrap();
+    assert_eq!(again.removed_visible, vec!["token".to_owned()]);
+    assert!(std::fs::symlink_metadata(t.join("token")).is_err());
+    assert_eq!(read(&t.join("ca.crt")), "ca2");
+}
+
+/// R9 P2-10: `..data` names generation `G1` (directly or as `./G1`), but
+/// `G1` is itself a symlink to the real generation `G2`. `G1` does not
+/// designate a live directory, so `..data` is unrecognised: a failed heal
+/// prunes NOTHING (`G2` — the live payload — survives), and a successful
+/// heal prunes the alias and `G2` only after the swap.
+#[test]
+fn r9_generation_alias_symlink_never_lets_the_live_payload_be_pruned() {
+    for direct in [false, true] {
+        let t = TempDir::new("aw-r9-alias");
+        let mut w = AtomicWriter::new(t.open("")).unwrap();
+        let real = w
+            .write_at(
+                &payload(&[("token", "v1", 0o600), ("ca.crt", "ca", 0o644)]),
+                at(1),
+            )
+            .unwrap()
+            .generation;
+        // `G1` sorts before `G2` and is a symlink to it.
+        let alias = "..2000_01_01_00_00_00.7";
+        symlink(&real, t.join(alias)).unwrap();
+        std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+        let target = if direct {
+            alias.to_owned()
+        } else {
+            format!("./{alias}")
+        };
+        symlink(&target, t.join(DATA_DIR_NAME)).unwrap();
+        assert_eq!(read(&t.join("token")), "v1", "readable via the alias");
+
+        let err = w
+            .write_at_with(&payload(&[("token", "v2", 0o600)]), at(2), |_| {
+                Err(Error::InvalidState("injected staging failure".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidState(_)), "{direct}: {err}");
+        assert!(
+            std::fs::symlink_metadata(t.join(&real))
+                .unwrap()
+                .file_type()
+                .is_dir(),
+            "{direct}: the live generation behind the alias is never pruned"
+        );
+        assert!(
+            std::fs::symlink_metadata(t.join(alias))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{direct}: nothing pruned before the swap"
+        );
+        assert_eq!(read(&t.join("token")), "v1", "{direct}");
+        assert_eq!(read(&t.join("ca.crt")), "ca", "{direct}");
+
+        // Successful heal: swap first, then prune both alias and target.
+        let out = w
+            .write_at(&payload(&[("token", "v2", 0o600)]), at(3))
+            .unwrap();
+        assert!(out.written, "{direct}");
+        assert_eq!(out.previous, None, "{direct}: the alias is not trusted");
+        assert_eq!(generations(&t), vec![out.generation.clone()], "{direct}");
+        assert_eq!(read(&t.join("token")), "v2", "{direct}");
+        assert!(
+            std::fs::symlink_metadata(t.join("ca.crt")).is_err(),
+            "{direct}: dropped key retired"
+        );
+    }
+}
+
+/// R9 P2-11: a crash right after `..data` was swapped to the new generation
+/// but before the dropped key's top-level `..data/<k>` link was retired.
+/// The retry sees a recognised generation matching the payload (no-op) and
+/// must STILL retire the dangling link instead of leaving it forever.
+#[test]
+fn r9_noop_retry_after_post_swap_crash_retires_dropped_key_links() {
+    let t = TempDir::new("aw-r9-noop-retire");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    w.write_at(
+        &payload(&[("token", "v1", 0o600), ("ca.crt", "ca", 0o644)]),
+        at(1),
+    )
+    .unwrap();
+    let swapped = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(2))
+        .unwrap();
+    assert_eq!(swapped.removed_visible, vec!["ca.crt".to_owned()]);
+    // Reconstruct the crash window: the new generation is live, the dropped
+    // key's visible link was never retired (dangles into `..data/`).
+    symlink(format!("{DATA_DIR_NAME}/ca.crt"), t.join("ca.crt")).unwrap();
+    std::fs::write(t.join("user-file"), "keep").unwrap();
+    symlink("/etc/hostname", t.join("foreign-link")).unwrap();
+
+    let retry = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(3))
+        .unwrap();
+    assert!(!retry.written, "payload already current: no new generation");
+    assert_eq!(retry.generation, swapped.generation);
+    assert_eq!(retry.removed_visible, vec!["ca.crt".to_owned()]);
+    assert!(
+        std::fs::symlink_metadata(t.join("ca.crt")).is_err(),
+        "dangling link for the dropped key retired on the no-op path"
+    );
+    assert_eq!(read(&t.join("token")), "v2");
+    assert_eq!(read(&t.join("user-file")), "keep");
+    assert!(
+        std::fs::symlink_metadata(t.join("foreign-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Steady state: another no-op write removes nothing.
+    let steady = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(4))
+        .unwrap();
+    assert!(!steady.written);
+    assert!(steady.removed_visible.is_empty());
+}
+
+/// R10 P2-7: on-demand `sweep_orphans()` with `..data -> G1 -> G2` (`G1`
+/// a generation-named symlink, `G2` the real live directory) prunes
+/// NOTHING — directly or as `./G1` — instead of keeping the alias and
+/// deleting the live payload. With a sane `..data` it still sweeps orphans.
+#[test]
+fn r10_sweep_orphans_never_prunes_the_live_payload_through_an_alias() {
+    for direct in [false, true] {
+        let t = TempDir::new("aw-r10-sweep-alias");
+        let mut w = AtomicWriter::new(t.open("")).unwrap();
+        let real = w
+            .write_at(&payload(&[("token", "v1", 0o600)]), at(1))
+            .unwrap()
+            .generation;
+        let alias = "..2000_01_01_00_00_00.7";
+        symlink(&real, t.join(alias)).unwrap();
+        let orphan = "..2001_01_01_00_00_00.9";
+        std::fs::create_dir(t.join(orphan)).unwrap();
+        std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+        let target = if direct {
+            alias.to_owned()
+        } else {
+            format!("./{alias}")
+        };
+        symlink(&target, t.join(DATA_DIR_NAME)).unwrap();
+
+        let report = w.sweep_orphans().unwrap();
+        assert_eq!(report, SweepReport::default(), "{direct}: prune nothing");
+        assert!(
+            std::fs::symlink_metadata(t.join(&real))
+                .unwrap()
+                .file_type()
+                .is_dir(),
+            "{direct}: the live generation behind the alias survives"
+        );
+        assert!(t.join(alias).exists(), "{direct}");
+        assert!(t.join(orphan).is_dir(), "{direct}");
+        assert_eq!(read(&t.join("token")), "v1", "{direct}");
+
+        // A sane `..data` (real generation directory): orphans are swept.
+        std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+        symlink(&real, t.join(DATA_DIR_NAME)).unwrap();
+        let mut removed = w.sweep_orphans().unwrap().removed;
+        removed.sort();
+        assert_eq!(
+            removed,
+            vec![alias.to_owned(), orphan.to_owned()],
+            "{direct}"
+        );
+        assert_eq!(generations(&t), vec![real.clone()], "{direct}");
+        assert_eq!(read(&t.join("token")), "v1", "{direct}");
+    }
+}
+
+/// R10 P2-8: stale top-level link cleanup only retires `<k> -> ..data/<k>`
+/// (the exact form the writer creates) for a key `<k>` that left the
+/// payload: a user alias `current-token -> ..data/token` survives both
+/// no-op and updating writes, while a dropped key's `old-key ->
+/// ..data/old-key` is still retired.
+#[test]
+fn r10_user_alias_into_data_is_never_retired() {
+    let t = TempDir::new("aw-r10-user-alias");
+    let mut w = AtomicWriter::new(t.open("")).unwrap();
+    w.write_at(
+        &payload(&[("token", "v1", 0o600), ("old-key", "old", 0o644)]),
+        at(1),
+    )
+    .unwrap();
+    symlink(format!("{DATA_DIR_NAME}/token"), t.join("current-token")).unwrap();
+    let is_alias = |t: &TempDir| {
+        std::fs::read_link(t.join("current-token")).ok()
+            == Some(std::path::PathBuf::from(format!("{DATA_DIR_NAME}/token")))
+    };
+
+    // No-op write: nothing retired.
+    let noop = w
+        .write_at(
+            &payload(&[("token", "v1", 0o600), ("old-key", "old", 0o644)]),
+            at(2),
+        )
+        .unwrap();
+    assert!(!noop.written);
+    assert!(
+        noop.removed_visible.is_empty(),
+        "{:?}",
+        noop.removed_visible
+    );
+    assert!(is_alias(&t), "user alias kept on a no-op write");
+    assert_eq!(read(&t.join("current-token")), "v1");
+
+    // Updating write dropping `old-key`: only `old-key` is retired.
+    let upd = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(3))
+        .unwrap();
+    assert!(upd.written);
+    assert_eq!(upd.removed_visible, vec!["old-key".to_owned()]);
+    assert!(std::fs::symlink_metadata(t.join("old-key")).is_err());
+    assert!(is_alias(&t), "user alias kept on an updating write");
+    assert_eq!(read(&t.join("current-token")), "v2");
+
+    // Crash-window leftover for a dropped key (exact form) is still retired
+    // on the no-op path; the alias is not.
+    symlink(format!("{DATA_DIR_NAME}/old-key"), t.join("old-key")).unwrap();
+    let retry = w
+        .write_at(&payload(&[("token", "v2", 0o600)]), at(4))
+        .unwrap();
+    assert!(!retry.written);
+    assert_eq!(retry.removed_visible, vec!["old-key".to_owned()]);
+    assert!(std::fs::symlink_metadata(t.join("old-key")).is_err());
+    assert!(is_alias(&t));
+
+    // Healing from a retargeted `..data` (old key set unknown) never
+    // touches the alias either.
+    std::fs::create_dir(t.join("oops")).unwrap();
+    std::fs::remove_file(t.join(DATA_DIR_NAME)).unwrap();
+    symlink("oops", t.join(DATA_DIR_NAME)).unwrap();
+    let healed = w
+        .write_at(&payload(&[("token", "v3", 0o600)]), at(5))
+        .unwrap();
+    assert!(healed.written);
+    assert!(
+        healed.removed_visible.is_empty(),
+        "{:?}",
+        healed.removed_visible
+    );
+    assert!(is_alias(&t));
+    assert_eq!(read(&t.join("current-token")), "v3");
 }

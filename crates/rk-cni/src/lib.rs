@@ -45,7 +45,8 @@ mod netlink;
 mod sha256;
 
 pub use config::{
-    NetworkConfigList, PluginConfig, discover_default_network, discover_network_configs,
+    NetworkConfigList, PluginConfig, discover_default_network, discover_default_network_strict,
+    discover_network_configs,
 };
 pub use error::{
     CniError, CniErrorKind, CniPluginError, ERR_FAILED_DECODE, ERR_INCOMPATIBLE_VERSION,
@@ -53,7 +54,11 @@ pub use error::{
     ERR_PLUGIN_LIMITED_AVAILABILITY, ERR_PLUGIN_NOT_AVAILABLE, ERR_TRY_AGAIN_LATER,
     ERR_UNKNOWN_CONTAINER, ERR_UNSUPPORTED_FIELD,
 };
-pub use journal::{DEFAULT_STATE_DIR, JournalEntry, JournalState, ResultJournal};
+pub use journal::{
+    CommittedScan, DEFAULT_STATE_DIR, JOURNAL_DIGEST_HEX_LEN, JOURNAL_PREFIX_MAX_LEN, JournalEntry,
+    JournalKeyName, JournalRecordScan, JournalState, ResultJournal,
+    is_valid_journal_filename_prefix, journal_prefix_preimages, parse_journal_key_filename,
+};
 pub use mtu::{
     ARPHRD_NONE, ARPHRD_TUNNEL, ARPHRD_TUNNEL6, DEFAULT_FLANNEL_NET_CONF_PATH,
     DEFAULT_SYSFS_NET_DIR, EncapOverhead, MtuClampMode, MtuPolicy, ResolvedMtuPlan,

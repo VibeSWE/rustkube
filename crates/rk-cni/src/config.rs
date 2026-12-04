@@ -2,7 +2,9 @@
 //! and capability-filtered plugin stdin serialization.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -85,7 +87,14 @@ pub struct NetworkConfigList {
     /// Ordered plugin chain (`ADD` runs forward, `DEL` runs in strict reverse order).
     pub plugins: Vec<PluginConfig>,
     /// Source file path if loaded from disk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// In-memory diagnostics only: NEVER serialized into a journal record
+    /// (a non-UTF-8 file name such as `b"10-\xff.conflist"` cannot be
+    /// encoded as JSON, which would fail a fresh `ADD` before any plugin
+    /// ran) and never read back from one — the journaled record already
+    /// embeds the full effective plugin chain. Legacy records carrying the
+    /// field still decode (it is ignored).
+    #[serde(skip)]
     pub source_path: Option<PathBuf>,
 }
 
@@ -339,66 +348,170 @@ impl NetworkConfigList {
 /// strict lexicographical filename order (`.conflist`, `.conf`, `.json`).
 ///
 /// Hidden files (starting with `.`), subdirectories, and files with other
-/// extensions are ignored.
+/// extensions are ignored. A candidate that cannot be inspected or parsed
+/// (dangling or looping symlink, unreadable, invalid JSON) is skipped, and
+/// its error is returned only when no candidate is usable.
 pub fn discover_network_configs(conf_dir: &Path) -> Result<Vec<NetworkConfigList>, CniError> {
-    let entries = fs::read_dir(conf_dir)
-        .map_err(|e| CniError::io(format!("read CNI conf dir {}", conf_dir.display()), e))?;
+    let candidates = sorted_config_candidates(conf_dir)?;
+    let mut configs = Vec::new();
+    let mut first_err: Option<CniError> = None;
+    for (_, path) in candidates {
+        match load_candidate(&path) {
+            Ok(Some(cfg)) => configs.push(cfg),
+            Ok(None) => {}
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    if configs.is_empty() {
+        return Err(first_err.unwrap_or_else(|| no_network_config(conf_dir)));
+    }
+    Ok(configs)
+}
+
+/// Discover the default CNI network configuration from `conf_dir`: the first
+/// valid `.conflist`, `.conf`, or `.json` file in lexicographical filename order.
+///
+/// Candidates are inspected lazily **in filename order**: once a valid one is
+/// found, later candidates are never touched, so a broken later entry (e.g.
+/// a `90-b.conflist` symlink loop, `ELOOP`) can never break a healthy
+/// `10-a.conflist`.
+pub fn discover_default_network(conf_dir: &Path) -> Result<NetworkConfigList, CniError> {
+    let mut first_err: Option<CniError> = None;
+    for (_, path) in sorted_config_candidates(conf_dir)? {
+        match load_candidate(&path) {
+            Ok(Some(cfg)) => return Ok(cfg),
+            Ok(None) => {}
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| no_network_config(conf_dir)))
+}
+
+/// Fail-closed variant of [`discover_default_network`]: the default network
+/// is the **first** candidate file in lexicographical filename order, and if
+/// that file cannot be inspected, read or parsed the result is `Err` — never
+/// a silent fall-through to a later, valid file.
+///
+/// Used where picking the wrong network leaks state, e.g. a teardown with no
+/// journal record: if `10-a.conflist` is corrupt while `20-b.conflist` is
+/// valid, running `DEL` on `20-b` and reporting success would leak `10-a`'s
+/// IPAM allocation. Only a missing directory or one holding zero candidate
+/// config files is [`CniErrorKind::NoNetworkConfigured`]; a dangling or
+/// looping symlink, or a candidate vanishing between `readdir` and `open`,
+/// is an I/O error (never "no network", never skipped).
+pub fn discover_default_network_strict(conf_dir: &Path) -> Result<NetworkConfigList, CniError> {
+    for (_, path) in sorted_config_candidates(conf_dir)? {
+        // Follows symlinks: a dangling one is `NotFound`, a loop `ELOOP`,
+        // both `Err` here.
+        let meta = fs::metadata(&path)
+            .map_err(|e| CniError::io(format!("stat CNI config {}", path.display()), e))?;
+        if meta.is_dir() {
+            // A directory is never a network config (nor IPAM state).
+            continue;
+        }
+        if !meta.is_file() {
+            return Err(CniError::invalid_config(format!(
+                "CNI config candidate {} is not a regular file",
+                path.display()
+            )));
+        }
+        return NetworkConfigList::from_file(&path);
+    }
+    Err(CniError::new(CniErrorKind::NoNetworkConfigured {
+        conf_dir: conf_dir.to_path_buf(),
+    }))
+}
+
+/// `NoNetworkConfig` (candidates exist, none usable) — distinct from
+/// [`CniErrorKind::NoNetworkConfigured`] (no candidates at all), which
+/// [`sorted_config_candidates`] reports itself.
+fn no_network_config(conf_dir: &Path) -> CniError {
+    CniError::new(CniErrorKind::NoNetworkConfig {
+        conf_dir: conf_dir.to_path_buf(),
+    })
+}
+
+/// Lenient inspection of one candidate: `Ok(None)` for a directory (never a
+/// config), `Ok(Some(_))` for a parsed regular file, `Err` otherwise.
+fn load_candidate(path: &Path) -> Result<Option<NetworkConfigList>, CniError> {
+    let meta = fs::metadata(path)
+        .map_err(|e| CniError::io(format!("stat CNI config {}", path.display()), e))?;
+    if meta.is_dir() {
+        return Ok(None);
+    }
+    if !meta.is_file() {
+        return Err(CniError::invalid_config(format!(
+            "CNI config candidate {} is not a regular file",
+            path.display()
+        )));
+    }
+    NetworkConfigList::from_file(path).map(Some)
+}
+
+/// Candidate config file names of `conf_dir` (`.conflist`, `.conf`,
+/// `.json`; hidden names skipped) sorted by the **raw filename bytes** —
+/// **without** inspecting any candidate (callers `stat` / `open` them in
+/// order).
+///
+/// Filenames are matched and ordered as raw Unix bytes
+/// ([`OsStrExt::as_bytes`]), never via `to_str()`: a valid non-UTF-8 name
+/// such as `b"10-\xff.conflist"` is a candidate like any other, so strict
+/// teardown can never silently skip it and pick a later `20-b.conflist`.
+///
+/// A missing `conf_dir`, or one with zero candidate names, is
+/// [`CniErrorKind::NoNetworkConfigured`]; any other directory read error
+/// (e.g. `ENOTDIR`, `EACCES`) is `Err` as an I/O error.
+fn sorted_config_candidates(conf_dir: &Path) -> Result<Vec<(OsString, PathBuf)>, CniError> {
+    let not_configured = || {
+        CniError::new(CniErrorKind::NoNetworkConfigured {
+            conf_dir: conf_dir.to_path_buf(),
+        })
+    };
+    let entries = match fs::read_dir(conf_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_configured()),
+        Err(e) => {
+            return Err(CniError::io(
+                format!("read CNI conf dir {}", conf_dir.display()),
+                e,
+            ));
+        }
+    };
 
     let mut candidate_paths = Vec::new();
     for entry in entries {
         let entry = entry
             .map_err(|e| CniError::io(format!("iterate CNI conf dir {}", conf_dir.display()), e))?;
         let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
-        if name_str.starts_with('.') {
+        if !is_config_candidate_name(file_name.as_bytes()) {
             continue;
         }
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let ext = path.extension().and_then(|e| e.to_str());
-        if matches!(ext, Some("conflist" | "conf" | "json")) {
-            candidate_paths.push((name_str.to_string(), path));
-        }
+        candidate_paths.push((file_name, path));
+    }
+    if candidate_paths.is_empty() {
+        return Err(not_configured());
     }
 
-    // Strict lexicographical sort by filename (fixing Rusternetes's network-name sort bug).
-    candidate_paths.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut configs = Vec::new();
-    let mut first_err: Option<CniError> = None;
-
-    for (_, path) in candidate_paths {
-        match NetworkConfigList::from_file(&path) {
-            Ok(cfg) => configs.push(cfg),
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-    }
-
-    if configs.is_empty() {
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        return Err(CniError::new(CniErrorKind::NoNetworkConfig {
-            conf_dir: conf_dir.to_path_buf(),
-        }));
-    }
-
-    Ok(configs)
+    // Strict lexicographical sort by raw filename bytes (fixing Rusternetes's
+    // network-name sort bug).
+    candidate_paths.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(candidate_paths)
 }
 
-/// Discover the default CNI network configuration from `conf_dir`: the first
-/// valid `.conflist`, `.conf`, or `.json` file in lexicographical filename order.
-pub fn discover_default_network(conf_dir: &Path) -> Result<NetworkConfigList, CniError> {
-    let mut all = discover_network_configs(conf_dir)?;
-    Ok(all.swap_remove(0))
+/// `true` for a non-hidden filename ending in `.conflist`, `.conf` or
+/// `.json` (with a non-empty stem), compared on raw bytes.
+fn is_config_candidate_name(name: &[u8]) -> bool {
+    if name.first() == Some(&b'.') {
+        return false;
+    }
+    [b".conflist".as_slice(), b".conf", b".json"]
+        .iter()
+        .any(|ext| name.len() > ext.len() && name.ends_with(ext))
 }
 
 pub(crate) fn validate_plugin_type(plugin_type: &str) -> Result<(), CniError> {
@@ -483,6 +596,58 @@ mod tests {
         assert_eq!(all[0].name, "zzz-net");
         assert_eq!(all[1].name, "aaa-net");
 
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    /// R8 [P2-9]: a valid non-UTF-8 candidate filename is never silently
+    /// dropped — strict discovery picks it (raw byte order) over a later
+    /// `20-b.conflist`, and if it is broken strict discovery fails closed.
+    #[test]
+    fn r9_non_utf8_candidate_filename_is_never_skipped() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = temp_dir("non-utf8");
+        let bad_name = OsStr::from_bytes(b"10-\xff.conflist");
+        fs::write(
+            dir.join(bad_name),
+            r#"{"cniVersion":"1.0.0","name":"net-a","plugins":[{"type":"loopback"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("20-b.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"net-b","plugins":[{"type":"loopback"}]}"#,
+        )
+        .unwrap();
+        // A non-UTF-8 name with a non-candidate suffix is still ignored.
+        fs::write(dir.join(OsStr::from_bytes(b"05-\xfe.txt")), "x").unwrap();
+
+        let candidates = sorted_config_candidates(&dir).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].0.as_bytes(), b"10-\xff.conflist");
+        assert_eq!(discover_default_network_strict(&dir).unwrap().name, "net-a");
+        assert_eq!(discover_default_network(&dir).unwrap().name, "net-a");
+        let all = discover_network_configs(&dir).unwrap();
+        assert_eq!(
+            all.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["net-a", "net-b"]
+        );
+
+        // Broken first (non-UTF-8) candidate ⇒ strict fails closed.
+        fs::write(dir.join(bad_name), "{not json").unwrap();
+        assert!(discover_default_network_strict(&dir).is_err());
+
+        // Only a non-UTF-8 candidate ⇒ it is a candidate, not "no network".
+        fs::remove_file(dir.join("20-b.conflist")).unwrap();
+        let err = discover_default_network_strict(&dir).unwrap_err();
+        assert!(
+            !matches!(err.kind(), CniErrorKind::NoNetworkConfigured { .. }),
+            "{err}"
+        );
+
+        assert!(is_config_candidate_name(b"a.json"));
+        assert!(!is_config_candidate_name(b".json"));
+        assert!(!is_config_candidate_name(b".hidden.conf"));
+        assert!(!is_config_candidate_name(b"x.conflist.bak"));
         drop(fs::remove_dir_all(&dir));
     }
 

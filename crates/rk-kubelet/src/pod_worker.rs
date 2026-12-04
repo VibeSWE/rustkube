@@ -1,0 +1,2149 @@
+//! Per-pod-UID worker: `Gated → Syncing → Terminating → Terminated`.
+//!
+//! One worker owns exactly one pod UID for its whole life. A delete +
+//! recreate of the same `namespace/name` produces a *new* worker that stays
+//! [`WorkerStage::Gated`] until the predecessor reached
+//! [`WorkerStage::Terminated`], and every runtime / volume / network /
+//! status operation is keyed by the UID, so the two incarnations can never
+//! corrupt each other.
+//!
+//! `sync_pod` converges the runtime towards the spec in upstream order:
+//! active-deadline check → volumes → sandbox → network (CNI or
+//! `hostNetwork`) → liveness / startup probe kills → init containers
+//! (sequential; KEP-753 sidecars started until `started`) → app containers
+//! (`restartPolicy` + CrashLoopBackOff) → `pods/status`. `terminate` runs
+//! `preStop` hooks bounded by the grace period, stops app containers in
+//! parallel, then sidecars in reverse order, tears down the sandbox, network
+//! and volumes **from observed state** (runtime sandboxes, CNI attachments,
+//! volume directories — not just what this process created), writes the
+//! final status and finally deletes the API object (UID precondition) when
+//! `deletionTimestamp` is set. Any failed cleanup step is retried with
+//! back-off and the UID stays [`WorkerStage::Terminating`] (holding the
+//! same-name gate) until every step succeeded.
+//!
+//! A worker that starts for a pod whose API `status.phase` is already
+//! `Succeeded` / `Failed` (kubelet restart after a Job finished) never
+//! recreates a sandbox or reruns containers; it only cleans up and keeps the
+//! recorded terminal status (upstream `pod_workers.go`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::wellknown::Time;
+use rk_client_api::{GetOptions, NamespaceScope, RkClient};
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use crate::api::{PodObj, SecretObj, system_time_ns, time_to_system, to_time};
+use crate::config::defaults;
+use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
+use crate::downward::{PodRuntimeFacts, expand};
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::events::{EventTarget, EventType, reason};
+use crate::lifecycle::{
+    backoff_key, container_argv, log_path, pod_grace, probe_kill_grace, pull_backoff_key,
+    pull_policy, resolve_env, resource_limits, security_config, should_restart,
+};
+use crate::probes::{ProbeKind, ProbeTarget, run_hook};
+use crate::runtime::{
+    ContainerConfig, ContainerInfo, ContainerRunState, ImageRef, ImageService, NetworkAttachment,
+    PodNetwork, PodRuntime, SandboxConfig, SandboxInfo, TeardownHold, container_id,
+};
+use crate::status::{
+    ContainerView, PodStatusInput, compute_pod_status, is_sidecar, is_terminal_phase,
+    regular_containers_done, restart_policy,
+};
+use crate::volumes::{
+    PodVolumes, VolumeManager, VolumeSources, container_mounts, fetch_volume_sources_with,
+    forced_read_only, plan_volumes,
+};
+
+/// Finished pod UIDs remembered to ignore late informer events.
+pub(crate) const FINISHED_TOMBSTONES: usize = 1024;
+
+/// Delay before re-showing `ImagePullBackOff` after a failed pull.
+const PULL_FAILURE_RESYNC: Duration = Duration::from_secs(1);
+
+/// First retry delay after a failed bound-token refresh.
+pub(crate) const TOKEN_RETRY_INITIAL: Duration = Duration::from_secs(1);
+/// Cap of the bound-token refresh retry back-off.
+pub(crate) const TOKEN_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Wake-up delay of the bound-token refresh, and whether an armed retry
+/// back-off (`retry_at`) must be kept.
+///
+/// * Token not due by the wall clock (`wall < deadline`: refreshed, or the
+///   wall clock was stepped backwards after a failed refresh): wake at the
+///   deadline and **drop** the retry — an elapsed retry instant must never
+///   become a `0` wake-up while nothing is due (that was a tight spin).
+/// * Due with a retry armed: wake at the retry (immediately once elapsed —
+///   the next pass then actually refreshes and re-arms or clears it).
+/// * Due without a retry (no attempt made): never sooner than
+///   [`TOKEN_RETRY_INITIAL`].
+#[must_use]
+pub(crate) fn token_wake(
+    deadline: SystemTime,
+    wall: SystemTime,
+    retry_at: Option<Instant>,
+    now: Instant,
+) -> (Duration, bool) {
+    let until = deadline.duration_since(wall).unwrap_or(Duration::ZERO);
+    if !until.is_zero() {
+        return (until, false);
+    }
+    match retry_at {
+        Some(at) => (at.saturating_duration_since(now), true),
+        None => (TOKEN_RETRY_INITIAL, false),
+    }
+}
+
+/// Next token-refresh retry delay: `1 s → 2 s → … → 30 s` (never `0`).
+#[must_use]
+pub(crate) fn next_token_retry(prev: Option<Duration>) -> Duration {
+    prev.map_or(TOKEN_RETRY_INITIAL, |d| d.saturating_mul(2))
+        .clamp(TOKEN_RETRY_INITIAL, TOKEN_RETRY_MAX)
+}
+
+/// `FailedPostStartHook` event message (upstream: hook output / argv are
+/// never recorded, they may carry secrets).
+pub(crate) const HOOK_FAILED_POST_START: &str = "PostStartHook failed";
+/// `FailedPreStopHook` event message (see [`HOOK_FAILED_POST_START`]).
+pub(crate) const HOOK_FAILED_PRE_STOP: &str = "PreStopHook failed";
+
+/// Latest two incarnations of one container name.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Incarnations {
+    pub(crate) current: Option<ContainerInfo>,
+    pub(crate) previous: Option<ContainerInfo>,
+}
+
+/// Groups runtime containers by name (newest attempt first); returns the
+/// groups and the ids of older incarnations to garbage-collect.
+pub(crate) fn group_containers(
+    mut list: Vec<ContainerInfo>,
+) -> (HashMap<String, Incarnations>, Vec<String>) {
+    list.sort_by(|a, b| a.name.cmp(&b.name).then(b.attempt.cmp(&a.attempt)));
+    let mut groups: HashMap<String, Incarnations> = HashMap::new();
+    let mut garbage = Vec::new();
+    for c in list {
+        let g = groups.entry(c.name.clone()).or_default();
+        if g.current.is_none() {
+            g.current = Some(c);
+        } else if g.previous.is_none() {
+            g.previous = Some(c);
+        } else {
+            garbage.push(c.id);
+        }
+    }
+    (groups, garbage)
+}
+
+/// Go-style duration (`10s`, `1m20s`, `5m0s`) used in back-off messages.
+#[must_use]
+pub(crate) fn go_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m{}s", s / 60, s % 60)
+    }
+}
+
+fn field_path(c: &v1::Container, init: bool) -> String {
+    if init {
+        format!("spec.initContainers{{{}}}", c.name)
+    } else {
+        format!("spec.containers{{{}}}", c.name)
+    }
+}
+
+fn app_containers(pod: &v1::Pod) -> &[v1::Container] {
+    pod.spec.containers.as_deref().unwrap_or(&[])
+}
+
+/// `(spec, is_init)` of container `name`.
+fn find_spec<'a>(pod: &'a v1::Pod, name: &str) -> Option<(&'a v1::Container, bool)> {
+    pod.spec
+        .init_containers
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| (c, true))
+        .or_else(|| {
+            app_containers(pod)
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| (c, false))
+        })
+}
+
+#[derive(Debug, Default)]
+struct PodState {
+    start_time: Option<Time>,
+    sandbox_ready: bool,
+    sandbox_attempted: bool,
+    sandbox_retry_at: Option<Instant>,
+    pod_ips: Vec<String>,
+    volumes: Option<PodVolumes>,
+    /// Sources **as materialised** by the last successful `vols.setup`
+    /// (token refresh deadlines included): a freshly fetched token only
+    /// lands here once it is on disk.
+    sources: Option<Arc<VolumeSources>>,
+    /// ConfigMaps / Secrets must be re-read before the next container
+    /// config is built (tokens are kept: they are only refreshed together
+    /// with their materialisation).
+    sources_stale: bool,
+    waiting: HashMap<String, (String, String)>,
+    image_ids: HashMap<String, String>,
+    post_started: HashSet<String>,
+    reported_backoff: HashSet<String>,
+    pull_failed_at: HashMap<String, Instant>,
+    initialized: bool,
+    adopted: bool,
+    failed: Option<(String, String)>,
+    terminal: bool,
+    /// The API already recorded a terminal phase when this worker started:
+    /// nothing is (re)started and the recorded status is preserved.
+    recorded_terminal: bool,
+    next_wake: Option<Duration>,
+    /// Next periodic rematerialisation of mutable volumes.
+    volumes_refresh_at: Option<Instant>,
+    /// Back-off after a failed bound-token refresh (`None` = no failure).
+    token_retry: Option<(Instant, Duration)>,
+    /// Containers killed by a failed liveness / startup probe (restarted
+    /// unless `restartPolicy: Never`, whatever their exit code).
+    probe_killed: HashSet<String>,
+    /// Containers killed because their spec changed (restarted regardless of policy).
+    spec_changed: HashSet<String>,
+    /// Image each running container id was created from.
+    started_image: HashMap<String, String>,
+}
+
+enum Outcome {
+    Continue,
+    Terminate,
+}
+
+/// Result of [`Worker::ensure_image`].
+enum ImageOutcome {
+    /// Image available to this pod.
+    Ready(ImageRef),
+    /// Waiting `(reason, message)` (`ErrImagePull`, `ImagePullBackOff`, …).
+    Waiting(String, String),
+    /// The pod was deleted / became terminal meanwhile: abort startup.
+    Aborted,
+}
+
+/// The worker for one pod UID.
+pub(crate) struct Worker<E: KubeletEnv> {
+    sh: Arc<Shared<E>>,
+    uid: String,
+    rx: watch::Receiver<PodUpdate>,
+    wake: Arc<Notify>,
+    shutdown: watch::Receiver<bool>,
+    pod: Arc<PodObj>,
+    removed: bool,
+    st: PodState,
+}
+
+/// Runs the worker for `uid` to completion (or kubelet shutdown).
+pub(crate) async fn run_worker<E: KubeletEnv>(
+    sh: Arc<Shared<E>>,
+    uid: String,
+    rx: watch::Receiver<PodUpdate>,
+    wake: Arc<Notify>,
+) {
+    let pod = Arc::clone(&rx.borrow().pod);
+    let shutdown = sh.shutdown.clone();
+    let mut w = Worker {
+        sh,
+        uid,
+        rx,
+        wake,
+        shutdown,
+        pod,
+        removed: false,
+        st: PodState::default(),
+    };
+    Box::pin(w.run()).await;
+}
+
+impl<E: KubeletEnv> Worker<E> {
+    fn shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    /// Pulls the latest desired state. A pod the API reports `Succeeded` /
+    /// `Failed` (upstream `pod_workers.go`: terminal is terminal, e.g. a Job
+    /// finished before a kubelet restart, or a pod marked failed while it
+    /// waited behind its same-name predecessor) never (re)starts anything:
+    /// it only cleans up and keeps the recorded status.
+    fn refresh(&mut self) {
+        let u = self.rx.borrow_and_update().clone();
+        if u.pod.metadata.uid == self.uid {
+            self.pod = u.pod;
+        }
+        if u.removed {
+            self.removed = true;
+        }
+        if !self.st.terminal && is_terminal_phase(&self.pod.status.phase) {
+            self.st.terminal = true;
+            self.st.recorded_terminal = true;
+        }
+    }
+
+    fn should_terminate(&self) -> bool {
+        self.removed
+            || self.pod.metadata.deletion_timestamp.is_some()
+            || self.st.terminal
+            || self.st.failed.is_some()
+    }
+
+    fn set_wake(&mut self, d: Duration) {
+        self.st.next_wake = Some(self.st.next_wake.map_or(d, |w| w.min(d)));
+    }
+
+    /// Waits for a pod update, a wake-up, `d`, or shutdown. `false` on shutdown.
+    async fn wait(&mut self, d: Duration) -> bool {
+        if self.shutting_down() {
+            return false;
+        }
+        let woke = tokio::select! {
+            r = self.rx.changed() => Some(r.is_err()),
+            () = self.wake.notified() => Some(false),
+            () = tokio::time::sleep(d) => Some(false),
+            _ = self.shutdown.changed() => None,
+        };
+        match woke {
+            None => false,
+            Some(closed) => {
+                if closed {
+                    self.removed = true;
+                }
+                !self.shutting_down()
+            }
+        }
+    }
+
+    /// Waits while the orphan sweep is tearing down state of this UID.
+    async fn wait_not_reaping(&mut self) -> bool {
+        loop {
+            let notified = self.sh.reaped.notified();
+            if !self.sh.is_reaping(&self.uid) {
+                return !self.shutting_down();
+            }
+            tokio::select! {
+                () = notified => {}
+                _ = self.shutdown.changed() => return false,
+            }
+        }
+    }
+
+    async fn run(&mut self) {
+        if self.sh.registry.is_gated(&self.uid) {
+            let reg = &self.sh.registry;
+            tokio::select! {
+                () = reg.wait_ungated(&self.uid) => {}
+                _ = self.shutdown.changed() => return,
+            }
+        }
+        if self.shutting_down() || !self.wait_not_reaping().await {
+            return;
+        }
+        // Re-read the pod *after* the predecessor gate: it may have become
+        // `Succeeded` / `Failed` (or been deleted) while it waited, and the
+        // copy taken at spawn time is stale.
+        self.refresh();
+        self.sh.registry.set_stage(&self.uid, WorkerStage::Syncing);
+        let resync = self.sh.config.pod_resync;
+        loop {
+            self.refresh();
+            if self.should_terminate() {
+                break;
+            }
+            let wait = match Box::pin(self.sync_pod()).await {
+                Ok(Outcome::Terminate) => break,
+                Ok(Outcome::Continue) => self.st.next_wake.take().unwrap_or(resync).min(resync),
+                Err(e) => {
+                    self.st.next_wake = None;
+                    self.record(
+                        "",
+                        EventType::Warning,
+                        reason::FAILED_SYNC,
+                        &format!("error syncing pod: {e}"),
+                    )
+                    .await;
+                    resync.min(Duration::from_secs(2))
+                }
+            };
+            if !self.wait(wait).await {
+                return;
+            }
+        }
+        if self.shutting_down() {
+            return;
+        }
+        if Box::pin(self.terminate()).await {
+            Box::pin(self.finish()).await;
+        }
+    }
+
+    /// Re-reads the latest desired state; `true` if startup must stop
+    /// (deleted, terminal, failed or shutting down).
+    fn aborted(&mut self) -> bool {
+        self.refresh();
+        self.should_terminate() || self.shutting_down()
+    }
+
+    async fn record(&self, field_path: &str, ty: EventType, why: &str, msg: &str) {
+        let target = EventTarget::pod(&self.pod, field_path);
+        self.sh.recorder.record(&target, ty, why, msg).await;
+    }
+
+    fn facts(&self) -> PodRuntimeFacts {
+        let r = &self.sh.config.resources;
+        PodRuntimeFacts {
+            host_ip: self.sh.config.host_ip().to_owned(),
+            pod_ips: self.st.pod_ips.clone(),
+            node_cpu_millis: r.cpu_millis - r.reserved_cpu_millis,
+            node_memory_bytes: r.memory_bytes - r.reserved_memory_bytes,
+        }
+    }
+
+    fn probe_host(&self) -> String {
+        self.st
+            .pod_ips
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.sh.config.host_ip().to_owned())
+    }
+
+    fn attachment(&self) -> NetworkAttachment {
+        NetworkAttachment {
+            pod_uid: self.uid.clone(),
+            name: self.pod.metadata.name.clone(),
+            namespace: self.pod.metadata.namespace.clone(),
+            netns: self.sh.deps.runtime.sandbox_netns(&self.uid),
+        }
+    }
+
+    /// Converts a runtime wall-clock timestamp to a tokio instant.
+    fn instant_of(&self, ns: u64) -> Instant {
+        let now_ns = system_time_ns(self.sh.deps.clock.now());
+        let ago = Duration::from_nanos(now_ns.saturating_sub(ns));
+        let now = Instant::now();
+        now.checked_sub(ago).unwrap_or(now)
+    }
+
+    /// Cached sources, re-read if absent or stale. A stale re-read keeps
+    /// every materialised bound token (and its refresh deadline): tokens are
+    /// only ever refreshed by [`Self::refresh_volumes`], which commits the
+    /// new deadline once the token is on disk.
+    async fn sources(&mut self) -> Result<Arc<VolumeSources>> {
+        if !self.st.sources_stale {
+            if let Some(s) = &self.st.sources {
+                return Ok(Arc::clone(s));
+            }
+        }
+        let s = self.fetch_sources(false).await?;
+        self.st.sources = Some(Arc::clone(&s));
+        self.st.sources_stale = false;
+        Ok(s)
+    }
+
+    /// Re-reads ConfigMaps / Secrets and returns the **pending** sources
+    /// without committing them: with `refresh_tokens`, bound tokens whose
+    /// refresh deadline passed are re-requested, and the caller commits the
+    /// new deadline only after `vols.setup` materialised the token.
+    async fn fetch_sources(&self, refresh_tokens: bool) -> Result<Arc<VolumeSources>> {
+        let now = self.sh.deps.clock.now();
+        fetch_volume_sources_with(
+            &*self.sh.deps.client,
+            &self.sh.ctx,
+            &self.pod,
+            self.st.sources.as_deref(),
+            now,
+            refresh_tokens,
+        )
+        .await
+        .map(Arc::new)
+    }
+
+    // ------------------------------------------------------------------
+    // sync
+    // ------------------------------------------------------------------
+
+    fn deadline_exceeded(&self, now: SystemTime) -> bool {
+        let Some(ads) = self.pod.spec.active_deadline_seconds else {
+            return false;
+        };
+        let Some(start) = self.st.start_time.as_ref().and_then(time_to_system) else {
+            return false;
+        };
+        let limit = Duration::from_secs(u64::try_from(ads).unwrap_or(0));
+        now.duration_since(start).unwrap_or(Duration::ZERO) >= limit
+    }
+
+    async fn sync_pod(&mut self) -> Result<Outcome> {
+        let now = self.sh.deps.clock.now();
+        if self.st.start_time.is_none() {
+            self.st.start_time = Some(
+                self.pod
+                    .status
+                    .start_time
+                    .filter(|t| !t.is_zero())
+                    .unwrap_or_else(|| to_time(now)),
+            );
+        }
+        if self.deadline_exceeded(now) {
+            self.st.failed = Some((
+                "DeadlineExceeded".to_owned(),
+                "Pod was active on the node longer than the specified deadline".to_owned(),
+            ));
+            self.record(
+                "",
+                EventType::Normal,
+                "DeadlineExceeded",
+                "Pod was active on the node longer than the specified deadline",
+            )
+            .await;
+            return Ok(Outcome::Terminate);
+        }
+        if self.st.sandbox_ready {
+            Box::pin(self.reconcile_sandbox()).await?;
+        }
+        if !self.st.sandbox_ready && !Box::pin(self.ensure_sandbox()).await? {
+            Box::pin(self.write_status(false)).await?;
+            return Ok(Outcome::Continue);
+        }
+        Box::pin(self.maybe_refresh_volumes()).await;
+        let mut groups = self.containers().await?;
+        if !self.st.adopted {
+            self.adopt(&groups);
+        }
+        if Box::pin(self.kill_for_restart(&groups)).await {
+            groups = self.containers().await?;
+        }
+        if Box::pin(self.sync_init(&groups)).await? {
+            Box::pin(self.sync_app(&groups)).await?;
+        }
+        let status = Box::pin(self.write_status(false)).await?;
+        if is_terminal_phase(&status.phase)
+            || (regular_containers_done(&self.pod, &status) && !self.restart_in_flight(&status))
+        {
+            self.st.terminal = true;
+            return Ok(Outcome::Terminate);
+        }
+        Ok(Outcome::Continue)
+    }
+
+    /// A kubelet-initiated restart (spec change, or a probe kill the policy
+    /// restarts) is still owed to one of the reported containers: the pod is
+    /// not done even if every container is currently terminated.
+    fn restart_in_flight(&self, status: &v1::PodStatus) -> bool {
+        let never = restart_policy(&self.pod) == "Never";
+        status.container_statuses.iter().any(|s| {
+            s.container_id
+                .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
+                .is_some_and(|id| {
+                    self.st.spec_changed.contains(id)
+                        || (!never && self.st.probe_killed.contains(id))
+                })
+        })
+    }
+
+    /// The runtime's view of this pod's sandbox.
+    async fn observe_sandbox(&self) -> Result<Option<SandboxInfo>> {
+        Ok(self
+            .sh
+            .deps
+            .runtime
+            .list_sandboxes()
+            .await?
+            .into_iter()
+            .find(|s| s.pod_uid == self.uid))
+    }
+
+    /// Verifies a sandbox believed ready against the runtime: a stopped,
+    /// removed or not-ready sandbox (runtime restart, OOM of the pause-less
+    /// holder, admin action) is torn down together with its now-stale CNI
+    /// attachment so the regular path recreates both.
+    async fn reconcile_sandbox(&mut self) -> Result<()> {
+        if self.observe_sandbox().await?.is_some_and(|s| s.ready) {
+            return Ok(());
+        }
+        self.record(
+            "",
+            EventType::Normal,
+            reason::SANDBOX_CHANGED,
+            "Pod sandbox changed, it will be killed and re-created.",
+        )
+        .await;
+        self.invalidate_sandbox().await;
+        Ok(())
+    }
+
+    /// Forgets the sandbox: stops probes of its containers, detaches CNI
+    /// and removes runtime leftovers. The replacement sandbox starts from
+    /// scratch, so regular init containers run again before app containers
+    /// (`initialized` is reset). A failed CNI `DEL` keeps the old sandbox
+    /// (and its netns) and is retried with back-off — `ADD` never runs over
+    /// a stale attachment.
+    async fn invalidate_sandbox(&mut self) {
+        self.st.sandbox_ready = false;
+        self.st.pod_ips.clear();
+        self.st.initialized = false;
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
+            for c in &list {
+                self.sh.probes.stop(&c.id);
+            }
+        }
+        self.st.post_started.clear();
+        if !Box::pin(self.release_stale_sandbox()).await {
+            self.retry_sandbox();
+        }
+    }
+
+    /// `true` unless the pod network positively reports no attachment
+    /// state (committed, pending or deleting) for this UID.
+    async fn network_attached(&self) -> bool {
+        !matches!(self.sh.deps.network.attached(&self.uid).await, Ok(false))
+    }
+
+    /// Tears down a stale sandbox in upstream `StopPodSandbox` order:
+    /// (1) stop and remove every container still in it (the production
+    /// runtime refuses to remove a sandbox with live containers, and no
+    /// detached workload may outlive it), (2) idempotent CNI `DEL` (always,
+    /// unless `hostNetwork`: a lost journal never skips the IPAM release)
+    /// while the netns is still pinned, (3) only then stop and remove the
+    /// runtime sandbox. `false` (with a
+    /// `FailedKillPod` event) if any step failed.
+    async fn release_stale_sandbox(&mut self) -> bool {
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let pod = Arc::clone(&self.pod);
+        let host = self.probe_host();
+        if !kill_pod(&self.sh, &pod, pod_grace(&pod), &host, false).await {
+            self.record(
+                "",
+                EventType::Warning,
+                reason::FAILED_KILL_POD,
+                "failed to stop containers of the stale pod sandbox",
+            )
+            .await;
+            return false;
+        }
+        match rt.list_containers(Some(&self.uid)).await {
+            Ok(list) => {
+                for c in &list {
+                    self.sh.probes.stop(&c.id);
+                    self.st.started_image.remove(&c.id);
+                    if let Err(e) = rt.remove_container(&c.id).await {
+                        let msg = format!("failed to remove container {}: {}", c.name, e.detail());
+                        self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                            .await;
+                        return false;
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("failed to list containers: {}", e.detail());
+                self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                    .await;
+                return false;
+            }
+        }
+        // Idempotent CNI `DEL` whenever the pod uses the pod network — even
+        // with no committed result / journal entry left (`attached` = false:
+        // the journal was lost or wiped): the plugins (IPAM) may still hold
+        // an allocation for this sandbox, and `DEL` of nothing is a no-op.
+        if !self.pod.spec.host_network {
+            let att = self.attachment();
+            if let Err(e) = self.sh.deps.network.teardown(&att).await {
+                let msg = format!("failed to tear down pod network: {}", e.detail());
+                self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                    .await;
+                return false;
+            }
+        }
+        if let Err(e) = rt.stop_sandbox(&self.uid, Duration::ZERO).await {
+            let msg = format!("failed to stop pod sandbox: {}", e.detail());
+            self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                .await;
+            return false;
+        }
+        if let Err(e) = rt.remove_sandbox(&self.uid).await {
+            let msg = format!("failed to remove pod sandbox: {}", e.detail());
+            self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                .await;
+            return false;
+        }
+        true
+    }
+
+    /// Periodic rematerialisation of ConfigMap / Secret / downwardAPI /
+    /// projected volumes through the atomic `..data` writer, and bound
+    /// service-account token refresh at 80 % of their lifetime.
+    async fn maybe_refresh_volumes(&mut self) {
+        if self.st.volumes.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let wall = self.sh.deps.clock.now();
+        let token_at = self
+            .st
+            .sources
+            .as_ref()
+            .and_then(|s| s.next_token_refresh());
+        let periodic_due = self.st.volumes_refresh_at.is_none_or(|at| now >= at);
+        // A failed refresh is retried with back-off, never in a tight loop.
+        let retry_ok = self.st.token_retry.is_none_or(|(at, _)| now >= at);
+        let token_due = retry_ok && token_at.is_some_and(|t| wall >= t);
+        if periodic_due || token_due {
+            match Box::pin(self.refresh_volumes()).await {
+                Ok(()) => self.st.token_retry = None,
+                Err(e) => {
+                    if token_at.is_some_and(|t| wall >= t) {
+                        let d = next_token_retry(self.st.token_retry.map(|(_, d)| d));
+                        self.st.token_retry = Some((now + d, d));
+                    }
+                    let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                    self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                        .await;
+                }
+            }
+            if periodic_due {
+                self.st.volumes_refresh_at = Some(now + self.sh.config.volume_refresh_interval);
+            }
+        }
+        if let Some(at) = self.st.volumes_refresh_at {
+            self.set_wake(at.saturating_duration_since(now));
+        }
+        let wall = self.sh.deps.clock.now();
+        if let Some(t) = self
+            .st
+            .sources
+            .as_ref()
+            .and_then(|s| s.next_token_refresh())
+        {
+            // `sources` only carries the *materialised* deadline: after a
+            // failed refresh it is still the old (due) one, so the short
+            // retry back-off wins — never the deadline of a token that was
+            // fetched but not written. A deadline no longer due (wall clock
+            // stepped back) disarms the retry instead of spinning on it.
+            let retry_at = self.st.token_retry.map(|(at, _)| at);
+            let (d, keep_retry) = token_wake(t, wall, retry_at, Instant::now());
+            if !keep_retry {
+                self.st.token_retry = None;
+            }
+            self.set_wake(d);
+        } else {
+            self.st.token_retry = None;
+        }
+    }
+
+    /// Fetch → plan → materialise; the fetched sources (and any new token
+    /// refresh deadline) are committed **only after** `vols.setup`
+    /// succeeded, so a failed write keeps the old, due deadline and the
+    /// refresh is retried with the short back-off.
+    async fn refresh_volumes(&mut self) -> Result<()> {
+        let pending = self.fetch_sources(true).await?;
+        let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans))
+            .await
+            .map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
+        self.st.volumes = Some(v);
+        self.st.sources = Some(pending);
+        self.st.sources_stale = false;
+        Ok(())
+    }
+
+    fn retry_sandbox(&mut self) {
+        let key = format!("sandbox/{}/pod", self.uid);
+        let now = Instant::now();
+        let d = self.sh.backoff.next(&key, now);
+        self.st.sandbox_retry_at = Some(now + d);
+        self.set_wake(d);
+    }
+
+    async fn setup_volumes(&mut self) -> Result<bool> {
+        if self.st.volumes.is_some() {
+            return Ok(true);
+        }
+        let pending = self.fetch_sources(true).await?;
+        let planned = plan_volumes(&self.pod, &pending, &self.facts());
+        let plans = match planned {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                    .await;
+                self.retry_sandbox();
+                return Ok(false);
+            }
+        };
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        let res = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans))
+            .await
+            .map_err(|e| err(ErrorKind::Volume, format!("volume setup task: {e}")))
+            .and_then(|r| r);
+        match res {
+            Ok(v) => {
+                self.st.volumes = Some(v);
+                // Materialised: commit the sources (and token deadlines).
+                self.st.sources = Some(pending);
+                self.st.sources_stale = false;
+                self.st.volumes_refresh_at =
+                    Some(Instant::now() + self.sh.config.volume_refresh_interval);
+                Ok(true)
+            }
+            Err(e) => {
+                let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                    .await;
+                self.retry_sandbox();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Volumes → sandbox → network. `Ok(false)` = not ready yet (retry later).
+    ///
+    /// An existing sandbox (kubelet restart) is only adopted when the
+    /// runtime reports it `Ready`; a not-ready leftover is removed first. A
+    /// freshly created sandbox always gets a fresh CNI attachment (any
+    /// cached / journaled attachment of a previous sandbox is torn down).
+    async fn ensure_sandbox(&mut self) -> Result<bool> {
+        if let Some(at) = self.st.sandbox_retry_at {
+            let now = Instant::now();
+            if now < at {
+                self.set_wake(at - now);
+                return Ok(false);
+            }
+        }
+        if !self.setup_volumes().await? {
+            return Ok(false);
+        }
+        let pod = Arc::clone(&self.pod);
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let net = Arc::clone(&self.sh.deps.network);
+        let observed = self.observe_sandbox().await?;
+        // Adoption needs a Ready sandbox *and* (unless hostNetwork) its
+        // observed pod IPs; a Ready but IP-less sandbox is stale and is
+        // recreated rather than re-`ADD`ed.
+        //
+        // `status` distinguishes a confirmed missing / unready attachment
+        // (`Ok(None)`: e.g. no committed result, or an interrupted `DEL` in
+        // progress — torn down and re-`ADD`ed) from an inconclusive
+        // observation (`Err`: e.g. a transient journal read error): the
+        // latter never destroys a healthy Ready sandbox and its running
+        // containers — the sync fails transiently and observation is retried.
+        let adopted: Option<Vec<String>> = match &observed {
+            Some(s) if s.ready && pod.spec.host_network => Some(Vec::new()),
+            Some(s) if s.ready => match net.status(&self.uid).await {
+                Ok(Some(ips)) if !ips.ips.is_empty() => Some(ips.ips),
+                Ok(_) => None,
+                Err(e) => {
+                    return Err(err(
+                        e.kind(),
+                        format!(
+                            "pod network status is inconclusive (sandbox kept, retrying): {}",
+                            e.detail()
+                        ),
+                    ));
+                }
+            },
+            _ => None,
+        };
+        if adopted.is_none() {
+            // CNI DEL of any leftover attachment state must succeed before
+            // a new sandbox gets a fresh ADD.
+            let stale_net = !pod.spec.host_network && self.network_attached().await;
+            if (observed.is_some() || stale_net) && !Box::pin(self.release_stale_sandbox()).await {
+                self.retry_sandbox();
+                return Ok(false);
+            }
+            let cfg = SandboxConfig {
+                pod_uid: self.uid.clone(),
+                name: pod.metadata.name.clone(),
+                namespace: pod.metadata.namespace.clone(),
+                hostname: if pod.spec.hostname.is_empty() {
+                    pod.metadata.name.clone()
+                } else {
+                    pod.spec.hostname.clone()
+                },
+                host_network: pod.spec.host_network,
+                share_pid: pod.spec.share_process_namespace.unwrap_or(false),
+            };
+            self.st.sandbox_attempted = true;
+            let created = match rt.create_sandbox(&cfg).await {
+                Ok(()) => match self.observe_sandbox().await {
+                    Ok(Some(s)) if s.ready => Ok(()),
+                    Ok(_) => Err(err(
+                        ErrorKind::Runtime,
+                        "sandbox is not ready after creation",
+                    )),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            if let Err(e) = created {
+                let msg = format!("Failed to create pod sandbox: {e}");
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                let _cleanup = rt.remove_sandbox(&self.uid).await.is_err();
+                self.retry_sandbox();
+                return Ok(false);
+            }
+        }
+        self.st.sandbox_attempted = true;
+        if pod.spec.host_network {
+            self.st.pod_ips.clone_from(&self.sh.config.internal_ips);
+        } else if !Box::pin(self.ensure_network(adopted)).await {
+            return Ok(false);
+        }
+        self.st.sandbox_ready = true;
+        self.st.sandbox_retry_at = None;
+        self.sh.backoff.reset(&format!("sandbox/{}/pod", self.uid));
+        Ok(true)
+    }
+
+    /// CNI `ADD` (or, for an adopted sandbox, reuse of its observed IPs);
+    /// cleans up on failure.
+    async fn ensure_network(&mut self, adopted: Option<Vec<String>>) -> bool {
+        let net = Arc::clone(&self.sh.deps.network);
+        if let Some(ips) = adopted.filter(|ips| !ips.is_empty()) {
+            self.st.pod_ips = ips;
+            return true;
+        }
+        let att = self.attachment();
+        match net.setup(&att).await {
+            Ok(ips) if !ips.ips.is_empty() => {
+                self.st.pod_ips = ips.ips;
+                true
+            }
+            res => {
+                let detail = match res {
+                    Err(e) => e.to_string(),
+                    Ok(_) => "network plugin returned no IP".to_owned(),
+                };
+                let msg = format!(
+                    "Failed to create pod sandbox: failed to setup network for sandbox {:?}: {detail}",
+                    self.uid
+                );
+                self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                    .await;
+                // Roll back the partial ADD. The sandbox (and its pinned
+                // netns) is only removed once that `DEL` succeeded: a failed
+                // rollback keeps it so the next attempt retries the teardown
+                // (with back-off) against the same netns before any new ADD.
+                match net.teardown(&att).await {
+                    Ok(()) => {
+                        let rt = Arc::clone(&self.sh.deps.runtime);
+                        let _stop = rt.stop_sandbox(&self.uid, Duration::ZERO).await.is_err();
+                        let _rm = rt.remove_sandbox(&self.uid).await.is_err();
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "failed to roll back pod network after a failed ADD: {}",
+                            e.detail()
+                        );
+                        self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                            .await;
+                    }
+                }
+                self.retry_sandbox();
+                false
+            }
+        }
+    }
+
+    async fn containers(&self) -> Result<HashMap<String, Incarnations>> {
+        let rt = &self.sh.deps.runtime;
+        let list = rt.list_containers(Some(&self.uid)).await?;
+        let (groups, garbage) = group_containers(list);
+        for id in garbage {
+            let _gc = rt.remove_container(&id).await.is_err();
+        }
+        Ok(groups)
+    }
+
+    /// First sync (also after a kubelet restart): running containers are
+    /// adopted as-is — postStart is not re-run and probes resume seeded from
+    /// the last reported status, so nothing restarts.
+    ///
+    /// The image every current incarnation — running **or exited**, app or
+    /// init — was created from is reconstructed from the last reported
+    /// status (which reports that image, not the spec's). An exited app
+    /// container whose exit was never reported as final (last reported
+    /// `running`, or `waiting` on a replacement that failed to pull / start)
+    /// and whose image no longer matches the spec was stopped for (or
+    /// during) a spec change before its replacement started: the restart is
+    /// still owed, whatever `restartPolicy` says. Regular init containers are
+    /// re-run on an image mismatch by [`Self::sync_init`].
+    fn adopt(&mut self, groups: &HashMap<String, Incarnations>) {
+        self.st.adopted = true;
+        let pod = Arc::clone(&self.pod);
+        let reported: BTreeMap<&str, &v1::ContainerStatus> = pod
+            .status
+            .init_container_statuses
+            .iter()
+            .chain(&pod.status.container_statuses)
+            .map(|s| (s.container_id.as_str(), s))
+            .collect();
+        if app_containers(&pod)
+            .iter()
+            .any(|c| groups.contains_key(&c.name))
+        {
+            self.st.initialized = true;
+        }
+        let now_ns = system_time_ns(self.sh.deps.clock.now());
+        for inc in groups.values() {
+            let Some(cur) = inc.current.as_ref() else {
+                continue;
+            };
+            let Some((spec, init)) = find_spec(&pod, &cur.name) else {
+                continue;
+            };
+            let full_id = format!("{}{}", crate::status::CONTAINER_ID_PREFIX, cur.id);
+            let prev = reported.get(full_id.as_str());
+            if let Some(s) = prev.filter(|s| !s.image.is_empty()) {
+                // The image the container was created from (detects a spec
+                // change made while the kubelet was down, or one whose
+                // replacement had not started yet).
+                self.st
+                    .started_image
+                    .insert(cur.id.clone(), s.image.clone());
+                // Exited, but never reported as a final `terminated` exit
+                // (still `running`, or `waiting` on its replacement: a
+                // pull / start failure or back-off) and created from an
+                // image the spec no longer has: a spec-change restart is owed.
+                if cur.state == ContainerRunState::Exited
+                    && !init
+                    && s.state.terminated.is_none()
+                    && s.image != spec.image
+                {
+                    self.st.spec_changed.insert(cur.id.clone());
+                }
+            }
+            if !cur.is_running() {
+                continue;
+            }
+            self.st.post_started.insert(cur.id.clone());
+            if let Some(s) = prev.filter(|s| !s.image_id.is_empty()) {
+                self.st
+                    .image_ids
+                    .insert(cur.name.clone(), s.image_id.clone());
+            }
+            if self.sh.probes.is_probing(&cur.id) {
+                continue;
+            }
+            self.sh.probes.start(
+                &self.sh.deps.runtime,
+                ProbeTarget {
+                    pod_uid: self.uid.clone(),
+                    container_id: cur.id.clone(),
+                    container: spec.clone(),
+                    host: self.probe_host(),
+                    running_for: Duration::from_nanos(now_ns.saturating_sub(cur.started_ns)),
+                    seed_started: prev.is_some_and(|s| s.started == Some(true)),
+                    seed_ready: prev.is_some_and(|s| s.ready),
+                },
+            );
+        }
+    }
+
+    /// Kills running containers that must be recreated: a failed liveness /
+    /// startup probe, or a spec (image) change. `true` if any was killed.
+    async fn kill_for_restart(&mut self, groups: &HashMap<String, Incarnations>) -> bool {
+        let pod = Arc::clone(&self.pod);
+        let mut killed = false;
+        for inc in groups.values() {
+            let Some(cur) = inc.current.as_ref().filter(|c| c.is_running()) else {
+                continue;
+            };
+            let Some((spec, _)) = find_spec(&pod, &cur.name) else {
+                continue;
+            };
+            let changed = self
+                .st
+                .started_image
+                .get(&cur.id)
+                .is_some_and(|img| *img != spec.image);
+            let (grace, msg) = if changed {
+                self.st.spec_changed.insert(cur.id.clone());
+                (
+                    pod_grace(&pod),
+                    format!(
+                        "Container {} definition changed, will be restarted",
+                        cur.name
+                    ),
+                )
+            } else if let Some(kind) = self.sh.probes.unhealthy(&cur.id) {
+                let probe = match kind {
+                    ProbeKind::Startup => spec.startup_probe.as_deref(),
+                    _ => spec.liveness_probe.as_deref(),
+                };
+                self.st.probe_killed.insert(cur.id.clone());
+                (
+                    probe_kill_grace(&pod, probe),
+                    format!(
+                        "Container {} failed {} probe, will be restarted",
+                        cur.name,
+                        kind.label().to_ascii_lowercase()
+                    ),
+                )
+            } else {
+                continue;
+            };
+            self.sh.probes.stop(&cur.id);
+            let host = self.probe_host();
+            let _stopped = kill_container(
+                &self.sh,
+                &pod,
+                cur,
+                Instant::now() + grace,
+                &msg,
+                &host,
+                true,
+            )
+            .await;
+            killed = true;
+        }
+        killed
+    }
+
+    /// `true` if an exited container must be restarted: `restartPolicy`, or
+    /// a kubelet-initiated kill (probe failure unless `Never`; spec change always).
+    fn wants_restart(&self, policy: &str, x: &ContainerInfo) -> bool {
+        let code = x.exit.as_ref().map_or(0, |e| e.code);
+        should_restart(policy, code)
+            || self.st.spec_changed.contains(&x.id)
+            || (policy != "Never" && self.st.probe_killed.contains(&x.id))
+    }
+
+    fn started(&self, cur: &ContainerInfo, c: &v1::Container) -> bool {
+        cur.is_running()
+            && self.st.post_started.contains(&cur.id)
+            && self.sh.probes.started(&cur.id, c)
+    }
+
+    /// Init containers in order. `Ok(true)` once every regular init
+    /// container succeeded and every sidecar started.
+    async fn sync_init(&mut self, groups: &HashMap<String, Incarnations>) -> Result<bool> {
+        let pod = Arc::clone(&self.pod);
+        let never = restart_policy(&pod) == "Never";
+        for c in &pod.spec.init_containers {
+            let cur = groups.get(&c.name).and_then(|g| g.current.as_ref());
+            if is_sidecar(c) {
+                let up = match cur {
+                    Some(x) if x.is_running() => self.started(x, c),
+                    Some(x) => {
+                        Box::pin(self.restart(c, x, true)).await? && c.startup_probe.is_none()
+                    }
+                    None => Box::pin(self.start(c, 0, true)).await? && c.startup_probe.is_none(),
+                };
+                // Once the pod initialised, a restarting / backing-off sidecar
+                // never blocks the app containers again (upstream
+                // `HasAnyRegularContainerStarted`).
+                if !up && !self.st.initialized {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if self.st.initialized {
+                continue;
+            }
+            match cur {
+                // A regular init container killed for a spec change (or one
+                // whose image no longer matches the spec) must run again
+                // before any app container — even if it exited 0 on SIGTERM.
+                Some(x)
+                    if x.state == ContainerRunState::Exited
+                        && (self.st.spec_changed.contains(&x.id)
+                            || self
+                                .st
+                                .started_image
+                                .get(&x.id)
+                                .is_some_and(|img| *img != c.image)) =>
+                {
+                    if !self.st.spec_changed.contains(&x.id) {
+                        self.st.spec_changed.insert(x.id.clone());
+                    }
+                    Box::pin(self.restart(c, x, true)).await?;
+                    return Ok(false);
+                }
+                Some(x) if x.succeeded() => {}
+                Some(x) if x.state == ContainerRunState::Exited => {
+                    if !never || self.st.spec_changed.contains(&x.id) {
+                        Box::pin(self.restart(c, x, true)).await?;
+                    }
+                    return Ok(false);
+                }
+                Some(x) if x.state == ContainerRunState::Created => {
+                    let _rm = self.sh.deps.runtime.remove_container(&x.id).await.is_err();
+                    Box::pin(self.start(c, x.attempt, true)).await?;
+                    return Ok(false);
+                }
+                Some(_) => return Ok(false),
+                None => {
+                    Box::pin(self.start(c, 0, true)).await?;
+                    return Ok(false);
+                }
+            }
+        }
+        self.st.initialized = true;
+        Ok(true)
+    }
+
+    /// App containers (`restartPolicy`, CrashLoopBackOff).
+    async fn sync_app(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
+        let pod = Arc::clone(&self.pod);
+        let policy = restart_policy(&pod).to_owned();
+        for c in app_containers(&pod) {
+            match groups.get(&c.name).and_then(|g| g.current.as_ref()) {
+                Some(x) if x.is_running() => {}
+                Some(x) if x.state == ContainerRunState::Exited => {
+                    if self.wants_restart(&policy, x) {
+                        Box::pin(self.restart(c, x, false)).await?;
+                    }
+                }
+                Some(x) => {
+                    let _rm = self.sh.deps.runtime.remove_container(&x.id).await.is_err();
+                    Box::pin(self.start(c, x.attempt, false)).await?;
+                }
+                None => {
+                    Box::pin(self.start(c, 0, false)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restarts an exited container subject to CrashLoopBackOff. `Ok(true)` if started.
+    async fn restart(
+        &mut self,
+        c: &v1::Container,
+        exited: &ContainerInfo,
+        init: bool,
+    ) -> Result<bool> {
+        let key = backoff_key(&self.uid, &c.name);
+        let since = self.instant_of(exited.exit.as_ref().map_or(0, |e| e.finished_ns));
+        let now = Instant::now();
+        if let Some(rem) = self.sh.backoff.remaining(&key, since, now) {
+            let delay = self.sh.backoff.delay(&key).unwrap_or(rem);
+            let m = &self.pod.metadata;
+            let msg = format!(
+                "back-off {} restarting failed container={} pod={}_{}({})",
+                go_duration(delay),
+                c.name,
+                m.name,
+                m.namespace,
+                self.uid
+            );
+            self.st
+                .waiting
+                .insert(c.name.clone(), ("CrashLoopBackOff".to_owned(), msg));
+            if self.st.reported_backoff.insert(exited.id.clone()) {
+                let ev = format!(
+                    "Back-off restarting failed container {} in pod {}_{}({})",
+                    c.name, m.name, m.namespace, self.uid
+                );
+                self.record(
+                    &field_path(c, init),
+                    EventType::Warning,
+                    reason::BACKOFF,
+                    &ev,
+                )
+                .await;
+            }
+            self.set_wake(rem);
+            return Ok(false);
+        }
+        self.sh.backoff.next(&key, now);
+        self.sh.probes.stop(&exited.id);
+        let next = exited.attempt.saturating_add(1);
+        let started = Box::pin(self.start(c, next, init)).await?;
+        // The kill markers (`spec_changed` / `probe_killed`) are only dropped
+        // once the replacement container actually **started** (`start`
+        // records `started_image` only after `start_container` succeeded):
+        // a transient pull / create / start failure must retry the required
+        // restart even under `OnFailure` / `Never` (a clean exit 0 alone
+        // would not restart it).
+        if self
+            .st
+            .started_image
+            .contains_key(&container_id(&self.uid, &c.name, next))
+        {
+            self.st.probe_killed.remove(&exited.id);
+            self.st.spec_changed.remove(&exited.id);
+            self.st.started_image.remove(&exited.id);
+        }
+        Ok(started)
+    }
+
+    async fn pull_secrets(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for r in &self.pod.spec.image_pull_secrets {
+            let got = self
+                .sh
+                .deps
+                .client
+                .get_typed::<SecretObj>(
+                    &self.sh.ctx,
+                    NamespaceScope::namespaced(self.pod.metadata.namespace.as_str()),
+                    &r.name,
+                    &GetOptions::default(),
+                )
+                .await;
+            if let Ok(s) = got {
+                if let Some(Some(b)) = s.0.data.as_ref().and_then(|d| d.get(".dockerconfigjson")) {
+                    out.push(b.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// `imagePullPolicy` + ImagePullBackOff + credential provenance
+    /// (upstream `EnsureImageExists`): a local image pulled with another
+    /// pod's `imagePullSecrets` is only reused by pods presenting a matching
+    /// registry credential; everyone else re-authenticates with the
+    /// registry (`IfNotPresent`) or gets `ErrImageNeverPull` (`Never`).
+    ///
+    /// The desired state is re-read right before the registry pull (after
+    /// the Secret lookup and the `Pulling` event): a pod deleted meanwhile
+    /// never pulls ([`ImageOutcome::Aborted`]).
+    async fn ensure_image(&mut self, c: &v1::Container, fp: &str) -> Result<ImageOutcome> {
+        let image = c.image.as_str();
+        let images = Arc::clone(&self.sh.deps.images);
+        let present = images.image_status(image).await.ok().flatten();
+        let policy = pull_policy(c);
+        let secrets = if present.is_some() || policy != "Never" {
+            self.pull_secrets().await
+        } else {
+            Vec::new()
+        };
+        let authorized = present
+            .as_ref()
+            .is_some_and(|img| img.access.allows(&images.credential_ids(image, &secrets)));
+        match (policy, present.as_ref()) {
+            ("Always", _) | (_, None) => {}
+            (_, Some(img)) if authorized => {
+                let msg = format!("Container image \"{image}\" already present on machine");
+                self.record(fp, EventType::Normal, reason::PULLED, &msg)
+                    .await;
+                return Ok(ImageOutcome::Ready(img.clone()));
+            }
+            ("Never", Some(_)) => {
+                let msg = format!(
+                    "Container image \"{image}\" is present with pull policy of Never but does not have the proper auth to access the image"
+                );
+                self.record(fp, EventType::Warning, "ErrImageNeverPull", &msg)
+                    .await;
+                return Ok(ImageOutcome::Waiting("ErrImageNeverPull".to_owned(), msg));
+            }
+            // Present but pulled with credentials this pod does not hold:
+            // re-authenticate with the registry before reuse.
+            (_, Some(_)) => {}
+        }
+        if policy == "Never" {
+            let msg =
+                format!("Container image \"{image}\" is not present with pull policy of Never");
+            self.record(fp, EventType::Warning, "ErrImageNeverPull", &msg)
+                .await;
+            return Ok(ImageOutcome::Waiting("ErrImageNeverPull".to_owned(), msg));
+        }
+        let key = pull_backoff_key(&self.uid, &c.name);
+        if let Some(at) = self.st.pull_failed_at.get(&c.name).copied() {
+            if let Some(rem) = self.sh.backoff.remaining(&key, at, Instant::now()) {
+                let msg = format!("Back-off pulling image \"{image}\"");
+                self.record(fp, EventType::Normal, reason::BACKOFF, &msg)
+                    .await;
+                self.set_wake(rem);
+                return Ok(ImageOutcome::Waiting("ImagePullBackOff".to_owned(), msg));
+            }
+        }
+        let msg = format!("Pulling image \"{image}\"");
+        self.record(fp, EventType::Normal, reason::PULLING, &msg)
+            .await;
+        if self.aborted() {
+            return Ok(ImageOutcome::Aborted);
+        }
+        let t0 = Instant::now();
+        match images.pull_image(image, &secrets).await {
+            Ok(img) => {
+                self.sh.backoff.reset(&key);
+                self.st.pull_failed_at.remove(&c.name);
+                let msg = format!(
+                    "Successfully pulled image \"{image}\" in {}ms",
+                    t0.elapsed().as_millis()
+                );
+                self.record(fp, EventType::Normal, reason::PULLED, &msg)
+                    .await;
+                Ok(ImageOutcome::Ready(img))
+            }
+            Err(e) => {
+                let now = Instant::now();
+                self.sh.backoff.next(&key, now);
+                self.st.pull_failed_at.insert(c.name.clone(), now);
+                let msg = format!("Failed to pull image \"{image}\": {}", e.detail());
+                self.record(fp, EventType::Warning, reason::FAILED, &msg)
+                    .await;
+                self.record(
+                    fp,
+                    EventType::Warning,
+                    reason::FAILED,
+                    "Error: ErrImagePull",
+                )
+                .await;
+                self.set_wake(PULL_FAILURE_RESYNC);
+                Ok(ImageOutcome::Waiting("ErrImagePull".to_owned(), msg))
+            }
+        }
+    }
+
+    fn build_config(
+        &self,
+        c: &v1::Container,
+        attempt: u32,
+        image: &ImageRef,
+        sources: &VolumeSources,
+    ) -> Result<ContainerConfig> {
+        let pod = &self.pod;
+        let env = resolve_env(pod, c, image, sources, &self.facts())?;
+        let argv = container_argv(c, image, &env)?;
+        let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let empty = PodVolumes::default();
+        let vols = self.st.volumes.as_ref().unwrap_or(&empty);
+        let mounts = container_mounts(c, vols, &forced_read_only(pod), &|s| expand(s, &lookup))?;
+        Ok(ContainerConfig {
+            pod_uid: self.uid.clone(),
+            pod_name: pod.metadata.name.clone(),
+            pod_namespace: pod.metadata.namespace.clone(),
+            name: c.name.clone(),
+            attempt,
+            id: container_id(&self.uid, &c.name, attempt),
+            image: image.clone(),
+            argv,
+            working_dir: if c.working_dir.is_empty() {
+                image.working_dir.clone()
+            } else {
+                c.working_dir.clone()
+            },
+            env,
+            mounts,
+            security: security_config(pod, c, image)?,
+            resources: resource_limits(c),
+            log_path: log_path(&self.sh.config.log_root, pod, &c.name, attempt),
+            tty: c.tty,
+        })
+    }
+
+    fn set_waiting(&mut self, c: &v1::Container, why: &str, msg: String) {
+        self.st
+            .waiting
+            .insert(c.name.clone(), (why.to_owned(), msg));
+    }
+
+    /// Pull → create → start → postStart → probes. `Ok(true)` if running.
+    ///
+    /// The latest desired state is re-read before create, start and
+    /// `postStart`, so a delete arriving during a slow pull aborts startup.
+    async fn start(&mut self, c: &v1::Container, attempt: u32, init: bool) -> Result<bool> {
+        if self.aborted() {
+            return Ok(false);
+        }
+        let fp = field_path(c, init);
+        let image = match Box::pin(self.ensure_image(c, &fp)).await? {
+            ImageOutcome::Ready(i) => i,
+            ImageOutcome::Waiting(why, msg) => {
+                self.set_waiting(c, &why, msg);
+                return Ok(false);
+            }
+            ImageOutcome::Aborted => return Ok(false),
+        };
+        self.st
+            .image_ids
+            .insert(c.name.clone(), image.image_id.clone());
+        if self.aborted() {
+            return Ok(false);
+        }
+        let sources = self.sources().await?;
+        // `sources()` may have re-read ConfigMaps / Secrets (slow API).
+        if self.aborted() {
+            return Ok(false);
+        }
+        let cfg = match self.build_config(c, attempt, &image, &sources) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let msg = e.detail().to_owned();
+                self.record(
+                    &fp,
+                    EventType::Warning,
+                    reason::FAILED,
+                    &format!("Error: {msg}"),
+                )
+                .await;
+                self.set_waiting(c, "CreateContainerConfigError", msg);
+                // Re-read ConfigMaps / Secrets on the next attempt.
+                self.st.sources_stale = true;
+                return Ok(false);
+            }
+        };
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        if let Err(e) = rt.create_container(&cfg).await {
+            let msg = e.detail().to_owned();
+            self.record(
+                &fp,
+                EventType::Warning,
+                reason::FAILED,
+                &format!("Error: {msg}"),
+            )
+            .await;
+            self.set_waiting(c, "CreateContainerError", msg);
+            return Ok(false);
+        }
+        self.record(
+            &fp,
+            EventType::Normal,
+            reason::CREATED,
+            &format!("Created container {}", c.name),
+        )
+        .await;
+        if self.aborted() {
+            let _rm = rt.remove_container(&cfg.id).await.is_err();
+            return Ok(false);
+        }
+        if let Err(e) = rt.start_container(&cfg.id).await {
+            let msg = e.detail().to_owned();
+            self.record(
+                &fp,
+                EventType::Warning,
+                reason::FAILED,
+                &format!("Error: {msg}"),
+            )
+            .await;
+            // Removed without recording `started_image` or clearing any
+            // kill marker: the required restart is retried.
+            let _rm = rt.remove_container(&cfg.id).await.is_err();
+            self.set_waiting(c, "RunContainerError", msg);
+            return Ok(false);
+        }
+        self.st
+            .started_image
+            .insert(cfg.id.clone(), c.image.clone());
+        self.record(
+            &fp,
+            EventType::Normal,
+            reason::STARTED,
+            &format!("Started container {}", c.name),
+        )
+        .await;
+        self.st.waiting.remove(&c.name);
+        if self.aborted() {
+            // Termination stops it; `postStart` never runs for a deleted pod.
+            return Ok(false);
+        }
+        Box::pin(self.post_start(c, &cfg.id, &fp)).await
+    }
+
+    /// Runs `postStart` (the container is not `started` before it returns);
+    /// a failed hook kills the container. Then starts the probes.
+    async fn post_start(&mut self, c: &v1::Container, id: &str, fp: &str) -> Result<bool> {
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let host = self.probe_host();
+        if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.post_start.as_deref()) {
+            let timeout = pod_grace(&self.pod).max(defaults::MIN_SIDECAR_GRACE);
+            let out = run_hook(&*rt, id, h, c, &host, timeout).await;
+            if !out.ok {
+                // Upstream never puts hook output / argv in the event (secrets).
+                self.record(
+                    fp,
+                    EventType::Warning,
+                    reason::FAILED_POST_START_HOOK,
+                    HOOK_FAILED_POST_START,
+                )
+                .await;
+                let grace = pod_grace(&self.pod).max(defaults::MIN_SIDECAR_GRACE);
+                rt.stop_container(id, grace).await?;
+                return Ok(false);
+            }
+        }
+        self.st.post_started.insert(id.to_owned());
+        self.sh.probes.start(
+            &rt,
+            ProbeTarget {
+                pod_uid: self.uid.clone(),
+                container_id: id.to_owned(),
+                container: c.clone(),
+                host,
+                running_for: Duration::ZERO,
+                seed_started: false,
+                seed_ready: false,
+            },
+        );
+        Ok(true)
+    }
+
+    // ------------------------------------------------------------------
+    // status
+    // ------------------------------------------------------------------
+
+    async fn image_id(&mut self, c: &v1::Container) -> String {
+        if let Some(id) = self.st.image_ids.get(&c.name) {
+            return id.clone();
+        }
+        match self.sh.deps.images.image_status(&c.image).await {
+            Ok(Some(i)) => {
+                self.st.image_ids.insert(c.name.clone(), i.image_id.clone());
+                i.image_id
+            }
+            _ => String::new(),
+        }
+    }
+
+    async fn view(
+        &mut self,
+        c: &v1::Container,
+        groups: &HashMap<String, Incarnations>,
+        terminating: bool,
+    ) -> ContainerView {
+        let inc = groups.get(&c.name).cloned().unwrap_or_default();
+        let running = inc.current.as_ref().filter(|x| x.is_running());
+        let started = running.is_some_and(|x| self.started(x, c));
+        let ready = started && running.is_some_and(|x| self.sh.probes.ready(&x.id, c));
+        let waiting = if terminating {
+            None
+        } else {
+            self.st.waiting.get(&c.name).cloned()
+        };
+        // A stale waiting reason never masks a running container.
+        let waiting = waiting.filter(|_| running.is_none());
+        let never = restart_policy(&self.pod) == "Never";
+        let restart_pending = !terminating
+            && inc.current.as_ref().is_some_and(|x| {
+                x.state == ContainerRunState::Exited
+                    && (self.st.spec_changed.contains(&x.id)
+                        || (!never && self.st.probe_killed.contains(&x.id)))
+            });
+        let started_image = inc
+            .current
+            .as_ref()
+            .and_then(|x| self.st.started_image.get(&x.id).cloned());
+        ContainerView {
+            spec: c.clone(),
+            sidecar: is_sidecar(c),
+            started_image,
+            current: inc.current,
+            previous: inc.previous,
+            waiting,
+            started,
+            ready,
+            image_id: self.image_id(c).await,
+            restart_pending,
+        }
+    }
+
+    async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
+        let groups = if self.st.sandbox_attempted {
+            self.containers().await?
+        } else {
+            HashMap::new()
+        };
+        let pod = Arc::clone(&self.pod);
+        let mut input = PodStatusInput {
+            sandbox_ready: self.st.sandbox_ready && !terminating,
+            host_ip: self.sh.config.host_ip().to_owned(),
+            pod_ips: self.st.pod_ips.clone(),
+            start_time: self.st.start_time,
+            terminating,
+            failed: self.st.failed.clone(),
+            ..PodStatusInput::default()
+        };
+        for c in &pod.spec.init_containers {
+            let v = self.view(c, &groups, terminating).await;
+            input.init.push(v);
+        }
+        for c in app_containers(&pod) {
+            let v = self.view(c, &groups, terminating).await;
+            input.app.push(v);
+        }
+        let mut status = compute_pod_status(&pod, &input, self.sh.deps.clock.now());
+        if !terminating && !self.st.adopted && !self.st.sandbox_attempted {
+            preserve_unobserved_container_statuses(&pod.status, &mut status);
+        }
+        if let crate::status::StatusWrite::Gone = self.sh.status.sync(&pod, &status).await? {
+            self.removed = true;
+        }
+        Ok(status)
+    }
+
+    // ------------------------------------------------------------------
+    // termination
+    // ------------------------------------------------------------------
+
+    /// Terminates the pod and cleans everything up, retrying failed steps
+    /// with back-off. The UID is only marked [`WorkerStage::Terminated`]
+    /// (releasing the same-name gate and allowing the API delete) once every
+    /// step succeeded. `false` = kubelet shutdown interrupted cleanup.
+    async fn terminate(&mut self) -> bool {
+        self.sh
+            .registry
+            .set_stage(&self.uid, WorkerStage::Terminating);
+        let mut delay = defaults::CLEANUP_RETRY_INITIAL;
+        let mut first = true;
+        loop {
+            if Box::pin(self.cleanup(first)).await {
+                break;
+            }
+            first = false;
+            // Full back-off even when woken early (runtime events from the
+            // failed teardown itself would otherwise turn this into a spin).
+            let until = Instant::now() + delay;
+            while let Some(left) = until
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            {
+                if !self.wait(left).await {
+                    return false;
+                }
+                self.refresh();
+            }
+            delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
+        }
+        self.sh
+            .registry
+            .set_stage(&self.uid, WorkerStage::Terminated);
+        true
+    }
+
+    /// One cleanup pass driven by **observed** state (so a pod that was
+    /// already deleting when this kubelet process started, or whose
+    /// sandbox this process never created, is still fully torn down).
+    /// `true` when every step succeeded.
+    async fn cleanup(&mut self, first: bool) -> bool {
+        let pod = Arc::clone(&self.pod);
+        let mut ok = true;
+        let grace = if first {
+            pod_grace(&pod)
+        } else {
+            defaults::MIN_SIDECAR_GRACE
+        };
+        // A container still running after the stop timeout keeps its
+        // network and volumes: tearing down the netns / projected files
+        // under a live workload is never done. Cleanup is retried (and the
+        // kill re-attempted) with back-off.
+        if !kill_pod(&self.sh, &pod, grace, &self.probe_host(), first).await {
+            return false;
+        }
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        match rt.list_containers(Some(&self.uid)).await {
+            Ok(list) => {
+                for c in &list {
+                    self.sh.probes.stop(&c.id);
+                }
+            }
+            Err(_) => ok = false,
+        }
+        let net_released = self.stop_sandbox_and_network(&pod).await;
+        ok &= net_released;
+        if !self.removed && !self.st.recorded_terminal {
+            if let Err(e) = Box::pin(self.write_status(true)).await {
+                ok = false;
+                self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
+                    .await;
+            }
+        }
+        // The sandbox (and its pinned netns) is only stopped and removed
+        // once CNI DEL succeeded, so a failed DEL is always retried against
+        // the same live netns and the teardown state is never lost.
+        if !net_released {
+            ok = false;
+        } else if let Err(e) = rt.remove_sandbox(&self.uid).await {
+            ok = false;
+            self.record(
+                "",
+                EventType::Warning,
+                reason::FAILED_KILL_POD,
+                &e.to_string(),
+            )
+            .await;
+        }
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        let torn = tokio::task::spawn_blocking(move || vols.teardown(&uid)).await;
+        if !matches!(torn, Ok(Ok(()))) {
+            ok = false;
+            self.record(
+                "",
+                EventType::Warning,
+                "FailedUnmount",
+                "volume teardown failed",
+            )
+            .await;
+        }
+        ok
+    }
+
+    /// Releases the CNI attachment of the observed (or possibly
+    /// half-created) sandbox — committed *or* unfinished pending / deleting
+    /// state, [`PodNetwork::attached`] — and only then stops the sandbox.
+    ///
+    /// Upstream `StopPodSandbox` order: the containers were already stopped
+    /// by the caller, CNI `DEL` runs while the sandbox's network namespace
+    /// is still pinned and live, and only once it succeeded is the sandbox
+    /// stopped (which unpins the netns). A failed `DEL` leaves the sandbox
+    /// untouched for the retry. `true` when both steps succeeded.
+    async fn stop_sandbox_and_network(&mut self, pod: &v1::Pod) -> bool {
+        let mut ok = true;
+        let sandbox = match self.observe_sandbox().await {
+            Ok(s) => s.is_some(),
+            Err(_) => {
+                ok = false;
+                true
+            }
+        };
+        if !pod.spec.host_network {
+            let attached = sandbox || self.st.sandbox_attempted || self.network_attached().await;
+            if attached {
+                let att = self.attachment();
+                if let Err(e) = self.sh.deps.network.teardown(&att).await {
+                    self.record(
+                        "",
+                        EventType::Warning,
+                        reason::FAILED_KILL_POD,
+                        &e.to_string(),
+                    )
+                    .await;
+                    return false;
+                }
+            }
+        }
+        if sandbox || self.st.sandbox_attempted {
+            let rt = Arc::clone(&self.sh.deps.runtime);
+            if let Err(e) = rt.stop_sandbox(&self.uid, Duration::ZERO).await {
+                ok = false;
+                self.record(
+                    "",
+                    EventType::Warning,
+                    reason::FAILED_KILL_POD,
+                    &e.to_string(),
+                )
+                .await;
+            }
+        }
+        ok
+    }
+
+    /// After termination: delete the API object (if `deletionTimestamp` is
+    /// set) or wait until it is removed; then forget the UID.
+    async fn finish(&mut self) {
+        loop {
+            self.refresh();
+            if self.removed {
+                break;
+            }
+            if self.pod.metadata.deletion_timestamp.is_some()
+                && self.sh.config.delete_terminated_pods
+            {
+                match self.sh.status.delete_pod(&self.pod).await {
+                    Ok(_) => break,
+                    Err(e) => {
+                        self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
+                            .await;
+                    }
+                }
+            }
+            if !self.wait(self.sh.config.pod_resync).await {
+                return;
+            }
+        }
+        self.sh.status.forget(&self.uid);
+        self.sh.backoff.forget_pod(&self.uid);
+        self.sh.registry.remove(&self.uid);
+        self.sh
+            .senders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.uid);
+        {
+            let mut f = self
+                .sh
+                .finished
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if f.len() >= FINISHED_TOMBSTONES {
+                f.pop_front();
+            }
+            f.push_back(self.uid.clone());
+        }
+        // Detach our own handle (the task is finishing).
+        let _own = self
+            .sh
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.uid);
+    }
+}
+
+/// Stops one container: `Killing` event, `preStop` (if `hooks`) bounded by
+/// `deadline`, then `SIGTERM` → `SIGKILL` after the remaining grace (≥ 2 s).
+/// `true` once the runtime confirmed the stop.
+async fn kill_container<E: KubeletEnv>(
+    sh: &Shared<E>,
+    pod: &v1::Pod,
+    info: &ContainerInfo,
+    deadline: Instant,
+    message: &str,
+    host: &str,
+    hooks: bool,
+) -> bool {
+    let spec = find_spec(pod, &info.name);
+    let fp = spec
+        .map(|(c, init)| field_path(c, init))
+        .unwrap_or_default();
+    let target = EventTarget::pod(pod, fp);
+    sh.recorder
+        .record(&target, EventType::Normal, reason::KILLING, message)
+        .await;
+    let rt = &sh.deps.runtime;
+    if let Some((c, _)) = spec.filter(|_| hooks) {
+        if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
+            let budget = deadline.saturating_duration_since(Instant::now());
+            if !budget.is_zero() {
+                let out =
+                    tokio::time::timeout(budget, run_hook(&**rt, &info.id, h, c, host, budget))
+                        .await;
+                if !matches!(out, Ok(o) if o.ok) {
+                    // Generic message: never leak hook argv / output.
+                    sh.recorder
+                        .record(
+                            &target,
+                            EventType::Warning,
+                            reason::FAILED_PRE_STOP_HOOK,
+                            HOOK_FAILED_PRE_STOP,
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+    let grace = deadline
+        .saturating_duration_since(Instant::now())
+        .max(defaults::MIN_SIDECAR_GRACE);
+    let stopped = match rt.stop_container(&info.id, grace).await {
+        Ok(()) => true,
+        Err(e) => {
+            let msg = format!("error killing container {}: {e}", info.name);
+            sh.recorder
+                .record(&target, EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                .await;
+            false
+        }
+    };
+    sh.probes.stop(&info.id);
+    stopped
+}
+
+/// Graceful pod kill: app (and regular init) containers in parallel, then
+/// KEP-753 sidecars sequentially in reverse spec order. `true` when every
+/// running container was stopped.
+/// Before the first observation of the pod's containers (kubelet restart:
+/// not adopted yet, no sandbox attempted — e.g. volume setup failed on the
+/// first sync), the computed container statuses carry no container ids.
+/// Writing them would clobber the saved `containerStatuses` /
+/// `initContainerStatuses` whose ids and images adoption relies on (an owed
+/// spec-change restart is detected from them), so the saved ones — and the
+/// saved `Running` phase they back — are kept until the containers are
+/// actually observed.
+fn preserve_unobserved_container_statuses(saved: &v1::PodStatus, next: &mut v1::PodStatus) {
+    let observed_before = saved
+        .container_statuses
+        .iter()
+        .chain(&saved.init_container_statuses)
+        .any(|s| !s.container_id.is_empty());
+    if !observed_before {
+        return;
+    }
+    next.container_statuses
+        .clone_from(&saved.container_statuses);
+    next.init_container_statuses
+        .clone_from(&saved.init_container_statuses);
+    if next.phase == "Pending" && saved.phase == "Running" {
+        next.phase.clone_from(&saved.phase);
+    }
+}
+
+async fn kill_pod<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
+    pod: &Arc<PodObj>,
+    grace: Duration,
+    host: &str,
+    hooks: bool,
+) -> bool {
+    let uid = pod.metadata.uid.as_str();
+    let Ok(list) = sh.deps.runtime.list_containers(Some(uid)).await else {
+        return false;
+    };
+    let deadline = Instant::now() + grace;
+    let sidecar_order: Vec<&str> = pod
+        .spec
+        .init_containers
+        .iter()
+        .filter(|c| is_sidecar(c))
+        .map(|c| c.name.as_str())
+        .collect();
+    let (mut sidecars, others): (Vec<ContainerInfo>, Vec<ContainerInfo>) = list
+        .into_iter()
+        .filter(ContainerInfo::is_running)
+        .partition(|c| sidecar_order.contains(&c.name.as_str()));
+    let mut ok = true;
+    let mut set = JoinSet::new();
+    for info in others {
+        let sh = Arc::clone(sh);
+        let pod = Arc::clone(pod);
+        let host = host.to_owned();
+        set.spawn(async move {
+            let msg = format!("Stopping container {}", info.name);
+            kill_container(&sh, &pod, &info, deadline, &msg, &host, hooks).await
+        });
+    }
+    while let Some(r) = set.join_next().await {
+        ok &= r.unwrap_or(false);
+    }
+    sidecars.sort_by_key(|c| {
+        core::cmp::Reverse(sidecar_order.iter().position(|n| *n == c.name).unwrap_or(0))
+    });
+    for info in &sidecars {
+        let msg = format!("Stopping container {}", info.name);
+        ok &= kill_container(sh, pod, info, deadline, &msg, host, hooks).await;
+    }
+    ok
+}
+
+/// Kills and removes an orphaned pod (runtime sandbox, CNI state, leaked
+/// rootfs or volumes with no API object) in upstream `StopPodSandbox`
+/// order: (1) stop every container, (2) CNI `DEL` while the sandbox netns
+/// is still pinned and live, (3) only then stop and remove the sandbox
+/// (which also releases any leaked container rootfs), then the volumes.
+///
+/// `claim` (the orphan's reap claim) is handed to **every** destructive
+/// step as a [`TeardownHold`]: container stops, CNI `DEL`
+/// ([`PodNetwork::teardown_held`]), sandbox stop / removal
+/// ([`PodRuntime::remove_sandbox_held`]) and the `spawn_blocking` volume
+/// teardown. Each implementation that offloads to a blocking thread keeps
+/// its clone until that job actually exited — even when this future is
+/// dropped while the job is queued or running — so no pod worker for
+/// `pod_uid` can be admitted (and create a sandbox, attachment or volumes)
+/// before every abandoned destructive job is done.
+pub(crate) async fn cleanup_orphan<E: KubeletEnv, C: Send + Sync + 'static>(
+    sh: &Shared<E>,
+    pod_uid: &str,
+    claim: Arc<C>,
+) -> Result<()> {
+    let hold = || -> TeardownHold { Arc::clone(&claim) as TeardownHold };
+    let rt = &sh.deps.runtime;
+    let list = rt.list_containers(Some(pod_uid)).await?;
+    for c in list.iter().filter(|c| c.is_running()) {
+        rt.stop_container_held(&c.id, defaults::MIN_SIDECAR_GRACE, hold())
+            .await?;
+        sh.probes.stop(&c.id);
+    }
+    let att = NetworkAttachment {
+        pod_uid: pod_uid.to_owned(),
+        netns: rt.sandbox_netns(pod_uid),
+        ..NetworkAttachment::default()
+    };
+    sh.deps.network.teardown_held(&att, hold()).await?;
+    rt.stop_sandbox_held(pod_uid, Duration::ZERO, hold())
+        .await?;
+    rt.remove_sandbox_held(pod_uid, hold()).await?;
+    let vols = Arc::clone(&sh.deps.volumes);
+    let uid = pod_uid.to_owned();
+    let held = hold();
+    tokio::task::spawn_blocking(move || {
+        let res = vols.teardown(&uid);
+        drop(held);
+        res
+    })
+    .await
+    .map_err(|e| Error::new(ErrorKind::Volume, e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::ContainerRunState;
+
+    fn info(name: &str, attempt: u32) -> ContainerInfo {
+        ContainerInfo {
+            id: format!("{name}-{attempt}"),
+            pod_uid: "u".to_owned(),
+            name: name.to_owned(),
+            attempt,
+            state: ContainerRunState::Exited,
+            created_ns: 0,
+            started_ns: 0,
+            exit: None,
+        }
+    }
+
+    #[test]
+    fn grouping_keeps_two_newest_and_collects_garbage() {
+        let (g, garbage) =
+            group_containers(vec![info("a", 0), info("a", 2), info("a", 1), info("b", 0)]);
+        let a = g.get("a").expect("a");
+        assert_eq!(a.current.as_ref().map(|c| c.attempt), Some(2));
+        assert_eq!(a.previous.as_ref().map(|c| c.attempt), Some(1));
+        assert_eq!(garbage, vec!["a-0".to_owned()]);
+        assert!(g.get("b").is_some_and(|b| b.previous.is_none()));
+    }
+
+    /// R4 P2-8: a failed refresh arms a retry; the wall clock then steps
+    /// backwards so the token is no longer due. The elapsed retry must not
+    /// turn into a `0` wake-up (tight spin): the retry is disarmed and the
+    /// worker sleeps until the (now future) deadline.
+    #[test]
+    fn backward_wall_clock_after_failed_token_refresh_never_spins() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let deadline = base;
+        let now = Instant::now();
+        // Due, retry armed 1 s out: wake at the retry, keep it.
+        let retry_at = now + Duration::from_secs(1);
+        assert_eq!(
+            token_wake(deadline, base + Duration::from_secs(1), Some(retry_at), now),
+            (Duration::from_secs(1), true)
+        );
+        // Retry elapsed, wall clock stepped back one hour: not due.
+        let later = now + Duration::from_secs(5);
+        let stepped_back = base - Duration::from_secs(3600);
+        let (d, keep) = token_wake(deadline, stepped_back, Some(retry_at), later);
+        assert!(!keep, "the stale retry is disarmed");
+        assert_eq!(d, Duration::from_secs(3600), "sleeps until the deadline");
+        assert!(!d.is_zero(), "never an immediate (spinning) wake-up");
+        // Due, retry elapsed: refresh now (the pass then re-arms / clears).
+        assert_eq!(
+            token_wake(deadline, base, Some(retry_at), later),
+            (Duration::ZERO, true)
+        );
+        // Due with nothing armed: never a 0 wake-up either.
+        assert_eq!(
+            token_wake(deadline, base, None, later),
+            (TOKEN_RETRY_INITIAL, false)
+        );
+    }
+
+    #[test]
+    fn go_durations() {
+        assert_eq!(go_duration(Duration::from_secs(10)), "10s");
+        assert_eq!(go_duration(Duration::from_secs(80)), "1m20s");
+        assert_eq!(go_duration(Duration::from_secs(300)), "5m0s");
+    }
+}

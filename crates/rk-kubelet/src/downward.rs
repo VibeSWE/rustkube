@@ -1,0 +1,220 @@
+//! Downward API resolution shared by `env[].valueFrom` and `downwardAPI`
+//! volumes: `fieldRef` (`metadata.*`, `spec.*`, `status.*`) and
+//! `resourceFieldRef` (`limits.*` / `requests.*` with `divisor`).
+
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::wellknown::Quantity;
+
+use crate::error::{ErrorKind, Result, err};
+
+/// Pod-level facts not present in the pod object yet (IPs assigned by this kubelet).
+#[derive(Clone, Debug, Default)]
+pub struct PodRuntimeFacts {
+    /// `status.hostIP`.
+    pub host_ip: String,
+    /// `status.podIPs` (first = `podIP`).
+    pub pod_ips: Vec<String>,
+    /// Node allocatable CPU millicores (default for unset `limits.cpu`).
+    pub node_cpu_millis: i64,
+    /// Node allocatable memory bytes (default for unset `limits.memory`).
+    pub node_memory_bytes: i64,
+}
+
+fn bracket_key<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix)?;
+    let inner = rest.strip_prefix("['")?.strip_suffix("']")?;
+    Some(inner)
+}
+
+/// Resolves a `fieldRef.fieldPath` for env vars (labels/annotations maps are
+/// rendered upstream-style, `key="value"` lines sorted by key).
+///
+/// # Errors
+/// [`ErrorKind::Config`] for unsupported paths.
+pub fn field_ref_value(pod: &v1::Pod, path: &str, facts: &PodRuntimeFacts) -> Result<String> {
+    let m = &pod.metadata;
+    let empty = std::collections::BTreeMap::new();
+    let labels = m.labels.as_ref().unwrap_or(&empty);
+    let annotations = m.annotations.as_ref().unwrap_or(&empty);
+    if let Some(k) = bracket_key(path, "metadata.labels") {
+        return Ok(labels.get(k).cloned().unwrap_or_default());
+    }
+    if let Some(k) = bracket_key(path, "metadata.annotations") {
+        return Ok(annotations.get(k).cloned().unwrap_or_default());
+    }
+    Ok(match path {
+        "metadata.name" => m.name.clone(),
+        "metadata.namespace" => m.namespace.clone(),
+        "metadata.uid" => m.uid.clone(),
+        "metadata.labels" => rk_projected::format_map(labels),
+        "metadata.annotations" => rk_projected::format_map(annotations),
+        "spec.nodeName" => pod.spec.node_name.clone(),
+        "spec.serviceAccountName" => pod.spec.service_account_name.clone(),
+        "status.hostIP" | "status.hostIPs" => facts.host_ip.clone(),
+        "status.podIP" => facts.pod_ips.first().cloned().unwrap_or_default(),
+        "status.podIPs" => facts.pod_ips.join(","),
+        other => {
+            return Err(err(
+                ErrorKind::Config,
+                format!("unsupported fieldRef fieldPath {other:?}"),
+            ));
+        }
+    })
+}
+
+fn container_named<'a>(pod: &'a v1::Pod, name: &str) -> Option<&'a v1::Container> {
+    pod.spec
+        .containers
+        .iter()
+        .flatten()
+        .chain(pod.spec.init_containers.iter())
+        .find(|c| c.name == name)
+}
+
+fn quantity_of(rr: &v1::ResourceRequirements, which: &str, res: &str) -> Option<Quantity> {
+    let map = if which == "limits" {
+        rr.limits.as_ref()
+    } else {
+        rr.requests.as_ref()
+    };
+    map.and_then(|m| m.get(res)).cloned()
+}
+
+fn ceil_div(a: i128, b: i128) -> i128 {
+    if b <= 0 {
+        return a;
+    }
+    (a + b - 1).div_euclid(b)
+}
+
+/// Resolves a `resourceFieldRef` (`limits.cpu`, `requests.memory`,
+/// `limits.ephemeral-storage`, …) for `container_name`, scaled by `divisor`
+/// and rounded up like upstream `ExtractContainerResourceValue`.
+///
+/// # Errors
+/// [`ErrorKind::Config`] for unknown containers / resources.
+pub fn resource_field_value(
+    pod: &v1::Pod,
+    default_container: &str,
+    sel: &v1::ResourceFieldSelector,
+    facts: &PodRuntimeFacts,
+) -> Result<String> {
+    let cname = if sel.container_name.is_empty() {
+        default_container
+    } else {
+        sel.container_name.as_str()
+    };
+    let c = container_named(pod, cname)
+        .ok_or_else(|| err(ErrorKind::Config, format!("container {cname:?} not found")))?;
+    let (which, res) = sel.resource.split_once('.').ok_or_else(|| {
+        err(
+            ErrorKind::Config,
+            format!("bad resource {:?}", sel.resource),
+        )
+    })?;
+    if which != "limits" && which != "requests" {
+        return Err(err(
+            ErrorKind::Config,
+            format!("bad resource {:?}", sel.resource),
+        ));
+    }
+    let q = quantity_of(&c.resources, which, res);
+    match res {
+        "cpu" => {
+            let milli = q
+                .and_then(|q| q.as_milli_i64())
+                .unwrap_or(if which == "limits" {
+                    facts.node_cpu_millis
+                } else {
+                    0
+                });
+            let div = sel
+                .divisor
+                .as_milli_i64()
+                .filter(|d| *d > 0)
+                .unwrap_or(1000);
+            Ok(ceil_div(i128::from(milli), i128::from(div)).to_string())
+        }
+        "memory" | "ephemeral-storage" => {
+            let bytes = q.and_then(|q| q.as_bytes_i64()).unwrap_or(
+                if which == "limits" && res == "memory" {
+                    facts.node_memory_bytes
+                } else {
+                    0
+                },
+            );
+            let div = sel.divisor.as_bytes_i64().filter(|d| *d > 0).unwrap_or(1);
+            Ok(ceil_div(i128::from(bytes), i128::from(div)).to_string())
+        }
+        other => Err(err(
+            ErrorKind::Config,
+            format!("unsupported resource {other:?}"),
+        )),
+    }
+}
+
+/// `$(VAR)` expansion (upstream `expansion.Expand`): `$$` escapes, unknown
+/// references are left verbatim.
+#[must_use]
+pub fn expand(input: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = input.get(i..).unwrap_or_default();
+        if rest.starts_with("$$") {
+            out.push('$');
+            i += 2;
+            continue;
+        }
+        if rest.starts_with("$(") {
+            if let Some(end) = rest.find(')') {
+                let name = rest.get(2..end).unwrap_or_default();
+                if let Some(v) = lookup(name) {
+                    out.push_str(&v);
+                } else {
+                    out.push_str(rest.get(..=end).unwrap_or_default());
+                }
+                i += end + 1;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8().max(1);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_matches_upstream() {
+        let lookup = |k: &str| (k == "A").then(|| "x".to_owned());
+        assert_eq!(expand("$(A)-$(B)-$$(A)-é", &lookup), "x-$(B)-$(A)-é");
+        assert_eq!(expand("$(A", &lookup), "$(A");
+    }
+
+    #[test]
+    fn field_refs() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "p".to_owned();
+        pod.metadata.labels = Some([("app".to_owned(), "web".to_owned())].into());
+        let facts = PodRuntimeFacts {
+            pod_ips: vec!["10.0.0.2".to_owned()],
+            ..PodRuntimeFacts::default()
+        };
+        assert_eq!(field_ref_value(&pod, "metadata.name", &facts).unwrap(), "p");
+        assert_eq!(
+            field_ref_value(&pod, "metadata.labels['app']", &facts).unwrap(),
+            "web"
+        );
+        assert_eq!(
+            field_ref_value(&pod, "status.podIP", &facts).unwrap(),
+            "10.0.0.2"
+        );
+        assert!(field_ref_value(&pod, "spec.bogus", &facts).is_err());
+    }
+}

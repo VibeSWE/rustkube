@@ -1,0 +1,1011 @@
+//! Container lifecycle policy: CrashLoopBackOff / ImagePullBackOff
+//! ([`Backoff`], upstream `flowcontrol.Backoff` semantics), `restartPolicy`
+//! decisions, `env` / `envFrom` / `$(VAR)` resolution, `command` / `args`
+//! over the image `Entrypoint` / `Cmd`, `securityContext` → [`SecurityConfig`],
+//! cgroup limits, CRI log paths and termination grace periods.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use rk_api_core::core_v1 as v1;
+use tokio::time::Instant;
+
+use crate::config::defaults;
+use crate::downward::{PodRuntimeFacts, expand, field_ref_value, resource_field_value};
+use crate::error::{ErrorKind, Result, err};
+use crate::runtime::{ImageRef, ResourceLimits, SecurityConfig};
+use crate::volumes::VolumeSources;
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    delay: Duration,
+    last_update: Instant,
+}
+
+/// Exponential back-off keyed by `(pod UID, container)`:
+/// `initial, 2×, 4×, … ≤ max`; an entry idle for longer than `reset`
+/// (a container that ran healthy for 10 min) starts over at `initial`.
+#[derive(Debug)]
+pub struct Backoff {
+    initial: Duration,
+    max: Duration,
+    reset: Duration,
+    entries: Mutex<HashMap<String, Entry>>,
+}
+
+impl Backoff {
+    /// New back-off.
+    #[must_use]
+    pub fn new(initial: Duration, max: Duration, reset: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            reset,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Remaining back-off if `key` is still backing off from an event at `since`.
+    #[must_use]
+    pub fn remaining(&self, key: &str, since: Instant, now: Instant) -> Option<Duration> {
+        let g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let e = g.get(key)?;
+        // Upstream `hasExpired`: an event long after the last back-off update
+        // (the container ran healthy for `reset`) is never in back-off.
+        if since.saturating_duration_since(e.last_update) > self.reset {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(since);
+        (elapsed < e.delay).then(|| e.delay - elapsed)
+    }
+
+    /// Records an attempt at `now`, returning the delay now in force.
+    pub fn next(&self, key: &str, now: Instant) -> Duration {
+        let mut g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let delay = match g.get(key) {
+            Some(e) if now.saturating_duration_since(e.last_update) <= self.reset => {
+                (e.delay * 2).min(self.max)
+            }
+            _ => self.initial,
+        };
+        g.insert(
+            key.to_owned(),
+            Entry {
+                delay,
+                last_update: now,
+            },
+        );
+        delay
+    }
+
+    /// Current delay of `key`.
+    #[must_use]
+    pub fn delay(&self, key: &str) -> Option<Duration> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .map(|e| e.delay)
+    }
+
+    /// Drops `key`.
+    pub fn reset(&self, key: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
+
+    /// Drops every key of `pod_uid`.
+    pub fn forget_pod(&self, pod_uid: &str) {
+        let prefix = format!("{pod_uid}/");
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| !k.starts_with(&prefix) && !k.contains(&format!("/{prefix}")));
+    }
+}
+
+/// Back-off key of a container.
+#[must_use]
+pub fn backoff_key(pod_uid: &str, container: &str) -> String {
+    format!("{pod_uid}/{container}")
+}
+
+/// Pull back-off key of a container.
+#[must_use]
+pub fn pull_backoff_key(pod_uid: &str, container: &str) -> String {
+    format!("pull/{pod_uid}/{container}")
+}
+
+/// Container `restartPolicy` decision after an exit with `code`.
+#[must_use]
+pub fn should_restart(policy: &str, code: i32) -> bool {
+    match policy {
+        "Never" => false,
+        "OnFailure" => code != 0,
+        _ => true,
+    }
+}
+
+/// Effective `imagePullPolicy` (`""` → `Always` for `:latest` / untagged, else `IfNotPresent`).
+#[must_use]
+pub fn pull_policy(c: &v1::Container) -> &str {
+    if !c.image_pull_policy.is_empty() {
+        return c.image_pull_policy.as_str();
+    }
+    let img = c.image.as_str();
+    if img.contains('@') {
+        return "IfNotPresent";
+    }
+    let last = img.rsplit('/').next().unwrap_or(img);
+    match last.split_once(':') {
+        None | Some((_, "latest")) => "Always",
+        Some(_) => "IfNotPresent",
+    }
+}
+
+/// Termination grace for deleting `pod`.
+#[must_use]
+pub fn pod_grace(pod: &v1::Pod) -> Duration {
+    let s = pod
+        .metadata
+        .deletion_grace_period_seconds
+        .or(pod.spec.termination_grace_period_seconds)
+        .unwrap_or(defaults::TERMINATION_GRACE_SECONDS);
+    Duration::from_secs(u64::try_from(s).unwrap_or(0))
+}
+
+/// Grace for a liveness / startup probe kill (probe-level override first).
+#[must_use]
+pub fn probe_kill_grace(pod: &v1::Pod, probe: Option<&v1::Probe>) -> Duration {
+    probe
+        .and_then(|p| p.termination_grace_period_seconds)
+        .map_or_else(
+            || pod_grace(pod),
+            |s| Duration::from_secs(u64::try_from(s).unwrap_or(0)),
+        )
+}
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('=') && name.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+fn push_env(out: &mut Vec<(String, String)>, k: String, v: String) {
+    if let Some(slot) = out.iter_mut().find(|(n, _)| *n == k) {
+        slot.1 = v;
+    } else {
+        out.push((k, v));
+    }
+}
+
+/// Resolves the container environment: image `Env`, then `envFrom` (in
+/// order), then `env` (with `$(VAR)` expansion against earlier entries) —
+/// later definitions win, like upstream `makeEnvironmentVariables`.
+///
+/// # Errors
+/// [`ErrorKind::Config`] (`CreateContainerConfigError`) for missing
+/// non-optional ConfigMaps / Secrets / keys or bad `fieldRef`s.
+pub fn resolve_env(
+    pod: &v1::Pod,
+    c: &v1::Container,
+    image: &ImageRef,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+) -> Result<Vec<(String, String)>> {
+    let ns = pod.metadata.namespace.as_str();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for kv in &image.env {
+        if let Some((k, v)) = kv.split_once('=') {
+            push_env(&mut out, k.to_owned(), v.to_owned());
+        }
+    }
+    for ef in &c.env_from {
+        if let Some(r) = &ef.config_map_ref {
+            let name = &r.local_object_reference.name;
+            match sources.config_maps.get(name).and_then(Option::as_ref) {
+                Some(cm) => {
+                    for (k, v) in &cm.data {
+                        let key = format!("{}{k}", ef.prefix);
+                        if valid_env_name(&key) {
+                            push_env(&mut out, key, v.clone());
+                        }
+                    }
+                }
+                None if r.optional.unwrap_or(false) => {}
+                None => {
+                    return Err(err(
+                        ErrorKind::Config,
+                        format!("configmap {name:?} not found"),
+                    ));
+                }
+            }
+        }
+        if let Some(r) = &ef.secret_ref {
+            let name = &r.local_object_reference.name;
+            match sources.secrets.get(name).and_then(Option::as_ref) {
+                Some(s) => {
+                    for (k, v) in &s.data {
+                        let key = format!("{}{k}", ef.prefix);
+                        if valid_env_name(&key) {
+                            push_env(&mut out, key, String::from_utf8_lossy(v).into_owned());
+                        }
+                    }
+                }
+                None if r.optional.unwrap_or(false) => {}
+                None => {
+                    return Err(err(ErrorKind::Config, format!("secret {name:?} not found")));
+                }
+            }
+        }
+    }
+    for e in &c.env {
+        let value = if let Some(vf) = &e.value_from {
+            if let Some(fr) = &vf.field_ref {
+                Some(field_ref_value(pod, &fr.field_path, facts)?)
+            } else if let Some(rf) = &vf.resource_field_ref {
+                Some(resource_field_value(pod, &c.name, rf, facts)?)
+            } else if let Some(r) = &vf.config_map_key_ref {
+                let name = &r.local_object_reference.name;
+                let opt = r.optional.unwrap_or(false);
+                match sources.config_maps.get(name).and_then(Option::as_ref) {
+                    Some(cm) => match cm.data.get(&r.key) {
+                        Some(v) => Some(v.clone()),
+                        None if opt => None,
+                        None => {
+                            return Err(err(
+                                ErrorKind::Config,
+                                format!("couldn't find key {} in ConfigMap {ns}/{name}", r.key),
+                            ));
+                        }
+                    },
+                    None if opt => None,
+                    None => {
+                        return Err(err(
+                            ErrorKind::Config,
+                            format!("configmap {name:?} not found"),
+                        ));
+                    }
+                }
+            } else if let Some(r) = &vf.secret_key_ref {
+                let name = &r.local_object_reference.name;
+                let opt = r.optional.unwrap_or(false);
+                match sources.secrets.get(name).and_then(Option::as_ref) {
+                    Some(s) => match s.data.get(&r.key) {
+                        Some(v) => Some(String::from_utf8_lossy(v).into_owned()),
+                        None if opt => None,
+                        None => {
+                            return Err(err(
+                                ErrorKind::Config,
+                                format!("couldn't find key {} in Secret {ns}/{name}", r.key),
+                            ));
+                        }
+                    },
+                    None if opt => None,
+                    None => {
+                        return Err(err(ErrorKind::Config, format!("secret {name:?} not found")));
+                    }
+                }
+            } else {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!("env {:?}: unsupported valueFrom", e.name),
+                ));
+            }
+        } else {
+            let snapshot = out.clone();
+            let lookup = move |k: &str| {
+                snapshot
+                    .iter()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.clone())
+            };
+            Some(expand(&e.value, &lookup))
+        };
+        if let Some(v) = value {
+            push_env(&mut out, e.name.clone(), v);
+        }
+    }
+    Ok(out)
+}
+
+/// Final argv: `command` (else image `Entrypoint`) + `args` (else image `Cmd`
+/// when `command` is unset), with `$(VAR)` expansion.
+///
+/// # Errors
+/// [`ErrorKind::Config`] when nothing is runnable.
+pub fn container_argv(
+    c: &v1::Container,
+    image: &ImageRef,
+    env: &[(String, String)],
+) -> Result<Vec<String>> {
+    let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let mut argv: Vec<String> = if c.command.is_empty() {
+        image.entrypoint.clone()
+    } else {
+        c.command.iter().map(|s| expand(s, &lookup)).collect()
+    };
+    if !c.args.is_empty() {
+        argv.extend(c.args.iter().map(|s| expand(s, &lookup)));
+    } else if c.command.is_empty() {
+        argv.extend(image.cmd.iter().cloned());
+    }
+    if argv.is_empty() {
+        return Err(err(
+            ErrorKind::Config,
+            format!("container {:?}: no command specified", c.name),
+        ));
+    }
+    Ok(argv)
+}
+
+/// Default capability set of a non-privileged container (containerd defaults).
+pub const DEFAULT_CAPS: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FSETID",
+    "FOWNER",
+    "MKNOD",
+    "NET_RAW",
+    "SETGID",
+    "SETUID",
+    "SETFCAP",
+    "SETPCAP",
+    "NET_BIND_SERVICE",
+    "SYS_CHROOT",
+    "KILL",
+    "AUDIT_WRITE",
+];
+
+const CAP_NAMES: [&str; 41] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+];
+
+/// Capability bit for `name` (`CAP_` prefix optional, case-insensitive).
+#[must_use]
+pub fn cap_bit(name: &str) -> Option<u64> {
+    let n = name.trim_start_matches("CAP_").to_ascii_uppercase();
+    CAP_NAMES
+        .iter()
+        .position(|c| *c == n)
+        .and_then(|i| u32::try_from(i).ok())
+        .map(|i| 1u64 << i)
+}
+
+fn all_caps() -> u64 {
+    (1u64 << CAP_NAMES.len()) - 1
+}
+
+fn id32(v: Option<i64>) -> Option<u32> {
+    v.and_then(|v| u32::try_from(v).ok())
+}
+
+/// An image config `User` split into its parts (upstream `getImageUser` +
+/// CRI `ImageStatus.uid` / `username`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ImageUser {
+    /// Numeric uid (`""` ⇒ `Some(0)`: an image without `USER` runs as root).
+    pub uid: Option<u32>,
+    /// Numeric gid from `uid:gid` (`None` for a named or out-of-range group).
+    pub gid: Option<u32>,
+    /// Non-numeric user name (`nginx`, `root`).
+    pub name: String,
+    /// Raw group component (`""` = none; `app`, `1001`, `99999999999`).
+    pub group: String,
+}
+
+/// Parses an image `User` (`""`, `uid`, `uid:gid`, `user`, `user:group`).
+#[must_use]
+pub fn parse_image_user(user: &str) -> ImageUser {
+    let (u, g) = user.split_once(':').unwrap_or((user, ""));
+    let gid = g.parse().ok();
+    let group = g.to_owned();
+    if u.is_empty() {
+        return ImageUser {
+            uid: Some(0),
+            gid,
+            name: String::new(),
+            group,
+        };
+    }
+    match u.parse::<u32>() {
+        Ok(uid) => ImageUser {
+            uid: Some(uid),
+            gid,
+            name: String::new(),
+            group,
+        },
+        Err(_) => ImageUser {
+            uid: None,
+            gid,
+            name: u.to_owned(),
+            group,
+        },
+    }
+}
+
+fn pod_ref(pod: &v1::Pod) -> String {
+    let m = &pod.metadata;
+    format!("{}_{}({})", m.name, m.namespace, m.uid)
+}
+
+/// Upstream `verifyRunAsNonRoot` (`kuberuntime_container.go`): with an
+/// effective `runAsNonRoot: true` the effective uid must be provably
+/// non-zero — an explicit `runAsUser: 0`, an image without `USER` (root), an
+/// image `USER 0`, or a non-numeric image user (unverifiable) is refused.
+///
+/// # Errors
+/// [`ErrorKind::Config`] (`CreateContainerConfigError`).
+pub fn verify_run_as_non_root(
+    pod: &v1::Pod,
+    c: &v1::Container,
+    run_as_user: Option<i64>,
+    img: &ImageUser,
+) -> Result<()> {
+    let psc = pod.spec.security_context.as_deref();
+    let csc = c.security_context.as_deref();
+    let non_root = csc
+        .and_then(|s| s.run_as_non_root)
+        .or_else(|| psc.and_then(|s| s.run_as_non_root))
+        .unwrap_or(false);
+    if !non_root {
+        return Ok(());
+    }
+    if let Some(u) = run_as_user {
+        if u == 0 {
+            return Err(err(
+                ErrorKind::Config,
+                format!(
+                    "container's runAsUser breaks non-root policy (pod: {:?}, container: {})",
+                    pod_ref(pod),
+                    c.name
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    match img.uid {
+        Some(0) => Err(err(
+            ErrorKind::Config,
+            format!(
+                "container has runAsNonRoot and image will run as root (pod: {:?}, container: {})",
+                pod_ref(pod),
+                c.name
+            ),
+        )),
+        Some(_) => Ok(()),
+        None => Err(err(
+            ErrorKind::Config,
+            format!(
+                "container has runAsNonRoot and image has non-numeric user ({}), cannot verify user is non-root (pod: {:?}, container: {})",
+                img.name,
+                pod_ref(pod),
+                c.name
+            ),
+        )),
+    }
+}
+
+/// `securityContext` (container over pod) + image `USER` → [`SecurityConfig`].
+///
+/// Without `runAsUser` the image user applies (numeric `uid[:gid]`, or
+/// `root`); other non-numeric image users cannot be resolved by this kubelet
+/// and fail closed instead of silently running as root. Likewise an image
+/// `USER` group that is named (`1001:app`) or out of range
+/// (`1001:4294967296`) is never silently replaced by GID 0: without an
+/// overriding `runAsGroup` it is refused.
+///
+/// # Errors
+/// [`ErrorKind::Config`] (`CreateContainerConfigError`) for a
+/// `runAsNonRoot` violation or an unresolvable image user / group.
+pub fn security_config(
+    pod: &v1::Pod,
+    c: &v1::Container,
+    image: &ImageRef,
+) -> Result<SecurityConfig> {
+    let psc = pod.spec.security_context.as_deref();
+    let csc = c.security_context.as_deref();
+    let run_as_user = csc
+        .and_then(|s| s.run_as_user)
+        .or_else(|| psc.and_then(|s| s.run_as_user));
+    let img = parse_image_user(&image.user);
+    verify_run_as_non_root(pod, c, run_as_user, &img)?;
+    let uid = match run_as_user {
+        Some(u) => u32::try_from(u).map_err(|_range| {
+            err(
+                ErrorKind::Config,
+                format!("container {:?}: runAsUser {u} out of range", c.name),
+            )
+        })?,
+        None => match img.uid {
+            Some(u) => u,
+            None if img.name == "root" => 0,
+            None => {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!(
+                        "container {:?}: image user {:?} is not numeric and cannot be resolved; set securityContext.runAsUser",
+                        c.name, img.name
+                    ),
+                ));
+            }
+        },
+    };
+    let run_as_group =
+        id32(csc.and_then(|s| s.run_as_group)).or_else(|| id32(psc.and_then(|s| s.run_as_group)));
+    let gid = match run_as_group {
+        Some(g) => g,
+        None => {
+            let img_gid = match (img.group.as_str(), img.gid) {
+                ("", _) => None,
+                (_, Some(g)) => Some(g),
+                // Every named group — `root` included — fails closed: the
+                // kubelet never resolves names against the image's
+                // `/etc/group` (an image may map `root` to any GID).
+                (group, None) => {
+                    return Err(err(
+                        ErrorKind::Config,
+                        format!(
+                            "container {:?}: image group {group:?} is not a valid numeric GID and cannot be resolved; set securityContext.runAsGroup",
+                            c.name
+                        ),
+                    ));
+                }
+            };
+            if run_as_user.is_none() {
+                img_gid.unwrap_or(0)
+            } else {
+                0
+            }
+        }
+    };
+    let mut groups: Vec<u32> = psc
+        .map(|s| {
+            s.supplemental_groups
+                .iter()
+                .filter_map(|g| u32::try_from(*g).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(fsg) = id32(psc.and_then(|s| s.fs_group)) {
+        if !groups.contains(&fsg) {
+            groups.push(fsg);
+        }
+    }
+    let privileged = csc.and_then(|s| s.privileged).unwrap_or(false);
+    let mut caps = if privileged {
+        all_caps()
+    } else {
+        DEFAULT_CAPS
+            .iter()
+            .filter_map(|n| cap_bit(n))
+            .fold(0, |a, b| a | b)
+    };
+    if let Some(cs) = csc.and_then(|s| s.capabilities.as_deref()) {
+        for d in &cs.drop {
+            if d.eq_ignore_ascii_case("ALL") {
+                caps = 0;
+            } else if let Some(b) = cap_bit(d) {
+                caps &= !b;
+            }
+        }
+        for a in &cs.add {
+            if a.eq_ignore_ascii_case("ALL") {
+                caps = all_caps();
+            } else if let Some(b) = cap_bit(a) {
+                caps |= b;
+            }
+        }
+    }
+    Ok(SecurityConfig {
+        uid,
+        gid,
+        groups,
+        readonly_rootfs: csc
+            .and_then(|s| s.read_only_root_filesystem)
+            .unwrap_or(false),
+        no_new_privs: !privileged && csc.and_then(|s| s.allow_privilege_escalation) == Some(false),
+        privileged,
+        capabilities: caps,
+    })
+}
+
+/// cgroup limits from `resources.limits`.
+#[must_use]
+pub fn resource_limits(c: &v1::Container) -> ResourceLimits {
+    let lim = c.resources.limits.as_ref();
+    let mem = lim
+        .and_then(|m| m.get("memory"))
+        .and_then(rk_api_meta::Quantity::as_bytes_i64)
+        .and_then(|b| u64::try_from(b).ok())
+        .unwrap_or(0);
+    let cpu_milli = lim
+        .and_then(|m| m.get("cpu"))
+        .and_then(rk_api_meta::Quantity::as_milli_i64)
+        .and_then(|m| u64::try_from(m).ok())
+        .unwrap_or(0);
+    let period: u32 = 100_000;
+    let quota = if cpu_milli == 0 {
+        0
+    } else {
+        u32::try_from(
+            cpu_milli
+                .saturating_mul(u64::from(period))
+                .div_ceil(1000)
+                .max(1000),
+        )
+        .unwrap_or(u32::MAX)
+    };
+    ResourceLimits {
+        memory_max: mem,
+        cpu_quota_us: quota,
+        cpu_period_us: if quota == 0 { 0 } else { period },
+        pids_max: 0,
+    }
+}
+
+/// `<log_root>/<ns>_<name>_<uid>/<container>/<attempt>.log`.
+#[must_use]
+pub fn log_path(
+    log_root: &std::path::Path,
+    pod: &v1::Pod,
+    container: &str,
+    attempt: u32,
+) -> String {
+    let m = &pod.metadata;
+    log_root
+        .join(format!("{}_{}_{}", m.namespace, m.name, m.uid))
+        .join(container)
+        .join(format!("{attempt}.log"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_projected::ConfigMapData;
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_doubles_caps_and_resets() {
+        let b = Backoff::new(
+            Duration::from_secs(10),
+            Duration::from_secs(300),
+            Duration::from_secs(600),
+        );
+        let mut now = Instant::now();
+        let seq: Vec<u64> = (0..7)
+            .map(|_| {
+                let d = b.next("k", now);
+                now += d;
+                d.as_secs()
+            })
+            .collect();
+        assert_eq!(seq, vec![10, 20, 40, 80, 160, 300, 300]);
+        assert!(b.remaining("k", now, now).is_some());
+        assert!(
+            b.remaining("k", now, now + Duration::from_secs(301))
+                .is_none()
+        );
+        // Healthy for > 10 min ⇒ starts over.
+        assert_eq!(b.next("k", now + Duration::from_secs(601)).as_secs(), 10);
+    }
+
+    #[test]
+    fn env_resolution_order_and_errors() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "p".to_owned();
+        pod.metadata.namespace = "ns".to_owned();
+        let c = v1::Container {
+            name: "c".to_owned(),
+            env_from: vec![v1::EnvFromSource {
+                prefix: "CM_".to_owned(),
+                config_map_ref: Some(Box::new(v1::ConfigMapEnvSource {
+                    local_object_reference: v1::LocalObjectReference {
+                        name: "cfg".to_owned(),
+                    },
+                    optional: None,
+                })),
+                secret_ref: None,
+            }],
+            env: vec![
+                v1::EnvVar {
+                    name: "A".to_owned(),
+                    value: "a".to_owned(),
+                    value_from: None,
+                },
+                v1::EnvVar {
+                    name: "B".to_owned(),
+                    value: "$(A)-$(CM_k)".to_owned(),
+                    value_from: None,
+                },
+                v1::EnvVar {
+                    name: "POD".to_owned(),
+                    value: String::new(),
+                    value_from: Some(Box::new(v1::EnvVarSource {
+                        field_ref: Some(Box::new(v1::ObjectFieldSelector {
+                            api_version: "v1".to_owned(),
+                            field_path: "metadata.name".to_owned(),
+                        })),
+                        ..v1::EnvVarSource::default()
+                    })),
+                },
+            ],
+            ..v1::Container::default()
+        };
+        let mut src = VolumeSources::default();
+        assert!(
+            resolve_env(
+                &pod,
+                &c,
+                &ImageRef::default(),
+                &src,
+                &PodRuntimeFacts::default()
+            )
+            .is_err()
+        );
+        src.config_maps.insert(
+            "cfg".to_owned(),
+            Some(ConfigMapData {
+                data: [("k".to_owned(), "v".to_owned())].into(),
+                ..ConfigMapData::default()
+            }),
+        );
+        let img = ImageRef {
+            env: vec!["PATH=/bin".to_owned()],
+            ..ImageRef::default()
+        };
+        let env = resolve_env(&pod, &c, &img, &src, &PodRuntimeFacts::default()).unwrap();
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("PATH"), Some("/bin"));
+        assert_eq!(get("CM_k"), Some("v"));
+        assert_eq!(get("B"), Some("a-v"));
+        assert_eq!(get("POD"), Some("p"));
+    }
+
+    #[test]
+    fn argv_and_policies() {
+        let img = ImageRef {
+            entrypoint: vec!["/ep".to_owned()],
+            cmd: vec!["default".to_owned()],
+            ..ImageRef::default()
+        };
+        let mut c = v1::Container::default();
+        assert_eq!(
+            container_argv(&c, &img, &[]).unwrap(),
+            vec!["/ep", "default"]
+        );
+        c.args = vec!["x".to_owned()];
+        assert_eq!(container_argv(&c, &img, &[]).unwrap(), vec!["/ep", "x"]);
+        c.command = vec!["/bin/sh".to_owned()];
+        c.args.clear();
+        assert_eq!(container_argv(&c, &img, &[]).unwrap(), vec!["/bin/sh"]);
+        assert!(should_restart("Always", 0));
+        assert!(!should_restart("OnFailure", 0));
+        assert!(should_restart("OnFailure", 1));
+        assert!(!should_restart("Never", 1));
+        c.image = "nginx".to_owned();
+        assert_eq!(pull_policy(&c), "Always");
+        c.image = "nginx:1.27".to_owned();
+        assert_eq!(pull_policy(&c), "IfNotPresent");
+        c.image = "registry:5000/nginx".to_owned();
+        assert_eq!(pull_policy(&c), "Always");
+    }
+
+    #[test]
+    fn security_context_caps() {
+        let pod = v1::Pod::default();
+        let mut c = v1::Container::default();
+        let base = security_config(&pod, &c, &ImageRef::default()).unwrap();
+        assert_eq!(base.capabilities & cap_bit("NET_ADMIN").unwrap(), 0);
+        assert_ne!(base.capabilities & cap_bit("CAP_CHOWN").unwrap(), 0);
+        c.security_context = Some(Box::new(v1::SecurityContext {
+            capabilities: Some(Box::new(v1::Capabilities {
+                add: vec!["NET_ADMIN".to_owned()],
+                drop: vec!["ALL".to_owned()],
+            })),
+            run_as_user: Some(1000),
+            allow_privilege_escalation: Some(false),
+            read_only_root_filesystem: Some(true),
+            ..v1::SecurityContext::default()
+        }));
+        let s = security_config(&pod, &c, &ImageRef::default()).unwrap();
+        assert_eq!(s.capabilities, cap_bit("NET_ADMIN").unwrap());
+        assert_eq!(s.uid, 1000);
+        assert!(s.no_new_privs && s.readonly_rootfs);
+    }
+
+    fn image_with_user(user: &str) -> ImageRef {
+        ImageRef {
+            user: user.to_owned(),
+            ..ImageRef::default()
+        }
+    }
+
+    #[test]
+    fn image_user_is_preserved_and_parsed() {
+        assert_eq!(parse_image_user("").uid, Some(0));
+        assert_eq!(
+            parse_image_user("1000:2000"),
+            ImageUser {
+                uid: Some(1000),
+                gid: Some(2000),
+                name: String::new(),
+                group: "2000".to_owned(),
+            }
+        );
+        assert_eq!(parse_image_user("nginx").name, "nginx");
+        let pod = v1::Pod::default();
+        let c = v1::Container::default();
+        let s = security_config(&pod, &c, &image_with_user("1000:2000")).unwrap();
+        assert_eq!(
+            (s.uid, s.gid),
+            (1000, 2000),
+            "image USER applies without runAsUser"
+        );
+        let s = security_config(&pod, &c, &image_with_user("root")).unwrap();
+        assert_eq!(s.uid, 0);
+        let e = security_config(&pod, &c, &image_with_user("nginx")).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            ErrorKind::Config,
+            "unresolvable user fails closed"
+        );
+    }
+
+    #[test]
+    fn unresolved_image_group_fails_closed_instead_of_gid_0() {
+        let pod = v1::Pod::default();
+        let c = v1::Container {
+            name: "c".to_owned(),
+            ..v1::Container::default()
+        };
+        for user in [
+            "1001:app",
+            "1001:4294967296",
+            "1001:-1",
+            "root:wheel",
+            ":app",
+        ] {
+            let e = security_config(&pod, &c, &image_with_user(user)).expect_err(user);
+            assert_eq!(e.kind(), ErrorKind::Config, "{user}");
+            assert!(e.detail().contains("image group"), "{}", e.detail());
+        }
+        // runAsUser alone does not resolve a named image group either.
+        let mut with_user = c.clone();
+        with_user.security_context = Some(Box::new(v1::SecurityContext {
+            run_as_user: Some(1001),
+            ..v1::SecurityContext::default()
+        }));
+        assert!(security_config(&pod, &with_user, &image_with_user("1001:app")).is_err());
+        // An explicit numeric runAsGroup overrides the image group.
+        let mut with_group = c.clone();
+        with_group.security_context = Some(Box::new(v1::SecurityContext {
+            run_as_group: Some(3000),
+            ..v1::SecurityContext::default()
+        }));
+        let s = security_config(&pod, &with_group, &image_with_user("1001:app")).expect("ok");
+        assert_eq!((s.uid, s.gid), (1001, 3000));
+        // Numeric groups still resolve.
+        let s = security_config(&pod, &c, &image_with_user("1001:2002")).expect("ok");
+        assert_eq!((s.uid, s.gid), (1001, 2002));
+        // R3 P1.2: the named group `root` fails closed like any other name
+        // (`CreateContainerConfigError`), unless a numeric runAsGroup is set.
+        let e = security_config(&pod, &c, &image_with_user("1001:root")).expect_err("1001:root");
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(
+            e.detail().contains("image group \"root\""),
+            "{}",
+            e.detail()
+        );
+        let s = security_config(&pod, &with_group, &image_with_user("1001:root")).expect("ok");
+        assert_eq!((s.uid, s.gid), (1001, 3000));
+        let s = security_config(&pod, &c, &image_with_user("1001")).expect("ok");
+        assert_eq!((s.uid, s.gid), (1001, 0));
+    }
+
+    #[test]
+    fn run_as_non_root_is_enforced_like_upstream() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "p".to_owned();
+        pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+            run_as_non_root: Some(true),
+            ..v1::PodSecurityContext::default()
+        }));
+        let c = v1::Container {
+            name: "c".to_owned(),
+            ..v1::Container::default()
+        };
+        for (user, ok) in [
+            ("", false),
+            ("0", false),
+            ("0:0", false),
+            ("root", false),
+            ("nginx", false),
+            ("1000", true),
+            ("65532:65532", true),
+        ] {
+            let r = security_config(&pod, &c, &image_with_user(user));
+            assert_eq!(r.is_ok(), ok, "image user {user:?}");
+            if let Err(e) = r {
+                assert_eq!(e.kind(), ErrorKind::Config);
+            }
+        }
+        let e = security_config(&pod, &c, &image_with_user("")).unwrap_err();
+        assert!(
+            e.detail().contains("image will run as root"),
+            "{}",
+            e.detail()
+        );
+        // Explicit runAsUser wins over the image, and 0 is refused.
+        let mut c2 = c.clone();
+        c2.security_context = Some(Box::new(v1::SecurityContext {
+            run_as_user: Some(0),
+            ..v1::SecurityContext::default()
+        }));
+        let e = security_config(&pod, &c2, &image_with_user("1000")).unwrap_err();
+        assert!(e.detail().contains("runAsUser breaks non-root policy"));
+        c2.security_context = Some(Box::new(v1::SecurityContext {
+            run_as_user: Some(1001),
+            ..v1::SecurityContext::default()
+        }));
+        assert_eq!(
+            security_config(&pod, &c2, &image_with_user("nginx"))
+                .unwrap()
+                .uid,
+            1001
+        );
+        // Container-level runAsNonRoot: false overrides the pod.
+        c2.security_context = Some(Box::new(v1::SecurityContext {
+            run_as_non_root: Some(false),
+            ..v1::SecurityContext::default()
+        }));
+        assert_eq!(
+            security_config(&pod, &c2, &image_with_user(""))
+                .unwrap()
+                .uid,
+            0
+        );
+    }
+}

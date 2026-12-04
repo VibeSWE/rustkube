@@ -1,0 +1,35 @@
+//! Single integration-test binary for `rk-kubelet` (all exit criteria of the
+//! `rk-kubelet-core` build-graph node).
+
+// Test-only: the harness futures embed a whole kubelet (default 2 MiB test
+// thread stacks), and helper items are `pub` inside private test modules.
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::large_futures,
+    unreachable_pub
+)]
+
+mod harness;
+
+mod containers;
+mod lifecycle;
+mod network;
+mod node_lease;
+mod probes;
+mod regressions;
+mod regressions_r10;
+mod regressions_r11;
+mod regressions_r12;
+mod regressions_r13;
+mod regressions_r14;
+mod regressions_r3;
+mod regressions_r4;
+mod regressions_r5;
+mod regressions_r6;
+mod regressions_r7;
+mod regressions_r8;
+mod regressions_r9;
+mod restart;
+mod termination;
+mod volumes;

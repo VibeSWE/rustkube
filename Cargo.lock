@@ -1709,6 +1709,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-kubelet"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "h2",
+ "http",
+ "rk-api-authentication",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-client-api",
+ "rk-cni",
+ "rk-informer",
+ "rk-mount",
+ "rk-projected",
+ "rk-wire",
+ "rustkube-oci",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "rk-meta-soa"
 version = "0.0.1"
 
@@ -1943,6 +1966,17 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "rustix 1.1.6",
+]
+
+[[package]]
+name = "rustkube-kubelet-rt"
+version = "0.0.1"
+dependencies = [
+ "rk-kubelet",
+ "rustix 1.1.6",
+ "rustkube-oci",
+ "rustkube-rt",
+ "tokio",
 ]
 
 [[package]]

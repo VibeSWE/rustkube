@@ -107,6 +107,8 @@ members = [
     "crates/rk-raft-spike",
     "crates/rk-wal-spike",
     "crates/rustkube-oci",
+    "crates/rk-kubelet",
+    "crates/rustkube-kubelet-rt",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
@@ -162,6 +164,8 @@ default-members = [
     "crates/rustkube-anchor",
     "crates/rustkube-oci",
     "crates/rustkube-rt",
+    "crates/rk-kubelet",
+    "crates/rustkube-kubelet-rt",
 ]
 
 [workspace.package]
@@ -216,6 +220,9 @@ rk-scheduler-core = { path = "crates/rk-scheduler-core" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
+rustkube-oci = { path = "crates/rustkube-oci" }
+rustkube-rt = { path = "crates/rustkube-rt" }
+rk-kubelet = { path = "crates/rk-kubelet" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)

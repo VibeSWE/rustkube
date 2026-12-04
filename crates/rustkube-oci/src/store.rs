@@ -10,6 +10,13 @@
 //!     `has_fallback_whiteouts`, `uncompressed_bytes`), written & fsynced inside the
 //!     staging directory BEFORE the single atomic `rename`
 //! * `manifests/<ref-platform-hash>.json` — atomic metadata records for pulled image references
+//! * `blob_diff_links/sha256/<blob-hex>` — durable **verified** JSON
+//!   [`VerifiedLayerDescriptor`] `(blob, diff_id, compression,
+//!   compressed_size)`, written atomically ONLY after the blob was
+//!   downloaded (size-checked), decompressed with exactly `compression`, and
+//!   `sha256(uncompressed) == diff_id` was verified (see
+//!   [`ImageStore::write_blob_diff_link`]). Legacy plain-text links are
+//!   treated as absent (fail closed: re-verify).
 //! * `tmp/` — `0o700` staging directory with `getrandom` nonces for atomic write + `fsync` + `rename` commits
 
 use std::fs::{self, File, OpenOptions};
@@ -23,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::digest::{Digest, Sha256Hasher};
 use crate::error::{Error, Result};
-use crate::manifest::{ImageConfig, Platform};
+use crate::manifest::{ImageConfig, LayerCompression, Platform};
 use crate::reference::ImageReference;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -52,9 +59,64 @@ impl PulledImage {
     }
 }
 
+/// Current [`StoredManifestRecord::record_version`]. Records below this
+/// version are cache misses on [`ImageStore::load_image`] so they are
+/// re-pulled and re-verified: pre-R8 records (`< 2`) carry no
+/// [`StoredManifestRecord::verified_layers`], and `2` (R8-era) records were
+/// written before the strict size + digest verification of every cached
+/// blob (their descriptors may record a wrong compressed size).
+pub const MANIFEST_RECORD_VERSION: u32 = 3;
+
+/// Format version of every `blob_diff_links/sha256/<blob>` record
+/// (`"version"` field). A link without it — plain-text (legacy) or the
+/// R8-era JSON body written before R9's strict size + digest verification
+/// (which could record `99` bytes for a `100`-byte blob) — or with any
+/// other version is NEVER a verified association: the layer is a cache
+/// miss and its blob is re-verified end to end.
+pub const BLOB_DIFF_LINK_VERSION: u32 = 3;
+
+const _: () = assert!(BLOB_DIFF_LINK_VERSION >= 3 && MANIFEST_RECORD_VERSION >= 3);
+
+/// A manifest layer whose compressed blob was verified end to end on this
+/// node: downloaded with exactly `compressed_size` bytes hashing to
+/// `blob_digest`, decompressed with `compression`, and the uncompressed
+/// stream hashed to `diff_id`.
+///
+/// Persisted both as the `blob_diff_links/sha256/<blob>` record and, in
+/// manifest order, on every [`StoredManifestRecord`]. Also the in-flight
+/// layer dedup key: two manifests differing in ANY field never share a
+/// verification.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct VerifiedLayerDescriptor {
+    /// Compressed (manifest descriptor) blob digest.
+    pub blob_digest: Digest,
+    /// Uncompressed layer digest (`rootfs.diff_ids[i]`).
+    pub diff_id: Digest,
+    /// Compression the blob was verified to decode with.
+    pub compression: LayerCompression,
+    /// Exact compressed byte size of the blob.
+    pub compressed_size: u64,
+}
+
+/// On-disk JSON body of `blob_diff_links/sha256/<blob>` (the blob digest is
+/// the file name).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlobDiffLinkRecord {
+    /// [`BLOB_DIFF_LINK_VERSION`]; required (pre-v3 records lack it).
+    version: u32,
+    diff_id: Digest,
+    compression: LayerCompression,
+    compressed_size: u64,
+}
+
 /// On-disk JSON record written atomically under `manifests/<key-hash>.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StoredManifestRecord {
+    /// Record schema version; see [`MANIFEST_RECORD_VERSION`]. Absent on
+    /// legacy (pre-R8) records, which deserialize as `0`.
+    #[serde(default)]
+    pub record_version: u32,
     /// Canonical image reference string.
     pub reference: String,
     /// Target platform (`os`/`architecture`/`variant`) for which this manifest was resolved.
@@ -66,6 +128,10 @@ pub struct StoredManifestRecord {
     pub config_digest: Digest,
     /// Ordered layer `diff_id` digests (base-first).
     pub diff_ids: Vec<Digest>,
+    /// Ordered (base-first) verified layer descriptors, one per `diff_ids`
+    /// entry. Absent on legacy records (⇒ cache miss on load).
+    #[serde(default)]
+    pub verified_layers: Vec<VerifiedLayerDescriptor>,
 }
 
 /// Generation-coupled metadata file (`layers/sha256/<hex>/meta.json`) written
@@ -162,6 +228,128 @@ impl ImageStore {
         self.root.join("manifests").join(format!("{ref_hash}.json"))
     }
 
+    /// Path to the verified `compressed blob -> diff_id` association record
+    /// (`<root>/blob_diff_links/sha256/<blob-hex>`).
+    #[must_use]
+    pub fn blob_diff_link_path(&self, blob_digest: Digest) -> PathBuf {
+        self.root
+            .join("blob_diff_links")
+            .join("sha256")
+            .join(blob_digest.hex())
+    }
+
+    /// Reads the verified `diff_id` recorded for compressed `blob_digest`.
+    ///
+    /// Returns `None` when no association exists or the record is malformed
+    /// or legacy (fail closed: the caller must download, decompress and
+    /// verify).
+    #[must_use]
+    pub fn read_blob_diff_link(&self, blob_digest: Digest) -> Option<Digest> {
+        self.read_verified_layer(blob_digest).map(|d| d.diff_id)
+    }
+
+    /// Reads the full verified descriptor recorded for compressed
+    /// `blob_digest`; `None` when absent, malformed, a legacy (plain-text
+    /// `diff_id`) record lacking compression and size, or any record whose
+    /// format version is not [`BLOB_DIFF_LINK_VERSION`] (e.g. an R8-era
+    /// link written before strict size verification).
+    #[must_use]
+    pub fn read_verified_layer(&self, blob_digest: Digest) -> Option<VerifiedLayerDescriptor> {
+        let raw = fs::read(self.blob_diff_link_path(blob_digest)).ok()?;
+        let rec: BlobDiffLinkRecord = serde_json::from_slice(&raw).ok()?;
+        if rec.version != BLOB_DIFF_LINK_VERSION {
+            return None;
+        }
+        Some(VerifiedLayerDescriptor {
+            blob_digest,
+            diff_id: rec.diff_id,
+            compression: rec.compression,
+            compressed_size: rec.compressed_size,
+        })
+    }
+
+    /// Atomically records that compressed `desc.blob_digest` (exactly
+    /// `desc.compressed_size` bytes) was verified to decompress with
+    /// `desc.compression` to `desc.diff_id`.
+    ///
+    /// Callers MUST only invoke this after the blob download (size + digest
+    /// checked) AND unpacking with `expected_diff_id = Some(diff_id)`
+    /// succeeded. Cache reuse of an unpacked `diff_id` keyed by a manifest's
+    /// layer descriptor requires this record to match in every field
+    /// ([`Self::cached_layer_for_blob`]).
+    pub fn write_blob_diff_link(&self, desc: &VerifiedLayerDescriptor) -> Result<PathBuf> {
+        let dst = self.blob_diff_link_path(desc.blob_digest);
+        if self.read_verified_layer(desc.blob_digest).as_ref() == Some(desc) {
+            return Ok(dst);
+        }
+        let body = serde_json::to_vec(&BlobDiffLinkRecord {
+            version: BLOB_DIFF_LINK_VERSION,
+            diff_id: desc.diff_id,
+            compression: desc.compression,
+            compressed_size: desc.compressed_size,
+        })
+        .map_err(|err| Error::store(None, format!("serialize blob diff link: {err}")))?;
+        let (mut tmp, mut file) = self.create_temp_file("blob-diff-link")?;
+        file.write_all(&body).map_err(|err| {
+            Error::io(
+                format!("write blob diff link {}", tmp.path().display()),
+                err,
+            )
+        })?;
+        file.sync_data().map_err(|err| {
+            Error::io(
+                format!("fsync blob diff link {}", tmp.path().display()),
+                err,
+            )
+        })?;
+        drop(file);
+        fs::rename(tmp.path(), &dst).map_err(|err| {
+            Error::io(
+                format!(
+                    "commit blob diff link {} -> {}",
+                    tmp.path().display(),
+                    dst.display()
+                ),
+                err,
+            )
+        })?;
+        tmp.disarm();
+        sync_parent_dir(&dst)?;
+        Ok(dst)
+    }
+
+    /// Cache lookup for a manifest layer descriptor.
+    ///
+    /// Requires BOTH a valid committed `diff_id` bundle satisfying
+    /// `require_privileged` ([`Self::cached_layer_for_mode`]) AND a verified
+    /// association record for `desc.blob_digest` matching `desc` in EVERY
+    /// field (`diff_id`, `compression`, `compressed_size`). Any mismatch is a
+    /// cache miss: an inconsistent manifest (wrong diff_id, media type, or
+    /// descriptor size) must fail identically on cold and warm nodes.
+    ///
+    /// When the compressed blob is still present in the store, its true
+    /// on-disk length must also equal `desc.compressed_size` (anything other
+    /// than a regular file of exactly that length is a miss, so the blob is
+    /// re-verified); an absent blob relies on the [`BLOB_DIFF_LINK_VERSION`]
+    /// link alone, which is only ever written after strict size + digest
+    /// verification.
+    #[must_use]
+    pub fn cached_layer_for_blob(
+        &self,
+        desc: &VerifiedLayerDescriptor,
+        require_privileged: bool,
+    ) -> Option<(PathBuf, LayerMeta)> {
+        if self.read_verified_layer(desc.blob_digest).as_ref() != Some(desc) {
+            return None;
+        }
+        match fs::symlink_metadata(self.blob_path(desc.blob_digest)) {
+            Ok(meta) if meta.is_file() && meta.len() == desc.compressed_size => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => return None,
+        }
+        self.cached_layer_for_mode(desc.diff_id, require_privileged)
+    }
+
     /// Path to the private `0o700` temporary staging directory.
     #[must_use]
     pub fn tmp_dir(&self) -> PathBuf {
@@ -249,6 +437,74 @@ impl ImageStore {
         Ok(data)
     }
 
+    /// Re-verifies a blob already present in the content store before it is
+    /// reused without a matching verified descriptor.
+    ///
+    /// Opens the blob once (`O_NOFOLLOW`; non-regular files are a miss),
+    /// checks its length, then streams the **open descriptor** through
+    /// SHA-256. Returns:
+    /// * `Ok(None)` — absent, not a regular file, an on-disk length that
+    ///   exceeds `max_bytes` or differs from `expected_size` (truncated or
+    ///   oversized), or bytes that no longer hash to `digest`: a corrupt
+    ///   local cache entry is a **miss**, never a terminal error — the caller
+    ///   re-downloads it (the registry download enforces `expected_size` and
+    ///   `max_bytes` on the bytes actually received, so a descriptor
+    ///   declaring the wrong size is still rejected exactly like a cold
+    ///   download), and [`Self::commit_blob`] replaces the bad file;
+    /// * `Ok(Some((path, len)))` — intact, `len <= max_bytes`, and `len`
+    ///   equals `expected_size` when given;
+    /// * `Err` — only I/O failures while reading an open regular file.
+    pub fn verify_cached_blob(
+        &self,
+        digest: Digest,
+        expected_size: Option<u64>,
+        max_bytes: u64,
+    ) -> Result<Option<(PathBuf, u64)>> {
+        let path = self.blob_path(digest);
+        let Ok(mut file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc_o_nofollow_nonblock())
+            .open(&path)
+        else {
+            return Ok(None);
+        };
+        let meta = file
+            .metadata()
+            .map_err(|err| Error::io(format!("stat blob {}", path.display()), err))?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let len = meta.len();
+        if len > max_bytes || expected_size.is_some_and(|exp| len != exp) {
+            // Truncated / oversized local copy: corrupt cache entry, never
+            // proof that the descriptor is wrong. Re-download.
+            return Ok(None);
+        }
+        let mut hasher = Sha256Hasher::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut read_total: u64 = 0;
+        loop {
+            let n = file.read(&mut buf).map_err(|err| {
+                Error::io(format!("read blob {} for verify", path.display()), err)
+            })?;
+            if n == 0 {
+                break;
+            }
+            read_total = read_total.saturating_add(n as u64);
+            if read_total > len {
+                // Grew underneath us: not the immutable blob we stat'ed.
+                return Ok(None);
+            }
+            if let Some(slice) = buf.get(..n) {
+                hasher.update(slice);
+            }
+        }
+        if read_total != len || hasher.finalize() != digest {
+            return Ok(None);
+        }
+        Ok(Some((path, len)))
+    }
+
     /// Creates a private (`0o600`) temporary file inside `<root>/tmp/` guarded by RAII cleanup.
     pub fn create_temp_file(&self, prefix: &str) -> Result<(TempFileGuard, File)> {
         let path = self.unique_tmp_path(prefix);
@@ -274,11 +530,17 @@ impl ImageStore {
 
     /// Atomically commits a staged, already-verified temporary blob file to `blobs/sha256/<hex>`.
     ///
-    /// If a file already exists at the destination, verifies its SHA-256 digest
-    /// before reusing it; if corrupted on disk, atomically replaces it with `tmp`.
+    /// If a file already exists at the destination, it is reused only when it
+    /// is a regular file of exactly the verified `tmp` length that hashes to
+    /// `digest`; anything else — a symlink or other non-regular file, an
+    /// oversized (e.g. huge sparse) or truncated file — is atomically
+    /// replaced with `tmp` WITHOUT ever being hashed.
     pub fn commit_blob(&self, mut tmp: TempFileGuard, digest: Digest) -> Result<PathBuf> {
         let dst = self.blob_path(digest);
-        if dst.is_file() && verify_file_digest(&dst, digest).unwrap_or(false) {
+        let verified_len = fs::metadata(tmp.path())
+            .map_err(|err| Error::io(format!("stat temp blob {}", tmp.path().display()), err))?
+            .len();
+        if existing_blob_intact(&dst, digest, verified_len) {
             // Existing blob verified intact; drop temp file cleanly.
             drop(tmp);
             return Ok(dst);
@@ -304,7 +566,7 @@ impl ImageStore {
             ));
         }
         let dst = self.blob_path(digest);
-        if dst.is_file() && verify_file_digest(&dst, digest).unwrap_or(false) {
+        if existing_blob_intact(&dst, digest, bytes.len() as u64) {
             return Ok(dst);
         }
         let (tmp, mut file) = self.create_temp_file("blob")?;
@@ -480,6 +742,77 @@ impl ImageStore {
         }
     }
 
+    /// Loads a previously pulled image of `reference` for `platform` from the
+    /// on-disk store (manifest record → verified config blob → every committed
+    /// layer bundle), so locally cached images survive a process restart.
+    ///
+    /// Returns `Ok(None)` when the record is absent, unparsable, refers to a
+    /// different reference, is a legacy record without verified layer
+    /// descriptors ([`MANIFEST_RECORD_VERSION`]), or any blob / layer /
+    /// verified `blob_diff_links` entry is missing or disagrees with the
+    /// persisted descriptor (fail closed: the caller re-pulls and
+    /// re-verifies).
+    ///
+    /// # Errors
+    /// I/O failures other than `NotFound`, and config-blob parse failures.
+    pub fn load_image(
+        &self,
+        reference: &ImageReference,
+        platform: &Platform,
+    ) -> Result<Option<PulledImage>> {
+        let key = crate::pull::platform_record_key(reference, platform);
+        let path = self.manifest_record_path(&key);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(Error::io(
+                    format!("read manifest record {}", path.display()),
+                    err,
+                ));
+            }
+        };
+        let Ok(record) = serde_json::from_slice::<StoredManifestRecord>(&raw) else {
+            return Ok(None);
+        };
+        if record.reference != reference.canonical() || !self.has_blob(record.config_digest) {
+            return Ok(None);
+        }
+        let config_bytes = self.read_blob_bounded(
+            record.config_digest,
+            crate::registry::DEFAULT_MAX_CONFIG_BYTES,
+        )?;
+        let config = crate::manifest::parse_image_config(&config_bytes)?;
+        if config.rootfs.diff_ids != record.diff_ids {
+            return Ok(None);
+        }
+        // Legacy (pre-R8) records carry no verified layer descriptors: they
+        // may describe an image whose blobs were never checked against their
+        // diff_ids, so they never survive a restart as a cache hit.
+        if record.record_version < MANIFEST_RECORD_VERSION
+            || record.verified_layers.len() != record.diff_ids.len()
+        {
+            return Ok(None);
+        }
+        let mut layer_dirs = Vec::with_capacity(record.diff_ids.len());
+        for (desc, diff_id) in record.verified_layers.iter().zip(&record.diff_ids) {
+            if desc.diff_id != *diff_id {
+                return Ok(None);
+            }
+            match self.cached_layer_for_blob(desc, false) {
+                Some((dir, _)) => layer_dirs.push(dir),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(PulledImage {
+            reference: reference.clone(),
+            manifest_digest: record.manifest_digest,
+            config_digest: record.config_digest,
+            config,
+            layer_dirs,
+        }))
+    }
+
     /// Atomically writes a [`StoredManifestRecord`] to `manifests/<key-hash>.json`.
     pub fn write_manifest_record(
         &self,
@@ -526,6 +859,8 @@ impl ImageStore {
             self.root.join("layers"),
             self.root.join("layers/sha256"),
             self.root.join("manifests"),
+            self.root.join("blob_diff_links"),
+            self.root.join("blob_diff_links/sha256"),
             self.tmp_dir(),
         ];
         for dir in &dirs {
@@ -568,25 +903,83 @@ fn random_nonce_u64() -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// `O_NOFOLLOW | O_NONBLOCK` for [`OpenOptionsExt::custom_flags`]: a cache
+/// probe never follows a planted symlink nor blocks on a FIFO.
+fn libc_o_nofollow_nonblock() -> i32 {
+    i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0)
+}
+
+/// Enforces a blob's **true** on-disk length against `max_bytes` and the
+/// caller's descriptor `expected_size` (every caller, including in-flight
+/// singleflight followers and warm-cache hits, validates its own limits).
+pub(crate) fn check_blob_len(
+    digest: Digest,
+    actual: u64,
+    expected_size: Option<u64>,
+    max_bytes: u64,
+) -> Result<()> {
+    if actual > max_bytes {
+        return Err(Error::size_limit_exceeded(
+            format!("blob {digest}"),
+            max_bytes,
+            actual,
+        ));
+    }
+    if let Some(exp) = expected_size {
+        if actual != exp {
+            return Err(Error::size_limit_exceeded(
+                format!("blob {digest} size mismatch"),
+                exp,
+                actual,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Streams a file on disk through SHA-256 (64 KiB stack/heap chunk) and returns
 /// `true` iff its exact digest matches `expected`.
-fn verify_file_digest(path: &Path, expected: Digest) -> Result<bool> {
-    let mut file = File::open(path)
-        .map_err(|err| Error::io(format!("open blob {} for verify", path.display()), err))?;
+/// `true` only when `path` is a regular file (opened `O_NOFOLLOW`, checked
+/// on the open descriptor) of exactly `verified_len` bytes whose content
+/// hashes to `expected`.
+///
+/// The type and length are inspected FIRST: a symlink / non-regular file or
+/// a file of any other length (e.g. a huge sparse file planted at the blob
+/// path) is never read at all, so replacing it costs O(1), never a hash of
+/// the whole file. At most `verified_len + 1` bytes are ever read (a file
+/// growing underneath the check is not intact). Any I/O error is `false`
+/// (the caller atomically replaces the file with its verified copy).
+fn existing_blob_intact(path: &Path, expected: Digest, verified_len: u64) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_o_nofollow_nonblock())
+        .open(path)
+    else {
+        return false;
+    };
+    match file.metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == verified_len => {}
+        _ => return false,
+    }
+    let mut limited = file.take(verified_len.saturating_add(1));
     let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut read_total: u64 = 0;
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|err| Error::io(format!("read blob {} for verify", path.display()), err))?;
-        if n == 0 {
-            break;
+        let n = match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        read_total = read_total.saturating_add(n as u64);
+        if read_total > verified_len {
+            return false;
         }
         if let Some(slice) = buf.get(..n) {
             hasher.update(slice);
         }
     }
-    Ok(hasher.finalize() == expected)
+    read_total == verified_len && hasher.finalize() == expected
 }
 
 /// Iteratively (non-recursively) `fsync`s all directories inside `root`
@@ -752,5 +1145,168 @@ fn make_tree_writable_best_effort(root: &Path) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn load_image_reads_persisted_record_and_fails_closed_on_missing_layers() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-oci-load-{}-{}",
+            std::process::id(),
+            random_nonce_u64()
+        ));
+        let store = ImageStore::open(&root).expect("open");
+        let reference = ImageReference::parse("registry.local/app:1.0").expect("ref");
+        let platform = Platform::host_linux();
+        assert!(
+            store
+                .load_image(&reference, &platform)
+                .expect("absent")
+                .is_none()
+        );
+
+        let diff_id = Digest::sha256(b"layer-0");
+        let config = format!(
+            "{{\"architecture\":\"{}\",\"os\":\"linux\",\"config\":{{\"User\":\"1000:1000\"}},\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"{diff_id}\"]}}}}",
+            platform.architecture
+        );
+        let config_digest = Digest::sha256(config.as_bytes());
+        store
+            .write_blob_bytes(config_digest, config.as_bytes())
+            .expect("config blob");
+        let layer = VerifiedLayerDescriptor {
+            blob_digest: Digest::sha256(b"blob-0"),
+            diff_id,
+            compression: LayerCompression::Gzip,
+            compressed_size: 6,
+        };
+        let record = StoredManifestRecord {
+            record_version: MANIFEST_RECORD_VERSION,
+            reference: reference.canonical(),
+            platform: Some(platform.clone()),
+            manifest_digest: Digest::sha256(b"manifest"),
+            config_digest,
+            diff_ids: vec![diff_id],
+            verified_layers: vec![layer],
+        };
+        store
+            .write_manifest_record(
+                &crate::pull::platform_record_key(&reference, &platform),
+                &record,
+            )
+            .expect("record");
+        assert!(
+            store
+                .load_image(&reference, &platform)
+                .expect("load")
+                .is_none(),
+            "a missing layer bundle fails closed"
+        );
+
+        let bundle = store.layer_dir(diff_id);
+        fs::create_dir_all(bundle.join("rootfs")).expect("rootfs");
+        let meta = LayerMeta {
+            privileged: false,
+            has_fallback_whiteouts: false,
+            uncompressed_bytes: 1,
+        };
+        fs::write(
+            store.layer_meta_path(diff_id),
+            meta.to_json_bytes().expect("meta"),
+        )
+        .expect("meta.json");
+        assert!(
+            store
+                .load_image(&reference, &platform)
+                .expect("load")
+                .is_none(),
+            "a layer without a verified blob_diff_links entry fails closed"
+        );
+        store.write_blob_diff_link(&layer).expect("link");
+        let img = store
+            .load_image(&reference, &platform)
+            .expect("load")
+            .expect("present after restart");
+        assert_eq!(img.manifest_digest, record.manifest_digest);
+        assert_eq!(img.layer_dirs, vec![store.layer_rootfs_dir(diff_id)]);
+        assert_eq!(
+            img.config.config.and_then(|c| c.user).as_deref(),
+            Some("1000:1000")
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// R10 P2-5: a huge (1 GiB sparse) file at a blob's cache path is never
+    /// hashed before being replaced by the verified small download: its
+    /// length differs from the verified length, so `commit_blob` and
+    /// `write_blob_bytes` replace it in O(1). A symlink there is replaced
+    /// too (never followed), and an intact same-length blob is reused.
+    #[test]
+    fn commit_blob_replaces_oversized_sparse_file_without_hashing_it() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-oci-sparse-{}-{}",
+            std::process::id(),
+            random_nonce_u64()
+        ));
+        let store = ImageStore::open(&root).expect("open");
+        let bytes = b"small valid blob";
+        let digest = Digest::sha256(bytes);
+        let dst = store.blob_path(digest);
+        let plant_sparse = || {
+            let f = File::create(&dst).expect("plant");
+            f.set_len(1 << 30).expect("1 GiB sparse");
+        };
+
+        plant_sparse();
+        let (tmp, mut file) = store.create_temp_file("blob").expect("tmp");
+        file.write_all(bytes).expect("write");
+        drop(file);
+        let start = std::time::Instant::now();
+        let path = store.commit_blob(tmp, digest).expect("commit");
+        let took = start.elapsed();
+        assert_eq!(path, dst);
+        assert_eq!(fs::read(&dst).expect("read"), bytes);
+        assert!(
+            took < std::time::Duration::from_millis(500),
+            "never hashed the 1 GiB file: {took:?}"
+        );
+
+        plant_sparse();
+        let start = std::time::Instant::now();
+        store
+            .write_blob_bytes(digest, bytes)
+            .expect("write_blob_bytes");
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(fs::read(&dst).expect("read"), bytes);
+
+        // A symlink at the blob path (even to an intact copy) is replaced.
+        let elsewhere = root.join("elsewhere");
+        fs::write(&elsewhere, bytes).expect("elsewhere");
+        fs::remove_file(&dst).expect("rm");
+        std::os::unix::fs::symlink(&elsewhere, &dst).expect("symlink");
+        store
+            .write_blob_bytes(digest, bytes)
+            .expect("replace symlink");
+        assert!(
+            fs::symlink_metadata(&dst).expect("lstat").is_file(),
+            "symlink replaced by a regular file"
+        );
+
+        // Same-length corrupt content is hashed and replaced; intact reused.
+        fs::write(&dst, b"SMALL VALID BLOB").expect("same-length corrupt");
+        store.write_blob_bytes(digest, bytes).expect("heal");
+        assert_eq!(fs::read(&dst).expect("read"), bytes);
+        let (tmp, mut file) = store.create_temp_file("blob").expect("tmp");
+        file.write_all(bytes).expect("write");
+        drop(file);
+        let tmp_path = tmp.path().to_path_buf();
+        store.commit_blob(tmp, digest).expect("reuse");
+        assert!(!tmp_path.exists(), "losing temp file cleaned up");
+        assert_eq!(fs::read(&dst).expect("read"), bytes);
+        fs::remove_dir_all(&root).ok();
     }
 }

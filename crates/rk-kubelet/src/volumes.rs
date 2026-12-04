@@ -1,0 +1,1655 @@
+//! Phase-1 volumes: `emptyDir` (disk / `Memory` + `sizeLimit`), `hostPath`,
+//! `configMap`, `secret`, `downwardAPI` and `projected` (`serviceAccountToken`,
+//! `configMap`, `secret`, `downwardAPI`) with `items`, `defaultMode`, per-item
+//! `mode`, `optional`, and container `subPath` / `readOnly` mounts.
+//!
+//! The pipeline is split so the policy is pure and testable:
+//! 1. [`fetch_volume_sources`] (async, `RkClient`): ConfigMaps, Secrets and
+//!    bound service-account tokens referenced by the pod.
+//! 2. [`plan_volumes`] (pure): `rk-projected` payload builders → [`VolumePlan`]s.
+//! 3. [`VolumeManager::setup`] (sync, fd-only `rk-projected` / `rk-mount`):
+//!    materialises the plans under `<root>/pods/<uid>/volumes/<name>`.
+//! 4. [`container_mounts`] (pure): `volumeMounts` → runtime [`Mount`]s.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use rk_api_authentication::{BoundObjectReference, TokenRequest, TokenRequestSpec};
+use rk_api_core::core_v1 as v1;
+use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient};
+use rk_projected::{
+    ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DEFAULT_TOKEN_EXPIRATION_SECONDS,
+    DownwardApiField, DownwardApiItem, KeyToPath, Payload, PodMetadata, ProjectionSource,
+    SecretData, SecretProjection, ServiceAccountTokenProjection,
+};
+
+use crate::api::{ConfigMapObj, SecretObj, TokenRequestObj, Typed, time_to_system};
+use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::runtime::{Mount, VolumeHandle};
+
+/// What to materialise for one pod volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VolumeKind {
+    /// `emptyDir`.
+    EmptyDir {
+        /// `medium: Memory` (tmpfs).
+        memory: bool,
+        /// `sizeLimit` bytes.
+        size_limit: Option<u64>,
+    },
+    /// `hostPath`.
+    HostPath {
+        /// Host path.
+        path: String,
+        /// `type` (`""`, `Directory`, `DirectoryOrCreate`, `File`, …).
+        type_: String,
+    },
+    /// Atomic `..data` payload volume (`configMap` / `secret` / `downwardAPI` / `projected`).
+    Payload {
+        /// Source plugin (`configMap`, `secret`, `downwardAPI`, `projected`).
+        plugin: &'static str,
+        /// Files to project.
+        payload: Payload,
+        /// tmpfs-backed (Secret / token bytes never reach disk).
+        memory: bool,
+    },
+}
+
+/// One planned volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumePlan {
+    /// Volume name.
+    pub name: String,
+    /// Kind.
+    pub kind: VolumeKind,
+}
+
+/// Materialised pod volumes: volume name → host path + pinned handle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PodVolumes {
+    /// Host paths (diagnostics).
+    pub paths: BTreeMap<String, PathBuf>,
+    /// Pinned `O_PATH` handles on each volume root, taken (and type-checked
+    /// for `hostPath`) at setup time; binds resolve `subPath` beneath these.
+    pub handles: BTreeMap<String, VolumeHandle>,
+}
+
+/// Volume materialisation boundary (synchronous, fd-only filesystem work).
+pub trait VolumeManager: Send + Sync + 'static {
+    /// Sets up (idempotently) every planned volume of `pod_uid`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes>;
+    /// Tears down every volume of `pod_uid` and its pod directory (idempotent).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn teardown(&self, pod_uid: &str) -> Result<()>;
+    /// Pod UIDs that still own a volume directory (orphan sweep after restart).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn list_pods(&self) -> Result<Vec<String>>;
+}
+
+/// Lifetime facts of one bound service-account token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TokenLifetime {
+    /// `status.expirationTimestamp` from the `TokenRequest` response.
+    pub expires: SystemTime,
+    /// When the kubelet must request a fresh token (upstream
+    /// `token_manager.go` `requiresRefresh`: 80 % of the *granted* TTL
+    /// elapsed, the TTL capped at 24 h).
+    pub refresh_at: SystemTime,
+}
+
+/// Upstream `maxTTL`: tokens are refreshed at least daily.
+pub const TOKEN_MAX_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Refresh deadline of a token issued at `issued_at` that expires at
+/// `expires` (the server's `status.expirationTimestamp`).
+///
+/// The deadline follows the **granted** lifetime (`expires - issued_at`,
+/// clamped to [`TOKEN_MAX_TTL`]), never the requested `expirationSeconds`:
+/// a server granting 1 h for a 24 h request is refreshed after 48 min, not
+/// after a deadline already in the past.
+#[must_use]
+pub fn token_refresh_at(issued_at: SystemTime, expires: SystemTime) -> SystemTime {
+    let granted = expires
+        .duration_since(issued_at)
+        .unwrap_or(Duration::ZERO)
+        .min(TOKEN_MAX_TTL);
+    issued_at + granted.mul_f64(0.8)
+}
+
+/// API objects referenced by a pod's volumes and container environment.
+#[derive(Clone, Debug, Default)]
+pub struct VolumeSources {
+    /// ConfigMaps by name (`None` = not found).
+    pub config_maps: BTreeMap<String, Option<ConfigMapData>>,
+    /// Secrets by name (`None` = not found).
+    pub secrets: BTreeMap<String, Option<SecretData>>,
+    /// Bound tokens by `(audience, expirationSeconds)`.
+    pub tokens: BTreeMap<(String, i64), Vec<u8>>,
+    /// Lifetime of each token in [`Self::tokens`].
+    pub token_lifetimes: BTreeMap<(String, i64), TokenLifetime>,
+}
+
+impl VolumeSources {
+    /// Earliest token refresh deadline (`None` = no projected tokens).
+    #[must_use]
+    pub fn next_token_refresh(&self) -> Option<SystemTime> {
+        self.token_lifetimes.values().map(|l| l.refresh_at).min()
+    }
+}
+
+/// Converts an API ConfigMap into `rk-projected` data.
+#[must_use]
+pub fn config_map_data(cm: &v1::ConfigMap) -> ConfigMapData {
+    ConfigMapData {
+        data: cm.data.clone().unwrap_or_default(),
+        binary_data: cm
+            .binary_data
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
+            .collect(),
+    }
+}
+
+/// Converts an API Secret into `rk-projected` data (`stringData` merged).
+#[must_use]
+pub fn secret_data(s: &v1::Secret) -> SecretData {
+    let mut data: BTreeMap<String, Vec<u8>> = s
+        .data
+        .iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
+        .collect();
+    for (k, v) in s.string_data.iter().flatten() {
+        data.insert(k.clone(), v.as_bytes().to_vec());
+    }
+    SecretData { data }
+}
+
+/// Every ConfigMap / Secret / token the pod's volumes and env reference.
+fn referenced(pod: &v1::Pod) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<(String, i64)>) {
+    let (mut cms, mut secrets, mut tokens) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for vol in &pod.spec.volumes {
+        let src = &vol.volume_source;
+        if let Some(cm) = &src.config_map {
+            cms.insert(cm.local_object_reference.name.clone());
+        }
+        if let Some(s) = &src.secret {
+            secrets.insert(s.secret_name.clone());
+        }
+        if let Some(p) = &src.projected {
+            for proj in p.sources.iter().flatten() {
+                if let Some(cm) = &proj.config_map {
+                    cms.insert(cm.local_object_reference.name.clone());
+                }
+                if let Some(s) = &proj.secret {
+                    secrets.insert(s.local_object_reference.name.clone());
+                }
+                if let Some(t) = &proj.service_account_token {
+                    let exp = t
+                        .expiration_seconds
+                        .unwrap_or(DEFAULT_TOKEN_EXPIRATION_SECONDS);
+                    tokens.insert((t.audience.clone(), exp));
+                }
+            }
+        }
+    }
+    // `env[].valueFrom` / `envFrom` references of every container.
+    let all = pod
+        .spec
+        .init_containers
+        .iter()
+        .chain(pod.spec.containers.iter().flatten());
+    for c in all {
+        for e in &c.env {
+            if let Some(vf) = &e.value_from {
+                if let Some(r) = &vf.config_map_key_ref {
+                    cms.insert(r.local_object_reference.name.clone());
+                }
+                if let Some(r) = &vf.secret_key_ref {
+                    secrets.insert(r.local_object_reference.name.clone());
+                }
+            }
+        }
+        for ef in &c.env_from {
+            if let Some(r) = &ef.config_map_ref {
+                cms.insert(r.local_object_reference.name.clone());
+            }
+            if let Some(r) = &ef.secret_ref {
+                secrets.insert(r.local_object_reference.name.clone());
+            }
+        }
+    }
+    (cms, secrets, tokens)
+}
+
+/// Fetches every ConfigMap / Secret / bound token the pod's volumes and
+/// container environment (`valueFrom`, `envFrom`) reference.
+///
+/// Tokens in `prev` whose refresh deadline is still ahead of `now` are
+/// reused; the rest are re-requested (`TokenRequest`), recording the
+/// response's `expirationTimestamp`.
+///
+/// # Errors
+/// [`ErrorKind::Api`] for non-404 API failures.
+pub async fn fetch_volume_sources<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pod: &v1::Pod,
+    prev: Option<&VolumeSources>,
+    now: SystemTime,
+) -> Result<VolumeSources> {
+    fetch_volume_sources_with(client, ctx, pod, prev, now, true).await
+}
+
+/// [`fetch_volume_sources`] with explicit token handling: with
+/// `refresh_tokens == false` every token present in `prev` is reused as-is
+/// (whatever its deadline) — used when only ConfigMaps / Secrets must be
+/// re-read, so a token is never refreshed without being materialised.
+///
+/// # Errors
+/// [`ErrorKind::Api`] for non-404 API failures.
+pub async fn fetch_volume_sources_with<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pod: &v1::Pod,
+    prev: Option<&VolumeSources>,
+    now: SystemTime,
+    refresh_tokens: bool,
+) -> Result<VolumeSources> {
+    let (cms, secrets, tokens) = referenced(pod);
+    let ns = pod.metadata.namespace.as_str();
+    let mut out = VolumeSources::default();
+    for name in cms {
+        let got = client
+            .get_typed::<ConfigMapObj>(
+                ctx,
+                NamespaceScope::namespaced(ns),
+                &name,
+                &GetOptions::default(),
+            )
+            .await;
+        match got {
+            Ok(cm) => {
+                out.config_maps.insert(name, Some(config_map_data(&cm)));
+            }
+            Err(e) if e.is_not_found() => {
+                out.config_maps.insert(name, None);
+            }
+            Err(e) => return Err(Error::api("get configmap", e)),
+        }
+    }
+    for name in secrets {
+        let got = client
+            .get_typed::<SecretObj>(
+                ctx,
+                NamespaceScope::namespaced(ns),
+                &name,
+                &GetOptions::default(),
+            )
+            .await;
+        match got {
+            Ok(s) => {
+                out.secrets.insert(name, Some(secret_data(&s)));
+            }
+            Err(e) if e.is_not_found() => {
+                out.secrets.insert(name, None);
+            }
+            Err(e) => return Err(Error::api("get secret", e)),
+        }
+    }
+    let sa = if pod.spec.service_account_name.is_empty() {
+        "default"
+    } else {
+        pod.spec.service_account_name.as_str()
+    };
+    for (audience, exp) in tokens {
+        let key = (audience.clone(), exp);
+        if let Some(p) = prev {
+            if let (Some(tok), Some(life)) = (p.tokens.get(&key), p.token_lifetimes.get(&key)) {
+                if !refresh_tokens || now < life.refresh_at {
+                    out.tokens.insert(key.clone(), tok.clone());
+                    out.token_lifetimes.insert(key, *life);
+                    continue;
+                }
+            }
+        }
+        let req = Typed(TokenRequest {
+            spec: TokenRequestSpec {
+                audiences: (!audience.is_empty()).then(|| vec![audience.clone()]),
+                expiration_seconds: Some(exp),
+                bound_object_ref: Some(Box::new(BoundObjectReference {
+                    kind: "Pod".to_owned(),
+                    api_version: "v1".to_owned(),
+                    name: pod.metadata.name.clone(),
+                    uid: pod.metadata.uid.clone(),
+                })),
+                ..TokenRequestSpec::default()
+            },
+            ..TokenRequest::default()
+        });
+        let resp: TokenRequestObj = client
+            .create_token(ctx, ns, sa, &req, &CreateOptions::default())
+            .await
+            .map_err(|e| Error::api("create serviceaccount token", e))?;
+        let expires = time_to_system(&resp.0.status.expiration_timestamp)
+            .unwrap_or_else(|| now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
+        out.token_lifetimes.insert(
+            key.clone(),
+            TokenLifetime {
+                expires,
+                refresh_at: token_refresh_at(now, expires),
+            },
+        );
+        out.tokens.insert(key, resp.0.status.token.into_bytes());
+    }
+    Ok(out)
+}
+
+/// Volumes whose contents the kubelet owns (`secret`, `configMap`,
+/// `downwardAPI`, `projected`): always bound read-only, whatever
+/// `volumeMounts[].readOnly` says (upstream forces these plugins read-only).
+#[must_use]
+pub fn forced_read_only(pod: &v1::Pod) -> BTreeSet<String> {
+    pod.spec
+        .volumes
+        .iter()
+        .filter(|v| {
+            let s = &v.volume_source;
+            s.secret.is_some()
+                || s.config_map.is_some()
+                || s.downward_api.is_some()
+                || s.projected.is_some()
+        })
+        .map(|v| v.name.clone())
+        .collect()
+}
+
+fn mode_of(m: Option<i32>) -> Option<u32> {
+    m.and_then(|m| u32::try_from(m).ok())
+}
+
+fn default_mode(m: Option<i32>) -> u32 {
+    mode_of(m).unwrap_or(DEFAULT_MODE)
+}
+
+fn key_to_paths(items: &[v1::KeyToPath]) -> Vec<KeyToPath> {
+    items
+        .iter()
+        .map(|i| KeyToPath {
+            key: i.key.clone(),
+            path: i.path.clone(),
+            mode: mode_of(i.mode),
+        })
+        .collect()
+}
+
+fn downward_items(
+    pod: &v1::Pod,
+    files: &[v1::DownwardAPIVolumeFile],
+    facts: &PodRuntimeFacts,
+) -> Result<Vec<DownwardApiItem>> {
+    files
+        .iter()
+        .map(|f| {
+            let field = if let Some(fr) = &f.field_ref {
+                match fr.field_path.as_str() {
+                    "metadata.name" => DownwardApiField::Name,
+                    "metadata.namespace" => DownwardApiField::Namespace,
+                    "metadata.uid" => DownwardApiField::Uid,
+                    "metadata.labels" => DownwardApiField::Labels,
+                    "metadata.annotations" => DownwardApiField::Annotations,
+                    other => {
+                        DownwardApiField::Resolved(field_ref_value(pod, other, facts)?.into_bytes())
+                    }
+                }
+            } else if let Some(rf) = &f.resource_field_ref {
+                DownwardApiField::Resolved(resource_field_value(pod, "", rf, facts)?.into_bytes())
+            } else {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!("downwardAPI item {:?} has no source", f.path),
+                ));
+            };
+            Ok(DownwardApiItem {
+                path: f.path.clone(),
+                field,
+                mode: mode_of(f.mode),
+            })
+        })
+        .collect()
+}
+
+fn pod_metadata(pod: &v1::Pod) -> PodMetadata {
+    PodMetadata {
+        name: pod.metadata.name.clone(),
+        namespace: pod.metadata.namespace.clone(),
+        uid: pod.metadata.uid.clone(),
+        labels: pod.metadata.labels.clone().unwrap_or_default(),
+        annotations: pod.metadata.annotations.clone().unwrap_or_default(),
+    }
+}
+
+fn vol_err(name: &str, e: &rk_projected::Error) -> Error {
+    err(ErrorKind::Volume, format!("volume {name:?}: {e}"))
+}
+
+fn fs_user(pod: &v1::Pod) -> Option<u32> {
+    pod.spec
+        .security_context
+        .as_ref()
+        .and_then(|s| s.run_as_user)
+        .and_then(|u| u32::try_from(u).ok())
+}
+
+fn fs_group(pod: &v1::Pod) -> Option<u32> {
+    pod.spec
+        .security_context
+        .as_ref()
+        .and_then(|s| s.fs_group)
+        .and_then(|g| u32::try_from(g).ok())
+}
+
+fn plan_projected(
+    pod: &v1::Pod,
+    name: &str,
+    p: &v1::ProjectedVolumeSource,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+) -> Result<Payload> {
+    let meta = pod_metadata(pod);
+    // Owned backing storage that the borrowed `ProjectionSource`s point into.
+    struct Owned {
+        items: Vec<KeyToPath>,
+        dapi: Vec<DownwardApiItem>,
+        token: Option<(ServiceAccountTokenProjection, Vec<u8>)>,
+    }
+    let mut owned = Vec::new();
+    for proj in p.sources.iter().flatten() {
+        let mut o = Owned {
+            items: Vec::new(),
+            dapi: Vec::new(),
+            token: None,
+        };
+        if let Some(cm) = &proj.config_map {
+            o.items = key_to_paths(&cm.items);
+        } else if let Some(s) = &proj.secret {
+            o.items = key_to_paths(&s.items);
+        } else if let Some(d) = &proj.downward_api {
+            o.dapi = downward_items(pod, &d.items, facts)?;
+        } else if let Some(t) = &proj.service_account_token {
+            let exp = t
+                .expiration_seconds
+                .unwrap_or(DEFAULT_TOKEN_EXPIRATION_SECONDS);
+            let token = sources
+                .tokens
+                .get(&(t.audience.clone(), exp))
+                .cloned()
+                .ok_or_else(|| err(ErrorKind::Volume, "service account token not fetched"))?;
+            o.token = Some((
+                ServiceAccountTokenProjection {
+                    path: t.path.clone(),
+                    audience: (!t.audience.is_empty()).then(|| t.audience.clone()),
+                    expiration_seconds: exp,
+                },
+                token,
+            ));
+        }
+        owned.push(o);
+    }
+    let fsu = fs_user(pod);
+    let fsg = fs_group(pod);
+    let mut srcs = Vec::new();
+    for (proj, o) in p.sources.iter().flatten().zip(&owned) {
+        if let Some(cm) = &proj.config_map {
+            let name = cm.local_object_reference.name.as_str();
+            srcs.push(ProjectionSource::ConfigMap(ConfigMapProjection {
+                name,
+                object: sources.config_maps.get(name).and_then(Option::as_ref),
+                items: &o.items,
+                optional: cm.optional.unwrap_or(false),
+            }));
+        } else if let Some(s) = &proj.secret {
+            let name = s.local_object_reference.name.as_str();
+            srcs.push(ProjectionSource::Secret(SecretProjection {
+                name,
+                object: sources.secrets.get(name).and_then(Option::as_ref),
+                items: &o.items,
+                optional: s.optional.unwrap_or(false),
+            }));
+        } else if proj.downward_api.is_some() {
+            srcs.push(ProjectionSource::DownwardApi {
+                items: &o.dapi,
+                pod: &meta,
+            });
+        } else if let Some((projection, token)) = &o.token {
+            srcs.push(ProjectionSource::ServiceAccountToken {
+                projection,
+                token,
+                fs_user: fsu,
+                fs_group: fsg,
+            });
+        }
+    }
+    rk_projected::projected_payload(&srcs, default_mode(p.default_mode), fsu, fsg)
+        .map(|pp| pp.payload)
+        .map_err(|e| vol_err(name, &e))
+}
+
+/// Builds the [`VolumePlan`]s of `pod` (pure).
+///
+/// # Errors
+/// [`ErrorKind::Volume`] for missing non-optional sources / bad items, and
+/// [`ErrorKind::Unsupported`] for volume types outside Phase 1.
+pub fn plan_volumes(
+    pod: &v1::Pod,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+) -> Result<Vec<VolumePlan>> {
+    let mut plans = Vec::with_capacity(pod.spec.volumes.len());
+    let fsu = fs_user(pod);
+    for vol in &pod.spec.volumes {
+        let src = &vol.volume_source;
+        let name = vol.name.as_str();
+        let kind = if let Some(ed) = &src.empty_dir {
+            VolumeKind::EmptyDir {
+                memory: ed.medium == "Memory",
+                size_limit: ed
+                    .size_limit
+                    .as_ref()
+                    .and_then(rk_api_meta::Quantity::as_bytes_i64)
+                    .and_then(|b| u64::try_from(b).ok())
+                    .filter(|b| *b > 0),
+            }
+        } else if let Some(hp) = &src.host_path {
+            VolumeKind::HostPath {
+                path: hp.path.clone(),
+                type_: hp.type_.clone().unwrap_or_default(),
+            }
+        } else if let Some(cm) = &src.config_map {
+            let items = key_to_paths(&cm.items);
+            let cm_name = cm.local_object_reference.name.as_str();
+            let payload = rk_projected::configmap_payload(
+                &ConfigMapProjection {
+                    name: cm_name,
+                    object: sources.config_maps.get(cm_name).and_then(Option::as_ref),
+                    items: &items,
+                    optional: cm.optional.unwrap_or(false),
+                },
+                default_mode(cm.default_mode),
+                fsu,
+            )
+            .map_err(|e| vol_err(name, &e))?;
+            VolumeKind::Payload {
+                plugin: "configMap",
+                payload,
+                memory: false,
+            }
+        } else if let Some(s) = &src.secret {
+            let items = key_to_paths(&s.items);
+            let payload = rk_projected::secret_payload(
+                &SecretProjection {
+                    name: &s.secret_name,
+                    object: sources.secrets.get(&s.secret_name).and_then(Option::as_ref),
+                    items: &items,
+                    optional: s.optional.unwrap_or(false),
+                },
+                default_mode(s.default_mode),
+                fsu,
+            )
+            .map_err(|e| vol_err(name, &e))?;
+            VolumeKind::Payload {
+                plugin: "secret",
+                payload,
+                memory: true,
+            }
+        } else if let Some(d) = &src.downward_api {
+            let items = downward_items(pod, &d.items, facts)?;
+            let payload = rk_projected::downward_api_payload(
+                &items,
+                &pod_metadata(pod),
+                default_mode(d.default_mode),
+                fsu,
+            )
+            .map_err(|e| vol_err(name, &e))?;
+            VolumeKind::Payload {
+                plugin: "downwardAPI",
+                payload,
+                memory: false,
+            }
+        } else if let Some(p) = &src.projected {
+            VolumeKind::Payload {
+                plugin: "projected",
+                payload: plan_projected(pod, name, p, sources, facts)?,
+                memory: true,
+            }
+        } else {
+            return Err(err(
+                ErrorKind::Unsupported,
+                format!("volume {name:?}: type not supported by the Phase-1 kubelet"),
+            ));
+        };
+        plans.push(VolumePlan {
+            name: name.to_owned(),
+            kind,
+        });
+    }
+    Ok(plans)
+}
+
+/// Validates a `subPath` (relative, no `..`, no NUL).
+///
+/// # Errors
+/// [`ErrorKind::Config`].
+pub fn validate_sub_path(sub: &str) -> Result<()> {
+    if sub.starts_with('/') || sub.contains('\0') || sub.split('/').any(|c| c == "..") {
+        return Err(err(
+            ErrorKind::Config,
+            format!("invalid subPath {sub:?}: must be relative and must not contain '..'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Maps a container's `volumeMounts` onto runtime [`Mount`]s. Volumes in
+/// `read_only` ([`forced_read_only`]) are always bound read-only.
+///
+/// # Errors
+/// [`ErrorKind::Config`] for unknown volumes / bad `subPath`.
+pub fn container_mounts(
+    c: &v1::Container,
+    vols: &PodVolumes,
+    read_only: &BTreeSet<String>,
+    expand_env: &dyn Fn(&str) -> String,
+) -> Result<Vec<Mount>> {
+    c.volume_mounts
+        .iter()
+        .map(|vm| {
+            let host = vols.paths.get(&vm.name).ok_or_else(|| {
+                err(
+                    ErrorKind::Config,
+                    format!("volumeMount {:?}: volume not found", vm.name),
+                )
+            })?;
+            let sub = if vm.sub_path_expr.is_empty() {
+                vm.sub_path.clone()
+            } else {
+                expand_env(&vm.sub_path_expr)
+            };
+            validate_sub_path(&sub)?;
+            if !vm.mount_path.starts_with('/') {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!("mountPath {:?} must be absolute", vm.mount_path),
+                ));
+            }
+            Ok(Mount {
+                host_path: host.clone(),
+                root: vols.handles.get(&vm.name).cloned(),
+                sub_path: sub,
+                container_path: vm.mount_path.clone(),
+                read_only: vm.read_only || read_only.contains(&vm.name),
+            })
+        })
+        .collect()
+}
+
+/// Lock stripes of [`HostVolumeManager`] (setup / teardown of one pod UID
+/// are serialised; different pods almost never contend).
+pub const VOLUME_LOCK_STRIPES: usize = 64;
+
+/// `getdents64` buffer used by teardown's in-lock enumeration (allocated
+/// before the stripe is taken; holds dozens of entries per syscall).
+const TEARDOWN_DIRENT_BUF: usize = 8 * 1024;
+
+/// Incremental FNV-1a (content fingerprints; no allocation).
+struct Fnv(u64);
+
+impl Fnv {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_len(&mut self, n: usize) {
+        self.write(&u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes());
+    }
+}
+
+/// Pass-through hasher for [`StripeState`]: its keys are already FNV-1a
+/// digests ([`volume_key`]), so re-hashing them with SipHash is wasted work.
+#[derive(Default)]
+struct PreHashed(u64);
+
+impl std::hash::Hasher for PreHashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // Only reached for non-`u64` keys (never, here): fold in FNV-1a.
+        let mut h = Fnv(self.0);
+        h.write(bytes);
+        self.0 = h.0;
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+/// Stable key of volume `name` of pod `pod_uid` in a stripe's state.
+#[must_use]
+pub fn volume_key(pod_uid: &str, name: &str) -> u64 {
+    crate::runtime::fnv1a64(&[pod_uid.as_bytes(), name.as_bytes()])
+}
+
+/// Per-stripe state: content fingerprint of every volume materialised by
+/// the last successful setup ([`volume_key`] → fingerprint).
+#[derive(Debug, Default)]
+struct StripeState {
+    written: std::collections::HashMap<u64, Written, std::hash::BuildHasherDefault<PreHashed>>,
+}
+
+/// What the written-volume cache remembers about one materialised volume:
+/// the payload fingerprint, the `(st_dev, st_ino)` of the directory it was
+/// written into **and**, for a payload volume, the `(st_dev, st_ino)` of the
+/// generation directory its `..data` symlink resolved to. A volume is only
+/// reused when the directory found on refresh is that very inode and its
+/// `..data` still resolves to that very generation directory — a directory
+/// replaced out of band (e.g. by a fresh empty one) or a dangling /
+/// retargeted `..data` (generation directory removed: every projected file
+/// would be `ENOENT`) is a cache miss and is rewritten.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Written {
+    fingerprint: u64,
+    dev: u64,
+    ino: u64,
+    /// `..data` target `(st_dev, st_ino)`; `(0, 0)` for non-payload volumes.
+    data: (u64, u64),
+}
+
+const _: () = assert!(core::mem::size_of::<Written>() <= 40);
+
+/// Work for one volume, prepared **before** the stripe is taken.
+enum Prepared {
+    /// A validated, type-checked `hostPath` handle (never under the pod dir).
+    Pinned(std::os::fd::OwnedFd),
+    /// A volume directory under the pod dir.
+    Owned {
+        key: u64,
+        fingerprint: u64,
+        /// Validated payload (`None` = `emptyDir`).
+        payload: Option<Payload>,
+        /// Handle on the already existing volume directory, if any.
+        existing: Option<std::os::fd::OwnedFd>,
+    },
+}
+
+/// Production [`VolumeManager`] over `rk-projected` / `rk-mount`:
+/// `<root>/pods/<uid>/volumes/<name>`.
+///
+/// Locking: a fixed array of [`VOLUME_LOCK_STRIPES`] mutexes selected by
+/// pod UID (no global mutex, no lock map to grow).
+///
+/// * **setup**: every path, map key and output slot is prepared, every
+///   payload is validated and fingerprinted, `hostPath`s are validated and
+///   pinned, and existing volume directories are pinned *before* the
+///   stripe is taken. Under the stripe, a volume whose fingerprint matches
+///   the last materialised one (and whose directory is still the pinned
+///   inode) is reused as-is — the steady-state refresh of unchanged
+///   Secret / ConfigMap / downwardAPI / projected volumes performs no
+///   `AtomicWriter` work, no map cloning and no allocation under the lock.
+///   Only changed or missing volumes are (re)materialised there.
+/// * **teardown**: directory handles, the `getdents64` buffer and the path
+///   scratch buffer are allocated first; the enumeration of the pod's
+///   volume directory, the unmounts and the removal all run under the same
+///   stripe as setup, so a concurrent setup of the UID can never mount a
+///   tmpfs between enumeration and unmount (`EBUSY`).
+#[derive(Debug)]
+pub struct HostVolumeManager {
+    pods_dir: PathBuf,
+    memory_backed: bool,
+    locks: [Mutex<StripeState>; VOLUME_LOCK_STRIPES],
+    payload_writes: std::sync::atomic::AtomicU64,
+}
+
+/// Stripe index of `pod_uid` (stable, `< VOLUME_LOCK_STRIPES`).
+#[must_use]
+pub fn volume_lock_stripe(pod_uid: &str) -> usize {
+    let h = crate::runtime::fnv1a64(&[pod_uid.as_bytes()]);
+    let n = u64::try_from(VOLUME_LOCK_STRIPES).unwrap_or(1);
+    usize::try_from(h % n).unwrap_or(0)
+}
+
+/// `true` if `parent/name` (not following symlinks) is the inode `fd` pins.
+/// `(st_dev, st_ino)` of a pinned volume directory.
+fn dev_ino(fd: &std::os::fd::OwnedFd) -> Option<(u64, u64)> {
+    rk_mount::rustix::fs::fstat(fd)
+        .ok()
+        .map(|st| (st.st_dev, st.st_ino))
+}
+
+/// The `AtomicWriter` `..data` symlink is present in a pinned volume dir.
+fn has_data_link(fd: &std::os::fd::OwnedFd) -> bool {
+    use rk_mount::rustix::fs::{AtFlags, FileType, statat};
+    statat(fd, rk_projected::DATA_DIR_NAME, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink)
+}
+
+/// `(st_dev, st_ino)` of the directory the `..data` symlink of a pinned
+/// payload volume dir resolves to (followed). `None`: no link, a dangling
+/// link (generation directory removed) or a target that is not a directory.
+fn data_target(fd: &std::os::fd::OwnedFd) -> Option<(u64, u64)> {
+    use rk_mount::rustix::fs::{AtFlags, FileType, statat};
+    statat(fd, rk_projected::DATA_DIR_NAME, AtFlags::empty())
+        .ok()
+        .filter(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory)
+        .map(|st| (st.st_dev, st.st_ino))
+}
+
+fn same_inode(parent: &std::fs::File, name: &str, fd: &std::os::fd::OwnedFd) -> bool {
+    use rk_mount::rustix::fs::{AtFlags, fstat, statat};
+    match (statat(parent, name, AtFlags::SYMLINK_NOFOLLOW), fstat(fd)) {
+        (Ok(a), Ok(b)) => a.st_dev == b.st_dev && a.st_ino == b.st_ino,
+        _ => false,
+    }
+}
+
+impl HostVolumeManager {
+    /// Volumes under `<root_dir>/pods`. `memory_backed = false` stores Secret /
+    /// token / `Memory` volumes on disk (unprivileged test hosts only).
+    #[must_use]
+    pub fn new(root_dir: &Path, memory_backed: bool) -> Self {
+        Self {
+            pods_dir: root_dir.join("pods"),
+            memory_backed,
+            locks: core::array::from_fn(|_| Mutex::new(StripeState::default())),
+            payload_writes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Payload (`AtomicWriter`) writes performed so far: unchanged volumes
+    /// are never rewritten on refresh.
+    #[must_use]
+    pub fn payload_writes(&self) -> u64 {
+        self.payload_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn stripe(&self, pod_uid: &str) -> std::sync::MutexGuard<'_, StripeState> {
+        let [first, ..] = &self.locks;
+        let m = self.locks.get(volume_lock_stripe(pod_uid)).unwrap_or(first);
+        m.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn volumes_dir(&self, pod_uid: &str) -> Result<PathBuf> {
+        rk_projected::validate_volume_name(pod_uid)
+            .map_err(|e| err(ErrorKind::Invalid, format!("pod uid {pod_uid:?}: {e}")))?;
+        Ok(self.pods_dir.join(pod_uid).join("volumes"))
+    }
+
+    /// Outside the stripe: validation, fingerprinting and pinning.
+    fn prepare(
+        &self,
+        parent: &std::fs::File,
+        pod_uid: &str,
+        plan: &VolumePlan,
+    ) -> Result<Prepared> {
+        let name = plan.name.as_str();
+        let mut fp = Fnv::new();
+        let payload = match &plan.kind {
+            VolumeKind::HostPath { path, type_ } => {
+                let ty = rk_projected::HostPathType::parse(type_).ok_or_else(|| {
+                    err(
+                        ErrorKind::Volume,
+                        format!("hostPath type {type_:?} invalid"),
+                    )
+                })?;
+                // Keep the validated, type-checked fd: later binds go through
+                // it, never through the (swappable) path string.
+                let pinned =
+                    rk_projected::prepare_host_path(path, ty).map_err(|e| vol_err(name, &e))?;
+                return Ok(Prepared::Pinned(pinned.into_fd()));
+            }
+            VolumeKind::EmptyDir { memory, size_limit } => {
+                fp.write(b"emptyDir");
+                fp.write(&[u8::from(*memory && self.memory_backed)]);
+                fp.write(&[u8::from(size_limit.is_some())]);
+                fp.write(&size_limit.unwrap_or(0).to_le_bytes());
+                None
+            }
+            VolumeKind::Payload {
+                payload, memory, ..
+            } => {
+                let validated =
+                    rk_projected::validate_payload(payload).map_err(|e| vol_err(name, &e))?;
+                fp.write(b"payload");
+                fp.write(&[u8::from(*memory && self.memory_backed)]);
+                for (path, f) in &validated {
+                    fp.write_len(path.len());
+                    fp.write(path.as_bytes());
+                    fp.write_len(f.data.len());
+                    fp.write(&f.data);
+                    fp.write(&f.mode.to_le_bytes());
+                    fp.write(&[u8::from(f.fs_user.is_some())]);
+                    fp.write(&f.fs_user.unwrap_or(0).to_le_bytes());
+                }
+                Some(validated)
+            }
+        };
+        Ok(Prepared::Owned {
+            key: volume_key(pod_uid, name),
+            fingerprint: fp.0,
+            payload,
+            existing: pin_child(parent, name).ok(),
+        })
+    }
+
+    /// (Re)materialises a changed or missing volume (cold path, under the
+    /// stripe).
+    fn materialize(
+        &self,
+        parent: &std::fs::File,
+        plan: &VolumePlan,
+        payload: Option<&Payload>,
+    ) -> Result<std::os::fd::OwnedFd> {
+        let name = plan.name.as_str();
+        match (&plan.kind, payload) {
+            (VolumeKind::EmptyDir { memory, size_limit }, _) => {
+                let medium = if *memory && self.memory_backed {
+                    rk_projected::EmptyDirMedium::Memory {
+                        size_limit_bytes: *size_limit,
+                    }
+                } else {
+                    rk_projected::EmptyDirMedium::Disk
+                };
+                rk_projected::setup_empty_dir(parent, name, medium)
+                    .map_err(|e| vol_err(name, &e))?;
+                pin_child(parent, name)
+            }
+            (VolumeKind::Payload { memory, .. }, Some(validated)) => {
+                let vol = if *memory && self.memory_backed {
+                    rk_projected::setup_memory_backed_dir(parent, name, None)
+                } else {
+                    rk_projected::setup_volume_dir(
+                        parent,
+                        name,
+                        rk_projected::EmptyDirMedium::Disk,
+                        0o755,
+                    )
+                }
+                .map_err(|e| vol_err(name, &e))?;
+                let mut writer =
+                    rk_projected::AtomicWriter::new(vol.dir()).map_err(|e| vol_err(name, &e))?;
+                writer.write(validated).map_err(|e| vol_err(name, &e))?;
+                self.payload_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pin_child(parent, name)
+            }
+            _ => Err(err(
+                ErrorKind::Volume,
+                format!("volume {name:?}: inconsistent preparation"),
+            )),
+        }
+    }
+
+    /// Under the stripe: reuse unchanged volumes, (re)materialise the rest.
+    /// `fds` has capacity for every plan (no growth).
+    fn setup_locked(
+        &self,
+        parent: &std::fs::File,
+        plans: &[VolumePlan],
+        prepared: Vec<Prepared>,
+        state: &mut StripeState,
+        fds: &mut Vec<std::os::fd::OwnedFd>,
+    ) -> Result<()> {
+        for (plan, prep) in plans.iter().zip(prepared) {
+            let fd = match prep {
+                Prepared::Pinned(fd) => fd,
+                Prepared::Owned {
+                    key,
+                    fingerprint,
+                    payload,
+                    existing,
+                } => {
+                    // Reuse only the very directory inode the cached payload
+                    // was written into (and still linked at `name`): a
+                    // directory replaced out of band — even by an empty one
+                    // under the same name — is a cache miss.
+                    // A payload volume must also still carry its `..data`
+                    // link (an emptied directory whose inode number the
+                    // filesystem happened to reuse is still a miss), and
+                    // following it must still reach the very generation
+                    // directory the payload was written into (a dangling
+                    // `..data` — generation directory removed — is a miss).
+                    let current = state.written.get(&key).is_some_and(|w| {
+                        w.fingerprint == fingerprint
+                            && existing.as_ref().is_some_and(|fd| {
+                                dev_ino(fd) == Some((w.dev, w.ino))
+                                    && same_inode(parent, &plan.name, fd)
+                                    && (payload.is_none()
+                                        || (has_data_link(fd) && data_target(fd) == Some(w.data)))
+                            })
+                    });
+                    match existing {
+                        Some(fd) if current => fd,
+                        _ => {
+                            state.written.remove(&key);
+                            let fd = self.materialize(parent, plan, payload.as_ref())?;
+                            let data = if payload.is_some() {
+                                data_target(&fd)
+                            } else {
+                                Some((0, 0))
+                            };
+                            // No resolvable `..data` right after the write:
+                            // nothing to reuse safely (rewritten next time).
+                            if let (Some((dev, ino)), Some(data)) = (dev_ino(&fd), data) {
+                                state.written.insert(
+                                    key,
+                                    Written {
+                                        fingerprint,
+                                        dev,
+                                        ino,
+                                        data,
+                                    },
+                                );
+                            }
+                            fd
+                        }
+                    }
+                }
+            };
+            fds.push(fd);
+        }
+        Ok(())
+    }
+
+    /// Under the stripe: enumerate the pod's volume directory (into the
+    /// pre-allocated `dirents` buffer), forget each volume's fingerprint,
+    /// unmount tmpfs-backed volumes (path built in the pre-allocated
+    /// `scratch`), then remove the pod directory. Returns the number of
+    /// volume entries enumerated.
+    #[allow(clippy::too_many_arguments)]
+    fn teardown_locked(
+        parent: Option<&std::fs::File>,
+        dir: &Path,
+        scratch: &mut PathBuf,
+        dirents: &mut [core::mem::MaybeUninit<u8>],
+        root: Option<&std::fs::File>,
+        pod_uid: &str,
+        pod_dir: &Path,
+        state: &mut StripeState,
+    ) -> Result<usize> {
+        use rk_mount::rustix::fs::{Mode, OFlags, RawDir, openat};
+        let mut seen = 0usize;
+        if let Some(parent) = parent {
+            let mut it = RawDir::new(parent, dirents);
+            while let Some(entry) = it.next() {
+                let entry =
+                    entry.map_err(|e| err(ErrorKind::Volume, format!("read volumes dir: {e}")))?;
+                let raw = entry.file_name();
+                let Ok(name) = raw.to_str() else {
+                    continue;
+                };
+                if name == "." || name == ".." {
+                    continue;
+                }
+                seen = seen.saturating_add(1);
+                state.written.remove(&volume_key(pod_uid, name));
+                // Unmount a tmpfs-backed volume (Secret / token / `Memory`).
+                let is_mount = openat(
+                    parent,
+                    raw,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .ok()
+                .and_then(|d| rk_mount::is_mount_root(parent, &d).ok())
+                .unwrap_or(false);
+                if is_mount {
+                    scratch.as_mut_os_string().clear();
+                    scratch.push(dir);
+                    scratch.push(name);
+                    rk_mount::rustix::mount::unmount(
+                        scratch.as_path(),
+                        rk_mount::rustix::mount::UnmountFlags::DETACH,
+                    )
+                    .map_err(|e| err(ErrorKind::Volume, format!("umount {name}: {e}")))?;
+                }
+            }
+        }
+        if let Some(root) = root {
+            if pod_dir.exists() {
+                rk_mount::remove_tree_at(root, pod_uid)
+                    .map_err(|e| err(ErrorKind::Volume, format!("remove pod dir: {e}")))?;
+            }
+        }
+        Ok(seen)
+    }
+
+    /// [`VolumeManager::teardown`], returning the number of volume entries
+    /// enumerated under the stripe.
+    fn teardown_counted(&self, pod_uid: &str) -> Result<usize> {
+        let dir = self.volumes_dir(pod_uid)?;
+        // Buffers first; the stripe is taken **before** the `volumes` parent
+        // (and the pods root) is opened, so the directory enumerated,
+        // unmounted and removed is the one that exists under the lock: a
+        // concurrent setup that created the parent (and a tmpfs volume in
+        // it) while teardown waited is never missed because an earlier,
+        // unlocked `open` saw `ENOENT`.
+        let pod_dir = self.pods_dir.join(pod_uid);
+        let mut dirents = vec![core::mem::MaybeUninit::<u8>::uninit(); TEARDOWN_DIRENT_BUF];
+        let mut scratch = PathBuf::with_capacity(dir.as_os_str().len().saturating_add(258));
+        let mut state = self.stripe(pod_uid);
+        let parent = open_dir_if_exists(&dir);
+        let root = open_dir_if_exists(&self.pods_dir);
+        let (parent, root) = match (parent, root) {
+            (Ok(p), Ok(r)) => (p, r),
+            (Err(e), _) | (_, Err(e)) => {
+                drop(state);
+                return Err(e);
+            }
+        };
+        let out = Self::teardown_locked(
+            parent.as_ref(),
+            &dir,
+            &mut scratch,
+            &mut dirents,
+            root.as_ref(),
+            pod_uid,
+            &pod_dir,
+            &mut state,
+        );
+        drop(state);
+        out
+    }
+}
+
+/// Opens a directory; `Ok(None)` when it does not exist (nothing to tear
+/// down), any other failure is an error (never silently skipped).
+fn open_dir_if_exists(path: &Path) -> Result<Option<std::fs::File>> {
+    match std::fs::File::open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(
+            ErrorKind::Volume,
+            format!("open {}: {e}", path.display()),
+        )),
+    }
+}
+
+/// Pins `parent/name` (no symlink / mount escape) as an `O_PATH` handle.
+fn pin_child(parent: &std::fs::File, name: &str) -> Result<std::os::fd::OwnedFd> {
+    rk_mount::resolve_subpath_beneath(parent, name)
+        .map(rk_mount::Resolved::into_fd)
+        .map_err(|e| err(ErrorKind::Volume, format!("pin volume {name:?}: {e}")))
+}
+
+impl VolumeManager for HostVolumeManager {
+    fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
+        // Everything that allocates — paths, names, map keys, output slots,
+        // payload validation, fingerprints, host-path and existing-volume
+        // handles — happens before taking the stripe.
+        let dir = self.volumes_dir(pod_uid)?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| err(ErrorKind::Volume, format!("mkdir {}: {e}", dir.display())))?;
+        let parent = std::fs::File::open(&dir)
+            .map_err(|e| err(ErrorKind::Volume, format!("open {}: {e}", dir.display())))?;
+        let paths: Vec<(String, PathBuf)> = plans
+            .iter()
+            .map(|p| {
+                let path = match &p.kind {
+                    VolumeKind::HostPath { path, .. } => PathBuf::from(path),
+                    _ => dir.join(&p.name),
+                };
+                (p.name.clone(), path)
+            })
+            .collect();
+        let mut prepared = Vec::with_capacity(plans.len());
+        for plan in plans {
+            prepared.push(self.prepare(&parent, pod_uid, plan)?);
+        }
+        let mut fds = Vec::with_capacity(plans.len());
+        let mut state = self.stripe(pod_uid);
+        let res = self.setup_locked(&parent, plans, prepared, &mut state, &mut fds);
+        drop(state);
+        res?;
+        let mut out = PodVolumes::default();
+        for ((name, path), fd) in paths.into_iter().zip(fds) {
+            out.handles.insert(name.clone(), VolumeHandle::new(fd));
+            out.paths.insert(name, path);
+        }
+        Ok(out)
+    }
+
+    fn teardown(&self, pod_uid: &str) -> Result<()> {
+        self.teardown_counted(pod_uid).map(|_| ())
+    }
+
+    /// Pod UIDs with a volume directory. Only a missing pods directory is
+    /// "no pods"; any other `read_dir` / entry error is propagated so the
+    /// orphan sweep stays pending and retries instead of concluding that no
+    /// volume directory leaked.
+    fn list_pods(&self) -> Result<Vec<String>> {
+        let rd = match std::fs::read_dir(&self.pods_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!("list pod volume dirs {}: {e}", self.pods_dir.display()),
+                ));
+            }
+        };
+        let mut out = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("list pod volume dirs {}: {e}", self.pods_dir.display()),
+                )
+            })?;
+            if let Ok(name) = entry.file_name().into_string() {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn token_refresh_follows_upstream_requires_refresh() {
+        let iat = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let exp = iat + Duration::from_secs(3600);
+        assert_eq!(token_refresh_at(iat, exp), iat + Duration::from_secs(2880));
+        // Long-lived tokens: the lifetime is capped at 24 h (refresh at 80 %).
+        let week = 7 * 24 * 3600;
+        let exp = iat + Duration::from_secs(week);
+        assert_eq!(
+            token_refresh_at(iat, exp),
+            iat + Duration::from_secs(24 * 3600 * 4 / 5)
+        );
+        assert!(token_refresh_at(iat, exp) <= iat + TOKEN_MAX_TTL);
+    }
+
+    #[test]
+    fn refresh_deadline_follows_the_granted_not_the_requested_lifetime() {
+        let iat = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
+        // Requested 24 h, the server granted only 1 h.
+        let granted = iat + Duration::from_secs(3600);
+        let at = token_refresh_at(iat, granted);
+        assert_eq!(at, iat + Duration::from_secs(48 * 60), "~48 min");
+        assert!(at > iat, "never a deadline in the past");
+        assert!(at < granted);
+        // An already-expired grant refreshes immediately (not before issue).
+        assert_eq!(token_refresh_at(iat, iat), iat);
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn volume_locks_are_per_pod_stripes_and_survive_concurrent_pods() {
+        assert_eq!(volume_lock_stripe("u1"), volume_lock_stripe("u1"));
+        assert!((0..256).all(|i| volume_lock_stripe(&format!("pod-{i}")) < VOLUME_LOCK_STRIPES));
+        let distinct: BTreeSet<usize> = (0..256)
+            .map(|i| volume_lock_stripe(&format!("pod-{i}")))
+            .collect();
+        assert!(
+            distinct.len() > VOLUME_LOCK_STRIPES / 2,
+            "UIDs spread over stripes"
+        );
+
+        let root = std::env::temp_dir().join(format!("rk-kubelet-stripes-{}", std::process::id()));
+        let mgr = std::sync::Arc::new(HostVolumeManager::new(&root, false));
+        let plans = vec![VolumePlan {
+            name: "data".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+            },
+        }];
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let mgr = std::sync::Arc::clone(&mgr);
+                let plans = plans.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        let uid = format!("pod-{t}-{i}");
+                        let v = mgr.setup(&uid, &plans).expect("setup");
+                        assert!(v.handles.contains_key("data") && v.paths.contains_key("data"));
+                        // Idempotent re-setup of the same pod.
+                        mgr.setup(&uid, &plans).expect("re-setup");
+                        mgr.teardown(&uid).expect("teardown");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("join");
+        }
+        assert!(mgr.list_pods().expect("list").is_empty());
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+    fn payload_plan(name: &str, value: &str) -> VolumePlan {
+        let mut payload = Payload::new();
+        payload.insert(
+            "key".to_owned(),
+            rk_projected::FileProjection::new(value.as_bytes().to_vec(), 0o644),
+        );
+        VolumePlan {
+            name: name.to_owned(),
+            kind: VolumeKind::Payload {
+                plugin: "configMap",
+                payload,
+                memory: false,
+            },
+        }
+    }
+
+    /// R3 volume locking: payloads are validated (and fingerprinted) before
+    /// the stripe is taken, and a steady-state refresh of an unchanged
+    /// volume performs no `AtomicWriter` work (no map clone) under it.
+    #[test]
+    fn steady_state_refresh_skips_unchanged_payloads_and_validates_outside_the_stripe() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-refresh-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = std::sync::Arc::new(HostVolumeManager::new(&root, false));
+        let uid = "pod-refresh";
+        let plans = vec![
+            payload_plan("cm", "v1"),
+            VolumePlan {
+                name: "scratch".to_owned(),
+                kind: VolumeKind::EmptyDir {
+                    memory: false,
+                    size_limit: None,
+                },
+            },
+        ];
+        let first = mgr.setup(uid, &plans).expect("setup");
+        assert_eq!(mgr.payload_writes(), 1);
+        let file = root.join("pods").join(uid).join("volumes/cm/key");
+        assert_eq!(std::fs::read(&file).expect("read"), b"v1");
+        for _ in 0..5 {
+            let again = mgr.setup(uid, &plans).expect("refresh");
+            assert_eq!(again.paths, first.paths);
+            assert!(again.handles.contains_key("cm") && again.handles.contains_key("scratch"));
+        }
+        assert_eq!(
+            mgr.payload_writes(),
+            1,
+            "unchanged payload is never rewritten"
+        );
+        // A changed payload is rewritten exactly once.
+        let changed = vec![payload_plan("cm", "v2")];
+        mgr.setup(uid, &changed).expect("changed");
+        mgr.setup(uid, &changed).expect("steady");
+        assert_eq!(mgr.payload_writes(), 2);
+        assert_eq!(std::fs::read(&file).expect("read"), b"v2");
+        // A volume directory replaced out of band is rematerialised.
+        std::fs::remove_dir_all(root.join("pods").join(uid).join("volumes/cm")).expect("rm");
+        mgr.setup(uid, &changed).expect("heal");
+        assert_eq!(mgr.payload_writes(), 3);
+        assert_eq!(std::fs::read(&file).expect("read"), b"v2");
+
+        // Validation happens before the stripe: an invalid payload is
+        // rejected even while another thread holds this pod's stripe.
+        let mut bad = payload_plan("bad", "x");
+        if let VolumeKind::Payload { payload, .. } = &mut bad.kind {
+            payload.insert(
+                "../escape".to_owned(),
+                rk_projected::FileProjection::new(b"x".to_vec(), 0o644),
+            );
+        }
+        let held = mgr.stripe(uid);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let m2 = std::sync::Arc::clone(&mgr);
+        let t = std::thread::spawn(move || {
+            let _sent = tx.send(m2.setup(uid, &[bad]).is_err()).is_err();
+        });
+        let rejected = rx.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        t.join().expect("join");
+        assert_eq!(
+            rejected,
+            Ok(true),
+            "rejected without waiting for the stripe"
+        );
+        mgr.teardown(uid).expect("teardown");
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// R4 P2-4: the written-volume cache remembers the `(dev, ino)` of the
+    /// directory it wrote into. A volume directory replaced out of band by a
+    /// fresh **empty** directory under the same name (a different inode) is
+    /// a cache miss: every projected file is rewritten on refresh.
+    #[test]
+    fn volume_dir_replaced_by_an_empty_dir_is_rewritten_on_refresh() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-inode-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        let uid = "pod-inode";
+        let plans = vec![payload_plan("cm", "v1")];
+        mgr.setup(uid, &plans).expect("setup");
+        mgr.setup(uid, &plans).expect("steady");
+        assert_eq!(mgr.payload_writes(), 1);
+        let vols = root.join("pods").join(uid).join("volumes");
+        let file = vols.join("cm/key");
+        assert_eq!(std::fs::read(&file).expect("read"), b"v1");
+        // Swap in a fresh empty directory (created while the old one still
+        // exists, so its inode is guaranteed to differ).
+        std::fs::create_dir(vols.join("cm.new")).expect("mkdir");
+        std::fs::rename(vols.join("cm"), vols.join("cm.old")).expect("move old");
+        std::fs::rename(vols.join("cm.new"), vols.join("cm")).expect("swap in");
+        assert!(!file.exists(), "the replacement is empty");
+        mgr.setup(uid, &plans).expect("refresh");
+        assert_eq!(mgr.payload_writes(), 2, "cache miss: rewritten");
+        assert_eq!(std::fs::read(&file).expect("read"), b"v1");
+        // Same for an emptied directory whose inode is kept.
+        std::fs::remove_dir_all(vols.join("cm.old")).expect("rm old");
+        for e in std::fs::read_dir(vols.join("cm")).expect("ls") {
+            let p = e.expect("entry").path();
+            if p.is_dir() && !p.is_symlink() {
+                std::fs::remove_dir_all(&p).expect("rm");
+            } else {
+                std::fs::remove_file(&p).expect("rm");
+            }
+        }
+        mgr.setup(uid, &plans).expect("refresh");
+        assert_eq!(mgr.payload_writes(), 3, "emptied dir: rewritten");
+        assert_eq!(std::fs::read(&file).expect("read"), b"v1");
+        mgr.setup(uid, &plans).expect("steady");
+        assert_eq!(mgr.payload_writes(), 3, "steady state is still write-free");
+        mgr.teardown(uid).expect("teardown");
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// R5 P2-7: the generation directory behind `..data` is removed while
+    /// the `..data` symlink (and the volume dir inode, and the payload) stay
+    /// the same: the dangling link is a cache miss and refresh rewrites
+    /// every projected file (never left returning `ENOENT`).
+    #[test]
+    fn dangling_data_link_misses_the_reuse_cache() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-dangle-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        let uid = "pod-dangle";
+        let plans = vec![payload_plan("cm", "v1")];
+        mgr.setup(uid, &plans).expect("setup");
+        mgr.setup(uid, &plans).expect("steady");
+        assert_eq!(mgr.payload_writes(), 1);
+        let vol = root.join("pods").join(uid).join("volumes").join("cm");
+        let file = vol.join("key");
+        assert_eq!(std::fs::read(&file).expect("read"), b"v1");
+        let link = vol.join(rk_projected::DATA_DIR_NAME);
+        let target = std::fs::read_link(&link).expect("..data is a symlink");
+        let generation = vol.join(&target);
+        assert!(generation.is_dir(), "{}", generation.display());
+        let vol_ino = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&vol).expect("stat").ino()
+        };
+        // Remove the generation directory behind `..data`.
+        std::fs::remove_dir_all(&generation).expect("rm generation");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "..data still exists (dangling)"
+        );
+        assert!(std::fs::read(&file).is_err(), "projected file is ENOENT");
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(std::fs::metadata(&vol).expect("stat").ino(), vol_ino);
+        }
+        mgr.setup(uid, &plans).expect("refresh");
+        assert_eq!(mgr.payload_writes(), 2, "dangling ..data: rewritten");
+        assert_eq!(std::fs::read(&file).expect("read"), b"v1");
+        mgr.setup(uid, &plans).expect("steady");
+        assert_eq!(mgr.payload_writes(), 2, "steady state is still write-free");
+        mgr.teardown(uid).expect("teardown");
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// R7 P2-7: `..data` retargeted to an ordinary directory name (`oops`)
+    /// is a reuse-cache miss, and the refresh **heals** it (the writer
+    /// stages a fresh generation and swaps `..data` back) instead of failing
+    /// every refresh forever; the foreign directory is left alone.
+    #[test]
+    fn data_link_retargeted_to_an_ordinary_dir_is_healed_on_refresh() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-oops-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        let uid = "pod-oops";
+        let plans = vec![payload_plan("cm", "v1")];
+        mgr.setup(uid, &plans).expect("setup");
+        assert_eq!(mgr.payload_writes(), 1);
+        let vol = root.join("pods").join(uid).join("volumes").join("cm");
+        let file = vol.join("key");
+        let link = vol.join(rk_projected::DATA_DIR_NAME);
+        std::fs::create_dir(vol.join("oops")).expect("mkdir oops");
+        std::fs::remove_file(&link).expect("rm ..data");
+        std::os::unix::fs::symlink("oops", &link).expect("retarget ..data");
+        assert!(std::fs::read(&file).is_err(), "projected file is ENOENT");
+        mgr.setup(uid, &plans).expect("refresh heals ..data");
+        assert_eq!(mgr.payload_writes(), 2, "retargeted ..data: rewritten");
+        assert_eq!(std::fs::read(&file).expect("read"), b"v1");
+        let target = std::fs::read_link(&link).expect("..data is a symlink");
+        assert!(
+            rk_projected::is_generation_name(target.to_str().expect("utf-8")),
+            "{target:?}"
+        );
+        assert!(vol.join("oops").is_dir(), "foreign dir never deleted");
+        mgr.setup(uid, &plans).expect("steady");
+        assert_eq!(mgr.payload_writes(), 2, "steady state is still write-free");
+        mgr.teardown(uid).expect("teardown");
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// R5 P2-5: only a missing pods directory is "no pods"; any other
+    /// listing failure is an error (so the orphan sweep stays pending).
+    #[test]
+    fn list_pods_propagates_real_io_errors() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-lspods-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = HostVolumeManager::new(&root, false);
+        assert_eq!(
+            mgr.list_pods().expect("missing = empty"),
+            Vec::<String>::new()
+        );
+        mgr.setup("pod-a", &[payload_plan("cm", "v1")])
+            .expect("setup");
+        assert_eq!(mgr.list_pods().expect("ls"), vec!["pod-a".to_owned()]);
+        mgr.teardown("pod-a").expect("teardown");
+        // A non-directory in place of the pods directory: ENOTDIR.
+        let _c = std::fs::remove_dir_all(root.join("pods")).is_err();
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("pods"), b"").expect("file");
+        let e = mgr.list_pods().expect_err("ENOTDIR is not 'no pods'");
+        assert_eq!(e.kind(), ErrorKind::Volume);
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// R4 P2-5: teardown takes the per-pod stripe **before** opening the
+    /// `volumes` parent: a parent that did not exist yet when teardown was
+    /// called but was created (with a volume in it) by a setup holding the
+    /// stripe is still enumerated and removed — never skipped on a stale,
+    /// unlocked `ENOENT`.
+    #[test]
+    fn teardown_opens_the_volumes_parent_only_under_the_stripe() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-tdo-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = std::sync::Arc::new(HostVolumeManager::new(&root, false));
+        let uid = "pod-late-parent";
+        std::fs::create_dir_all(root.join("pods")).expect("pods root");
+        assert!(!root.join("pods").join(uid).exists());
+        // A concurrent setup holds the stripe ...
+        let held = mgr.stripe(uid);
+        let m2 = std::sync::Arc::clone(&mgr);
+        let t = std::thread::spawn(move || m2.teardown_counted(uid));
+        std::thread::sleep(Duration::from_millis(200));
+        // ... and creates the parent and a volume before releasing it.
+        std::fs::create_dir_all(root.join("pods").join(uid).join("volumes/late"))
+            .expect("late parent + volume");
+        drop(held);
+        let seen = t.join().expect("join").expect("teardown");
+        assert_eq!(seen, 1, "the parent is opened under the stripe");
+        assert!(
+            !root.join("pods").join(uid).exists(),
+            "pod directory removed"
+        );
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    /// R3 volume locking: teardown enumerates the pod's volume directory
+    /// **inside** the stripe, so a volume that a concurrent setup created
+    /// while teardown waited for the stripe is still seen (and unmounted)
+    /// before the pod directory is removed.
+    #[test]
+    fn teardown_enumerates_volumes_inside_the_stripe() {
+        let root = std::env::temp_dir().join(format!("rk-kubelet-td-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root).is_err();
+        let mgr = std::sync::Arc::new(HostVolumeManager::new(&root, false));
+        let uid = "pod-teardown";
+        mgr.setup(uid, &[payload_plan("a", "1")]).expect("setup");
+        let held = mgr.stripe(uid);
+        let m2 = std::sync::Arc::clone(&mgr);
+        let t = std::thread::spawn(move || m2.teardown_counted(uid));
+        // Let teardown do all its pre-lock work and block on the stripe.
+        std::thread::sleep(Duration::from_millis(200));
+        // A setup that won the stripe first adds a volume meanwhile.
+        std::fs::create_dir_all(root.join("pods").join(uid).join("volumes/late"))
+            .expect("late volume");
+        drop(held);
+        let seen = t.join().expect("join").expect("teardown");
+        assert_eq!(seen, 2, "the late volume is enumerated under the stripe");
+        assert!(!root.join("pods").join(uid).exists());
+        // Fingerprints are forgotten: a re-setup rematerialises.
+        let before = mgr.payload_writes();
+        mgr.setup(uid, &[payload_plan("a", "1")]).expect("setup");
+        assert_eq!(mgr.payload_writes(), before + 1);
+        mgr.teardown(uid).expect("teardown");
+        let _c = std::fs::remove_dir_all(&root).is_err();
+    }
+}

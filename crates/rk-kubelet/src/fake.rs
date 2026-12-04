@@ -1,0 +1,2475 @@
+//! Deterministic in-memory implementations of every kubelet boundary, for
+//! unit, integration and failure-injection tests:
+//!
+//! * [`FakeApiServer`]: an `RkClient` with real `resourceVersion` semantics
+//!   (`409 Conflict` on stale updates, UID preconditions), the `/status`
+//!   subresource, graceful pod deletion (`deletionTimestamp`), the
+//!   `serviceaccounts/<sa>/token` subresource, a replayable watch log with
+//!   `spec.nodeName` / `metadata.name` field selectors, a call log and
+//!   one-shot fault injection.
+//! * [`FakeRuntime`]: sandboxes + containers with scripted exits, `SIGTERM`
+//!   handling (exit `143`) or `SIGKILL` escalation after the grace period
+//!   (exit `137`), scripted `exec` results, an op log and lifecycle events.
+//! * [`FakeImages`] (private images gated on pull-secret credentials, slow
+//!   pulls), [`FakeVolumes`], [`FakeNetwork`] with setup / teardown failure
+//!   injection; runtime health, sandbox loss and teardown failures on
+//!   [`FakeRuntime`].
+//!
+//! Everything runs on tokio time, so `start_paused` tests are fully
+//! deterministic.
+
+use core::future::{Future, ready};
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use rk_api_authentication::TokenRequest;
+use rk_api_coordination::Lease;
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::{GroupResource, ListMeta, Status};
+use rk_client_api::{
+    ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
+    DeleteCollectionOptions, DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody,
+    GetOptions, ListOptions, ListResult, MappedWatchStream, NamespaceScope, ObjectRef, PatchBody,
+    PatchOptions, RawObject, RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions,
+    WatchOptions, WatchStream, watch_typed_mapped,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::api::{KubeKind, Typed, decode_message, encode_message, system_time_ns, to_time};
+use crate::clock::SharedClock;
+use crate::context::KubeletEnv;
+use crate::error::{ErrorKind, Result, err};
+use crate::runtime::{
+    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, ImageAccess,
+    ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment, PodIps, PodNetwork,
+    PodRuntime, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo, TeardownHold, fnv1a64,
+    parse_attempt,
+};
+use crate::volumes::{PodVolumes, VolumeManager, VolumePlan};
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ============================================================================
+// FakeApiServer
+// ============================================================================
+
+/// Verbs recorded / faultable on a [`FakeApiServer`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum FakeVerb {
+    /// `GET`.
+    Get,
+    /// `LIST`.
+    List,
+    /// `POST`.
+    Create,
+    /// `PUT`.
+    Update,
+    /// `PUT …/status`.
+    UpdateStatus,
+    /// `DELETE`.
+    Delete,
+    /// `WATCH`.
+    Watch,
+    /// `POST …/<subresource>` (e.g. `serviceaccounts/token`).
+    CreateSubresource,
+}
+
+/// One recorded API call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FakeCall {
+    /// Verb.
+    pub verb: FakeVerb,
+    /// Resource (`pods`, `leases`, …).
+    pub resource: String,
+    /// Namespace (empty for cluster scope).
+    pub namespace: String,
+    /// Object name (empty for collections).
+    pub name: String,
+}
+
+/// Kinds a [`FakeApiServer`] can store.
+pub trait FakeKind: KubeKind {
+    /// `spec.nodeName` (pods) for field selectors.
+    fn node_name(&self) -> &str {
+        ""
+    }
+    /// Replaces `self.status` with `other.status` (`/status` writes), returning
+    /// `false` if the kind has no status subresource.
+    fn copy_status_from(&mut self, _other: &Self) -> bool {
+        false
+    }
+    /// Graceful-deletion period for `DELETE` (`None` = remove immediately).
+    fn graceful_seconds(&self, _requested: Option<i64>) -> Option<i64> {
+        None
+    }
+}
+
+impl FakeKind for v1::Pod {
+    fn node_name(&self) -> &str {
+        &self.spec.node_name
+    }
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+    fn graceful_seconds(&self, requested: Option<i64>) -> Option<i64> {
+        // Unscheduled pods and terminal pods are removed immediately, like upstream.
+        if self.spec.node_name.is_empty()
+            || matches!(self.status.phase.as_str(), "Succeeded" | "Failed")
+        {
+            return None;
+        }
+        let g = requested
+            .or(self.metadata.deletion_grace_period_seconds)
+            .or(self.spec.termination_grace_period_seconds)
+            .unwrap_or(crate::config::defaults::TERMINATION_GRACE_SECONDS);
+        (g > 0).then_some(g)
+    }
+}
+
+impl FakeKind for v1::Node {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
+
+impl FakeKind for v1::Event {}
+impl FakeKind for v1::ConfigMap {}
+impl FakeKind for v1::Secret {}
+impl FakeKind for Lease {}
+
+type Key = (String, String, String);
+
+#[derive(Clone, Debug)]
+struct Stored {
+    body: EncodedBody,
+    rv: u64,
+    node_name: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LogKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Debug)]
+struct LogEntry {
+    rv: u64,
+    resource: String,
+    namespace: String,
+    name: String,
+    node_name: String,
+    kind: LogKind,
+    body: EncodedBody,
+}
+
+#[derive(Debug, Default)]
+struct ApiState {
+    rv: u64,
+    uid_seq: u64,
+    /// UID stamped on the next created object of the named resource (test
+    /// knob: admit a pod whose UID matches pre-existing node state).
+    forced_uid: Option<(String, String)>,
+    objects: BTreeMap<Key, Stored>,
+    log: Vec<LogEntry>,
+    wakers: Vec<Waker>,
+    faults: VecDeque<(FakeVerb, String, ClientError)>,
+    calls: Vec<FakeCall>,
+    watch_epoch: u64,
+    open_watches: usize,
+    /// Per-resource `GET` latency (tokio time).
+    get_delays: HashMap<String, Duration>,
+    /// Maximum `TokenRequest` lifetime the server grants (seconds).
+    token_ttl_cap: Option<i64>,
+}
+
+struct ApiInner {
+    state: Mutex<ApiState>,
+    clock: SharedClock,
+}
+
+/// In-memory API server (see module docs). Cheap to clone (shared state).
+#[derive(Clone)]
+pub struct FakeApiServer {
+    inner: Arc<ApiInner>,
+}
+
+impl core::fmt::Debug for FakeApiServer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let st = lock(&self.inner.state);
+        f.debug_struct("FakeApiServer")
+            .field("rv", &st.rv)
+            .field("objects", &st.objects.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn gr(resource: &str) -> GroupResource<'_> {
+    GroupResource {
+        group: "",
+        resource,
+    }
+}
+
+fn not_found(resource: &str, name: &str) -> ClientError {
+    ClientError::from_status(Status::not_found(gr(resource), name))
+}
+
+fn conflict(resource: &str, name: &str, msg: &str) -> ClientError {
+    ClientError::from_status(Status::conflict(gr(resource), name, msg))
+}
+
+fn unsupported(resource: &str, action: &str) -> ClientError {
+    ClientError::from_status(Status::method_not_allowed(gr(resource), action))
+}
+
+fn ns_of(scope: &NamespaceScope) -> String {
+    scope.as_deref().unwrap_or("").to_owned()
+}
+
+const STALE_RV: &str =
+    "the object has been modified; please apply your changes to the latest version and try again";
+
+fn selector_matches(selector: &str, name: &str, namespace: &str, node: &str) -> bool {
+    selector
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .all(|req| {
+            let (field, want, negate) = if let Some((f, v)) = req.split_once("!=") {
+                (f, v, true)
+            } else if let Some((f, v)) = req.split_once("==") {
+                (f, v, false)
+            } else if let Some((f, v)) = req.split_once('=') {
+                (f, v, false)
+            } else {
+                return true;
+            };
+            let have = match field.trim() {
+                "spec.nodeName" => node,
+                "metadata.name" => name,
+                "metadata.namespace" => namespace,
+                _ => return true,
+            };
+            (have == want.trim()) != negate
+        })
+}
+
+impl ApiState {
+    fn bump(&mut self) -> u64 {
+        self.rv += 1;
+        self.rv
+    }
+
+    fn push_log(&mut self, e: LogEntry) {
+        self.log.push(e);
+        for w in self.wakers.drain(..) {
+            w.wake();
+        }
+    }
+
+    fn take_fault(&mut self, verb: FakeVerb, resource: &str) -> Option<ClientError> {
+        let i = self
+            .faults
+            .iter()
+            .position(|(v, r, _)| *v == verb && (r.is_empty() || r == resource))?;
+        self.faults.remove(i).map(|(_, _, e)| e)
+    }
+
+    fn record(&mut self, verb: FakeVerb, resource: &str, namespace: &str, name: &str) {
+        self.calls.push(FakeCall {
+            verb,
+            resource: resource.to_owned(),
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+}
+
+fn raw_of(body: EncodedBody, rv: u64) -> RawObject {
+    RawObject::from_body(body).with_resource_version(rv.to_string())
+}
+
+fn store_obj<T: FakeKind>(
+    st: &mut ApiState,
+    key: Key,
+    mut obj: T,
+    kind: LogKind,
+) -> Result<RawObject, ClientError> {
+    let rv = st.bump();
+    obj.meta_mut().resource_version = rv.to_string();
+    let body = encode_message(&obj, ContentFormat::Protobuf)?;
+    let node_name = obj.node_name().to_owned();
+    st.push_log(LogEntry {
+        rv,
+        resource: key.0.clone(),
+        namespace: key.1.clone(),
+        name: key.2.clone(),
+        node_name: node_name.clone(),
+        kind,
+        body: body.clone(),
+    });
+    if kind == LogKind::Deleted {
+        st.objects.remove(&key);
+    } else {
+        st.objects.insert(
+            key,
+            Stored {
+                body: body.clone(),
+                rv,
+                node_name,
+            },
+        );
+    }
+    Ok(raw_of(body, rv))
+}
+
+fn op_create<T: FakeKind>(
+    st: &mut ApiState,
+    now: SystemTime,
+    coll: &CollectionRef,
+    body: &EncodedBody,
+) -> Result<RawObject, ClientError> {
+    let mut obj: T = decode_message(body)?;
+    let ns = ns_of(&coll.namespace);
+    st.uid_seq += 1;
+    let seq = st.uid_seq;
+    let m = obj.meta_mut();
+    if T::NAMESPACED {
+        m.namespace.clone_from(&ns);
+    }
+    if m.name.is_empty() {
+        if m.generate_name.is_empty() {
+            return Err(ClientError::from_status(Status::bad_request(
+                "name or generateName is required",
+            )));
+        }
+        m.name = format!("{}{seq:05x}", m.generate_name);
+    }
+    let key = (T::RESOURCE.to_owned(), ns, m.name.clone());
+    if st.objects.contains_key(&key) {
+        return Err(ClientError::from_status(Status::already_exists(
+            gr(T::RESOURCE),
+            &key.2,
+        )));
+    }
+    m.uid = match st.forced_uid.take() {
+        Some((resource, uid)) if resource == T::RESOURCE => uid,
+        other => {
+            st.forced_uid = other;
+            format!("{}-{seq:08x}", T::RESOURCE.trim_end_matches('s'))
+        }
+    };
+    m.creation_timestamp = to_time(now);
+    m.deletion_timestamp = None;
+    m.deletion_grace_period_seconds = None;
+    m.generation = 1;
+    store_obj(st, key, obj, LogKind::Added)
+}
+
+fn key_of<T: FakeKind>(target: &ObjectRef) -> Key {
+    (
+        T::RESOURCE.to_owned(),
+        ns_of(&target.namespace),
+        target.name.clone(),
+    )
+}
+
+fn load<T: FakeKind>(st: &ApiState, key: &Key) -> Result<(T, u64), ClientError> {
+    let s = st
+        .objects
+        .get(key)
+        .ok_or_else(|| not_found(T::RESOURCE, &key.2))?;
+    Ok((decode_message(&s.body)?, s.rv))
+}
+
+fn op_update<T: FakeKind>(
+    st: &mut ApiState,
+    target: &ObjectRef,
+    body: &EncodedBody,
+    status_only: bool,
+) -> Result<RawObject, ClientError> {
+    let incoming: T = decode_message(body)?;
+    let key = key_of::<T>(target);
+    let (current, rv) = load::<T>(st, &key)?;
+    let want_rv = incoming.meta().resource_version.as_str();
+    if !want_rv.is_empty() && want_rv != rv.to_string() {
+        return Err(conflict(T::RESOURCE, &key.2, STALE_RV));
+    }
+    let want_uid = incoming.meta().uid.as_str();
+    if !want_uid.is_empty() && want_uid != current.meta().uid {
+        return Err(conflict(
+            T::RESOURCE,
+            &key.2,
+            &format!(
+                "Precondition failed: UID in precondition: {want_uid}, UID in object meta: {}",
+                current.meta().uid
+            ),
+        ));
+    }
+    let next = if status_only {
+        let mut n = current;
+        if !n.copy_status_from(&incoming) {
+            return Err(unsupported(T::RESOURCE, "update status"));
+        }
+        n
+    } else {
+        let mut n = incoming;
+        let cm = current.meta();
+        let m = n.meta_mut();
+        m.uid.clone_from(&cm.uid);
+        m.creation_timestamp = cm.creation_timestamp;
+        m.deletion_timestamp = cm.deletion_timestamp;
+        m.deletion_grace_period_seconds = cm.deletion_grace_period_seconds;
+        m.namespace.clone_from(&cm.namespace);
+        // Main-resource writes never change status (status subresource).
+        let _has_status = n.copy_status_from(&current);
+        n
+    };
+    store_obj(st, key, next, LogKind::Modified)
+}
+
+fn op_delete<T: FakeKind>(
+    st: &mut ApiState,
+    now: SystemTime,
+    target: &ObjectRef,
+    opts: &DeleteOptions,
+) -> Result<DeleteResult<RawObject>, ClientError> {
+    let key = key_of::<T>(target);
+    let (mut current, rv) = load::<T>(st, &key)?;
+    if let Some(pre) = opts.preconditions.as_deref() {
+        if let Some(uid) = pre.uid.as_deref() {
+            if uid != current.meta().uid {
+                return Err(conflict(
+                    T::RESOURCE,
+                    &key.2,
+                    &format!(
+                        "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
+                        current.meta().uid
+                    ),
+                ));
+            }
+        }
+        if let Some(want) = pre.resource_version.as_deref() {
+            if want != rv.to_string() {
+                return Err(conflict(T::RESOURCE, &key.2, STALE_RV));
+            }
+        }
+    }
+    match current.graceful_seconds(opts.grace_period_seconds) {
+        Some(g) => {
+            let shorter = current
+                .meta()
+                .deletion_grace_period_seconds
+                .is_none_or(|old| g < old);
+            if current.meta().deletion_timestamp.is_some() && !shorter {
+                let s = st
+                    .objects
+                    .get(&key)
+                    .ok_or_else(|| not_found(T::RESOURCE, &key.2))?;
+                return Ok(DeleteResult::Object(raw_of(s.body.clone(), s.rv)));
+            }
+            let secs = u64::try_from(g).unwrap_or(0);
+            let m = current.meta_mut();
+            m.deletion_timestamp = Some(to_time(now + Duration::from_secs(secs)));
+            m.deletion_grace_period_seconds = Some(g);
+            store_obj(st, key, current, LogKind::Modified).map(DeleteResult::Object)
+        }
+        None => store_obj(st, key, current, LogKind::Deleted).map(DeleteResult::Object),
+    }
+}
+
+fn op_list<T: FakeKind>(
+    st: &ApiState,
+    coll: &CollectionRef,
+    opts: &ListOptions,
+) -> ListResult<RawObject> {
+    let ns = coll.namespace.as_deref();
+    let items = st
+        .objects
+        .iter()
+        .filter(|((r, n, name), s)| {
+            r == T::RESOURCE
+                && ns.is_none_or(|want| want == n)
+                && selector_matches(&opts.field_selector, name, n, &s.node_name)
+        })
+        .map(|(_, s)| raw_of(s.body.clone(), s.rv))
+        .collect();
+    ListResult::new(
+        ListMeta {
+            resource_version: st.rv.to_string(),
+            ..ListMeta::default()
+        },
+        items,
+    )
+}
+
+macro_rules! dispatch {
+    ($res:expr, $f:ident, $($arg:expr),*) => {
+        match $res {
+            "pods" => $f::<v1::Pod>($($arg),*),
+            "nodes" => $f::<v1::Node>($($arg),*),
+            "events" => $f::<v1::Event>($($arg),*),
+            "configmaps" => $f::<v1::ConfigMap>($($arg),*),
+            "secrets" => $f::<v1::Secret>($($arg),*),
+            "leases" => $f::<Lease>($($arg),*),
+            other => Err(unsupported(other, "access")),
+        }
+    };
+}
+
+fn list_dyn(
+    st: &ApiState,
+    coll: &CollectionRef,
+    opts: &ListOptions,
+) -> Result<ListResult<RawObject>, ClientError> {
+    fn ok<T: FakeKind>(
+        st: &ApiState,
+        coll: &CollectionRef,
+        opts: &ListOptions,
+    ) -> Result<ListResult<RawObject>, ClientError> {
+        Ok(op_list::<T>(st, coll, opts))
+    }
+    dispatch!(coll.gvr.resource.as_str(), ok, st, coll, opts)
+}
+
+impl FakeApiServer {
+    /// New, empty server stamping times from `clock`.
+    #[must_use]
+    pub fn new(clock: SharedClock) -> Self {
+        Self {
+            inner: Arc::new(ApiInner {
+                state: Mutex::new(ApiState::default()),
+                clock,
+            }),
+        }
+    }
+
+    fn now(&self) -> SystemTime {
+        self.inner.clock.now()
+    }
+
+    /// The next created object of `resource` (e.g. `"pods"`) gets `uid`
+    /// instead of a generated one.
+    pub fn force_next_uid(&self, resource: &str, uid: &str) {
+        lock(&self.inner.state).forced_uid = Some((resource.to_owned(), uid.to_owned()));
+    }
+
+    fn begin(
+        &self,
+        verb: FakeVerb,
+        resource: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<std::sync::MutexGuard<'_, ApiState>, ClientError> {
+        let mut st = lock(&self.inner.state);
+        st.record(verb, resource, namespace, name);
+        match st.take_fault(verb, resource) {
+            Some(e) => Err(e),
+            None => Ok(st),
+        }
+    }
+
+    /// Fails the next `verb` on `resource` (`""` = any resource) with `error`.
+    pub fn inject_fault(&self, verb: FakeVerb, resource: &str, error: ClientError) {
+        lock(&self.inner.state)
+            .faults
+            .push_back((verb, resource.to_owned(), error));
+    }
+
+    /// Delays every `GET` of `resource` by `d` (tokio time; the call is
+    /// logged and faults are taken when it arrives, the object is read when
+    /// the delay elapsed). `Duration::ZERO` removes the delay.
+    pub fn delay_gets(&self, resource: &str, d: Duration) {
+        let mut st = lock(&self.inner.state);
+        if d.is_zero() {
+            st.get_delays.remove(resource);
+        } else {
+            st.get_delays.insert(resource.to_owned(), d);
+        }
+    }
+
+    /// Grants at most `seconds` per `TokenRequest` (like an API server with
+    /// `--service-account-max-token-expiration`), whatever was requested.
+    pub fn cap_token_ttl(&self, seconds: i64) {
+        lock(&self.inner.state).token_ttl_cap = Some(seconds);
+    }
+
+    /// Every call received so far.
+    #[must_use]
+    pub fn calls(&self) -> Vec<FakeCall> {
+        lock(&self.inner.state).calls.clone()
+    }
+
+    /// Number of calls matching `verb` / `resource`.
+    #[must_use]
+    pub fn count(&self, verb: FakeVerb, resource: &str) -> usize {
+        lock(&self.inner.state)
+            .calls
+            .iter()
+            .filter(|c| c.verb == verb && c.resource == resource)
+            .count()
+    }
+
+    /// Current global `resourceVersion`.
+    #[must_use]
+    pub fn resource_version(&self) -> u64 {
+        lock(&self.inner.state).rv
+    }
+
+    /// Ends every open watch stream (clients must re-list / re-watch).
+    pub fn close_watches(&self) {
+        let mut st = lock(&self.inner.state);
+        st.watch_epoch += 1;
+        for w in st.wakers.drain(..) {
+            w.wake();
+        }
+    }
+
+    /// Open watch streams.
+    #[must_use]
+    pub fn open_watches(&self) -> usize {
+        lock(&self.inner.state).open_watches
+    }
+
+    // ----- typed test helpers (bypass faults / call log) -----
+
+    /// Creates `obj` (server assigns UID / RV / creationTimestamp).
+    ///
+    /// # Errors
+    /// `AlreadyExists` / codec failures.
+    pub fn create<T: FakeKind>(&self, obj: &T) -> Result<T, ClientError> {
+        let coll = CollectionRef::new(
+            Typed::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(obj.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+        );
+        let body = encode_message(obj, ContentFormat::Protobuf)?;
+        let now = self.now();
+        let raw = op_create::<T>(&mut lock(&self.inner.state), now, &coll, &body)?;
+        decode_message(&raw.body)
+    }
+
+    /// Reads an object.
+    #[must_use]
+    pub fn get<T: FakeKind>(&self, namespace: &str, name: &str) -> Option<T> {
+        let key = (
+            T::RESOURCE.to_owned(),
+            namespace.to_owned(),
+            name.to_owned(),
+        );
+        load::<T>(&lock(&self.inner.state), &key)
+            .ok()
+            .map(|(o, _)| o)
+    }
+
+    /// Lists every object of a kind.
+    #[must_use]
+    pub fn list<T: FakeKind>(&self) -> Vec<T> {
+        let coll = CollectionRef::cluster(Typed::<T>::gvr());
+        let st = lock(&self.inner.state);
+        op_list::<T>(&st, &coll, &ListOptions::default())
+            .items
+            .iter()
+            .filter_map(|r| decode_message(&r.body).ok())
+            .collect()
+    }
+
+    /// Every stored version of an object (watch-log order), including the
+    /// final state of a deletion.
+    #[must_use]
+    pub fn history<T: FakeKind>(&self, namespace: &str, name: &str) -> Vec<T> {
+        lock(&self.inner.state)
+            .log
+            .iter()
+            .filter(|e| e.resource == T::RESOURCE && e.namespace == namespace && e.name == name)
+            .filter_map(|e| decode_message(&e.body).ok())
+            .collect()
+    }
+
+    /// Replaces an object, ignoring its `resourceVersion` (out-of-band writer).
+    ///
+    /// # Errors
+    /// `NotFound` / codec failures.
+    pub fn force_update<T: FakeKind>(&self, obj: &T) -> Result<T, ClientError> {
+        let mut o = obj.clone();
+        o.meta_mut().resource_version.clear();
+        let target = ObjectRef::new(
+            Typed::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(o.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+            o.meta().name.clone(),
+        );
+        let body = encode_message(&o, ContentFormat::Protobuf)?;
+        let raw = op_update::<T>(&mut lock(&self.inner.state), &target, &body, false)?;
+        decode_message(&raw.body)
+    }
+
+    /// `DELETE` with an optional grace period, as a user would issue it.
+    ///
+    /// # Errors
+    /// `NotFound`.
+    pub fn delete<T: FakeKind>(
+        &self,
+        namespace: &str,
+        name: &str,
+        grace_seconds: Option<i64>,
+    ) -> Result<(), ClientError> {
+        let target = ObjectRef::new(
+            Typed::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(namespace)
+            } else {
+                NamespaceScope::Cluster
+            },
+            name,
+        );
+        let opts = DeleteOptions {
+            grace_period_seconds: grace_seconds,
+            ..DeleteOptions::default()
+        };
+        let now = self.now();
+        op_delete::<T>(&mut lock(&self.inner.state), now, &target, &opts).map(|_| ())
+    }
+}
+
+/// Watch stream over the [`FakeApiServer`] log.
+pub struct FakeWatch {
+    inner: Arc<ApiInner>,
+    resource: String,
+    namespace: Option<String>,
+    selector: String,
+    cursor: u64,
+    epoch: u64,
+}
+
+impl core::fmt::Debug for FakeWatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FakeWatch")
+            .field("resource", &self.resource)
+            .field("cursor", &self.cursor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for FakeWatch {
+    fn drop(&mut self) {
+        let mut st = lock(&self.inner.state);
+        st.open_watches = st.open_watches.saturating_sub(1);
+    }
+}
+
+impl WatchStream for FakeWatch {
+    type Item = RawObject;
+
+    fn poll_next_event(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<ClientWatchEvent<RawObject>, ClientError>>> {
+        let this = self.get_mut();
+        let mut st = lock(&this.inner.state);
+        if st.watch_epoch != this.epoch {
+            return Poll::Ready(None);
+        }
+        let start = st.log.partition_point(|e| e.rv <= this.cursor);
+        let found = st.log.get(start..).and_then(|tail| {
+            tail.iter().find(|e| {
+                e.resource == this.resource
+                    && this.namespace.as_deref().is_none_or(|n| n == e.namespace)
+                    && selector_matches(&this.selector, &e.name, &e.namespace, &e.node_name)
+            })
+        });
+        if let Some(e) = found {
+            let raw = raw_of(e.body.clone(), e.rv);
+            let ev = match e.kind {
+                LogKind::Added => ClientWatchEvent::Added(raw),
+                LogKind::Modified => ClientWatchEvent::Modified(raw),
+                LogKind::Deleted => ClientWatchEvent::Deleted(raw),
+            };
+            this.cursor = e.rv;
+            return Poll::Ready(Some(Ok(ev)));
+        }
+        if let Some(last) = st.log.last() {
+            this.cursor = this.cursor.max(last.rv);
+        }
+        st.wakers.push(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl RkClient for FakeApiServer {
+    type Watch = FakeWatch;
+    type TypedWatch<T: ResourceObject> = MappedWatchStream<FakeWatch, T>;
+
+    fn get(
+        &self,
+        _ctx: &RequestContext,
+        target: &ObjectRef,
+        _opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let res = target.gvr.resource.clone();
+        let ns = ns_of(&target.namespace);
+        let name = target.name.clone();
+        let arrived = self
+            .begin(FakeVerb::Get, &res, &ns, &name)
+            .map(|st| st.get_delays.get(&res).copied());
+        let this = self.clone();
+        async move {
+            if let Some(d) = arrived? {
+                tokio::time::sleep(d).await;
+            }
+            let st = lock(&this.inner.state);
+            let key = (res.clone(), ns, name.clone());
+            st.objects
+                .get(&key)
+                .map(|s| raw_of(s.body.clone(), s.rv))
+                .ok_or_else(|| not_found(&res, &name))
+        }
+    }
+
+    fn list(
+        &self,
+        _ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        let res = collection.gvr.resource.as_str();
+        let out = self
+            .begin(FakeVerb::List, res, &ns_of(&collection.namespace), "")
+            .and_then(|st| list_dyn(&st, collection, opts));
+        ready(out)
+    }
+
+    fn create(
+        &self,
+        _ctx: &RequestContext,
+        collection: &CollectionRef,
+        body: EncodedBody,
+        _opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let res = collection.gvr.resource.as_str();
+        let now = self.now();
+        let out = self
+            .begin(FakeVerb::Create, res, &ns_of(&collection.namespace), "")
+            .and_then(|mut st| dispatch!(res, op_create, &mut st, now, collection, &body));
+        ready(out)
+    }
+
+    fn update(
+        &self,
+        _ctx: &RequestContext,
+        target: &ObjectRef,
+        body: EncodedBody,
+        _opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let res = target.gvr.resource.as_str();
+        let out = self
+            .begin(
+                FakeVerb::Update,
+                res,
+                &ns_of(&target.namespace),
+                &target.name,
+            )
+            .and_then(|mut st| dispatch!(res, op_update, &mut st, target, &body, false));
+        ready(out)
+    }
+
+    fn patch(
+        &self,
+        _ctx: &RequestContext,
+        target: &ObjectRef,
+        _patch: PatchBody,
+        _opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        ready(Err(unsupported(&target.gvr.resource, "patch")))
+    }
+
+    fn delete(
+        &self,
+        _ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+    ) -> impl Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send {
+        let res = target.gvr.resource.as_str();
+        let now = self.now();
+        let out = self
+            .begin(
+                FakeVerb::Delete,
+                res,
+                &ns_of(&target.namespace),
+                &target.name,
+            )
+            .and_then(|mut st| dispatch!(res, op_delete, &mut st, now, target, opts));
+        ready(out)
+    }
+
+    fn delete_collection(
+        &self,
+        _ctx: &RequestContext,
+        collection: &CollectionRef,
+        _opts: &DeleteCollectionOptions,
+    ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send {
+        ready(Err(unsupported(
+            &collection.gvr.resource,
+            "deletecollection",
+        )))
+    }
+
+    fn watch(
+        &self,
+        _ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+        let res = collection.gvr.resource.as_str();
+        let out = self
+            .begin(FakeVerb::Watch, res, &ns_of(&collection.namespace), "")
+            .map(|mut st| {
+                st.open_watches += 1;
+                let cursor = opts
+                    .resource_version
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|rv| *rv > 0)
+                    .unwrap_or(st.rv);
+                FakeWatch {
+                    inner: Arc::clone(&self.inner),
+                    resource: res.to_owned(),
+                    namespace: collection.namespace.as_deref().map(str::to_owned),
+                    selector: opts.field_selector.clone(),
+                    cursor,
+                    epoch: st.watch_epoch,
+                }
+            });
+        ready(out)
+    }
+
+    fn get_subresource(
+        &self,
+        _ctx: &RequestContext,
+        target: &ObjectRef,
+        _subresource: &Subresource,
+        _opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        ready(Err(unsupported(&target.gvr.resource, "get subresource")))
+    }
+
+    fn update_subresource(
+        &self,
+        _ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        _opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let res = target.gvr.resource.as_str();
+        let out = if *subresource == Subresource::Status {
+            self.begin(
+                FakeVerb::UpdateStatus,
+                res,
+                &ns_of(&target.namespace),
+                &target.name,
+            )
+            .and_then(|mut st| dispatch!(res, op_update, &mut st, target, &body, true))
+        } else {
+            Err(unsupported(res, subresource.as_str()))
+        };
+        ready(out)
+    }
+
+    fn patch_subresource(
+        &self,
+        _ctx: &RequestContext,
+        target: &ObjectRef,
+        _subresource: &Subresource,
+        _patch: PatchBody,
+        _opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        ready(Err(unsupported(&target.gvr.resource, "patch subresource")))
+    }
+
+    fn create_subresource(
+        &self,
+        _ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        _opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let res = target.gvr.resource.as_str();
+        let ns = ns_of(&target.namespace);
+        let now = self.now();
+        let out = if res == "serviceaccounts" && *subresource == Subresource::Token {
+            self.begin(FakeVerb::CreateSubresource, res, &ns, &target.name)
+                .and_then(|st| {
+                    let mut req: TokenRequest = decode_message(&body)?;
+                    let requested = req.spec.expiration_seconds.unwrap_or(3600);
+                    let exp = st.token_ttl_cap.map_or(requested, |c| requested.min(c));
+                    let aud = req
+                        .spec
+                        .audiences
+                        .as_ref()
+                        .and_then(|a| a.first().cloned())
+                        .unwrap_or_default();
+                    let bound = req
+                        .spec
+                        .bound_object_ref
+                        .as_deref()
+                        .map(|b| b.name.clone())
+                        .unwrap_or_default();
+                    req.status.token =
+                        format!("fake-token:{ns}/{}:{aud}:{exp}:{bound}", target.name);
+                    req.status.expiration_timestamp =
+                        to_time(now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
+                    Ok(RawObject::from_body(encode_message(
+                        &req,
+                        ContentFormat::Protobuf,
+                    )?))
+                })
+        } else {
+            Err(unsupported(res, subresource.as_str()))
+        };
+        ready(out)
+    }
+
+    fn watch_typed<T: ResourceObject>(
+        &self,
+        ctx: &RequestContext,
+        namespace: NamespaceScope,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+        watch_typed_mapped::<Self, T>(self, ctx, namespace, opts)
+    }
+}
+
+// ============================================================================
+// FakeRuntime
+// ============================================================================
+
+/// Exec handler: `cmd → (delay, exit code, output)`.
+pub type ExecHandler = Arc<dyn Fn(&[String]) -> (Duration, i32, String) + Send + Sync>;
+
+/// Behaviour of every container with a given name.
+#[derive(Clone)]
+pub struct ContainerScript {
+    /// Exit on its own this long after starting (`None` = runs forever).
+    pub exit_after: Option<Duration>,
+    /// Exit codes per attempt (the last one repeats; empty = `0`).
+    pub exit_codes: Vec<i32>,
+    /// Time to exit after `SIGTERM` (`None` = ignores `SIGTERM`: killed at grace).
+    pub sigterm_exit_after: Option<Duration>,
+    /// Exit code on a cooperative `SIGTERM` exit (default `143`).
+    pub sigterm_exit_code: i32,
+    /// `create_container` fails.
+    pub fail_create: bool,
+    /// `exec` handler (default: exit 0 immediately).
+    pub exec: Option<ExecHandler>,
+}
+
+impl Default for ContainerScript {
+    fn default() -> Self {
+        Self {
+            exit_after: None,
+            exit_codes: Vec::new(),
+            sigterm_exit_after: Some(Duration::ZERO),
+            sigterm_exit_code: 143,
+            fail_create: false,
+            exec: None,
+        }
+    }
+}
+
+impl core::fmt::Debug for ContainerScript {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ContainerScript")
+            .field("exit_after", &self.exit_after)
+            .field("exit_codes", &self.exit_codes)
+            .field("sigterm_exit_after", &self.sigterm_exit_after)
+            .field("fail_create", &self.fail_create)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ContainerScript {
+    /// Runs for `d`, then exits with `code` (every attempt).
+    #[must_use]
+    pub fn exits_after(d: Duration, code: i32) -> Self {
+        Self {
+            exit_after: Some(d),
+            exit_codes: vec![code],
+            ..Self::default()
+        }
+    }
+
+    /// Ignores `SIGTERM` (requires `SIGKILL` after the grace period).
+    #[must_use]
+    pub fn ignoring_sigterm(mut self) -> Self {
+        self.sigterm_exit_after = None;
+        self
+    }
+
+    /// Exits `0` on `SIGTERM` (graceful shutdown handler).
+    #[must_use]
+    pub fn exiting_cleanly_on_sigterm(mut self) -> Self {
+        self.sigterm_exit_code = 0;
+        self
+    }
+
+    /// Sets the exec handler.
+    #[must_use]
+    pub fn with_exec(
+        mut self,
+        f: impl Fn(&[String]) -> (Duration, i32, String) + Send + Sync + 'static,
+    ) -> Self {
+        self.exec = Some(Arc::new(f));
+        self
+    }
+
+    fn code_for(&self, attempt: u32) -> i32 {
+        let i = usize::try_from(attempt).unwrap_or(usize::MAX);
+        self.exit_codes
+            .get(i)
+            .or_else(|| self.exit_codes.last())
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// One runtime operation (for ordering assertions).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeOp {
+    /// Tokio time of the op.
+    pub at: Instant,
+    /// `create_sandbox <uid>`, `start <name>#<attempt>`, `stop <name> grace=<ms>`, …
+    pub op: String,
+}
+
+#[derive(Debug)]
+struct FakeContainer {
+    info: ContainerInfo,
+    cfg: ContainerConfig,
+    exit_task: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+struct RtState {
+    sandboxes: BTreeMap<String, (SandboxConfig, bool, u64)>,
+    containers: BTreeMap<String, FakeContainer>,
+    scripts: HashMap<String, ContainerScript>,
+    ops: Vec<RuntimeOp>,
+    fail_sandbox: u32,
+    fail_remove_sandbox: u32,
+    /// Real-time delay of a held (`remove_sandbox_held`) removal per pod:
+    /// the removal then runs on its own thread, like `RtPodRuntime`'s
+    /// `spawn_blocking` job, and outlives a dropped caller future.
+    remove_sandbox_delay: BTreeMap<String, Duration>,
+    unhealthy: bool,
+    events: Option<mpsc::Sender<RuntimeEvent>>,
+    /// Pods with a leaked container rootfs (no sandbox record).
+    leaked: BTreeSet<String>,
+    /// Remaining injected `start_container` failures per container name.
+    fail_starts: HashMap<String, u32>,
+    /// Remaining injected `stop_container` failures per container name
+    /// (the container keeps running, like a stuck `SIGKILL`).
+    fail_stops: HashMap<String, u32>,
+    /// `list_containers` calls (a spinning worker shows up here).
+    list_calls: u64,
+    /// Remaining injected `list_leaked_pod_uids` failures (unreadable
+    /// rootfs owner marker).
+    fail_leaked_listing: u32,
+    /// Leaked rootfs whose owner marker is unreadable (owner unknown):
+    /// reported as [`LeakedRootfsInventory::unreadable_markers`], never
+    /// released by any `remove_sandbox`.
+    unreadable_markers: usize,
+    /// Leaked rootfs whose owner marker becomes unreadable right before
+    /// `remove_sandbox` of that pod runs (between the orphan inventory and
+    /// the cleanup): like the real runtime, `remove_sandbox` then no longer
+    /// finds the rootfs (owner unknown) and succeeds, while it stays leaked
+    /// as an unreadable marker.
+    unreadable_on_remove: HashSet<String>,
+    /// Leaked rootfs whose owner marker is unreadable only WHILE its
+    /// `remove_sandbox` runs: the rootfs is skipped (owner unknown at that
+    /// moment, not released) and the marker is readable again afterwards,
+    /// so the next inventory attributes it to the pod again (and reports
+    /// zero unreadable markers).
+    transient_unreadable_on_remove: HashSet<String>,
+}
+
+struct RtInner {
+    state: Mutex<RtState>,
+    clock: SharedClock,
+}
+
+/// Fake [`PodRuntime`] (see module docs). Share it across kubelet restarts via `Arc`.
+pub struct FakeRuntime {
+    inner: Arc<RtInner>,
+}
+
+impl core::fmt::Debug for FakeRuntime {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let st = lock(&self.inner.state);
+        f.debug_struct("FakeRuntime")
+            .field("sandboxes", &st.sandboxes.len())
+            .field("containers", &st.containers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn rt_err(msg: impl Into<String>) -> crate::error::Error {
+    err(ErrorKind::Runtime, msg)
+}
+
+impl RtInner {
+    fn now_ns(&self) -> u64 {
+        system_time_ns(self.clock.now())
+    }
+
+    fn op(st: &mut RtState, op: String) {
+        st.ops.push(RuntimeOp {
+            at: Instant::now(),
+            op,
+        });
+    }
+
+    fn emit(st: &RtState, pod_uid: &str, id: &str, kind: RuntimeEventKind) {
+        if let Some(tx) = &st.events {
+            let _full = tx
+                .try_send(RuntimeEvent {
+                    pod_uid: pod_uid.to_owned(),
+                    container_id: id.to_owned(),
+                    kind,
+                })
+                .is_err();
+        }
+    }
+
+    /// Marks `id` exited (if still running).
+    fn exit(&self, id: &str, code: i32, signal: i32) {
+        let now = self.now_ns();
+        let mut st = lock(&self.state);
+        let Some(c) = st.containers.get_mut(id) else {
+            return;
+        };
+        if c.info.state != ContainerRunState::Running {
+            return;
+        }
+        c.info.state = ContainerRunState::Exited;
+        c.info.exit = Some(ContainerExit {
+            code,
+            signal,
+            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
+            finished_ns: now,
+        });
+        if let Some(t) = c.exit_task.take() {
+            t.abort();
+        }
+        let (uid, name, attempt) = (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
+        Self::op(&mut st, format!("exited {name}#{attempt} code={code}"));
+        Self::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+    }
+}
+
+impl Default for FakeRuntime {
+    fn default() -> Self {
+        Self::new(Arc::new(crate::clock::SystemClock))
+    }
+}
+
+impl FakeRuntime {
+    /// New runtime stamping times from `clock`.
+    #[must_use]
+    pub fn new(clock: SharedClock) -> Self {
+        Self {
+            inner: Arc::new(RtInner {
+                state: Mutex::new(RtState {
+                    sandboxes: BTreeMap::new(),
+                    containers: BTreeMap::new(),
+                    scripts: HashMap::new(),
+                    ops: Vec::new(),
+                    fail_sandbox: 0,
+                    fail_remove_sandbox: 0,
+                    remove_sandbox_delay: BTreeMap::new(),
+                    unhealthy: false,
+                    events: None,
+                    leaked: BTreeSet::new(),
+                    fail_starts: HashMap::new(),
+                    fail_stops: HashMap::new(),
+                    list_calls: 0,
+                    fail_leaked_listing: 0,
+                    unreadable_markers: 0,
+                    unreadable_on_remove: HashSet::new(),
+                    transient_unreadable_on_remove: HashSet::new(),
+                }),
+                clock,
+            }),
+        }
+    }
+
+    /// Scripts every container named `name`.
+    pub fn script(&self, name: &str, s: ContainerScript) {
+        lock(&self.inner.state).scripts.insert(name.to_owned(), s);
+    }
+
+    /// Fails the next `n` sandbox creations.
+    pub fn fail_sandbox_creates(&self, n: u32) {
+        lock(&self.inner.state).fail_sandbox = n;
+    }
+
+    /// Fails the next `n` `start_container` calls of containers named `name`.
+    pub fn fail_starts(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_starts
+            .insert(name.to_owned(), n);
+    }
+
+    /// Fails the next `n` `stop_container` calls of running containers
+    /// named `name`: the container keeps running (still alive after the
+    /// stop timeout).
+    pub fn fail_stops(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_stops
+            .insert(name.to_owned(), n);
+    }
+
+    /// Fails the next `n` leaked-rootfs inventories
+    /// ([`PodRuntime::list_leaked_pod_uids`]), like an unreadable marker.
+    pub fn fail_leaked_listing(&self, n: u32) {
+        lock(&self.inner.state).fail_leaked_listing = n;
+    }
+
+    /// `list_containers` calls so far.
+    #[must_use]
+    pub fn list_calls(&self) -> u64 {
+        lock(&self.inner.state).list_calls
+    }
+
+    /// Fails the next `n` `remove_sandbox` calls.
+    pub fn fail_sandbox_removals(&self, n: u32) {
+        lock(&self.inner.state).fail_remove_sandbox = n;
+    }
+
+    fn remove_sandbox_now(inner: &RtInner, pod_uid: &str) -> Result<()> {
+        let mut st = lock(&inner.state);
+        RtInner::op(&mut st, format!("remove_sandbox {pod_uid}"));
+        if st.fail_remove_sandbox > 0 {
+            st.fail_remove_sandbox -= 1;
+            drop(st);
+            return Err(rt_err("injected sandbox removal failure"));
+        }
+        // Like the `rustkube-rt` supervisor: a sandbox with live containers
+        // is never removed (no detached workload may outlive it).
+        if st
+            .containers
+            .values()
+            .any(|c| c.info.pod_uid == pod_uid && c.info.is_running())
+        {
+            drop(st);
+            return Err(rt_err(format!(
+                "sandbox {pod_uid} still has running containers"
+            )));
+        }
+        st.sandboxes.remove(pod_uid);
+        if st.unreadable_on_remove.remove(pod_uid) && st.leaked.remove(pod_uid) {
+            // Owner now unknown: the rootfs stays leaked, unattributed.
+            st.unreadable_markers += 1;
+        }
+        if !st.transient_unreadable_on_remove.remove(pod_uid) {
+            st.leaked.remove(pod_uid);
+        }
+        let ids: Vec<String> = st
+            .containers
+            .values()
+            .filter(|c| c.info.pod_uid == pod_uid)
+            .map(|c| c.info.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(mut c) = st.containers.remove(&id) {
+                if let Some(t) = c.exit_task.take() {
+                    t.abort();
+                }
+            }
+        }
+        RtInner::emit(&st, pod_uid, "", RuntimeEventKind::SandboxChanged);
+        drop(st);
+        Ok(())
+    }
+
+    /// Makes held removals of `pod_uid`'s sandbox
+    /// ([`PodRuntime::remove_sandbox_held`]) run on a separate thread that
+    /// sleeps `d` of real time BEFORE removing (and only then drops its
+    /// hold) — modelling a queued / slow `spawn_blocking` removal that
+    /// outlives a dropped caller future.
+    pub fn delay_sandbox_removal_of(&self, pod_uid: &str, d: Duration) {
+        lock(&self.inner.state)
+            .remove_sandbox_delay
+            .insert(pod_uid.to_owned(), d);
+    }
+
+    /// `false` makes `list_sandboxes` fail (runtime health check).
+    pub fn set_healthy(&self, healthy: bool) {
+        lock(&self.inner.state).unhealthy = !healthy;
+    }
+
+    /// Simulates an out-of-band sandbox loss (e.g. runtime restart): the
+    /// sandbox becomes not-ready and its running containers are killed.
+    pub fn lose_sandbox(&self, pod_uid: &str) {
+        let running: Vec<String> = {
+            let mut st = lock(&self.inner.state);
+            if let Some(s) = st.sandboxes.get_mut(pod_uid) {
+                s.1 = false;
+            }
+            st.containers
+                .values()
+                .filter(|c| c.info.pod_uid == pod_uid && c.info.is_running())
+                .map(|c| c.info.id.clone())
+                .collect()
+        };
+        for id in running {
+            self.inner.exit(&id, 137, 9);
+        }
+        let st = lock(&self.inner.state);
+        RtInner::emit(&st, pod_uid, "", RuntimeEventKind::SandboxChanged);
+    }
+
+    /// Simulates a crash that left only a container overlay rootfs (with
+    /// its `pod-uid` marker) of `pod_uid` on disk: no sandbox, containers
+    /// or volumes remain. Released by `remove_sandbox`.
+    pub fn leak_rootfs(&self, pod_uid: &str) {
+        lock(&self.inner.state).leaked.insert(pod_uid.to_owned());
+    }
+
+    /// Sets the number of leaked rootfs whose owner marker is unreadable
+    /// (an unknown owner: no `remove_sandbox` releases them).
+    pub fn set_unreadable_markers(&self, n: usize) {
+        lock(&self.inner.state).unreadable_markers = n;
+    }
+
+    /// The owner marker of `pod_uid`'s leaked rootfs becomes unreadable
+    /// just before its `remove_sandbox` (see `RtState::unreadable_on_remove`).
+    pub fn unreadable_marker_on_remove(&self, pod_uid: &str) {
+        lock(&self.inner.state)
+            .unreadable_on_remove
+            .insert(pod_uid.to_owned());
+    }
+
+    /// The owner marker of `pod_uid`'s leaked rootfs is unreadable only
+    /// while its `remove_sandbox` runs (see
+    /// `RtState::transient_unreadable_on_remove`).
+    pub fn transient_unreadable_marker_on_remove(&self, pod_uid: &str) {
+        lock(&self.inner.state)
+            .transient_unreadable_on_remove
+            .insert(pod_uid.to_owned());
+    }
+
+    /// Pods whose leaked rootfs was not released yet.
+    #[must_use]
+    pub fn leaked_rootfs(&self) -> Vec<String> {
+        lock(&self.inner.state).leaked.iter().cloned().collect()
+    }
+
+    /// Appends an externally observed op (e.g. a CNI call, see
+    /// [`FakeNetwork::log_ops_to`]) to the op log, for ordering assertions.
+    pub fn record_op(&self, op: impl Into<String>) {
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, op.into());
+    }
+
+    /// `Some(ready)` while a sandbox record exists for `pod_uid`.
+    #[must_use]
+    pub fn sandbox_ready(&self, pod_uid: &str) -> Option<bool> {
+        lock(&self.inner.state).sandboxes.get(pod_uid).map(|s| s.1)
+    }
+
+    /// Op log.
+    #[must_use]
+    pub fn ops(&self) -> Vec<RuntimeOp> {
+        lock(&self.inner.state).ops.clone()
+    }
+
+    /// Op strings only.
+    #[must_use]
+    pub fn op_names(&self) -> Vec<String> {
+        lock(&self.inner.state)
+            .ops
+            .iter()
+            .map(|o| o.op.clone())
+            .collect()
+    }
+
+    /// Containers (all pods).
+    #[must_use]
+    pub fn containers(&self) -> Vec<ContainerInfo> {
+        lock(&self.inner.state)
+            .containers
+            .values()
+            .map(|c| c.info.clone())
+            .collect()
+    }
+
+    /// Container configs as created (env / argv / mounts / security).
+    #[must_use]
+    pub fn container_config(&self, id: &str) -> Option<ContainerConfig> {
+        lock(&self.inner.state)
+            .containers
+            .get(id)
+            .map(|c| c.cfg.clone())
+    }
+
+    /// Sandbox UIDs.
+    #[must_use]
+    pub fn sandbox_uids(&self) -> Vec<String> {
+        lock(&self.inner.state).sandboxes.keys().cloned().collect()
+    }
+
+    /// Makes a running container exit now with `code` (crash simulation).
+    pub fn crash(&self, id: &str, code: i32) {
+        self.inner.exit(id, code, 0);
+    }
+
+    fn arm_exit(&self, id: &str, script: &ContainerScript, attempt: u32) -> Option<JoinHandle<()>> {
+        let after = script.exit_after?;
+        let code = script.code_for(attempt);
+        let inner = Arc::clone(&self.inner);
+        let id = id.to_owned();
+        Some(tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            inner.exit(&id, code, 0);
+        }))
+    }
+}
+
+impl PodRuntime for FakeRuntime {
+    fn create_sandbox(&self, cfg: &SandboxConfig) -> impl Future<Output = Result<()>> + Send {
+        let now = self.inner.now_ns();
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("create_sandbox {}", cfg.pod_uid));
+        let out = if st.fail_sandbox > 0 {
+            st.fail_sandbox -= 1;
+            Err(rt_err("injected sandbox creation failure"))
+        } else {
+            st.sandboxes
+                .entry(cfg.pod_uid.clone())
+                .and_modify(|s| s.1 = true)
+                .or_insert_with(|| (cfg.clone(), true, now));
+            Ok(())
+        };
+        drop(st);
+        ready(out)
+    }
+
+    fn stop_sandbox(
+        &self,
+        pod_uid: &str,
+        _grace: Duration,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let running: Vec<String> = {
+            let mut st = lock(&self.inner.state);
+            RtInner::op(&mut st, format!("stop_sandbox {pod_uid}"));
+            if let Some(s) = st.sandboxes.get_mut(pod_uid) {
+                s.1 = false;
+            }
+            st.containers
+                .values()
+                .filter(|c| c.info.pod_uid == pod_uid && c.info.is_running())
+                .map(|c| c.info.id.clone())
+                .collect()
+        };
+        for id in running {
+            self.inner.exit(&id, 137, 9);
+        }
+        let st = lock(&self.inner.state);
+        RtInner::emit(&st, pod_uid, "", RuntimeEventKind::SandboxChanged);
+        drop(st);
+        ready(Ok(()))
+    }
+
+    fn remove_sandbox(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send {
+        ready(Self::remove_sandbox_now(&self.inner, pod_uid))
+    }
+
+    fn remove_sandbox_held(
+        &self,
+        pod_uid: &str,
+        hold: TeardownHold,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let delay = lock(&self.inner.state)
+            .remove_sandbox_delay
+            .get(pod_uid)
+            .copied();
+        let (immediate, rx) = match delay {
+            None => {
+                let r = Self::remove_sandbox_now(&self.inner, pod_uid);
+                drop(hold);
+                (Some(r), None)
+            }
+            Some(d) => {
+                // Like `RtPodRuntime`: the removal job owns `hold` and runs
+                // to completion even when the caller's future is dropped.
+                let inner = Arc::clone(&self.inner);
+                let uid = pod_uid.to_owned();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    std::thread::sleep(d);
+                    let r = Self::remove_sandbox_now(&inner, &uid);
+                    drop(hold);
+                    drop(tx.send(r));
+                });
+                (None, Some(rx))
+            }
+        };
+        async move {
+            match (immediate, rx) {
+                (Some(r), _) => r,
+                (None, Some(rx)) => rx
+                    .await
+                    .unwrap_or_else(|_| Err(rt_err("sandbox removal job vanished"))),
+                (None, None) => Err(rt_err("sandbox removal job vanished")),
+            }
+        }
+    }
+
+    fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
+        let st = lock(&self.inner.state);
+        if st.unhealthy {
+            drop(st);
+            return ready(Err(rt_err("runtime is down")));
+        }
+        let out = st
+            .sandboxes
+            .values()
+            .map(|(cfg, ready_, created)| SandboxInfo {
+                pod_uid: cfg.pod_uid.clone(),
+                name: cfg.name.clone(),
+                namespace: cfg.namespace.clone(),
+                ready: *ready_,
+                created_ns: *created,
+            })
+            .collect();
+        drop(st);
+        ready(Ok(out))
+    }
+
+    fn create_container(&self, cfg: &ContainerConfig) -> impl Future<Output = Result<()>> + Send {
+        let now = self.inner.now_ns();
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("create {}#{}", cfg.name, cfg.attempt));
+        let script = st.scripts.get(&cfg.name).cloned().unwrap_or_default();
+        let out = if script.fail_create {
+            Err(rt_err(format!(
+                "injected create failure for {:?}",
+                cfg.name
+            )))
+        } else if !st.sandboxes.get(&cfg.pod_uid).is_some_and(|s| s.1) {
+            Err(rt_err(format!("sandbox {} not ready", cfg.pod_uid)))
+        } else if st.containers.contains_key(&cfg.id) {
+            Err(rt_err(format!("container {} already exists", cfg.id)))
+        } else {
+            st.containers.insert(
+                cfg.id.clone(),
+                FakeContainer {
+                    info: ContainerInfo {
+                        id: cfg.id.clone(),
+                        pod_uid: cfg.pod_uid.clone(),
+                        name: cfg.name.clone(),
+                        attempt: parse_attempt(&cfg.id),
+                        state: ContainerRunState::Created,
+                        created_ns: now,
+                        started_ns: 0,
+                        exit: None,
+                    },
+                    cfg: cfg.clone(),
+                    exit_task: None,
+                },
+            );
+            Ok(())
+        };
+        drop(st);
+        ready(out)
+    }
+
+    fn start_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
+        let now = self.inner.now_ns();
+        let mut st = lock(&self.inner.state);
+        let name_of = st.containers.get(id).map(|c| c.info.name.clone());
+        if let Some(name) = name_of {
+            if let Some(n) = st.fail_starts.get_mut(&name).filter(|n| **n > 0) {
+                *n -= 1;
+                RtInner::op(&mut st, format!("start_failed {name}"));
+                drop(st);
+                return ready(Err(rt_err(format!("injected start failure for {name:?}"))));
+            }
+        }
+        let out = match st.containers.get_mut(id) {
+            Some(c) if c.info.state == ContainerRunState::Created => {
+                c.info.state = ContainerRunState::Running;
+                c.info.started_ns = now;
+                let (uid, name, attempt) =
+                    (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
+                RtInner::op(&mut st, format!("start {name}#{attempt}"));
+                RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerStarted);
+                let script = st.scripts.get(&name).cloned().unwrap_or_default();
+                drop(st);
+                let task = self.arm_exit(id, &script, attempt);
+                let mut st = lock(&self.inner.state);
+                if let Some(c) = st.containers.get_mut(id) {
+                    c.exit_task = task;
+                }
+                return ready(Ok(()));
+            }
+            Some(_) => Err(rt_err(format!("container {id} is not in Created state"))),
+            None => Err(rt_err(format!("container {id} not found"))),
+        };
+        drop(st);
+        ready(out)
+    }
+
+    fn stop_container(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send {
+        let inner = Arc::clone(&self.inner);
+        let id = id.to_owned();
+        async move {
+            let script = {
+                let mut st = lock(&inner.state);
+                let Some(c) = st.containers.get(&id) else {
+                    return Ok(());
+                };
+                if c.info.state != ContainerRunState::Running {
+                    return Ok(());
+                }
+                let name = c.info.name.clone();
+                let attempt = c.info.attempt;
+                RtInner::op(
+                    &mut st,
+                    format!("stop {name}#{attempt} grace={}s", grace.as_secs()),
+                );
+                if let Some(n) = st.fail_stops.get_mut(&name).filter(|n| **n > 0) {
+                    *n -= 1;
+                    RtInner::op(&mut st, format!("stop_failed {name}#{attempt}"));
+                    return Err(rt_err(format!("container {id} still running after stop")));
+                }
+                st.scripts.get(&name).cloned().unwrap_or_default()
+            };
+            match script.sigterm_exit_after {
+                Some(d) if d < grace => {
+                    if !d.is_zero() {
+                        tokio::time::sleep(d).await;
+                    }
+                    inner.exit(&id, script.sigterm_exit_code, 15);
+                }
+                _ => {
+                    tokio::time::sleep(grace).await;
+                    {
+                        let mut st = lock(&inner.state);
+                        if st.containers.get(&id).is_some_and(|c| c.info.is_running()) {
+                            RtInner::op(&mut st, format!("sigkill {id}"));
+                        }
+                    }
+                    inner.exit(&id, 137, 9);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        if let Some(mut c) = st.containers.remove(id) {
+            if let Some(t) = c.exit_task.take() {
+                t.abort();
+            }
+            RtInner::op(
+                &mut st,
+                format!("remove {}#{}", c.info.name, c.info.attempt),
+            );
+            RtInner::emit(&st, &c.info.pod_uid, id, RuntimeEventKind::ContainerRemoved);
+        }
+        drop(st);
+        ready(Ok(()))
+    }
+
+    fn list_containers(
+        &self,
+        pod_uid: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
+        let mut st = lock(&self.inner.state);
+        st.list_calls += 1;
+        let out = st
+            .containers
+            .values()
+            .filter(|c| pod_uid.is_none_or(|u| u == c.info.pod_uid))
+            .map(|c| c.info.clone())
+            .collect();
+        drop(st);
+        ready(Ok(out))
+    }
+
+    fn exec_sync(
+        &self,
+        id: &str,
+        cmd: &[String],
+        timeout: Duration,
+    ) -> impl Future<Output = Result<ExecResult>> + Send {
+        let inner = Arc::clone(&self.inner);
+        let id = id.to_owned();
+        let cmd = cmd.to_vec();
+        async move {
+            let handler = {
+                let mut st = lock(&inner.state);
+                let Some(c) = st.containers.get(&id) else {
+                    return Err(rt_err(format!("container {id} not found")));
+                };
+                if !c.info.is_running() {
+                    return Err(rt_err(format!("container {id} is not running")));
+                }
+                let name = c.info.name.clone();
+                RtInner::op(&mut st, format!("exec {name} {}", cmd.join(" ")));
+                st.scripts.get(&name).and_then(|s| s.exec.clone())
+            };
+            let (delay, code, output) =
+                handler.map_or((Duration::ZERO, 0, String::new()), |h| h(&cmd));
+            if delay >= timeout {
+                tokio::time::sleep(timeout).await;
+                return Ok(ExecResult {
+                    exit_code: -1,
+                    output: Vec::new(),
+                    timed_out: true,
+                });
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(ExecResult {
+                exit_code: code,
+                output: output.into_bytes(),
+                timed_out: false,
+            })
+        }
+    }
+
+    fn list_leaked_pod_uids(&self) -> impl Future<Output = Result<LeakedRootfsInventory>> + Send {
+        let unreadable_markers = {
+            let mut st = lock(&self.inner.state);
+            if st.fail_leaked_listing > 0 {
+                st.fail_leaked_listing -= 1;
+                return ready(Err(rt_err(
+                    "list container rootfs: input/output error (injected)",
+                )));
+            }
+            st.unreadable_markers
+        };
+        ready(Ok(LeakedRootfsInventory {
+            pod_uids: self.leaked_rootfs(),
+            unreadable_markers,
+        }))
+    }
+
+    /// Each call replaces the previous subscriber (a restarted kubelet re-subscribes).
+    fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
+        let (tx, rx) = mpsc::channel(1024);
+        lock(&self.inner.state).events = Some(tx);
+        Some(rx)
+    }
+}
+
+// ============================================================================
+// FakeImages / FakeVolumes / FakeNetwork
+// ============================================================================
+
+/// Fake [`ImageService`].
+///
+/// Credential ids are `cred-<fnv1a64(secret)>`; a pod's pull secrets are
+/// merged in order so only the **last** one is presented (the effective
+/// credential). A private image (see [`Self::make_private`]) only pulls when
+/// that effective credential is its secret and records it (pull provenance).
+#[derive(Debug, Default)]
+pub struct FakeImages {
+    present: Mutex<BTreeMap<String, ImageRef>>,
+    failures: Mutex<HashMap<String, u32>>,
+    pulls: Mutex<Vec<String>>,
+    private: Mutex<HashMap<String, String>>,
+    delays: Mutex<HashMap<String, Duration>>,
+}
+
+impl FakeImages {
+    /// Synthetic image metadata for `image`.
+    #[must_use]
+    pub fn image_ref(image: &str) -> ImageRef {
+        let h = fnv1a64(&[image.as_bytes()]);
+        let repo = image.split(['@', ':']).next().unwrap_or(image);
+        ImageRef {
+            image: image.to_owned(),
+            image_id: format!("{repo}@sha256:{h:016x}{h:016x}{h:016x}{h:016x}"),
+            entrypoint: vec!["/bin/entry".to_owned()],
+            cmd: vec!["serve".to_owned()],
+            env: vec![
+                "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
+                format!("IMAGE={image}"),
+            ],
+            working_dir: "/".to_owned(),
+            user: String::new(),
+            access: ImageAccess::Public,
+            layers: vec![PathBuf::from(format!("/fake/layers/{h:016x}"))],
+        }
+    }
+
+    /// The credential id a pull secret maps to.
+    #[must_use]
+    pub fn credential_id(secret: &[u8]) -> String {
+        format!("cred-{:016x}", fnv1a64(&[secret]))
+    }
+
+    /// Marks `image` as already present (pulled anonymously).
+    pub fn preload(&self, image: &str) {
+        lock(&self.present).insert(image.to_owned(), Self::image_ref(image));
+    }
+
+    /// Marks `image` present with a custom image config (e.g. `USER`).
+    pub fn preload_ref(&self, r: ImageRef) {
+        lock(&self.present).insert(r.image.clone(), r);
+    }
+
+    /// Makes `image` private: pulls need the pull secret `secret`. If the
+    /// image is already present it is re-labelled as pulled with that secret.
+    pub fn make_private(&self, image: &str, secret: &[u8]) {
+        let id = Self::credential_id(secret);
+        if let Some(r) = lock(&self.present).get_mut(image) {
+            r.access = ImageAccess::Credentials(vec![id.clone()]);
+        }
+        lock(&self.private).insert(image.to_owned(), id);
+    }
+
+    /// Delays every pull of `image` by `d` (tokio time).
+    pub fn delay_pulls(&self, image: &str, d: Duration) {
+        lock(&self.delays).insert(image.to_owned(), d);
+    }
+
+    /// Fails the next `n` pulls of `image` (`u32::MAX` = forever).
+    pub fn fail_pulls(&self, image: &str, n: u32) {
+        lock(&self.failures).insert(image.to_owned(), n);
+    }
+
+    /// Images pulled so far (in order).
+    #[must_use]
+    pub fn pulls(&self) -> Vec<String> {
+        lock(&self.pulls).clone()
+    }
+
+    fn pull_now(&self, image: &str, ids: &[String]) -> Result<ImageRef> {
+        let fail = {
+            let mut f = lock(&self.failures);
+            match f.get_mut(image) {
+                Some(n) if *n > 0 => {
+                    if *n != u32::MAX {
+                        *n -= 1;
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if fail {
+            return Err(err(
+                ErrorKind::Image,
+                format!("failed to pull and unpack image {image:?}: not found"),
+            ));
+        }
+        let needed = lock(&self.private).get(image).cloned();
+        if let Some(id) = &needed {
+            if !ids.contains(id) {
+                return Err(err(
+                    ErrorKind::Image,
+                    format!("failed to pull image {image:?}: pull access denied"),
+                ));
+            }
+        }
+        let mut r = Self::image_ref(image);
+        r.access = match needed {
+            Some(id) => ImageAccess::Credentials(vec![id]),
+            None if ids.is_empty() => ImageAccess::Public,
+            None => ImageAccess::Credentials(ids.to_vec()),
+        };
+        let mut present = lock(&self.present);
+        if let Some(prev) = present.get(image) {
+            r.user.clone_from(&prev.user);
+        }
+        present.insert(image.to_owned(), r.clone());
+        Ok(r)
+    }
+}
+
+impl ImageService for FakeImages {
+    fn image_status(&self, image: &str) -> impl Future<Output = Result<Option<ImageRef>>> + Send {
+        ready(Ok(lock(&self.present).get(image).cloned()))
+    }
+
+    /// Like the production adapter, only the **effective** credential is
+    /// presented: Secrets are merged in order and the last one wins.
+    fn credential_ids(&self, _image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String> {
+        pull_secrets
+            .last()
+            .map(|s| vec![Self::credential_id(s)])
+            .unwrap_or_default()
+    }
+
+    fn pull_image(
+        &self,
+        image: &str,
+        pull_secrets: &[Vec<u8>],
+    ) -> impl Future<Output = Result<ImageRef>> + Send {
+        lock(&self.pulls).push(image.to_owned());
+        let ids = self.credential_ids(image, pull_secrets);
+        let delay = lock(&self.delays).get(image).copied();
+        let image = image.to_owned();
+        async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            self.pull_now(&image, &ids)
+        }
+    }
+}
+
+/// Fake [`VolumeManager`].
+#[derive(Debug, Default)]
+pub struct FakeVolumes {
+    active: Mutex<BTreeMap<String, Vec<VolumePlan>>>,
+    teardowns: Mutex<Vec<String>>,
+    fail_setups: Mutex<u32>,
+    fail_teardowns: Mutex<u32>,
+    setups: Mutex<HashMap<String, u32>>,
+    teardown_delay: Mutex<Duration>,
+    /// Per-pod extra teardown delay (real time, blocking-pool thread).
+    teardown_delay_of: Mutex<HashMap<String, Duration>>,
+    /// Pods whose teardown keeps failing until healed.
+    failing_teardowns: Mutex<BTreeSet<String>>,
+    /// Remaining injected `list_pods` failures.
+    fail_list_pods: Mutex<u32>,
+}
+
+impl FakeVolumes {
+    /// Plans of an active pod.
+    #[must_use]
+    pub fn plans(&self, pod_uid: &str) -> Option<Vec<VolumePlan>> {
+        lock(&self.active).get(pod_uid).cloned()
+    }
+
+    /// Pods torn down (in order).
+    #[must_use]
+    pub fn teardowns(&self) -> Vec<String> {
+        lock(&self.teardowns).clone()
+    }
+
+    /// Fails the next `n` setups.
+    pub fn fail_setups(&self, n: u32) {
+        *lock(&self.fail_setups) = n;
+    }
+
+    /// Fails the next `n` teardowns.
+    pub fn fail_teardowns(&self, n: u32) {
+        *lock(&self.fail_teardowns) = n;
+    }
+
+    /// Makes every teardown block its (blocking-pool) thread for `d` of
+    /// real time (`Duration::ZERO` = none): keeps a teardown in flight.
+    pub fn delay_teardowns(&self, d: Duration) {
+        *lock(&self.teardown_delay) = d;
+    }
+
+    /// Makes teardowns of `pod_uid` block for `d` of real time.
+    pub fn delay_teardown_of(&self, pod_uid: &str, d: Duration) {
+        lock(&self.teardown_delay_of).insert(pod_uid.to_owned(), d);
+    }
+
+    /// `true`: every teardown of `pod_uid` fails (after its delay) until
+    /// called again with `false`.
+    pub fn fail_teardowns_of(&self, pod_uid: &str, fail: bool) {
+        let mut f = lock(&self.failing_teardowns);
+        if fail {
+            f.insert(pod_uid.to_owned());
+        } else {
+            f.remove(pod_uid);
+        }
+    }
+
+    /// Fails the next `n` `list_pods` (an unreadable pods directory).
+    pub fn fail_list_pods(&self, n: u32) {
+        *lock(&self.fail_list_pods) = n;
+    }
+
+    /// Successful setups (materialisations) of `pod_uid` so far.
+    #[must_use]
+    pub fn setup_count(&self, pod_uid: &str) -> u32 {
+        lock(&self.setups).get(pod_uid).copied().unwrap_or(0)
+    }
+}
+
+impl VolumeManager for FakeVolumes {
+    fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
+        {
+            let mut f = lock(&self.fail_setups);
+            if *f > 0 {
+                *f -= 1;
+                return Err(err(ErrorKind::Volume, "injected volume setup failure"));
+            }
+        }
+        lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
+        *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
+        Ok(PodVolumes {
+            handles: BTreeMap::new(),
+            paths: plans
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        PathBuf::from(format!("/fake/pods/{pod_uid}/volumes/{}", p.name)),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    fn teardown(&self, pod_uid: &str) -> Result<()> {
+        let delay = *lock(&self.teardown_delay);
+        let delay = delay.max(
+            lock(&self.teardown_delay_of)
+                .get(pod_uid)
+                .copied()
+                .unwrap_or_default(),
+        );
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if lock(&self.failing_teardowns).contains(pod_uid) {
+            return Err(err(
+                ErrorKind::Volume,
+                "injected volume teardown failure (pod)",
+            ));
+        }
+        {
+            let mut f = lock(&self.fail_teardowns);
+            if *f > 0 {
+                *f -= 1;
+                return Err(err(ErrorKind::Volume, "injected volume teardown failure"));
+            }
+        }
+        lock(&self.active).remove(pod_uid);
+        lock(&self.teardowns).push(pod_uid.to_owned());
+        Ok(())
+    }
+
+    fn list_pods(&self) -> Result<Vec<String>> {
+        {
+            let mut f = lock(&self.fail_list_pods);
+            if *f > 0 {
+                *f -= 1;
+                return Err(err(
+                    ErrorKind::Volume,
+                    "list pod volume dirs: input/output error (injected)",
+                ));
+            }
+        }
+        Ok(lock(&self.active).keys().cloned().collect())
+    }
+}
+
+/// Fake [`PodNetwork`] (`10.88.0.N/16`).
+#[derive(Debug, Default)]
+pub struct FakeNetwork {
+    attached: Mutex<BTreeMap<String, PodIps>>,
+    next: Mutex<u32>,
+    fail_setups: Mutex<u32>,
+    fail_teardowns: Mutex<u32>,
+    not_ready: Mutex<bool>,
+    setups: Mutex<Vec<String>>,
+    teardowns: Mutex<Vec<String>>,
+    /// Interrupted `DEL`s: the committed attachment is gone but a deleting
+    /// intent remains (`status` = `None`, `attached` = `true`).
+    deleting: Mutex<BTreeSet<String>>,
+    fail_midway: Mutex<u32>,
+    fail_setups_partial: Mutex<u32>,
+    stale_adds: Mutex<u32>,
+    /// Remaining injected `status` failures (inconclusive journal reads).
+    fail_status: Mutex<u32>,
+    /// Runtime whose op log also records `cni_add` / `cni_del` calls.
+    op_log: Mutex<Option<Arc<FakeRuntime>>>,
+}
+
+impl FakeNetwork {
+    /// Also records every `ADD` / `DEL` in `rt`'s op log as
+    /// `cni_add <uid>` / `cni_del <uid> sandbox=<live|stopped|gone>`
+    /// (the runtime sandbox state at the time of the call), for ordering
+    /// assertions against runtime ops.
+    pub fn log_ops_to(&self, rt: Arc<FakeRuntime>) {
+        *lock(&self.op_log) = Some(rt);
+    }
+
+    fn log_op(&self, op: &str, pod_uid: &str) {
+        if let Some(rt) = lock(&self.op_log).as_ref() {
+            let sandbox = match rt.sandbox_ready(pod_uid) {
+                Some(true) => "live",
+                Some(false) => "stopped",
+                None => "gone",
+            };
+            rt.record_op(format!("{op} {pod_uid} sandbox={sandbox}"));
+        }
+    }
+
+    /// Fails the next `n` `DEL`s.
+    pub fn fail_teardowns(&self, n: u32) {
+        *lock(&self.fail_teardowns) = n;
+    }
+
+    /// Fails the next `n` `DEL`s *midway*: the committed attachment is
+    /// dropped but a deleting intent is left behind (like an interrupted
+    /// `rk-cni` DEL), so only [`PodNetwork::attached`] still sees it.
+    pub fn fail_teardowns_midway(&self, n: u32) {
+        *lock(&self.fail_midway) = n;
+    }
+
+    /// `ADD`s issued while an interrupted `DEL` of the same pod was still
+    /// unfinished (a kubelet bug: ADD over stale CNI state).
+    #[must_use]
+    pub fn stale_adds(&self) -> u32 {
+        *lock(&self.stale_adds)
+    }
+
+    /// Pods with an unfinished (interrupted) `DEL`.
+    #[must_use]
+    pub fn deleting(&self) -> BTreeSet<String> {
+        lock(&self.deleting).clone()
+    }
+
+    /// Default-network readiness reported by [`PodNetwork::ready`].
+    pub fn set_ready(&self, ready_: bool) {
+        *lock(&self.not_ready) = !ready_;
+    }
+
+    /// Forgets `pod_uid`'s attachment out of band (e.g. CNI state wiped).
+    pub fn forget(&self, pod_uid: &str) {
+        lock(&self.attached).remove(pod_uid);
+    }
+
+    /// Fails the next `n` `ADD`s *partway*: like an interrupted `rk-cni`
+    /// ADD, unfinished attachment state is left behind (`attached` = `true`,
+    /// `status` = `None`) until a `DEL` succeeds.
+    pub fn fail_setups_partially(&self, n: u32) {
+        *lock(&self.fail_setups_partial) = n;
+    }
+
+    /// Fails the next `n` `status` calls (a transient journal read error:
+    /// inconclusive, not "no attachment").
+    pub fn fail_status(&self, n: u32) {
+        *lock(&self.fail_status) = n;
+    }
+
+    /// Fails the next `n` `ADD`s.
+    pub fn fail_setups(&self, n: u32) {
+        *lock(&self.fail_setups) = n;
+    }
+
+    /// Pods attached right now.
+    #[must_use]
+    pub fn attached(&self) -> BTreeSet<String> {
+        lock(&self.attached).keys().cloned().collect()
+    }
+
+    /// `ADD` calls (pod UIDs, in order).
+    #[must_use]
+    pub fn setups(&self) -> Vec<String> {
+        lock(&self.setups).clone()
+    }
+
+    /// `DEL` calls (pod UIDs, in order).
+    #[must_use]
+    pub fn teardowns(&self) -> Vec<String> {
+        lock(&self.teardowns).clone()
+    }
+}
+
+impl PodNetwork for FakeNetwork {
+    fn setup(&self, att: &NetworkAttachment) -> impl Future<Output = Result<PodIps>> + Send {
+        self.log_op("cni_add", &att.pod_uid);
+        lock(&self.setups).push(att.pod_uid.clone());
+        if lock(&self.deleting).contains(&att.pod_uid) {
+            *lock(&self.stale_adds) += 1;
+        }
+        let partial = {
+            let mut f = lock(&self.fail_setups_partial);
+            let fail = *f > 0;
+            *f = f.saturating_sub(1);
+            fail
+        };
+        if partial {
+            lock(&self.deleting).insert(att.pod_uid.clone());
+            return ready(Err(err(
+                ErrorKind::Network,
+                "plugin type=\"bridge\" failed (add): interrupted",
+            )));
+        }
+        let fail = {
+            let mut f = lock(&self.fail_setups);
+            let fail = *f > 0;
+            *f = f.saturating_sub(1);
+            fail
+        };
+        let out = if fail {
+            Err(err(
+                ErrorKind::Network,
+                "plugin type=\"bridge\" failed (add): injected failure",
+            ))
+        } else {
+            let mut a = lock(&self.attached);
+            let ips = if let Some(existing) = a.get(&att.pod_uid) {
+                existing.clone()
+            } else {
+                let mut n = lock(&self.next);
+                *n += 1;
+                let ips = PodIps {
+                    ips: vec![format!("10.88.{}.{}", (*n / 250) % 250, *n % 250 + 2)],
+                };
+                a.insert(att.pod_uid.clone(), ips.clone());
+                ips
+            };
+            Ok(ips)
+        };
+        ready(out)
+    }
+
+    fn teardown(&self, att: &NetworkAttachment) -> impl Future<Output = Result<()>> + Send {
+        self.log_op("cni_del", &att.pod_uid);
+        lock(&self.teardowns).push(att.pod_uid.clone());
+        {
+            let mut f = lock(&self.fail_teardowns);
+            if *f > 0 {
+                *f -= 1;
+                return ready(Err(err(
+                    ErrorKind::Network,
+                    "plugin type=\"bridge\" failed (delete): injected failure",
+                )));
+            }
+        }
+        {
+            let mut f = lock(&self.fail_midway);
+            if *f > 0 {
+                *f -= 1;
+                lock(&self.attached).remove(&att.pod_uid);
+                lock(&self.deleting).insert(att.pod_uid.clone());
+                return ready(Err(err(
+                    ErrorKind::Network,
+                    "plugin type=\"bridge\" failed (delete): interrupted",
+                )));
+            }
+        }
+        lock(&self.attached).remove(&att.pod_uid);
+        lock(&self.deleting).remove(&att.pod_uid);
+        ready(Ok(()))
+    }
+
+    fn status(&self, pod_uid: &str) -> impl Future<Output = Result<Option<PodIps>>> + Send {
+        {
+            let mut f = lock(&self.fail_status);
+            if *f > 0 {
+                *f -= 1;
+                return ready(Err(err(
+                    ErrorKind::Network,
+                    "CNI journal: read: input/output error (injected)",
+                )));
+            }
+        }
+        ready(Ok(lock(&self.attached).get(pod_uid).cloned()))
+    }
+
+    fn attached(&self, pod_uid: &str) -> impl Future<Output = Result<bool>> + Send {
+        ready(Ok(
+            lock(&self.attached).contains_key(pod_uid) || lock(&self.deleting).contains(pod_uid)
+        ))
+    }
+
+    fn ready(&self) -> impl Future<Output = bool> + Send {
+        ready(!*lock(&self.not_ready))
+    }
+}
+
+/// All-fake [`KubeletEnv`].
+#[derive(Debug)]
+pub struct FakeEnv;
+
+impl KubeletEnv for FakeEnv {
+    type Client = FakeApiServer;
+    type Runtime = FakeRuntime;
+    type Images = FakeImages;
+    type Volumes = FakeVolumes;
+    type Network = FakeNetwork;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::PodObj;
+    use crate::clock::SystemClock;
+    use rk_client_api::Identity;
+
+    fn ctx() -> RequestContext {
+        RequestContext::new(Identity::node("n1").expect("identity"))
+    }
+
+    #[tokio::test]
+    async fn rv_conflicts_and_graceful_pod_delete() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "p".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_name = "n1".to_owned();
+        let created = api
+            .create_typed(&ctx(), &Typed(pod), &CreateOptions::default())
+            .await
+            .expect("create");
+        let mut stale = created.clone();
+        let mut fresh = created.clone();
+        fresh.status.phase = "Running".to_owned();
+        api.update_status(&ctx(), &fresh, &UpdateOptions::default())
+            .await
+            .expect("status");
+        stale.status.phase = "Pending".to_owned();
+        let e = api
+            .update_status(&ctx(), &stale, &UpdateOptions::default())
+            .await
+            .expect_err("stale");
+        assert!(e.is_conflict());
+        api.delete::<v1::Pod>("default", "p", None).expect("delete");
+        let p = api.get::<v1::Pod>("default", "p").expect("still there");
+        assert!(p.metadata.deletion_timestamp.is_some());
+        assert_eq!(p.metadata.deletion_grace_period_seconds, Some(30));
+        let r = api
+            .delete_typed::<PodObj>(
+                &ctx(),
+                NamespaceScope::namespaced("default"),
+                "p",
+                &DeleteOptions {
+                    grace_period_seconds: Some(0),
+                    ..DeleteOptions::default()
+                },
+            )
+            .await;
+        assert!(r.is_ok());
+        assert!(api.get::<v1::Pod>("default", "p").is_none());
+        assert!(selector_matches("spec.nodeName=n1", "x", "d", "n1"));
+        assert!(!selector_matches("spec.nodeName=n1", "x", "d", "n2"));
+    }
+}

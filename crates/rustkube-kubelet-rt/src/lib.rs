@@ -1,0 +1,1506 @@
+//! Tier-3 adapter joining the `rk-kubelet` policy core (Tier 2) with the
+//! `rustkube-rt` container supervisor (Tier 3).
+//!
+//! [`RtPodRuntime`] implements [`PodRuntime`] over the blocking
+//! `rustkube_rt::client::Client` UDS protocol:
+//!
+//! * every request runs on `tokio::task::spawn_blocking` with a **pooled**
+//!   connection, so the deferred `StopContainer` / `StopSandbox` replies
+//!   (answered only once the exit is journaled) hold their own connection for
+//!   the whole grace period without serialising other calls;
+//! * a dedicated, bounded-stack OS thread follows the journaled event stream
+//!   (`Snapshot` → `SubscribeEvents{head}`), maps container ids back to pod
+//!   UIDs and forwards [`RuntimeEvent`]s through a bounded channel; a lost
+//!   replay window or a reconnect is surfaced as
+//!   [`RuntimeEventKind::ResyncAll`];
+//! * image layers are mounted as an overlayfs rootfs under
+//!   `<state_dir>/containers/<id>/{upper,work,merged}` and unmounted on
+//!   removal; each directory carries a [`ROOTFS_POD_MARKER`] naming its pod
+//!   UID, so `remove_sandbox` also finds (and retries) rootfs whose release
+//!   failed earlier even when the runtime no longer lists the container; an
+//!   image with **no** layers is rejected ([`ErrorKind::Invalid`])
+//!   before the runtime is contacted — the kubelet never asks `rustkube-rt`
+//!   for host-binary mode;
+//! * `exec_sync` multiplexes stdout, stderr and the exec pidfd with `poll(2)`
+//!   on the calling (blocking-pool) thread — no helper threads outlive the
+//!   call — keeping at most 10 KiB per stream like upstream exec probes, and
+//!   `SIGKILL`s the exec'd process through its pidfd on timeout.
+//!
+//! # Known gaps of the Phase-1 `rustkube-rt` wire protocol
+//! * `SandboxSpec` has no host-network flag: `hostNetwork` pods are rejected
+//!   with [`ErrorKind::Unsupported`] (the kubelet reports
+//!   `FailedCreatePodSandBox` and backs off).
+//! * `ContainerSpec` has no mount table: containers with volume mounts are
+//!   always rejected with [`ErrorKind::Unsupported`] (fail closed: a
+//!   container never starts without the volumes — and read-only guarantees —
+//!   its pod spec requires).
+//! * `shareProcessNamespace` is forwarded and rejected by `rustkube-rt` itself.
+//! * On kernels without `PIDFD_INFO_EXIT` (`< 6.15`) an exec's exit status is
+//!   not published and `exec_sync` reports `timed_out`.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+#![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use rk_kubelet::runtime::{
+    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, DEFAULT_RUN_DIR, ExecResult,
+    LeakedRootfsInventory, PodRuntime, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
+    TeardownHold, parse_attempt,
+};
+use rk_kubelet::{Error, ErrorKind, Result};
+use rustkube_rt::api::{
+    ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, SandboxSpec, SandboxState,
+    SandboxStatus,
+};
+use rustkube_rt::client::Client;
+use rustkube_rt::ids::{ContainerId, PodUid};
+use tokio::sync::mpsc;
+
+/// File inside `<state_dir>/containers/<id>/` recording the owning pod UID.
+pub const ROOTFS_POD_MARKER: &str = "pod-uid";
+
+/// One scan of `<state_dir>/containers/*/`[`ROOTFS_POD_MARKER`].
+#[derive(Debug, Default)]
+struct RootfsScan {
+    /// `(container dir name, owner)` of every rootfs with a readable marker.
+    markers: Vec<(String, String)>,
+    /// The containers root (or one of its entries) could not be listed.
+    listing_err: Option<Error>,
+    /// Rootfs whose marker exists but could not be read (owner unknown).
+    unreadable: usize,
+}
+
+/// Default receive timeout of a pooled request connection.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Extra receive slack on top of the grace period for deferred stop replies.
+pub const STOP_SLACK: Duration = Duration::from_secs(30);
+/// Maximum exec-probe output kept (upstream `maxReadLength`).
+pub const EXEC_OUTPUT_CAP: u64 = 10 * 1024;
+/// Idle connections kept in the request pool.
+pub const POOL_MAX: usize = 8;
+/// Event-thread receive timeout (bounds shutdown latency).
+const EVENT_POLL: Duration = Duration::from_secs(1);
+/// Delay between event-stream reconnect attempts.
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// How long exec output readers may lag behind the process exit.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+/// Explicit stack for the event thread (perf-lint).
+const THREAD_STACK: usize = 256 * 1024;
+/// Every capability up to `CAP_CHECKPOINT_RESTORE` (40) for privileged containers.
+pub const CAP_ALL: u64 = (1 << 41) - 1;
+
+/// Adapter configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RtRuntimeConfig {
+    /// `rustkube-rt` API socket (`<run_dir>/rt.sock`).
+    pub socket: PathBuf,
+    /// `rustkube-rt` run directory (sandbox netns live at
+    /// `<run_dir>/sandboxes/<uid>/net`).
+    pub run_dir: PathBuf,
+    /// Adapter state directory (overlay upper/work/merged per container).
+    pub state_dir: PathBuf,
+    /// Capacity of the runtime event channel.
+    pub event_buffer: usize,
+}
+
+impl Default for RtRuntimeConfig {
+    fn default() -> Self {
+        let run_dir = PathBuf::from(DEFAULT_RUN_DIR);
+        Self {
+            socket: run_dir.join("rt.sock"),
+            run_dir,
+            state_dir: PathBuf::from("/var/lib/rustkube/kubelet-rt"),
+            event_buffer: 1024,
+        }
+    }
+}
+
+/// [`PodRuntime`] backed by a `rustkube-rt` supervisor.
+#[derive(Debug)]
+pub struct RtPodRuntime {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    cfg: RtRuntimeConfig,
+    pool: Mutex<Vec<Client>>,
+    stop: AtomicBool,
+    events_taken: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cold]
+#[inline(never)]
+fn rt_err(what: &str, e: &io::Error) -> Error {
+    let kind = match e.kind() {
+        io::ErrorKind::NotFound => ErrorKind::NotFound,
+        io::ErrorKind::Unsupported => ErrorKind::Unsupported,
+        io::ErrorKind::InvalidInput => ErrorKind::Invalid,
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ErrorKind::Timeout,
+        _ => ErrorKind::Runtime,
+    };
+    Error::new(kind, format!("rustkube-rt {what}: {e}"))
+}
+
+#[cold]
+#[inline(never)]
+fn err(kind: ErrorKind, what: &str, detail: &str) -> Error {
+    Error::new(kind, format!("{what}: {detail}"))
+}
+
+/// `true` for failures that leave a connection unusable (stream desync).
+fn is_transport(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::InvalidData
+    )
+}
+
+/// `NotFound` (or `AlreadyExists` for creates) treated as success.
+fn tolerate(r: io::Result<()>, ok: io::ErrorKind) -> io::Result<()> {
+    match r {
+        Err(e) if e.kind() == ok => Ok(()),
+        other => other,
+    }
+}
+
+fn pod_uid(s: &str) -> Result<PodUid> {
+    PodUid::new(s).ok_or_else(|| err(ErrorKind::Invalid, "invalid rustkube-rt pod UID", s))
+}
+
+fn cid(s: &str) -> Result<ContainerId> {
+    ContainerId::new(s)
+        .ok_or_else(|| err(ErrorKind::Invalid, "invalid rustkube-rt container id", s))
+}
+
+/// Milliseconds for the wire (saturating).
+#[must_use]
+pub fn grace_ms(grace: Duration) -> u32 {
+    u32::try_from(grace.as_millis()).unwrap_or(u32::MAX)
+}
+
+/// Maps a kubelet sandbox request onto the Phase-1 `SandboxSpec`.
+///
+/// # Errors
+/// [`ErrorKind::Unsupported`] for `hostNetwork`, [`ErrorKind::Invalid`] for
+/// a UID `rustkube-rt` cannot use as a path component.
+pub fn sandbox_spec(cfg: &SandboxConfig) -> Result<SandboxSpec> {
+    if cfg.host_network {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "hostNetwork",
+            "rustkube-rt sandboxes always own a network namespace",
+        ));
+    }
+    Ok(SandboxSpec {
+        pod_uid: pod_uid(&cfg.pod_uid)?,
+        name: cfg.name.clone(),
+        namespace: cfg.namespace.clone(),
+        hostname: cfg.hostname.clone(),
+        share_pid: cfg.share_pid,
+    })
+}
+
+/// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
+/// (`rootfs` is filled in once the overlay is mounted).
+///
+/// # Errors
+/// [`ErrorKind::Unsupported`] for volume mounts (never silently dropped),
+/// [`ErrorKind::Invalid`] for unusable ids.
+pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
+    if !cfg.mounts.is_empty() {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "volume mounts",
+            "the rustkube-rt Phase-1 ContainerSpec has no mount table",
+        ));
+    }
+    let s = &cfg.security;
+    let capabilities = if s.privileged {
+        s.capabilities | CAP_ALL
+    } else {
+        s.capabilities
+    };
+    Ok(ContainerSpec {
+        id: Some(cid(&cfg.id)?),
+        pod_uid: Some(pod_uid(&cfg.pod_uid)?),
+        name: cfg.name.clone(),
+        argv: cfg.argv.clone(),
+        env: cfg.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+        working_dir: cfg.working_dir.clone(),
+        rootfs: String::new(),
+        readonly_rootfs: s.readonly_rootfs,
+        uid: s.uid,
+        gid: s.gid,
+        groups: s.groups.clone(),
+        no_new_privs: s.no_new_privs && !s.privileged,
+        capabilities,
+        memory_max: cfg.resources.memory_max,
+        pids_max: cfg.resources.pids_max,
+        cpu_quota_us: cfg.resources.cpu_quota_us,
+        cpu_period_us: cfg.resources.cpu_period_us,
+        log_path: cfg.log_path.clone(),
+    })
+}
+
+/// Maps a runtime exit record.
+#[must_use]
+pub fn container_exit(e: &ExitInfo) -> ContainerExit {
+    ContainerExit {
+        code: e.code,
+        signal: e.signal,
+        reason: e.reason.as_str().to_owned(),
+        finished_ns: e.finished_ns,
+    }
+}
+
+/// Maps a runtime container status (attempt recovered from the kubelet id).
+#[must_use]
+pub fn container_info(s: &ContainerStatus) -> ContainerInfo {
+    ContainerInfo {
+        id: s.id.as_str().to_owned(),
+        pod_uid: s.pod_uid.as_str().to_owned(),
+        name: s.name.clone(),
+        attempt: parse_attempt(s.id.as_str()),
+        state: match s.state {
+            ContainerState::Created => ContainerRunState::Created,
+            ContainerState::Running => ContainerRunState::Running,
+            ContainerState::Exited => ContainerRunState::Exited,
+        },
+        created_ns: s.created_ns,
+        started_ns: s.started_ns,
+        exit: s.exit.as_ref().map(container_exit),
+    }
+}
+
+/// Maps a runtime sandbox status.
+#[must_use]
+pub fn sandbox_info(s: &SandboxStatus) -> SandboxInfo {
+    SandboxInfo {
+        pod_uid: s.spec.pod_uid.as_str().to_owned(),
+        name: s.spec.name.clone(),
+        namespace: s.spec.namespace.clone(),
+        ready: s.state == SandboxState::Ready,
+        created_ns: s.created_ns,
+    }
+}
+
+fn resync_all() -> RuntimeEvent {
+    RuntimeEvent {
+        pod_uid: String::new(),
+        container_id: String::new(),
+        kind: RuntimeEventKind::ResyncAll,
+    }
+}
+
+/// Maps one journaled event, tracking container → pod ownership in
+/// `owners`. Unknown owners degrade to [`RuntimeEventKind::ResyncAll`].
+pub fn map_event(
+    ev: &EventKind,
+    owners: &mut HashMap<ContainerId, PodUid>,
+) -> Option<RuntimeEvent> {
+    let (id, kind) = match ev {
+        EventKind::SandboxCreated(_) | EventKind::ContainerLogIncomplete(_) => return None,
+        EventKind::ContainerCreated(spec) => {
+            if let (Some(id), Some(uid)) = (spec.id, spec.pod_uid.as_ref()) {
+                owners.insert(id, uid.clone());
+            }
+            return None;
+        }
+        EventKind::SandboxStopped(uid) | EventKind::SandboxRemoved(uid) => {
+            if matches!(ev, EventKind::SandboxRemoved(_)) {
+                owners.retain(|_, p| p != uid);
+            }
+            return Some(RuntimeEvent {
+                pod_uid: uid.as_str().to_owned(),
+                container_id: String::new(),
+                kind: RuntimeEventKind::SandboxChanged,
+            });
+        }
+        EventKind::ContainerStarted { id, .. } => (*id, RuntimeEventKind::ContainerStarted),
+        EventKind::ContainerExited { id, .. } => (*id, RuntimeEventKind::ContainerExited),
+        EventKind::ContainerRemoved(id) => (*id, RuntimeEventKind::ContainerRemoved),
+    };
+    let owner = if kind == RuntimeEventKind::ContainerRemoved {
+        owners.remove(&id)
+    } else {
+        owners.get(&id).cloned()
+    };
+    Some(owner.map_or_else(resync_all, |uid| RuntimeEvent {
+        pod_uid: uid.as_str().to_owned(),
+        container_id: id.as_str().to_owned(),
+        kind,
+    }))
+}
+
+/// Connects, reporting failures as `NotConnected` so a missing supervisor is
+/// never mistaken for an API-level `NotFound` (which removes treat as success).
+fn connect(socket: &Path) -> io::Result<Client> {
+    Client::connect(socket).map_err(|e| connect_err(socket, &e))
+}
+
+#[cold]
+#[inline(never)]
+fn connect_err(socket: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        format!("connect {}: {e}", socket.display()),
+    )
+}
+
+fn is_mount_point(p: &Path) -> bool {
+    match (std::fs::metadata(p), p.parent().map(std::fs::metadata)) {
+        (Ok(m), Some(Ok(parent))) => m.dev() != parent.dev(),
+        _ => false,
+    }
+}
+
+/// Rejects an image without layers: an empty rootfs would make
+/// `rustkube-rt` run the argv as a host binary.
+///
+/// # Errors
+/// [`ErrorKind::Invalid`] when `layers` is empty.
+pub fn require_layers(layers: &[PathBuf]) -> Result<()> {
+    if layers.is_empty() {
+        return Err(err(
+            ErrorKind::Invalid,
+            "prepare rootfs",
+            "image has no layers (host-binary mode is never used for pods)",
+        ));
+    }
+    Ok(())
+}
+
+fn timespec(d: Duration) -> rustix::event::Timespec {
+    rustix::event::Timespec {
+        tv_sec: d.as_secs().try_into().unwrap_or(i64::MAX),
+        tv_nsec: d.subsec_nanos().into(),
+    }
+}
+
+/// Appends one read of `fd` to `buf` (keeping at most [`EXEC_OUTPUT_CAP`]
+/// bytes); `false` once the stream is finished.
+fn pump(fd: &OwnedFd, buf: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 4096];
+    match rustix::io::read(fd, &mut chunk) {
+        Ok(0) => false,
+        Ok(n) => {
+            let cap = usize::try_from(EXEC_OUTPUT_CAP).unwrap_or(usize::MAX);
+            let room = cap.saturating_sub(buf.len()).min(n);
+            buf.extend_from_slice(chunk.get(..room).unwrap_or_default());
+            true
+        }
+        Err(e) => e == rustix::io::Errno::INTR || e == rustix::io::Errno::AGAIN,
+    }
+}
+
+/// Collected output of one exec.
+struct ExecOutput {
+    exited: bool,
+    streams: [Vec<u8>; 2],
+}
+
+/// Multiplexes the exec's stdout / stderr and its pidfd with `poll(2)` on
+/// the calling thread until the process exits (then drains the pipes for at
+/// most [`OUTPUT_GRACE`]) or `timeout` elapses. Nothing outlives the call.
+fn collect_exec(pidfd: &OwnedFd, mut pipes: [Option<OwnedFd>; 2], timeout: Duration) -> ExecOutput {
+    use rustix::event::{PollFd, PollFlags};
+    let mut deadline = Instant::now() + timeout;
+    let mut out = ExecOutput {
+        exited: false,
+        streams: [Vec::new(), Vec::new()],
+    };
+    loop {
+        let now = Instant::now();
+        if now >= deadline || (out.exited && pipes.iter().all(Option::is_none)) {
+            return out;
+        }
+        let mut slots = [usize::MAX; 3];
+        let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(3);
+        for (i, p) in pipes.iter().enumerate() {
+            if let Some(fd) = p {
+                if let Some(slot) = slots.get_mut(fds.len()) {
+                    *slot = i;
+                }
+                fds.push(PollFd::new(fd, PollFlags::IN));
+            }
+        }
+        let pid_slot = fds.len();
+        if !out.exited {
+            fds.push(PollFd::new(pidfd, PollFlags::IN));
+        }
+        let wait = timespec(deadline.saturating_duration_since(now));
+        match rustix::event::poll(&mut fds, Some(&wait)) {
+            Ok(_) => {}
+            Err(e) if e == rustix::io::Errno::INTR => continue,
+            Err(_) => return out,
+        }
+        let ready: Vec<(usize, bool)> = fds
+            .iter()
+            .enumerate()
+            .map(|(k, f)| (k, !f.revents().is_empty()))
+            .collect();
+        drop(fds);
+        for (k, hit) in ready {
+            if !hit {
+                continue;
+            }
+            if k == pid_slot && !out.exited {
+                out.exited = true;
+                deadline = Instant::now() + OUTPUT_GRACE;
+                continue;
+            }
+            let Some(&i) = slots.get(k) else { continue };
+            let (Some(pipe), Some(buf)) = (pipes.get_mut(i), out.streams.get_mut(i)) else {
+                continue;
+            };
+            if let Some(fd) = pipe.as_ref() {
+                if !pump(fd, buf) {
+                    *pipe = None;
+                }
+            }
+        }
+    }
+}
+
+impl Inner {
+    /// Runs `f` on a pooled connection with receive timeout `timeout`.
+    fn call<T>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&mut Client) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let pooled = lock(&self.pool).pop();
+        let mut client = match pooled {
+            Some(c) => c,
+            None => connect(&self.cfg.socket)?,
+        };
+        if timeout != REQUEST_TIMEOUT {
+            client.set_timeout(Some(timeout))?;
+        }
+        let r = f(&mut client);
+        let reusable = !matches!(&r, Err(e) if is_transport(e));
+        let reset = timeout == REQUEST_TIMEOUT || client.set_timeout(Some(REQUEST_TIMEOUT)).is_ok();
+        if reusable && reset {
+            let mut pool = lock(&self.pool);
+            if pool.len() < POOL_MAX {
+                pool.push(client);
+            }
+        }
+        r
+    }
+
+    fn container_dir(&self, id: &ContainerId) -> PathBuf {
+        self.cfg.state_dir.join("containers").join(id.as_str())
+    }
+
+    fn containers_root(&self) -> PathBuf {
+        self.cfg.state_dir.join("containers")
+    }
+
+    /// Records the owning pod of a container's rootfs directory (written
+    /// before anything is mounted, removed last on release).
+    fn track_rootfs(&self, id: &ContainerId, pod: &PodUid) -> Result<()> {
+        let dir = self.container_dir(id);
+        std::fs::create_dir_all(&dir).map_err(|e| rt_err("create rootfs dir", &e))?;
+        std::fs::write(dir.join(ROOTFS_POD_MARKER), pod.as_str())
+            .map_err(|e| rt_err("write rootfs owner", &e))
+    }
+
+    /// Scans every on-disk container rootfs ([`RootfsScan`]).
+    ///
+    /// A missing containers root or a directory without a marker (still
+    /// being created / already half-released) is skipped. An unreadable
+    /// containers root (or entry) is a [`RootfsScan::listing_err`]; an
+    /// **unreadable marker** is counted in [`RootfsScan::unreadable`] (its
+    /// owner is unknown) and the scan continues past it, so every readable
+    /// rootfs is still found and the leftover is never silently forgotten.
+    fn rootfs_markers(&self) -> RootfsScan {
+        let mut scan = RootfsScan::default();
+        let rd = match std::fs::read_dir(self.containers_root()) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return scan,
+            Err(e) => {
+                scan.listing_err = Some(rt_err("list container rootfs", &e));
+                return scan;
+            }
+        };
+        for entry in rd {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    scan.listing_err
+                        .get_or_insert_with(|| rt_err("list container rootfs", &e));
+                    continue;
+                }
+            };
+            let marker = entry.path().join(ROOTFS_POD_MARKER);
+            match std::fs::read_to_string(&marker) {
+                Ok(owner) => {
+                    if let Ok(name) = entry.file_name().into_string() {
+                        scan.markers.push((name, owner.trim().to_owned()));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => scan.unreadable += 1,
+            }
+        }
+        scan
+    }
+
+    /// Container ids whose on-disk rootfs belongs to `pod` (whether or not
+    /// the runtime still lists them), plus a listing error of the
+    /// containers root. An unreadable marker has an unknown owner: it is
+    /// **not** an error here (it would wedge every unrelated pod's
+    /// `remove_sandbox`) — it stays in the orphan inventory
+    /// ([`Self::rootfs_owner_uids`]) for the background sweep.
+    fn pod_rootfs_dirs(&self, pod: &PodUid) -> (Vec<ContainerId>, Option<Error>) {
+        let scan = self.rootfs_markers();
+        let ids = scan
+            .markers
+            .into_iter()
+            .filter(|(_, owner)| owner == pod.as_str())
+            .filter_map(|(name, _)| ContainerId::new(&name))
+            .collect();
+        (ids, scan.listing_err)
+    }
+
+    /// Distinct owners (pod UIDs) of every on-disk container rootfs still
+    /// carrying a readable [`ROOTFS_POD_MARKER`] — including rootfs whose
+    /// runtime sandbox and volumes are already gone (crash between release
+    /// steps) — plus the number of unreadable markers.
+    ///
+    /// # Errors
+    /// Unreadable containers root: surfaced to the orphan sweep (which keeps
+    /// retrying). Unreadable markers are counted, never an `Err`, so the
+    /// readable orphans are still released.
+    fn rootfs_owner_uids(&self) -> Result<LeakedRootfsInventory> {
+        let scan = self.rootfs_markers();
+        if let Some(e) = scan.listing_err {
+            return Err(e);
+        }
+        let mut out: Vec<String> = scan
+            .markers
+            .into_iter()
+            .map(|(_, owner)| owner)
+            .filter(|owner| PodUid::new(owner).is_some())
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(LeakedRootfsInventory {
+            pod_uids: out,
+            unreadable_markers: scan.unreadable,
+        })
+    }
+
+    /// Releases the rootfs of every `listed` container plus every on-disk
+    /// rootfs tracked for `pod`; all are attempted, the first error wins
+    /// (an unreadable containers root included; another pod's unreadable
+    /// marker is not this pod's error).
+    fn release_pod_rootfs(&self, pod: &PodUid, listed: &[ContainerId]) -> Result<()> {
+        let mut ids: Vec<ContainerId> = listed.to_vec();
+        let (found, mut first) = self.pod_rootfs_dirs(pod);
+        for id in found {
+            if !ids.iter().any(|x| x.as_str() == id.as_str()) {
+                ids.push(id);
+            }
+        }
+        for id in &ids {
+            if let Err(e) = self.release_rootfs(id) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Mounts (idempotently) the overlay rootfs.
+    fn prepare_rootfs(
+        &self,
+        id: &ContainerId,
+        pod: Option<&PodUid>,
+        layers: &[PathBuf],
+    ) -> Result<String> {
+        require_layers(layers)?;
+        if let Some(pod) = pod {
+            self.track_rootfs(id, pod)?;
+        }
+        let dir = self.container_dir(id);
+        let (upper, work, merged) = (dir.join("upper"), dir.join("work"), dir.join("merged"));
+        for d in [&upper, &work, &merged] {
+            std::fs::create_dir_all(d).map_err(|e| rt_err("create rootfs dir", &e))?;
+        }
+        if !is_mount_point(&merged) {
+            let mounted = rustkube_oci::mount_overlayfs(layers, &upper, &work, &merged)
+                .map_err(|e| err(ErrorKind::Runtime, "mount overlay rootfs", &e.to_string()))?;
+            // Ownership passes to the container lifetime (released on remove).
+            let _merged = mounted.disarm();
+        }
+        merged.into_os_string().into_string().map_err(|p| {
+            err(
+                ErrorKind::Invalid,
+                "rootfs path is not UTF-8",
+                &p.to_string_lossy(),
+            )
+        })
+    }
+
+    /// Unmounts and deletes a container's overlay directories (idempotent).
+    /// The pod marker is removed last, so a partially failed release is
+    /// still discovered by [`Self::pod_rootfs_dirs`] and retried.
+    fn release_rootfs(&self, id: &ContainerId) -> Result<()> {
+        let dir = self.container_dir(id);
+        let merged = dir.join("merged");
+        if is_mount_point(&merged) {
+            rustkube_oci::unmount_overlayfs(&merged)
+                .map_err(|e| err(ErrorKind::Runtime, "unmount overlay rootfs", &e.to_string()))?;
+        }
+        let gone = |r: io::Result<()>| match r {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(rt_err("remove rootfs dir", &e)),
+            _ => Ok(()),
+        };
+        for sub in ["merged", "work", "upper"] {
+            gone(std::fs::remove_dir_all(dir.join(sub)))?;
+        }
+        gone(std::fs::remove_dir_all(&dir))
+    }
+
+    fn create_container(&self, mut spec: ContainerSpec, layers: &[PathBuf]) -> Result<()> {
+        let Some(id) = spec.id else {
+            return Err(err(ErrorKind::Invalid, "create container", "missing id"));
+        };
+        let pod = spec.pod_uid.clone();
+        spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
+        let r = self.call(REQUEST_TIMEOUT, |c| c.create_container(spec));
+        match tolerate(r, io::ErrorKind::AlreadyExists) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.release_rootfs(&id).ok();
+                Err(rt_err("create container", &e))
+            }
+        }
+    }
+
+    fn remove_container(&self, id: ContainerId) -> Result<()> {
+        let r = self.call(REQUEST_TIMEOUT, |c| c.remove_container(id));
+        tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove container", &e))?;
+        self.release_rootfs(&id)
+    }
+
+    fn remove_sandbox(&self, uid: &PodUid) -> Result<()> {
+        let pod = uid.clone();
+        let ids: Vec<ContainerId> = self
+            .call(REQUEST_TIMEOUT, |c| c.list_containers(Some(pod)))
+            .map_err(|e| rt_err("list containers", &e))?
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let r = self.call(REQUEST_TIMEOUT, |c| c.remove_sandbox(uid));
+        tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("remove sandbox", &e))?;
+        // Listed containers *and* every rootfs still tracked on disk for the
+        // pod: a release that failed on an earlier attempt (when the runtime
+        // record was already gone) is retried until it succeeds.
+        self.release_pod_rootfs(uid, &ids)
+    }
+
+    fn exec(&self, id: ContainerId, cmd: Vec<String>, timeout: Duration) -> Result<ExecResult> {
+        let mut session = self
+            .call(REQUEST_TIMEOUT, |c| c.exec(id, cmd, false))
+            .map_err(|e| rt_err("exec", &e))?;
+        let mut stdio = std::mem::take(&mut session.stdio).into_iter();
+        drop(stdio.next()); // stdin: EOF for the exec'd process
+        let pipes = [stdio.next(), stdio.next()];
+        let collected = collect_exec(&session.pidfd, pipes, timeout);
+        let code = if collected.exited {
+            session.wait(Duration::ZERO)
+        } else {
+            None
+        };
+        if code.is_none() {
+            rustix::process::pidfd_send_signal(&session.pidfd, rustix::process::Signal::KILL).ok();
+        }
+        let [mut out, errs] = collected.streams;
+        out.extend_from_slice(&errs);
+        out.truncate(usize::try_from(EXEC_OUTPUT_CAP).unwrap_or(usize::MAX));
+        Ok(ExecResult {
+            exit_code: code.unwrap_or(-1),
+            output: out,
+            timed_out: code.is_none(),
+        })
+    }
+
+    /// Follows the event stream on one connection until it breaks.
+    /// `Ok(())` = shut down (stop flag or receiver dropped).
+    fn follow(
+        &self,
+        tx: &mpsc::Sender<RuntimeEvent>,
+        owners: &mut HashMap<ContainerId, PodUid>,
+        reconnect: bool,
+    ) -> io::Result<()> {
+        let mut c = connect(&self.cfg.socket)?;
+        let (_, containers, head) = c.snapshot()?;
+        owners.clear();
+        owners.extend(containers.into_iter().map(|s| (s.id, s.pod_uid)));
+        c.subscribe(head)?;
+        c.set_timeout(Some(EVENT_POLL))?;
+        if reconnect && tx.blocking_send(resync_all()).is_err() {
+            return Ok(());
+        }
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let ev = c.next_event()?;
+            if c.resync.take().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "event window lost",
+                ));
+            }
+            let Some(ev) = ev else { continue };
+            if let Some(out) = map_event(&ev.kind, owners) {
+                if tx.blocking_send(out).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn event_loop(&self, tx: &mpsc::Sender<RuntimeEvent>) {
+        let mut owners = HashMap::new();
+        let mut reconnect = false;
+        while !self.stop.load(Ordering::Acquire) && !tx.is_closed() {
+            if self.follow(tx, &mut owners, reconnect).is_ok() {
+                return;
+            }
+            // Anything after the first connection attempt may have missed events.
+            reconnect = true;
+            std::thread::sleep(RECONNECT_DELAY);
+        }
+    }
+}
+
+impl RtPodRuntime {
+    /// Creates the adapter (connections are opened lazily).
+    #[must_use]
+    pub fn new(cfg: RtRuntimeConfig) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                cfg,
+                pool: Mutex::new(Vec::new()),
+                stop: AtomicBool::new(false),
+                events_taken: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Configuration.
+    #[must_use]
+    pub fn config(&self) -> &RtRuntimeConfig {
+        &self.inner.cfg
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Inner) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || f(&inner))
+            .await
+            .unwrap_or_else(|e| Err(err(ErrorKind::Runtime, "rustkube-rt call", &e.to_string())))
+    }
+
+    /// [`Self::blocking`] for a destructive call: `hold` is moved INTO the
+    /// blocking job and dropped only after `f` returned, so dropping this
+    /// future while the job is queued or running never releases it early
+    /// ([`TeardownHold`]).
+    async fn blocking_held<T: Send + 'static>(
+        &self,
+        hold: TeardownHold,
+        f: impl FnOnce(&Inner) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.blocking(move |i| {
+            let r = f(i);
+            drop(hold);
+            r
+        })
+        .await
+    }
+
+    fn stop_sandbox_job(
+        pod: &str,
+        grace: Duration,
+    ) -> Result<impl FnOnce(&Inner) -> Result<()> + Send + 'static> {
+        let uid = pod_uid(pod)?;
+        Ok(move |i: &Inner| {
+            let r = i.call(grace.saturating_add(STOP_SLACK), |c| {
+                c.stop_sandbox(&uid, grace_ms(grace))
+            });
+            tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("stop sandbox", &e))
+        })
+    }
+
+    fn stop_container_job(
+        id: &str,
+        grace: Duration,
+    ) -> Result<impl FnOnce(&Inner) -> Result<()> + Send + 'static> {
+        let id = cid(id)?;
+        Ok(move |i: &Inner| {
+            let r = i.call(grace.saturating_add(STOP_SLACK), |c| {
+                c.stop_container(id, grace_ms(grace))
+            });
+            tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("stop container", &e))
+        })
+    }
+}
+
+impl Drop for RtPodRuntime {
+    fn drop(&mut self) {
+        self.inner.stop.store(true, Ordering::Release);
+    }
+}
+
+impl PodRuntime for RtPodRuntime {
+    async fn create_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        let spec = sandbox_spec(cfg)?;
+        self.blocking(move |i| {
+            let r = i.call(REQUEST_TIMEOUT, |c| c.create_sandbox(spec));
+            tolerate(r, io::ErrorKind::AlreadyExists).map_err(|e| rt_err("create sandbox", &e))
+        })
+        .await
+    }
+
+    async fn stop_sandbox(&self, pod: &str, grace: Duration) -> Result<()> {
+        self.blocking(Self::stop_sandbox_job(pod, grace)?).await
+    }
+
+    async fn remove_sandbox(&self, pod: &str) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        self.blocking(move |i| i.remove_sandbox(&uid)).await
+    }
+
+    async fn stop_sandbox_held(
+        &self,
+        pod: &str,
+        grace: Duration,
+        hold: TeardownHold,
+    ) -> Result<()> {
+        self.blocking_held(hold, Self::stop_sandbox_job(pod, grace)?)
+            .await
+    }
+
+    async fn remove_sandbox_held(&self, pod: &str, hold: TeardownHold) -> Result<()> {
+        let uid = pod_uid(pod)?;
+        self.blocking_held(hold, move |i| i.remove_sandbox(&uid))
+            .await
+    }
+
+    async fn stop_container_held(
+        &self,
+        id: &str,
+        grace: Duration,
+        hold: TeardownHold,
+    ) -> Result<()> {
+        self.blocking_held(hold, Self::stop_container_job(id, grace)?)
+            .await
+    }
+
+    async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
+        self.blocking(|i| {
+            i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
+                .map(|v| v.iter().map(sandbox_info).collect())
+                .map_err(|e| rt_err("list sandboxes", &e))
+        })
+        .await
+    }
+
+    async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {
+        let spec = container_spec(cfg)?;
+        require_layers(&cfg.image.layers)?;
+        let layers = cfg.image.layers.clone();
+        self.blocking(move |i| i.create_container(spec, &layers))
+            .await
+    }
+
+    async fn start_container(&self, id: &str) -> Result<()> {
+        let id = cid(id)?;
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| c.start_container(id))
+                .map_err(|e| rt_err("start container", &e))
+        })
+        .await
+    }
+
+    async fn stop_container(&self, id: &str, grace: Duration) -> Result<()> {
+        self.blocking(Self::stop_container_job(id, grace)?).await
+    }
+
+    async fn remove_container(&self, id: &str) -> Result<()> {
+        let id = cid(id)?;
+        self.blocking(move |i| i.remove_container(id)).await
+    }
+
+    async fn list_containers(&self, pod: Option<&str>) -> Result<Vec<ContainerInfo>> {
+        let pod = pod.map(pod_uid).transpose()?;
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| c.list_containers(pod))
+                .map(|v| v.iter().map(container_info).collect())
+                .map_err(|e| rt_err("list containers", &e))
+        })
+        .await
+    }
+
+    async fn exec_sync(&self, id: &str, cmd: &[String], timeout: Duration) -> Result<ExecResult> {
+        let id = cid(id)?;
+        let cmd = cmd.to_vec();
+        self.blocking(move |i| i.exec(id, cmd, timeout)).await
+    }
+
+    /// Owners of leaked overlay rootfs (the `pod-uid` marker survives until
+    /// the rootfs is fully released): discovered by the startup orphan sweep
+    /// even when the runtime sandbox and the volumes are already gone, and
+    /// released by [`PodRuntime::remove_sandbox`].
+    async fn list_leaked_pod_uids(&self) -> Result<LeakedRootfsInventory> {
+        self.blocking(Inner::rootfs_owner_uids).await
+    }
+
+    fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
+        if self.inner.events_taken.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(self.inner.cfg.event_buffer.max(1));
+        let inner = Arc::clone(&self.inner);
+        std::thread::Builder::new()
+            .name("rk-kubelet-rt-events".to_owned())
+            .stack_size(THREAD_STACK)
+            .spawn(move || inner.event_loop(&tx))
+            .ok()
+            .map(|_| rx)
+    }
+
+    fn sandbox_netns(&self, pod: &str) -> PathBuf {
+        self.inner
+            .cfg
+            .run_dir
+            .join("sandboxes")
+            .join(pod)
+            .join("net")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rk_kubelet::runtime::{ImageRef, Mount, container_id};
+    use rustkube_rt::api::{ExitReason, ExitVia};
+
+    use super::*;
+
+    fn container_cfg() -> ContainerConfig {
+        let uid = "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11";
+        ContainerConfig {
+            pod_uid: uid.to_owned(),
+            name: "app".to_owned(),
+            attempt: 3,
+            id: container_id(uid, "app", 3),
+            argv: vec!["/bin/app".to_owned(), "--serve".to_owned()],
+            env: vec![
+                ("A".to_owned(), "1".to_owned()),
+                ("B".to_owned(), "x=y".to_owned()),
+            ],
+            working_dir: "/srv".to_owned(),
+            image: ImageRef::default(),
+            log_path: "/var/log/pods/app/3.log".to_owned(),
+            ..ContainerConfig::default()
+        }
+    }
+
+    #[test]
+    fn container_spec_maps_env_ids_and_privilege() {
+        let mut cfg = container_cfg();
+        cfg.security.capabilities = 1 << 12;
+        cfg.security.no_new_privs = true;
+        let spec = container_spec(&cfg).expect("spec");
+        assert_eq!(spec.env, vec!["A=1".to_owned(), "B=x=y".to_owned()]);
+        assert_eq!(spec.id.map(|i| i.as_str().to_owned()), Some(cfg.id.clone()));
+        assert_eq!(
+            spec.pod_uid.as_ref().map(PodUid::as_str),
+            Some(cfg.pod_uid.as_str())
+        );
+        assert_eq!(spec.capabilities, 1 << 12);
+        assert!(spec.no_new_privs);
+        assert!(
+            spec.rootfs.is_empty(),
+            "rootfs is filled after the overlay mount"
+        );
+
+        cfg.security.privileged = true;
+        let spec = container_spec(&cfg).expect("spec");
+        assert_eq!(spec.capabilities, CAP_ALL);
+        assert!(
+            !spec.no_new_privs,
+            "privileged containers may gain privileges"
+        );
+    }
+
+    #[test]
+    fn unsupported_shapes_are_rejected_explicitly() {
+        let mut cfg = container_cfg();
+        cfg.mounts.push(Mount {
+            host_path: PathBuf::from("/var/lib/kubelet/pods/x/volumes/data"),
+            root: None,
+            sub_path: String::new(),
+            container_path: "/data".to_owned(),
+            read_only: true,
+        });
+        let e = container_spec(&cfg).expect_err("mounts");
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "mounts fail closed");
+
+        cfg.mounts.clear();
+        cfg.id = "../escape".to_owned();
+        assert_eq!(
+            container_spec(&cfg).expect_err("id").kind(),
+            ErrorKind::Invalid
+        );
+
+        let sb = SandboxConfig {
+            pod_uid: "uid-1".to_owned(),
+            host_network: true,
+            ..SandboxConfig::default()
+        };
+        assert_eq!(
+            sandbox_spec(&sb).expect_err("hostNetwork").kind(),
+            ErrorKind::Unsupported
+        );
+        let sb = SandboxConfig {
+            pod_uid: "bad/uid".to_owned(),
+            ..SandboxConfig::default()
+        };
+        assert_eq!(
+            sandbox_spec(&sb).expect_err("uid").kind(),
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn status_mapping_recovers_attempt_and_exit() {
+        let cfg = container_cfg();
+        let st = ContainerStatus {
+            id: cid(&cfg.id).expect("id"),
+            pod_uid: pod_uid(&cfg.pod_uid).expect("uid"),
+            name: "app".to_owned(),
+            state: ContainerState::Exited,
+            pid: 0,
+            created_ns: 1,
+            started_ns: 2,
+            exit: Some(ExitInfo {
+                code: 137,
+                signal: 9,
+                reason: ExitReason::OomKilled,
+                via: ExitVia::PidfdInfoExit,
+                oom_kills: 1,
+                finished_ns: 3,
+            }),
+            log_path: String::new(),
+            log_incomplete: false,
+        };
+        let info = container_info(&st);
+        assert_eq!(info.attempt, 3);
+        assert_eq!(info.state, ContainerRunState::Exited);
+        let exit = info.exit.expect("exit");
+        assert_eq!(
+            (exit.code, exit.signal, exit.reason.as_str()),
+            (137, 9, "OOMKilled")
+        );
+        assert_eq!(exit.finished_ns, 3);
+    }
+
+    #[test]
+    fn events_map_container_ids_back_to_pods() {
+        let mut owners = HashMap::new();
+        let cfg = container_cfg();
+        let spec = container_spec(&cfg).expect("spec");
+        let id = spec.id.expect("id");
+        assert!(map_event(&EventKind::ContainerCreated(Box::new(spec)), &mut owners).is_none());
+        let ev = map_event(&EventKind::ContainerStarted { id, pid: 42 }, &mut owners).expect("ev");
+        assert_eq!(ev.kind, RuntimeEventKind::ContainerStarted);
+        assert_eq!(ev.pod_uid, cfg.pod_uid);
+        assert_eq!(ev.container_id, cfg.id);
+        let ev = map_event(&EventKind::ContainerRemoved(id), &mut owners).expect("ev");
+        assert_eq!(ev.kind, RuntimeEventKind::ContainerRemoved);
+        assert!(owners.is_empty());
+        let ev = map_event(&EventKind::ContainerStarted { id, pid: 1 }, &mut owners).expect("ev");
+        assert_eq!(
+            ev.kind,
+            RuntimeEventKind::ResyncAll,
+            "unknown owner → resync"
+        );
+        let uid = pod_uid(&cfg.pod_uid).expect("uid");
+        let ev = map_event(&EventKind::SandboxRemoved(uid), &mut owners).expect("ev");
+        assert_eq!(
+            (ev.kind, ev.pod_uid.as_str()),
+            (RuntimeEventKind::SandboxChanged, cfg.pod_uid.as_str())
+        );
+    }
+
+    #[test]
+    fn grace_is_saturated_and_netns_follows_run_dir() {
+        assert_eq!(grace_ms(Duration::from_secs(30)), 30_000);
+        assert_eq!(grace_ms(Duration::from_secs(u64::MAX)), u32::MAX);
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            run_dir: PathBuf::from("/run/rk-test"),
+            ..RtRuntimeConfig::default()
+        });
+        assert_eq!(
+            rt.sandbox_netns("uid-1"),
+            PathBuf::from("/run/rk-test/sandboxes/uid-1/net")
+        );
+        assert_eq!(rt.config().socket, PathBuf::from("/run/rustkube/rt.sock"));
+    }
+
+    #[tokio::test]
+    async fn missing_socket_surfaces_a_runtime_error_and_events_are_taken_once() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-{}", std::process::id()));
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        let e = rt.list_sandboxes().await.expect_err("no supervisor");
+        assert!(
+            e.detail().contains("rustkube-rt list sandboxes"),
+            "{}",
+            e.detail()
+        );
+        // Removing an unknown container still fails cleanly (no socket).
+        assert!(rt.remove_container("k0-0").await.is_err());
+        assert!(rt.take_events().is_some());
+        assert!(rt.take_events().is_none());
+        drop(rt);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn leaked_rootfs_is_found_by_pod_uid_and_released_without_runtime_records() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-leak-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        let inner = &rt.inner;
+        let (pod_a, pod_b) = (
+            PodUid::new("pod-a").expect("uid"),
+            PodUid::new("pod-b").expect("uid"),
+        );
+        let ids: Vec<ContainerId> = ["ka-0", "ka-1", "kb-0"]
+            .iter()
+            .map(|s| ContainerId::new(s).expect("id"))
+            .collect();
+        for (id, pod) in ids.iter().zip([&pod_a, &pod_a, &pod_b]) {
+            inner.track_rootfs(id, pod).expect("track");
+            for sub in ["upper/etc", "work", "merged"] {
+                std::fs::create_dir_all(inner.container_dir(id).join(sub)).expect("mkdir");
+            }
+        }
+        let mut found: Vec<String> = inner
+            .pod_rootfs_dirs(&pod_a)
+            .0
+            .iter()
+            .map(|i| i.as_str().to_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, vec!["ka-0".to_owned(), "ka-1".to_owned()]);
+        // The runtime lists nothing any more (sandbox already removed):
+        // the on-disk scan still releases pod-a's rootfs, never pod-b's.
+        inner.release_pod_rootfs(&pod_a, &[]).expect("release");
+        assert!(inner.pod_rootfs_dirs(&pod_a).0.is_empty());
+        let dir_of = |s: &str| inner.container_dir(&ContainerId::new(s).expect("id"));
+        assert!(!dir_of("ka-0").exists() && !dir_of("ka-1").exists());
+        assert!(dir_of("kb-0").exists(), "other pod untouched");
+        // Idempotent.
+        inner.release_pod_rootfs(&pod_a, &[]).expect("again");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R3 P1.5: a crash after the runtime sandbox *and* the volumes were
+    /// already removed leaves only the overlay rootfs with its `pod-uid`
+    /// marker: the startup orphan inventory still reports that UID, and
+    /// `remove_sandbox` (runtime record already gone) releases it.
+    #[tokio::test]
+    async fn marker_only_leaked_rootfs_is_in_the_orphan_inventory() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-inv-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        assert!(
+            rt.list_leaked_pod_uids()
+                .await
+                .expect("inv")
+                .pod_uids
+                .is_empty()
+        );
+        let pod = PodUid::new("pod-leaked").expect("uid");
+        for id in ["kl-0", "kl-1"] {
+            let id = ContainerId::new(id).expect("id");
+            rt.inner.track_rootfs(&id, &pod).expect("track");
+            std::fs::create_dir_all(rt.inner.container_dir(&id).join("upper")).expect("mkdir");
+        }
+        // A garbage marker never yields a bogus UID.
+        let junk = rt.inner.containers_root().join("junk");
+        std::fs::create_dir_all(&junk).expect("mkdir");
+        std::fs::write(junk.join(ROOTFS_POD_MARKER), "../../etc").expect("junk");
+        assert_eq!(
+            rt.list_leaked_pod_uids().await.expect("inv").pod_uids,
+            vec!["pod-leaked".to_owned()]
+        );
+        rt.inner.release_pod_rootfs(&pod, &[]).expect("release");
+        assert!(
+            rt.list_leaked_pod_uids()
+                .await
+                .expect("inv")
+                .pod_uids
+                .is_empty()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R4 P2-3 / R5 P2-4: an unreadable `pod-uid` marker is surfaced to the
+    /// orphan sweep (counted, so it keeps retrying) without hiding the
+    /// readable orphans and without failing an unrelated pod's
+    /// `remove_sandbox` (its owner is unknown); a marker-less directory is
+    /// still skipped.
+    #[tokio::test]
+    async fn unreadable_rootfs_marker_never_wedges_unrelated_pods_or_hides_readable_orphans() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-bad-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        // A readable orphan and an unrelated (live) pod.
+        let orphan = PodUid::new("pod-orphan").expect("uid");
+        let orphan_id = ContainerId::new("ko-0").expect("id");
+        rt.inner.track_rootfs(&orphan_id, &orphan).expect("track");
+        let live = PodUid::new("pod-live").expect("uid");
+        let live_id = ContainerId::new("kl-0").expect("id");
+        rt.inner.track_rootfs(&live_id, &live).expect("track");
+        // Marker-less (half-created) dir: skipped.
+        std::fs::create_dir_all(rt.inner.containers_root().join("nomarker")).expect("mkdir");
+        let inv = rt.list_leaked_pod_uids().await.expect("inv");
+        assert_eq!(
+            inv.pod_uids,
+            vec!["pod-live".to_owned(), "pod-orphan".to_owned()]
+        );
+        assert_eq!(inv.unreadable_markers, 0);
+        // Unreadable marker (EISDIR stands in for EIO / EACCES).
+        let bad = rt.inner.containers_root().join("kbad-0");
+        std::fs::create_dir_all(bad.join(ROOTFS_POD_MARKER)).expect("mkdir marker");
+        let inv = rt
+            .list_leaked_pod_uids()
+            .await
+            .expect("an unreadable marker never fails the whole inventory");
+        assert_eq!(
+            inv.pod_uids,
+            vec!["pod-live".to_owned(), "pod-orphan".to_owned()],
+            "every readable orphan is still reported"
+        );
+        assert_eq!(
+            inv.unreadable_markers, 1,
+            "the unreadable one is not forgotten"
+        );
+        // The unrelated pod's sandbox removal is not wedged by the foreign
+        // unreadable marker; the readable orphan is released the same way.
+        rt.inner
+            .release_pod_rootfs(&live, &[])
+            .expect("unrelated pod terminates cleanly");
+        assert!(!rt.inner.container_dir(&live_id).exists());
+        rt.inner
+            .release_pod_rootfs(&orphan, &[])
+            .expect("readable orphan released");
+        assert!(!rt.inner.container_dir(&orphan_id).exists());
+        assert!(
+            bad.exists(),
+            "the unknown-owner rootfs is left for the sweep"
+        );
+        let inv = rt.list_leaked_pod_uids().await.expect("inv");
+        assert!(inv.pod_uids.is_empty());
+        assert_eq!(inv.unreadable_markers, 1, "still pending");
+        std::fs::remove_dir_all(&bad).expect("repair");
+        assert_eq!(
+            rt.list_leaked_pod_uids().await.expect("inv"),
+            LeakedRootfsInventory::default()
+        );
+        // An unreadable containers root is still an inventory error.
+        std::fs::remove_dir_all(rt.inner.containers_root()).expect("rm");
+        std::fs::write(rt.inner.containers_root(), b"").expect("file in place");
+        assert!(rt.list_leaked_pod_uids().await.is_err());
+        assert!(rt.inner.release_pod_rootfs(&live, &[]).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn empty_layer_list_is_rejected_before_contacting_the_runtime() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-layers-{}", std::process::id()));
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: dir.join("absent.sock"),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        let cfg = container_cfg();
+        assert!(cfg.image.layers.is_empty());
+        let e = rt.create_container(&cfg).await.expect_err("no layers");
+        assert_eq!(e.kind(), ErrorKind::Invalid, "{}", e.detail());
+        assert!(e.detail().contains("no layers"), "{}", e.detail());
+        assert!(!dir.join("containers").exists(), "no rootfs prepared");
+        assert_eq!(
+            require_layers(&[]).map_err(|e| e.kind()),
+            Err(ErrorKind::Invalid)
+        );
+        assert!(require_layers(&[PathBuf::from("/l/0")]).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// R9 P1-2: dropping `remove_sandbox_held` / `stop_sandbox_held` while
+    /// the blocking `rustkube-rt` call is in flight never releases the
+    /// caller's hold (the orphan sweep's reap claim) before that call
+    /// exited: the hold lives inside the `spawn_blocking` job.
+    #[tokio::test]
+    async fn dropped_held_removal_keeps_the_hold_until_the_blocking_call_exits() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        for op in ["remove", "stop"] {
+            let dir = std::env::temp_dir().join(format!("rk-rt-hold-{op}-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let sock = dir.join("rt.sock");
+            let listener = rustix::net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .expect("socket");
+            rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).expect("addr")).expect("bind");
+            rustix::net::listen(&listener, 4).expect("listen");
+            // A runtime that accepts the request, then stalls until released.
+            let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let server = std::thread::spawn(move || {
+                let conn = rustix::net::accept(&listener).expect("accept");
+                accepted_tx.send(()).ok();
+                release_rx.recv().ok();
+                drop(conn);
+            });
+            let rt = RtPodRuntime::new(RtRuntimeConfig {
+                socket: sock.clone(),
+                state_dir: dir.clone(),
+                ..RtRuntimeConfig::default()
+            });
+            let hold: TeardownHold = Arc::new(());
+            let probe = Arc::clone(&hold);
+            let mut fut: core::pin::Pin<Box<dyn core::future::Future<Output = Result<()>> + Send>> =
+                if op == "remove" {
+                    Box::pin(rt.remove_sandbox_held("pod-held", hold))
+                } else {
+                    Box::pin(rt.stop_sandbox_held("pod-held", Duration::ZERO, hold))
+                };
+            let accepted = tokio::task::spawn_blocking(move || accepted_rx.recv());
+            tokio::select! {
+                r = &mut fut => panic!("{op}: finished before the runtime answered: {r:?}"),
+                a = accepted => assert!(a.expect("join").is_ok(), "{op}: request reached the runtime"),
+            }
+            drop(fut);
+            for _ in 0..5 {
+                assert_eq!(
+                    Arc::strong_count(&probe),
+                    2,
+                    "{op}: the abandoned blocking call still owns the hold"
+                );
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            release_tx.send(()).expect("release");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Arc::strong_count(&probe) != 1 {
+                assert!(Instant::now() < deadline, "{op}: hold never released");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            server.join().expect("server");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    fn spawn_sh(script: &str) -> (std::process::Child, OwnedFd, [Option<OwnedFd>; 2]) {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let pid =
+            rustix::process::Pid::from_raw(i32::try_from(child.id()).expect("pid")).expect("pid");
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+            .expect("pidfd_open");
+        let out = child.stdout.take().map(OwnedFd::from);
+        let errs = child.stderr.take().map(OwnedFd::from);
+        (child, pidfd, [out, errs])
+    }
+
+    #[test]
+    fn exec_output_is_collected_on_the_calling_thread_and_capped() {
+        let (mut child, pidfd, pipes) =
+            spawn_sh("printf hello; printf oops >&2; head -c 20000 /dev/zero; exit 3");
+        let got = collect_exec(&pidfd, pipes, Duration::from_secs(10));
+        assert!(got.exited);
+        let [out, errs] = got.streams;
+        assert!(out.starts_with(b"hello"));
+        assert_eq!(out.len(), usize::try_from(EXEC_OUTPUT_CAP).expect("cap"));
+        assert_eq!(errs, b"oops");
+        assert_eq!(child.wait().expect("wait").code(), Some(3));
+    }
+
+    #[test]
+    fn exec_timeout_returns_without_waiting_for_the_process() {
+        let (mut child, pidfd, pipes) = spawn_sh("printf partial; exec sleep 30");
+        let start = Instant::now();
+        let got = collect_exec(&pidfd, pipes, Duration::from_millis(200));
+        assert!(!got.exited);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).expect("kill");
+        let [out, _] = got.streams;
+        assert_eq!(out, b"partial");
+        assert!(child.wait().is_ok());
+    }
+}

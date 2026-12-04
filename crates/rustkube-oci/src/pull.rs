@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
+use crate::auth::PullAuthOutcome;
 use crate::digest::Digest;
 use crate::error::{Error, Result};
 use crate::manifest::{
@@ -18,7 +20,10 @@ use crate::manifest::{
 };
 use crate::reference::ImageReference;
 use crate::registry::RegistryClient;
-use crate::store::{ImageStore, LayerMeta, PulledImage, StoredManifestRecord};
+use crate::store::{
+    ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PulledImage, StoredManifestRecord,
+    VerifiedLayerDescriptor, check_blob_len,
+};
 use crate::unpack::{UnpackOptions, UnpackPrivilegeMode, unpack_layer_file};
 
 type SharedOutcome<V> = core::result::Result<V, Arc<String>>;
@@ -190,9 +195,19 @@ pub struct ImagePuller {
     client: RegistryClient,
     store: ImageStore,
     unpack_options: UnpackOptions,
-    pull_flight: Singleflight<String, PulledImage>,
-    blob_flight: Singleflight<Digest, PathBuf>,
-    layer_flight: Singleflight<Digest, (PathBuf, u64)>,
+    pull_flight: Singleflight<String, (PulledImage, PullAuthOutcome)>,
+    /// Keyed by `(digest, expected_size, max_bytes)`: a pull declaring a
+    /// different `size` (or limit) never shares — nor inherits the error
+    /// of — another descriptor's download (followers still re-validate).
+    blob_flight: Singleflight<(Digest, Option<u64>, u64), (PathBuf, PullAuthOutcome)>,
+    /// Keyed by the full [`VerifiedLayerDescriptor`] `(blob digest, diff_id,
+    /// compression, compressed size)` plus the caller's effective unpacked
+    /// byte cap (`min(max_unpacked_bytes, remaining image budget)`): a
+    /// follower whose manifest differs in ANY of these must never inherit
+    /// another descriptor's verification, and a pull with a large remaining
+    /// budget never shares (nor inherits the `SizeLimitExceeded` of) a
+    /// flight capped by another pull's smaller budget.
+    layer_flight: Singleflight<(VerifiedLayerDescriptor, u64), (PathBuf, u64)>,
 }
 
 impl core::fmt::Debug for ImagePuller {
@@ -243,6 +258,32 @@ impl ImagePuller {
         self.pull_for_platform(image_ref, &platform).await
     }
 
+    /// Like [`Self::pull`], but also returns the [`PullAuthOutcome`] the
+    /// registry actually required across **every** request of the pull —
+    /// the manifest(s), the config blob and every layer blob — aggregated
+    /// with [`PullAuthOutcome::strongest`] (pod Secret > node credential >
+    /// anonymous), or [`PullAuthOutcome::Anonymous`] when no credential was
+    /// ever sent. Callers recording credential provenance must use this
+    /// outcome rather than recomputing it from the configured Secrets.
+    ///
+    /// A blob satisfied from the local content store (warm cache, or
+    /// downloaded by a concurrent pull) carries no evidence about this
+    /// client's access to it: **every** such blob is re-verified with
+    /// [`RegistryClient::verify_blob_access`] (no download) using this
+    /// client's credential scope — whether the manifest was fetched
+    /// anonymously or with a credential — and the observed outcome is
+    /// aggregated into the pull's. A blob the registry refuses this client
+    /// fails the pull, so a layer warmed by a pod Secret never lets a node
+    /// credential that can only read the manifest record the image.
+    pub async fn pull_with_auth_outcome(
+        &self,
+        image_ref: &str,
+    ) -> Result<(PulledImage, PullAuthOutcome)> {
+        let platform = Platform::host_linux();
+        self.pull_for_platform_with_auth_outcome(image_ref, &platform)
+            .await
+    }
+
     /// Pulls and unpacks an OCI image reference for an explicit target `platform`.
     ///
     /// Concurrent pulls for the same `(canonical_ref, platform)` deduplicate
@@ -254,6 +295,18 @@ impl ImagePuller {
         image_ref: &str,
         platform: &Platform,
     ) -> Result<PulledImage> {
+        self.pull_for_platform_with_auth_outcome(image_ref, platform)
+            .await
+            .map(|(pulled, _)| pulled)
+    }
+
+    /// [`Self::pull_for_platform`] plus the observed [`PullAuthOutcome`]
+    /// (see [`Self::pull_with_auth_outcome`]).
+    pub async fn pull_for_platform_with_auth_outcome(
+        &self,
+        image_ref: &str,
+        platform: &Platform,
+    ) -> Result<(PulledImage, PullAuthOutcome)> {
         let reference = ImageReference::parse(image_ref)?;
         let flight_key = platform_record_key(&reference, platform);
         self.pull_flight
@@ -267,9 +320,10 @@ impl ImagePuller {
         &self,
         reference: ImageReference,
         platform: Platform,
-    ) -> Result<PulledImage> {
+    ) -> Result<(PulledImage, PullAuthOutcome)> {
         // 1. Fetch top-level manifest or multi-arch image index.
         let top = self.client.fetch_manifest(&reference, None).await?;
+        let mut auth = top.auth;
         let (manifest, manifest_digest) = match top.document {
             ManifestDocument::Manifest(m) => (m, top.digest),
             ManifestDocument::Index(idx) => {
@@ -279,6 +333,7 @@ impl ImagePuller {
                     .client
                     .fetch_manifest(&reference, Some(child_digest))
                     .await?;
+                auth = auth.strongest(child.auth);
                 match child.document {
                     ManifestDocument::Manifest(m) => (m, child.digest),
                     ManifestDocument::Index(_) => {
@@ -301,7 +356,11 @@ impl ImagePuller {
         // 2. Fetch and verify image configuration blob.
         let config_digest = manifest.config.digest;
         let max_config = self.client.config().max_config_bytes;
-        let _config_path = self
+        let mut prov = Provenance {
+            auth,
+            unverified: Vec::new(),
+        };
+        let (_config_path, config_auth) = self
             .ensure_blob(
                 &reference,
                 config_digest,
@@ -309,6 +368,7 @@ impl ImagePuller {
                 max_config,
             )
             .await?;
+        prov.note(config_digest, config_auth);
 
         let store_cfg = self.store.clone();
         let config_bytes = tokio::task::spawn_blocking(move || {
@@ -343,21 +403,21 @@ impl ImagePuller {
         let max_total_unpacked = self.unpack_options.max_total_unpacked_bytes;
         let mut total_unpacked_bytes: u64 = 0;
         let mut layer_dirs = Vec::with_capacity(manifest.layers.len());
+        let mut verified_layers = Vec::with_capacity(manifest.layers.len());
 
         for (layer_desc, &diff_id) in manifest.layers.iter().zip(config.rootfs.diff_ids.iter()) {
-            let compression = layer_compression_from_media_type(&layer_desc.media_type)?;
+            let desc = VerifiedLayerDescriptor {
+                blob_digest: layer_desc.digest,
+                diff_id,
+                compression: layer_compression_from_media_type(&layer_desc.media_type)?,
+                compressed_size: layer_desc.size,
+            };
             let remaining_budget = max_total_unpacked.saturating_sub(total_unpacked_bytes);
-            let (layer_dir, layer_unpacked_bytes) = self
-                .ensure_unpacked_layer(
-                    &reference,
-                    layer_desc.digest,
-                    Some(layer_desc.size),
-                    max_layer,
-                    diff_id,
-                    compression,
-                    remaining_budget,
-                )
+            let (layer_dir, layer_unpacked_bytes, layer_auth) = self
+                .ensure_unpacked_layer(&reference, desc, max_layer, remaining_budget)
                 .await?;
+            verified_layers.push(desc);
+            prov.note(layer_desc.digest, layer_auth);
             total_unpacked_bytes = total_unpacked_bytes.saturating_add(layer_unpacked_bytes);
             if total_unpacked_bytes > max_total_unpacked {
                 return Err(Error::size_limit_exceeded(
@@ -369,102 +429,207 @@ impl ImagePuller {
             layer_dirs.push(layer_dir);
         }
 
+        let auth = self.settle_provenance(&reference, prov).await?;
+
         // 4. Atomically persist platform-keyed manifest metadata record so concurrent
         //    multi-arch pulls (`linux/amd64` vs `linux/arm64`) never clobber each other.
         let record_key = platform_record_key(&reference, &platform);
         let record = StoredManifestRecord {
+            record_version: MANIFEST_RECORD_VERSION,
             reference: reference.canonical(),
             platform: Some(platform),
             manifest_digest,
             config_digest,
             diff_ids: config.rootfs.diff_ids.clone(),
+            verified_layers,
         };
         let store_rec = self.store.clone();
         tokio::task::spawn_blocking(move || store_rec.write_manifest_record(&record_key, &record))
             .await
             .map_err(|err| Error::http("write manifest record join", err.to_string()))??;
 
-        Ok(PulledImage {
-            reference,
-            manifest_digest,
-            config_digest,
-            config,
-            layer_dirs,
-        })
+        Ok((
+            PulledImage {
+                reference,
+                manifest_digest,
+                config_digest,
+                config,
+                layer_dirs,
+            },
+            auth,
+        ))
     }
 
+    /// Final [`PullAuthOutcome`] of a pull. Every blob the pull did not
+    /// fetch itself (local cache / concurrent leader) is checked on the wire
+    /// with **this** client's credentials
+    /// ([`RegistryClient::verify_blob_access`]) and its observed outcome is
+    /// aggregated — unconditionally: a credentialed manifest is no evidence
+    /// that the same credential may read every blob (a registry may grant a
+    /// node credential the manifest yet deny it a layer that a pod Secret
+    /// warmed). A refusal fails the pull.
+    async fn settle_provenance(
+        &self,
+        reference: &ImageReference,
+        prov: Provenance,
+    ) -> Result<PullAuthOutcome> {
+        let mut auth = prov.auth;
+        for digest in prov.unverified {
+            let observed = self.client.verify_blob_access(reference, digest).await?;
+            auth = auth.strongest(observed);
+        }
+        Ok(auth)
+    }
+
+    /// The blob's path, plus the observed [`PullAuthOutcome`] when **this**
+    /// call fetched it from the registry (`None`: served from the local
+    /// store, or downloaded by a concurrent singleflight leader).
+    ///
+    /// Every caller validates its **own** `expected_size` and `max_bytes`
+    /// against the blob's true verified length, whichever path produced it:
+    /// * a cached blob is re-hashed ([`ImageStore::verify_cached_blob`]) —
+    ///   same length is no proof the compressed bytes are intact (e.g. a
+    ///   rewritten gzip header keeps both length and decompressed bytes); a
+    ///   corrupt entry is re-downloaded;
+    /// * the flight is keyed by `(digest, expected_size, max_bytes)` and a
+    ///   follower still re-checks the leader's blob against its own
+    ///   descriptor size and limit, so a concurrent pull declaring a
+    ///   different `size` never inherits the leader's verification.
     async fn ensure_blob(
         &self,
         reference: &ImageReference,
         digest: Digest,
         expected_size: Option<u64>,
         max_bytes: u64,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, Option<PullAuthOutcome>)> {
+        if let Some(exp) = expected_size {
+            if exp > max_bytes {
+                return Err(Error::size_limit_exceeded(
+                    format!("blob {digest}"),
+                    max_bytes,
+                    exp,
+                ));
+            }
+        }
         let store_check = self.store.clone();
         let already = tokio::task::spawn_blocking(move || {
-            if store_check.has_blob(digest) {
-                Some(store_check.blob_path(digest))
-            } else {
-                None
-            }
+            store_check.verify_cached_blob(digest, expected_size, max_bytes)
         })
         .await
-        .map_err(|err| Error::http("check blob cache join", err.to_string()))?;
-        if let Some(path) = already {
-            return Ok(path);
+        .map_err(|err| Error::http("check blob cache join", err.to_string()))??;
+        if let Some((path, _len)) = already {
+            return Ok((path, None));
         }
 
-        self.blob_flight
-            .do_work(digest, || async {
-                self.client
-                    .fetch_blob_to_store(reference, digest, expected_size, max_bytes, &self.store)
-                    .await
+        let led = AtomicBool::new(false);
+        let (path, auth) = self
+            .blob_flight
+            .do_work((digest, expected_size, max_bytes), || {
+                led.store(true, Ordering::Relaxed);
+                async {
+                    self.client
+                        .fetch_blob_to_store_with_auth(
+                            reference,
+                            digest,
+                            expected_size,
+                            max_bytes,
+                            &self.store,
+                        )
+                        .await
+                }
             })
-            .await
+            .await?;
+        let led = led.load(Ordering::Relaxed);
+        if !led {
+            // Follower: the leader validated ITS descriptor, not ours.
+            let p = path.clone();
+            let actual =
+                tokio::task::spawn_blocking(move || std::fs::metadata(&p).map(|m| m.len()))
+                    .await
+                    .map_err(|err| Error::http("stat shared blob join", err.to_string()))?
+                    .map_err(|err| Error::io(format!("stat blob {}", path.display()), err))?;
+            check_blob_len(digest, actual, expected_size, max_bytes)?;
+        }
+        Ok((path, led.then_some(auth)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn ensure_unpacked_layer(
         &self,
         reference: &ImageReference,
-        blob_digest: Digest,
-        expected_size: Option<u64>,
+        desc: VerifiedLayerDescriptor,
         max_bytes: u64,
-        diff_id: Digest,
-        compression: crate::manifest::LayerCompression,
         remaining_image_budget: u64,
-    ) -> Result<(PathBuf, u64)> {
+    ) -> Result<(PathBuf, u64, Option<PullAuthOutcome>)> {
         let require_privileged =
             self.unpack_options.privilege_mode == UnpackPrivilegeMode::StrictPrivileged;
+        let VerifiedLayerDescriptor {
+            blob_digest,
+            diff_id,
+            compression,
+            compressed_size,
+        } = desc;
 
+        // `max_layer_bytes` applies to EVERY path (warm verified-layer hit,
+        // in-flight follower, cold download) — a verified descriptor's
+        // `compressed_size` is the blob's true length.
+        if compressed_size > max_bytes {
+            return Err(Error::size_limit_exceeded(
+                format!("blob {blob_digest}"),
+                max_bytes,
+                compressed_size,
+            ));
+        }
+
+        // Reuse requires the unpacked `diff_id` bundle AND a verified
+        // `blob_diff_links` record matching the manifest descriptor in every
+        // field (diff_id, compression, compressed size); registry access to
+        // `blob_digest` is re-verified by `settle_provenance`.
         let store_check = self.store.clone();
         let already = tokio::task::spawn_blocking(move || {
             store_check
-                .cached_layer_for_mode(diff_id, require_privileged)
+                .cached_layer_for_blob(&desc, require_privileged)
                 .map(|(dir, meta)| (dir, meta.uncompressed_bytes))
         })
         .await
         .map_err(|err| Error::http("check layer cache join", err.to_string()))?;
-        if let Some(cached) = already {
-            return Ok(cached);
+        if let Some((dir, bytes)) = already {
+            // A warm layer is held to THIS caller's per-layer unpack cap
+            // exactly like a cold unpack (the image total is checked by the
+            // caller).
+            check_unpacked_len(diff_id, bytes, self.unpack_options.max_unpacked_bytes)?;
+            return Ok((dir, bytes, None));
         }
 
-        let blob_path = self
-            .ensure_blob(reference, blob_digest, expected_size, max_bytes)
+        let (blob_path, blob_auth) = self
+            .ensure_blob(reference, blob_digest, Some(compressed_size), max_bytes)
             .await?;
 
-        self.layer_flight
-            .do_work(diff_id, || async {
+        // The unpack cap is caller-specific: it is part of the flight key.
+        let unpack_cap = self
+            .unpack_options
+            .max_unpacked_bytes
+            .min(remaining_image_budget);
+        let (dir, bytes) = self
+            .layer_flight
+            .do_work((desc, unpack_cap), || async {
                 let store_unpack = self.store.clone();
                 let mut opts = self.unpack_options.clone();
-                opts.max_unpacked_bytes = opts.max_unpacked_bytes.min(remaining_image_budget);
+                opts.max_unpacked_bytes = unpack_cap;
                 let blob_path_owned = blob_path.clone();
                 tokio::task::spawn_blocking(move || {
                     if let Some((dir, meta)) =
-                        store_unpack.cached_layer_for_mode(diff_id, require_privileged)
+                        store_unpack.cached_layer_for_blob(&desc, require_privileged)
                     {
+                        check_unpacked_len(
+                            diff_id,
+                            meta.uncompressed_bytes,
+                            opts.max_unpacked_bytes,
+                        )?;
                         return Ok((dir, meta.uncompressed_bytes));
                     }
+                    // Even when `diff_id` is already unpacked (warmed from a
+                    // different blob), `blob_digest` must be decompressed and
+                    // verified to hash to `diff_id` before it may be linked.
                     let tmp_dir = store_unpack.create_temp_dir("layer")?;
                     let stats = unpack_layer_file(
                         &blob_path_owned,
@@ -484,12 +649,57 @@ impl ImagePuller {
                         &meta,
                         require_privileged,
                     )?;
+                    // `ensure_blob` verified the blob's digest and exact
+                    // `compressed_size`; `unpack_layer_file` decoded it with
+                    // `compression` and verified sha256(uncompressed) == diff_id.
+                    // Re-check the true length right before persisting so a
+                    // descriptor whose `size` differs can never be recorded.
+                    let actual = std::fs::metadata(&blob_path_owned)
+                        .map_err(|err| {
+                            Error::io(format!("stat blob {}", blob_path_owned.display()), err)
+                        })?
+                        .len();
+                    check_blob_len(blob_digest, actual, Some(compressed_size), max_bytes)?;
+                    store_unpack.write_blob_diff_link(&desc)?;
                     Ok((dir, committed_meta.uncompressed_bytes))
                 })
                 .await
                 .map_err(|err| Error::http("unpack layer join", err.to_string()))?
             })
-            .await
+            .await?;
+        Ok((dir, bytes, blob_auth))
+    }
+}
+
+/// `Err` ([`Error::size_limit_exceeded`]) when a cached layer's recorded
+/// unpacked size exceeds the caller's unpack cap: a layer warmed by a
+/// puller with a larger cap is never handed to one with a smaller cap.
+fn check_unpacked_len(diff_id: Digest, bytes: u64, cap: u64) -> Result<()> {
+    if bytes > cap {
+        return Err(Error::size_limit_exceeded(
+            format!("unpacked layer {diff_id}"),
+            cap,
+            bytes,
+        ));
+    }
+    Ok(())
+}
+
+/// Credential evidence gathered over one pull.
+struct Provenance {
+    /// Strongest outcome observed on the wire so far.
+    auth: PullAuthOutcome,
+    /// Blobs not fetched from the registry by this pull (local cache /
+    /// concurrent leader): no wire evidence yet.
+    unverified: Vec<Digest>,
+}
+
+impl Provenance {
+    fn note(&mut self, digest: Digest, observed: Option<PullAuthOutcome>) {
+        match observed {
+            Some(a) => self.auth = self.auth.strongest(a),
+            None => self.unverified.push(digest),
+        }
     }
 }
 

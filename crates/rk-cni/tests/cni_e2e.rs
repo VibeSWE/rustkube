@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_cni::{
-    Attachment, CniErrorKind, CniRuntime, CniRuntimeConfig, EncapOverhead, FailPoint, MtuClampMode,
-    MtuPolicy, NetnsManager, NetworkConfigList, PodArgs, PortMapping, RuntimeConfigInput,
-    ValidAttachment, derive_sandbox_container_id, get_link_info_in_netns, list_routes_in_netns,
+    Attachment, CniErrorKind, CniResult, CniRuntime, CniRuntimeConfig, EncapOverhead, FailPoint,
+    JournalEntry, JournalRecordScan, JournalState, MtuClampMode, MtuPolicy, NetnsManager,
+    NetworkConfigList, PodArgs, PortMapping, RuntimeConfigInput, ValidAttachment,
+    derive_sandbox_container_id, get_link_info_in_netns, list_routes_in_netns,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1549,20 +1550,38 @@ exit 0
         .map(str::to_string)
         .collect();
     assert_eq!(lines, vec!["del-fail:DEL"]);
+    // R4 P1-2: once the durable `.deleting` intent exists the attachment is
+    // `PendingDel`: the committed marker is dropped (a half-torn-down
+    // network is never reported live), while the teardown record keeps the
+    // recorded config and `prevResult` so `DEL` is still replayed.
     assert!(
         rt.journal()
             .load_committed(&cfg.name, &cid, "eth0")
             .unwrap()
-            .is_some(),
-        "committed journal must be preserved when normal DEL fails"
+            .is_none(),
+        "committed marker is dropped once DEL started"
     );
+    let deleting = rt
+        .journal()
+        .load_deleting(&cfg.name, &cid, "eth0")
+        .unwrap()
+        .expect("deleting intent must be preserved when normal DEL fails");
     assert!(
-        rt.journal()
-            .load_deleting(&cfg.name, &cid, "eth0")
-            .unwrap()
-            .is_some(),
-        "deleting intent must be preserved when normal DEL fails"
+        deleting.result.is_some(),
+        "the teardown record keeps prevResult"
     );
+    assert_eq!(deleting.config_list.plugins.len(), 2);
+    // A retried DEL replays the full chain from the teardown record.
+    fs::write(&trace_file, "").unwrap();
+    assert!(rt.del(&cfg, &att).is_err());
+    let lines: Vec<String> = fs::read_to_string(&trace_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines, vec!["del-fail:DEL"]);
+    // ADD never runs over the unfinished teardown.
+    assert!(rt.add(&cfg, &att).is_err());
 }
 
 #[test]
@@ -2171,4 +2190,673 @@ exit 0
             "ver-11-plugin:DEL:1.0.0",
         ]
     );
+}
+
+// ============================================================================
+// R7 P2-1 / P2-3: corrupt committed record never blocks DEL; strict default
+// network discovery never skips a corrupt first config.
+// ============================================================================
+
+fn fake_plugin_runtime(ws: &TempWorkspace, fail_del: bool) -> (CniRuntime, PathBuf) {
+    let bin_dir = ws.subdir("bin");
+    let trace = ws.root.join("trace.log");
+    let del_exit = if fail_del {
+        r#"echo '{"cniVersion":"1.1.0","code":11,"msg":"busy"}'; exit 1"#
+    } else {
+        "exit 0"
+    };
+    write_executable(
+        &bin_dir.join("fake"),
+        &format!(
+            r#"#!/usr/bin/env bash
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.1.0"]}}'
+  exit 0
+fi
+stdin=$(cat)
+echo "fake:$CNI_COMMAND:$stdin" >> "{trace}"
+if [ "$CNI_COMMAND" = "DEL" ]; then
+  {del_exit}
+fi
+exit 0
+"#,
+            trace = trace.display()
+        ),
+    );
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+    (rt, trace)
+}
+
+#[test]
+fn del_with_corrupt_committed_record_runs_plugin_del_and_removes_it_after() {
+    let cfg = NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"1.1.0","name":"corrupt-net","plugins":[{"type":"fake"}]}"#,
+        true,
+    )
+    .unwrap();
+    let cid = derive_sandbox_container_id("pod-corrupt", 0);
+    let att = Attachment::new(&cid, "/run/netns/rk-corrupt");
+
+    // DEL fails: the corrupt record is kept (nothing is released yet).
+    let ws = TempWorkspace::new("del-corrupt-fail");
+    let (rt, trace) = fake_plugin_runtime(&ws, true);
+    let committed = rt.journal().committed_path("corrupt-net", &cid, "eth0");
+    fs::write(&committed, b"{\"schema_version\":1,\"state\":\"comm").unwrap();
+    assert!(rt.del(&cfg, &att).is_err());
+    assert!(
+        fs::read_to_string(&trace).unwrap().contains("fake:DEL"),
+        "the plugin DEL ran despite the corrupt record"
+    );
+    assert!(committed.exists(), "kept until DEL succeeds");
+    assert!(
+        rt.journal()
+            .load_deleting("corrupt-net", &cid, "eth0")
+            .unwrap()
+            .is_some(),
+        "durable deleting intent for replay"
+    );
+
+    // DEL succeeds: plugin DEL without a cached prevResult, record removed.
+    let ws = TempWorkspace::new("del-corrupt-ok");
+    let (rt, trace) = fake_plugin_runtime(&ws, false);
+    let committed = rt.journal().committed_path("corrupt-net", &cid, "eth0");
+    fs::write(&committed, b"{not json").unwrap();
+    rt.del(&cfg, &att).unwrap();
+    let log = fs::read_to_string(&trace).unwrap();
+    assert!(log.contains("fake:DEL"), "{log}");
+    assert!(!log.contains("prevResult"), "no cached prevResult: {log}");
+    assert!(!committed.exists(), "corrupt record removed after DEL");
+    let scan = rt.journal().scan_committed().unwrap();
+    assert!(scan.entries.is_empty() && scan.malformed.is_empty());
+    assert!(rt.journal().list_deleting().unwrap().is_empty());
+}
+
+#[test]
+fn strict_default_network_discovery_never_skips_a_corrupt_first_config() {
+    let ws = TempWorkspace::new("strict-discovery");
+    let (rt, _) = fake_plugin_runtime(&ws, false);
+    let conf = ws.subdir("net.d");
+    // Empty directory: "no network configured".
+    let empty = rt.discover_default_network_strict().unwrap_err();
+    assert!(
+        matches!(empty.kind(), CniErrorKind::NoNetworkConfigured { .. }),
+        "{empty}"
+    );
+    fs::write(conf.join("10-a.conflist"), b"{ not json").unwrap();
+    fs::write(
+        conf.join("20-b.conflist"),
+        r#"{"cniVersion":"1.1.0","name":"net-b","plugins":[{"type":"fake"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.discover_default_network().unwrap().name,
+        "net-b",
+        "lenient discovery (ADD) skips the corrupt file"
+    );
+    let err = rt.discover_default_network_strict().unwrap_err();
+    assert!(
+        !matches!(err.kind(), CniErrorKind::NoNetworkConfig { .. }),
+        "a corrupt first config is never 'no network': {err}"
+    );
+    fs::write(
+        conf.join("10-a.conflist"),
+        r#"{"cniVersion":"1.1.0","name":"net-a","plugins":[{"type":"fake"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(rt.discover_default_network_strict().unwrap().name, "net-a");
+}
+
+// ------------------------------------------------------------ R8
+
+fn fake_net(name: &str) -> NetworkConfigList {
+    NetworkConfigList::from_json_str(
+        &format!(r#"{{"cniVersion":"1.1.0","name":"{name}","plugins":[{{"type":"fake"}}]}}"#),
+        true,
+    )
+    .unwrap()
+}
+
+fn trace_of(trace: &Path) -> String {
+    fs::read_to_string(trace).unwrap_or_default()
+}
+
+/// R8 [P1-3]: a journal record name that is a symlink — dangling (target
+/// `NotFound`) or not — is a malformed record in every strict scan and an
+/// `Err` from every loader, never "absent".
+#[test]
+fn r8_symlinked_journal_records_are_malformed_never_absent() {
+    use std::os::unix::fs::symlink;
+    let ws = TempWorkspace::new("r8-symlink");
+    let (rt, trace) = fake_plugin_runtime(&ws, false);
+    let j = rt.journal();
+    let cfg = fake_net("sym-net");
+    let cid = derive_sandbox_container_id("pod-sym", 0);
+    let att = Attachment::new(&cid, "/run/netns/rk-sym");
+    let committed = j
+        .commit(&JournalEntry::new_pending(&cfg, &att), CniResult::default())
+        .unwrap();
+    assert_eq!(j.scan_committed().unwrap().entries.len(), 1);
+
+    // (a) Dangling `.committed` symlink.
+    let saved = ws.root.join("saved.json");
+    fs::rename(&committed, &saved).unwrap();
+    symlink(ws.root.join("gone.json"), &committed).unwrap();
+    let scan = j.scan_committed().unwrap();
+    assert!(scan.entries.is_empty());
+    assert_eq!(scan.malformed.len(), 1, "{:?}", scan.malformed);
+    assert!(
+        scan.malformed[0].1.contains("symlink"),
+        "{:?}",
+        scan.malformed
+    );
+    let err = j.load_committed("sym-net", &cid, "eth0").unwrap_err();
+    assert!(
+        matches!(err.kind(), CniErrorKind::MalformedRecord { .. }),
+        "O_NOFOLLOW: a symlink is malformed, never Ok(None): {err}"
+    );
+
+    // (b) A symlink to a perfectly valid record is just as malformed.
+    fs::remove_file(&committed).unwrap();
+    symlink(&saved, &committed).unwrap();
+    assert_eq!(j.scan_committed().unwrap().malformed.len(), 1);
+    assert!(j.list_committed().unwrap().is_empty());
+    assert!(j.load_committed("sym-net", &cid, "eth0").is_err());
+    fs::remove_file(&committed).unwrap();
+
+    // (c) Dangling `.deleting` / `.pending` symlinks.
+    symlink(
+        ws.root.join("gone-d.json"),
+        j.deleting_path("sym-net", &cid, "eth0"),
+    )
+    .unwrap();
+    symlink(
+        ws.root.join("gone-p.json"),
+        j.pending_path("sym-net", &cid, "eth0"),
+    )
+    .unwrap();
+    for scan in [j.scan_deleting().unwrap(), j.scan_pending().unwrap()] {
+        assert!(scan.entries.is_empty());
+        assert_eq!(scan.malformed.len(), 1, "{:?}", scan.malformed);
+    }
+    assert!(j.load_deleting("sym-net", &cid, "eth0").is_err());
+    assert!(j.load_pending("sym-net", &cid, "eth0").is_err());
+    // Teardown never treats them as absent: no plugin DEL, nothing rewritten.
+    assert!(rt.del(&cfg, &att).is_err());
+    assert!(!trace_of(&trace).contains("fake:DEL"));
+    assert!(
+        fs::symlink_metadata(j.deleting_path("sym-net", &cid, "eth0"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// R8 [P1-4]: every record's `state` must match its file suffix; a
+/// `.deleting` file holding `state: "committed"` + a result (or a
+/// `.pending` file holding `state: "deleting"`) is malformed — reported by
+/// the strict scans with its decoded owner, skipped by the lenient lists,
+/// and an `Err` from the loaders.
+#[test]
+fn r8_journal_record_state_must_match_its_suffix() {
+    let ws = TempWorkspace::new("r8-suffix-state");
+    let (rt, _) = fake_plugin_runtime(&ws, false);
+    let j = rt.journal();
+    let cfg = fake_net("st-net");
+    let cid = derive_sandbox_container_id("pod-st", 0);
+    let att = Attachment::new(&cid, "/run/netns/rk-st");
+    let committed = j
+        .commit(&JournalEntry::new_pending(&cfg, &att), CniResult::default())
+        .unwrap();
+    let deleting = j.deleting_path("st-net", &cid, "eth0");
+    fs::rename(&committed, &deleting).unwrap();
+
+    let scan = j.scan_deleting().unwrap();
+    assert!(scan.entries.is_empty(), "never a valid deleting intent");
+    assert_eq!(scan.malformed.len(), 1);
+    assert_eq!(scan.malformed_entries.len(), 1);
+    assert_eq!(scan.malformed_entries[0].state, JournalState::Committed);
+    assert!(scan.malformed_entries[0].result.is_some());
+    assert!(j.list_deleting().unwrap().is_empty());
+    assert!(
+        j.list_committed().unwrap().is_empty(),
+        "never a live attachment"
+    );
+    let err = j.load_deleting("st-net", &cid, "eth0").unwrap_err();
+    assert!(
+        matches!(err.kind(), CniErrorKind::MalformedRecord { .. }),
+        "{err}"
+    );
+    assert!(err.is_corrupt_record());
+
+    // `.pending` holding a deleting intent.
+    let bytes = fs::read(&deleting).unwrap();
+    fs::remove_file(&deleting).unwrap();
+    j.write_deleting(&JournalEntry::new_deleting(&cfg, &att, None))
+        .unwrap();
+    let pending = j.pending_path("st-net", &cid, "eth0");
+    fs::rename(&deleting, &pending).unwrap();
+    let scan = j.scan_pending().unwrap();
+    assert!(scan.entries.is_empty());
+    assert_eq!(scan.malformed_entries[0].state, JournalState::Deleting);
+    assert!(j.list_pending().unwrap().is_empty());
+    assert!(j.load_pending("st-net", &cid, "eth0").is_err());
+    fs::remove_file(&pending).unwrap();
+
+    // A well-formed `.committed` still loads.
+    fs::write(j.committed_path("st-net", &cid, "eth0"), bytes).unwrap();
+    assert!(j.load_committed("st-net", &cid, "eth0").unwrap().is_some());
+    assert_eq!(j.scan_committed().unwrap().entries.len(), 1);
+}
+
+/// R8 [P2-7]: `del()` never discards a corrupt `.deleting` or `.pending`
+/// intent (it may be the only record of the IPAM chain holding the lease):
+/// it fails without running a replacement chain or overwriting the intent.
+/// Only a corrupt `.committed` record keeps the "DEL without prevResult"
+/// fallback.
+#[test]
+fn r8_del_never_discards_a_corrupt_intent() {
+    let cfg = fake_net("intent-net");
+    let cid = derive_sandbox_container_id("pod-intent", 0);
+    let att = Attachment::new(&cid, "/run/netns/rk-intent");
+    for kind in ["deleting", "pending"] {
+        let ws = TempWorkspace::new(&format!("r8-intent-{kind}"));
+        let (rt, trace) = fake_plugin_runtime(&ws, false);
+        let j = rt.journal();
+        let path = if kind == "deleting" {
+            j.deleting_path("intent-net", &cid, "eth0")
+        } else {
+            j.pending_path("intent-net", &cid, "eth0")
+        };
+        fs::write(&path, b"{ corrupt intent").unwrap();
+        let err = rt.del(&cfg, &att).unwrap_err();
+        assert!(err.is_corrupt_record(), "{kind}: {err}");
+        assert!(
+            !trace_of(&trace).contains("fake:DEL"),
+            "{kind}: no replacement chain ran"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"{ corrupt intent",
+            "{kind}: the intent is never overwritten"
+        );
+        if kind == "pending" {
+            assert!(
+                !j.deleting_path("intent-net", &cid, "eth0").exists(),
+                "no replacement deleting intent written"
+            );
+        }
+    }
+
+    // A decodable `.deleting` intent with the wrong state is refused too.
+    let ws = TempWorkspace::new("r8-intent-state");
+    let (rt, trace) = fake_plugin_runtime(&ws, false);
+    let j = rt.journal();
+    let committed = j
+        .commit(&JournalEntry::new_pending(&cfg, &att), CniResult::default())
+        .unwrap();
+    let deleting = j.deleting_path("intent-net", &cid, "eth0");
+    fs::copy(&committed, &deleting).unwrap();
+    let before = fs::read(&deleting).unwrap();
+    assert!(rt.del(&cfg, &att).is_err());
+    assert!(!trace_of(&trace).contains("fake:DEL"));
+    assert_eq!(fs::read(&deleting).unwrap(), before);
+    assert!(committed.exists(), "nothing released");
+}
+
+/// R9 [P2-8]: a FIFO (or directory / socket) planted under a sandbox's
+/// `.pending` / `.deleting` record name is malformed — reported by the strict
+/// scan, `MalformedRecord` from the loaders and `DEL` — and NEVER opened in
+/// blocking mode (a plain `O_RDONLY` open of a FIFO with no writer would hang
+/// forever with the sandbox lock held).
+#[test]
+fn r9_nonregular_journal_record_never_hangs_teardown() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+    let cfg = fake_net("fifo-net");
+    let cid = derive_sandbox_container_id("pod-fifo", 0);
+    let att = Attachment::new(&cid, "/run/netns/rk-fifo");
+    for (state, kind) in [
+        ("pending", "fifo"),
+        ("deleting", "fifo"),
+        ("committed", "fifo"),
+        ("deleting", "dir"),
+        ("pending", "socket"),
+    ] {
+        let ws = TempWorkspace::new(&format!("r9-nonreg-{state}-{kind}"));
+        let (rt, trace) = fake_plugin_runtime(&ws, false);
+        let j = rt.journal().clone();
+        // Make sure the journal directory exists.
+        let committed = j
+            .commit(&JournalEntry::new_pending(&cfg, &att), CniResult::default())
+            .unwrap();
+        fs::remove_file(&committed).unwrap();
+        let path = match state {
+            "pending" => j.pending_path("fifo-net", &cid, "eth0"),
+            "deleting" => j.deleting_path("fifo-net", &cid, "eth0"),
+            _ => j.committed_path("fifo-net", &cid, "eth0"),
+        };
+        let _listener = match kind {
+            "fifo" => {
+                rustix::fs::mknodat(
+                    rustix::fs::CWD,
+                    &path,
+                    rustix::fs::FileType::Fifo,
+                    rustix::fs::Mode::from_raw_mode(0o600),
+                    0,
+                )
+                .unwrap();
+                None
+            }
+            "dir" => {
+                fs::create_dir(&path).unwrap();
+                None
+            }
+            _ => {
+                // `sun_path` is short: bind nearby, then rename into place.
+                let short = std::env::temp_dir().join(format!("rk9-{}.sock", std::process::id()));
+                drop(fs::remove_file(&short));
+                let l = UnixListener::bind(&short).unwrap();
+                fs::rename(&short, &path).unwrap();
+                Some(l)
+            }
+        };
+
+        // Every loader + DEL runs on a watchdog thread: a blocking open of the
+        // FIFO would never return.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (j2, cfg2, att2, cid2) = (j.clone(), cfg.clone(), att.clone(), cid.clone());
+        std::thread::spawn(move || {
+            let loads = [
+                j2.load_pending("fifo-net", &cid2, "eth0").map(|_| ()),
+                j2.load_deleting("fifo-net", &cid2, "eth0").map(|_| ()),
+                j2.load_committed("fifo-net", &cid2, "eth0").map(|_| ()),
+            ];
+            let del = rt.del(&cfg2, &att2);
+            drop(tx.send((loads, del)));
+        });
+        let (loads, del) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!("{state}/{kind}: loader or DEL hung on a non-regular record")
+            });
+        let failed: Vec<_> = loads.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(failed.len(), 1, "{state}/{kind}: {loads:?}");
+        assert!(
+            matches!(failed[0].kind(), CniErrorKind::MalformedRecord { .. }),
+            "{state}/{kind}: {}",
+            failed[0]
+        );
+        let scan = match state {
+            "pending" => j.scan_pending().unwrap(),
+            "deleting" => j.scan_deleting().unwrap(),
+            _ => {
+                // DEL succeeded and retired the corrupt committed record.
+                let c = j.scan_committed().unwrap();
+                assert!(
+                    c.malformed.is_empty() && c.entries.is_empty(),
+                    "{state}/{kind}"
+                );
+                assert!(fs::symlink_metadata(&path).is_err(), "{state}/{kind}");
+                JournalRecordScan::default()
+            }
+        };
+        if state != "committed" {
+            assert_eq!(
+                scan.malformed.len(),
+                1,
+                "{state}/{kind}: {:?}",
+                scan.malformed
+            );
+            // A corrupt intent is never discarded: DEL fails, no plugin ran.
+            let err = del.expect_err("DEL must refuse a non-regular intent");
+            assert!(err.is_corrupt_record(), "{state}/{kind}: {err}");
+            assert!(!trace_of(&trace).contains("fake:DEL"), "{state}/{kind}");
+            assert!(
+                fs::symlink_metadata(&path).is_ok(),
+                "{state}/{kind}: the record is left for an operator"
+            );
+        } else {
+            // A corrupt committed result never blocks teardown.
+            del.expect("DEL tolerates a non-regular committed record");
+        }
+    }
+}
+
+/// R8 [P2-9]: candidate names are sorted BEFORE any of them is inspected:
+/// a healthy `10-a.conflist` wins even when a later `90-b.conflist` is a
+/// symlink loop (`ELOOP`), for both lenient (ADD) and strict discovery.
+#[test]
+fn r8_discovery_never_inspects_candidates_after_a_valid_first_one() {
+    use std::os::unix::fs::symlink;
+    let ws = TempWorkspace::new("r8-sort-first");
+    let (rt, _) = fake_plugin_runtime(&ws, false);
+    let conf = ws.subdir("net.d");
+    fs::write(
+        conf.join("10-a.conflist"),
+        r#"{"cniVersion":"1.1.0","name":"net-a","plugins":[{"type":"fake"}]}"#,
+    )
+    .unwrap();
+    symlink("90-b.conflist", conf.join("90-b.conflist")).unwrap();
+    assert!(fs::metadata(conf.join("90-b.conflist")).is_err(), "ELOOP");
+    assert_eq!(rt.discover_default_network().unwrap().name, "net-a");
+    assert_eq!(rt.discover_default_network_strict().unwrap().name, "net-a");
+
+    // The loop sorted FIRST: strict discovery fails (never skipped, never
+    // "no network"); lenient discovery still finds net-a.
+    symlink("05-loop.conflist", conf.join("05-loop.conflist")).unwrap();
+    let err = rt.discover_default_network_strict().unwrap_err();
+    assert!(!err.is_no_network_configured(), "{err}");
+    assert_eq!(rt.discover_default_network().unwrap().name, "net-a");
+}
+
+/// R8 [P2-8]: strict discovery distinguishes "no network configured"
+/// (missing directory, or zero candidate config files) from a dangling
+/// first candidate, which is an error — never skipped to `20-b.conflist`.
+#[test]
+fn r8_strict_discovery_never_skips_a_dangling_first_candidate() {
+    use std::os::unix::fs::symlink;
+    let ws = TempWorkspace::new("r8-dangling-first");
+    let (rt, _) = fake_plugin_runtime(&ws, false);
+    let conf = ws.subdir("net.d");
+    // Empty directory, then one with only non-candidates.
+    assert!(
+        rt.discover_default_network_strict()
+            .unwrap_err()
+            .is_no_network_configured()
+    );
+    fs::write(conf.join("README.txt"), "not a config").unwrap();
+    assert!(
+        rt.discover_default_network_strict()
+            .unwrap_err()
+            .is_no_network_configured()
+    );
+    assert!(
+        rt.discover_default_network()
+            .unwrap_err()
+            .is_no_network_configured()
+    );
+
+    symlink(ws.root.join("gone.conflist"), conf.join("10-a.conflist")).unwrap();
+    fs::write(
+        conf.join("20-b.conflist"),
+        r#"{"cniVersion":"1.1.0","name":"net-b","plugins":[{"type":"fake"}]}"#,
+    )
+    .unwrap();
+    let err = rt.discover_default_network_strict().unwrap_err();
+    assert!(!err.is_no_network_configured(), "{err}");
+    assert!(
+        matches!(err.kind(), CniErrorKind::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound),
+        "a dangling first candidate is an I/O error: {err}"
+    );
+    assert_eq!(rt.discover_default_network().unwrap().name, "net-b");
+
+    // Missing directory: "no network configured".
+    fs::remove_dir_all(&conf).unwrap();
+    assert!(
+        rt.discover_default_network_strict()
+            .unwrap_err()
+            .is_no_network_configured()
+    );
+}
+
+// ------------------------------------------------------------ R10
+
+/// Runtime with one `tracer` plugin logging
+/// `COMMAND|CNI_CONTAINERID|CNI_NETNS|CNI_ARGS` per invocation.
+fn tracer_runtime(ws: &TempWorkspace) -> (CniRuntime, PathBuf) {
+    let bin_dir = ws.subdir("bin");
+    let trace = ws.root.join("trace.log");
+    write_executable(
+        &bin_dir.join("tracer"),
+        &format!(
+            r#"#!/usr/bin/env bash
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+echo "$CNI_COMMAND|$CNI_CONTAINERID|$CNI_NETNS|$CNI_ARGS" >> "{trace}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"1.1.0","ips":[{{"address":"10.88.0.5/24"}}]}}'
+fi
+exit 0
+"#,
+            trace = trace.display()
+        ),
+    );
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    });
+    (rt, trace)
+}
+
+/// R9 [P1-1]: sandbox `B`'s `.committed` file holding sandbox `A`'s
+/// otherwise valid committed record is malformed (owner unknown) on the
+/// keyed read: `DEL(B)` replays NOTHING of `A`'s record — the plugin sees
+/// `B`'s own `CNI_CONTAINERID` and netns, never `A`'s — and `A`'s own
+/// record is untouched.
+#[test]
+fn r10_del_never_replays_another_sandboxs_record_stored_under_its_name() {
+    let ws = TempWorkspace::new("r10-identity");
+    let (rt, trace) = tracer_runtime(&ws);
+    let cfg = NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"1.1.0","name":"id-net","plugins":[{"type":"tracer"}]}"#,
+        true,
+    )
+    .unwrap();
+    let netns = ws.subdir("pinned");
+    let (ns_a, ns_b) = (netns.join("ns-a"), netns.join("ns-b"));
+    fs::write(&ns_a, b"").unwrap();
+    fs::write(&ns_b, b"").unwrap();
+    let cid_a = derive_sandbox_container_id("pod-a", 0);
+    let cid_b = derive_sandbox_container_id("pod-b", 0);
+    let att_a = Attachment::new(&cid_a, &ns_a);
+    let att_b = Attachment::new(&cid_b, &ns_b);
+    rt.add(&cfg, &att_a).unwrap();
+    rt.add(&cfg, &att_b).unwrap();
+    let j = rt.journal();
+    let a_path = j.committed_path("id-net", &cid_a, "eth0");
+    let b_path = j.committed_path("id-net", &cid_b, "eth0");
+    fs::copy(&a_path, &b_path).unwrap();
+
+    let err = j.load_committed("id-net", &cid_b, "eth0").unwrap_err();
+    assert!(
+        matches!(err.kind(), CniErrorKind::MalformedRecord { .. }),
+        "{err}"
+    );
+    let scan = j.scan_committed().unwrap();
+    assert_eq!(scan.entries.len(), 1);
+    assert_eq!(scan.entries[0].container_id, cid_a);
+    assert_eq!(scan.malformed.len(), 1);
+    assert_eq!(scan.malformed[0].0, b_path);
+    assert!(scan.malformed_entries.is_empty(), "owner unknown");
+
+    fs::write(&trace, "").unwrap();
+    rt.del(&cfg, &att_b).unwrap();
+    let log = trace_of(&trace);
+    let dels: Vec<&str> = log.lines().filter(|l| l.starts_with("DEL|")).collect();
+    assert_eq!(dels.len(), 1, "{log}");
+    assert!(
+        dels[0].starts_with(&format!("DEL|{cid_b}|{}|", ns_b.display())),
+        "DEL(B) ran with B's own identity: {log}"
+    );
+    assert!(
+        !log.contains(&cid_a),
+        "A's container id never replayed: {log}"
+    );
+    assert!(!log.contains("ns-a"), "A's netns never replayed: {log}");
+    assert!(
+        !b_path.exists(),
+        "the corrupt record is retired after DEL(B)"
+    );
+    assert!(
+        j.load_committed("id-net", &cid_a, "eth0")
+            .unwrap()
+            .is_some(),
+        "A's own record is untouched"
+    );
+}
+
+/// R9 [P2-3]: a default network discovered from a non-UTF-8 file name
+/// (`b"10-\xff.conflist"`) completes a fresh `ADD`, `STATUS` and `DEL`:
+/// the source path is never serialized into the journal record.
+#[test]
+fn r10_non_utf8_config_file_name_add_status_del() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let ws = TempWorkspace::new("r10-non-utf8");
+    let (rt, trace) = tracer_runtime(&ws);
+    let conf = ws.subdir("net.d");
+    let file = conf.join(std::ffi::OsStr::from_bytes(b"10-\xff.conflist"));
+    fs::write(
+        &file,
+        r#"{"cniVersion":"1.1.0","name":"raw-net","plugins":[{"type":"tracer"}]}"#,
+    )
+    .unwrap();
+    let cfg = rt.discover_default_network().unwrap();
+    assert_eq!(cfg.name, "raw-net");
+    assert_eq!(cfg.source_path.as_deref(), Some(file.as_path()));
+    assert_eq!(
+        rt.discover_default_network_strict().unwrap().source_path,
+        Some(file.clone())
+    );
+
+    let cid = derive_sandbox_container_id("pod-raw", 0);
+    let att = Attachment::new(&cid, "/run/netns/rk-raw");
+    let res = rt
+        .add(&cfg, &att)
+        .expect("fresh ADD with a non-UTF-8 source path");
+    assert_eq!(res.ips.len(), 1);
+    rt.status(&cfg).unwrap();
+    let committed = rt
+        .journal()
+        .load_committed("raw-net", &cid, "eth0")
+        .unwrap()
+        .expect("committed");
+    assert_eq!(committed.config_list.source_path, None, "never journaled");
+    assert_eq!(committed.config_list.plugins.len(), 1);
+
+    rt.del(&cfg, &att).unwrap();
+    let log = trace_of(&trace);
+    let cmds: Vec<&str> = log.lines().filter_map(|l| l.split('|').next()).collect();
+    assert_eq!(cmds, vec!["ADD", "STATUS", "DEL"], "{log}");
+    let j = rt.journal();
+    assert!(j.scan_committed().unwrap().entries.is_empty());
+    assert!(j.list_pending().unwrap().is_empty());
+    assert!(j.list_deleting().unwrap().is_empty());
 }

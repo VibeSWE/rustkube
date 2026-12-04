@@ -18,7 +18,18 @@
 //! * Orphaned generations (crash leftovers, failed writes) are swept
 //!   **before** a new generation is allocated, so a leftover from an
 //!   oversized write can never exhaust a size-capped tmpfs and block the
-//!   next (smaller) rotation.
+//!   next (smaller) rotation. Only generations **provably not live** are
+//!   swept then: `..data` must be absent, name a generation directly, or
+//!   alias one as `./<generation>`. When `..data` points anywhere else
+//!   (healing), nothing is pruned until the new generation was swapped in,
+//!   so even a `..data -> ./<current-generation>` stays intact if staging
+//!   fails.
+//! * After a swap that healed an unknown / retargeted `..data` (the old
+//!   payload's key set is unknown), every top-level `<k> -> ..data/<k>`
+//!   link (exactly the form this writer creates) whose key left the
+//!   payload is retired, so dropped keys never linger as dangling links.
+//!   Any other symlink — e.g. a user alias `current-token -> ..data/token`
+//!   — is never touched.
 //! * If staging a generation fails (e.g. `ENOSPC`), the partial generation
 //!   is removed immediately and `..data` keeps pointing at the previous one.
 //!
@@ -72,6 +83,17 @@ pub struct WriteOutcome {
     pub removed_visible: Vec<String>,
     /// Orphan sweep result.
     pub sweep: SweepReport,
+}
+
+/// What `..data` currently is.
+enum DataLink {
+    /// No `..data` at all (first write).
+    Absent,
+    /// A symlink to a recognised generation name.
+    Generation(String),
+    /// A symlink to anything else (healed by the next swap). `aliased`: the
+    /// generation it still designates when written as `./<generation>`.
+    Foreign { aliased: Option<String> },
 }
 
 /// Atomic, fd-only writer for one projected/secret/configMap volume
@@ -266,6 +288,62 @@ impl AtomicWriter {
         }
     }
 
+    /// Like [`Self::current_generation`], but a `..data` **symlink** whose
+    /// target is not a generation name is [`DataLink::Foreign`] (to be
+    /// healed by the next swap) instead of an error. A `..data` that is not
+    /// a symlink at all is still [`Error::InvalidState`]: a rename cannot
+    /// replace it.
+    fn data_link(&self) -> Result<DataLink> {
+        match fs::readlinkat(&self.dir, DATA_DIR_NAME, Vec::new()) {
+            Ok(target) => {
+                let bytes = target.as_bytes();
+                if let Some(t) = core::str::from_utf8(bytes)
+                    .ok()
+                    .filter(|t| is_generation_name(t))
+                {
+                    return Ok(DataLink::Generation(t.to_owned()));
+                }
+                // `./<generation>` (any number of `./`, optional trailing
+                // `/`) designates that generation of this directory: it is
+                // live and must survive until the swap.
+                let mut rest = bytes;
+                while let Some(r) = rest.strip_prefix(b"./") {
+                    rest = r;
+                }
+                let rest = rest.strip_suffix(b"/").unwrap_or(rest);
+                let aliased = core::str::from_utf8(rest)
+                    .ok()
+                    .filter(|t| is_generation_name(t))
+                    .map(str::to_owned);
+                Ok(DataLink::Foreign { aliased })
+            }
+            Err(Errno::NOENT) => Ok(DataLink::Absent),
+            Err(Errno::INVAL) => Err(Error::InvalidState("..data is not a symlink".into())),
+            Err(errno) => Err(Error::sys("readlinkat(..data)")(errno)),
+        }
+    }
+
+    /// A `..data` naming generation `G` (directly or as `./G`) only
+    /// designates a live generation when `G` itself is a **real directory**
+    /// (`lstat`, never followed). A `G` that is a symlink (e.g. to another
+    /// generation `G2`), file, or anything else means `..data` may resolve
+    /// into any generation, so it is treated as unrecognised
+    /// ([`DataLink::Foreign`] with no alias): nothing is pruned before the
+    /// swap, and the old key set is not trusted. A vanished `G` is left as
+    /// is (nothing can alias through it).
+    fn vet_data_link(&self, link: DataLink) -> Result<DataLink> {
+        let named = match &link {
+            DataLink::Generation(g) | DataLink::Foreign { aliased: Some(g) } => g,
+            DataLink::Absent | DataLink::Foreign { aliased: None } => return Ok(link),
+        };
+        match fs::statat(&self.dir, named.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => Ok(link),
+            Ok(_) => Ok(DataLink::Foreign { aliased: None }),
+            Err(Errno::NOENT) => Ok(link),
+            Err(errno) => Err(Error::sys("fstatat(generation)")(errno)),
+        }
+    }
+
     /// Writes `payload` atomically (see module docs), using the wall clock
     /// for the generation name.
     ///
@@ -301,7 +379,17 @@ impl AtomicWriter {
         mut on_staged: impl FnMut(BorrowedFd<'_>) -> Result<()>,
     ) -> Result<WriteOutcome> {
         let payload = validate_payload(payload)?;
-        let previous = self.current_generation()?;
+        // A `..data` symlink retargeted out of band to something that is not
+        // a generation (e.g. an ordinary directory `oops`, a non-UTF-8 name)
+        // is healed, not fatal: a fresh generation is staged and `..data` is
+        // atomically swapped to it. The foreign target is never trusted (its
+        // files are not compared or used to retire visible links) and never
+        // deleted — only recognised `..YYYY_MM_DD_...` generations are pruned.
+        let link = self.vet_data_link(self.data_link()?)?;
+        let previous = match &link {
+            DataLink::Generation(g) => Some(g.clone()),
+            DataLink::Absent | DataLink::Foreign { .. } => None,
+        };
         let old_files = match &previous {
             Some(gen_name) => match open_dir_nofollow(self.dir.as_fd(), gen_name) {
                 Ok(fd) => Some(list_files(fd)?),
@@ -318,8 +406,18 @@ impl AtomicWriter {
         let mut sweep = SweepReport::default();
         let generation = if should_write {
             // Reclaim crash leftovers / failed generations *before* allocating
-            // a new one, so they cannot hold tmpfs quota hostage.
-            sweep = self.sweep_except(previous.as_deref())?;
+            // a new one, so they cannot hold tmpfs quota hostage — but only
+            // generations provably not live. A `..data` pointing anywhere
+            // unrecognised may still resolve into one of them, so then
+            // nothing is pruned before the swap.
+            match &link {
+                DataLink::Absent => sweep = self.sweep_except(None)?,
+                DataLink::Generation(live)
+                | DataLink::Foreign {
+                    aliased: Some(live),
+                } => sweep = self.sweep_except(Some(live))?,
+                DataLink::Foreign { aliased: None } => {}
+            }
             let gen_name = self.create_generation(now)?;
             if let Err(e) = self.stage_and_swap(&gen_name, &payload, &mut on_staged) {
                 self.discard_generation(&gen_name);
@@ -348,6 +446,19 @@ impl AtomicWriter {
                 }
             }
         }
+        // Unconditional reconciliation once `..data` points to the desired
+        // generation — including the no-op path. The previous generation's
+        // key set is not a complete record of the visible links: after a
+        // heal from an unknown / retargeted / vanished `..data`, or a crash
+        // right after a swap but before stale links were retired, a
+        // top-level `<k> -> ..data/<k>` for a dropped key may still exist
+        // (dangling) and the retry would otherwise see a matching payload
+        // and skip it forever.
+        for name in self.retire_stale_visible_links(&new_tops)? {
+            if !removed_visible.contains(&name) {
+                removed_visible.push(name);
+            }
+        }
         let post = self.sweep_except(Some(&generation))?;
         sweep.removed.extend(post.removed);
         // Earlier failures were retried by the post-swap sweep.
@@ -365,11 +476,26 @@ impl AtomicWriter {
     /// plus a stale `..data_tmp` (crash recovery). Failures (e.g. `EBUSY`)
     /// are reported, not fatal.
     ///
+    /// Uses the same live-generation verification as [`Self::write`]: only
+    /// a `..data` that is absent, or names (directly or as `./<generation>`)
+    /// a generation that is a **real directory** (`lstat`, never followed),
+    /// designates what is live. When `..data` is unrecognised — including a
+    /// generation name that is itself a symlink (`..data -> G1 -> G2`, where
+    /// keeping `G1` would delete the live `G2`) — nothing is pruned.
+    ///
     /// # Errors
-    /// [`Error::InvalidState`] for a corrupt `..data`, or a listing failure.
+    /// [`Error::InvalidState`] when `..data` is not a symlink, or a
+    /// listing failure.
     pub fn sweep_orphans(&self) -> Result<SweepReport> {
-        let current = self.current_generation()?;
-        self.sweep_except(current.as_deref())
+        match self.vet_data_link(self.data_link()?)? {
+            DataLink::Absent => self.sweep_except(None),
+            DataLink::Generation(live)
+            | DataLink::Foreign {
+                aliased: Some(live),
+            } => self.sweep_except(Some(&live)),
+            // `..data` may resolve into any generation: prune nothing.
+            DataLink::Foreign { aliased: None } => Ok(SweepReport::default()),
+        }
     }
 
     fn sweep_except(&self, keep: Option<&str>) -> Result<SweepReport> {
@@ -534,6 +660,54 @@ impl AtomicWriter {
             ))),
             Err(errno) => Err(Error::sys("readlinkat")(errno)),
         }
+    }
+
+    /// Unlinks every top-level symlink `<name>` whose target is **exactly**
+    /// `..data/<name>` (the canonical form [`Self::ensure_visible_link`]
+    /// creates) and whose name is not in `keep`. A symlink with any other
+    /// target — e.g. a user alias `current-token -> ..data/token` — is
+    /// never touched, nor are reserved `..` names or non-symlinks. Returns
+    /// the names removed.
+    fn retire_stale_visible_links(&self, keep: &BTreeSet<&str>) -> Result<Vec<String>> {
+        let listing = fs::openat(
+            &self.dir,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(Error::sys("openat(.)"))?;
+        let mut stale = Vec::new();
+        let mut dir = Dir::new(listing).map_err(Error::sys("fdopendir"))?;
+        let mut want = Vec::new();
+        while let Some(entry) = dir.read() {
+            let entry = entry.map_err(Error::sys("getdents64"))?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name.starts_with("..") || name == "." || keep.contains(name) {
+                continue;
+            }
+            want.clear();
+            want.extend_from_slice(DATA_DIR_NAME.as_bytes());
+            want.push(b'/');
+            want.extend_from_slice(name.as_bytes());
+            match fs::readlinkat(&self.dir, name, Vec::new()) {
+                Ok(target) if target.as_bytes() == want.as_slice() => {
+                    stale.push(name.to_owned());
+                }
+                Ok(_) | Err(Errno::NOENT | Errno::INVAL) => {}
+                Err(errno) => return Err(Error::sys("readlinkat")(errno)),
+            }
+        }
+        let mut removed = Vec::new();
+        for name in stale {
+            match fs::unlinkat(&self.dir, name.as_str(), AtFlags::empty()) {
+                Ok(()) => removed.push(name),
+                Err(Errno::NOENT) => {}
+                Err(errno) => return Err(Error::sys("unlinkat")(errno)),
+            }
+        }
+        Ok(removed)
     }
 
     fn remove_visible_link(&self, top: &str) -> Result<bool> {

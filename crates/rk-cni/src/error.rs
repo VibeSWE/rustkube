@@ -93,10 +93,29 @@ pub enum CniErrorKind {
         /// Underlying JSON error.
         source: serde_json::Error,
     },
-    /// No valid CNI network configuration was found in `conf_dir`.
+    /// Candidate config files exist in `conf_dir`, but none of them is a
+    /// usable network configuration (lenient discovery only).
     NoNetworkConfig {
         /// Directory searched for `.conflist`, `.conf`, and `.json` files.
         conf_dir: PathBuf,
+    },
+    /// No network is configured at all: `conf_dir` does not exist or holds
+    /// zero `.conflist` / `.conf` / `.json` config files. The ONLY discovery
+    /// outcome under which a teardown without journal state may be a no-op —
+    /// a dangling / looping symlink or a candidate vanishing mid-scan is an
+    /// I/O error instead.
+    NoNetworkConfigured {
+        /// Directory searched.
+        conf_dir: PathBuf,
+    },
+    /// A journal record exists but is malformed: its content contradicts
+    /// its file-name suffix (e.g. a `.deleting` record holding
+    /// `state: committed`). Never valid attachment state.
+    MalformedRecord {
+        /// Record path.
+        path: PathBuf,
+        /// What is wrong with it.
+        reason: String,
     },
     /// Network configuration, plugin spec, or arguments were invalid.
     InvalidConfig {
@@ -225,6 +244,24 @@ impl CniError {
         })
     }
 
+    /// `true` only for [`CniErrorKind::NoNetworkConfigured`] (missing or
+    /// empty config directory).
+    #[must_use]
+    pub fn is_no_network_configured(&self) -> bool {
+        matches!(*self.kind, CniErrorKind::NoNetworkConfigured { .. })
+    }
+
+    /// `true` when a journal record exists but is corrupt: undecodable JSON
+    /// ([`CniErrorKind::Json`]) or content contradicting its suffix
+    /// ([`CniErrorKind::MalformedRecord`]).
+    #[must_use]
+    pub fn is_corrupt_record(&self) -> bool {
+        matches!(
+            *self.kind,
+            CniErrorKind::Json { .. } | CniErrorKind::MalformedRecord { .. }
+        )
+    }
+
     /// Construct a journal error.
     pub fn journal(context: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(CniErrorKind::Journal {
@@ -252,6 +289,20 @@ impl fmt::Display for CniError {
                     f,
                     "no valid CNI network configuration found in {}",
                     conf_dir.display()
+                )
+            }
+            CniErrorKind::NoNetworkConfigured { conf_dir } => {
+                write!(
+                    f,
+                    "no CNI network configured (no config files in {})",
+                    conf_dir.display()
+                )
+            }
+            CniErrorKind::MalformedRecord { path, reason } => {
+                write!(
+                    f,
+                    "malformed CNI journal record {}: {reason}",
+                    path.display()
                 )
             }
             CniErrorKind::InvalidConfig { message } => write!(f, "invalid CNI config: {message}"),

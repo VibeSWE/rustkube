@@ -1,0 +1,1010 @@
+//! Upstream-conformant `PodStatus` generation (pure) and the `pods/status`
+//! writer.
+//!
+//! * [`compute_pod_status`]: `phase` (upstream `getPhase`, KEP-753 sidecars
+//!   excluded from phase), conditions (`PodReadyToStartContainers`,
+//!   `Initialized`, `ContainersReady`, `Ready`, `PodScheduled`) with stable
+//!   `lastTransitionTime`, `hostIP(s)`, `podIP(s)`, `startTime`, `qosClass`,
+//!   and per-container `state` / `lastState` / `restartCount` / `ready` /
+//!   `started` / `image` / `imageID` / `containerID`.
+//! * [`StatusManager`]: suppresses no-op writes, retries `409 Conflict` with a
+//!   fresh `resourceVersion`, and refuses to write when the API object's UID
+//!   differs from the worker's (a recreated same-name pod is never touched by
+//!   its terminating predecessor).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
+
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::wellknown::Time;
+use rk_client_api::{
+    DeleteOptions, GetOptions, NamespaceScope, Preconditions, RequestContext, RkClient,
+    UpdateOptions,
+};
+
+use crate::api::{PodObj, ns_to_time, to_time};
+use crate::error::{Error, ErrorKind, Result, err};
+use crate::runtime::{ContainerInfo, ContainerRunState};
+
+/// Container-status prefix (`<runtime>://<id>`).
+pub const CONTAINER_ID_PREFIX: &str = "rustkube://";
+
+/// Kubelet-owned pod condition types.
+pub const KUBELET_CONDITIONS: [&str; 4] = [
+    "PodReadyToStartContainers",
+    "Initialized",
+    "ContainersReady",
+    "Ready",
+];
+
+/// Everything the status generator knows about one container.
+#[derive(Clone, Debug, Default)]
+pub struct ContainerView {
+    /// Spec.
+    pub spec: v1::Container,
+    /// KEP-753 restartable init container (sidecar).
+    pub sidecar: bool,
+    /// Latest runtime incarnation.
+    pub current: Option<ContainerInfo>,
+    /// Previous incarnation (for `lastState`).
+    pub previous: Option<ContainerInfo>,
+    /// Waiting reason/message chosen by the worker (`ContainerCreating`,
+    /// `CrashLoopBackOff`, `ErrImagePull`, `ImagePullBackOff`,
+    /// `CreateContainerConfigError`, …).
+    pub waiting: Option<(String, String)>,
+    /// `started` (running + startup probe passed).
+    pub started: bool,
+    /// `ready` (started + readiness probe passed).
+    pub ready: bool,
+    /// Resolved `imageID`.
+    pub image_id: String,
+    /// Spec image the current incarnation was actually created from (`None`
+    /// = unknown / no incarnation): reported as `status.image`, so a
+    /// restarted kubelet can tell a container created before a spec change
+    /// from its replacement.
+    pub started_image: Option<String>,
+    /// The kubelet killed this (now exited) container itself — spec change,
+    /// or a liveness / startup probe failure the policy restarts — and its
+    /// replacement has not been created yet: it is restarting, never a
+    /// final exit, whatever `restartPolicy` says (no premature
+    /// `Succeeded` / `Failed`).
+    pub restart_pending: bool,
+}
+
+impl ContainerView {
+    fn succeeded(&self) -> bool {
+        self.current.as_ref().is_some_and(ContainerInfo::succeeded)
+    }
+}
+
+/// Inputs to [`compute_pod_status`].
+#[derive(Clone, Debug, Default)]
+pub struct PodStatusInput {
+    /// Init containers (spec order).
+    pub init: Vec<ContainerView>,
+    /// App containers (spec order).
+    pub app: Vec<ContainerView>,
+    /// Sandbox created and network configured.
+    pub sandbox_ready: bool,
+    /// `status.hostIP`.
+    pub host_ip: String,
+    /// `status.podIPs`.
+    pub pod_ips: Vec<String>,
+    /// `status.startTime` (first time the kubelet acknowledged the pod).
+    pub start_time: Option<Time>,
+    /// The pod is being terminated (deletion or terminal phase reached):
+    /// containers will not be restarted.
+    pub terminating: bool,
+    /// Pod-level failure (e.g. `activeDeadlineSeconds` exceeded): `(reason, message)`.
+    pub failed: Option<(String, String)>,
+    /// Message for `status.message` / `reason` when not failed.
+    pub message: Option<(String, String)>,
+}
+
+/// Effective pod `restartPolicy` (`""` → `Always`).
+#[must_use]
+pub fn restart_policy(pod: &v1::Pod) -> &str {
+    match pod.spec.restart_policy.as_str() {
+        "" => "Always",
+        p => p,
+    }
+}
+
+/// `true` for a KEP-753 sidecar.
+#[must_use]
+pub fn is_sidecar(c: &v1::Container) -> bool {
+    c.restart_policy.as_deref() == Some("Always")
+}
+
+/// Upstream `kubecontainer.HasAnyRegularContainerStarted`: any app
+/// container is running, terminated, or waiting to restart after a run.
+#[must_use]
+pub fn any_regular_container_started(input: &PodStatusInput) -> bool {
+    input.app.iter().any(|v| {
+        v.previous.is_some()
+            || v.current
+                .as_ref()
+                .is_some_and(|c| c.state != ContainerRunState::Created)
+    })
+}
+
+/// Upstream `getPhase` (`kubelet_pods.go`), evaluated over the generated
+/// container statuses exactly like the kubelet does, plus the
+/// `TerminatePod` rule (a terminated pod never reports a non-terminal
+/// phase) and sticky terminal phases (a recorded `Succeeded` / `Failed`
+/// never goes back).
+#[must_use]
+pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
+    if input.failed.is_some() {
+        return "Failed";
+    }
+    match pod.status.phase.as_str() {
+        "Succeeded" => return "Succeeded",
+        "Failed" => return "Failed",
+        _ => {}
+    }
+    let init_done = input
+        .init
+        .iter()
+        .all(|v| if v.sidecar { v.started } else { v.succeeded() })
+        || any_regular_container_started(input);
+    let app_default = if init_done {
+        "ContainerCreating"
+    } else {
+        "PodInitializing"
+    };
+    // A kubelet-initiated restart in progress counts as running.
+    let restarting = |v: &ContainerView, mut st: v1::ContainerStatus| {
+        if v.restart_pending && !input.terminating {
+            st.state = v1::ContainerState {
+                running: Some(Box::default()),
+                ..v1::ContainerState::default()
+            };
+        }
+        st
+    };
+    let init: Vec<(bool, v1::ContainerStatus)> = input
+        .init
+        .iter()
+        .map(|v| {
+            (
+                v.sidecar,
+                restarting(v, container_status(v, "PodInitializing")),
+            )
+        })
+        .collect();
+    let app: Vec<v1::ContainerStatus> = input
+        .app
+        .iter()
+        .map(|v| restarting(v, container_status(v, app_default)))
+        .collect();
+    let phase = get_phase(
+        restart_policy(pod),
+        &init,
+        &app,
+        input.terminating,
+        any_regular_container_started(input),
+    );
+    if input.terminating && !is_terminal_phase(phase) {
+        // Upstream `statusManager.TerminatePod`.
+        return "Failed";
+    }
+    phase
+}
+
+/// Literal port of upstream `getPhase` over API container statuses.
+fn get_phase(
+    policy: &str,
+    init: &[(bool, v1::ContainerStatus)],
+    app: &[v1::ContainerStatus],
+    pod_is_terminal: bool,
+    regular_started: bool,
+) -> &'static str {
+    let mut pending_initialization = 0u32;
+    let mut failed_initialization = 0u32;
+    for (_, s) in init.iter().filter(|(sidecar, _)| !*sidecar) {
+        if s.state.running.is_some() {
+            pending_initialization += 1;
+        } else if let Some(t) = &s.state.terminated {
+            if t.exit_code != 0 {
+                failed_initialization += 1;
+            }
+        } else if s.state.waiting.is_some() {
+            match &s.last_state.terminated {
+                Some(t) if t.exit_code != 0 => failed_initialization += 1,
+                Some(_) => {}
+                None => pending_initialization += 1,
+            }
+        } else {
+            pending_initialization += 1;
+        }
+    }
+    let (mut unknown, mut running, mut waiting, mut stopped, mut succeeded) =
+        (0u32, 0u32, 0u32, 0u32, 0u32);
+    for (_, s) in init.iter().filter(|(sidecar, _)| *sidecar) {
+        if s.state.running.is_some() {
+            if s.started != Some(true) {
+                pending_initialization += 1;
+            }
+            running += 1;
+        } else if s.state.terminated.is_some() {
+            // Terminated sidecars do not count towards the phase.
+        } else if s.state.waiting.is_some() {
+            if s.last_state.terminated.is_none() {
+                pending_initialization += 1;
+                waiting += 1;
+            }
+        } else {
+            pending_initialization += 1;
+            unknown += 1;
+        }
+    }
+    for s in app {
+        if s.state.running.is_some() {
+            running += 1;
+        } else if let Some(t) = &s.state.terminated {
+            stopped += 1;
+            if t.exit_code == 0 {
+                succeeded += 1;
+            }
+        } else if s.state.waiting.is_some() {
+            if s.last_state.terminated.is_some() {
+                stopped += 1;
+            } else {
+                waiting += 1;
+            }
+        } else {
+            unknown += 1;
+        }
+    }
+    if failed_initialization > 0 && policy == "Never" {
+        return "Failed";
+    }
+    if (pending_initialization > 0 && !regular_started) || waiting > 0 {
+        return "Pending";
+    }
+    if running > 0 && unknown == 0 {
+        return "Running";
+    }
+    if running == 0 && stopped > 0 && unknown == 0 {
+        if pod_is_terminal {
+            return if stopped == succeeded {
+                "Succeeded"
+            } else {
+                "Failed"
+            };
+        }
+        if policy == "Always" {
+            return "Running";
+        }
+        if stopped == succeeded {
+            return "Succeeded";
+        }
+        if policy == "Never" {
+            return "Failed";
+        }
+        return "Running";
+    }
+    "Pending"
+}
+
+/// Upstream `computePodActions` (`keepCount == 0`): every regular container
+/// has terminated and none will be restarted under the pod's restart
+/// policy, so the pod is killed — including still-running sidecars, which
+/// must never keep a finished Job pod alive.
+#[must_use]
+pub fn regular_containers_done(pod: &v1::Pod, status: &v1::PodStatus) -> bool {
+    let policy = restart_policy(pod);
+    let spec_len = pod.spec.containers.as_ref().map_or(0, Vec::len);
+    policy != "Always"
+        && spec_len > 0
+        && status.container_statuses.len() == spec_len
+        && status.container_statuses.iter().all(|s| {
+            s.state
+                .terminated
+                .as_ref()
+                .is_some_and(|t| policy == "Never" || t.exit_code == 0)
+        })
+}
+
+/// `true` for `Succeeded` / `Failed`.
+#[must_use]
+pub fn is_terminal_phase(phase: &str) -> bool {
+    phase == "Succeeded" || phase == "Failed"
+}
+
+fn terminated(c: &ContainerInfo) -> v1::ContainerStateTerminated {
+    let exit = c.exit.clone().unwrap_or(crate::runtime::ContainerExit {
+        code: 137,
+        signal: 0,
+        reason: "ContainerStatusUnknown".to_owned(),
+        finished_ns: 0,
+    });
+    v1::ContainerStateTerminated {
+        exit_code: exit.code,
+        signal: exit.signal,
+        reason: exit.reason,
+        message: String::new(),
+        started_at: ns_to_time(c.started_ns),
+        finished_at: ns_to_time(exit.finished_ns),
+        container_id: format!("{CONTAINER_ID_PREFIX}{}", c.id),
+    }
+}
+
+fn waiting_state(reason: &str, message: &str) -> v1::ContainerState {
+    v1::ContainerState {
+        waiting: Some(Box::new(v1::ContainerStateWaiting {
+            reason: reason.to_owned(),
+            message: message.to_owned(),
+        })),
+        ..v1::ContainerState::default()
+    }
+}
+
+fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
+    let mut st = v1::ContainerStatus {
+        name: v.spec.name.clone(),
+        image: v
+            .started_image
+            .clone()
+            .unwrap_or_else(|| v.spec.image.clone()),
+        image_id: v.image_id.clone(),
+        ..v1::ContainerStatus::default()
+    };
+    if let Some(prev) = &v.previous {
+        if prev.state == ContainerRunState::Exited {
+            st.last_state = v1::ContainerState {
+                terminated: Some(Box::new(terminated(prev))),
+                ..v1::ContainerState::default()
+            };
+        }
+    }
+    match &v.current {
+        None => {
+            let (r, m) = v
+                .waiting
+                .clone()
+                .unwrap_or_else(|| (default_waiting.to_owned(), String::new()));
+            st.state = waiting_state(&r, &m);
+            st.started = Some(false);
+        }
+        Some(c) => {
+            st.restart_count = i32::try_from(c.attempt).unwrap_or(i32::MAX);
+            st.container_id = format!("{CONTAINER_ID_PREFIX}{}", c.id);
+            match c.state {
+                ContainerRunState::Running => {
+                    st.state = v1::ContainerState {
+                        running: Some(Box::new(v1::ContainerStateRunning {
+                            started_at: ns_to_time(c.started_ns),
+                        })),
+                        ..v1::ContainerState::default()
+                    };
+                    st.started = Some(v.started);
+                    st.ready = v.ready;
+                }
+                ContainerRunState::Exited => {
+                    if let Some((r, m)) = &v.waiting {
+                        // Restart pending (back-off): Waiting + lastState = this exit.
+                        st.state = waiting_state(r, m);
+                        st.last_state = v1::ContainerState {
+                            terminated: Some(Box::new(terminated(c))),
+                            ..v1::ContainerState::default()
+                        };
+                    } else {
+                        st.state = v1::ContainerState {
+                            terminated: Some(Box::new(terminated(c))),
+                            ..v1::ContainerState::default()
+                        };
+                    }
+                    st.started = Some(false);
+                }
+                ContainerRunState::Created => {
+                    let (r, m) = v
+                        .waiting
+                        .clone()
+                        .unwrap_or_else(|| ("ContainerCreating".to_owned(), String::new()));
+                    st.state = waiting_state(&r, &m);
+                    st.started = Some(false);
+                }
+            }
+        }
+    }
+    st
+}
+
+fn names(vs: &[&ContainerView]) -> String {
+    let n: Vec<&str> = vs.iter().map(|v| v.spec.name.as_str()).collect();
+    format!("[{}]", n.join(" "))
+}
+
+fn condition(ty: &str, ok: bool, reason: &str, message: &str) -> v1::PodCondition {
+    v1::PodCondition {
+        type_: ty.to_owned(),
+        status: if ok { "True" } else { "False" }.to_owned(),
+        reason: if ok { String::new() } else { reason.to_owned() },
+        message: if ok {
+            String::new()
+        } else {
+            message.to_owned()
+        },
+        ..v1::PodCondition::default()
+    }
+}
+
+/// Upstream QoS class.
+#[must_use]
+pub fn qos_class(pod: &v1::Pod) -> &'static str {
+    let mut any = false;
+    let mut guaranteed = true;
+    let all = pod
+        .spec
+        .containers
+        .iter()
+        .flatten()
+        .chain(pod.spec.init_containers.iter());
+    for c in all {
+        let lim = c.resources.limits.as_ref();
+        let req = c.resources.requests.as_ref();
+        if lim.is_some_and(|m| !m.is_empty()) || req.is_some_and(|m| !m.is_empty()) {
+            any = true;
+        }
+        for res in ["cpu", "memory"] {
+            let l = lim.and_then(|m| m.get(res));
+            let r = req.and_then(|m| m.get(res)).or(l);
+            match (l, r) {
+                (Some(l), Some(r)) if l.as_milli_i64() == r.as_milli_i64() => {}
+                _ => guaranteed = false,
+            }
+        }
+    }
+    if !any {
+        "BestEffort"
+    } else if guaranteed {
+        "Guaranteed"
+    } else {
+        "Burstable"
+    }
+}
+
+/// Kubelet-owned conditions (stable `lastTransitionTime`) plus foreign ones.
+fn pod_conditions(
+    pod: &v1::Pod,
+    input: &PodStatusInput,
+    terminal: bool,
+    init_done: bool,
+    now: SystemTime,
+) -> Vec<v1::PodCondition> {
+    // Upstream `GeneratePodInitializedCondition`: once any regular container
+    // started, a restarting sidecar never flips `Initialized` back.
+    let regular_started = any_regular_container_started(input);
+    let incomplete: Vec<&ContainerView> = input
+        .init
+        .iter()
+        .filter(|v| {
+            if regular_started {
+                false
+            } else if v.sidecar {
+                !v.started
+            } else {
+                !v.succeeded()
+            }
+        })
+        .collect();
+    let unready: Vec<&ContainerView> = input
+        .app
+        .iter()
+        .chain(input.init.iter().filter(|v| v.sidecar))
+        .filter(|v| !v.ready)
+        .collect();
+
+    let mut conds = vec![condition(
+        "PodReadyToStartContainers",
+        input.sandbox_ready && !terminal,
+        "",
+        "",
+    )];
+    if terminal {
+        conds.push(condition("Initialized", init_done, "PodCompleted", ""));
+        conds.push(condition("ContainersReady", false, "PodCompleted", ""));
+        conds.push(condition("Ready", false, "PodCompleted", ""));
+    } else {
+        let init_msg = format!("containers with incomplete status: {}", names(&incomplete));
+        conds.push(condition(
+            "Initialized",
+            incomplete.is_empty(),
+            "ContainersNotInitialized",
+            &init_msg,
+        ));
+        let msg = format!("containers with unready status: {}", names(&unready));
+        let containers_ready = unready.is_empty() && init_done;
+        conds.push(condition(
+            "ContainersReady",
+            containers_ready,
+            "ContainersNotReady",
+            &msg,
+        ));
+        let gates_ok = pod.spec.readiness_gates.iter().all(|g| {
+            pod.status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == g.condition_type && c.status == "True")
+        });
+        if containers_ready && !gates_ok {
+            conds.push(condition(
+                "Ready",
+                false,
+                "ReadinessGatesNotReady",
+                "the status of pod readiness gate is not \"True\"",
+            ));
+        } else {
+            conds.push(condition(
+                "Ready",
+                containers_ready,
+                "ContainersNotReady",
+                &msg,
+            ));
+        }
+    }
+    let t = to_time(now);
+    for c in &mut conds {
+        c.last_transition_time = pod
+            .status
+            .conditions
+            .iter()
+            .find(|o| o.type_ == c.type_ && o.status == c.status)
+            .map_or(t, |o| o.last_transition_time);
+    }
+    // Keep conditions owned by others (scheduler, readiness gates, disruption).
+    for c in &pod.status.conditions {
+        if !KUBELET_CONDITIONS.contains(&c.type_.as_str()) {
+            conds.push(c.clone());
+        }
+    }
+    if !conds.iter().any(|c| c.type_ == "PodScheduled") {
+        let mut c = condition("PodScheduled", true, "", "");
+        c.last_transition_time = input.start_time.unwrap_or(t);
+        conds.push(c);
+    }
+    conds
+}
+
+/// Computes the full `PodStatus` (pure). `pod.status` supplies previous
+/// condition transition times and scheduler-owned conditions.
+#[must_use]
+pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime) -> v1::PodStatus {
+    let phase = compute_phase(pod, input);
+    let terminal = is_terminal_phase(phase);
+    let init_statuses: Vec<v1::ContainerStatus> = input
+        .init
+        .iter()
+        .map(|v| container_status(v, "PodInitializing"))
+        .collect();
+    let init_done = any_regular_container_started(input)
+        || input.init.iter().all(|v| {
+            if v.sidecar {
+                v.started || terminal
+            } else {
+                v.succeeded()
+            }
+        });
+    let app_default = if init_done {
+        "ContainerCreating"
+    } else {
+        "PodInitializing"
+    };
+    let app_statuses: Vec<v1::ContainerStatus> = input
+        .app
+        .iter()
+        .map(|v| container_status(v, app_default))
+        .collect();
+
+    let conds = pod_conditions(pod, input, terminal, init_done, now);
+
+    let (reason, message) = input
+        .failed
+        .clone()
+        .or_else(|| input.message.clone())
+        .unwrap_or_default();
+    v1::PodStatus {
+        phase: phase.to_owned(),
+        conditions: conds,
+        message,
+        reason,
+        host_ip: input.host_ip.clone(),
+        host_ips: if input.host_ip.is_empty() {
+            Vec::new()
+        } else {
+            vec![v1::HostIP {
+                ip: input.host_ip.clone(),
+            }]
+        },
+        pod_ip: input.pod_ips.first().cloned().unwrap_or_default(),
+        pod_ips: input
+            .pod_ips
+            .iter()
+            .map(|ip| v1::PodIP { ip: ip.clone() })
+            .collect(),
+        start_time: input.start_time,
+        init_container_statuses: init_statuses,
+        container_statuses: app_statuses,
+        qos_class: qos_class(pod).to_owned(),
+        nominated_node_name: pod.status.nominated_node_name.clone(),
+        ..v1::PodStatus::default()
+    }
+}
+
+/// `true` if `a` and `b` differ beyond `lastProbeTime`.
+#[must_use]
+pub fn status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
+    let strip = |s: &v1::PodStatus| {
+        let mut s = s.clone();
+        for c in &mut s.conditions {
+            c.last_probe_time = Time::ZERO;
+        }
+        s
+    };
+    strip(a) != strip(b)
+}
+
+/// What [`StatusManager::sync`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatusWrite {
+    /// `pods/status` written.
+    Updated,
+    /// Identical to the last write: suppressed.
+    Unchanged,
+    /// The pod (this UID) no longer exists in the API: nothing written.
+    Gone,
+}
+
+/// Max attempts per status write.
+pub const MAX_STATUS_RETRIES: usize = 5;
+
+/// `pods/status` writer.
+#[derive(Debug)]
+pub struct StatusManager<C> {
+    client: Arc<C>,
+    ctx: RequestContext,
+    last: Mutex<HashMap<String, v1::PodStatus>>,
+    writes: std::sync::atomic::AtomicU64,
+}
+
+impl<C: RkClient> StatusManager<C> {
+    /// New manager.
+    #[must_use]
+    pub fn new(client: Arc<C>, ctx: RequestContext) -> Self {
+        Self {
+            client,
+            ctx,
+            last: Mutex::new(HashMap::new()),
+            writes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Total successful writes.
+    #[must_use]
+    pub fn writes(&self) -> u64 {
+        self.writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Last status written for `uid`.
+    #[must_use]
+    pub fn last(&self, uid: &str) -> Option<v1::PodStatus> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .cloned()
+    }
+
+    /// Forgets `uid` (worker removed).
+    pub fn forget(&self, uid: &str) {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(uid);
+    }
+
+    async fn get_pod(&self, ns: &str, name: &str) -> Result<Option<v1::Pod>> {
+        match self
+            .client
+            .get_typed::<PodObj>(
+                &self.ctx,
+                NamespaceScope::namespaced(ns),
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(p) => Ok(Some(p.0)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(Error::api("get pod", e)),
+        }
+    }
+
+    /// Writes `status` for `pod` unless unchanged (see module docs).
+    ///
+    /// # Errors
+    /// API failures after [`MAX_STATUS_RETRIES`] attempts.
+    pub async fn sync(&self, pod: &v1::Pod, status: &v1::PodStatus) -> Result<StatusWrite> {
+        let uid = pod.metadata.uid.as_str();
+        if self
+            .last(uid)
+            .is_some_and(|prev| !status_differs(&prev, status))
+        {
+            return Ok(StatusWrite::Unchanged);
+        }
+        for _ in 0..MAX_STATUS_RETRIES {
+            let Some(mut fresh) = self
+                .get_pod(&pod.metadata.namespace, &pod.metadata.name)
+                .await?
+            else {
+                return Ok(StatusWrite::Gone);
+            };
+            if fresh.metadata.uid != uid {
+                return Ok(StatusWrite::Gone);
+            }
+            let mut next = status.clone();
+            // Scheduler-owned / foreign conditions come from the live object.
+            next.conditions
+                .retain(|c| KUBELET_CONDITIONS.contains(&c.type_.as_str()));
+            for c in &fresh.status.conditions {
+                if !KUBELET_CONDITIONS.contains(&c.type_.as_str()) {
+                    next.conditions.push(c.clone());
+                }
+            }
+            if !next.conditions.iter().any(|c| c.type_ == "PodScheduled") {
+                if let Some(c) = status.conditions.iter().find(|c| c.type_ == "PodScheduled") {
+                    next.conditions.push(c.clone());
+                }
+            }
+            if !status_differs(&fresh.status, &next) {
+                self.store(uid, next);
+                return Ok(StatusWrite::Unchanged);
+            }
+            fresh.status = next;
+            let obj = crate::api::Typed(fresh);
+            match self
+                .client
+                .update_status(&self.ctx, &obj, &UpdateOptions::default())
+                .await
+            {
+                Ok(written) => {
+                    self.writes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.store(uid, written.0.status);
+                    return Ok(StatusWrite::Updated);
+                }
+                Err(e) if e.is_conflict() => {}
+                Err(e) if e.is_not_found() => return Ok(StatusWrite::Gone),
+                Err(e) => return Err(Error::api("update pod status", e)),
+            }
+        }
+        Err(err(
+            ErrorKind::Api,
+            "pod status: conflict retries exhausted",
+        ))
+    }
+
+    fn store(&self, uid: &str, s: v1::PodStatus) {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(uid.to_owned(), s);
+    }
+
+    /// Final deletion of a terminated pod (`gracePeriodSeconds=0`, UID
+    /// precondition so a recreated same-name pod is never deleted).
+    ///
+    /// # Errors
+    /// API failures other than `404` / precondition conflicts.
+    pub async fn delete_pod(&self, pod: &v1::Pod) -> Result<bool> {
+        let opts = DeleteOptions {
+            grace_period_seconds: Some(0),
+            preconditions: Some(Box::new(Preconditions {
+                uid: Some(pod.metadata.uid.clone()),
+                resource_version: None,
+            })),
+            ..DeleteOptions::default()
+        };
+        match self
+            .client
+            .delete_typed::<PodObj>(
+                &self.ctx,
+                NamespaceScope::namespaced(pod.metadata.namespace.as_str()),
+                &pod.metadata.name,
+                &opts,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_not_found() || e.is_conflict() => Ok(false),
+            Err(e) => Err(Error::api("delete pod", e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::ContainerExit;
+
+    fn ctr(name: &str) -> v1::Container {
+        v1::Container {
+            name: name.to_owned(),
+            image: "busybox".to_owned(),
+            ..v1::Container::default()
+        }
+    }
+
+    fn info(state: ContainerRunState, code: Option<i32>) -> ContainerInfo {
+        ContainerInfo {
+            id: "k1-0".to_owned(),
+            pod_uid: "u".to_owned(),
+            name: "c".to_owned(),
+            attempt: 0,
+            state,
+            created_ns: 1,
+            started_ns: 2_000_000_000,
+            exit: code.map(|c| ContainerExit {
+                code: c,
+                signal: 0,
+                reason: if c == 0 { "Completed" } else { "Error" }.to_owned(),
+                finished_ns: 3_000_000_000,
+            }),
+        }
+    }
+
+    #[test]
+    fn phase_matrix() {
+        let mut pod = v1::Pod::default();
+        let view = |s, code| ContainerView {
+            spec: ctr("c"),
+            current: Some(info(s, code)),
+            ..ContainerView::default()
+        };
+        let mut input = PodStatusInput {
+            app: vec![view(ContainerRunState::Running, None)],
+            ..PodStatusInput::default()
+        };
+        assert_eq!(compute_phase(&pod, &input), "Running");
+        input.app = vec![view(ContainerRunState::Exited, Some(0))];
+        assert_eq!(compute_phase(&pod, &input), "Running", "Always restarts");
+        pod.spec.restart_policy = "Never".to_owned();
+        assert_eq!(compute_phase(&pod, &input), "Succeeded");
+        input.app = vec![view(ContainerRunState::Exited, Some(1))];
+        assert_eq!(compute_phase(&pod, &input), "Failed");
+        pod.spec.restart_policy = "OnFailure".to_owned();
+        assert_eq!(compute_phase(&pod, &input), "Running");
+        // A kubelet-initiated restart (spec change / probe kill) in flight is
+        // never a final exit, even under `Never` / a clean exit 0.
+        for (policy, code) in [("Never", 137), ("Never", 0), ("OnFailure", 0)] {
+            pod.spec.restart_policy = policy.to_owned();
+            input.app = vec![ContainerView {
+                restart_pending: true,
+                ..view(ContainerRunState::Exited, Some(code))
+            }];
+            assert_eq!(compute_phase(&pod, &input), "Running", "{policy} {code}");
+        }
+        input.app = vec![ContainerView {
+            spec: ctr("c"),
+            ..ContainerView::default()
+        }];
+        assert_eq!(compute_phase(&pod, &input), "Pending");
+    }
+
+    #[test]
+    fn multi_container_phase_matches_upstream_get_phase() {
+        let mut pod = v1::Pod::default();
+        pod.spec.restart_policy = "Always".to_owned();
+        let running = ContainerView {
+            spec: ctr("a"),
+            current: Some(info(ContainerRunState::Running, None)),
+            started: true,
+            ..ContainerView::default()
+        };
+        // First pull of the second image failed: Waiting without a previous
+        // run ⇒ the pod is still Pending (not a false Running).
+        let pulling = ContainerView {
+            spec: ctr("b"),
+            waiting: Some(("ErrImagePull".to_owned(), "x".to_owned())),
+            ..ContainerView::default()
+        };
+        let input = PodStatusInput {
+            app: vec![running.clone(), pulling],
+            ..PodStatusInput::default()
+        };
+        assert_eq!(compute_phase(&pod, &input), "Pending");
+        // A crash-looping container (Waiting + lastState) next to a running one ⇒ Running.
+        let mut crashed = info(ContainerRunState::Exited, Some(1));
+        crashed.name = "b".to_owned();
+        let backoff = ContainerView {
+            spec: ctr("b"),
+            current: Some(crashed),
+            waiting: Some(("CrashLoopBackOff".to_owned(), String::new())),
+            ..ContainerView::default()
+        };
+        let input = PodStatusInput {
+            app: vec![running.clone(), backoff],
+            ..PodStatusInput::default()
+        };
+        assert_eq!(compute_phase(&pod, &input), "Running");
+        // Terminated pod with a never-started container ⇒ Failed (TerminatePod).
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                ..ContainerView::default()
+            }],
+            terminating: true,
+            ..PodStatusInput::default()
+        };
+        assert_eq!(compute_phase(&pod, &input), "Failed");
+        // A recorded terminal phase is sticky.
+        pod.status.phase = "Succeeded".to_owned();
+        let input = PodStatusInput {
+            app: vec![running],
+            ..PodStatusInput::default()
+        };
+        assert_eq!(compute_phase(&pod, &input), "Succeeded");
+    }
+
+    #[test]
+    fn restarting_sidecar_never_flips_initialized_back() {
+        let pod = v1::Pod::default();
+        let mut sidecar_exit = info(ContainerRunState::Exited, Some(1));
+        sidecar_exit.name = "side".to_owned();
+        let input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("side"),
+                sidecar: true,
+                current: Some(sidecar_exit),
+                waiting: Some(("CrashLoopBackOff".to_owned(), String::new())),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Running");
+        let init = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Initialized")
+            .unwrap();
+        assert_eq!(init.status, "True");
+    }
+
+    #[test]
+    fn conditions_and_transition_times_are_stable() {
+        let pod = v1::Pod::default();
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let s0 = compute_pod_status(&pod, &input, t0);
+        let ready = s0.conditions.iter().find(|c| c.type_ == "Ready").unwrap();
+        assert_eq!(ready.status, "True");
+        let mut pod2 = pod.clone();
+        pod2.status = s0.clone();
+        let s1 = compute_pod_status(&pod2, &input, t0 + std::time::Duration::from_secs(50));
+        assert!(!status_differs(&s0, &s1), "same inputs ⇒ identical status");
+        assert_eq!(s0.container_statuses[0].container_id, "rustkube://k1-0");
+        assert_eq!(qos_class(&pod), "BestEffort");
+    }
+}
