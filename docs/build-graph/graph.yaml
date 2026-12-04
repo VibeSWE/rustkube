@@ -280,7 +280,7 @@
   title: nftables + Aya socket LB with a Tailscale proxy pod
   phase: 0
   track: 08
-  status: in-progress
+  status: done
   depends_on: []
   soft_after:
   - spike-runtime-3proc
@@ -296,7 +296,7 @@
   - fable
   - neon
   - astra
-  notes: Lowest-priority spike; blocks rk-proxy only.
+  notes: Completed in crates/rk-proxy-spike (000c0f3 on t3/wave2-batch). Populated BPF memlock 0.2997 MiB (<0.35 MiB ADR-023) / 0.6678 MiB full (<2.0 MiB ADR-024); wire-level 1240 MSS clamp over 1280-MTU tailscale0; Tailscale 0x40000/0x80000 preserved with RMW 0x4000; 29 unit+proptest + 5 live Linux 7.0 E2E passing.
   owner: neon-4 (wave-2)
 - id: phase0-spikes-done
   kind: milestone
