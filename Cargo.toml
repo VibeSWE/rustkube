@@ -77,6 +77,8 @@ members = [
     "crates/rk-stream",
     "crates/rk-authn",
     "crates/rk-informer",
+    "crates/rk-workqueue",
+    "crates/rk-controller-runtime",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-apigen-spike",
@@ -128,6 +130,8 @@ default-members = [
     "crates/rk-stream",
     "crates/rk-authn",
     "crates/rk-informer",
+    "crates/rk-workqueue",
+    "crates/rk-controller-runtime",
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-spike",
@@ -176,6 +180,8 @@ rk-mount = { path = "crates/rk-mount" }
 rk-projected = { path = "crates/rk-projected" }
 rk-stream = { path = "crates/rk-stream" }
 rk-informer = { path = "crates/rk-informer" }
+rk-workqueue = { path = "crates/rk-workqueue" }
+rk-controller-runtime = { path = "crates/rk-controller-runtime" }
 rustkube-anchor = { path = "crates/rustkube-anchor" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"

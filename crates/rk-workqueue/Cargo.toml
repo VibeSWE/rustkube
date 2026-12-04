@@ -1,0 +1,20 @@
+[package]
+name = "rk-workqueue"
+description = "Tier 1: rate-limited, deduplicating async controller workqueue with dirty/processing sets, BinaryHeap delaying queue, RAII QueueGuard, and rk-metrics hooks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1: zero `rk-store-*`, zero HTTP/TLS crates (`cargo xtask dep-lint`).
+[dependencies]
+rk-metrics.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

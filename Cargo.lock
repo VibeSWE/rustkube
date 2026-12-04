@@ -1534,6 +1534,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-controller-runtime"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-coordination",
+ "rk-api-meta",
+ "rk-client-api",
+ "rk-informer",
+ "rk-metrics",
+ "rk-wire",
+ "rk-workqueue",
+ "tokio",
+]
+
+[[package]]
 name = "rk-dst"
 version = "0.0.1"
 dependencies = [
@@ -1741,6 +1756,15 @@ dependencies = [
  "rk-api-events",
  "rk-api-meta",
  "rk-api-rbac",
+]
+
+[[package]]
+name = "rk-workqueue"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-metrics",
+ "tokio",
 ]
 
 [[package]]
