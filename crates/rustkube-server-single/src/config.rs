@@ -193,13 +193,17 @@ impl Default for CniSettings {
 /// The anchor is started with `--socket <name>` (abstract `AF_UNIX`) and
 /// `rustkube-rt --anchor <name> --run-dir <socket dir> --launch
 /// <bin_dir>/rustkube-launch --log-root <data-dir>/logs --cgroup-parent
-/// <cgroup_parent>`; `rustkube-rt` serves `<socket dir>/rt.sock`.
+/// <cgroup_parent>/rk-managed-<pid>-<nonce>` (an instance-owned subtree, the
+/// only cgroup the server ever kills or removes); `rustkube-rt` serves
+/// `<socket dir>/rt.sock`. See [`crate::managed_rt`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedRuntime {
     /// Directory holding `rustkube-anchor`, `rustkube-rt` and
     /// `rustkube-launch` (default: the directory of the running executable).
     pub bin_dir: Option<PathBuf>,
-    /// cgroup v2 parent under which `rustkube-rt` creates pod leaves.
+    /// Shared cgroup v2 parent under which the server creates its own
+    /// `rk-managed-<pid>-<nonce>` subtree for `rustkube-rt`'s pod leaves
+    /// (the parent itself and its other children are never touched).
     pub cgroup_parent: PathBuf,
 }
 

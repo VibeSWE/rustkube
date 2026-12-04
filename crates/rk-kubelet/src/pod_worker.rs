@@ -2048,6 +2048,29 @@ pub(crate) async fn cleanup_orphan<E: KubeletEnv, C: Send + Sync + 'static>(
     pod_uid: &str,
     claim: Arc<C>,
 ) -> Result<()> {
+    teardown_pod_runtime(sh, pod_uid, Arc::clone(&claim)).await?;
+    let hold = || -> TeardownHold { Arc::clone(&claim) as TeardownHold };
+    let vols = Arc::clone(&sh.deps.volumes);
+    let uid = pod_uid.to_owned();
+    let held = hold();
+    tokio::task::spawn_blocking(move || {
+        let res = vols.teardown(&uid);
+        drop(held);
+        res
+    })
+    .await
+    .map_err(|e| Error::new(ErrorKind::Volume, e.to_string()))?
+}
+
+/// The runtime half of [`cleanup_orphan`]: stops `pod_uid`'s running
+/// containers, releases its pod network (CNI `DEL`), then stops and removes
+/// its sandbox (netns unpin, rootfs overlay unmount, pod cgroup) — volumes
+/// are left in place. Same claim contract as [`cleanup_orphan`].
+pub(crate) async fn teardown_pod_runtime<E: KubeletEnv, C: Send + Sync + 'static>(
+    sh: &Shared<E>,
+    pod_uid: &str,
+    claim: Arc<C>,
+) -> Result<()> {
     let hold = || -> TeardownHold { Arc::clone(&claim) as TeardownHold };
     let rt = &sh.deps.runtime;
     let list = rt.list_containers(Some(pod_uid)).await?;
@@ -2064,17 +2087,7 @@ pub(crate) async fn cleanup_orphan<E: KubeletEnv, C: Send + Sync + 'static>(
     sh.deps.network.teardown_held(&att, hold()).await?;
     rt.stop_sandbox_held(pod_uid, Duration::ZERO, hold())
         .await?;
-    rt.remove_sandbox_held(pod_uid, hold()).await?;
-    let vols = Arc::clone(&sh.deps.volumes);
-    let uid = pod_uid.to_owned();
-    let held = hold();
-    tokio::task::spawn_blocking(move || {
-        let res = vols.teardown(&uid);
-        drop(held);
-        res
-    })
-    .await
-    .map_err(|e| Error::new(ErrorKind::Volume, e.to_string()))?
+    rt.remove_sandbox_held(pod_uid, hold()).await
 }
 
 #[cfg(test)]

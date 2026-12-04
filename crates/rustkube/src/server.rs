@@ -14,14 +14,37 @@ use std::process::Command;
 /// The single-node server binary `rustkube server` forwards to.
 pub const SERVER_BIN: &str = "rustkube-server-single";
 
-/// `rustkube-server-single` next to `self_exe`, else bare [`SERVER_BIN`]
-/// (resolved through `PATH`).
-#[must_use]
-pub fn server_program(self_exe: Option<&Path>) -> PathBuf {
-    self_exe
-        .map(|exe| exe.with_file_name(SERVER_BIN))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(SERVER_BIN))
+/// The `rustkube-server-single` sibling of `self_exe` — **never** a bare
+/// [`SERVER_BIN`] resolved through `PATH` (a writable `PATH` entry must not be
+/// able to substitute the server, and therefore the cluster CA and node
+/// runtime, for a `rustkube server` invocation).
+///
+/// # Errors
+/// A human-readable reason when `self_exe` is unknown, has no parent
+/// directory, or the sibling is missing, not a regular file, or not
+/// executable.
+pub fn server_program(self_exe: Option<&Path>) -> Result<PathBuf, String> {
+    let exe = self_exe.ok_or_else(|| {
+        format!("cannot resolve the rustkube executable path to locate {SERVER_BIN}")
+    })?;
+    let dir = exe
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .ok_or_else(|| format!("{} has no parent directory", exe.display()))?;
+    let program = dir.join(SERVER_BIN);
+    let meta = std::fs::metadata(&program)
+        .map_err(|e| format!("{}: {e} (install it next to rustkube)", program.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", program.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!("{} is not executable", program.display()));
+        }
+    }
+    Ok(program)
 }
 
 /// The server argv (excluding argv\[0\]) for `rustkube <args>`: `server …` is
@@ -47,7 +70,13 @@ pub fn is_server_invocation(args: &[OsString]) -> bool {
 /// completion (elsewhere). Returns an exit code only when it cannot be started.
 pub fn exec_server(args: &[OsString], err: &mut dyn Write) -> u8 {
     let exe = std::env::current_exe().ok();
-    let program = server_program(exe.as_deref());
+    let program = match server_program(exe.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            drop(writeln!(err, "rustkube: cannot run {SERVER_BIN}: {e}"));
+            return 1;
+        }
+    };
     let mut cmd = Command::new(&program);
     cmd.args(server_args(args));
     #[cfg(unix)]
@@ -100,14 +129,56 @@ mod tests {
     }
 
     #[test]
-    fn server_program_prefers_sibling() {
+    fn server_program_requires_executable_sibling_and_never_falls_back_to_path() {
         let dir = std::env::temp_dir().join(format!("rk-server-prog-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("rustkube");
-        assert_eq!(server_program(Some(&exe)), PathBuf::from(SERVER_BIN));
+        // Missing sibling: an error, NOT bare `rustkube-server-single` via PATH,
+        // even when a PATH directory holds one.
+        let path_dir = dir.join("on-path");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::write(path_dir.join(SERVER_BIN), b"#!/bin/sh\n").unwrap();
+        let err = server_program(Some(&exe)).unwrap_err();
+        assert!(err.contains(SERVER_BIN), "{err}");
+        // No current_exe / no parent directory: errors too.
+        assert!(server_program(None).is_err());
+        assert!(server_program(Some(Path::new("rustkube"))).is_err());
+        assert!(server_program(Some(Path::new("/"))).is_err());
+        // A directory named like the server is not the server.
+        std::fs::create_dir_all(dir.join(SERVER_BIN)).unwrap();
+        assert!(server_program(Some(&exe)).is_err());
+        std::fs::remove_dir(dir.join(SERVER_BIN)).unwrap();
+        // Present but not executable.
         std::fs::write(dir.join(SERVER_BIN), b"").unwrap();
-        assert_eq!(server_program(Some(&exe)), dir.join(SERVER_BIN));
-        assert_eq!(server_program(None), PathBuf::from(SERVER_BIN));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let set = |m| {
+                std::fs::set_permissions(dir.join(SERVER_BIN), std::fs::Permissions::from_mode(m))
+                    .unwrap();
+            };
+            set(0o644);
+            assert!(
+                server_program(Some(&exe))
+                    .unwrap_err()
+                    .contains("not executable")
+            );
+            set(0o755);
+        }
+        assert_eq!(server_program(Some(&exe)).unwrap(), dir.join(SERVER_BIN));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exec_server_reports_missing_sibling_without_path_lookup() {
+        // The test binary's sibling dir has no rustkube-server-single.
+        let exe = std::env::current_exe().unwrap();
+        if exe.with_file_name(SERVER_BIN).exists() {
+            return;
+        }
+        let mut err = Vec::new();
+        assert_eq!(exec_server(&os(&["server", "--single-node"]), &mut err), 1);
+        let msg = String::from_utf8(err).unwrap();
+        assert!(msg.contains("cannot run rustkube-server-single"), "{msg}");
     }
 }

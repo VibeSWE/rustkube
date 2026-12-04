@@ -11,9 +11,12 @@
 # Everything runs inside fresh net+mount+pid namespaces (`unshare`), so the pod
 # bridge, veths, mounts and processes can never leak onto the host:
 #   * root:      unshare --net --mount --pid (cgroups under /sys/fs/cgroup)
-#   * rootless:  unshare --user --map-root-user --net --mount --pid inside a
-#                delegated `systemd-run --user --scope -p Delegate=yes` cgroup
-#                (needs unprivileged user namespaces).
+#   * rootless:  unshare --user --map-auto --map-root-user --net --mount --pid
+#                inside a delegated `systemd-run --user --scope -p Delegate=yes`
+#                cgroup (needs unprivileged user namespaces + newuidmap/newgidmap
+#                with /etc/subuid,subgid: such a namespace allows setgroups(2), so
+#                rustkube-launch drops the host's supplementary groups; a plain
+#                --map-root-user namespace is used only when the user holds none).
 #
 # Checks (each one fails the run):
 #   EC1 pod Running with a CNI IP: phase Running, podIP inside the pod CIDR,
@@ -27,6 +30,12 @@
 #   EC4 clean teardown: `kubectl delete pod` -> 404, container exited, veth +
 #       IP lease + sandbox netns pin + rootfs overlay + pod cgroup gone; SIGTERM
 #       -> server exit 0, no rustkube-anchor/-rt/-launch left, no leaked links.
+#   EC5 SIGTERM with a LIVE pod: the server tears its owned sandbox down through
+#       rt + CNI DEL before stopping its runtime -> exit 0 with zero veths, IP
+#       leases, netns pins, overlay mounts, cgroups and processes left; the Pod
+#       object survives and a restarted server recreates it (Running again).
+#   EC6 runtime supervision: `kill -9` of rustkube-anchor mid-serve -> the server
+#       shuts down in order and exits NON-zero, nothing left behind.
 #
 # Environment knobs:
 #   RK_PROFILE=release|debug        cargo profile (default: release)
@@ -35,8 +44,9 @@
 #   BUSYBOX=<path>                  static busybox for the image (default: `command -v busybox`)
 #   KUBECTL=<path>                  upstream kubectl (default: pinned v1.37 from
 #                                   tools/kubectl-skew-harness/versions.json, sha256-verified)
-#   CNI_BIN_DIR=<dir>               stock CNI plugins (default: /opt/cni/bin, else pinned
-#                                   containernetworking/plugins download)
+#   CNI_BIN_DIR=<dir>               explicit opt-in override: use these (unverified) CNI plugins
+#                                   (default: the pinned containernetworking/plugins archive,
+#                                   sha256-verified, extracted into a fresh per-run directory)
 #   RK_FIRST_POD_CACHE=<dir>        download cache (default: ~/.cache/rustkube/first-pod)
 #   RK_FIRST_POD_WORK=<dir>         work root (default: <repo>/target/first-pod-single-node)
 #   RK_FIRST_POD_KEEP=1             keep the run's work dir
@@ -76,18 +86,34 @@ inner() {
     # rt.sock must fit sun_path (108 B): the runtime gets a private tmpfs /run.
     # Globals (not `local`): the EXIT trap runs after this function's scope is gone.
     data="$WORK/data" run="/run/rustkube" kc="$WORK/data/admin.kubeconfig"
-    server_pid="" reg_pid="" ev="$WORK/evidence"
+    server_pid="" reg_pid="" server_rc="" ev="$WORK/evidence" server_log="$WORK/server.log"
     mkdir -p "$ev"
+
+    # Bounded stop of the server: signal it, then (after $2 s) SIGKILL the
+    # server and every runtime process of this pid namespace (all ours).
+    # Sets server_rc; never waits unboundedly.
+    stop_server() { # [signal] [limit-s]
+        local sig=${1:-TERM} limit=${2:-60} watchdog
+        server_rc=""
+        [[ -n "$server_pid" ]] || return 0
+        kill "-$sig" "$server_pid" 2>/dev/null || true
+        ( sleep "$limit"; kill -KILL "$server_pid" 2>/dev/null \
+            && pkill -KILL -x 'rustkube-anchor|rustkube-rt|rustkube-launch' 2>/dev/null ) &
+        watchdog=$!
+        server_rc=0
+        wait "$server_pid" || server_rc=$?
+        kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null || true
+        server_pid=""
+    }
 
     inner_cleanup() {
         local rc=$?
         set +e
-        if [[ -n "$server_pid" ]] && kill -0 "$server_pid" 2>/dev/null; then
-            kill -TERM "$server_pid"; wait "$server_pid"
-        fi
+        stop_server TERM 30
+        pkill -KILL -x 'rustkube-anchor|rustkube-rt|rustkube-launch' 2>/dev/null
         [[ -n "$reg_pid" ]] && kill "$reg_pid" 2>/dev/null
         if (( rc != 0 )); then
-            echo "---- server log (tail) ----" >&2; tail -n 60 "$WORK/server.log" >&2
+            echo "---- server log (tail) ----" >&2; tail -n 60 "$server_log" >&2
             echo "---- rustkube-rt log (tail) ----" >&2; tail -n 60 "$data/rustkube-rt.log" >&2
         fi
         return "$rc"
@@ -106,12 +132,13 @@ inner() {
     mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
     ip link set lo up
 
-    # The harness lives in $CG_BASE/harness (set by the outer phase); rt owns $CG_BASE/rustkube.
-    local cg_rt="$CG_BASE/rustkube"
+    # The harness lives in $CG_BASE/harness (set by the outer phase); the server
+    # creates and owns $CG_BASE/rustkube/rk-managed-<pid>-<nonce> for rt.
+    cg_rt="$CG_BASE/rustkube" cg_own=""
 
     # CNI: stock bridge + host-local in a private conf/IPAM dir.
     mkdir -p "$WORK/cni/net.d" "$WORK/cni/ipam"
-    cat > "$WORK/cni/net.d/10-rk-first-pod.conflist" <<EOF
+    cat > "$WORK/cni/net.d/10-rk-first-pod.conflist" <<CONF
 {
   "cniVersion": "1.0.0",
   "name": "$CNI_NET",
@@ -131,7 +158,7 @@ inner() {
     }
   ]
 }
-EOF
+CONF
 
     # Local OCI registry (plain HTTP, loopback of this netns only).
     python3 "$script_dir/oci_registry.py" serve --dir "$IMAGE_DIR" --port "$REG_PORT" \
@@ -140,38 +167,73 @@ EOF
     for _ in $(seq 1 100); do [[ -s "$WORK/registry.ready" ]] && break; sleep 0.05; done
     [[ -s "$WORK/registry.ready" ]] || die "local OCI registry did not start"
 
-    log "starting rustkube server --single-node --spawn-runtime"
-    "$BIN/rustkube" server --single-node --spawn-runtime \
-        --data-dir "$data" \
-        --bind-addr "127.0.0.1:$API_PORT" \
-        --metrics-bind-addr "127.0.0.1:10260" \
-        --node-name "$NODE_NAME" \
-        --pod-cidr "$POD_CIDR" \
-        --runtime-socket "$run/rt.sock" \
-        --runtime-bin-dir "$BIN" \
-        --rt-cgroup-parent "$cg_rt" \
-        --cni-conf-dir "$WORK/cni/net.d" \
-        --cni-bin-dir "$CNI_BIN_DIR" \
-        --insecure-registry "127.0.0.1:$REG_PORT" \
-        --wal-fdatasync ${ALLOW_VOLATILE_WAL:+--allow-volatile-wal} \
-        > "$WORK/server.log" 2>&1 &
-    server_pid=$!
+    start_server() { # <log-suffix>
+        server_log="$WORK/server-$1.log"
+        log "starting rustkube server --single-node --spawn-runtime ($1)"
+        "$BIN/rustkube" server --single-node --spawn-runtime \
+            --data-dir "$data" \
+            --bind-addr "127.0.0.1:$API_PORT" \
+            --metrics-bind-addr "127.0.0.1:10260" \
+            --node-name "$NODE_NAME" \
+            --pod-cidr "$POD_CIDR" \
+            --runtime-socket "$run/rt.sock" \
+            --runtime-bin-dir "$BIN" \
+            --rt-cgroup-parent "$cg_rt" \
+            --cni-conf-dir "$WORK/cni/net.d" \
+            --cni-bin-dir "$CNI_BIN_DIR" \
+            --insecure-registry "127.0.0.1:$REG_PORT" \
+            --wal-fdatasync ${ALLOW_VOLATILE_WAL:+--allow-volatile-wal} \
+            > "$server_log" 2>&1 &
+        server_pid=$!
+        local t0=$SECONDS
+        until [[ -s "$kc" ]] && "$KUBECTL" --kubeconfig="$kc" get --raw /readyz >/dev/null 2>&1; do
+            kill -0 "$server_pid" 2>/dev/null || die "server exited during startup"
+            (( SECONDS - t0 < 90 )) || die "timed out waiting for /readyz"
+            sleep 0.2
+        done
+        pass "/readyz = ok after $((SECONDS - t0))s ($(grep -m1 'ready in' "$server_log" || true))"
+        until [[ "$("$KUBECTL" --kubeconfig="$kc" get node "$NODE_NAME" \
+                -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == "True" ]]; do
+            (( SECONDS - t0 < 90 )) || die "timed out waiting for Node Ready"
+            sleep 0.2
+        done
+        # The runtime runs in a server-owned subtree, never in the shared parent.
+        cg_own=$(sed -n 's/.*runtime ready: .* cgroup=\([^ ]*\).*/\1/p' "$server_log" | head -n1)
+        [[ "$cg_own" == "$cg_rt"/rk-managed-* && -d "$cg_own" ]] \
+            || die "managed runtime cgroup '$cg_own' is not an owned subtree of $cg_rt"
+    }
 
-    local t0=$SECONDS
-    until [[ -s "$kc" ]] && "$KUBECTL" --kubeconfig="$kc" get --raw /readyz >/dev/null 2>&1; do
-        kill -0 "$server_pid" 2>/dev/null || die "server exited during startup"
-        (( SECONDS - t0 < 90 )) || die "timed out waiting for /readyz"
+    # Asserts nothing of the pod/runtime survived a server exit: no runtime or
+    # container processes, no cgroups under the rt parent, no mounts under the
+    # data dir or runtime dir (overlays, netns pins), no veths, no IP leases.
+    assert_nothing_left() { # <what>
         sleep 0.2
-    done
-    pass "/readyz = ok after $((SECONDS - t0))s ($(grep -m1 'ready in' "$WORK/server.log" || true))"
+        if pgrep -x 'rustkube-anchor|rustkube-rt|rustkube-launch|busybox' >/dev/null; then
+            ps -eo pid,ppid,comm,args >&2; die "$1: leaked runtime/container processes"
+        fi
+        if find "$cg_rt" -mindepth 1 -type d 2>/dev/null | grep -q .; then
+            find "$cg_rt" -mindepth 1 -type d >&2; die "$1: leaked cgroups under $cg_rt"
+        fi
+        if grep -E " ($data|$run)/" /proc/self/mountinfo >&2; then
+            die "$1: leaked mounts (overlay / netns pin) under $data or $run"
+        fi
+        if [[ -d "$run/sandboxes" ]] && find "$run/sandboxes" -mindepth 1 | grep -q .; then
+            find "$run/sandboxes" -mindepth 1 >&2; die "$1: leaked sandbox dirs (netns pins)"
+        fi
+        if ip -o link show master "$CNI_BRIDGE" 2>/dev/null | grep -q .; then
+            ip -o link show master "$CNI_BRIDGE" >&2; die "$1: leaked veths on $CNI_BRIDGE"
+        fi
+        if ip -o link show | grep -v -E ": (lo|$CNI_BRIDGE)[:@]" | grep -q .; then
+            ip -o link show >&2; die "$1: leaked links"
+        fi
+        if find "$WORK/cni/ipam/$CNI_NET" -name '10.*' 2>/dev/null | grep -q .; then
+            ls -la "$WORK/cni/ipam/$CNI_NET" >&2; die "$1: leaked host-local IP leases"
+        fi
+    }
 
-    until [[ "$("$KUBECTL" --kubeconfig="$kc" get node "$NODE_NAME" \
-            -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == "True" ]]; do
-        (( SECONDS - t0 < 90 )) || die "timed out waiting for Node Ready"
-        sleep 0.2
-    done
+    start_server initial
     "$KUBECTL" --kubeconfig="$kc" get nodes -o wide | tee "$ev/kubectl-get-nodes.txt" >&2
-    pass "Node $NODE_NAME Ready"
+    pass "Node $NODE_NAME Ready (runtime cgroup $cg_own)"
 
     # Client cert / CA from the generated admin kubeconfig for raw HTTPS GETs.
     python3 - "$kc" "$WORK/tls" <<'PY'
@@ -193,9 +255,29 @@ PY
         curl -sS --cacert "$WORK/tls/ca.crt" --cert "$WORK/tls/client.crt" --key "$WORK/tls/client.key" \
             -o "$2" -w '%{http_code}' "https://127.0.0.1:$API_PORT$1"
     }
+    pod_json="$WORK/pod.json"
+    wait_pod_running() { # <timeout-s>
+        local t0=$SECONDS code
+        while :; do
+            code=$(api_get "/api/v1/namespaces/default/pods/$POD_NAME" "$pod_json" || true)
+            if [[ "$code" == 200 ]] && python3 - "$pod_json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1]))
+cs = (p.get("status", {}).get("containerStatuses") or [{}])[0]
+sys.exit(0 if p.get("status", {}).get("phase") == "Running" and cs.get("ready") else 1)
+PY
+            then break; fi
+            (( SECONDS - t0 < $1 )) || { cat "$pod_json" >&2; die "pod did not reach Running+ready in $1s"; }
+            sleep 0.25
+        done
+        pass "pod Running+ready after $((SECONDS - t0))s"
+    }
+    container_pid() {
+        pgrep -f '^/bin/busybox httpd -f -v -p 8080' | head -n1 || true
+    }
 
     # ---- Create the pod with real kubectl ----
-    cat > "$WORK/pod.yaml" <<EOF
+    cat > "$WORK/pod.yaml" <<POD
 apiVersion: v1
 kind: Pod
 metadata:
@@ -213,23 +295,9 @@ spec:
     command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/www"]
     ports:
     - containerPort: 8080
-EOF
+POD
     "$KUBECTL" --kubeconfig="$kc" apply -f "$WORK/pod.yaml" >&2
-    t0=$SECONDS
-    local pod_json="$WORK/pod.json" code
-    while :; do
-        code=$(api_get "/api/v1/namespaces/default/pods/$POD_NAME" "$pod_json" || true)
-        if [[ "$code" == 200 ]] && python3 - "$pod_json" <<'PY'
-import json, sys
-p = json.load(open(sys.argv[1]))
-cs = (p.get("status", {}).get("containerStatuses") or [{}])[0]
-sys.exit(0 if p.get("status", {}).get("phase") == "Running" and cs.get("ready") else 1)
-PY
-        then break; fi
-        (( SECONDS - t0 < 120 )) || { cat "$pod_json" >&2; die "pod did not reach Running+ready in 120s"; }
-        sleep 0.25
-    done
-    pass "pod Running+ready after $((SECONDS - t0))s"
+    wait_pod_running 120
 
     # ---- EC2: status via HTTPS GET (admin client cert) ----
     cp "$pod_json" "$ev/pod.json"
@@ -271,19 +339,27 @@ PY
 
     # ---- EC1: real process, namespaces, cgroup, CNI wiring, reachability ----
     local cpid
-    cpid=$(pgrep -f '^/bin/busybox httpd -f -v -p 8080' | head -n1 || true)
+    cpid=$(container_pid)
     [[ -n "$cpid" ]] || die "container process (busybox httpd) not found"
-    local ns
+    local ns cns hns
     for ns in net pid mnt uts ipc; do
-        [[ "$(readlink "/proc/$cpid/ns/$ns")" != "$(readlink "/proc/self/ns/$ns")" ]] \
-            || die "container pid $cpid shares the host $ns namespace"
+        cns=$(readlink "/proc/$cpid/ns/$ns" 2>/dev/null || true)
+        hns=$(readlink "/proc/self/ns/$ns" 2>/dev/null || true)
+        [[ -n "$cns" && -n "$hns" ]] \
+            || die "cannot read the $ns namespace of pid $cpid ('$cns') or of the harness ('$hns')"
+        [[ "$cns" != "$hns" ]] || die "container pid $cpid shares the host $ns namespace ($cns)"
     done
     local ccg
     ccg=$(cut -d: -f3 "/proc/$cpid/cgroup")
-    [[ "/sys/fs/cgroup$ccg" == "$cg_rt"/* ]] || die "container cgroup $ccg not under $cg_rt"
+    [[ "/sys/fs/cgroup$ccg" == "$cg_own"/* ]] || die "container cgroup $ccg not under the owned subtree $cg_own"
     [[ "$(cat "/proc/$cpid/root/www/index.html" 2>/dev/null)" == "$MARKER" ]] \
         || die "container rootfs is not the pulled image"
-    pass "container pid=$cpid in own net/pid/mnt/uts/ipc namespaces, cgroup=$ccg, rootfs=OCI image"
+    # The container must never keep the launcher's (host) supplementary groups.
+    local cgroups_line
+    cgroups_line=$(awk '/^Groups:/{ $1=""; print }' "/proc/$cpid/status" | xargs)
+    [[ -z "$cgroups_line" || "$cgroups_line" == 0 ]] \
+        || die "container pid $cpid holds supplementary groups '$cgroups_line'"
+    pass "container pid=$cpid in own net/pid/mnt/uts/ipc namespaces, cgroup=$ccg, rootfs=OCI image, groups='$cgroups_line'"
     local veths
     veths=$(ip -o link show master "$CNI_BRIDGE" | awk -F': ' '{print $2}' | cut -d@ -f1)
     [[ -n "$veths" ]] || die "no veth attached to $CNI_BRIDGE"
@@ -310,6 +386,43 @@ PY
     done
     pass "zero k3s/containerd/runc/crun/etcd/kubelet processes; runtime = rustkube-anchor + rustkube-rt"
 
+    # ---- EC5: SIGTERM with a LIVE pod -> owned sandbox torn down, nothing left ----
+    stop_server TERM 60
+    (( server_rc == 0 )) || die "server exited with $server_rc on SIGTERM with a live pod"
+    ! kill -0 "$cpid" 2>/dev/null || die "container pid $cpid survived SIGTERM"
+    assert_nothing_left "SIGTERM with a live pod"
+    grep -E 'runtime stopped|stopped$' "$server_log" >&2 || true
+    pass "SIGTERM with live pod: exit 0; CNI DEL + netns unpin + overlay unmount + cgroups released; zero veths/leases/pins/mounts/cgroups/processes"
+
+    # ---- EC5b: the Pod object survived; a restarted server recreates it ----
+    start_server restart
+    # The API still shows the pre-shutdown status: wait for a NEW container
+    # process (EC5 proved the old one is gone) that is Running+ready and serving.
+    local t0=$SECONDS new_uid new_cid
+    while :; do
+        if [[ "$(api_get "/api/v1/namespaces/default/pods/$POD_NAME" "$pod_json" || true)" == 200 ]]; then
+            read -r new_uid new_cid pod_ip < <(python3 - "$pod_json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1])); st = p.get("status", {})
+cs = (st.get("containerStatuses") or [{}])[0]
+ok = st.get("phase") == "Running" and cs.get("ready") and (cs.get("state", {}).get("running"))
+print(p["metadata"]["uid"], cs.get("containerID") if ok else "-", st.get("podIP") or "-")
+PY
+            )
+            [[ "$new_uid" == "$pod_uid" ]] || die "pod UID changed across restart ($pod_uid -> $new_uid)"
+            if [[ "$new_cid" != - && "$pod_ip" != - && -n "$(container_pid)" ]] \
+                && body=$(curl -fsS --max-time 2 "http://$pod_ip:8080/" 2>/dev/null); then
+                break
+            fi
+        fi
+        (( SECONDS - t0 < 120 )) || { cat "$pod_json" >&2; die "pod not recreated after restart"; }
+        sleep 0.25
+    done
+    [[ "$body" == "$MARKER" ]] || die "unexpected body from recreated pod: $body"
+    cpid=$(container_pid)
+    [[ -n "$cpid" ]] || die "recreated container process not found"
+    pass "restart: Pod $POD_NAME (uid $pod_uid) recreated after $((SECONDS - t0))s: new container process ($new_cid) Running at $pod_ip, HTTP GET OK"
+
     # ---- EC4a: kubectl delete pod -> clean pod teardown ----
     "$KUBECTL" --kubeconfig="$kc" delete pod "$POD_NAME" --wait=true --timeout=90s >&2
     t0=$SECONDS
@@ -323,10 +436,10 @@ PY
         || [[ -e "$WORK/cni/ipam/$CNI_NET/$pod_ip" ]] \
         || [[ -e "$run/sandboxes/$pod_uid" ]] \
         || grep -q " $data/kubelet-rt/" /proc/self/mountinfo \
-        || find "$cg_rt" -mindepth 1 -type d 2>/dev/null | grep -q .; do
+        || find "$cg_own" -mindepth 1 -type d 2>/dev/null | grep -q .; do
         (( SECONDS - t0 < 30 )) || {
             ip -o link show master "$CNI_BRIDGE" >&2; ls -la "$WORK/cni/ipam/$CNI_NET" "$run/sandboxes" >&2 || true
-            grep " $data/" /proc/self/mountinfo >&2 || true; find "$cg_rt" -mindepth 1 -type d >&2 || true
+            grep " $data/" /proc/self/mountinfo >&2 || true; find "$cg_own" -mindepth 1 -type d >&2 || true
             die "pod resources not released after delete"
         }
         sleep 0.2
@@ -335,24 +448,31 @@ PY
     pass "kubectl delete pod: 404, container exited, veth + IP lease + netns pin + overlay + cgroup released"
 
     # ---- EC4b: SIGTERM -> exit 0, no leaked runtime processes ----
-    kill -TERM "$server_pid"
-    local src=0
-    wait "$server_pid" || src=$?
-    server_pid=""
-    (( src == 0 )) || die "server exited with $src on SIGTERM"
-    sleep 0.2
-    if pgrep -x 'rustkube-anchor|rustkube-rt|rustkube-launch|busybox' >/dev/null; then
-        ps -eo pid,ppid,comm,args >&2; die "leaked runtime/container processes after shutdown"
-    fi
-    if find "$cg_rt" -mindepth 1 -type d 2>/dev/null | grep -q .; then
-        die "leaked cgroups under $cg_rt"
-    fi
-    if grep -q " $data/" /proc/self/mountinfo; then
-        grep " $data/" /proc/self/mountinfo >&2; die "leaked mounts under $data"
-    fi
-    ip -o link show | grep -v -E ": (lo|$CNI_BRIDGE)[:@]" | grep -q . && { ip -o link show >&2; die "leaked links"; }
-    grep -E 'runtime stopped|stopped$' "$WORK/server.log" >&2 || true
+    stop_server TERM 60
+    (( server_rc == 0 )) || die "server exited with $server_rc on SIGTERM"
+    assert_nothing_left "SIGTERM"
+    grep -E 'runtime stopped|stopped$' "$server_log" >&2 || true
     pass "SIGTERM: rustkube-server-single exit 0, zero rustkube-anchor/-rt/-launch/container processes, zero leaked cgroups/mounts/veths"
+
+    # ---- EC6: kill -9 rustkube-anchor mid-serve -> coordinated non-zero exit ----
+    start_server anchor-kill
+    local apid
+    apid=$(pgrep -x rustkube-anchor | head -n1)
+    [[ -n "$apid" ]] || die "rustkube-anchor not running"
+    kill -KILL "$apid"
+    t0=$SECONDS
+    while [[ -e "/proc/$server_pid" && "$(awk '{print $3}' "/proc/$server_pid/stat" 2>/dev/null)" != Z ]]; do
+        (( SECONDS - t0 < 60 )) || die "server kept running after rustkube-anchor was killed"
+        sleep 0.2
+    done
+    local took=$((SECONDS - t0))
+    stop_server TERM 5
+    (( server_rc != 0 )) || die "server exited 0 after its runtime died"
+    grep -q 'rustkube-anchor .* exited unexpectedly' "$server_log" \
+        || { tail -n 30 "$server_log" >&2; die "no anchor-death diagnostic in the server log"; }
+    assert_nothing_left "anchor kill"
+    pass "kill -9 rustkube-anchor: server shut down in order and exited $server_rc after ${took}s, nothing left"
+
     kill "$reg_pid" 2>/dev/null || true; wait "$reg_pid" 2>/dev/null || true; reg_pid=""
     trap - EXIT
 }
@@ -392,14 +512,20 @@ capability_report() {
 }
 
 # ---- isolation mode ----
-mode=""
+mode="" userns_map=()
 if [[ "$(id -u)" == 0 ]]; then
     mode=root
-elif unshare --user --map-root-user --net --mount true 2>/dev/null; then
-    mode=rootless
+elif unshare --user --map-auto --map-root-user --net --mount \
+        sh -c '[ "$(cat /proc/self/setgroups)" = allow ]' 2>/dev/null; then
+    # newuidmap/newgidmap mapping: setgroups(2) allowed, so the launcher can
+    # drop the host's supplementary groups for the container.
+    mode=rootless userns_map=(--map-auto --map-root-user)
+elif [[ "$(id -G | wc -w)" == 1 ]] && unshare --user --map-root-user --net --mount true 2>/dev/null; then
+    # setgroups=deny, but there are no supplementary groups to leak.
+    mode=rootless userns_map=(--map-root-user)
 else
     capability_report
-    msg="needs root or unprivileged user namespaces (real namespaces, veth/bridge and cgroups are required; no fake runtime)"
+    msg="needs root, or unprivileged user namespaces with newuidmap/newgidmap (/etc/subuid,subgid) when the user has supplementary groups (real namespaces, veth/bridge and cgroups are required; no fake runtime)"
     if [[ "${RK_REQUIRE_PRIVILEGED:-0}" == 1 ]]; then die "$msg"; fi
     echo "SKIP [first-pod] $msg" >&2
     exit 77
@@ -450,42 +576,82 @@ if "$KUBECTL" version --client 2>/dev/null | grep -q '+k3s'; then
 fi
 
 # ---- stock CNI plugins (containernetworking/plugins; not part of K3s) ----
-if [[ -z "${CNI_BIN_DIR:-}" ]]; then
-    if [[ -x /opt/cni/bin/bridge && -x /opt/cni/bin/host-local ]]; then
-        CNI_BIN_DIR=/opt/cni/bin
-    else
-        [[ "$(uname -m)" == x86_64 ]] || die "set CNI_BIN_DIR (pinned plugin download is amd64-only)"
-        tgz="$cache/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz"
-        fetch_pinned "https://github.com/containernetworking/plugins/releases/download/$CNI_PLUGINS_VERSION/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz" \
-            "$CNI_PLUGINS_SHA256_AMD64" "$tgz"
-        CNI_BIN_DIR="$cache/cni-plugins-$CNI_PLUGINS_VERSION"
-        if [[ ! -x "$CNI_BIN_DIR/bridge" ]]; then
-            mkdir -p "$CNI_BIN_DIR"; tar -xzf "$tgz" -C "$CNI_BIN_DIR" ./bridge ./host-local ./loopback
-        fi
-    fi
+# Default: the pinned archive, sha256-verified on EVERY run (fetch_pinned) and
+# extracted into a fresh per-run directory below. CNI_BIN_DIR is an explicit,
+# unverified opt-in override (never an implicit /opt/cni/bin).
+cni_tgz=""
+if [[ -n "${CNI_BIN_DIR:-}" ]]; then
+    log "note: using unverified CNI plugins from CNI_BIN_DIR=$CNI_BIN_DIR (explicit override)"
+    for p in bridge host-local; do [[ -x "$CNI_BIN_DIR/$p" ]] || die "missing CNI plugin $CNI_BIN_DIR/$p"; done
+else
+    [[ "$(uname -m)" == x86_64 ]] || die "set CNI_BIN_DIR (pinned plugin download is amd64-only)"
+    cni_tgz="$cache/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz"
+    fetch_pinned "https://github.com/containernetworking/plugins/releases/download/$CNI_PLUGINS_VERSION/cni-plugins-linux-amd64-$CNI_PLUGINS_VERSION.tgz" \
+        "$CNI_PLUGINS_SHA256_AMD64" "$cni_tgz"
 fi
-for p in bridge host-local; do [[ -x "$CNI_BIN_DIR/$p" ]] || die "missing CNI plugin $CNI_BIN_DIR/$p"; done
 
 # ---- tools used inside ----
 for t in python3 curl ip nsenter pgrep unshare; do command -v "$t" >/dev/null || die "missing tool: $t"; done
+
+BUSYBOX="${BUSYBOX:-$(command -v busybox || true)}"
+[[ -n "$BUSYBOX" ]] || die "static busybox required for the hermetic image (set BUSYBOX=)"
+
+# ---- cleanup: armed BEFORE the work dir exists and before the first cgroup
+# mutation; restores the harness to the cgroup it started in ----
+WORK=""
+orig_cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+CG_BASE="" cg_created=""
+outer_cleanup() {
+    local rc=$?
+    set +e
+    if [[ -n "$CG_BASE" && -d "$CG_BASE" ]]; then
+        # Leave our subtree first (root: back to where we started; rootless: the
+        # delegated scope itself cannot hold processes once it delegates, and
+        # systemd collects it after we exit).
+        [[ "$mode" == root ]] && echo $$ > "$orig_cg/cgroup.procs"
+        # Any (failed run's) leftovers below the rt parent, deepest first.
+        find "$CG_BASE" -depth -mindepth 1 -type d ! -path "$CG_BASE/harness" -exec rmdir {} \; 2>/dev/null
+        [[ "$mode" == root ]] && rmdir "$CG_BASE/harness" 2>/dev/null
+        [[ -n "$cg_created" ]] && rmdir "$CG_BASE" 2>/dev/null
+    fi
+    if [[ -z "$WORK" ]]; then
+        :
+    elif (( rc == 0 )) && [[ "${RK_FIRST_POD_KEEP:-0}" != 1 ]]; then
+        # Overlay upper dirs written as namespaced root may need the namespace to delete.
+        rm -rf "$WORK" 2>/dev/null \
+            || unshare --user "${userns_map[@]}" rm -rf "$WORK" 2>/dev/null \
+            || log "note: could not fully remove $WORK"
+    else
+        log "work dir kept: $WORK"
+    fi
+    return "$rc"
+}
+trap outer_cleanup EXIT
 
 # ---- work dir + image ----
 work_root="${RK_FIRST_POD_WORK:-$repo_root/target/first-pod-single-node}"
 mkdir -p "$work_root"
 WORK=$(mktemp -d "$work_root/run-XXXXXX")
-BUSYBOX="${BUSYBOX:-$(command -v busybox || true)}"
-[[ -n "$BUSYBOX" ]] || die "static busybox required for the hermetic image (set BUSYBOX=)"
+if [[ -n "$cni_tgz" ]]; then
+    # Re-verify right before use, then extract into this run's own directory.
+    echo "$CNI_PLUGINS_SHA256_AMD64  $cni_tgz" | sha256sum -c --status || die "sha256 mismatch for $cni_tgz"
+    CNI_BIN_DIR="$WORK/cni-bin"
+    mkdir "$CNI_BIN_DIR"
+    tar -xzf "$cni_tgz" -C "$CNI_BIN_DIR" ./bridge ./host-local ./loopback
+    for p in bridge host-local; do [[ -x "$CNI_BIN_DIR/$p" ]] || die "missing CNI plugin $CNI_BIN_DIR/$p"; done
+fi
 IMAGE_DIR="$WORK/image"
 python3 "$script_dir/oci_registry.py" build --busybox "$BUSYBOX" --out "$IMAGE_DIR" --marker "$MARKER" >/dev/null
 ALLOW_VOLATILE_WAL=""
 case "$(stat -fc %T "$WORK")" in tmpfs|ramfs) ALLOW_VOLATILE_WAL=1 ;; esac
 
-# ---- cgroup base ----
+# ---- cgroup base (the EXIT trap above is already armed) ----
 if [[ "$mode" == root ]]; then
     CG_BASE="/sys/fs/cgroup/rk-first-pod-$$"
     mkdir "$CG_BASE"
+    cg_created=1
 else
-    CG_BASE="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+    CG_BASE="$orig_cg"
 fi
 mkdir -p "$CG_BASE/harness"
 echo $$ > "$CG_BASE/harness/cgroup.procs"
@@ -495,29 +661,9 @@ grep -qw memory "$CG_BASE/cgroup.subtree_control" && grep -qw pids "$CG_BASE/cgr
 
 links_before=$(ip -o link show | awk -F': ' '{print $2}' | sort)
 
-outer_cleanup() {
-    local rc=$?
-    set +e
-    if [[ "$mode" == root ]]; then
-        echo $$ > /sys/fs/cgroup/cgroup.procs
-        find "$CG_BASE" -depth -mindepth 1 -type d -exec rmdir {} \; 2>/dev/null
-        rmdir "$CG_BASE" 2>/dev/null
-    fi
-    if (( rc == 0 )) && [[ "${RK_FIRST_POD_KEEP:-0}" != 1 ]]; then
-        # Overlay upper dirs written as namespaced root may need the namespace to delete.
-        rm -rf "$WORK" 2>/dev/null \
-            || unshare --user --map-root-user rm -rf "$WORK" 2>/dev/null \
-            || log "note: could not fully remove $WORK"
-    else
-        log "work dir kept: $WORK"
-    fi
-    return "$rc"
-}
-trap outer_cleanup EXIT
-
 log "mode=$mode bin=$BIN kubectl=$("$KUBECTL" version --client 2>/dev/null | head -n1) cni=$CNI_BIN_DIR work=$WORK"
 ns_args=(--net --mount --pid --fork --mount-proc --propagation private)
-[[ "$mode" == rootless ]] && ns_args=(--user --map-root-user "${ns_args[@]}")
+[[ "$mode" == rootless ]] && ns_args=(--user "${userns_map[@]}" "${ns_args[@]}")
 export WORK BIN KUBECTL CNI_BIN_DIR CG_BASE IMAGE_DIR ALLOW_VOLATILE_WAL
 unshare "${ns_args[@]}" bash "$self" __inner
 

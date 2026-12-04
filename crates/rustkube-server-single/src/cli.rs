@@ -38,12 +38,14 @@ Options:
   --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
   --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
-  --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock)
+  --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
+                               --spawn-runtime its directory must be a dedicated 0700 dir
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
   --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
                                every container, on shutdown)
   --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
-  --rt-cgroup-parent <PATH>    cgroup v2 parent for pod leaves (default: /sys/fs/cgroup/rustkube)
+  --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); the server
+                               creates and owns <PATH>/rk-managed-<pid>-<nonce> for its pods
   --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
@@ -126,6 +128,19 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
     Ok(())
 }
 
+/// A boolean switch: bare `--flag` (or `--flag=true`) enables it and
+/// `--flag=false` disables it; any other inline value is rejected (so
+/// `--spawn-runtime=false` can never silently enable managed mode).
+fn bool_switch(flag: &str, inline_val: Option<&str>) -> Result<bool, ServerError> {
+    match inline_val {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(v) => Err(err_config(format!(
+            "invalid value {v:?} for {flag} (expected `{flag}`, `{flag}=true` or `{flag}=false`)"
+        ))),
+    }
+}
+
 /// Parses command-line arguments (excluding argv[0]).
 ///
 /// # Errors
@@ -164,16 +179,29 @@ where
             Some((k, v)) if k.starts_with("--") => (k, Some(v)),
             _ => (arg.as_str(), None),
         };
+        let switch = || bool_switch(flag, inline_val);
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
-            "--single-node" => state.single_node = true,
-            "--ephemeral" => state.cfg.storage = StorageMode::Ephemeral,
-            "--no-metrics" => state.cfg.metrics_bind_addr = None,
-            "--fake-runtime" => state.fake_runtime = true,
-            "--spawn-runtime" => spawn_runtime = true,
-            "--wal-fdatasync" => state.cfg.wal.sync = WalSync::Fdatasync,
-            "--allow-volatile-wal" => state.cfg.wal.allow_volatile = true,
+            "--single-node" => state.single_node = switch()?,
+            "--ephemeral" => {
+                if switch()? {
+                    state.cfg.storage = StorageMode::Ephemeral;
+                }
+            }
+            "--no-metrics" => {
+                if switch()? {
+                    state.cfg.metrics_bind_addr = None;
+                }
+            }
+            "--fake-runtime" => state.fake_runtime = switch()?,
+            "--spawn-runtime" => spawn_runtime = switch()?,
+            "--wal-fdatasync" => {
+                if switch()? {
+                    state.cfg.wal.sync = WalSync::Fdatasync;
+                }
+            }
+            "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
             _ => {
                 let value = match inline_val {
                     Some(v) => v.to_owned(),
@@ -312,6 +340,54 @@ mod tests {
         assert!(
             parse_args(["server", "--single-node", "--insecure-registry", "http://x"]).is_err()
         );
+    }
+
+    #[test]
+    fn boolean_switches_parse_inline_true_false_and_reject_other_values() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(cfg) = parse(&["--spawn-runtime=false"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(
+            cfg.managed_runtime.is_none(),
+            "=false must NOT enable managed mode"
+        );
+        let Command::RunSingleNode(cfg) = parse(&["--spawn-runtime=true"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_some());
+        let Command::RunSingleNode(cfg) = parse(&["--spawn-runtime"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_some());
+        for bad in [
+            "--spawn-runtime=no",
+            "--spawn-runtime=",
+            "--spawn-runtime=0",
+            "--fake-runtime=yes",
+        ] {
+            let err = parse(&[bad]).unwrap_err();
+            assert!(err.message().contains("invalid value"), "{bad}: {err}");
+        }
+        // `=false` on a later flag overrides an earlier enable.
+        let Command::RunSingleNode(cfg) =
+            parse(&["--spawn-runtime", "--spawn-runtime=false"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_none());
+        assert!(parse_args(["server", "--single-node=false"]).is_err());
+        let Command::RunSingleNode(cfg) =
+            parse(&["--ephemeral=false", "--fake-runtime=true"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.storage, ServerConfig::new("/x").storage);
+        assert_eq!(cfg.runtime, RuntimeMode::Fake);
     }
 
     #[test]

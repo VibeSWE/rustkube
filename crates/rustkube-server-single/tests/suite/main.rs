@@ -6106,6 +6106,123 @@ async fn r7_p1_4_shutdown_readiness_is_terminal_against_concurrent_bringup() {
 // documents (`kubectl apply` client-side validation).
 // ---------------------------------------------------------------------------
 
+/// HTTP/2 over mTLS with ALPN `h2`: `HEAD` returns the response head and
+/// whether the stream ended with the HEADERS frame (zero DATA frames).
+async fn h2_head_exchange(
+    addr: SocketAddr,
+    path: &str,
+    ca_pem: &str,
+    client_cert_pem: (&str, &str),
+) -> (u16, hyper::HeaderMap, bool, Bytes) {
+    use http_body::Body as _;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in rk_authn::decode_pem_all(ca_pem, "CERTIFICATE").unwrap() {
+        roots.add(CertificateDer::from(der)).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        rk_authn::decode_pem_all(client_cert_pem.0, "CERTIFICATE")
+            .unwrap()
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+    let key = rk_authn::decode_pem_single_secret(client_cert_pem.1, "PRIVATE KEY").unwrap();
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            certs,
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+        )
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = Box::pin(hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(tls),
+    ))
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ignored = conn.await;
+    });
+    let req = Request::builder()
+        .method("HEAD")
+        .uri(format!("https://localhost:{}{path}", addr.port()))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
+        .await
+        .expect("HEAD response head")
+        .unwrap();
+    assert_eq!(resp.version(), http::Version::HTTP_2);
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let ended_with_headers = resp.body().is_end_stream();
+    let body = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+        .await
+        .expect("HEAD body must end immediately, never stream")
+        .unwrap()
+        .to_bytes();
+    (status, headers, ended_with_headers, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_pod_https_h2_head_watch_sends_headers_only_and_never_streams() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "head-watch-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+    let addr = handle.local_addr();
+
+    for _ in 0..3 {
+        let (code, headers, ended_with_headers, body) = Box::pin(h2_head_exchange(
+            addr,
+            "/api/v1/namespaces/default/configmaps?watch=true",
+            &kc.ca_cert_pem,
+            creds,
+        ))
+        .await;
+        assert_eq!(code, 200, "{headers:?}");
+        let ct = headers
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        assert!(ct.starts_with("application/json"), "content-type {ct:?}");
+        assert_eq!(
+            headers.get("cache-control").map(|v| v.to_str().unwrap()),
+            Some("no-cache, private")
+        );
+        assert!(
+            ended_with_headers,
+            "HEAD watch must END_STREAM on HEADERS (zero DATA frames): {headers:?}"
+        );
+        assert!(body.is_empty());
+        assert!(headers.get("content-length").is_none(), "{headers:?}");
+    }
+    // A real GET watch over the same server still streams.
+    let (code, _) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=1",
+        &kc.ca_cert_pem,
+        Some(creds),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    handle.shutdown().await.unwrap();
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_pod_https_forwards_content_encoding_etag_304_and_head() {
     let dir = TempDir::new().unwrap();
@@ -6199,4 +6316,154 @@ async fn first_pod_https_forwards_content_encoding_etag_304_and_head() {
     );
 
     handle.shutdown().await.unwrap();
+}
+
+/// Fake `rustkube-anchor` / `rustkube-rt` (Python via an absolute-path
+/// shebang, so `comm` is the script name) + empty `rustkube-launch`; `None`
+/// without `python3`. The fake rt serves `<run-dir>/rt.sock`.
+fn fake_runtime_bin_dir(dir: &std::path::Path) -> Option<PathBuf> {
+    let py = ["/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3"]
+        .into_iter()
+        .map(std::path::Path::new)
+        .find(|p| p.is_file())?;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let anchor = format!(
+        "#!{}\nimport subprocess, sys, time\n\
+         subprocess.Popen(sys.argv[sys.argv.index('--') + 1:])\n\
+         while True:\n    time.sleep(3600)\n",
+        py.display()
+    );
+    let rt = format!(
+        "#!{}\nimport os, socket, sys\n\
+         path = os.path.join(sys.argv[sys.argv.index('--run-dir') + 1], 'rt.sock')\n\
+         try:\n    os.unlink(path)\nexcept FileNotFoundError:\n    pass\n\
+         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n\
+         s.bind(path)\ns.listen(16)\n\
+         while True:\n    c, _ = s.accept()\n    c.close()\n",
+        py.display()
+    );
+    for (name, body) in [
+        ("rustkube-anchor", anchor.as_str()),
+        ("rustkube-rt", rt.as_str()),
+        ("rustkube-launch", ""),
+    ] {
+        let p = bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    Some(bin)
+}
+
+/// P1-5 (first-pod R1): `rustkube-server-single --spawn-runtime` supervises
+/// its anchor continuously — killing the anchor after the runtime came up
+/// makes the server shut down in order and exit NON-zero, with the owned
+/// cgroup subtree reaped and no runtime process left behind.
+#[test]
+fn spawn_runtime_server_exits_nonzero_when_its_anchor_dies() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new().unwrap();
+    let Some(bin) = fake_runtime_bin_dir(dir.path()) else {
+        return;
+    };
+    let cg_parent = dir.path().join("cg");
+    std::fs::create_dir_all(cg_parent.join("sibling")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args([
+            "server",
+            "--single-node",
+            "--spawn-runtime",
+            "--ephemeral",
+            "--no-metrics",
+        ])
+        .arg("--bind-addr=127.0.0.1:0")
+        .arg(format!("--data-dir={}", dir.path().join("data").display()))
+        .arg(format!(
+            "--runtime-socket={}",
+            dir.path().join("run/rt.sock").display()
+        ))
+        .arg(format!("--runtime-bin-dir={}", bin.display()))
+        .arg(format!("--rt-cgroup-parent={}", cg_parent.display()))
+        .arg(format!(
+            "--cni-conf-dir={}",
+            dir.path().join("cni").display()
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let ready = loop {
+        line.clear();
+        if out.read_line(&mut line).unwrap() == 0 {
+            child.kill().ok();
+            panic!(
+                "server exited before the runtime was ready: {:?}",
+                child.wait_with_output()
+            );
+        }
+        if line.contains("runtime ready") {
+            break line.clone();
+        }
+    };
+    let field = |k: &str| {
+        ready
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(k))
+            .unwrap_or_else(|| panic!("{k} missing in {ready:?}"))
+            .to_owned()
+    };
+    let anchor: i32 = field("pid=").parse().unwrap();
+    let rt_pid: i32 = ready
+        .split("rustkube-rt pid=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let owned = PathBuf::from(field("cgroup="));
+    assert_eq!(owned.parent(), Some(cg_parent.as_path()));
+    assert!(owned.is_dir());
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(anchor).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "server did not shut down after its anchor died"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(
+        !status.success(),
+        "must exit non-zero: {status:?}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("rustkube-anchor") && stderr.contains("exited unexpectedly"),
+        "{stderr}"
+    );
+    let rt_alive = std::fs::read_to_string(format!("/proc/{rt_pid}/stat")).is_ok_and(|s| {
+        s.rfind(')')
+            .and_then(|i| s.get(i + 2..i + 3))
+            .is_some_and(|st| st != "Z" && st != "X")
+    });
+    assert!(!rt_alive, "rustkube-rt {rt_pid} outlived the server");
+    assert!(!owned.exists(), "owned cgroup subtree reaped");
+    assert!(
+        cg_parent.join("sibling").is_dir(),
+        "sibling under the shared parent untouched"
+    );
 }

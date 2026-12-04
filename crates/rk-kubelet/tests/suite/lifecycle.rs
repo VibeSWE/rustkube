@@ -7,6 +7,7 @@ use std::time::Duration;
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::WorkerStage;
 use rk_kubelet::fake::ContainerScript;
+use rk_kubelet::runtime::ContainerInfo;
 
 use crate::harness::{Harness, condition, container, pod, status_of, wait_until, waiting_reason};
 
@@ -261,5 +262,55 @@ async fn waiting_reasons_while_creating() {
         condition(&p, "PodReadyToStartContainers").as_deref(),
         Some("False")
     );
+    h.kubelet.shutdown().await;
+}
+
+/// P1-6 (first-pod R1): a process that owns its runtime tears every pod's
+/// runtime state down on shutdown — containers stopped, CNI `DEL`, sandbox
+/// removed — while the Pod object stays in the API and volumes stay in
+/// place, so a restarted kubelet recreates the sandbox.
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
+    let mut h = Harness::start().await;
+    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+
+    // Refused while the kubelet still runs (a live worker could recreate it).
+    assert!(h.kubelet.teardown_all_pods_for_shutdown().await.is_err());
+    assert_eq!(h.rt.sandbox_uids(), core::slice::from_ref(&uid));
+
+    h.kubelet.shutdown().await;
+    // Plain shutdown preserves everything for adoption.
+    assert_eq!(h.rt.sandbox_uids(), core::slice::from_ref(&uid));
+    assert!(h.rt.containers().iter().any(ContainerInfo::is_running));
+    let vol_teardowns = h.vols.teardowns().len();
+
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+    assert!(h.rt.sandbox_uids().is_empty(), "sandbox removed");
+    assert!(
+        h.rt.containers().iter().all(|c| !c.is_running()),
+        "containers stopped"
+    );
+    assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+    assert!(!h.net.attached().contains(&uid), "attachment released");
+    assert_eq!(h.vols.teardowns().len(), vol_teardowns, "volumes kept");
+    let p = h.pod("web").expect("Pod object preserved in the API");
+    assert_eq!(p.metadata.uid, uid);
+    assert!(p.metadata.deletion_timestamp.is_none());
+    // Idempotent: nothing left to tear down.
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 0);
+
+    // A restarted kubelet recreates the pod's sandbox from the API object.
+    h.restart_kubelet().await;
+    wait_until("sandbox recreated", Duration::from_secs(30), || {
+        h.rt.sandbox_uids() == core::slice::from_ref(&uid)
+            && h.rt.containers().iter().any(ContainerInfo::is_running)
+    })
+    .await;
     h.kubelet.shutdown().await;
 }

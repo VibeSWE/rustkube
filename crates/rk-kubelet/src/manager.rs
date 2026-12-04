@@ -6,7 +6,7 @@
 //! The kubelet only talks to the API through [`rk_client_api::RkClient`], so
 //! the same code serves K3s (`Remote`) and RustKube (`Loopback`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -24,7 +24,7 @@ use crate::events::{EventRecorder, EventTarget, EventType, reason};
 use crate::lease::LeaseController;
 use crate::lifecycle::Backoff;
 use crate::node::{NodeHealth, NodeStatusOutcome, NodeStatusReporter, register_node};
-use crate::pod_worker::{cleanup_orphan, run_worker};
+use crate::pod_worker::{cleanup_orphan, run_worker, teardown_pod_runtime};
 use crate::probes::{ProbeEvent, ProbeManager};
 use crate::runtime::{PodNetwork, PodRuntime, RuntimeEvent, RuntimeEventKind};
 use crate::status::StatusManager;
@@ -408,6 +408,73 @@ impl<E: KubeletEnv> Kubelet<E> {
         for t in tasks {
             t.abort();
             let _joined = t.await.is_err();
+        }
+    }
+
+    /// Node-owned-runtime shutdown: after [`Self::shutdown`] (every pod worker
+    /// is joined, so nothing can recreate a sandbox), tears down **every**
+    /// pod the runtime still holds — running containers stopped, CNI `DEL`,
+    /// sandbox stopped and removed (netns unpinned, rootfs overlay unmounted,
+    /// pod cgroup removed) — while the runtime and CNI plugins are still up.
+    ///
+    /// Pod objects are never touched (the API keeps them, so a restarted
+    /// kubelet recreates their sandboxes) and volumes stay in place for the
+    /// restart to reuse. Used when the kubelet's process also owns the
+    /// runtime and is about to stop it: `kill`ing the runtime instead would
+    /// bypass CNI `DEL` and leak veths, IPAM leases, netns pins and mounts.
+    ///
+    /// Every pod is attempted; returns how many were torn down.
+    ///
+    /// # Errors
+    /// Called before [`Self::shutdown`], the sandbox inventory failed, or
+    /// any teardown failed (the first error, after trying all of them).
+    pub async fn teardown_all_pods_for_shutdown(&self) -> Result<usize> {
+        if !*self.shutdown_tx.borrow() {
+            return Err(err(
+                ErrorKind::Invalid,
+                "teardown_all_pods_for_shutdown requires a stopped kubelet (call shutdown first)",
+            ));
+        }
+        let sh = &self.shared;
+        let _serial = sh.sweep_lock.lock().await;
+        let mut uids: BTreeSet<String> = sh
+            .deps
+            .runtime
+            .list_sandboxes()
+            .await?
+            .into_iter()
+            .map(|s| s.pod_uid)
+            .collect();
+        let mut first_err: Option<Error> = None;
+        match sh.deps.runtime.list_leaked_pod_uids().await {
+            Ok(inv) => uids.extend(inv.pod_uids),
+            Err(e) => first_err = Some(e),
+        }
+        let mut done = 0usize;
+        for uid in uids {
+            if !lock(&sh.reaping).insert(uid.clone()) {
+                first_err.get_or_insert_with(|| {
+                    err(
+                        ErrorKind::Runtime,
+                        format!("pod {uid} is already being torn down"),
+                    )
+                });
+                continue;
+            }
+            let claim = Arc::new(ReapClaimGuard {
+                sh: Arc::clone(sh),
+                uid: uid.clone(),
+            });
+            match teardown_pod_runtime(sh, &uid, claim).await {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(done),
         }
     }
 }

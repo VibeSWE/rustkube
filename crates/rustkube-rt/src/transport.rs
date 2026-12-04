@@ -104,14 +104,43 @@ pub fn seqpacket(nonblocking: bool) -> io::Result<OwnedFd> {
     )?)
 }
 
-/// Binds + listens on `path` (a stale socket file is replaced; the socket is `0600`).
+/// Binds + listens on `path` (the socket is `0600`). Only a **stale** socket
+/// (nothing accepts on it) is replaced: a non-socket file, or a socket a live
+/// listener still answers (another runtime), is never unlinked.
 ///
 /// # Errors
-/// `bind`/`listen`/`chmod` failure.
+/// `AlreadyExists` for a non-socket file, `AddrInUse` for a live listener,
+/// else the `bind`/`listen`/`chmod` failure.
 pub fn listen(path: &Path) -> io::Result<OwnedFd> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    use std::os::unix::fs::FileTypeExt as _;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(m) if !m.file_type().is_socket() => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", path.display()),
+            ));
+        }
+        Ok(_) => {
+            // Non-blocking probe: never stalls on a full backlog.
+            let probe = seqpacket(true)?;
+            match rustix::net::connect(&probe, &SocketAddrUnix::new(path)?) {
+                Ok(()) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INPROGRESS) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("{} is served by a live listener", path.display()),
+                    ));
+                }
+                Err(_) => std::fs::remove_file(path).or_else(|e| {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                })?,
+            }
+        }
     }
     let fd = seqpacket(true)?;
     rustix::net::bind(&fd, &SocketAddrUnix::new(path)?)?;
@@ -133,6 +162,30 @@ pub fn connect(path: &Path) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listen_replaces_only_stale_sockets() {
+        let dir = std::env::temp_dir().join(format!("rk-rt-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rt.sock");
+        drop(std::fs::remove_file(&path));
+        // A non-socket file is never unlinked.
+        std::fs::write(&path, b"keep").unwrap();
+        assert_eq!(
+            listen(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+        // A live listener is never displaced.
+        let live = listen(&path).unwrap();
+        assert_eq!(listen(&path).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        // Once it is gone the stale socket is replaced.
+        drop(live);
+        let again = listen(&path).unwrap();
+        drop(again);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn frames_and_fds_roundtrip() {

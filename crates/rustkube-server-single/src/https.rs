@@ -360,8 +360,13 @@ fn full(r: RestResponse) -> Response<ResBody> {
 /// `Content-Length` (no HTTP/2 DATA frame is ever sent).
 fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
     let status = resp.status();
-    if let ResBody::Full(body) = resp.body_mut() {
-        let len = body.take().map_or(0, |b| b.len());
+    // A bodiless response (`304`, or a `HEAD` watch whose `GET` would be an
+    // unbounded stream) gets no `Content-Length`.
+    let len = match resp.body_mut() {
+        ResBody::Full(body) => body.take().map(|b| b.len()),
+        ResBody::Stream(_) => None,
+    };
+    if let Some(len) = len {
         if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
             resp.headers_mut()
                 .insert(CONTENT_LENGTH, HeaderValue::from(len));
@@ -566,7 +571,7 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let accept = header(&req, http::header::ACCEPT).to_owned();
+    let accept = header_list(&req, &http::header::ACCEPT);
     let content_type = header(&req, CONTENT_TYPE).to_owned();
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
     let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
@@ -754,6 +759,19 @@ where
                 reason,
             }
         }
+        // `HEAD` never streams (matches `rk-apiserver`): the watch is dropped
+        // (cancelling it) and only its headers are sent — no `pump` task, no
+        // HTTP/2 DATA frame.
+        RestReply::Watch(w) if method == Method::Head => {
+            let ct = w.content_type;
+            drop(w);
+            HandleOutcome {
+                response: watch_headers(ct, ResBody::Full(None)),
+                identity: Some(identity),
+                status_code: 200,
+                reason: String::new(),
+            }
+        }
         RestReply::Watch(w) => HandleOutcome {
             response: stream_watch(w, shared),
             identity: Some(identity),
@@ -864,7 +882,13 @@ fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<Re
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
     tokio::spawn(pump(w, tx, BOOKMARK_INTERVAL, shared.stop.clone()));
-    let mut resp = Response::new(ResBody::Stream(rx));
+    watch_headers(ct, ResBody::Stream(rx))
+}
+
+/// A `200` watch response carrying `body` (the event stream, or nothing
+/// for `HEAD`).
+fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
+    let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
     resp.headers_mut().insert(

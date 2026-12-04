@@ -1024,10 +1024,11 @@ pub struct IdentityPlan {
     uid: rustix::process::Uid,
     gid: rustix::process::Gid,
     groups: Vec<rustix::process::Gid>,
-    /// Running as root of a user namespace whose `/proc/self/setgroups` is `deny`
-    /// (rootless, single-id mapping): `setgroups(2)` always fails with `EPERM`, so
-    /// it is skipped — allowed only when no supplementary groups were requested
-    /// (same rule as rootless runc).
+    /// `setgroups(2)` cannot be issued: root of a user namespace whose
+    /// `/proc/self/setgroups` is `deny` (rootless, single-id mapping; it always
+    /// fails with `EPERM`) or a non-root launcher. It is skipped ONLY after
+    /// [`check_inherited_groups`] proved the inherited supplementary groups are
+    /// already exactly the requested ones.
     skip_setgroups: bool,
     keep: Option<CapabilitySet>,
     last_cap: u32,
@@ -1038,6 +1039,77 @@ pub struct IdentityPlan {
 #[must_use]
 pub fn setgroups_denied() -> bool {
     std::fs::read_to_string("/proc/self/setgroups").is_ok_and(|s| s.trim() == "deny")
+}
+
+/// The kernel's overflow gid (`/proc/sys/kernel/overflowgid`, normally `65534`):
+/// what `getgroups(2)` reports for a supplementary group that is NOT mapped into
+/// the caller's user namespace (i.e. a host group the process still holds).
+#[must_use]
+pub fn overflow_gid() -> u32 {
+    std::fs::read_to_string("/proc/sys/kernel/overflowgid")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(65_534)
+}
+
+/// Validates the supplementary groups a launcher keeps when `setgroups(2)`
+/// cannot be called (user namespace with `setgroups=deny`, or a non-root
+/// launcher): the process silently keeps `inherited` (`getgroups(2)`), so
+///
+/// * requested groups are accepted only when they are already exactly the
+///   inherited set (the primary `target_gid` is neutral on both sides);
+/// * with nothing requested and `strict` (real containers), ANY inherited group
+///   other than `target_gid` is refused — e.g. a rootless `unshare
+///   --map-root-user` launcher still holds the host's `docker`/`wheel` groups
+///   (shown as `overflow`), which the container must never inherit;
+/// * an inherited `overflow` (unmapped host) group is never acceptable.
+///
+/// `strict == false` ([`Isolation::None`], plain host test processes with no
+/// isolation at all) only enforces the requested-groups rule.
+///
+/// # Errors
+/// `InvalidInput` naming the offending groups.
+pub fn check_inherited_groups(
+    requested: &[u32],
+    inherited: &[u32],
+    target_gid: u32,
+    overflow: u32,
+    strict: bool,
+) -> io::Result<()> {
+    use std::collections::BTreeSet;
+    let req: BTreeSet<u32> = requested
+        .iter()
+        .copied()
+        .filter(|&g| g != target_gid)
+        .collect();
+    let inh: BTreeSet<u32> = inherited
+        .iter()
+        .copied()
+        .filter(|&g| g != target_gid)
+        .collect();
+    if !req.is_empty() {
+        if req != inh || inh.contains(&overflow) {
+            return Err(bad(&format!(
+                "supplementary groups {req:?} need setgroups(2), which is not permitted here \
+                 (user namespace setgroups=deny or non-root launcher); inherited groups are {inh:?}"
+            )));
+        }
+        return Ok(());
+    }
+    if strict && !inh.is_empty() {
+        let unmapped = if inh.contains(&overflow) {
+            format!(" ({overflow} = host groups unmapped in this user namespace)")
+        } else {
+            String::new()
+        };
+        return Err(bad(&format!(
+            "the launcher holds supplementary groups {inh:?}{unmapped} that setgroups(2) cannot \
+             drop here (user namespace setgroups=deny or non-root launcher); the container would \
+             inherit them — run rustkube-rt where setgroups is allowed (e.g. a newuidmap/newgidmap \
+             user namespace: `unshare --map-auto --map-root-user`) or without extra groups"
+        )));
+    }
+    Ok(())
 }
 
 impl IdentityPlan {
@@ -1054,11 +1126,26 @@ impl IdentityPlan {
         if !privileged && (uid != euid || gid != egid) {
             return Err(bad("uid/gid change requires root"));
         }
-        let skip_setgroups = privileged && setgroups_denied();
-        if skip_setgroups && !spec.groups.is_empty() {
-            return Err(bad(
-                "supplementary groups need setgroups(2), which this user namespace denies",
-            ));
+        // Host root (setgroups allowed) always calls setgroups(2) and propagates
+        // its error unchanged; everywhere else the inherited groups must already
+        // be exactly right.
+        let skip_setgroups = !privileged || setgroups_denied();
+        if skip_setgroups {
+            let inherited: Vec<u32> = rustix::process::getgroups()
+                .map_err(|e| {
+                    let e = io::Error::from(e);
+                    io::Error::new(e.kind(), format!("getgroups: {e}"))
+                })?
+                .iter()
+                .map(|g| g.as_raw())
+                .collect();
+            check_inherited_groups(
+                &spec.groups,
+                &inherited,
+                gid,
+                overflow_gid(),
+                spec.iso() == Isolation::Full,
+            )?;
         }
         Ok(Self {
             privileged,
@@ -1604,6 +1691,67 @@ mod tests {
 
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    /// P1-4 (first-pod R1): when setgroups(2) cannot be called, the inherited
+    /// supplementary groups must already be exactly right.
+    #[test]
+    fn inherited_supplementary_groups_are_verified_when_setgroups_is_unavailable() {
+        const OVF: u32 = 65_534;
+        // setgroups=deny, nothing inherited (or only the primary gid): OK.
+        check_inherited_groups(&[], &[], 0, OVF, true).unwrap();
+        check_inherited_groups(&[], &[0, 0], 0, OVF, true).unwrap();
+        // setgroups=deny with extra inherited supplementary groups: rejected,
+        // never silently retained (rootless `--map-root-user` keeps host groups).
+        let e = check_inherited_groups(&[], &[OVF, OVF, 0], 0, OVF, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("unmapped"), "{e}");
+        assert!(check_inherited_groups(&[], &[998], 0, OVF, true).is_err());
+        // setgroups=deny with requested supplementary groups it cannot apply: rejected.
+        let e = check_inherited_groups(&[10], &[], 0, OVF, true).unwrap_err();
+        assert!(e.to_string().contains("need setgroups(2)"), "{e}");
+        assert!(check_inherited_groups(&[10, 20], &[10], 0, OVF, true).is_err());
+        assert!(check_inherited_groups(&[10], &[10, 20], 0, OVF, true).is_err());
+        // Already exactly the requested set (order / duplicates / primary gid neutral): OK.
+        check_inherited_groups(&[20, 10, 10], &[10, 1000, 20], 1000, OVF, true).unwrap();
+        // ... but an unmapped host group is never "exactly" anything.
+        assert!(check_inherited_groups(&[OVF], &[OVF], 0, OVF, true).is_err());
+        // Non-root EUID (plain test processes, Isolation::None) requesting
+        // unapplicable supplementary groups: rejected.
+        assert!(check_inherited_groups(&[10], &[1000], 1000, OVF, false).is_err());
+        assert!(check_inherited_groups(&[10], &[], 1000, OVF, false).is_err());
+        // Isolation::None with nothing requested keeps the host identity as is.
+        check_inherited_groups(&[], &[998, 1000], 1000, OVF, false).unwrap();
+    }
+
+    /// The real `IdentityPlan` of a non-root launcher refuses a supplementary
+    /// group it does not already hold (the EUID != 0 bypass is gone).
+    #[test]
+    fn non_root_identity_plan_rejects_unapplicable_supplementary_groups() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let held: Vec<u32> = rustix::process::getgroups()
+            .unwrap()
+            .iter()
+            .map(|g| g.as_raw())
+            .collect();
+        let foreign = (40_000..u32::MAX).find(|g| !held.contains(g)).unwrap();
+        for iso in [Isolation::None, Isolation::Full] {
+            let spec = LaunchSpec {
+                isolation: Some(iso),
+                groups: vec![foreign],
+                ..LaunchSpec::default()
+            };
+            let e = IdentityPlan::new(&spec).unwrap_err();
+            assert!(e.to_string().contains("need setgroups(2)"), "{iso:?}: {e}");
+        }
+        // Nothing requested, plain host process: unchanged behaviour.
+        let spec = LaunchSpec {
+            isolation: Some(Isolation::None),
+            ..LaunchSpec::default()
+        };
+        IdentityPlan::new(&spec).unwrap();
     }
 
     #[test]
