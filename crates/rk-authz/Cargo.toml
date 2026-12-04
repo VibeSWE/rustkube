@@ -1,0 +1,28 @@
+[package]
+name = "rk-authz"
+description = "Tier 1 (Track 04 §2.3): RBAC snapshot compiler from rbac/v1 objects, ClusterRole aggregationRule resolution, upstream bootstrap policy, lock-free-read SnapshotStore, default-deny AuthorizerChain and SubjectAccessReview / SelfSubjectAccessReview / LocalSubjectAccessReview / SelfSubjectRulesReview evaluators."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 1 → Tier 0/1 only (`cargo xtask dep-lint`): generated API groups, the
+# `Identity` contract, and the hot `rk-authz-eval` kernel. Zero `rk-store-*`:
+# reviews are answered from the compiled snapshot with zero storage reads.
+[dependencies]
+rk-api-meta.workspace = true
+rk-api-rbac.workspace = true
+rk-api-authorization.workspace = true
+rk-authz-eval.workspace = true
+rk-client-api.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite/main.rs"
+
+[lints]
+workspace = true

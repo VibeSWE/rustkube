@@ -1,0 +1,499 @@
+//! Realistic multi-namespace corpus on the bootstrap policy.
+
+use rk_authz::{AuthzRequest, Decision, RbacSnapshot, ResourceAttrs, user_info};
+
+use crate::{identity, realistic_cache};
+
+fn allowed(
+    snap: &RbacSnapshot,
+    who: (&str, &[&str]),
+    verb: &str,
+    ns: &str,
+    attrs: ResourceAttrs<'_>,
+) -> bool {
+    let id = identity(who.0, who.1);
+    let req = AuthzRequest::resource(user_info(&id), verb, ns, attrs);
+    let fast = snap.authorize(&req);
+    assert_eq!(
+        snap.explain(&req).decision,
+        fast,
+        "explain/authorize disagree for {req:?}"
+    );
+    fast == Decision::Allow
+}
+
+fn url_allowed(snap: &RbacSnapshot, who: (&str, &[&str]), verb: &str, path: &str) -> bool {
+    let id = identity(who.0, who.1);
+    snap.allows(&AuthzRequest::non_resource(user_info(&id), verb, path))
+}
+
+const AUTH: &str = "system:authenticated";
+
+#[test]
+fn aggregated_admin_edit_view_per_namespace() {
+    let snap = realistic_cache().compile();
+    let admin = ("alice", &[AUTH, "payments-admins"][..]);
+    let dev = ("dan", &[AUTH, "payments-devs"][..]);
+    let auditor = ("audrey", &[AUTH, "auditors"][..]);
+    let pods = ResourceAttrs::new("", "pods");
+    let deploy = ResourceAttrs::new("apps", "deployments").name("api");
+
+    // view ⊂ edit ⊂ admin, all scoped to `payments`.
+    assert!(allowed(&snap, auditor, "list", "payments", pods));
+    assert!(allowed(
+        &snap,
+        auditor,
+        "get",
+        "search",
+        pods.name("x").subresource("log")
+    ));
+    assert!(!allowed(
+        &snap,
+        auditor,
+        "delete",
+        "payments",
+        pods.name("x")
+    ));
+    assert!(!allowed(
+        &snap,
+        auditor,
+        "get",
+        "payments",
+        ResourceAttrs::new("", "secrets").name("s")
+    ));
+    assert!(allowed(&snap, dev, "patch", "payments", deploy));
+    assert!(allowed(
+        &snap,
+        dev,
+        "create",
+        "payments",
+        ResourceAttrs::new("", "pods").subresource("exec").name("p")
+    ));
+    assert!(allowed(
+        &snap,
+        dev,
+        "get",
+        "payments",
+        ResourceAttrs::new("", "secrets").name("s")
+    ));
+    assert!(!allowed(&snap, dev, "patch", "search", deploy));
+    assert!(!allowed(
+        &snap,
+        dev,
+        "create",
+        "payments",
+        ResourceAttrs::new("rbac.authorization.k8s.io", "rolebindings")
+    ));
+    assert!(allowed(
+        &snap,
+        admin,
+        "create",
+        "payments",
+        ResourceAttrs::new("rbac.authorization.k8s.io", "rolebindings")
+    ));
+    assert!(allowed(
+        &snap,
+        admin,
+        "create",
+        "payments",
+        ResourceAttrs::new("authorization.k8s.io", "localsubjectaccessreviews")
+    ));
+    assert!(!allowed(
+        &snap,
+        admin,
+        "list",
+        "",
+        ResourceAttrs::new("", "nodes")
+    ));
+    assert!(!allowed(
+        &snap,
+        admin,
+        "delete",
+        "",
+        ResourceAttrs::new("", "namespaces").name("payments")
+    ));
+
+    // CRD rules aggregated into view/edit (and transitively admin).
+    let widgets = ResourceAttrs::new("example.com", "widgets").name("w");
+    assert!(allowed(&snap, auditor, "get", "ml", widgets));
+    assert!(!allowed(&snap, auditor, "delete", "ml", widgets));
+    assert!(allowed(&snap, dev, "delete", "payments", widgets));
+    assert!(allowed(&snap, admin, "update", "payments", widgets));
+
+    // Subresource semantics: `pods/status` is view-only; `pods` ≠ `pods/log`.
+    assert!(!allowed(
+        &snap,
+        dev,
+        "update",
+        "payments",
+        ResourceAttrs::new("", "pods")
+            .subresource("status")
+            .name("p")
+    ));
+    assert!(allowed(
+        &snap,
+        dev,
+        "update",
+        "payments",
+        ResourceAttrs::new("apps", "deployments")
+            .subresource("scale")
+            .name("a")
+    ));
+}
+
+#[test]
+fn service_accounts_resource_names_and_cluster_scope() {
+    let snap = realistic_cache().compile();
+    let deployer = (
+        "system:serviceaccount:search:deployer",
+        &[
+            "system:serviceaccounts",
+            "system:serviceaccounts:search",
+            AUTH,
+        ][..],
+    );
+    let app = (
+        "system:serviceaccount:ml:app",
+        &["system:serviceaccounts", AUTH][..],
+    );
+    let cm = ResourceAttrs::new("", "configmaps");
+    // Unqualified SA subject defaults to the RoleBinding namespace.
+    assert!(allowed(
+        &snap,
+        deployer,
+        "update",
+        "search",
+        ResourceAttrs::new("apps", "deployments").name("x")
+    ));
+    assert!(!allowed(
+        &snap,
+        deployer,
+        "update",
+        "ml",
+        ResourceAttrs::new("apps", "deployments").name("x")
+    ));
+    // resourceNames: only `get`/`watch` of the named object, never `list`.
+    assert!(allowed(&snap, app, "get", "ml", cm.name("app-config")));
+    assert!(allowed(&snap, app, "watch", "ml", cm.name("app-config")));
+    assert!(!allowed(&snap, app, "get", "ml", cm.name("other")));
+    assert!(!allowed(&snap, app, "list", "ml", cm));
+    assert!(!allowed(&snap, app, "update", "ml", cm.name("app-config")));
+    // Bootstrap: ServiceAccount issuer discovery + basic-user.
+    assert!(url_allowed(&snap, app, "get", "/openid/v1/jwks"));
+    assert!(allowed(
+        &snap,
+        app,
+        "create",
+        "",
+        ResourceAttrs::new("authorization.k8s.io", "selfsubjectrulesreviews")
+    ));
+    let anon = ("system:anonymous", &["system:unauthenticated"][..]);
+    assert!(url_allowed(&snap, anon, "get", "/healthz"));
+    assert!(url_allowed(&snap, anon, "get", "/version"));
+    assert!(!url_allowed(&snap, anon, "get", "/apis"));
+    assert!(!url_allowed(&snap, anon, "get", "/metrics"));
+    let user = ("u", &[AUTH][..]);
+    assert!(url_allowed(&snap, user, "get", "/apis/apps/v1"));
+    assert!(url_allowed(&snap, user, "get", "/openapi/v3"));
+    assert!(!url_allowed(&snap, user, "post", "/apis"));
+}
+
+#[test]
+fn system_components_and_aggregated_urls() {
+    let snap = realistic_cache().compile();
+    let sched = ("system:kube-scheduler", &[AUTH][..]);
+    assert!(allowed(
+        &snap,
+        sched,
+        "create",
+        "default",
+        ResourceAttrs::new("", "pods")
+            .subresource("binding")
+            .name("p")
+    ));
+    assert!(allowed(
+        &snap,
+        sched,
+        "update",
+        "kube-system",
+        ResourceAttrs::new("coordination.k8s.io", "leases").name("kube-scheduler")
+    ));
+    // Upstream `system::leader-locking-kube-scheduler` grants every lease in
+    // kube-system (leases + leasecandidates, not configmaps) …
+    assert!(allowed(
+        &snap,
+        sched,
+        "update",
+        "kube-system",
+        ResourceAttrs::new("coordination.k8s.io", "leases").name("other")
+    ));
+    assert!(allowed(
+        &snap,
+        sched,
+        "create",
+        "kube-system",
+        ResourceAttrs::new("coordination.k8s.io", "leasecandidates")
+    ));
+    // … but only there.
+    assert!(!allowed(
+        &snap,
+        sched,
+        "update",
+        "default",
+        ResourceAttrs::new("coordination.k8s.io", "leases").name("other")
+    ));
+    assert!(allowed(
+        &snap,
+        sched,
+        "get",
+        "kube-system",
+        ResourceAttrs::new("", "configmaps").name("extension-apiserver-authentication")
+    ));
+    let kcm = ("system:kube-controller-manager", &[AUTH][..]);
+    assert!(allowed(
+        &snap,
+        kcm,
+        "list",
+        "",
+        ResourceAttrs::new("anything.io", "whatever")
+    ));
+    assert!(!allowed(
+        &snap,
+        kcm,
+        "delete",
+        "x",
+        ResourceAttrs::new("apps", "deployments").name("d")
+    ));
+    // `system:node` has no subjects (NodeAuthorizer handles nodes).
+    let node = ("system:node:n1", &["system:nodes", AUTH][..]);
+    assert!(!allowed(
+        &snap,
+        node,
+        "get",
+        "default",
+        ResourceAttrs::new("", "secrets").name("s")
+    ));
+    let sre = ("sam", &[AUTH, "sre"][..]);
+    assert!(url_allowed(&snap, sre, "get", "/metrics"));
+    assert!(url_allowed(&snap, sre, "get", "/debug/pprof/heap"));
+    assert!(!url_allowed(&snap, sre, "get", "/debug"));
+    assert!(allowed(
+        &snap,
+        sre,
+        "watch",
+        "",
+        ResourceAttrs::new("", "nodes").subresource("status")
+    ));
+    let root = ("ops-root", &[AUTH][..]);
+    assert!(allowed(
+        &snap,
+        root,
+        "escalate",
+        "",
+        ResourceAttrs::new("rbac.authorization.k8s.io", "clusterroles").name("x")
+    ));
+    // RBAC grants `system:masters` only through the bootstrap `cluster-admin`
+    // ClusterRoleBinding (no built-in bypass) …
+    let masters = ("anyone", &["system:masters"][..]);
+    assert!(allowed(
+        &snap,
+        masters,
+        "delete",
+        "",
+        ResourceAttrs::new("", "nodes").name("n")
+    ));
+    assert!(url_allowed(&snap, masters, "delete", "/anything"));
+    let groups = vec!["system:masters".to_owned()];
+    let su = rk_authz::UserInfo::new("anyone", &groups);
+    assert_eq!(
+        snap.explain(&AuthzRequest::non_resource(su, "delete", "/anything"))
+            .reason,
+        "RBAC: allowed by ClusterRoleBinding \"cluster-admin\" of ClusterRole \"cluster-admin\" to Group \"system:masters\""
+    );
+    // … so without that binding only the first-in-chain privileged-group
+    // authorizer allows it.
+    let mut cache = realistic_cache();
+    assert!(cache.remove_cluster_role_binding("cluster-admin").is_some());
+    let snap = cache.compile();
+    assert!(!url_allowed(&snap, masters, "delete", "/anything"));
+    let chain = rk_authz::AuthorizerChain::with_privileged_group(vec![(
+        "rbac".to_owned(),
+        std::sync::Arc::new(snap) as std::sync::Arc<dyn rk_authz::Authorizer>,
+    )])
+    .unwrap();
+    assert!(chain.is_allowed(&AuthzRequest::non_resource(su, "delete", "/anything")));
+    assert!(chain.is_allowed(&AuthzRequest::resource(
+        su,
+        "delete",
+        "",
+        ResourceAttrs::new("", "nodes").name("n")
+    )));
+}
+
+#[test]
+fn role_bindings_without_namespace_are_never_cluster_wide() {
+    let mut cache = realistic_cache();
+    cache.upsert_role_binding(crate::rb(
+        "",
+        "sneaky",
+        "ClusterRole",
+        "cluster-admin",
+        vec![rk_authz::bootstrap::user("mallory")],
+    ));
+    let snap = cache.compile();
+    let none: Vec<String> = Vec::new();
+    let mallory = rk_authz::UserInfo::new("mallory", &none);
+    for ns in ["", "default", "kube-system"] {
+        assert!(!snap.allows(&AuthzRequest::resource(
+            mallory,
+            "delete",
+            ns,
+            ResourceAttrs::new("", "secrets").name("s")
+        )));
+    }
+    assert!(snap.stats().rejected_bindings >= 1);
+    // A ClusterRoleBinding may only reference a ClusterRole.
+    let mut bad = crate::crb("bad", "admin", vec![rk_authz::bootstrap::user("mallory")]);
+    bad.role_ref.kind = "Role".into();
+    cache.upsert_cluster_role_binding(bad);
+    cache.upsert_role(crate::role(
+        "",
+        "admin",
+        vec![crate::rule(&["*"], &["*"], &["*"])],
+    ));
+    let snap = cache.compile();
+    assert!(!snap.allows(&AuthzRequest::resource(
+        mallory,
+        "get",
+        "",
+        ResourceAttrs::new("", "nodes")
+    )));
+    assert!(rk_authz::try_compile_snapshot(&[], &[], &[], &[]).is_ok());
+}
+
+#[test]
+fn aggregated_cluster_roles_materialise_like_the_controller() {
+    let cache = realistic_cache();
+    let crs = cache.aggregated_cluster_roles();
+    let find = |n: &str| {
+        crs.iter()
+            .find(|c| c.metadata.name == n)
+            .unwrap()
+            .rules
+            .clone()
+            .unwrap_or_default()
+    };
+    let view = find("view");
+    let edit = find("edit");
+    let admin = find("admin");
+    assert!(!view.is_empty());
+    for r in &view {
+        assert!(edit.iter().any(|e| e == r), "edit ⊇ view");
+    }
+    for r in &edit {
+        assert!(admin.iter().any(|e| e == r), "admin ⊇ edit");
+    }
+    assert!(edit.len() > view.len() && admin.len() > edit.len());
+    assert!(view.iter().any(|r| r.api_groups == ["example.com"]));
+    let mon = find("monitoring-all");
+    assert_eq!(mon.len(), 2);
+}
+
+#[test]
+fn snapshot_store_swaps_atomically() {
+    let mut cache = realistic_cache();
+    let store = std::sync::Arc::new(rk_authz::SnapshotStore::new(cache.compile()));
+    let id = identity("newbie", &[AUTH]);
+    let req_attrs = ResourceAttrs::new("", "pods");
+    let before = store.load();
+    assert!(!before.allows(&AuthzRequest::resource(
+        user_info(&id),
+        "list",
+        "ml",
+        req_attrs
+    )));
+    cache.upsert_role_binding(crate::rb(
+        "ml",
+        "newbie",
+        "ClusterRole",
+        "view",
+        vec![rk_authz::bootstrap::user("newbie")],
+    ));
+    assert_eq!(store.store(cache.compile()), 1);
+    assert!(store.load().allows(&AuthzRequest::resource(
+        user_info(&id),
+        "list",
+        "ml",
+        req_attrs
+    )));
+    // Readers holding the previous generation keep a consistent view.
+    assert!(!before.allows(&AuthzRequest::resource(
+        user_info(&id),
+        "list",
+        "ml",
+        req_attrs
+    )));
+    assert!(cache.remove_role_binding("ml", "newbie").is_some());
+    store.store(cache.compile());
+    assert_eq!(store.generation(), 2);
+    assert!(!store.load().allows(&AuthzRequest::resource(
+        user_info(&id),
+        "list",
+        "ml",
+        req_attrs
+    )));
+    let stats = store.load().stats();
+    assert!(
+        stats.indexed_pairs > 100 && stats.bindings > 20,
+        "{stats:?}"
+    );
+    let (snap, generation) = store.load_with_generation();
+    assert_eq!(generation, 2);
+    assert_eq!(snap.stats(), stats);
+}
+
+#[test]
+fn snapshot_and_generation_are_published_together() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Snapshot `g` carries exactly `g` bindings, so a reader can verify the
+    // pairing it observed.
+    fn snapshot_with(bindings: u64) -> rk_authz::RbacSnapshot {
+        let mut b = rk_authz_eval::SnapshotBuilder::new();
+        for i in 0..bindings {
+            b.add_binding(rk_authz_eval::BindingSpec::cluster(
+                format!("b{i}"),
+                rk_authz_eval::RoleRefSpec::cluster_role("missing"),
+                Vec::new(),
+            ));
+        }
+        b.build()
+    }
+    let store = Arc::new(rk_authz::SnapshotStore::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let store = Arc::clone(&store);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut checks = 0u64;
+                while !done.load(Ordering::Acquire) || checks == 0 {
+                    let (snap, generation) = store.load_with_generation();
+                    assert_eq!(snap.stats().bindings as u64, generation);
+                    checks += 1;
+                }
+                checks
+            })
+        })
+        .collect();
+    let prebuilt: Vec<_> = (1..=200).map(snapshot_with).collect();
+    for (i, snap) in prebuilt.into_iter().enumerate() {
+        assert_eq!(store.store(snap), i as u64 + 1);
+    }
+    done.store(true, Ordering::Release);
+    for r in readers {
+        assert!(r.join().unwrap() > 0);
+    }
+    assert_eq!(store.generation(), 200);
+}

@@ -1495,6 +1495,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-authz"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-authorization",
+ "rk-api-meta",
+ "rk-api-rbac",
+ "rk-authz-eval",
+ "rk-client-api",
+]
+
+[[package]]
+name = "rk-authz-eval"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "rk-client-api"
 version = "0.0.1"
 dependencies = [
