@@ -1804,7 +1804,7 @@
   title: DynDoc and compiled structural schema IR
   phase: 2
   track: '03'
-  status: todo
+  status: in-progress
   depends_on:
   - rk-api-meta
   soft_after: []
@@ -1818,6 +1818,7 @@
   proposed_by:
   - fable
   - neon
+  owner: neon-4 (wave-3)
   notes: Tier 0 with no server dependency; a good parallel workstream during Phase 1 if a second contributor appears.
 - id: rk-cel
   kind: crate
