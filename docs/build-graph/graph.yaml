@@ -705,7 +705,7 @@
   title: OCI pull, content store and rootfs mounts
   phase: 1
   track: '07'
-  status: in-progress
+  status: done
   depends_on:
   - spike-runtime-3proc
   soft_after: []
@@ -720,7 +720,7 @@
   - fable
   - neon
   - astra
-  notes: Ship overlayfs first; ComposeFS/EROFS and idmapped mounts move to rk-kubelet-advanced.
+  notes: "Completed in crates/rustkube-oci (eb275a9 on t3/wave3-batch). Streaming OCI Distribution v1.1 pull (hyper+rustls/ring), singleflight dedupe (8->1 manifest), repo-scoped auth & credential-fingerprinted token cache, atomic layer bundles, FD-pinned tar/gzip/multi-frame-zstd unpacker preserving whiteouts/opaque dirs/xattrs/security.capability, OverlayFS mounter; 45/45 tests incl. live pause:3.10 & busybox:1.36 pulls."
   owner: neon-4 (wave-3)
 - id: rk-mount
   kind: crate
