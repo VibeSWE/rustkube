@@ -1,0 +1,560 @@
+//! HTTPS (HTTP/2 + HTTP/1.1 + rustls mTLS) listeners for the main API server
+//! (`--bind-addr`) and optional dedicated metrics listener (`--metrics-bind-addr`).
+//!
+//! Both listeners enforce the exact same [`Authenticator`] (X.509 mTLS, SA JWT,
+//! and bootstrap tokens; anonymous denied), impersonation checks, and
+//! [`Authorizer`] (RBAC and structured audit) including `/metrics`.
+
+use core::convert::Infallible;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
+use http::{Request, Response, StatusCode};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::{BodyExt, Limited};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use rk_apiserver::rest::{WatchResponse, error_response};
+use rk_apiserver::server::{
+    BOOKMARK_INTERVAL, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES, TLS_HANDSHAKE_TIMEOUT,
+};
+use rk_apiserver::{
+    ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, Credentials, Decision,
+    ImpersonationRequest, RestReply, RestRequest, RestResponse, TlsConfig, WatchOut,
+};
+use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
+use rk_store_api::KvStore;
+use rk_wire::{EventType, Method, WireFormat};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::error::{ServerError, err_server};
+
+const WATCH_BUFFER: usize = 64;
+const IMPERSONATE_PREFIX: &str = "impersonate-";
+
+/// Response body: complete buffer or streamed watch frames.
+#[derive(Debug)]
+enum ResBody {
+    Full(Option<Bytes>),
+    Stream(mpsc::Receiver<Bytes>),
+}
+
+impl Body for ResBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match self.get_mut() {
+            Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
+            Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(self, Self::Full(None))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
+            Self::Full(None) => SizeHint::with_exact(0),
+            Self::Stream(_) => SizeHint::default(),
+        }
+    }
+}
+
+struct Shared<S: KvStore> {
+    pipeline: Arc<ApiPipeline<S>>,
+    authn: Arc<dyn Authenticator>,
+    authz: Arc<dyn Authorizer>,
+    metrics_only: bool,
+    stop: watch::Receiver<Option<Instant>>,
+}
+
+/// Running HTTPS listener handle.
+#[derive(Debug)]
+pub(crate) struct HttpsHandle {
+    addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl HttpsHandle {
+    /// Bound socket address.
+    #[must_use]
+    pub(crate) const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Gracefully stops accepting and drains active connections.
+    pub(crate) async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _sent = tx.send(());
+        }
+        let _joined = (&mut self.task).await;
+    }
+}
+
+impl Drop for HttpsHandle {
+    fn drop(&mut self) {
+        if self.shutdown.is_some() {
+            self.task.abort();
+        }
+    }
+}
+
+/// Binds an HTTPS (HTTP/2 + HTTP/1.1 + mTLS) listener on `addr`.
+///
+/// When `metrics_only` is `false`, serves the full `ApiPipeline` REST API plus
+/// `/healthz`, `/livez`, `/readyz`, and `/metrics`.
+/// When `metrics_only` is `true`, serves `/metrics`, `/healthz`, `/livez`, and
+/// `/readyz` only.
+pub(crate) async fn bind_https<S>(
+    addr: SocketAddr,
+    tls: TlsConfig,
+    pipeline: Arc<ApiPipeline<S>>,
+    authn: Arc<dyn Authenticator>,
+    authz: Arc<dyn Authorizer>,
+    metrics_only: bool,
+) -> Result<HttpsHandle, ServerError>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let rustls_cfg = tls
+        .into_rustls()
+        .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| err_server(format!("bind {addr}: {e}")))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| err_server(format!("local_addr {addr}: {e}")))?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = watch::channel(None);
+    let shared = Arc::new(Shared {
+        pipeline,
+        authn,
+        authz,
+        metrics_only,
+        stop: stop_rx,
+    });
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(rustls_cfg));
+    let task = tokio::spawn(accept_loop(
+        listener,
+        acceptor,
+        shared,
+        shutdown_rx,
+        stop_tx,
+    ));
+    Ok(HttpsHandle {
+        addr: local_addr,
+        shutdown: Some(shutdown_tx),
+        task,
+    })
+}
+
+async fn accept_loop<S>(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    shared: Arc<Shared<S>>,
+    mut shutdown: oneshot::Receiver<()>,
+    stop_tx: watch::Sender<Option<Instant>>,
+) where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let mut conns: Vec<JoinHandle<()>> = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            res = listener.accept() => {
+                let Ok((stream, _)) = res else {
+                    // PERF-ALLOW(fast-polling-timer): transient accept error backoff
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                drop(stream.set_nodelay(true));
+                conns.retain(|h| !h.is_finished());
+                let shared = Arc::clone(&shared);
+                let acceptor = acceptor.clone();
+                // PERF-ALLOW(spawn-in-loop): one task per accepted connection
+                conns.push(tokio::spawn(async move {
+                    let Ok(Ok(tls)) =
+                        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                    else {
+                        return;
+                    };
+                    let certs: Vec<Vec<u8>> = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
+                        .unwrap_or_default();
+                    Box::pin(serve_conn(TokioIo::new(tls), certs, shared)).await;
+                }));
+            }
+        }
+    }
+    if !shared.metrics_only {
+        shared.pipeline.set_ready(false);
+    }
+    let deadline = Instant::now() + DRAIN_TIMEOUT;
+    stop_tx.send_replace(Some(deadline));
+    for h in &mut conns {
+        drop(tokio::time::timeout_at(deadline, h).await);
+    }
+    for h in conns {
+        h.abort();
+    }
+}
+
+async fn serve_conn<S, I>(io: TokioIo<I>, certs: Vec<Vec<u8>>, shared: Arc<Shared<S>>)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut stop = shared.stop.clone();
+    let certs: Arc<[Vec<u8>]> = certs.into();
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder.http1().timer(TokioTimer::new());
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(1024)
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(20));
+    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let shared = Arc::clone(&shared);
+        let certs = Arc::clone(&certs);
+        async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
+    });
+    let conn = builder.serve_connection(io, svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = &mut conn => {}
+        dl = stopped(&mut stop) => {
+            conn.as_mut().graceful_shutdown();
+            drop(tokio::time::timeout_at(dl, conn).await);
+        }
+    }
+}
+
+async fn stopped(stop: &mut watch::Receiver<Option<Instant>>) -> Instant {
+    match stop.wait_for(Option::is_some).await {
+        Ok(d) => d.unwrap_or_else(Instant::now),
+        Err(_) => Instant::now(),
+    }
+}
+
+fn header(req: &Request<Incoming>, name: http::header::HeaderName) -> &str {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
+fn warning_value(msg: &str) -> Option<HeaderValue> {
+    let mut v = String::with_capacity(msg.len() + 10);
+    v.push_str("299 - \"");
+    for c in msg.chars() {
+        match c {
+            '"' | '\\' => {
+                v.push('\\');
+                v.push(c);
+            }
+            c if c.is_control() => v.push(' '),
+            c => v.push(c),
+        }
+    }
+    v.push('"');
+    HeaderValue::from_str(&v).ok()
+}
+
+fn full(r: RestResponse) -> Response<ResBody> {
+    let mut resp = Response::new(ResBody::Full(Some(Bytes::from(r.body))));
+    *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
+    for w in &r.warnings {
+        if let Some(v) = warning_value(w) {
+            h.append(http::header::WARNING, v);
+        }
+    }
+    resp
+}
+
+async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
+    let declared = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
+        return Err(too_large());
+    }
+    match Limited::new(req.into_body(), MAX_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(c) => Ok(c.to_bytes()),
+        Err(e)
+            if e.downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some() =>
+        {
+            Err(too_large())
+        }
+        Err(e) => Err(ApiError::bad_request(format!(
+            "error reading request body: {e}"
+        ))),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn too_large() -> ApiError {
+    ApiError::from_status(rk_api_meta::Status::failure(
+        413,
+        "RequestEntityTooLarge",
+        "the server has received a request that is too large",
+    ))
+}
+
+fn is_health_path(path: &str) -> bool {
+    path == "/healthz"
+        || path.starts_with("/healthz/")
+        || path == "/livez"
+        || path.starts_with("/livez/")
+        || path == "/readyz"
+        || path.starts_with("/readyz/")
+}
+
+fn handle_metrics(
+    authz: &dyn Authorizer,
+    identity: &rk_client_api::Identity,
+    method: Method,
+    accept: &str,
+) -> Response<ResBody> {
+    if method != Method::Get {
+        return full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(
+                405,
+                "MethodNotAllowed",
+                "only GET is allowed on /metrics",
+            )),
+        ));
+    }
+    let attrs = AuthzAttributes {
+        identity,
+        verb: "get",
+        resource_request: false,
+        api_group: "",
+        resource: "",
+        subresource: "",
+        namespace: "",
+        name: "",
+        path: "/metrics",
+    };
+    if let Decision::Deny(reason) = authz.authorize(&attrs) {
+        let msg = if reason.is_empty() {
+            format!(
+                "forbidden: User {:?} cannot get path \"/metrics\"",
+                identity.username
+            )
+        } else {
+            format!(
+                "forbidden: User {:?} cannot get path \"/metrics\": {reason}",
+                identity.username
+            )
+        };
+        return full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg)),
+        ));
+    }
+    let format = if accept.contains("application/openmetrics-text") {
+        Format::OpenMetrics100
+    } else {
+        Format::PrometheusText004
+    };
+    let mut encoder = MetricsEncoder::new().with_format(format);
+    let mut out = String::new();
+    let body = encoder.encode_to_string(rk_metrics::global(), &mut out);
+    let ct = if format == Format::OpenMetrics100 {
+        rk_metrics::OPENMETRICS_CONTENT_TYPE
+    } else {
+        PROMETHEUS_CONTENT_TYPE
+    };
+    full(RestResponse {
+        code: 200,
+        content_type: ct,
+        body: body.as_bytes().to_vec(),
+        ..RestResponse::default()
+    })
+}
+
+async fn handle<S>(
+    shared: Arc<Shared<S>>,
+    certs: Arc<[Vec<u8>]>,
+    req: Request<Incoming>,
+) -> Response<ResBody>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let method = Method::parse(req.method().as_str());
+    let target = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
+    let path = req.uri().path().to_owned();
+    let accept = header(&req, http::header::ACCEPT).to_owned();
+    let content_type = header(&req, CONTENT_TYPE).to_owned();
+    let authorization = req
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
+    let mut imp = ImpersonationRequest::default();
+    for (name, value) in req.headers() {
+        let name = name.as_str();
+        if !name.starts_with(IMPERSONATE_PREFIX) {
+            continue;
+        }
+        let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
+            return full(error_response(
+                &accept,
+                &ApiError::bad_request(format!("invalid {name} header value")),
+            ));
+        };
+        imp.add_header(name, v);
+    }
+    let creds = Credentials {
+        client_cert_chain: &chain,
+        authorization: authorization.as_deref(),
+    };
+    let identity = match shared.authn.authenticate(&creds).await {
+        Ok(i) if imp.is_empty() => i,
+        Ok(caller) => match shared.pipeline.impersonate(&caller, &imp) {
+            Ok(i) => i,
+            Err(e) => return full(error_response(&accept, &e)),
+        },
+        Err(e) => return full(error_response(&accept, &e)),
+    };
+
+    if path == "/metrics" {
+        return handle_metrics(&*shared.authz, &identity, method, &accept);
+    }
+    if shared.metrics_only && !is_health_path(&path) {
+        return full(error_response(&accept, &ApiError::route_not_found()));
+    }
+
+    let body = match read_body(req).await {
+        Ok(b) => b,
+        Err(e) => return full(error_response(&accept, &e)),
+    };
+    let rest = RestRequest {
+        method,
+        target: &target,
+        accept: &accept,
+        content_type: &content_type,
+        body: &body,
+        identity: &identity,
+        raw_items: false,
+    };
+    match shared.pipeline.handle(&rest).await {
+        RestReply::Response(r) => full(r),
+        RestReply::List(_) => full(error_response(
+            &accept,
+            &ApiError::internal("unexpected raw list"),
+        )),
+        RestReply::Watch(w) => stream_watch(w, &shared),
+    }
+}
+
+fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {
+    let (tx, rx) = mpsc::channel(WATCH_BUFFER);
+    let ct = w.content_type;
+    tokio::spawn(pump(w, tx, BOOKMARK_INTERVAL, shared.stop.clone()));
+    let mut resp = Response::new(ResBody::Stream(rx));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, private"),
+    );
+    resp
+}
+
+fn frame(format: WireFormat, ev: &WatchOut, out: &mut Vec<u8>) -> bool {
+    if format == WireFormat::Protobuf {
+        rk_wire::write_proto_event_raw(ev.event, &ev.body, out).is_ok()
+    } else {
+        rk_wire::write_json_event_raw(ev.event, &ev.body, out);
+        true
+    }
+}
+
+enum Step {
+    Event(Option<WatchOut>),
+    Tick,
+    Stop,
+}
+
+async fn pump(
+    mut w: WatchResponse,
+    tx: mpsc::Sender<Bytes>,
+    every: Duration,
+    mut stop: watch::Receiver<Option<Instant>>,
+) {
+    let deadline = tokio::time::sleep(w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT));
+    tokio::pin!(deadline);
+    let mut tick = tokio::time::interval_at(Instant::now() + every, every);
+    loop {
+        let step = tokio::select! {
+            ev = core::future::poll_fn(|cx| w.stream.poll_out(cx)) => Step::Event(ev),
+            _ = tick.tick() => Step::Tick,
+            () = &mut deadline => Step::Stop,
+            () = tx.closed() => Step::Stop,
+            _ = stopped(&mut stop) => Step::Stop,
+        };
+        let ev = match step {
+            Step::Event(Some(ev)) => ev,
+            Step::Tick => match w.stream.progress_bookmark() {
+                Some(ev) => ev,
+                None => continue,
+            },
+            Step::Event(None) | Step::Stop => break,
+        };
+        let terminal = ev.event == EventType::Error;
+        let mut buf = Vec::with_capacity(ev.body.len() + 32);
+        if !frame(w.format, &ev, &mut buf) {
+            break;
+        }
+        let sent = tokio::select! {
+            r = tx.send(Bytes::from(buf)) => r.is_ok(),
+            () = &mut deadline => false,
+            _ = stopped(&mut stop) => false,
+        };
+        if !sent || terminal {
+            break;
+        }
+    }
+}

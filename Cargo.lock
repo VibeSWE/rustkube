@@ -2123,6 +2123,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustkube-server-single"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rk-admission",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-api-rbac",
+ "rk-apiserver",
+ "rk-authn",
+ "rk-authz",
+ "rk-client-api",
+ "rk-client-remote",
+ "rk-cni",
+ "rk-informer",
+ "rk-kubelet",
+ "rk-metrics",
+ "rk-raft-store",
+ "rk-scheduler",
+ "rk-store-api",
+ "rk-wal",
+ "rk-wire",
+ "rustkube-kubelet-rt",
+ "rustkube-oci",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "rustls"
 version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"

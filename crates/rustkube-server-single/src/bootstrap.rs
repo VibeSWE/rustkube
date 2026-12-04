@@ -1,0 +1,462 @@
+//! Idempotent cluster object bootstrap over authenticated `Loopback`
+//! (`Identity::apiserver()`), ensuring every write passes authz, admission,
+//! validation, and audit.
+//!
+//! Independent creates within each dependency wave are issued concurrently so
+//! `RaftStore`'s adaptive group commit batches them into a handful of WAL
+//! rounds instead of ~65 sequential `fdatasync`s.
+
+use std::collections::BTreeMap;
+
+use rk_api_core::{Namespace, Service, ServiceAccount, ServicePort, ServiceSpec};
+use rk_api_meta::{IntOrString, ObjectMeta};
+use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
+use rk_authz::{RbacObjectCache, SnapshotStore, bootstrap as rbac_bootstrap};
+use rk_client_api::{
+    ClientError, ContentFormat, CreateOptions, EncodedBody, GetOptions, GroupVersionKind,
+    GroupVersionResource, Identity, ListOptions, NamespaceScope, RequestContext, ResourceObject,
+    RkClient, UpdateOptions,
+};
+use tokio::task::JoinSet;
+
+use crate::authz::{bootstrap_cluster_role_bindings, bootstrap_cluster_roles};
+use crate::config::ServerConfig;
+use crate::error::{ServerError, err_bootstrap};
+
+/// Bootstrap namespaces created on every cluster.
+pub const BOOTSTRAP_NAMESPACES: [&str; 4] =
+    ["default", "kube-system", "kube-public", "kube-node-lease"];
+
+// ---------------------------------------------------------------------------
+// Thin ResourceObject wrappers over rk-wire (protobuf + JSON)
+// ---------------------------------------------------------------------------
+
+macro_rules! wire_object {
+    ($wrapper:ident, $inner:ty, $group:expr, $version:expr, $resource:expr, $kind:expr, $namespaced:expr) => {
+        #[derive(Clone, Debug, Default)]
+        pub(crate) struct $wrapper(pub(crate) $inner);
+
+        impl ResourceObject for $wrapper {
+            fn gvr() -> GroupVersionResource {
+                GroupVersionResource::new($group, $version, $resource)
+            }
+
+            fn gvk() -> GroupVersionKind {
+                GroupVersionKind::new($group, $version, $kind)
+            }
+
+            fn is_namespaced() -> bool {
+                $namespaced
+            }
+
+            fn metadata(&self) -> &ObjectMeta {
+                &self.0.metadata
+            }
+
+            fn metadata_mut(&mut self) -> &mut ObjectMeta {
+                &mut self.0.metadata
+            }
+
+            fn encode(&self, format: ContentFormat) -> Result<EncodedBody, ClientError> {
+                let mut out = Vec::with_capacity(256);
+                let r = match format {
+                    ContentFormat::Json => rk_wire::encode_json(&self.0, &mut out),
+                    ContentFormat::Protobuf | ContentFormat::Cbor => {
+                        rk_wire::encode_protobuf(&self.0, &mut out)
+                    }
+                };
+                r.map_err(|e| ClientError::codec(format!("encode {}: {e}", $kind)))?;
+                Ok(EncodedBody::new(format, out))
+            }
+
+            fn decode(body: &EncodedBody) -> Result<Self, ClientError> {
+                let opts = rk_wire::DecodeOptions::default();
+                let mut warnings = Vec::new();
+                let wf = match body.format {
+                    ContentFormat::Json => rk_wire::WireFormat::Json,
+                    ContentFormat::Protobuf | ContentFormat::Cbor => rk_wire::WireFormat::Protobuf,
+                };
+                let inner: $inner = rk_wire::decode(body.as_slice(), wf, &opts, &mut warnings)
+                    .map_err(|e| ClientError::codec(format!("decode {}: {e}", $kind)))?;
+                Ok(Self(inner))
+            }
+        }
+    };
+}
+
+wire_object!(
+    NamespaceObj,
+    Namespace,
+    "",
+    "v1",
+    "namespaces",
+    "Namespace",
+    false
+);
+wire_object!(
+    ServiceAccountObj,
+    ServiceAccount,
+    "",
+    "v1",
+    "serviceaccounts",
+    "ServiceAccount",
+    true
+);
+wire_object!(ServiceObj, Service, "", "v1", "services", "Service", true);
+wire_object!(
+    ClusterRoleObj,
+    ClusterRole,
+    "rbac.authorization.k8s.io",
+    "v1",
+    "clusterroles",
+    "ClusterRole",
+    false
+);
+wire_object!(
+    ClusterRoleBindingObj,
+    ClusterRoleBinding,
+    "rbac.authorization.k8s.io",
+    "v1",
+    "clusterrolebindings",
+    "ClusterRoleBinding",
+    false
+);
+wire_object!(
+    RoleObj,
+    Role,
+    "rbac.authorization.k8s.io",
+    "v1",
+    "roles",
+    "Role",
+    true
+);
+wire_object!(
+    RoleBindingObj,
+    RoleBinding,
+    "rbac.authorization.k8s.io",
+    "v1",
+    "rolebindings",
+    "RoleBinding",
+    true
+);
+
+async fn create_if_absent<C: RkClient, T: ResourceObject>(
+    client: &C,
+    ctx: &RequestContext,
+    obj: &T,
+    label: &str,
+) -> Result<(), ServerError> {
+    match client
+        .create_typed(ctx, obj, &CreateOptions::default())
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_already_exists() => Ok(()),
+        Err(e) => Err(err_bootstrap(format!("create {label}: {e}"))),
+    }
+}
+
+async fn drain_wave(mut set: JoinSet<Result<(), ServerError>>) -> Result<(), ServerError> {
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(err_bootstrap(format!("bootstrap task panicked: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+/// Builds the default `ServiceAccount` object for `namespace`.
+#[must_use]
+pub(crate) fn default_service_account(namespace: &str, automount: bool) -> ServiceAccountObj {
+    ServiceAccountObj(ServiceAccount {
+        type_meta: ServiceAccount::type_meta(),
+        metadata: ObjectMeta {
+            name: "default".to_owned(),
+            namespace: namespace.to_owned(),
+            ..ObjectMeta::default()
+        },
+        automount_service_account_token: Some(automount),
+        ..ServiceAccount::default()
+    })
+}
+
+fn kubernetes_service(config: &ServerConfig, apiserver_port: u16) -> ServiceObj {
+    let mut labels = BTreeMap::new();
+    labels.insert("component".to_owned(), "apiserver".to_owned());
+    labels.insert("provider".to_owned(), "kubernetes".to_owned());
+    let cluster_ip = config.kubernetes_service_ip().to_string();
+    ServiceObj(Service {
+        type_meta: Service::type_meta(),
+        metadata: ObjectMeta {
+            name: "kubernetes".to_owned(),
+            namespace: "default".to_owned(),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceSpec {
+            cluster_ip: cluster_ip.clone(),
+            cluster_ips: vec![cluster_ip],
+            type_: "ClusterIP".to_owned(),
+            session_affinity: "None".to_owned(),
+            ports: vec![ServicePort {
+                name: "https".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 443,
+                target_port: IntOrString::from_int(i32::from(apiserver_port)),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+        ..Service::default()
+    })
+}
+
+async fn ensure_kubernetes_service<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    config: &ServerConfig,
+    apiserver_port: u16,
+) -> Result<(), ServerError> {
+    let desired = kubernetes_service(config, apiserver_port);
+    let existing = match client
+        .get_typed::<ServiceObj>(
+            ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(svc) => Some(svc),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => {
+            return Err(err_bootstrap(format!(
+                "get default/kubernetes Service: {e}"
+            )));
+        }
+    };
+
+    let Some(mut existing) = existing else {
+        return match client
+            .create_typed(ctx, &desired, &CreateOptions::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_already_exists() => Ok(()),
+            Err(e) => Err(err_bootstrap(format!(
+                "create default/kubernetes Service: {e}"
+            ))),
+        };
+    };
+
+    // Idempotent check: only update if targetPort changed (e.g. ephemeral port restart).
+    let want_port = IntOrString::from_int(i32::from(apiserver_port));
+    let current_matches = existing
+        .0
+        .spec
+        .ports
+        .first()
+        .is_some_and(|p| p.port == 443 && p.target_port == want_port);
+    if !current_matches {
+        existing.0.spec.ports = desired.0.spec.ports;
+        client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+            .map_err(|e| err_bootstrap(format!("update default/kubernetes Service: {e}")))?;
+    }
+    Ok(())
+}
+
+async fn ensure_system_node_binding<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    desired: ClusterRoleBinding,
+) -> Result<(), ServerError> {
+    let obj = ClusterRoleBindingObj(desired.clone());
+    match client
+        .create_typed(ctx, &obj, &CreateOptions::default())
+        .await
+    {
+        Ok(_) => return Ok(()),
+        Err(e) if e.is_already_exists() => {}
+        Err(e) => {
+            return Err(err_bootstrap(format!(
+                "create ClusterRoleBinding/system:node: {e}"
+            )));
+        }
+    }
+    // Ensure the current node's subject is present without clobbering existing subjects.
+    let mut existing = client
+        .get_typed::<ClusterRoleBindingObj>(
+            ctx,
+            NamespaceScope::Cluster,
+            "system:node",
+            &GetOptions::default(),
+        )
+        .await
+        .map_err(|e| err_bootstrap(format!("get ClusterRoleBinding/system:node: {e}")))?;
+    let mut changed = false;
+    for subj in desired.subjects {
+        if !existing.0.subjects.contains(&subj) {
+            existing.0.subjects.push(subj);
+            changed = true;
+        }
+    }
+    if changed {
+        client
+            .update_typed(ctx, &existing, &UpdateOptions::default())
+            .await
+            .map_err(|e| err_bootstrap(format!("update ClusterRoleBinding/system:node: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Bootstraps namespaces, default ServiceAccounts, the `kubernetes` Service,
+/// and all RBAC roles/bindings over authenticated `Loopback`
+/// (`Identity::apiserver()`). 100% idempotent across restarts.
+///
+/// # Errors
+/// [`ServerError`] if any bootstrap API call fails.
+pub async fn bootstrap_cluster<C>(
+    client: &C,
+    config: &ServerConfig,
+    apiserver_port: u16,
+    snapshot_store: &SnapshotStore,
+) -> Result<(), ServerError>
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let ctx = RequestContext::new(Identity::apiserver());
+
+    // Wave 1: bootstrap namespaces concurrently.
+    let mut wave1 = JoinSet::new();
+    for ns_name in BOOTSTRAP_NAMESPACES {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave1.spawn(async move {
+            let ns = NamespaceObj(Namespace {
+                type_meta: Namespace::type_meta(),
+                metadata: ObjectMeta {
+                    name: ns_name.to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            });
+            create_if_absent(&c, &ctx, &ns, &format!("Namespace/{ns_name}")).await
+        });
+    }
+    drain_wave(wave1).await?;
+
+    // Wave 2: default ServiceAccounts, `kubernetes` Service, ClusterRoles, and Roles.
+    let mut wave2 = JoinSet::new();
+    for ns_name in BOOTSTRAP_NAMESPACES {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        let automount = config.automount_default_sa_token;
+        wave2.spawn(async move {
+            let sa = default_service_account(ns_name, automount);
+            create_if_absent(&c, &ctx, &sa, &format!("ServiceAccount/{ns_name}/default")).await
+        });
+    }
+    {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        let cfg = config.clone();
+        wave2.spawn(async move { ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await });
+    }
+    for cr in bootstrap_cluster_roles() {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave2.spawn(async move {
+            let name = cr.metadata.name.clone();
+            create_if_absent(
+                &c,
+                &ctx,
+                &ClusterRoleObj(cr),
+                &format!("ClusterRole/{name}"),
+            )
+            .await
+        });
+    }
+    for role in rbac_bootstrap::roles() {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave2.spawn(async move {
+            let label = format!("Role/{}/{}", role.metadata.namespace, role.metadata.name);
+            create_if_absent(&c, &ctx, &RoleObj(role), &label).await
+        });
+    }
+    drain_wave(wave2).await?;
+
+    // Wave 3: ClusterRoleBindings and RoleBindings.
+    let mut wave3 = JoinSet::new();
+    for crb in bootstrap_cluster_role_bindings(&config.node_name) {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave3.spawn(async move {
+            if crb.metadata.name == "system:node" {
+                ensure_system_node_binding(&c, &ctx, crb).await
+            } else {
+                let name = crb.metadata.name.clone();
+                create_if_absent(
+                    &c,
+                    &ctx,
+                    &ClusterRoleBindingObj(crb),
+                    &format!("ClusterRoleBinding/{name}"),
+                )
+                .await
+            }
+        });
+    }
+    for rb in rbac_bootstrap::role_bindings() {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        wave3.spawn(async move {
+            let label = format!("RoleBinding/{}/{}", rb.metadata.namespace, rb.metadata.name);
+            create_if_absent(&c, &ctx, &RoleBindingObj(rb), &label).await
+        });
+    }
+    drain_wave(wave3).await?;
+
+    refresh_rbac_snapshot(client, snapshot_store).await?;
+    Ok(())
+}
+
+/// Lists all RBAC objects over authenticated `Loopback` (`Identity::apiserver()`)
+/// and publishes a freshly compiled [`rk_authz::RbacSnapshot`] to `snapshot_store`.
+///
+/// # Errors
+/// [`ServerError`] if listing fails.
+pub async fn refresh_rbac_snapshot<C: RkClient>(
+    client: &C,
+    snapshot_store: &SnapshotStore,
+) -> Result<RbacObjectCache, ServerError> {
+    let ctx = RequestContext::new(Identity::apiserver());
+    let opts = ListOptions::default();
+
+    let (crs, crbs, roles, rbs) = tokio::try_join!(
+        client.list_typed::<ClusterRoleObj>(&ctx, NamespaceScope::Cluster, &opts),
+        client.list_typed::<ClusterRoleBindingObj>(&ctx, NamespaceScope::Cluster, &opts),
+        client.list_typed::<RoleObj>(&ctx, NamespaceScope::Cluster, &opts),
+        client.list_typed::<RoleBindingObj>(&ctx, NamespaceScope::Cluster, &opts),
+    )
+    .map_err(|e| err_bootstrap(format!("list RBAC objects for snapshot: {e}")))?;
+
+    let mut cache = RbacObjectCache::new();
+    for o in crs.items {
+        cache.upsert_cluster_role(o.0);
+    }
+    for o in crbs.items {
+        cache.upsert_cluster_role_binding(o.0);
+    }
+    for o in roles.items {
+        cache.upsert_role(o.0);
+    }
+    for o in rbs.items {
+        cache.upsert_role_binding(o.0);
+    }
+    snapshot_store.store(cache.compile());
+    Ok(cache)
+}
