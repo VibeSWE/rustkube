@@ -774,11 +774,8 @@ where
                 return Ok(text(200, discovery::version_json(), "application/json"));
             }
             NonResourcePath::OpenApiV2 | NonResourcePath::OpenApiV3 => {
-                if !matches!(req.method, Method::Get | Method::Head) {
-                    return Err(ApiError::method_not_supported(
-                        crate::error::gr("", ""),
-                        info.verb.as_str(),
-                    ));
+                if let Some(r) = read_only(info, req) {
+                    return Ok(r);
                 }
                 let snap = self.catalog.snapshot();
                 let r = if info.non_resource == NonResourcePath::OpenApiV2 {
@@ -802,6 +799,9 @@ where
     /// the current catalog snapshot; every response varies on `Accept`.
     fn discovery(&self, info: &RequestInfo<'_>, req: &RestRequest<'_>) -> ApiResult<RestReply> {
         self.authorize_path(info, req)?;
+        if let Some(r) = read_only(info, req) {
+            return Ok(r);
+        }
         let snap = self.catalog.snapshot();
         let root = match (info.api_prefix, info.api_group, info.api_version) {
             ("api", _, "") => Some(Root::Api),
@@ -1247,6 +1247,35 @@ where
     }
 }
 
+/// Whether PATCH accepts server-side apply (`application/apply-patch+yaml`);
+/// `false` until `rk-ssa-apply` lands. The OpenAPI patch contract is
+/// derived from [`PATCH_MEDIA_TYPES`], so it can never advertise more than
+/// [`patch_kind`] accepts.
+pub const SERVER_SIDE_APPLY: bool = false;
+
+/// Every PATCH `Content-Type` [`patch_kind`] accepts, in upstream
+/// OpenAPI `consumes` order.
+pub const PATCH_MEDIA_TYPES: [&str; 3] = [
+    "application/json-patch+json",
+    "application/merge-patch+json",
+    "application/strategic-merge-patch+json",
+];
+
+/// `405 Method Not Allowed` (`Allow: GET, HEAD`) for the read-only
+/// discovery and OpenAPI documents, decided **after** authorization so an
+/// unauthorized caller still gets `403`.
+fn read_only(info: &RequestInfo<'_>, req: &RestRequest<'_>) -> Option<RestReply> {
+    if matches!(req.method, Method::Get | Method::Head) {
+        return None;
+    }
+    let mut r = error_response(
+        req.accept,
+        &ApiError::method_not_supported(crate::error::gr("", ""), info.verb.as_str()),
+    );
+    r.headers.push(("Allow", "GET, HEAD".to_owned()));
+    Some(RestReply::Response(r))
+}
+
 /// The PATCH flavour of a `Content-Type` (server-side apply is `415`).
 fn patch_kind(content_type: &str) -> ApiResult<PatchKind> {
     match rk_wire::negotiate_patch(content_type, true, false).map_err(|e| ApiError::wire(&e))? {
@@ -1304,5 +1333,22 @@ fn obj_type_meta<K: ApiKind>(obj: &K) -> TypeMeta {
     TypeMeta {
         kind: core::mem::take(&mut tm.kind),
         api_version: core::mem::take(&mut tm.api_version),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_contract_matches_handler() {
+        for ct in PATCH_MEDIA_TYPES {
+            assert!(patch_kind(ct).is_ok(), "{ct}");
+        }
+        assert_eq!(
+            patch_kind("application/apply-patch+yaml").is_ok(),
+            SERVER_SIDE_APPLY
+        );
+        assert!(!PATCH_MEDIA_TYPES.contains(&"application/apply-patch+yaml"));
     }
 }

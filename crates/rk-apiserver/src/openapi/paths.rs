@@ -25,6 +25,9 @@ pub(crate) struct Scope {
     pub groups: BTreeSet<String>,
     /// `/api/v1/…`, `/apis/{group}/{version}/…`.
     pub gvs: Vec<(String, String)>,
+    /// Restricts a group-version of [`Self::gvs`] to these resources
+    /// (plurals); group-versions absent here are emitted in full.
+    pub only: BTreeMap<(String, String), BTreeSet<String>>,
 }
 
 impl Scope {
@@ -116,7 +119,12 @@ fn gvk_map(snap: &CatalogSnapshot, scope: &Scope) -> BTreeMap<MsgId, Vec<Value>>
         let Some(vi) = snap.version(g, v) else {
             continue;
         };
-        for r in vi.resources.iter().filter(|r| r.schema.is_none()) {
+        let only = scope.only.get(&(g.clone(), v.clone()));
+        for r in vi
+            .resources
+            .iter()
+            .filter(|r| r.schema.is_none() && only.is_none_or(|o| o.contains(&r.resource)))
+        {
             add(g, v, &r.kind, tables::message_for_kind(g, v, &r.kind));
             add(
                 g,
@@ -353,17 +361,16 @@ const MT_LIST: [&str; 5] = [
     "application/vnd.kubernetes.protobuf;stream=watch",
 ];
 const MT_ANY: [&str; 1] = ["*/*"];
-const MT_PATCH: [&str; 4] = [
+/// PATCH bodies of built-in kinds: exactly what the REST handler accepts.
+const MT_PATCH: [&str; 3] = crate::rest::PATCH_MEDIA_TYPES;
+/// PATCH bodies of CRD-style kinds (no strategic merge, like upstream).
+const MT_PATCH_CRD: [&str; 2] = [
     "application/json-patch+json",
     "application/merge-patch+json",
-    "application/strategic-merge-patch+json",
-    "application/apply-patch+yaml",
 ];
-const MT_PATCH_CRD: [&str; 3] = [
-    "application/json-patch+json",
-    "application/merge-patch+json",
-    "application/apply-patch+yaml",
-];
+// Server-side apply must be advertised (`application/apply-patch+yaml`)
+// in both lists once the REST handler serves it.
+const _: () = assert!(!crate::rest::SERVER_SIDE_APPLY);
 
 /// Request body of an operation.
 #[derive(Debug)]
@@ -636,16 +643,8 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
         let om = defs.reference_msg(rk_api_meta::ObjectMeta::MSG);
         let lm = defs.reference_msg(rk_api_meta::ListMeta::MSG);
         let kind_ref = defs.flavor().reference(&kind_name);
-        let mut k = (**schema).clone();
+        let mut k = crd_kind_schema(schema, defs.flavor(), om);
         if let Value::Object(obj) = &mut k {
-            let props = obj
-                .entry("properties")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Value::Object(props) = props {
-                props.insert("apiVersion".to_owned(), json!({ "type": "string" }));
-                props.insert("kind".to_owned(), json!({ "type": "string" }));
-                props.insert("metadata".to_owned(), om);
-            }
             obj.insert(
                 "x-kubernetes-group-version-kind".to_owned(),
                 json!([ctx.gvk(&r.kind)]),
@@ -674,6 +673,105 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
             .map_or_else(|| json!({ "type": "object" }), |id| defs.reference_msg(id))
     };
     (resolve(defs, &r.kind), resolve(defs, &r.list_kind))
+}
+
+/// The definition of a CRD-style kind from its structural schema
+/// (upstream `apiextensions-apiserver` `builder.buildKubeNative`): Swagger
+/// 2.0 gets [`structural_to_v2`] and, when the root preserves unknown
+/// fields, a bare `{"type": "object"}` (fixed `properties` would make
+/// `kubectl`'s v2 validation reject every custom field).
+fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: Value) -> Value {
+    let preserve = schema
+        .get("x-kubernetes-preserve-unknown-fields")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if flavor == Flavor::V2 && preserve {
+        return json!({ "type": "object" });
+    }
+    let mut k = schema.clone();
+    if flavor == Flavor::V2 {
+        structural_to_v2(&mut k);
+    }
+    if let Value::Object(obj) = &mut k {
+        let props = obj
+            .entry("properties")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(props) = props {
+            props.insert("apiVersion".to_owned(), json!({ "type": "string" }));
+            props.insert("kind".to_owned(), json!({ "type": "string" }));
+            props.insert("metadata".to_owned(), object_meta);
+        }
+    }
+    k
+}
+
+/// Upstream `openapi/v2.ToStructuralOpenAPIV2`, applied pre-order to every
+/// structural node (`items`, `properties`, `additionalProperties`): drops
+/// the v3-only junctors (`allOf`, `oneOf`, `anyOf`, `not`); a `nullable`
+/// node loses `type`, `items` and `properties`; a node preserving unknown
+/// fields loses `items` / `properties` (and an `object` type); an `array`
+/// without `items` loses its type; nullable properties (or nullable
+/// `additionalProperties`) are no longer `required`.
+pub(crate) fn structural_to_v2(s: &mut Value) {
+    let Value::Object(m) = s else {
+        return;
+    };
+    for k in ["allOf", "oneOf", "anyOf", "not"] {
+        m.remove(k);
+    }
+    let is_nullable = |v: &Value| v.get("nullable").and_then(Value::as_bool) == Some(true);
+    if m.remove("nullable").and_then(|v| v.as_bool()) == Some(true) {
+        for k in ["type", "items", "properties"] {
+            m.remove(k);
+        }
+    }
+    let preserve = m
+        .get("x-kubernetes-preserve-unknown-fields")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if preserve {
+        m.remove("items");
+        m.remove("properties");
+    }
+    let ty = m.get("type").and_then(Value::as_str).unwrap_or("");
+    if (ty == "array" && !m.contains_key("items")) || (preserve && ty == "object") {
+        m.remove("type");
+    }
+    let nullable_props: Vec<String> = m
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|p| {
+            p.iter()
+                .filter(|(_, v)| is_nullable(v))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let nullable_additional = m.get("additionalProperties").is_some_and(is_nullable);
+    if nullable_additional {
+        m.remove("required");
+    } else if !nullable_props.is_empty() {
+        if let Some(Value::Array(req)) = m.get_mut("required") {
+            req.retain(|r| {
+                r.as_str()
+                    .is_none_or(|r| !nullable_props.iter().any(|p| p == r))
+            });
+            if req.is_empty() {
+                m.remove("required");
+            }
+        }
+    }
+    match m.get_mut("items") {
+        Some(Value::Array(xs)) => xs.iter_mut().for_each(structural_to_v2),
+        Some(x) => structural_to_v2(x),
+        None => {}
+    }
+    if let Some(Value::Object(props)) = m.get_mut("properties") {
+        props.values_mut().for_each(structural_to_v2);
+    }
+    if let Some(a @ Value::Object(_)) = m.get_mut("additionalProperties") {
+        structural_to_v2(a);
+    }
 }
 
 /// `stable.example.com` → `com.example.stable`.
@@ -1079,7 +1177,13 @@ fn resource_paths(
     }
 }
 
-fn gv_paths(defs: &mut Definitions, gi: &GroupInfo, vi: &VersionInfo, out: &mut Vec<PathSpec>) {
+fn gv_paths(
+    defs: &mut Definitions,
+    gi: &GroupInfo,
+    vi: &VersionInfo,
+    only: Option<&BTreeSet<String>>,
+    out: &mut Vec<PathSpec>,
+) {
     let gv = GvCtx::new(&gi.name, &vi.version);
     let rl = meta_ref(defs, "APIResourceList");
     out.push(discovery_path(
@@ -1092,7 +1196,18 @@ fn gv_paths(defs: &mut Definitions, gi: &GroupInfo, vi: &VersionInfo, out: &mut 
         ),
     ));
     for r in &vi.resources {
-        resource_paths(defs, &gv, r, out);
+        if only.is_none_or(|o| o.contains(&r.resource)) {
+            resource_paths(defs, &gv, r, out);
+        }
+    }
+}
+
+/// Owned definition-name prefix of `group/version` (`io.k8s.api.apps.v1.`,
+/// `com.example.stable.v1.`): the definitions generated for its kinds.
+pub(crate) fn definition_prefix(group: &str, version: &str) -> String {
+    match tables::group_version(group, version) {
+        Some(g) => format!("{}.", g.package),
+        None => format!("{}.{version}.", reverse_group(group)),
     }
 }
 
@@ -1145,7 +1260,8 @@ fn build(
         let (Some(gi), Some(vi)) = (snap.group(g), snap.version(g, v)) else {
             continue;
         };
-        gv_paths(&mut defs, gi, vi, &mut specs);
+        let only = scope.only.get(&(g.clone(), v.clone()));
+        gv_paths(&mut defs, gi, vi, only, &mut specs);
     }
     defs.queue_kinds();
     let paths = render_paths(flavor, specs);

@@ -19,6 +19,13 @@
 //! * Discovery / OpenAPI documents answer `If-None-Match` with `304` and
 //!   carry their `ETag` / `Vary` / `Cache-Control` / `Content-Encoding`
 //!   headers ([`RestResponse::headers`](crate::rest::RestResponse)).
+//! * List-valued request headers (`Accept`, `Accept-Encoding`,
+//!   `If-None-Match`) sent as several field lines are combined with `, `
+//!   (RFC 9110 §5.3) before negotiation.
+//! * `HEAD` answers carry the `Content-Length` of the `GET` representation
+//!   but an empty body ([`ResBody::Empty`], so no DATA frame is ever sent
+//!   over HTTP/2); `304 Not Modified` has no body and no synthesized
+//!   `Content-Length: 0`.
 //! * Graceful shutdown flips `/readyz` to failing (upstream
 //!   `[-]shutdown failed: reason withheld`, `500`) while `/livez` and
 //!   `/healthz` stay `200`, stops accepting and drains every connection
@@ -116,13 +123,17 @@ impl TlsConfig {
     }
 }
 
-/// Response body: a complete buffer or a bounded watch-frame channel.
+/// Response body: a complete buffer, a bounded watch-frame channel, or no
+/// body at all.
 #[derive(Debug)]
 pub enum ResBody {
     /// Complete body (taken on first poll).
     Full(Option<Bytes>),
     /// Streamed watch frames.
     Stream(mpsc::Receiver<Bytes>),
+    /// No body, and no exact size hint: hyper neither sends DATA nor
+    /// synthesizes `Content-Length` (`HEAD`, `304`).
+    Empty,
 }
 
 impl Body for ResBody {
@@ -136,18 +147,19 @@ impl Body for ResBody {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+            Self::Empty => Poll::Ready(None),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self, Self::Full(None))
+        matches!(self, Self::Full(None) | Self::Empty)
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
-            Self::Stream(_) => SizeHint::default(),
+            Self::Stream(_) | Self::Empty => SizeHint::default(),
         }
     }
 }
@@ -385,6 +397,25 @@ fn header(req: &Request<Incoming>, name: http::header::HeaderName) -> &str {
         .unwrap_or("")
 }
 
+/// A list-valued header (`#element` ABNF): every field line joined with
+/// `, ` (RFC 9110 §5.3); non-visible-ASCII lines are skipped.
+fn header_list(req: &Request<Incoming>, name: &http::header::HeaderName) -> String {
+    let mut out = String::new();
+    for v in req.headers().get_all(name) {
+        let Ok(v) = v.to_str() else {
+            continue;
+        };
+        if v.trim().is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(v);
+    }
+    out
+}
+
 /// `Warning: 299 - "<text>"` value.
 fn warning_value(msg: &str) -> Option<HeaderValue> {
     let mut v = String::with_capacity(msg.len() + 10);
@@ -404,9 +435,25 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
 }
 
 fn full(r: RestResponse) -> Response<ResBody> {
-    let mut resp = Response::new(ResBody::Full(Some(Bytes::from(r.body))));
+    build(r, false)
+}
+
+/// Converts a pipeline response; `head` answers a `HEAD` request (body
+/// dropped, the `GET` representation's `Content-Length` kept).
+fn build(r: RestResponse, head: bool) -> Response<ResBody> {
+    let not_modified = r.code == 304;
+    let len = r.body.len();
+    let body = if not_modified || head {
+        ResBody::Empty
+    } else {
+        ResBody::Full(Some(Bytes::from(r.body)))
+    };
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let h = resp.headers_mut();
+    if head && !not_modified && r.code != 204 {
+        h.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    }
     if !r.content_type.is_empty() {
         h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
     }
@@ -480,10 +527,11 @@ where
         .uri()
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
-    let accept = header(&req, http::header::ACCEPT).to_owned();
+    let head = method == Method::Head;
+    let accept = header_list(&req, &http::header::ACCEPT);
     let content_type = header(&req, CONTENT_TYPE).to_owned();
-    let if_none_match = header(&req, http::header::IF_NONE_MATCH).to_owned();
-    let accept_encoding = header(&req, http::header::ACCEPT_ENCODING).to_owned();
+    let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
+    let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
     let authorization = req
         .headers()
         .get(http::header::AUTHORIZATION)
@@ -536,7 +584,7 @@ where
         accept_encoding: &accept_encoding,
     };
     match shared.pipeline.handle(&rest).await {
-        RestReply::Response(r) => full(r),
+        RestReply::Response(r) => build(r, head),
         RestReply::List(_) => full(error_response(
             &accept,
             &ApiError::internal("unexpected raw list"),

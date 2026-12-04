@@ -24,7 +24,7 @@ pub struct GnosticError(String);
 
 impl core::fmt::Display for GnosticError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "openapi v2 protobuf: {}", self.0)
+        write!(f, "openapi protobuf: {}", self.0)
     }
 }
 
@@ -32,54 +32,61 @@ impl std::error::Error for GnosticError {}
 
 #[cold]
 #[inline(never)]
-fn bad(what: &str) -> GnosticError {
+pub(super) fn bad(what: &str) -> GnosticError {
     GnosticError(what.to_owned())
 }
 
-type Res = Result<(), GnosticError>;
+pub(super) type Res = Result<(), GnosticError>;
 
-struct W {
-    out: Vec<u8>,
+/// A protobuf writer (proto3: zero-valued scalars are omitted unless
+/// written with an `_always` variant, as `oneof` members are).
+pub(super) struct W {
+    pub(super) out: Vec<u8>,
 }
 
 impl W {
-    fn string(&mut self, tag: u32, s: &str) {
+    pub(super) fn string(&mut self, tag: u32, s: &str) {
         if !s.is_empty() {
             put_bytes(&mut self.out, tag, s.as_bytes());
         }
     }
 
-    fn string_always(&mut self, tag: u32, s: &str) {
+    pub(super) fn string_always(&mut self, tag: u32, s: &str) {
         put_bytes(&mut self.out, tag, s.as_bytes());
     }
 
-    fn bool(&mut self, tag: u32, b: bool) {
+    pub(super) fn bool(&mut self, tag: u32, b: bool) {
         if b {
             put_key(&mut self.out, tag, WT_VARINT);
             put_varint(&mut self.out, 1);
         }
     }
 
-    fn bool_always(&mut self, tag: u32, b: bool) {
+    pub(super) fn bool_always(&mut self, tag: u32, b: bool) {
         put_key(&mut self.out, tag, WT_VARINT);
         put_varint(&mut self.out, u64::from(b));
     }
 
-    fn i64(&mut self, tag: u32, n: i64) {
+    pub(super) fn i64(&mut self, tag: u32, n: i64) {
         if n != 0 {
             put_key(&mut self.out, tag, WT_VARINT);
             put_varint(&mut self.out, u64::from_ne_bytes(n.to_ne_bytes()));
         }
     }
 
-    fn f64(&mut self, tag: u32, n: f64) {
+    pub(super) fn f64(&mut self, tag: u32, n: f64) {
         if n.to_bits() != 0 {
             put_key(&mut self.out, tag, WT_I64);
             self.out.extend_from_slice(&n.to_le_bytes());
         }
     }
 
-    fn msg(&mut self, tag: u32, f: impl FnOnce(&mut Self) -> Res) -> Res {
+    pub(super) fn f64_always(&mut self, tag: u32, n: f64) {
+        put_key(&mut self.out, tag, WT_I64);
+        self.out.extend_from_slice(&n.to_le_bytes());
+    }
+
+    pub(super) fn msg(&mut self, tag: u32, f: impl FnOnce(&mut Self) -> Res) -> Res {
         put_key(&mut self.out, tag, WT_LEN);
         let at = begin_nested(&mut self.out);
         f(self)?;
@@ -88,27 +95,27 @@ impl W {
     }
 }
 
-fn obj<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, GnosticError> {
+pub(super) fn obj<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, GnosticError> {
     v.as_object().ok_or_else(|| bad(what))
 }
 
-fn s<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
+pub(super) fn s<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
     m.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-fn b(m: &Map<String, Value>, k: &str) -> bool {
+pub(super) fn b(m: &Map<String, Value>, k: &str) -> bool {
     m.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn int(m: &Map<String, Value>, k: &str) -> i64 {
+pub(super) fn int(m: &Map<String, Value>, k: &str) -> i64 {
     m.get(k).and_then(Value::as_i64).unwrap_or(0)
 }
 
-fn num(m: &Map<String, Value>, k: &str) -> f64 {
+pub(super) fn num(m: &Map<String, Value>, k: &str) -> f64 {
     m.get(k).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-fn strings(w: &mut W, tag: u32, m: &Map<String, Value>, k: &str) {
+pub(super) fn strings(w: &mut W, tag: u32, m: &Map<String, Value>, k: &str) {
     match m.get(k) {
         Some(Value::Array(a)) => {
             for x in a.iter().filter_map(Value::as_str) {
@@ -120,8 +127,8 @@ fn strings(w: &mut W, tag: u32, m: &Map<String, Value>, k: &str) {
     }
 }
 
-/// `Any{yaml}`.
-fn any(w: &mut W, tag: u32, v: &Value) -> Res {
+/// `Any{yaml}` (the same message in `openapi.v2` and `openapi.v3`).
+pub(super) fn any(w: &mut W, tag: u32, v: &Value) -> Res {
     w.msg(tag, |w| {
         let mut y = serde_json::to_string(v).map_err(|e| bad(&e.to_string()))?;
         y.push('\n');
@@ -131,7 +138,7 @@ fn any(w: &mut W, tag: u32, v: &Value) -> Res {
 }
 
 /// `repeated NamedAny vendor_extension = tag` for every `x-` key.
-fn vendor(w: &mut W, tag: u32, m: &Map<String, Value>) -> Res {
+pub(super) fn vendor(w: &mut W, tag: u32, m: &Map<String, Value>) -> Res {
     for (k, v) in m.iter().filter(|(k, _)| k.starts_with("x-")) {
         w.msg(tag, |w| {
             w.string(1, k);
@@ -165,7 +172,7 @@ fn info(w: &mut W, v: &Value) -> Res {
     vendor(w, 7, m)
 }
 
-fn external_docs(w: &mut W, tag: u32, m: &Map<String, Value>) -> Res {
+pub(super) fn external_docs(w: &mut W, tag: u32, m: &Map<String, Value>) -> Res {
     if let Some(e) = m.get("externalDocs").and_then(Value::as_object) {
         w.msg(tag, |w| {
             w.string(1, s(e, "description"));
@@ -399,10 +406,69 @@ fn parameters_item(w: &mut W, tag: u32, v: &Value) -> Res {
     })
 }
 
+/// `Header` (a response header object).
+fn header(w: &mut W, m: &Map<String, Value>) -> Res {
+    w.string(1, s(m, "type"));
+    w.string(2, s(m, "format"));
+    if let Some(i) = m.get("items") {
+        w.msg(3, |w| primitives_items(w, i, 0))?;
+    }
+    w.string(4, s(m, "collectionFormat"));
+    if let Some(d) = m.get("default") {
+        any(w, 5, d)?;
+    }
+    w.f64(6, num(m, "maximum"));
+    w.bool(7, b(m, "exclusiveMaximum"));
+    w.f64(8, num(m, "minimum"));
+    w.bool(9, b(m, "exclusiveMinimum"));
+    w.i64(10, int(m, "maxLength"));
+    w.i64(11, int(m, "minLength"));
+    w.string(12, s(m, "pattern"));
+    w.i64(13, int(m, "maxItems"));
+    w.i64(14, int(m, "minItems"));
+    w.bool(15, b(m, "uniqueItems"));
+    if let Some(Value::Array(e)) = m.get("enum") {
+        for x in e {
+            any(w, 16, x)?;
+        }
+    }
+    w.f64(17, num(m, "multipleOf"));
+    w.string(18, s(m, "description"));
+    vendor(w, 19, m)
+}
+
+/// `Response`: description, schema, `headers` (`Headers` of
+/// `NamedHeader`), `examples` (`Examples` of `NamedAny`), vendor
+/// extensions.
 fn response(w: &mut W, m: &Map<String, Value>) -> Res {
     w.string(1, s(m, "description"));
     if let Some(sc) = m.get("schema") {
         w.msg(2, |w| w.msg(1, |w| schema(w, sc, 0)))?;
+    }
+    if let Some(hs) = m.get("headers") {
+        let hs = obj(hs, "response headers must be an object")?;
+        w.msg(3, |w| {
+            for (name, h) in hs {
+                let hm = obj(h, "response header must be an object")?;
+                w.msg(1, |w| {
+                    w.string(1, name);
+                    w.msg(2, |w| header(w, hm))
+                })?;
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(ex) = m.get("examples") {
+        let ex = obj(ex, "response examples must be an object")?;
+        w.msg(4, |w| {
+            for (mime, v) in ex {
+                w.msg(1, |w| {
+                    w.string(1, mime);
+                    any(w, 2, v)
+                })?;
+            }
+            Ok(())
+        })?;
     }
     vendor(w, 5, m)
 }
@@ -474,7 +540,7 @@ fn path_item(w: &mut W, v: &Value) -> Res {
 }
 
 /// `repeated SecurityRequirement` under `tag`.
-fn security(w: &mut W, tag: u32, v: Option<&Value>) -> Res {
+pub(super) fn security(w: &mut W, tag: u32, v: Option<&Value>) -> Res {
     let Some(Value::Array(reqs)) = v else {
         return Ok(());
     };
@@ -638,5 +704,40 @@ mod tests {
         .concat();
         assert_eq!(pb, expected);
         assert!(encode_document(&json!({ "swagger": "3.0" })).is_err());
+    }
+
+    #[test]
+    fn response_headers_and_examples() {
+        let mut w = W { out: Vec::new() };
+        let r = json!({
+            "description": "OK",
+            "headers": { "X-Rate": { "type": "integer", "description": "d" } },
+            "examples": { "application/json": { "a": 1 } }
+        });
+        response(&mut w, r.as_object().unwrap()).unwrap();
+        let expected: Vec<u8> = [
+            &[0x0a, 2][..],
+            b"OK",
+            // headers { additional_properties { name: "X-Rate" value: Header } }
+            &[0x1a, 25, 0x0a, 23, 0x0a, 6],
+            b"X-Rate",
+            &[0x12, 13, 0x0a, 7],
+            b"integer",
+            &[0x92, 0x01, 1, b'd'],
+            // examples { additional_properties { name value { yaml } } }
+            &[0x22, 32, 0x0a, 30, 0x0a, 16],
+            b"application/json",
+            &[0x12, 10, 0x12, 8],
+            b"{\"a\":1}\n",
+        ]
+        .concat();
+        assert_eq!(w.out, expected);
+        assert!(
+            response(
+                &mut W { out: Vec::new() },
+                json!({ "headers": [] }).as_object().unwrap()
+            )
+            .is_err()
+        );
     }
 }

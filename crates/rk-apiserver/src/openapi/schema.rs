@@ -2,8 +2,15 @@
 //! compiled `xtask apigen` descriptor tables (no hand-written schemas).
 //!
 //! * Structs become `{"type": "object", "properties", "required"}`; inline
-//!   (embedded) structs such as `TypeMeta` are flattened; `required` follows
-//!   `openapi-gen` (neither `+optional` nor `omitempty` / `omitzero`).
+//!   (embedded) structs such as `TypeMeta` are flattened.
+//! * `required`, definition / property `description`s and property
+//!   `default`s come from the pinned upstream schemas ([`super::meta`]):
+//!   Kubernetes' explicit `required` lists (`DeploymentSpec`:
+//!   `selector`, `template`) cannot be inferred from serialization flags.
+//!   Only a type upstream does not define falls back to the `openapi-gen`
+//!   heuristic (neither `+optional` nor `omitempty` / `omitzero`). v3 carries
+//!   every upstream default; Swagger 2.0 (where upstream publishes none)
+//!   carries the non-zero scalar ones (`ContainerPort.protocol: "TCP"`).
 //! * Well-known types map to upstream's named definitions (`Time`,
 //!   `MicroTime`, `Quantity`, `IntOrString`, `FieldsV1`, `RawExtension`) or
 //!   inline primitives (`Duration` → `string`).
@@ -23,6 +30,7 @@ use rk_api_meta::schema::{
 };
 use serde_json::{Map, Value, json};
 
+use super::meta;
 use super::tables::{self, SchemaGroup};
 
 /// `metav1.Time`.
@@ -195,7 +203,25 @@ impl Definitions {
         let mut props = Map::new();
         let mut required = Vec::new();
         self.collect(id, &mut props, &mut required, 0);
+        let dm = tables::definition_name(id).and_then(|n| meta::definition(&n));
         let mut m = Map::new();
+        if let Some(dm) = dm {
+            // Upstream's explicit list is authoritative.
+            required = dm
+                .required()
+                .filter(|r| props.contains_key(*r))
+                .map(Value::from)
+                .collect();
+            for (name, s) in &mut props {
+                annotate(s, dm, name, self.flavor);
+            }
+            if let Some(d) = dm.description() {
+                m.insert("description".to_owned(), Value::from(d));
+            }
+        }
+        if self.flavor == Flavor::V3 {
+            props.values_mut().for_each(wrap_ref);
+        }
         if !props.is_empty() {
             m.insert("properties".to_owned(), Value::Object(props));
         }
@@ -289,10 +315,41 @@ impl Definitions {
         if let (Some(m), Value::Object(obj)) = (g.smp(msg, idx), &mut s) {
             extensions(obj, g, m);
         }
-        if self.flavor == Flavor::V3 {
-            wrap_ref(&mut s);
-        }
         s
+    }
+}
+
+/// Whether `v` is a JSON zero value (`""`, `0`, `false`, `{}`, `[]`, `null`).
+fn is_zero(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f.abs() < f64::EPSILON),
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+    }
+}
+
+/// Adds upstream's `description` / `default` of property `name` to its
+/// (not yet `allOf`-wrapped) schema `s`.
+fn annotate(s: &mut Value, dm: meta::DefMeta, name: &str, flavor: Flavor) {
+    let Value::Object(obj) = s else {
+        return;
+    };
+    let (desc, default) = dm.property(name);
+    if let Some(d) = desc {
+        obj.insert("description".to_owned(), Value::from(d));
+    }
+    let Some(v) = default else {
+        return;
+    };
+    let keep = match flavor {
+        Flavor::V3 => true,
+        Flavor::V2 => !obj.contains_key("$ref") && !is_zero(v),
+    };
+    if keep {
+        obj.insert("default".to_owned(), v.clone());
     }
 }
 
@@ -393,6 +450,18 @@ mod tests {
         );
         let c = &defs["io.k8s.api.core.v1.Container"];
         assert_eq!(c["required"], json!(["name"]));
+        // Upstream descriptions / non-zero defaults; no default on a $ref
+        // and no zero default in v2.
+        let proto = &defs["io.k8s.api.core.v1.ContainerPort"]["properties"]["protocol"];
+        assert_eq!(proto["default"], "TCP");
+        assert!(proto["description"].as_str().unwrap().contains("TCP"));
+        assert!(pod["description"].as_str().unwrap().starts_with("Pod is"));
+        assert_eq!(
+            pod["properties"]["spec"]["$ref"],
+            "#/definitions/io.k8s.api.core.v1.PodSpec"
+        );
+        assert!(pod["properties"]["spec"].get("default").is_none());
+        assert!(pod["properties"]["spec"]["description"].is_string());
         assert_eq!(defs[TIME]["format"], "date-time");
         assert!(defs.contains_key(QUANTITY));
         let ports = &c["properties"]["ports"];
@@ -421,5 +490,83 @@ mod tests {
         );
         assert_eq!(strategy["x-kubernetes-patch-strategy"], "retainKeys");
         assert_eq!(defs[QUANTITY]["oneOf"][1]["type"], "number");
+        // Descriptions / defaults sit beside the allOf-wrapped $ref.
+        let d = &defs["io.k8s.api.apps.v1.Deployment"]["properties"]["spec"];
+        assert_eq!(
+            d["allOf"][0]["$ref"],
+            "#/components/schemas/io.k8s.api.apps.v1.DeploymentSpec"
+        );
+        assert_eq!(d["default"], json!({}));
+        assert!(d["description"].is_string());
+        assert!(d.get("$ref").is_none());
+    }
+
+    /// Every built-in definition of every served group-version, generated in
+    /// `flavor`.
+    fn all_definitions(flavor: Flavor) -> BTreeMap<String, Value> {
+        let mut gvks = BTreeMap::new();
+        for g in &tables::GROUPS {
+            for k in g.kinds() {
+                let name = g.name(k.kind).unwrap_or("");
+                gvks.insert(k.msg, vec![gvk_value(g.group, g.version, name)]);
+            }
+        }
+        let mut d = Definitions::new(flavor, gvks);
+        d.queue_kinds();
+        d.finish()
+    }
+
+    /// The pinned upstream (Kubernetes 1.37.3) `required` lists, exactly.
+    #[test]
+    fn required_lists_match_pinned_upstream() {
+        for flavor in [Flavor::V2, Flavor::V3] {
+            let defs = all_definitions(flavor);
+            for (name, want) in [
+                ("io.k8s.api.apps.v1.Deployment", json!(["spec"])),
+                (
+                    "io.k8s.api.apps.v1.DeploymentSpec",
+                    json!(["selector", "template"]),
+                ),
+                (
+                    "io.k8s.api.apps.v1.StatefulSetSpec",
+                    json!(["selector", "template"]),
+                ),
+                (
+                    "io.k8s.api.apps.v1.DaemonSetSpec",
+                    json!(["selector", "template"]),
+                ),
+                ("io.k8s.api.core.v1.PodSpec", json!(["containers"])),
+                ("io.k8s.api.core.v1.Container", json!(["name"])),
+                ("io.k8s.api.core.v1.ContainerPort", json!(["containerPort"])),
+                ("io.k8s.api.core.v1.ServicePort", json!(["port"])),
+                ("io.k8s.api.core.v1.Volume", json!(["name"])),
+                ("io.k8s.api.core.v1.EnvVar", json!(["name"])),
+                (
+                    "io.k8s.apimachinery.pkg.apis.meta.v1.OwnerReference",
+                    json!(["apiVersion", "kind", "name", "uid"]),
+                ),
+            ] {
+                let have = defs[name].get("required").cloned().unwrap_or(json!([]));
+                let upstream: Vec<&str> = meta::definition(name).unwrap().required().collect();
+                assert_eq!(have, json!(upstream), "{name} ({flavor:?}) vs upstream");
+                assert_eq!(have, want, "{name} ({flavor:?})");
+            }
+            assert!(defs["io.k8s.api.core.v1.Pod"].get("required").is_none());
+            // Every generated definition upstream defines: its required
+            // names all exist as properties (none silently dropped), and
+            // the definition is described.
+            for (name, d) in &defs {
+                let Some(dm) = meta::definition(name) else {
+                    continue;
+                };
+                let props = d.get("properties").and_then(Value::as_object);
+                for r in dm.required() {
+                    assert!(props.is_some_and(|p| p.contains_key(r)), "{name}.{r}");
+                }
+                if dm.description().is_some() {
+                    assert!(d["description"].is_string(), "{name}");
+                }
+            }
+        }
     }
 }

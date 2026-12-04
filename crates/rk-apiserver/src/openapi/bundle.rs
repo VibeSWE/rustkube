@@ -8,16 +8,20 @@
 //!   (either half optional; v3 keys are the `/openapi/v3/<key>` paths).
 //!
 //! Loading is fail-closed: the compressed input and the decompressed JSON
-//! are both capped (gzip bombs stop at the cap), the gzip CRC / length
-//! trailer must verify, and every document is validated (`swagger: "2.0"` /
-//! `openapi: 3.x`, object-typed `info` / `paths` / `definitions` /
-//! `components.schemas`, protobuf-encodable v2).
+//! are both capped (gzip bombs stop at the cap), every gzip member's CRC /
+//! length trailer must verify, concatenated members (RFC 1952 §2.2) are
+//! decoded up to the exact end of the input (trailing garbage or a
+//! truncated member is corrupt), and every document is validated
+//! (`swagger: "2.0"` / `openapi: 3.x`, object-typed `info` / `paths` /
+//! `definitions` / `components.schemas`, protobuf-encodable v2 and v3).
 //!
 //! Pruning keeps only what the current [`CatalogSnapshot`] serves: paths of
-//! served group-versions **and** resources / subresources, the global
-//! parameters they reference, every definition transitively referenced from
-//! them or carrying a served `x-kubernetes-group-version-kind` (whose list is
-//! itself trimmed to served entries).
+//! served group-versions **and** resources / subresources, then a full
+//! transitive fixed point over every `$ref` (`#/definitions/`,
+//! `#/parameters/`, `#/responses/` in v2; every `#/components/<section>/`
+//! in v3) from those paths and from definitions carrying a served
+//! `x-kubernetes-group-version-kind` (whose list is itself trimmed to served
+//! entries), so no kept component ever dangles.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -87,7 +91,10 @@ impl OpenApiBundle {
         }
         let cap = u64::try_from(max_decompressed).unwrap_or(u64::MAX);
         let mut json = Vec::with_capacity(data.len().saturating_mul(4).min(max_decompressed));
-        flate2::read::GzDecoder::new(data)
+        // Every member is decoded and verified; input left over after the
+        // last complete member must itself be a valid member, so trailing
+        // garbage and truncation both fail.
+        flate2::read::MultiGzDecoder::new(data)
             .take(cap.saturating_add(1))
             .read_to_end(&mut json)
             .map_err(|e| bad(format!("corrupt gzip stream: {e}")))?;
@@ -217,6 +224,7 @@ fn validate_v3(key: &str, d: &Value) -> Result<(), BundleError> {
             object_field(c, "schemas", &what)?;
         }
     }
+    super::gnostic_v3::encode_document(d).map_err(|e| bad(format!("{what}: {e}")))?;
     Ok(())
 }
 
@@ -355,58 +363,134 @@ fn trim_gvks(v: &Value, served: &BTreeSet<(String, String, String)>) -> Option<V
 
 const GVK_EXT: &str = "x-kubernetes-group-version-kind";
 
-/// Prunes a definitions map (`#/definitions/` or `#/components/schemas/`)
-/// to what `roots` reference transitively plus served-GVK definitions.
-fn prune_definitions(
-    defs: &Map<String, Value>,
-    prefix: &str,
-    roots: Vec<&str>,
+/// The `$ref`-able sections of a Swagger 2.0 document: `(pointer prefix,
+/// key)`. The first is the definitions section.
+const V2_SECTIONS: [(&str, &str); 3] = [
+    ("#/definitions/", "definitions"),
+    ("#/parameters/", "parameters"),
+    ("#/responses/", "responses"),
+];
+
+/// The `$ref`-able sections of `components` in an OpenAPI 3.0 document.
+/// The first is the schemas section.
+const V3_SECTIONS: [(&str, &str); 8] = [
+    ("#/components/schemas/", "schemas"),
+    ("#/components/responses/", "responses"),
+    ("#/components/parameters/", "parameters"),
+    ("#/components/examples/", "examples"),
+    ("#/components/requestBodies/", "requestBodies"),
+    ("#/components/headers/", "headers"),
+    ("#/components/links/", "links"),
+    ("#/components/callbacks/", "callbacks"),
+];
+
+/// RFC 6901 unescaping of one reference token.
+fn unescape_pointer(s: &str) -> String {
+    s.replace("~1", "/").replace("~0", "~")
+}
+
+/// `(section index, component name)` a local `$ref` points into.
+fn resolve_ref(sections: &[(&str, &str)], r: &str) -> Option<(usize, String)> {
+    sections.iter().enumerate().find_map(|(i, (prefix, _))| {
+        let rest = r.strip_prefix(prefix)?;
+        let name = rest.split('/').next().unwrap_or("");
+        (!name.is_empty()).then(|| (i, unescape_pointer(name)))
+    })
+}
+
+/// Prunes the `$ref`-able `sections` of `container` to the components
+/// transitively reachable from `roots` (and served-GVK definitions in the
+/// first section): a fixed point over every `$ref` of every kept component,
+/// whatever section it lives in. Returns one pruned map per section
+/// (`None` for a section `container` lacks).
+fn prune_sections(
+    container: &Map<String, Value>,
+    sections: &[(&str, &str)],
+    roots: &Value,
     served: &BTreeSet<(String, String, String)>,
-) -> Map<String, Value> {
-    let mut keep: BTreeSet<&str> = BTreeSet::new();
-    let mut queue: Vec<&str> = roots
-        .into_iter()
-        .filter_map(|r| r.strip_prefix(prefix))
+) -> Vec<Option<Map<String, Value>>> {
+    let maps: Vec<Option<&Map<String, Value>>> = sections
+        .iter()
+        .map(|(_, k)| container.get(*k).and_then(Value::as_object))
         .collect();
-    for (name, d) in defs {
-        if d.get(GVK_EXT).and_then(|g| trim_gvks(g, served)).is_some() {
-            queue.push(name);
+    let mut keep: Vec<BTreeSet<String>> = vec![BTreeSet::new(); sections.len()];
+    let mut queue: Vec<(usize, String)> = Vec::new();
+    let mut refs = Vec::new();
+    collect_refs(roots, &mut refs);
+    queue.extend(refs.iter().filter_map(|r| resolve_ref(sections, r)));
+    if let Some(Some(defs)) = maps.first() {
+        for (name, d) in *defs {
+            if d.get(GVK_EXT).and_then(|g| trim_gvks(g, served)).is_some() {
+                queue.push((0, name.clone()));
+            }
         }
     }
-    while let Some(name) = queue.pop() {
-        let Some((k, d)) = defs.get_key_value(name) else {
+    while let Some((i, name)) = queue.pop() {
+        let Some(Some(m)) = maps.get(i) else {
             continue;
         };
-        if !keep.insert(k.as_str()) {
+        let Some(d) = m.get(&name) else {
+            continue;
+        };
+        let Some(k) = keep.get_mut(i) else {
+            continue;
+        };
+        if !k.insert(name) {
             continue;
         }
         let mut refs = Vec::new();
         collect_refs(d, &mut refs);
-        queue.extend(refs.into_iter().filter_map(|r| r.strip_prefix(prefix)));
+        queue.extend(refs.iter().filter_map(|r| resolve_ref(sections, r)));
     }
-    let mut out = Map::new();
-    for name in keep {
-        let Some(d) = defs.get(name) else {
-            continue;
-        };
-        let mut d = d.clone();
-        if let Value::Object(o) = &mut d {
-            if let Some(g) = o.remove(GVK_EXT) {
-                if let Some(t) = trim_gvks(&g, served) {
-                    o.insert(GVK_EXT.to_owned(), t);
+    maps.iter()
+        .zip(keep)
+        .enumerate()
+        .map(|(i, (m, names))| {
+            let m = (*m)?;
+            let mut out = Map::new();
+            for name in names {
+                let Some(d) = m.get(&name) else {
+                    continue;
+                };
+                let mut d = d.clone();
+                if i == 0 {
+                    if let Value::Object(o) = &mut d {
+                        if let Some(g) = o.remove(GVK_EXT) {
+                            if let Some(t) = trim_gvks(&g, served) {
+                                o.insert(GVK_EXT.to_owned(), t);
+                            }
+                        }
+                    }
                 }
+                out.insert(name, d);
             }
-        }
-        out.insert(name.to_owned(), d);
-    }
-    out
+            Some(out)
+        })
+        .collect()
 }
 
-/// Keeps served paths (and `x-` path extensions).
+/// `(group, version)` of a v2 / v3 path key (`/api/v1/...`,
+/// `/apis/apps/v1/...`).
+fn path_gv(path: &str) -> Option<(&str, &str)> {
+    let segs = split(path);
+    match segs.as_slice() {
+        ["api", v, ..] => Some(("", v)),
+        ["apis", g, v, ..] => Some((g, v)),
+        _ => None,
+    }
+}
+
+/// Keeps served paths (and `x-` path extensions), dropping those of
+/// group-versions installed after the bundle was loaded (regenerated
+/// instead).
 fn prune_paths(snap: &CatalogSnapshot, paths: &Map<String, Value>) -> Map<String, Value> {
     paths
         .iter()
-        .filter(|(p, _)| p.starts_with("x-") || path_served(snap, p))
+        .filter(|(p, _)| {
+            p.starts_with("x-")
+                || (path_served(snap, p)
+                    && path_gv(p).is_none_or(|(g, v)| !snap.openapi_overridden(g, v)))
+        })
         .map(|(p, v)| (p.clone(), v.clone()))
         .collect()
 }
@@ -418,45 +502,20 @@ pub(crate) fn prune_v2(snap: &CatalogSnapshot, doc: &Value) -> Value {
     };
     let served = served_gvks(snap);
     let empty = Map::new();
-    let paths = prune_paths(
+    let paths = Value::Object(prune_paths(
         snap,
         m.get("paths").and_then(Value::as_object).unwrap_or(&empty),
-    );
-    let mut refs = Vec::new();
-    let paths_value = Value::Object(paths.clone());
-    collect_refs(&paths_value, &mut refs);
-    let params_in = m.get("parameters").and_then(Value::as_object);
-    let mut params = Map::new();
-    let mut param_refs: Vec<String> = Vec::new();
-    for r in &refs {
-        if let Some(name) = r.strip_prefix("#/parameters/") {
-            if let Some(p) = params_in.and_then(|ps| ps.get(name)) {
-                params.insert(name.to_owned(), p.clone());
-            }
-        }
-    }
-    {
-        let mut prefs = Vec::new();
-        for p in params.values() {
-            collect_refs(p, &mut prefs);
-        }
-        param_refs.extend(prefs.into_iter().map(str::to_owned));
-    }
-    let mut roots: Vec<&str> = refs;
-    roots.extend(param_refs.iter().map(String::as_str));
-    let defs = prune_definitions(
-        m.get("definitions")
-            .and_then(Value::as_object)
-            .unwrap_or(&empty),
-        "#/definitions/",
-        roots,
-        &served,
-    );
+    ));
+    let pruned = prune_sections(m, &V2_SECTIONS, &paths, &served);
     let mut out = m.clone();
-    out.insert("paths".to_owned(), Value::Object(paths));
-    out.insert("definitions".to_owned(), Value::Object(defs));
-    if out.contains_key("parameters") {
-        out.insert("parameters".to_owned(), Value::Object(params));
+    out.insert("paths".to_owned(), paths);
+    for ((_, key), section) in V2_SECTIONS.iter().zip(pruned) {
+        if let Some(section) = section {
+            out.insert((*key).to_owned(), Value::Object(section));
+        }
+    }
+    if !out.contains_key("definitions") {
+        out.insert("definitions".to_owned(), Value::Object(Map::new()));
     }
     Value::Object(out)
 }
@@ -468,25 +527,64 @@ pub(crate) fn prune_v3(snap: &CatalogSnapshot, doc: &Value) -> Value {
     };
     let served = served_gvks(snap);
     let empty = Map::new();
-    let paths = prune_paths(
+    let paths = Value::Object(prune_paths(
         snap,
         m.get("paths").and_then(Value::as_object).unwrap_or(&empty),
-    );
-    let pv = Value::Object(paths);
-    let mut refs = Vec::new();
-    collect_refs(&pv, &mut refs);
-    let comps = m.get("components").and_then(Value::as_object);
-    let schemas = comps
-        .and_then(|c| c.get("schemas"))
+    ));
+    let comps = m
+        .get("components")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let defs = prune_definitions(schemas, "#/components/schemas/", refs, &served);
+    let pruned = prune_sections(comps, &V3_SECTIONS, &paths, &served);
+    let mut c = comps.clone();
+    for ((_, key), section) in V3_SECTIONS.iter().zip(pruned) {
+        if let Some(section) = section {
+            c.insert((*key).to_owned(), Value::Object(section));
+        }
+    }
+    if !c.contains_key("schemas") {
+        c.insert("schemas".to_owned(), Value::Object(Map::new()));
+    }
     let mut out = m.clone();
-    out.insert("paths".to_owned(), pv);
-    let mut c = comps.cloned().unwrap_or_default();
-    c.insert("schemas".to_owned(), Value::Object(defs));
+    out.insert("paths".to_owned(), paths);
     out.insert("components".to_owned(), Value::Object(c));
     Value::Object(out)
+}
+
+/// The resources of `group/version` in `snap` that `doc` (v2 or v3) has no
+/// path for (installed before the bundle was loaded but missing from it).
+pub(crate) fn missing_resources(
+    snap: &CatalogSnapshot,
+    doc: &Value,
+    group: &str,
+    version: &str,
+) -> BTreeSet<String> {
+    let base = if group.is_empty() {
+        format!("/api/{version}")
+    } else {
+        format!("/apis/{group}/{version}")
+    };
+    let paths = doc.get("paths").and_then(Value::as_object);
+    let has = |prefix: &str| {
+        paths.is_some_and(|p| {
+            p.keys().any(|k| {
+                k.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        })
+    };
+    snap.version(group, version)
+        .map(|vi| {
+            vi.resources
+                .iter()
+                .filter(|r| {
+                    !has(&format!("{base}/{}", r.resource))
+                        && !has(&format!("{base}/namespaces/{{namespace}}/{}", r.resource))
+                })
+                .map(|r| r.resource.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether `doc` (v2) has any path of `group/version`.
@@ -501,23 +599,54 @@ pub(crate) fn has_gv_paths(doc: &Value, group: &str, version: &str) -> bool {
         .is_some_and(|p| p.keys().any(|k| k.starts_with(&prefix)))
 }
 
-/// Adds `extra`'s paths / definitions not already in `doc` (v2).
-pub(crate) fn merge_v2(doc: &mut Value, extra: Value) {
-    let Value::Object(extra) = extra else {
+/// Adds `add`'s entries to `dst` (`dst[key]`, created when absent): new
+/// names always, existing ones only when `owned` claims them.
+fn merge_map(dst: &mut Map<String, Value>, key: &str, add: Option<&Value>, owned: &[String]) {
+    let Some(Value::Object(add)) = add else {
         return;
     };
-    for key in ["paths", "definitions"] {
-        let Some(Value::Object(add)) = extra.get(key) else {
-            continue;
-        };
-        let Some(Value::Object(dst)) = doc.get_mut(key) else {
-            continue;
-        };
-        for (k, v) in add {
-            if !dst.contains_key(k) {
-                dst.insert(k.clone(), v.clone());
-            }
+    let entry = dst
+        .entry(key.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Value::Object(dst) = entry else {
+        return;
+    };
+    for (k, v) in add {
+        if !dst.contains_key(k) || owned.iter().any(|p| k.starts_with(p.as_str())) {
+            dst.insert(k.clone(), v.clone());
         }
+    }
+}
+
+/// Merges generated `extra` into bundled `doc` (v2): paths / definitions
+/// the bundle lacks are added; definitions under an `owned` prefix (kinds
+/// of group-versions installed after the bundle was loaded) replace the
+/// bundled ones.
+pub(crate) fn merge_v2(doc: &mut Value, extra: &Value, owned: &[String]) {
+    let Value::Object(dst) = doc else {
+        return;
+    };
+    merge_map(dst, "paths", extra.get("paths"), &[]);
+    merge_map(dst, "definitions", extra.get("definitions"), owned);
+}
+
+/// Merges generated `extra` into bundled `doc` (v3): paths and
+/// `components.schemas` the bundle lacks are added.
+pub(crate) fn merge_v3(doc: &mut Value, extra: &Value) {
+    let Value::Object(dst) = doc else {
+        return;
+    };
+    merge_map(dst, "paths", extra.get("paths"), &[]);
+    let comps = dst
+        .entry("components".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(c) = comps {
+        merge_map(
+            c,
+            "schemas",
+            extra.get("components").and_then(|c| c.get("schemas")),
+            &[],
+        );
     }
 }
 
@@ -627,6 +756,65 @@ mod tests {
         );
         let params = p["parameters"].as_object().unwrap();
         assert!(params.contains_key("limit-1NfNmdNH") && !params.contains_key("unused-x"));
+    }
+
+    #[test]
+    fn pruning_follows_refs_across_every_component_section() {
+        let snap = ApiCatalog::builtin().snapshot();
+        let v3 = json!({
+            "openapi": "3.0.0", "info": {},
+            "paths": { "/api/v1/namespaces/{namespace}/pods": { "get": {
+                "parameters": [{ "$ref": "#/components/parameters/limit" }],
+                "requestBody": { "$ref": "#/components/requestBodies/Body" },
+                "responses": { "200": { "$ref": "#/components/responses/PodOK" } }
+            } } },
+            "components": {
+                "responses": {
+                    "PodOK": {
+                        "description": "OK",
+                        "headers": { "X": { "$ref": "#/components/headers/H" } },
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/io.k8s.api.core.v1.PodList" } } }
+                    },
+                    "Unused": { "description": "x", "content": { "a/b": { "schema": { "$ref": "#/components/schemas/Orphan" } } } }
+                },
+                "parameters": { "limit": { "name": "limit", "in": "query", "schema": { "$ref": "#/components/schemas/Limit" } } },
+                "requestBodies": { "Body": { "content": { "a/b": { "schema": { "$ref": "#/components/schemas/Body~1Type" } } } } },
+                "headers": { "H": { "schema": { "$ref": "#/components/schemas/HType" } } },
+                "schemas": {
+                    "io.k8s.api.core.v1.PodList": { "type": "object" },
+                    "Limit": { "type": "integer" },
+                    "Body/Type": { "type": "object" },
+                    "HType": { "type": "string" },
+                    "Orphan": { "type": "string" }
+                },
+                "securitySchemes": { "BearerToken": { "type": "apiKey", "name": "authorization", "in": "header" } }
+            }
+        });
+        let p = prune_v3(&snap, &v3);
+        let c = &p["components"];
+        assert!(c["responses"].get("PodOK").is_some());
+        assert!(c["responses"].get("Unused").is_none());
+        assert!(c["parameters"].get("limit").is_some());
+        assert!(c["requestBodies"].get("Body").is_some());
+        assert!(c["headers"].get("H").is_some());
+        for kept in ["io.k8s.api.core.v1.PodList", "Limit", "Body/Type", "HType"] {
+            assert!(c["schemas"].get(kept).is_some(), "{kept}");
+        }
+        assert!(c["schemas"].get("Orphan").is_none());
+        assert!(c["securitySchemes"].get("BearerToken").is_some());
+
+        let mut v2 = sample_v2();
+        v2["paths"]["/api/v1/namespaces/{namespace}/pods"]["get"]["responses"]["404"] =
+            json!({ "$ref": "#/responses/NotFound" });
+        v2["responses"] = json!({
+            "NotFound": { "description": "nf", "schema": { "$ref": "#/definitions/NotFoundStatus" } },
+            "Unused": { "description": "u" }
+        });
+        v2["definitions"]["NotFoundStatus"] = json!({ "type": "object" });
+        let p = prune_v2(&snap, &v2);
+        assert!(p["responses"].get("NotFound").is_some());
+        assert!(p["responses"].get("Unused").is_none());
+        assert!(p["definitions"].get("NotFoundStatus").is_some());
     }
 
     #[test]

@@ -2,37 +2,50 @@
 //! serving, matching `k8s.io/kube-openapi/pkg/handler{,3}`.
 //!
 //! * Documents come from the [`CatalogSnapshot`]: an external
-//!   [`OpenApiBundle`] (`openapi.gz`, pruned to what is served, with
-//!   built-in documents merged in for served group-versions the bundle
-//!   lacks) or, without one, the built-in generator ([`paths`] +
-//!   [`schema`], driven by the compiled `apigen` tables). They are rendered
-//!   once per snapshot, so installing / removing a group-version rotates
-//!   every ETag.
-//! * `/openapi/v2` negotiates JSON (`application/json`,
+//!   [`OpenApiBundle`] (`openapi.gz`, pruned to what is served) or, without
+//!   one, the built-in generator ([`paths`] + [`schema`], driven by the
+//!   compiled `apigen` tables). Over a bundle, built-in documents are merged
+//!   in for every served group-version the bundle lacks, for every served
+//!   resource it has no path for, and — replacing the bundle's paths and
+//!   kind definitions — for every group-version installed or replaced after
+//!   the bundle was loaded ([`CatalogSnapshot::openapi_overridden`]). They
+//!   are rendered once per snapshot, so any catalog change rotates every
+//!   ETag and every v3 `?hash=`.
+//! * Negotiation is RFC 9110 §12.5.1 ([`httpcache::negotiate`]): each
+//!   offered type takes the quality of its most specific matching range,
+//!   so `application/json;q=0, */*` excludes JSON.
+//! * `/openapi/v2` offers JSON (`application/json`,
 //!   `application/com.github.proto-openapi.spec.v2@v1.0+json`) or the
 //!   `gnostic` protobuf (`application/com.github.proto-openapi.spec.v2@v1.0+protobuf`
 //!   and `…spec.v2.v1.0+protobuf`, answered as
 //!   `application/com.github.proto-openapi.spec.v2.v1.0+protobuf`); `406`
 //!   otherwise.
 //! * `/openapi/v3` is the discovery index (`{"paths": {"apis/apps/v1":
-//!   {"serverRelativeURL": "/openapi/v3/apis/apps/v1?hash=<ETAG>"}}}`); each
-//!   `/openapi/v3/<gv>` serves JSON, `404` for unknown group-versions, and
-//!   with `?hash=`: a matching hash adds `Cache-Control: public, immutable`
-//!   and a one-year `Expires`, a stale one redirects (`301`) to the current
-//!   hash.
-//! * Every document carries a strong ETag (`%X` SHA-512), answers
-//!   `If-None-Match` with `304`, is gzip-encoded for `Accept-Encoding: gzip`
-//!   above [`GZIP_MIN_BYTES`](crate::httpcache::GZIP_MIN_BYTES) and varies
-//!   on `Accept, Accept-Encoding`.
+//!   {"serverRelativeURL": "/openapi/v3/apis/apps/v1?hash=<HASH>"}}}`, JSON
+//!   only, `406` otherwise). Each `/openapi/v3/<gv>` offers JSON or the
+//!   `gnostic` `openapi.v3.Document` protobuf ([`gnostic_v3`]; accepted as
+//!   client-go's `application/com.github.proto-openapi.spec.v3@v1.0+protobuf`,
+//!   `…spec.v3.v1.0+protobuf` or `…spec.v3.v3_0.Document`, answered as
+//!   [`MIME_V3_PROTOBUF`]), `404` for unknown group-versions. `<HASH>` is
+//!   the SHA-512 of the JSON document; with `?hash=`: a matching hash adds
+//!   `Cache-Control: public, immutable` and a one-year `Expires`, a stale one
+//!   redirects (`301`) to the current hash.
+//! * Every representation carries its own strong ETag (`%X` SHA-512 of its
+//!   body; gzip-coded bodies add a suffix), answers `If-None-Match` with
+//!   `304`, is gzip-encoded for `Accept-Encoding: gzip` above
+//!   [`GZIP_MIN_BYTES`](crate::httpcache::GZIP_MIN_BYTES) and varies on
+//!   `Accept, Accept-Encoding`.
 
 pub mod bundle;
 pub mod gnostic;
+pub mod gnostic_v3;
+pub(crate) mod meta;
 pub(crate) mod paths;
 pub(crate) mod schema;
 pub(crate) mod tables;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value, json};
@@ -41,25 +54,80 @@ pub use bundle::{BundleError, OpenApiBundle};
 
 use crate::catalog::CatalogSnapshot;
 use crate::error::{ApiError, ApiResult};
-use crate::httpcache::{self, Artifact, ServeOpts};
+use crate::httpcache::{self, Artifact, Offer, ServeOpts};
 use crate::rest::{RestRequest, RestResponse};
 
-/// JSON OpenAPI v2.
+/// JSON OpenAPI v2 / v3.
 pub const MIME_JSON: &str = "application/json";
 /// Protobuf OpenAPI v2 as answered by upstream.
 pub const MIME_V2_PROTOBUF: &str = "application/com.github.proto-openapi.spec.v2.v1.0+protobuf";
 /// Protobuf OpenAPI v2 as requested by `kubectl` / client-go.
 pub const MIME_V2_PROTOBUF_ACCEPT: &str =
     "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
+/// Protobuf OpenAPI v3 (`openapi.v3.Document`) as answered by upstream
+/// `kube-openapi` `handler3`.
+pub const MIME_V3_PROTOBUF: &str = "application/com.github.proto-openapi.spec.v3.v1.0+protobuf";
+/// Protobuf OpenAPI v3 as requested by client-go (`openapi.ContentTypeOpenAPIV3PB`).
+pub const MIME_V3_PROTOBUF_ACCEPT: &str =
+    "application/com.github.proto-openapi.spec.v3@v1.0+protobuf";
 
 const VARY: &str = "Accept, Accept-Encoding";
+
+/// An `application/<subtype>` offer; `alias` offers are request-only
+/// synonyms answered with the canonical type.
+const fn offer(subtype: &str, alias: bool) -> Offer<'_> {
+    Offer {
+        ty: "application",
+        subtype,
+        params: &[],
+        alias,
+    }
+}
+
+/// `/openapi/v2` offers; index `< 2` is JSON.
+const V2_OFFERS: [Offer<'static>; 4] = [
+    offer("json", false),
+    offer("com.github.proto-openapi.spec.v2@v1.0+json", true),
+    offer("com.github.proto-openapi.spec.v2.v1.0+protobuf", false),
+    offer("com.github.proto-openapi.spec.v2@v1.0+protobuf", true),
+];
+
+/// `/openapi/v3/<gv>` offers; index `0` is JSON.
+const V3_OFFERS: [Offer<'static>; 4] = [
+    offer("json", false),
+    offer("com.github.proto-openapi.spec.v3.v1.0+protobuf", false),
+    offer("com.github.proto-openapi.spec.v3@v1.0+protobuf", true),
+    offer("com.github.proto-openapi.spec.v3.v3_0.Document", true),
+];
+
+/// One `/openapi/v3/<gv>` document: JSON, and its gnostic protobuf
+/// (encoded on first request).
+#[derive(Debug)]
+struct V3Doc {
+    json: Artifact,
+    proto: OnceLock<Result<Arc<Artifact>, ApiError>>,
+}
+
+impl V3Doc {
+    fn proto(&self) -> ApiResult<Arc<Artifact>> {
+        self.proto
+            .get_or_init(|| {
+                let v: Value = serde_json::from_slice(self.json.body())
+                    .map_err(|e| ApiError::internal(format!("openapi: {e}")))?;
+                gnostic_v3::encode_document(&v)
+                    .map(|b| Arc::new(Artifact::new(b)))
+                    .map_err(|e| ApiError::internal(e.to_string()))
+            })
+            .clone()
+    }
+}
 
 /// Rendered OpenAPI documents of one snapshot.
 #[derive(Debug)]
 pub struct OpenApiDocs {
     v2_json: Artifact,
     v2_proto: Artifact,
-    v3: BTreeMap<String, Artifact>,
+    v3: BTreeMap<String, V3Doc>,
     v3_index: Artifact,
 }
 
@@ -79,13 +147,20 @@ impl OpenApiDocs {
     /// The `/openapi/v3/<key>` JSON document.
     #[must_use]
     pub fn v3(&self, key: &str) -> Option<&[u8]> {
-        self.v3.get(key).map(Artifact::body)
+        self.v3.get(key).map(|d| d.json.body())
     }
 
-    /// The `?hash=` / ETag of `/openapi/v3/<key>`.
+    /// The `?hash=` of `/openapi/v3/<key>` (the JSON document's ETag).
     #[must_use]
     pub fn v3_hash(&self, key: &str) -> Option<&str> {
-        self.v3.get(key).map(Artifact::etag)
+        self.v3.get(key).map(|d| d.json.etag())
+    }
+
+    /// The `/openapi/v3/<key>` gnostic protobuf document.
+    pub fn v3_protobuf(&self, key: &str) -> Option<ApiResult<Vec<u8>>> {
+        self.v3
+            .get(key)
+            .map(|d| d.proto().map(|a| a.body().to_vec()))
     }
 }
 
@@ -99,28 +174,63 @@ fn build_v2(snap: &CatalogSnapshot) -> Value {
     };
     let mut doc = bundle::prune_v2(snap, b);
     let mut missing = paths::Scope::default();
+    let mut owned = Vec::new();
     for g in snap.groups() {
         for v in &g.versions {
-            if !bundle::has_gv_paths(&doc, &g.name, &v.version) {
-                if !g.name.is_empty() {
-                    missing.groups.insert(g.name.clone());
+            let gv = (g.name.clone(), v.version.clone());
+            if snap.openapi_overridden(&g.name, &v.version) {
+                owned.push(paths::definition_prefix(&g.name, &v.version));
+            } else if bundle::has_gv_paths(&doc, &g.name, &v.version) {
+                let only = bundle::missing_resources(snap, &doc, &g.name, &v.version);
+                if only.is_empty() {
+                    continue;
                 }
-                missing.gvs.push((g.name.clone(), v.version.clone()));
+                missing.only.insert(gv.clone(), only);
             }
+            if !g.name.is_empty() {
+                missing.groups.insert(g.name.clone());
+            }
+            missing.gvs.push(gv);
         }
     }
     if !missing.gvs.is_empty() {
-        bundle::merge_v2(&mut doc, paths::build_v2(snap, &missing));
+        bundle::merge_v2(&mut doc, &paths::build_v2(snap, &missing), &owned);
     }
     doc
 }
 
+/// `(group, version)` of a v3 group-version key (`api/v1`,
+/// `apis/apps/v1`).
+fn v3_gv(key: &str) -> Option<(&str, &str)> {
+    let mut parts = key.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("api"), Some(v), None, None) => Some(("", v)),
+        (Some("apis"), Some(g), Some(v), None) => Some((g, v)),
+        _ => None,
+    }
+}
+
 fn build_v3(snap: &CatalogSnapshot, key: &str) -> Option<Value> {
     let scope = paths::Scope::v3(snap, key)?;
-    Some(match snap.openapi_bundle().and_then(|b| b.v3(key)) {
-        Some(doc) => bundle::prune_v3(snap, doc),
-        None => paths::build_v3(snap, &scope),
-    })
+    let gv = v3_gv(key);
+    let bundled = snap
+        .openapi_bundle()
+        .and_then(|b| b.v3(key))
+        .filter(|_| gv.is_none_or(|(g, v)| !snap.openapi_overridden(g, v)));
+    let Some(doc) = bundled else {
+        return Some(paths::build_v3(snap, &scope));
+    };
+    let mut doc = bundle::prune_v3(snap, doc);
+    if let Some((g, v)) = gv {
+        let only = bundle::missing_resources(snap, &doc, g, v);
+        if !only.is_empty() {
+            let mut extra = paths::Scope::default();
+            extra.gvs.push((g.to_owned(), v.to_owned()));
+            extra.only.insert((g.to_owned(), v.to_owned()), only);
+            bundle::merge_v3(&mut doc, &paths::build_v3(snap, &extra));
+        }
+    }
+    Some(doc)
 }
 
 /// Renders every document of `snap` (fails closed on an unencodable
@@ -141,7 +251,13 @@ pub fn render(snap: &CatalogSnapshot) -> ApiResult<OpenApiDocs> {
             key.clone(),
             json!({ "serverRelativeURL": format!("/openapi/v3/{key}?hash={}", a.etag()) }),
         );
-        v3.insert(key, a);
+        v3.insert(
+            key,
+            V3Doc {
+                json: a,
+                proto: OnceLock::new(),
+            },
+        );
     }
     let v3_index = Artifact::new(to_json(&json!({ "paths": index }))?);
     Ok(OpenApiDocs {
@@ -168,49 +284,27 @@ fn not_acceptable(types: &str) -> ApiError {
     ))
 }
 
+const fn serve_opts(content_type: &'static str, cache_control: Option<&'static str>) -> ServeOpts {
+    ServeOpts {
+        content_type,
+        vary: VARY,
+        cache_control,
+        gzip: true,
+    }
+}
+
 /// `GET /openapi/v2`.
 pub fn serve_v2(snap: &CatalogSnapshot, req: &RestRequest<'_>) -> ApiResult<RestResponse> {
-    let mut proto = None;
-    for c in httpcache::accept_clauses(req.accept) {
-        if c.q <= 0.0 {
-            continue;
-        }
-        if c.matches("application", "json")
-            || c.matches("application", "com.github.proto-openapi.spec.v2@v1.0+json")
-        {
-            proto = Some(false);
-            break;
-        }
-        if c.matches(
-            "application",
-            "com.github.proto-openapi.spec.v2@v1.0+protobuf",
-        ) || c.matches(
-            "application",
-            "com.github.proto-openapi.spec.v2.v1.0+protobuf",
-        ) {
-            proto = Some(true);
-            break;
-        }
-    }
-    let Some(proto) = proto else {
+    let Some(i) = httpcache::negotiate(req.accept, &V2_OFFERS) else {
         return Err(not_acceptable(&format!("{MIME_JSON}, {MIME_V2_PROTOBUF}")));
     };
     let d = docs(snap)?;
-    let (a, ct) = if proto {
-        (&d.v2_proto, MIME_V2_PROTOBUF)
-    } else {
+    let (a, ct) = if i < 2 {
         (&d.v2_json, MIME_JSON)
+    } else {
+        (&d.v2_proto, MIME_V2_PROTOBUF)
     };
-    Ok(httpcache::serve(
-        a,
-        req,
-        ServeOpts {
-            content_type: ct,
-            vary: VARY,
-            cache_control: None,
-            gzip: true,
-        },
-    ))
+    Ok(httpcache::serve(a, req, serve_opts(ct, None)))
 }
 
 fn query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
@@ -231,50 +325,46 @@ pub fn serve_v3(
         .strip_prefix("/openapi/v3")
         .unwrap_or("")
         .trim_matches('/');
-    let json_ok = httpcache::accept_clauses(req.accept)
-        .iter()
-        .any(|c| c.q > 0.0 && c.matches("application", "json"));
-    if !json_ok {
-        return Err(not_acceptable(MIME_JSON));
-    }
-    let d = docs(snap)?;
     if key.is_empty() {
+        // The index is JSON only.
+        if httpcache::negotiate(req.accept, &V3_OFFERS[..1]).is_none() {
+            return Err(not_acceptable(MIME_JSON));
+        }
+        let d = docs(snap)?;
         return Ok(httpcache::serve(
             &d.v3_index,
             req,
-            ServeOpts {
-                content_type: MIME_JSON,
-                vary: VARY,
-                cache_control: None,
-                gzip: true,
-            },
+            serve_opts(MIME_JSON, None),
         ));
     }
-    let a = d.v3.get(key).ok_or_else(ApiError::route_not_found)?;
+    let Some(choice) = httpcache::negotiate(req.accept, &V3_OFFERS) else {
+        return Err(not_acceptable(&format!("{MIME_JSON}, {MIME_V3_PROTOBUF}")));
+    };
+    let d = docs(snap)?;
+    let doc = d.v3.get(key).ok_or_else(ApiError::route_not_found)?;
+    // `?hash=` is the JSON content hash, whatever representation is sent.
+    let current = doc.json.etag();
     let hash = query_param(req.target, "hash").filter(|h| !h.is_empty());
     if let Some(h) = hash {
-        if h != a.etag() {
+        if h != current {
             return Ok(RestResponse {
                 code: 301,
                 content_type: "",
                 headers: vec![
-                    ("Location", format!("/openapi/v3/{key}?hash={}", a.etag())),
+                    ("Location", format!("/openapi/v3/{key}?hash={current}")),
                     ("Vary", VARY.to_owned()),
                 ],
                 ..RestResponse::default()
             });
         }
     }
-    let mut r = httpcache::serve(
-        a,
-        req,
-        ServeOpts {
-            content_type: MIME_JSON,
-            vary: VARY,
-            cache_control: hash.map(|_| "public, immutable"),
-            gzip: true,
-        },
-    );
+    let cc = hash.map(|_| "public, immutable");
+    let mut r = if choice == 0 {
+        httpcache::serve(&doc.json, req, serve_opts(MIME_JSON, cc))
+    } else {
+        let pb = doc.proto()?;
+        httpcache::serve(&pb, req, serve_opts(MIME_V3_PROTOBUF, cc))
+    };
     if hash.is_some() {
         let expires = SystemTime::now() + Duration::from_secs(365 * 24 * 3600);
         r.headers.push(("Expires", http_date(expires)));
@@ -341,6 +431,14 @@ mod tests {
         assert_eq!(v2["swagger"], "2.0");
         assert!(!d.v2_protobuf().is_empty());
         let idx: Value = serde_json::from_slice(d.v3_index.body()).unwrap();
+        let pb = d.v3_protobuf("apis/apps/v1").unwrap().unwrap();
+        assert_eq!(
+            pb,
+            gnostic_v3::encode_document(
+                &serde_json::from_slice::<Value>(d.v3("apis/apps/v1").unwrap()).unwrap()
+            )
+            .unwrap()
+        );
         let url = idx["paths"]["apis/apps/v1"]["serverRelativeURL"]
             .as_str()
             .unwrap();

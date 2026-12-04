@@ -2,13 +2,21 @@
 //! OpenAPI serving.
 //!
 //! * [`Artifact`]: an immutable, pre-rendered response body with its strong
-//!   content ETag (upstream `computeETag`: `%X` of SHA-512) and a lazily
-//!   pre-compressed gzip copy.
+//!   content ETag (upstream `computeETag`: `%X` of SHA-512 of the body) and a
+//!   lazily pre-compressed gzip copy.
+//! * [`serve`]: every representation carries its **own** strong ETag (RFC
+//!   9110 §8.8.3): the body hash identifies the media type (JSON and
+//!   protobuf bodies hash differently), and the gzip content-coding appends
+//!   [`GZIP_ETAG_SUFFIX`], so a validator of one representation never
+//!   revalidates another.
 //! * [`if_none_match`]: RFC 9110 §13.1.2 `If-None-Match` evaluation (weak
-//!   comparison, `*`, comma-separated lists, `W/` prefixes).
+//!   comparison, a bare `*`, comma-separated lists, `W/` prefixes).
 //! * [`accepts_gzip`]: RFC 9110 §12.5.3 `Accept-Encoding` evaluation.
 //! * [`accept_clauses`]: `goautoneg.ParseAccept` (q descending, then
 //!   `type/subtype` > `type/*` > `*/*`, stable for ties).
+//! * [`negotiate`]: RFC 9110 §12.5.1 proactive negotiation: each candidate
+//!   takes the quality of its **most specific** matching media range, so an
+//!   explicit `application/json;q=0` excludes JSON even under `*/*`.
 
 use std::io::Write as _;
 use std::sync::OnceLock;
@@ -48,11 +56,16 @@ pub fn quoted(etag: &str) -> String {
     s
 }
 
+/// Appended to the identity ETag of a gzip-coded representation.
+pub const GZIP_ETAG_SUFFIX: &str = "-gzip";
+
 /// RFC 9110 §13.1.2: whether an `If-None-Match` header matches the current
 /// entity tag `etag` (unquoted opaque value) under **weak** comparison.
 ///
-/// Accepts `*`, comma-separated lists, `W/"…"` weak tags and (leniently)
-/// unquoted tokens; anything unparsable never matches.
+/// Only a bare, unquoted `*` (the whole field value) is the wildcard; a
+/// quoted `"*"` is an ordinary opaque tag. Accepts comma-separated lists
+/// (several field lines joined with `, `), `W/"…"` weak tags and
+/// (leniently) unquoted tokens; anything unparsable never matches.
 #[must_use]
 pub fn if_none_match(header: &str, etag: &str) -> bool {
     let mut rest = header.trim();
@@ -83,7 +96,7 @@ pub fn if_none_match(header: &str, etag: &str) -> bool {
                 tag.get(end..).unwrap_or(""),
             )
         };
-        if value == "*" || (!value.is_empty() && value == etag) {
+        if !value.is_empty() && value == etag {
             return true;
         }
         rest = after;
@@ -149,17 +162,6 @@ impl Artifact {
         }
     }
 
-    /// Wraps `body` under an explicit ETag (one validator shared by several
-    /// encodings of the same object, like upstream aggregated discovery).
-    #[must_use]
-    pub fn with_etag(body: Vec<u8>, etag: String) -> Self {
-        Self {
-            body,
-            etag,
-            gz: OnceLock::new(),
-        }
-    }
-
     /// The identity-encoded body.
     #[must_use]
     pub fn body(&self) -> &[u8] {
@@ -192,18 +194,33 @@ pub struct ServeOpts {
     pub gzip: bool,
 }
 
-/// Answers a GET for `a`: `304 Not Modified` when `If-None-Match` matches,
-/// otherwise `200` with the (optionally gzip-encoded) body. The ETag is the
-/// same for both content-codings, like upstream's compression filter.
+/// The strong ETag (unquoted) of `a` as sent with or without the gzip
+/// content-coding.
+#[must_use]
+pub fn representation_etag(a: &Artifact, gzip: bool) -> String {
+    let mut e = String::with_capacity(a.etag().len() + GZIP_ETAG_SUFFIX.len());
+    e.push_str(a.etag());
+    if gzip {
+        e.push_str(GZIP_ETAG_SUFFIX);
+    }
+    e
+}
+
+/// Answers a GET for `a`: `304 Not Modified` when `If-None-Match` matches
+/// the ETag of the representation that would be sent, otherwise `200` with
+/// the (optionally gzip-encoded) body. Identity and gzip representations
+/// carry distinct strong ETags (see the module docs).
 #[must_use]
 pub fn serve(a: &Artifact, req: &RestRequest<'_>, o: ServeOpts) -> RestResponse {
-    let mut headers = Vec::with_capacity(4);
-    headers.push(("ETag", quoted(a.etag())));
+    let gz = o.gzip && a.body().len() >= GZIP_MIN_BYTES && accepts_gzip(req.accept_encoding);
+    let etag = representation_etag(a, gz);
+    let mut headers = Vec::with_capacity(5);
+    headers.push(("ETag", quoted(&etag)));
     headers.push(("Vary", o.vary.to_owned()));
     if let Some(cc) = o.cache_control {
         headers.push(("Cache-Control", cc.to_owned()));
     }
-    if if_none_match(req.if_none_match, a.etag()) {
+    if if_none_match(req.if_none_match, &etag) {
         return RestResponse {
             code: 304,
             content_type: "",
@@ -211,7 +228,7 @@ pub fn serve(a: &Artifact, req: &RestRequest<'_>, o: ServeOpts) -> RestResponse 
             ..RestResponse::default()
         };
     }
-    let body = if o.gzip && a.body().len() >= GZIP_MIN_BYTES && accepts_gzip(req.accept_encoding) {
+    let body = if gz {
         headers.push(("Content-Encoding", "gzip".to_owned()));
         a.gzipped().to_vec()
     } else {
@@ -256,7 +273,9 @@ impl AcceptClause<'_> {
             && (self.subtype == "*" || self.subtype.eq_ignore_ascii_case(subtype))
     }
 
-    const fn specificity(&self) -> u8 {
+    /// `2` for `type/subtype`, `1` for `type/*`, `0` for `*/*`.
+    #[must_use]
+    pub const fn specificity(&self) -> u8 {
         match (self.ty.as_bytes(), self.subtype.as_bytes()) {
             (b"*", _) => 0,
             (_, b"*") => 1,
@@ -313,6 +332,104 @@ pub fn accept_clauses(header: &str) -> Vec<AcceptClause<'_>> {
     out
 }
 
+/// A media type the server can produce, for [`negotiate`].
+#[derive(Clone, Copy, Debug)]
+pub struct Offer<'a> {
+    /// Type (`application`).
+    pub ty: &'a str,
+    /// Subtype (`json`).
+    pub subtype: &'a str,
+    /// Parameters the offered representation carries (`g`, `v`, `as`).
+    pub params: &'a [(&'a str, &'a str)],
+    /// A request-only synonym of another offer (answered with the
+    /// canonical `Content-Type`): matched only by a clause naming it
+    /// exactly, never by `type/*` or `*/*`, so a wildcard can never revive
+    /// a canonical type the client excluded.
+    pub alias: bool,
+}
+
+/// Clause parameters that never restrict a match (`charset` of a JSON
+/// body is always UTF-8).
+fn ignorable_param(k: &str) -> bool {
+    k.eq_ignore_ascii_case("charset")
+}
+
+/// How specifically `c` matches `o`: `(range level, matched params)`;
+/// `None` when it does not match (type / subtype differ, or a clause
+/// parameter the offer does not carry).
+fn match_level(c: &AcceptClause<'_>, o: &Offer<'_>) -> Option<(u8, usize)> {
+    if !c.matches(o.ty, o.subtype) || (o.alias && c.specificity() < 2) {
+        return None;
+    }
+    let mut n = 0;
+    for (k, v) in &c.params {
+        if ignorable_param(k) {
+            continue;
+        }
+        let ok = o
+            .params
+            .iter()
+            .any(|(ok, ov)| ok.eq_ignore_ascii_case(k) && ov == v);
+        if !ok {
+            return None;
+        }
+        n += 1;
+    }
+    Some((c.specificity(), n))
+}
+
+/// RFC 9110 §12.5.1 proactive negotiation over `offers` (server preference
+/// order): every offer takes the quality of the **most specific** clause
+/// matching it (`type/subtype` > `type/*` > `*/*`, then more matched
+/// parameters, then the higher `q`); an offer whose most specific match has
+/// `q=0` is excluded. Among acceptable offers the highest quality wins, then
+/// the more specific match, then the clause listed first, then server
+/// preference. An empty header accepts everything. Returns the offer index.
+#[must_use]
+pub fn negotiate(header: &str, offers: &[Offer<'_>]) -> Option<usize> {
+    let header = if header.trim().is_empty() {
+        "*/*"
+    } else {
+        header
+    };
+    // Header order (accept_clauses sorts by q).
+    let mut clauses: Vec<AcceptClause<'_>> = Vec::new();
+    for raw in header.split(',') {
+        clauses.extend(accept_clauses(raw));
+    }
+    // ((q, range level, matched params, clause index), offer index)
+    let mut best: Option<((f32, u8, usize, usize), usize)> = None;
+    for (oi, o) in offers.iter().enumerate() {
+        let mut m: Option<((u8, usize), f32, usize)> = None;
+        for (ci, c) in clauses.iter().enumerate() {
+            let Some(level) = match_level(c, o) else {
+                continue;
+            };
+            let better = m.is_none_or(|(l, q, _)| level > l || (level == l && c.q > q));
+            if better {
+                m = Some((level, c.q, ci));
+            }
+        }
+        let Some(((lvl, np), q, ci)) = m else {
+            continue;
+        };
+        if q <= 0.0 {
+            continue;
+        }
+        let key = (q, lvl, np, ci);
+        let wins = best.is_none_or(|((bq, bl, bn, bc), _)| {
+            q.total_cmp(&bq)
+                .then((lvl, np).cmp(&(bl, bn)))
+                .then(bc.cmp(&ci))
+                .is_gt()
+        });
+        if wins {
+            best = Some((key, oi));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,7 +441,15 @@ mod tests {
         assert!(if_none_match("\"x\", W/\"ABC\"", "ABC"));
         assert!(if_none_match(" \"x\" ,\"ABC\" ", "ABC"));
         assert!(if_none_match("*", "ABC"));
+        assert!(if_none_match(" * ", "ABC"));
         assert!(if_none_match("ABC", "ABC"));
+        // A quoted "*" is an ordinary opaque tag, not the wildcard.
+        assert!(!if_none_match("\"*\"", "ABC"));
+        assert!(!if_none_match("\"x\", \"*\"", "ABC"));
+        assert!(!if_none_match("W/\"*\"", "ABC"));
+        assert!(if_none_match("\"*\"", "*"));
+        // Several field lines joined with ", ".
+        assert!(if_none_match("\"x\", \"ABC\"", "ABC"));
         assert!(!if_none_match("", "ABC"));
         assert!(!if_none_match("\"ABD\"", "ABC"));
         assert!(!if_none_match("\"AB", "ABC"));
@@ -350,6 +475,72 @@ mod tests {
         assert_eq!(c[2].ty, "*");
         let c = accept_clauses("");
         assert!(c[0].matches("application", "json"));
+    }
+
+    #[test]
+    fn negotiate_most_specific_range_wins() {
+        let json = Offer {
+            ty: "application",
+            subtype: "json",
+            params: &[],
+            alias: false,
+        };
+        let pb = Offer {
+            ty: "application",
+            subtype: "com.github.proto-openapi.spec.v2.v1.0+protobuf",
+            params: &[],
+            alias: false,
+        };
+        let json_alias = Offer {
+            subtype: "com.github.proto-openapi.spec.v2@v1.0+json",
+            alias: true,
+            ..json
+        };
+        // Aliases answer only when named.
+        let aliased = [json, json_alias, pb];
+        assert_eq!(negotiate("application/json;q=0, */*", &aliased), Some(2));
+        assert_eq!(
+            negotiate(
+                "application/json;q=0, application/com.github.proto-openapi.spec.v2@v1.0+json",
+                &aliased
+            ),
+            Some(1)
+        );
+        let offers = [json, pb];
+        assert_eq!(negotiate("", &offers), Some(0));
+        assert_eq!(negotiate("*/*", &offers), Some(0));
+        // An explicit exclusion beats a wildcard of higher quality.
+        assert_eq!(negotiate("application/json;q=0, */*;q=1", &offers), Some(1));
+        assert_eq!(negotiate("application/json;q=0, */*;q=1", &[json]), None);
+        assert_eq!(negotiate("application/*;q=0, */*", &offers), None);
+        // Specific beats wildcard regardless of header order.
+        assert_eq!(
+            negotiate("application/*;q=0.1, application/json", &[json]),
+            Some(0)
+        );
+        assert_eq!(
+            negotiate("application/json, application/*;q=0", &offers),
+            Some(0)
+        );
+        // Equal quality: the clause listed first.
+        assert_eq!(
+            negotiate(
+                "application/com.github.proto-openapi.spec.v2.v1.0+protobuf, application/json",
+                &offers
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            negotiate("application/json;q=0.5, */*;q=0.9", &offers),
+            Some(1)
+        );
+        assert_eq!(negotiate("text/html", &offers), None);
+        // Unknown parameters never match; charset is ignored.
+        assert_eq!(negotiate("application/json;g=x", &[json]), None);
+        assert_eq!(
+            negotiate("application/json;charset=utf-8", &[json]),
+            Some(0)
+        );
     }
 
     #[test]

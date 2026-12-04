@@ -2,17 +2,22 @@
 //! `/apis`, negotiated against legacy discovery on the same URLs.
 //!
 //! * [`negotiate_root`] follows upstream `NegotiateMediaTypeOptions` with the
-//!   aggregated `DiscoveryEndpointRestrictions`: clauses are tried in
-//!   `goautoneg` order and the first acceptable one wins, whether it asks
-//!   for `…;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList` (JSON or
-//!   protobuf) or plain legacy JSON / protobuf. Any other `g` / `v` / `as`
-//!   (the removed `v2beta1`, a typo) never matches; if nothing does, legacy
-//!   negotiation answers `406 Not Acceptable`.
+//!   aggregated `DiscoveryEndpointRestrictions`, evaluating **every** clause
+//!   of `Accept` across both formats: a clause asking for
+//!   `…;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList` (JSON or
+//!   protobuf) is an aggregated candidate, any other clause a legacy one
+//!   (kept only if legacy negotiation accepts it on its own, so an unusable
+//!   clause such as `application/json;stream=invalid` is skipped rather
+//!   than hiding a valid aggregated fallback). The highest `q` wins, then
+//!   the more specific range, then the clause listed first. Any other `g` /
+//!   `v` / `as` (the removed `v2beta1`, a typo) never matches; if nothing
+//!   does, legacy negotiation answers `406 Not Acceptable`.
 //! * Documents are rendered once per [`CatalogSnapshot`] (JSON in Go field
-//!   order and gogo-compatible `k8s\0` protobuf) and carry upstream's strong
-//!   ETag (`%X` SHA-512 of the JSON, shared by both encodings), `Vary:
-//!   Accept` and `Cache-Control: public`; a matching `If-None-Match` answers
-//!   `304 Not Modified`.
+//!   order and gogo-compatible `k8s\0` protobuf). Each encoding carries its
+//!   own strong ETag (`%X` SHA-512 of its body, plus the gzip suffix when
+//!   compressed — see [`httpcache::serve`]), `Vary: Accept,
+//!   Accept-Encoding` and `Cache-Control: public`; a matching
+//!   `If-None-Match` answers `304 Not Modified`.
 //! * `responseKind` mirrors the legacy `APIResource` exactly like upstream
 //!   `ConvertGroupVersionIntoToDiscovery` (empty group / version for main
 //!   resources and same-group subresources).
@@ -86,33 +91,53 @@ fn negotiate_legacy(accept: &str) -> ApiResult<Negotiated> {
     .map_err(|e| ApiError::wire(&e))
 }
 
+/// The choice one `Accept` clause (alone) would make, if any.
+fn clause_choice(raw: &str, c: &httpcache::AcceptClause<'_>) -> Option<RootChoice> {
+    let (g, v, as_) = (c.param("g"), c.param("v"), c.param("as"));
+    if g.is_empty() && v.is_empty() && as_.is_empty() {
+        return negotiate_legacy(raw).ok().map(RootChoice::Legacy);
+    }
+    if g != "apidiscovery.k8s.io" || v != "v2" || as_ != "APIGroupDiscoveryList" {
+        return None;
+    }
+    if c.matches("application", "json") {
+        Some(RootChoice::AggregatedJson)
+    } else if c.matches("application", "vnd.kubernetes.protobuf") {
+        Some(RootChoice::AggregatedProtobuf)
+    } else {
+        None
+    }
+}
+
 /// Negotiates `/api` / `/apis` (see the module docs).
 pub fn negotiate_root(accept: &str) -> ApiResult<RootChoice> {
-    for c in httpcache::accept_clauses(accept) {
-        if c.q <= 0.0 {
+    // ((q, specificity, clause index), choice)
+    let mut best: Option<((f32, u8, usize), RootChoice)> = None;
+    for (i, raw) in accept.split(',').enumerate() {
+        let Some(c) = httpcache::accept_clauses(raw).into_iter().next() else {
+            continue;
+        };
+        if c.q <= 0.0 || raw.trim().is_empty() {
             continue;
         }
-        let (g, v, as_) = (c.param("g"), c.param("v"), c.param("as"));
-        if g.is_empty() && v.is_empty() && as_.is_empty() {
-            if SERVED.iter().any(|f| {
-                let (ty, sub) = f.media_type().split_once('/').unwrap_or(("", ""));
-                c.matches(ty, sub)
-            }) {
-                break;
-            }
+        let Some(choice) = clause_choice(raw.trim(), &c) else {
             continue;
-        }
-        if g != "apidiscovery.k8s.io" || v != "v2" || as_ != "APIGroupDiscoveryList" {
-            continue;
-        }
-        if c.matches("application", "json") {
-            return Ok(RootChoice::AggregatedJson);
-        }
-        if c.matches("application", "vnd.kubernetes.protobuf") {
-            return Ok(RootChoice::AggregatedProtobuf);
+        };
+        let key = (c.q, c.specificity(), i);
+        let wins = best.is_none_or(|((bq, bs, bi), _)| {
+            c.q.total_cmp(&bq)
+                .then(key.1.cmp(&bs))
+                .then(bi.cmp(&i))
+                .is_gt()
+        });
+        if wins {
+            best = Some((key, choice));
         }
     }
-    negotiate_legacy(accept).map(RootChoice::Legacy)
+    match best {
+        Some((_, choice)) => Ok(choice),
+        None => negotiate_legacy(accept).map(RootChoice::Legacy),
+    }
 }
 
 /// Serves aggregated discovery for `root` (JSON or protobuf).
@@ -134,7 +159,7 @@ pub fn serve(
         req,
         ServeOpts {
             content_type: ct,
-            vary: "Accept",
+            vary: "Accept, Accept-Encoding",
             cache_control: Some("public"),
             gzip: true,
         },
@@ -151,10 +176,11 @@ pub(crate) fn rendered(snap: &CatalogSnapshot, root: Root) -> Arc<(Artifact, Art
 
 fn render(snap: &CatalogSnapshot, root: Root) -> (Artifact, Artifact) {
     let groups: Vec<&GroupInfo> = snap.groups().iter().filter(|g| root.includes(g)).collect();
-    let json = render_json(&groups);
-    let etag = httpcache::sha512_hex(&json);
-    let proto = render_proto(&groups);
-    (Artifact::new(json), Artifact::with_etag(proto, etag))
+    // Distinct representations, distinct strong ETags (RFC 9110 §8.8.3).
+    (
+        Artifact::new(render_json(&groups)),
+        Artifact::new(render_proto(&groups)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +473,26 @@ mod tests {
             negotiate_root(&format!("{beta},{AGGREGATED_JSON}")).unwrap(),
             RootChoice::AggregatedJson
         );
+        // An unusable legacy clause does not hide the aggregated fallback.
+        assert_eq!(
+            negotiate_root(&format!(
+                "application/json;stream=invalid, {AGGREGATED_JSON};q=0.8"
+            ))
+            .unwrap(),
+            RootChoice::AggregatedJson
+        );
+        // The higher q wins regardless of order.
+        assert_eq!(
+            negotiate_root(&format!(
+                "application/json;q=0.5, {AGGREGATED_PROTOBUF};q=0.9"
+            ))
+            .unwrap(),
+            RootChoice::AggregatedProtobuf
+        );
+        assert!(matches!(
+            negotiate_root(&format!("{AGGREGATED_JSON};q=0, application/json")).unwrap(),
+            RootChoice::Legacy(_)
+        ));
     }
 
     #[test]
@@ -469,7 +515,8 @@ mod tests {
             deploy["subresources"][0]["responseKind"]["group"],
             "autoscaling"
         );
-        assert_eq!(apis.0.etag(), apis.1.etag());
+        // JSON and protobuf never share a strong validator.
+        assert_ne!(apis.0.etag(), apis.1.etag());
         let api = rendered(&snap, Root::Api);
         let v: serde_json::Value = serde_json::from_slice(api.0.body()).unwrap();
         assert_eq!(v["items"].as_array().unwrap().len(), 1);

@@ -15,6 +15,7 @@
 //! group priorities (`kube-aggregator` `apiservicePriorities`), which order
 //! `/apis` and aggregated discovery exactly like kube-apiserver.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use crate::error::ApiError;
@@ -306,23 +307,53 @@ pub(crate) struct SnapshotCaches {
     pub openapi: OnceLock<Result<Arc<OpenApiDocs>, ApiError>>,
 }
 
+/// The mutable state an [`ApiCatalog`] update edits.
+#[derive(Debug, Clone, Default)]
+struct State {
+    groups: Vec<GroupInfo>,
+    bundle: Option<Arc<OpenApiBundle>>,
+    /// `(group, version)`s installed or replaced after the bundle was
+    /// loaded: the bundle no longer describes them.
+    overridden: BTreeSet<(String, String)>,
+}
+
 /// An immutable view of the served APIs.
 #[derive(Debug)]
 pub struct CatalogSnapshot {
     generation: u64,
     groups: Vec<GroupInfo>,
     bundle: Option<Arc<OpenApiBundle>>,
+    overridden: BTreeSet<(String, String)>,
     pub(crate) caches: SnapshotCaches,
 }
 
 impl CatalogSnapshot {
-    fn new(generation: u64, groups: Vec<GroupInfo>, bundle: Option<Arc<OpenApiBundle>>) -> Self {
+    fn new(generation: u64, st: State) -> Self {
         Self {
             generation,
-            groups,
-            bundle,
+            groups: st.groups,
+            bundle: st.bundle,
+            overridden: st.overridden,
             caches: SnapshotCaches::default(),
         }
+    }
+
+    fn state(&self) -> State {
+        State {
+            groups: self.groups.clone(),
+            bundle: self.bundle.clone(),
+            overridden: self.overridden.clone(),
+        }
+    }
+
+    /// Whether `group/version` was installed or replaced after the OpenAPI
+    /// bundle was loaded (its OpenAPI is then generated from the catalog,
+    /// not taken from the bundle).
+    #[must_use]
+    pub fn openapi_overridden(&self, group: &str, version: &str) -> bool {
+        self.overridden
+            .iter()
+            .any(|(g, v)| g == group && v == version)
     }
 
     /// Monotonic generation (bumped by every catalog change).
@@ -385,7 +416,13 @@ impl ApiCatalog {
     #[must_use]
     pub fn builtin() -> Self {
         Self {
-            current: RwLock::new(Arc::new(CatalogSnapshot::new(1, builtin_groups(), None))),
+            current: RwLock::new(Arc::new(CatalogSnapshot::new(
+                1,
+                State {
+                    groups: builtin_groups(),
+                    ..State::default()
+                },
+            ))),
         }
     }
 
@@ -401,9 +438,17 @@ impl ApiCatalog {
         self.snapshot().generation
     }
 
-    /// Serves (or replaces) `group/version` with `version.resources`.
+    /// Serves (or replaces) `group/version` with `version.resources`. With
+    /// an OpenAPI bundle loaded, the group-version's OpenAPI is from then on
+    /// generated from `version` (merged over the bundle), so new or changed
+    /// resources show up in `/openapi/v2` and `/openapi/v3` immediately.
     pub fn install(&self, group: &str, priority: i32, version: &VersionInfo) {
-        self.update(|groups, _| {
+        self.update(|st| {
+            if st.bundle.is_some() {
+                st.overridden
+                    .insert((group.to_owned(), version.version.clone()));
+            }
+            let groups = &mut st.groups;
             match groups.iter_mut().find(|g| g.name == group) {
                 Some(g) => {
                     g.priority = priority;
@@ -422,21 +467,25 @@ impl ApiCatalog {
 
     /// Stops serving `group/version`; `false` if it was not served.
     pub fn uninstall(&self, group: &str, version: &str) -> bool {
-        self.update(|groups, _| {
-            let Some(g) = groups.iter_mut().find(|g| g.name == group) else {
+        self.update(|st| {
+            let Some(g) = st.groups.iter_mut().find(|g| g.name == group) else {
                 return false;
             };
             let before = g.versions.len();
             g.versions.retain(|v| v.version != version);
+            st.overridden
+                .retain(|(og, ov)| !(og == group && ov == version));
             before != g.versions.len()
         })
     }
 
-    /// Loads (or clears) the external OpenAPI bundle.
+    /// Loads (or clears) the external OpenAPI bundle; it describes every
+    /// group-version served at load time.
     pub fn set_openapi_bundle(&self, bundle: Option<OpenApiBundle>) {
         let bundle = bundle.map(Arc::new);
-        self.update(|_, b| {
-            b.clone_from(&bundle);
+        self.update(|st| {
+            st.bundle.clone_from(&bundle);
+            st.overridden.clear();
             true
         });
     }
@@ -444,19 +493,15 @@ impl ApiCatalog {
     /// Copy-on-write update: `f` edits a copy of the current state outside
     /// the lock; the result is published as the next generation unless a
     /// concurrent update won (then `f` re-runs on the newer state).
-    fn update(
-        &self,
-        mut f: impl FnMut(&mut Vec<GroupInfo>, &mut Option<Arc<OpenApiBundle>>) -> bool,
-    ) -> bool {
+    fn update(&self, mut f: impl FnMut(&mut State) -> bool) -> bool {
         loop {
             let cur = self.snapshot();
-            let mut groups = cur.groups.clone();
-            let mut bundle = cur.bundle.clone();
-            if !f(&mut groups, &mut bundle) {
+            let mut st = cur.state();
+            if !f(&mut st) {
                 return false;
             }
-            normalize(&mut groups);
-            let next = Arc::new(CatalogSnapshot::new(cur.generation + 1, groups, bundle));
+            normalize(&mut st.groups);
+            let next = Arc::new(CatalogSnapshot::new(cur.generation + 1, st));
             let mut w = self.current.write().unwrap_or_else(PoisonError::into_inner);
             if Arc::ptr_eq(&w, &cur) {
                 let old = core::mem::replace(&mut *w, next);

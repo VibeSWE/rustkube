@@ -113,6 +113,12 @@ impl SchemaGroup {
         name_list(self.name_lists, self.names, m.keys_off, m.n_keys)
     }
 
+    /// Every served kind of this group.
+    #[cfg(test)]
+    pub(crate) const fn kinds(&self) -> &'static [KindEntry] {
+        self.kinds
+    }
+
     /// The served kind whose plural is `plural`.
     pub(crate) fn kind_by_plural(&self, plural: &str) -> Option<&'static KindEntry> {
         self.kinds
